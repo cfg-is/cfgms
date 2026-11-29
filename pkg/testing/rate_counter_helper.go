@@ -37,11 +37,18 @@ const defaultTestRateCounterMaxKeys = 10_000
 // features/controller/api/rate_counter_cross_node_test.go for the two-node
 // test that runs against it.
 type inMemRateCounterStore struct {
+	*inMemRateCounterState
+	now func() time.Time
+}
+
+// inMemRateCounterState is the part of the store that every node view of one
+// shared store has in common: the entries, their lock, the key cap and the closed
+// flag. Only the clock is per view (see NewTestRateCounterStoreNodeView).
+type inMemRateCounterState struct {
 	mu      sync.Mutex
 	entries map[string]*inMemRateCounterWindow
 	maxKeys int
 	closed  bool
-	now     func() time.Time
 }
 
 type inMemRateCounterWindow struct {
@@ -70,25 +77,65 @@ func SetupTestRateCounterStoreWithMaxKeys(maxKeys int) business.RateCounterStore
 		maxKeys = defaultTestRateCounterMaxKeys
 	}
 	return &inMemRateCounterStore{
-		entries: make(map[string]*inMemRateCounterWindow),
-		maxKeys: maxKeys,
-		now:     time.Now,
+		inMemRateCounterState: &inMemRateCounterState{
+			entries: make(map[string]*inMemRateCounterWindow),
+			maxKeys: maxKeys,
+		},
+		now: time.Now,
 	}
 }
 
-// Increment implements business.RateCounterStore.Increment: one attempt is
-// recorded against key's current window, a window whose duration has fully
-// elapsed restarts at 1, and a brand-new key is declined once maxKeys distinct
-// keys are tracked.
-func (s *inMemRateCounterStore) Increment(_ context.Context, key string, window time.Duration) (int, time.Duration, error) {
+// NewTestRateCounterStoreNodeView returns a view of shared that stands in for one
+// controller node whose clock reads the real time plus clockOffset. The view shares
+// shared's entries, lock, key cap and closed state, so counts recorded through any
+// view are seen by every other, while each view computes window starts, expiry and
+// remaining window time against its own clock, the way nodes sharing the PostgreSQL
+// store do. It is a complete implementation, not a recording wrapper. shared must
+// come from SetupTestRateCounterStore, SetupTestRateCounterStoreWithMaxKeys or this
+// function; any other implementation panics, because a view has no other store's
+// state to share.
+func NewTestRateCounterStoreNodeView(shared business.RateCounterStore, clockOffset time.Duration) business.RateCounterStore {
+	base, ok := shared.(*inMemRateCounterStore)
+	if !ok {
+		panic(fmt.Sprintf("testing: NewTestRateCounterStoreNodeView needs an in-memory rate counter store, got %T", shared))
+	}
+	return &inMemRateCounterStore{
+		inMemRateCounterState: base.inMemRateCounterState,
+		now:                   func() time.Time { return time.Now().Add(clockOffset) },
+	}
+}
+
+// Increment implements business.RateCounterStore.Increment on top of
+// IncrementWindow.
+func (s *inMemRateCounterStore) Increment(ctx context.Context, key string, window time.Duration) (int, time.Duration, error) {
+	count, windowStart, err := s.incrementWindow(ctx, key, window)
+	if err != nil {
+		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
+			return 0, window, err
+		}
+		return 0, 0, err
+	}
+	return count, retryAfterFor(windowStart, s.now(), window), nil
+}
+
+// IncrementWindow implements business.RateCounterStore.IncrementWindow: one attempt
+// is recorded against key's current window, a window whose duration has fully
+// elapsed restarts at 1, and a brand-new key is declined once maxKeys distinct keys
+// are tracked. The returned windowStart is the stored entry's, the same for every
+// view of the store.
+func (s *inMemRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
+	return s.incrementWindow(ctx, key, window)
+}
+
+func (s *inMemRateCounterStore) incrementWindow(_ context.Context, key string, window time.Duration) (int, time.Time, error) {
 	if key == "" {
-		return 0, 0, fmt.Errorf("rate counter store: key cannot be empty")
+		return 0, time.Time{}, fmt.Errorf("rate counter store: key cannot be empty")
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return 0, 0, ErrRateCounterStoreClosed
+		return 0, time.Time{}, ErrRateCounterStoreClosed
 	}
 
 	now := s.now()
@@ -97,7 +144,7 @@ func (s *inMemRateCounterStore) Increment(_ context.Context, key string, window 
 	entry, tracked := s.entries[key]
 	if !tracked {
 		if len(s.entries) >= s.maxKeys {
-			return 0, window, fmt.Errorf("rate counter store: at its %d-key cap: %w",
+			return 0, time.Time{}, fmt.Errorf("rate counter store: at its %d-key cap: %w",
 				s.maxKeys, business.ErrRateCounterCapacityExhausted)
 		}
 		entry = &inMemRateCounterWindow{windowStart: now, window: window}
@@ -110,7 +157,7 @@ func (s *inMemRateCounterStore) Increment(_ context.Context, key string, window 
 	entry.window = window
 	entry.count++
 
-	return entry.count, retryAfterFor(entry.windowStart, now, window), nil
+	return entry.count, entry.windowStart, nil
 }
 
 // Peek implements business.RateCounterStore.Peek: it reports the live count for
@@ -163,7 +210,9 @@ func retryAfterFor(windowStart, now time.Time, window time.Duration) time.Durati
 	if retryAfter < 0 {
 		return 0
 	}
-	return retryAfter
+	// A node view whose clock is behind the node that opened the window computes
+	// more than a whole window; bound it, as the database provider does.
+	return min(retryAfter, window)
 }
 
 // Compile-time assertion.

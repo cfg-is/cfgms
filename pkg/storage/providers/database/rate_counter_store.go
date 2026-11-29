@@ -85,6 +85,11 @@ type DatabaseRateCounterStore struct {
 	// costs nothing on the traffic that is nowhere near it.
 	capacityGuard atomic.Bool
 
+	// now is the clock Increment, IncrementWindow, Peek and the prune sweep read.
+	// Always time.Now outside tests, which replace it to stand in for a node whose
+	// clock is skewed against the node that opened a window.
+	now func() time.Time
+
 	mu           sync.Mutex
 	lastPruneErr error
 }
@@ -98,6 +103,7 @@ func NewDatabaseRateCounterStore(db *sql.DB, config map[string]interface{}) (*Da
 		db:            db,
 		maxRows:       defaultRateCounterMaxRows,
 		sweepInterval: defaultRateCounterSweepInterval,
+		now:           time.Now,
 	}
 	if raw, present := config["rate_counter_max_rows"]; present {
 		maxRows := getIntFromConfig(config, "rate_counter_max_rows", 0)
@@ -174,7 +180,7 @@ func clampRetryAfter(retryAfter, window time.Duration) time.Duration {
 	return retryAfter
 }
 
-// Increment implements business.RateCounterStore.Increment. The CASE
+// IncrementWindow implements business.RateCounterStore.IncrementWindow. The CASE
 // expressions inside the UPDATE reset count, window_start and expires_at
 // together exactly when the existing row's window has fully elapsed
 // (window_start at or before staleBefore, i.e. now-window_start >= window) —
@@ -197,11 +203,15 @@ func clampRetryAfter(retryAfter, window time.Duration) time.Duration {
 // the cap is exceeded by at most the number of in-flight statements, itself
 // bounded by the connection pool. The property that matters — growth bounded by
 // a constant rather than by the number of distinct keys ever seen — holds.
-func (s *DatabaseRateCounterStore) Increment(ctx context.Context, key string, window time.Duration) (int, time.Duration, error) {
+//
+// The returned windowStart is the window_start column as stored (microsecond
+// precision), so every caller in one window reads the same value regardless of
+// its own clock.
+func (s *DatabaseRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
 	if key == "" {
-		return 0, 0, fmt.Errorf("database: rate counter key cannot be empty")
+		return 0, time.Time{}, fmt.Errorf("database: rate counter key cannot be empty")
 	}
-	now := time.Now().UTC()
+	now := s.now().UTC()
 	staleBefore := now.Add(-window)
 	expiresAt := now.Add(window)
 
@@ -226,14 +236,27 @@ func (s *DatabaseRateCounterStore) Increment(ctx context.Context, key string, wi
 		if errors.Is(err, sql.ErrNoRows) {
 			// The key is untracked and the table is full. Deny for a whole
 			// window; the key itself is never echoed back to the caller.
-			return 0, window, fmt.Errorf("database: rate counter table is at its %d-row cap: %w",
+			return 0, time.Time{}, fmt.Errorf("database: rate counter table is at its %d-row cap: %w",
 				s.maxRows, business.ErrRateCounterCapacityExhausted)
 		}
-		return 0, 0, fmt.Errorf("database: failed to increment rate counter: %w", err)
+		return 0, time.Time{}, fmt.Errorf("database: failed to increment rate counter: %w", err)
 	}
+	return count, windowStart, nil
+}
 
-	retryAfter := clampRetryAfter(window-now.Sub(windowStart), window)
-	return count, retryAfter, nil
+// Increment implements business.RateCounterStore.Increment on top of
+// IncrementWindow: the remaining window time is computed against this node's clock
+// from the stored window start and clamped to [0, window].
+func (s *DatabaseRateCounterStore) Increment(ctx context.Context, key string, window time.Duration) (int, time.Duration, error) {
+	count, windowStart, err := s.IncrementWindow(ctx, key, window)
+	if err != nil {
+		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
+			// Deny for a whole window.
+			return 0, window, err
+		}
+		return 0, 0, err
+	}
+	return count, clampRetryAfter(window-s.now().UTC().Sub(windowStart), window), nil
 }
 
 // Peek implements business.RateCounterStore.Peek. A row whose window has
@@ -244,7 +267,7 @@ func (s *DatabaseRateCounterStore) Peek(ctx context.Context, key string, window 
 	if key == "" {
 		return 0, 0, false, fmt.Errorf("database: rate counter key cannot be empty")
 	}
-	now := time.Now().UTC()
+	now := s.now().UTC()
 	staleBefore := now.Add(-window)
 
 	var count int
@@ -273,7 +296,7 @@ func (s *DatabaseRateCounterStore) Peek(ctx context.Context, key string, window 
 // only ever removes rows no caller can still observe as a live count.
 func (s *DatabaseRateCounterStore) PruneExpired(ctx context.Context) (int, error) {
 	result, err := s.db.ExecContext(ctx,
-		"DELETE FROM cfgms_rate_counters WHERE expires_at <= $1", time.Now().UTC())
+		"DELETE FROM cfgms_rate_counters WHERE expires_at <= $1", s.now().UTC())
 	if err != nil {
 		s.setLastPruneErr(err)
 		return 0, fmt.Errorf("database: failed to prune expired rate counters: %w", err)
@@ -293,7 +316,7 @@ func (s *DatabaseRateCounterStore) PruneExpired(ctx context.Context) (int, error
 	// Arm the exact per-insert cap check once the table is inside the headroom
 	// band, so the gap between sweeps cannot be used to overshoot the cap.
 	s.capacityGuard.Store(rows >= s.maxRows-s.maxRows/rateCounterCapacityGuardBand)
-	s.lastSweepUnixNano.Store(time.Now().UnixNano())
+	s.lastSweepUnixNano.Store(s.now().UnixNano())
 	s.setLastPruneErr(nil)
 	return int(deleted), nil
 }

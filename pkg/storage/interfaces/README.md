@@ -114,12 +114,24 @@ and fall back to a node-local default:
 counters — the durable replacement for Issue #3761's `clusterBudgetDivisor`,
 which approximated a shared counter by dividing the configured limit across
 live cluster nodes and could be defeated by an adversary deliberately
-targeting one node. `business.RateCounterStore` exposes two methods:
+targeting one node. `business.RateCounterStore` exposes three counting methods:
 
 - `Increment(ctx, key, window) (count, retryAfter, err)` — atomically records
   one attempt and returns the resulting count, starting a fresh window
   whenever the previous one has fully elapsed. Used by the per-source rate
   limiters' check-and-increment call.
+- `IncrementWindow(ctx, key, window) (count, windowStart, err)` — records one
+  attempt exactly as `Increment` does (which is defined on it) and returns the
+  start of the window the attempt was counted in *as the store holds it*, with no
+  local-clock arithmetic. Every caller in one window receives an equal
+  `windowStart` (`time.Time.Equal`) on every node sharing the store, whatever each
+  node's clock reads, so it is a stable window identity where `retryAfter`, which
+  is computed against the calling node's clock and clamped, is not. The cluster
+  passkey-login begin cap names its begin window by it (Issue #6524). The database
+  provider returns the `window_start` column (microsecond precision); the
+  `pkg/testing` in-memory store returns its entry's start, and
+  `NewTestRateCounterStoreNodeView` gives tests several nodes with skewed clocks
+  over one shared store.
 - `Peek(ctx, key, window) (count, retryAfter, found, err)` — reads the current
   count without recording an attempt. Used by the operator-payload
   sign-ceremony throttle, which must check whether a key is already

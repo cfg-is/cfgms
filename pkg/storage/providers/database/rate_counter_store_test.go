@@ -415,3 +415,74 @@ func TestClampRetryAfter_BoundsToWindow(t *testing.T) {
 		})
 	}
 }
+
+// TestDatabaseRateCounterStore_IncrementWindowStartIsStoreOwnedUnderClockSkew is the
+// [REQUIRED TEST] proving the window start IncrementWindow returns is the stored
+// value, not local-clock arithmetic: two store instances on one database, one whose
+// clock is behind the node that opened the window and, in the second case, one whose
+// clock is ahead of it, each count the same key inside one window and receive equal
+// windowStart values and consecutive counts (Issue #6524).
+func TestDatabaseRateCounterStore_IncrementWindowStartIsStoreOwnedUnderClockSkew(t *testing.T) {
+	const skew = 2 * time.Second
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"reader clock behind the node that opened the window", -skew},
+		{"reader clock ahead of the node that opened the window", skew},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDatabase(t)
+			t.Cleanup(func() { _ = db.Close() })
+			require.NoError(t, NewDatabaseSchemas().CreateRateCountersTable(context.Background(), db))
+
+			dbA := getTestDB(t)
+			t.Cleanup(func() { _ = dbA.Close() })
+			opener, err := NewDatabaseRateCounterStore(dbA, getTestConfig())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = opener.Close() })
+
+			dbB := getTestDB(t)
+			t.Cleanup(func() { _ = dbB.Close() })
+			skewed, err := NewDatabaseRateCounterStore(dbB, getTestConfig())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = skewed.Close() })
+			offset := tc.offset
+			skewed.now = func() time.Time { return time.Now().Add(offset) }
+
+			ctx := context.Background()
+			const key = "skewed-window-key"
+			const window = time.Minute
+
+			c1, ws1, err := opener.IncrementWindow(ctx, key, window)
+			require.NoError(t, err)
+			require.Equal(t, 1, c1)
+			require.False(t, ws1.IsZero())
+
+			c2, ws2, err := skewed.IncrementWindow(ctx, key, window)
+			require.NoError(t, err)
+			assert.Equal(t, 2, c2, "counts are consecutive across nodes")
+			assert.True(t, ws1.Equal(ws2), "window start is the stored value on every node: %v vs %v", ws1, ws2)
+
+			c3, ws3, err := opener.IncrementWindow(ctx, key, window)
+			require.NoError(t, err)
+			assert.Equal(t, 3, c3)
+			assert.True(t, ws1.Equal(ws3))
+
+			// Increment is defined on IncrementWindow and still clamps remaining time.
+			c4, retryAfter, err := skewed.Increment(ctx, key, window)
+			require.NoError(t, err)
+			assert.Equal(t, 4, c4)
+			assert.GreaterOrEqual(t, retryAfter, time.Duration(0))
+			assert.LessOrEqual(t, retryAfter, window)
+		})
+	}
+}
+
+// TestDatabaseRateCounterStore_IncrementWindowEmptyKeyRejected pins the error path.
+func TestDatabaseRateCounterStore_IncrementWindowEmptyKeyRejected(t *testing.T) {
+	store := newTestRateCounterStore(t)
+	_, ws, err := store.IncrementWindow(context.Background(), "", time.Minute)
+	require.Error(t, err)
+	assert.True(t, ws.IsZero())
+}

@@ -933,3 +933,93 @@ func TestWebAuthnCluster_SingleNodeAndClusterAgreeOnBeginsAndSuccesses(t *testin
 	assert.Contains(t, got, passkeyLoginStoreClientCapped, "the sequence must reach the cap")
 	assert.Contains(t, got, passkeyLoginStored)
 }
+
+// --- Issue #6524: a refused begin is given back, and the begin window is store-owned ---
+
+// failingCreditPeekCounters fails only Peek of success-credit keys; every other call
+// reaches the real store, so the per-client begin Increment succeeds and the following
+// credit Peek is what fails.
+type failingCreditPeekCounters struct{ business.RateCounterStore }
+
+func (f failingCreditPeekCounters) Peek(ctx context.Context, key string, window time.Duration) (int, time.Duration, bool, error) {
+	if strings.Contains(key, "client-ok:") {
+		return 0, 0, false, errors.New("credit read failed")
+	}
+	return f.RateCounterStore.Peek(ctx, key, window)
+}
+
+// [REQUIRED TEST] Issue #6524: a begin counted and then refused for a Peek error is
+// given back, as the global-error and global-cap paths do.
+func TestWebAuthnCluster_PeekErrorGivesBeginBack(t *testing.T) {
+	f := newClusterFixture(t)
+	a, _ := setupPasskeySessionServer(t)
+	f.join(a)
+	a.SetRateCounterStore(failingCreditPeekCounters{f.counters})
+	const client = "peek-client"
+
+	res, windowID, err := a.reservePasskeyLoginBegin(client)
+	require.Error(t, err, "a Peek failure refuses the begin")
+	assert.Equal(t, passkeyLoginStored, res)
+	assert.Zero(t, windowID, "a refused begin hands no window to a ceremony")
+
+	// Recover the begin window's identity from the real store: one more begin on the
+	// same key lands in the same window and reports its start.
+	window := a.passkeyLoginBeginWindowDuration()
+	begins, windowStart, err := f.counters.IncrementWindow(context.Background(), passkeyLoginBeginKeyPrefix+"client:"+client, window)
+	require.NoError(t, err)
+	require.Equal(t, 2, begins, "the refused begin was counted before it was refused")
+	credits, _, found, err := f.counters.Peek(context.Background(),
+		passkeyLoginCreditKey(client, windowStart.UnixNano()), window)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, 1, credits, "the refused begin was given back, so begins minus credits is unchanged")
+}
+
+// [REQUIRED TEST] Issue #6524: nodes whose clocks differ by 2s in either direction
+// agree on the begin window, so a success is credited to the window its begin read.
+func TestWebAuthnCluster_SuccessCreditedAcrossClockSkewedNodes(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		offsetA, offsetB        time.Duration
+		firstBegin, secondBegin string // "a" or "b": which node opens the window
+	}{
+		{"window opened by the node whose clock is behind", -2 * time.Second, 2 * time.Second, "a", "b"},
+		{"window opened by the node whose clock is ahead", -2 * time.Second, 2 * time.Second, "b", "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClusterFixture(t)
+			a, userA := setupPasskeySessionServer(t)
+			b, userB := setupPasskeySessionServer(t)
+			f.join(a)
+			f.join(b)
+			a.SetRateCounterStore(pkgtesting.NewTestRateCounterStoreNodeView(f.counters, tc.offsetA))
+			b.SetRateCounterStore(pkgtesting.NewTestRateCounterStoreNodeView(f.counters, tc.offsetB))
+			a.passkeyLoginSessionClientCap = 1
+			b.passkeyLoginSessionClientCap = 1
+			client := loginTestClientKey(a)
+			nodes := map[string]*Server{"a": a, "b": b}
+			users := map[string]string{"a": userA, "b": userB}
+			first, second := nodes[tc.firstBegin], nodes[tc.secondBegin]
+
+			res, firstSess := beginLoginCeremony(t, first, "sk-1", client)
+			require.Equal(t, passkeyLoginStored, res)
+			require.NotZero(t, firstSess.beginWindowID)
+			// The cap is 1, so a second begin is stored only because the first is a success
+			// that credits it back (n=2, credit 1); finish it on the other node first.
+			rec := passkeyFinish(second, "sk-1", specLoginBody(t, second, users[tc.secondBegin]))
+			require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, 1, loginCreditCount(t, f, first, firstSess), "the success is credited to its begin window")
+
+			res, secondSess := beginLoginCeremony(t, second, "sk-2", client)
+			require.Equal(t, passkeyLoginStored, res, "the next begin on the other node sees the credit")
+			assert.Equal(t, firstSess.beginWindowID, secondSess.beginWindowID, "one window, one identity on both nodes")
+
+			// And the first node, whose clock is skewed the other way, agrees too.
+			rec = passkeyFinish(first, "sk-2", specLoginBody(t, first, users[tc.firstBegin]))
+			require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			res, thirdSess := beginLoginCeremony(t, first, "sk-3", client)
+			require.Equal(t, passkeyLoginStored, res, "successful logins never reach the per-client cap")
+			assert.Equal(t, firstSess.beginWindowID, thirdSess.beginWindowID)
+		})
+	}
+}
