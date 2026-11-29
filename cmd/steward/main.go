@@ -2224,6 +2224,10 @@ func connectWithApprovedRegistration(
 	transportClient.SetStewardID(reg.StewardID)
 	transportClient.SetTenantID(reg.TenantID)
 
+	// Connect starts the periodic heartbeat. Report the config fault and startup
+	// reasons first so no heartbeat that fires before sendInitialHeartbeat is healthy.
+	applyPendingRuntimeConfigFault(transportClient)
+
 	if err := transportClient.Connect(ctx); err != nil {
 		return nil, fmt.Errorf("failed to connect to controller: %w", err)
 	}
@@ -2546,6 +2550,10 @@ func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, 
 
 	transportClient.SetStewardID(id.StewardID)
 	transportClient.SetTenantID(id.TenantID)
+
+	// Connect starts the periodic heartbeat, and the DNA refresh that follows can
+	// outlast its first tick. Report the config fault and startup reasons first.
+	applyPendingRuntimeConfigFault(transportClient)
 
 	if err := transportClient.Connect(ctx); err != nil {
 		// Stop the control plane so a provider left reconnecting in the background
