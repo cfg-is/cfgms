@@ -40,17 +40,23 @@ CVE-2026-56860 until=2026-11-15
 CVE-2026-84445 until=2026-11-13
 
 # CVE-2026-119591 — modernc.org/sqlite (scanner database error, policy case 2)
-# Affected package : modernc.org/sqlite v1.62.0 (direct dependency)
-# Reason           : The CVE affects SQLite before 3.54.0. modernc.org/sqlite v1.62.0
-#                    vendors SQLite 3.54.1: lib/ has SQLITE_VERSION_NUMBER = 3054001 and
-#                    SQLITE_SOURCE_ID "2026-10-16 14:45:20 555e07ef33f6...", and the
-#                    module CHANGELOG states "SQLite stays 3.54.1". The OSV record lists
-#                    the fix commits as sqlite eff50a067c55 and 6932c59ee5c2. GitHub's
-#                    compare <commit>...version-3.54.1 on the sqlite/sqlite mirror reports
-#                    status=ahead, behind_by=0 for both: the 3.54.1 tag contains the fix.
-#                    Sonatype still maps the CVE onto modernc.org/sqlite v1.62.0. OSV
-#                    (query Go/modernc.org/sqlite 1.62.0: 0 vulns) and the Go
-#                    vulnerability database (vuln.go.dev: no entry for
-#                    modernc.org/sqlite) report it clean. Measured 2026-11-20.
-# Expiry           : 2026-12-05 — if Sonatype still flags it then, re-check.
+# Affected package : modernc.org/sqlite v1.63.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.54.0. modernc.org/sqlite v1.63.0
+#                    vendors SQLite 3.54.1, as v1.62.0 did: lib/sqlite.go has
+#                    SQLITE_VERSION_NUMBER = 3054001 and SQLITE_SOURCE_ID
+#                    "2026-10-16 14:45:20 555e07ef33f6..." in both versions (read
+#                    from the module cache 2026-11-29). The OSV record listed the fix
+#                    commits as sqlite eff50a067c55 and 6932c59ee5c2 (read 2026-11-20).
+#                    GitHub's compare <commit>...version-3.54.1 on the sqlite/sqlite
+#                    mirror reports status=ahead, behind_by=0 for both: the 3.54.1 tag
+#                    contains the fix (run again 2026-11-29).
+#                    Clean for v1.63.0, measured 2026-11-29: Trivy 0.76.1 (database
+#                    of 2026-11-29) on go.mod, the Go vulnerability database
+#                    (golang/vulndb at d8a8b1a: no report for modernc.org/sqlite) and
+#                    the GitHub advisory database (no advisory affects
+#                    modernc.org/sqlite 1.63.0).
+#                    Sonatype mapped the CVE onto v1.62.0 while OSV reported v1.62.0
+#                    clean, measured 2026-11-20; neither was queried for v1.63.0.
+# Expiry           : 2026-12-05 — not moved by the bump to v1.63.0. If Sonatype still
+#                    flags it then, re-check.
 CVE-2026-119591 until=2026-12-05
