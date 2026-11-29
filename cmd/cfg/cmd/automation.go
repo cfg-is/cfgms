@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -72,13 +73,15 @@ var automationGrantCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create an automation grant",
 	Long: `Create an automation grant: a credential that acts without a human until it
-expires or is revoked. The credential is printed once to stdout and cannot be
-read again; cfg never writes it to disk.
+is revoked or, if it has an end date, until that date. The credential is printed
+once to stdout and cannot be read again; cfg never writes it to disk.
 
-Exactly one of --expires-in and --expires-at is required. Creation needs a
-presence check.
+The end date is optional: give at most one of --expires-in and --expires-at.
+With neither, the grant has no expiry and lasts until it is revoked. Creation
+needs a presence check.
 
 Examples:
+  cfg automation grant create --name nightly-report
   cfg automation grant create --name nightly-report --expires-in 720h`,
 	Args: cobra.NoArgs,
 	RunE: runAutomationGrantCreate,
@@ -203,8 +206,7 @@ func init() {
 	gc := automationGrantCreateCmd.Flags()
 	gc.StringVar(&automationGrantName, "name", "", "Grant name (required)")
 	gc.StringVar(&automationGrantTenant, "tenant", "", "Tenant the grant belongs to (required for a root-scoped caller)")
-	gc.DurationVar(&automationGrantExpiresIn, "expires-in", 0, "Grant lifetime from now, for example 720h")
-	gc.StringVar(&automationGrantExpiresAt, "expires-at", "", "Grant expiry as an RFC 3339 time")
+	addAutomationGrantExpiryFlags(gc)
 	_ = automationGrantCreateCmd.MarkFlagRequired("name")
 	automationGrantListCmd.Flags().StringVar(&automationGrantTenant, "tenant", "", "Tenant to list (root-scoped callers)")
 
@@ -304,47 +306,95 @@ type automationGrantRecord struct {
 	ID        string     `json:"id"`
 	TenantID  string     `json:"tenant_id"`
 	Name      string     `json:"name"`
-	ExpiresAt time.Time  `json:"expires_at"`
+	ExpiresAt *time.Time `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 }
 
-func (g automationGrantRecord) status() string {
-	if g.RevokedAt != nil {
+func (g automationGrantRecord) status(now time.Time) string {
+	switch {
+	case g.RevokedAt != nil:
 		return "revoked"
+	case g.ExpiresAt != nil && !now.Before(*g.ExpiresAt):
+		return "expired"
 	}
 	return "active"
 }
 
-// automationGrantExpiry resolves --expires-in / --expires-at to one expiry time.
-func automationGrantExpiry(now time.Time) (time.Time, error) {
+func (g automationGrantRecord) expiry() string {
+	if g.ExpiresAt == nil {
+		return "no expiry"
+	}
+	return g.ExpiresAt.UTC().Format(time.RFC3339)
+}
+
+func (g automationGrantRecord) expiryClause() string {
+	if g.ExpiresAt == nil {
+		return g.expiry()
+	}
+	return "expires " + g.expiry()
+}
+
+// addAutomationGrantExpiryFlags registers --expires-in and --expires-at on fs.
+func addAutomationGrantExpiryFlags(fs *pflag.FlagSet) {
+	fs.DurationVar(&automationGrantExpiresIn, "expires-in", 0, "Optional grant lifetime from now, for example 720h; with no end date the grant lasts until revoked")
+	fs.StringVar(&automationGrantExpiresAt, "expires-at", "", "Optional grant end date as an RFC 3339 time; with no end date the grant lasts until revoked")
+}
+
+// automationFlagChanged reports whether the flag name was set on the command line.
+func automationFlagChanged(flags *pflag.FlagSet, name string) bool {
+	return flags != nil && flags.Changed(name)
+}
+
+// automationGrantExpiry resolves --expires-in / --expires-at to an expiry time;
+// nil means the grant has no expiry. A flag counts as given when it was set on
+// the command line or its variable holds a value, so an expiry flag given with a
+// zero or empty value (for example from an unset shell variable) is refused
+// rather than silently creating a grant that never expires.
+func automationGrantExpiry(flags *pflag.FlagSet, now time.Time) (*time.Time, error) {
+	inGiven := automationFlagChanged(flags, "expires-in") || automationGrantExpiresIn != 0
+	atGiven := automationFlagChanged(flags, "expires-at") || automationGrantExpiresAt != ""
 	switch {
-	case automationGrantExpiresIn != 0 && automationGrantExpiresAt != "":
-		return time.Time{}, fmt.Errorf("--expires-in and --expires-at are mutually exclusive")
-	case automationGrantExpiresIn < 0:
-		return time.Time{}, fmt.Errorf("--expires-in must be positive")
-	case automationGrantExpiresIn > 0:
-		return now.Add(automationGrantExpiresIn).UTC(), nil
-	case automationGrantExpiresAt != "":
+	case inGiven && atGiven:
+		return nil, fmt.Errorf("--expires-in and --expires-at are mutually exclusive")
+	case inGiven:
+		if automationGrantExpiresIn <= 0 {
+			return nil, fmt.Errorf("--expires-in must be positive")
+		}
+		t := now.Add(automationGrantExpiresIn).UTC()
+		return &t, nil
+	case atGiven:
 		t, err := time.Parse(time.RFC3339, automationGrantExpiresAt)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("invalid --expires-at %q: expected an RFC 3339 time", logging.SanitizeLogValue(automationGrantExpiresAt))
+			return nil, fmt.Errorf("invalid --expires-at %q: expected an RFC 3339 time", logging.SanitizeLogValue(automationGrantExpiresAt))
 		}
-		return t.UTC(), nil
+		t = t.UTC()
+		return &t, nil
 	}
-	return time.Time{}, fmt.Errorf("one of --expires-in or --expires-at is required")
+	return nil, nil
+}
+
+func automationGrantCreateBody(flags *pflag.FlagSet, now time.Time) (map[string]any, error) {
+	expiresAt, err := automationGrantExpiry(flags, now)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"name": automationGrantName}
+	if expiresAt != nil {
+		body["expires_at"] = *expiresAt
+	}
+	if automationGrantTenant != "" {
+		body["tenant_id"] = automationGrantTenant
+	}
+	return body, nil
 }
 
 func runAutomationGrantCreate(cmd *cobra.Command, _ []string) error {
 	if strings.TrimSpace(automationGrantName) == "" {
 		return fmt.Errorf("--name must not be empty")
 	}
-	expiresAt, err := automationGrantExpiry(time.Now())
+	body, err := automationGrantCreateBody(cmd.Flags(), time.Now())
 	if err != nil {
 		return err
-	}
-	body := map[string]any{"name": automationGrantName, "expires_at": expiresAt}
-	if automationGrantTenant != "" {
-		body["tenant_id"] = automationGrantTenant
 	}
 
 	client, err := getAutomationClient()
@@ -371,9 +421,9 @@ func runAutomationGrantCreate(cmd *cobra.Command, _ []string) error {
 	if created.Credential == "" {
 		return fmt.Errorf("the controller returned no credential for grant %s", logging.SanitizeLogValue(created.Grant.ID))
 	}
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Grant %s (%s) created for tenant %s, expires %s.\nThe credential below is shown once and cannot be read again; store it now.\n",
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Grant %s (%s) created for tenant %s, %s.\nThe credential below is shown once and cannot be read again; store it now.\n",
 		logging.SanitizeLogValue(created.Grant.ID), logging.SanitizeLogValue(created.Grant.Name),
-		logging.SanitizeLogValue(created.Grant.TenantID), created.Grant.ExpiresAt.UTC().Format(time.RFC3339))
+		logging.SanitizeLogValue(created.Grant.TenantID), created.Grant.expiryClause())
 	_, _ = fmt.Fprintln(cmd.OutOrStdout(), created.Credential)
 	return nil
 }
@@ -405,10 +455,11 @@ func runAutomationGrantList(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+	now := time.Now()
 	_, _ = fmt.Fprintln(w, "ID\tNAME\tTENANT\tEXPIRES\tSTATUS")
 	for _, g := range list.Grants {
 		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", escapeControl(g.ID), escapeControl(g.Name),
-			escapeControl(g.TenantID), g.ExpiresAt.UTC().Format(time.RFC3339), g.status())
+			escapeControl(g.TenantID), g.expiry(), g.status(now))
 	}
 	return w.Flush()
 }

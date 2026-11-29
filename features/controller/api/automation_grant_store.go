@@ -26,9 +26,6 @@ import (
 // next call.
 
 const (
-	// MaxGrantLifetime caps how far in the future a grant may expire.
-	MaxGrantLifetime = 90 * 24 * time.Hour
-
 	automationGrantCredentialPrefix = "cfgag_"
 	automationGrantConfigNamespace  = "automation-grants"
 	automationGrantSecretPrefix     = "automation-grant-"
@@ -65,9 +62,14 @@ type AutomationGrant struct {
 	Name      string     `json:"name"`
 	CreatedBy string     `json:"created_by"`
 	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt time.Time  `json:"expires_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	RevokedBy string     `json:"revoked_by,omitempty"`
+}
+
+// ExpiredAt reports whether the grant has an end date that is not after now.
+func (g *AutomationGrant) ExpiredAt(now time.Time) bool {
+	return g.ExpiresAt != nil && !now.Before(*g.ExpiresAt)
 }
 
 // Revoked reports whether the grant has been revoked.
@@ -93,20 +95,16 @@ func grantConfigKey(tenantID, id string) *cfgconfig.ConfigKey {
 }
 
 // Create stores a new grant and returns it with its plaintext credential, which is
-// not recoverable afterwards.
-func (s *AutomationGrantStore) Create(ctx context.Context, tenantID, name, createdBy string, expiresAt time.Time) (*AutomationGrant, string, error) {
+// not recoverable afterwards. A nil expiresAt means the grant has no end date.
+func (s *AutomationGrantStore) Create(ctx context.Context, tenantID, name, createdBy string, expiresAt *time.Time) (*AutomationGrant, string, error) {
 	now := s.now().UTC()
 	switch {
 	case strings.TrimSpace(tenantID) == "":
 		return nil, "", fmt.Errorf("%w: tenant is required", ErrInvalidGrantRequest)
 	case strings.TrimSpace(name) == "":
 		return nil, "", fmt.Errorf("%w: name is required", ErrInvalidGrantRequest)
-	case expiresAt.IsZero():
-		return nil, "", fmt.Errorf("%w: expiry is required", ErrInvalidGrantRequest)
-	case !expiresAt.After(now):
+	case expiresAt != nil && !expiresAt.After(now):
 		return nil, "", fmt.Errorf("%w: expiry is in the past", ErrInvalidGrantRequest)
-	case expiresAt.After(now.Add(MaxGrantLifetime)):
-		return nil, "", fmt.Errorf("%w: expiry exceeds the maximum lifetime of %s", ErrInvalidGrantRequest, MaxGrantLifetime)
 	}
 
 	id, err := randomToken(automationGrantIDBytes, hex.EncodeToString)
@@ -120,7 +118,11 @@ func (s *AutomationGrantStore) Create(ctx context.Context, tenantID, name, creat
 
 	grant := &AutomationGrant{
 		ID: id, TenantID: tenantID, Name: name, CreatedBy: createdBy,
-		CreatedAt: now, ExpiresAt: expiresAt.UTC(),
+		CreatedAt: now,
+	}
+	if expiresAt != nil {
+		end := expiresAt.UTC()
+		grant.ExpiresAt = &end
 	}
 
 	// Hash first: a grant without a hash can never authenticate, so a failure
@@ -262,7 +264,7 @@ func (s *AutomationGrantStore) GetByCredential(ctx context.Context, credential s
 	if grant.Revoked() {
 		return nil, GrantRejectRevoked, ErrInvalidGrantCredential
 	}
-	if !s.now().Before(grant.ExpiresAt) {
+	if grant.ExpiredAt(s.now()) {
 		return nil, GrantRejectExpired, ErrInvalidGrantCredential
 	}
 	stored, err := s.getSecret(ctx, grant.TenantID, id)

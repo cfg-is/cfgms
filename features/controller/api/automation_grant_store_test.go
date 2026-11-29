@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,7 +47,7 @@ func TestAutomationGrant_CreateGetAndCredential(t *testing.T) {
 	store, _, _ := newGrantStores(t)
 	ctx := context.Background()
 
-	grant, cred, err := store.Create(ctx, "msp-a", "deploy", "admin-1", time.Now().Add(time.Hour))
+	grant, cred, err := store.Create(ctx, "msp-a", "deploy", "admin-1", grantEnd(time.Hour))
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(cred, "cfgag_"+grant.ID+"_"))
 
@@ -66,7 +67,7 @@ func TestAutomationGrant_CreateGetAndCredential(t *testing.T) {
 func TestAutomationGrant_PlaintextNeverPersisted(t *testing.T) {
 	store, _, secretsRoot := newGrantStores(t)
 	ctx := context.Background()
-	_, cred, err := store.Create(ctx, "t1", "n", "u", time.Now().Add(time.Hour))
+	_, cred, err := store.Create(ctx, "t1", "n", "u", grantEnd(time.Hour))
 	require.NoError(t, err)
 	// base64url secrets may contain '_', so split off only the id.
 	parts := strings.SplitN(strings.TrimPrefix(cred, "cfgag_"), "_", 2)
@@ -93,19 +94,23 @@ func TestAutomationGrant_PlaintextNeverPersisted(t *testing.T) {
 	}))
 }
 
+func grantEnd(d time.Duration) *time.Time {
+	end := time.Now().Add(d)
+	return &end
+}
+
 func TestAutomationGrant_CreateValidation(t *testing.T) {
 	store, _, _ := newGrantStores(t)
 	ctx := context.Background()
-	future := time.Now().Add(time.Hour)
+	future := grantEnd(time.Hour)
 	cases := map[string]struct {
 		tenant, name string
-		exp          time.Time
+		exp          *time.Time
 	}{
 		"empty tenant": {"", "n", future},
 		"empty name":   {"t", "  ", future},
-		"zero expiry":  {"t", "n", time.Time{}},
-		"past expiry":  {"t", "n", time.Now().Add(-time.Minute)},
-		"beyond cap":   {"t", "n", time.Now().Add(MaxGrantLifetime + time.Hour)},
+		"zero expiry":  {"t", "n", &time.Time{}},
+		"past expiry":  {"t", "n", grantEnd(-time.Minute)},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -114,15 +119,105 @@ func TestAutomationGrant_CreateValidation(t *testing.T) {
 			assert.Empty(t, cred)
 		})
 	}
-	_, _, err := store.Create(ctx, "t", "n", "u", time.Now().Add(MaxGrantLifetime-time.Minute))
-	assert.NoError(t, err, "an expiry just inside the cap is accepted")
+
+	farEnd := time.Now().AddDate(10, 0, 0)
+	grant, cred, err := store.Create(ctx, "t", "n", "u", &farEnd)
+	require.NoError(t, err, "an end date far beyond 90 days is accepted")
+	require.NotNil(t, grant.ExpiresAt)
+	assert.NotSame(t, &farEnd, grant.ExpiresAt)
+	_, _, err = store.GetByCredential(ctx, cred)
+	require.NoError(t, err)
+
+	store.now = func() time.Time { return farEnd.Add(time.Second) }
+	_, reason, err := store.GetByCredential(ctx, cred)
+	assert.ErrorIs(t, err, ErrInvalidGrantCredential)
+	assert.Equal(t, GrantRejectExpired, reason)
+}
+
+func TestAutomationGrant_NoExpiryAuthenticatesAfterMoreThan90Days(t *testing.T) {
+	a, b, _ := newGrantStores(t)
+	ctx := context.Background()
+	grant, cred, err := a.Create(ctx, "t1", "n", "u", nil)
+	require.NoError(t, err)
+	assert.Nil(t, grant.ExpiresAt)
+	_, datedCred, err := a.Create(ctx, "t1", "dated", "u", grantEnd(30*24*time.Hour))
+	require.NoError(t, err)
+	_, _, err = a.GetByCredential(ctx, datedCred)
+	require.NoError(t, err, "the dated grant authenticates before the clock moves")
+
+	entry, err := a.configs.GetConfig(ctx, grantConfigKey("t1", grant.ID))
+	require.NoError(t, err)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(entry.Data, &raw))
+	assert.NotContains(t, raw, "expires_at")
+
+	for _, d := range []time.Duration{91 * 24 * time.Hour, 10 * 365 * 24 * time.Hour} {
+		later := func() time.Time { return time.Now().Add(d) }
+		a.now, b.now = later, later
+		for _, st := range []*AutomationGrantStore{a, b} {
+			dated, reason, err := st.GetByCredential(ctx, datedCred)
+			require.ErrorIs(t, err, ErrInvalidGrantCredential, "dated grant at %s", d)
+			assert.Equal(t, GrantRejectExpired, reason, d.String())
+			assert.Nil(t, dated)
+
+			got, reason, err := st.GetByCredential(ctx, cred)
+			require.NoError(t, err, d.String())
+			assert.Empty(t, reason)
+			assert.Nil(t, got.ExpiresAt)
+		}
+	}
+}
+
+func TestAutomationGrant_NoExpiryRevocationIsImmediate(t *testing.T) {
+	a, b, _ := newGrantStores(t)
+	ctx := context.Background()
+	grant, cred, err := a.Create(ctx, "t1", "n", "u", nil)
+	require.NoError(t, err)
+	_, datedCred, err := a.Create(ctx, "t1", "dated", "u", grantEnd(30*24*time.Hour))
+	require.NoError(t, err)
+	later := func() time.Time { return time.Now().Add(91 * 24 * time.Hour) }
+	a.now, b.now = later, later
+	_, reason, err := a.GetByCredential(ctx, datedCred)
+	require.ErrorIs(t, err, ErrInvalidGrantCredential)
+	require.Equal(t, GrantRejectExpired, reason)
+	_, _, err = a.GetByCredential(ctx, cred)
+	require.NoError(t, err)
+
+	_, err = b.Revoke(ctx, "t1", grant.ID, "admin")
+	require.NoError(t, err)
+	_, reason, err = a.GetByCredential(ctx, cred)
+	assert.ErrorIs(t, err, ErrInvalidGrantCredential)
+	assert.Equal(t, GrantRejectRevoked, reason)
+}
+
+func TestAutomationGrant_OldShapeRecordWithExpiryStillExpires(t *testing.T) {
+	store, _, _ := newGrantStores(t)
+	ctx := context.Background()
+	grant, cred, err := store.Create(ctx, "t1", "n", "u", grantEnd(time.Hour))
+	require.NoError(t, err)
+
+	entry, err := store.configs.GetConfig(ctx, grantConfigKey("t1", grant.ID))
+	require.NoError(t, err)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(entry.Data, &raw))
+	require.Contains(t, raw, "expires_at")
+	decoded, err := decodeGrant(entry)
+	require.NoError(t, err)
+	require.NotNil(t, decoded.ExpiresAt)
+
+	_, _, err = store.GetByCredential(ctx, cred)
+	require.NoError(t, err)
+	store.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	_, reason, err := store.GetByCredential(ctx, cred)
+	assert.ErrorIs(t, err, ErrInvalidGrantCredential)
+	assert.Equal(t, GrantRejectExpired, reason)
 }
 
 func TestAutomationGrant_GetByCredentialRefusals(t *testing.T) {
 	store, _, _ := newGrantStores(t)
 	ctx := context.Background()
 
-	grant, cred, err := store.Create(ctx, "t1", "n", "u", time.Now().Add(time.Hour))
+	grant, cred, err := store.Create(ctx, "t1", "n", "u", grantEnd(time.Hour))
 	require.NoError(t, err)
 
 	// Wrong secret on an existing id.
@@ -162,7 +257,7 @@ func TestAutomationGrant_RevokeVisibleToPeerStore(t *testing.T) {
 	a, b, _ := newGrantStores(t)
 	ctx := context.Background()
 
-	grant, cred, err := a.Create(ctx, "t1", "n", "u", time.Now().Add(time.Hour))
+	grant, cred, err := a.Create(ctx, "t1", "n", "u", grantEnd(time.Hour))
 	require.NoError(t, err)
 	_, _, err = b.GetByCredential(ctx, cred)
 	require.NoError(t, err)
@@ -186,7 +281,7 @@ func TestAutomationGrant_ListSubtree(t *testing.T) {
 	seedTenantTree(t, srv)
 	store, _, _ := newGrantStores(t)
 	ctx := context.Background()
-	exp := time.Now().Add(time.Hour)
+	exp := grantEnd(time.Hour)
 	for _, tn := range []string{"msp-a", "client-1", "msp-ab", "msp-b"} {
 		_, _, err := store.Create(ctx, tn, "g", "u", exp)
 		require.NoError(t, err)
@@ -229,7 +324,7 @@ func TestAutomationGrant_GetAndRevokeUnknown(t *testing.T) {
 func TestAutomationGrant_RevokeIsIdempotent(t *testing.T) {
 	store, _, _ := newGrantStores(t)
 	ctx := context.Background()
-	grant, _, err := store.Create(ctx, "t1", "n", "u", time.Now().Add(time.Hour))
+	grant, _, err := store.Create(ctx, "t1", "n", "u", grantEnd(time.Hour))
 	require.NoError(t, err)
 	first, err := store.Revoke(ctx, "t1", grant.ID, "admin-1")
 	require.NoError(t, err)

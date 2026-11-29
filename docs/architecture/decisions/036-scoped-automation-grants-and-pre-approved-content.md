@@ -1,12 +1,12 @@
 # ADR-036: Scoped Automation Grants and Pre-Approved Content
 
-**Status:** Accepted; amended 2026-11-10 (Amendment 1)
+**Status:** Accepted; amended 2026-11-10 (Amendment 1) and 2026-11-25 (Amendment 2)
 
 **Date:** 2026-10-23
 
 **Deciders:** Founder, Architecture
 
-**Related:** ADR-021 §8 (automation terminal at `AssuranceMachine`), ADR-021 Amendment 2 and the operator-payload signing cross-reference (#3695), ADR-025 (tenant access boundary), ADR-022 (entity graph / case workflow), Epic #5300 (web admin parity), Epic [#5421](https://github.com/cfg-is/cfgms/issues/5421), Epic [#5980](https://github.com/cfg-is/cfgms/issues/5980) (Amendment 1).
+**Related:** ADR-021 §8 (automation terminal at `AssuranceMachine`), ADR-021 Amendment 2 and the operator-payload signing cross-reference (#3695), ADR-025 (tenant access boundary), ADR-022 (entity graph / case workflow), Epic #5300 (web admin parity), Epic [#5421](https://github.com/cfg-is/cfgms/issues/5421), Epic [#5980](https://github.com/cfg-is/cfgms/issues/5980) (Amendment 1), Epic [#6521](https://github.com/cfg-is/cfgms/issues/6521) (Amendment 2).
 
 ---
 
@@ -51,7 +51,7 @@ An **automation grant** is a scoped machine principal, created once by an admin 
 - **Reach:** a grant is created at a tenant (typically the MSP tenant) and may act in that tenant's subtree.
 - **Per-run tenant lock:** each run is bound to exactly one tenant — the tenant of the triggering event (for example, the PSA ticket's client). A run can never act in a second tenant and never crosses a tenant boundary (ADR-025).
 - **Actions:** read operations and running pre-approved scripts and workflows. Nothing else. Every other action — config push, service control, terminal, and every permission with a presence requirement — stays human-only.
-- **Expiry and revocation:** a grant has an expiry and can be revoked at once. Every run is audited under the grant's identity and the triggering event.
+- **Expiry and revocation:** a grant has no forced expiry: it lasts until it is revoked, and its creator may choose an end date ([Amendment 2](#amendment-2-2026-11-25-a-grant-has-no-forced-expiry), 2026-11-25). A grant can be revoked at once. Every run is audited under the grant's identity and the triggering event.
 
 ### 4. Workflows published in the browser are signed by the publishing tap
 
@@ -127,3 +127,35 @@ The cell setting is the rarely touched control that bounds this. A phished admin
 - A second machine principal kind exists beside automation grants, and RBAC, assurance and audit treat it explicitly.
 - The publisher signing key, not the credential, is the trust root for what reaches stewards. Protecting that key is the deployment pipeline's responsibility.
 
+---
+
+## Amendment 2 (2026-11-25): A grant has no forced expiry
+
+**Status:** Accepted · **Deciders:** Founder · **Amends:** §3, "Expiry and revocation"
+
+### Context
+
+§3 gave every grant an expiry, and the controller required one of at most 90 days. All human approval for a grant happens when it is configured (§3). A forced end date stops a working automation on that date with nobody acting, unless a person renews the grant in time.
+
+### Decision
+
+1. **No forced expiry.** A grant has no end date that the product forces. It lasts until a person revokes it.
+2. **An end date is optional.** The person who creates a grant may choose an end date. There is no maximum. An end date in the past is refused.
+3. **Revocation is unchanged.** A grant can be revoked at once. The controller checks the grant on each run, so a revoked grant stops on its next call.
+
+### Unchanged
+
+- Creating a grant requires a presence tap (§3).
+- Reach, the per-run tenant lock and the permitted actions (§3).
+- Every run is audited under the grant's identity and the triggering event (§3).
+- A grant runs only pre-approved content, and an approval is bound to one content hash (§1, §2, §4).
+- The rollout credential keeps its required expiry within a fixed maximum ([Amendment 1](#amendment-1-2026-11-10-rollout-credential-for-continuous-deployment)).
+
+### Does not decide
+
+Which actions a workflow may give an agent. The "Actions" rule of §3 stands as written.
+
+### Consequences
+
+- An automation that a person set up keeps running until a person revokes its grant.
+- The credential of a grant with no end date stays usable until the grant is revoked. Revocation, the check on each run and the audit record of every run bound it; see [residual risk (h)](../../security/automation-grants.md#h-a-grant-has-no-maximum-age).

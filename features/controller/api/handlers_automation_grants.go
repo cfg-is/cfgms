@@ -27,9 +27,9 @@ const (
 // automationGrantCreateRequest is the POST body. TenantID is optional: it defaults to
 // the caller's tenant, and a root-scoped caller must supply it.
 type automationGrantCreateRequest struct {
-	Name      string    `json:"name"`
-	TenantID  string    `json:"tenant_id,omitempty"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Name      string     `json:"name"`
+	TenantID  string     `json:"tenant_id,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // automationGrantCreateResponse carries the plaintext credential, returned exactly
@@ -318,6 +318,13 @@ func (s *Server) loadAuthorizedGrant(w http.ResponseWriter, r *http.Request, pri
 	return grant, true
 }
 
+func (g *AutomationGrant) auditExpiry() string {
+	if g.ExpiresAt == nil {
+		return "none"
+	}
+	return g.ExpiresAt.UTC().Format(time.RFC3339)
+}
+
 // recordAutomationGrantAudit records one automation_grant.create or .revoke event
 // naming the grant, its tenant and expiry, and the actor. Unlike emitOperatorAudit it
 // returns the error: the caller must not change a grant without the event. The
@@ -333,7 +340,7 @@ func (s *Server) recordAutomationGrantAudit(r *http.Request, principal *Principa
 		Severity(business.AuditSeverityHigh).
 		Detail("grant_id", grant.ID).
 		Detail("tenant", grant.TenantID).
-		Detail("expires_at", grant.ExpiresAt.UTC().Format(time.RFC3339)).
+		Detail("expires_at", grant.auditExpiry()).
 		Detail("actor", principal.ID)
 	auditCtx, cancel := detachedAuditContext(r.Context())
 	defer cancel()

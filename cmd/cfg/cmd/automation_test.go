@@ -63,7 +63,18 @@ func newAutomationHarness(t *testing.T, srvURL string) *automationHarness {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
+	// The command carries the real --expires-in / --expires-at flags, bound to the
+	// package variables, so a test can mark one as given on the command line. Their
+	// Changed state is cleared afterwards along with the variables above.
 	c := &cobra.Command{}
+	addAutomationGrantExpiryFlags(c.Flags())
+	t.Cleanup(func() {
+		for _, name := range []string{"expires-in", "expires-at"} {
+			if f := c.Flags().Lookup(name); f != nil {
+				f.Changed = false
+			}
+		}
+	})
 	h := &automationHarness{cmd: c, out: &bytes.Buffer{}, err: &bytes.Buffer{}, dir: dir}
 	c.SetOut(h.out)
 	c.SetErr(h.err)
@@ -241,6 +252,63 @@ func TestAutomationGrantCreate_EmptyCredentialIsAnError(t *testing.T) {
 	assert.Contains(t, err.Error(), "no credential")
 }
 
+func newGrantEchoServer(t *testing.T, gotBody *map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*gotBody = readJSONBody(t, r)
+		grant := map[string]any{"id": "grant-3", "tenant_id": "acme", "name": "nightly"}
+		if exp, ok := (*gotBody)["expires_at"]; ok {
+			grant["expires_at"] = exp
+		}
+		writeAutomationData(w, http.StatusCreated, map[string]any{"grant": grant, "credential": "cfgms_grant_echo-credential"})
+	}))
+}
+
+func TestAutomationGrantCreate_NoExpiryFlagSendsNoExpiry(t *testing.T) {
+	var gotBody map[string]any
+	srv := newGrantEchoServer(t, &gotBody)
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationGrantName = "nightly"
+
+	require.NoError(t, runAutomationGrantCreate(h.cmd, nil))
+
+	assert.NotContains(t, gotBody, "expires_at")
+	assert.Contains(t, h.err.String(), "created for tenant acme, no expiry.")
+	assert.Equal(t, "cfgms_grant_echo-credential\n", h.out.String())
+}
+
+func TestAutomationGrantCreate_LongExpiryIsNotRefusedClientSide(t *testing.T) {
+	t.Run("expires-in", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := newGrantEchoServer(t, &gotBody)
+		defer srv.Close()
+		h := newAutomationHarness(t, srv.URL)
+		automationGrantName, automationGrantExpiresIn = "nightly", 4000*time.Hour
+
+		before := time.Now()
+		require.NoError(t, runAutomationGrantCreate(h.cmd, nil))
+
+		expires, err := time.Parse(time.RFC3339, gotBody["expires_at"].(string))
+		require.NoError(t, err)
+		assert.WithinDuration(t, before.Add(4000*time.Hour), expires, time.Minute)
+		assert.Contains(t, h.err.String(), "expires "+expires.UTC().Format(time.RFC3339)+".")
+		assert.NotContains(t, h.err.String(), "no expiry")
+	})
+	t.Run("expires-at", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := newGrantEchoServer(t, &gotBody)
+		defer srv.Close()
+		h := newAutomationHarness(t, srv.URL)
+		far := time.Now().AddDate(10, 0, 0).UTC().Truncate(time.Second)
+		automationGrantName, automationGrantExpiresAt = "nightly", far.Format(time.RFC3339)
+
+		require.NoError(t, runAutomationGrantCreate(h.cmd, nil))
+
+		assert.Equal(t, far.Format(time.RFC3339), gotBody["expires_at"])
+	})
+}
+
 func TestAutomationGrantCreate_InvalidFlagsMakeNoRequest(t *testing.T) {
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
@@ -251,7 +319,6 @@ func TestAutomationGrantCreate_InvalidFlagsMakeNoRequest(t *testing.T) {
 		setup   func()
 		wantErr string
 	}{
-		{"no expiry", func() {}, "one of --expires-in or --expires-at is required"},
 		{"both expiries", func() {
 			automationGrantExpiresIn, automationGrantExpiresAt = time.Hour, "2030-01-01T00:00:00Z"
 		}, "mutually exclusive"},
@@ -272,6 +339,46 @@ func TestAutomationGrantCreate_InvalidFlagsMakeNoRequest(t *testing.T) {
 	assert.Equal(t, 0, hits)
 }
 
+// An expiry flag typed with a zero or empty value (for example from an unset shell
+// variable) must be refused, never turned into a grant that does not expire.
+func TestAutomationGrantCreate_EmptyExpiryFlagIsRefused(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	defer srv.Close()
+
+	cases := []struct {
+		flag, value, wantErr string
+	}{
+		{"expires-in", "0", "--expires-in must be positive"},
+		{"expires-in", "0s", "--expires-in must be positive"},
+		{"expires-at", "", "expected an RFC 3339 time"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.flag+"="+tc.value, func(t *testing.T) {
+			h := newAutomationHarness(t, srv.URL)
+			automationGrantName = "nightly"
+			require.NoError(t, h.cmd.Flags().Set(tc.flag, tc.value))
+			require.True(t, h.cmd.Flags().Changed(tc.flag))
+
+			err := runAutomationGrantCreate(h.cmd, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.Empty(t, h.out.String())
+		})
+	}
+	t.Run("both given, one empty", func(t *testing.T) {
+		h := newAutomationHarness(t, srv.URL)
+		automationGrantName = "nightly"
+		require.NoError(t, h.cmd.Flags().Set("expires-in", "1h"))
+		require.NoError(t, h.cmd.Flags().Set("expires-at", ""))
+
+		err := runAutomationGrantCreate(h.cmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "mutually exclusive")
+	})
+	assert.Equal(t, 0, hits, "a refused expiry flag must make no request")
+}
+
 func TestAutomationGrantList_Table(t *testing.T) {
 	revoked := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	var gotQuery string
@@ -280,7 +387,7 @@ func TestAutomationGrantList_Table(t *testing.T) {
 		require.Equal(t, "/api/v1/automation/grants", r.URL.Path)
 		gotQuery = r.URL.RawQuery
 		writeAutomationData(w, http.StatusOK, map[string]any{"count": 2, "grants": []map[string]any{
-			{"id": "g-1", "tenant_id": "acme", "name": "nightly", "expires_at": "2031-01-01T00:00:00Z"},
+			{"id": "g-1", "tenant_id": "acme", "name": "nightly", "expires_at": time.Now().AddDate(5, 0, 0).UTC()},
 			{"id": "g-2", "tenant_id": "acme", "name": "old", "expires_at": "2031-01-01T00:00:00Z", "revoked_at": revoked},
 		}})
 	}))
@@ -296,6 +403,43 @@ func TestAutomationGrantList_Table(t *testing.T) {
 	assert.Contains(t, out, "active")
 	assert.Contains(t, out, "revoked")
 	assert.NotContains(t, out, "credential")
+}
+
+func TestAutomationGrantList_NoExpiryColumn(t *testing.T) {
+	revoked := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	future := time.Now().AddDate(5, 0, 0).UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeAutomationData(w, http.StatusOK, map[string]any{"count": 5, "grants": []map[string]any{
+			{"id": "g-open", "tenant_id": "acme", "name": "forever"},
+			{"id": "g-dated", "tenant_id": "acme", "name": "dated", "expires_at": future},
+			{"id": "g-gone", "tenant_id": "acme", "name": "gone", "revoked_at": revoked},
+			{"id": "g-past", "tenant_id": "acme", "name": "past", "expires_at": "2020-01-01T00:00:00Z"},
+			{"id": "g-past-gone", "tenant_id": "acme", "name": "past-gone", "expires_at": "2020-01-01T00:00:00Z", "revoked_at": revoked},
+		}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+
+	require.NoError(t, runAutomationGrantList(h.cmd, nil))
+
+	rows := map[string]string{}
+	for _, line := range strings.Split(h.out.String(), "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			rows[f[0]] = line
+		}
+	}
+	assert.Contains(t, rows["g-open"], "no expiry")
+	assert.Contains(t, rows["g-open"], "active")
+	assert.Contains(t, rows["g-dated"], future)
+	assert.NotContains(t, rows["g-dated"], "no expiry")
+	assert.Contains(t, rows["g-dated"], "active")
+	assert.Contains(t, rows["g-past"], "2020-01-01T00:00:00Z")
+	assert.Contains(t, rows["g-past"], "expired")
+	assert.NotContains(t, rows["g-past"], "active")
+	assert.Contains(t, rows["g-past-gone"], "revoked")
+	assert.NotContains(t, rows["g-past-gone"], "expired")
+	assert.Contains(t, rows["g-gone"], "no expiry")
+	assert.Contains(t, rows["g-gone"], "revoked")
 }
 
 func TestAutomationGrantList_EmptyAndError(t *testing.T) {

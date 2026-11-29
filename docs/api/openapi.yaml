@@ -2223,7 +2223,8 @@ paths:
       description: >-
         Creates a scoped machine principal for a tenant. Requires
         automation-grant:create at strong assurance with a presence tap. The
-        expiry is required and at most 90 days ahead. The plaintext credential
+        expiry is optional and has no maximum; a grant without one lasts until
+        it is revoked. The plaintext credential
         is returned once and cannot be read again; the response carries
         Cache-Control no-store. The create event is audited before the response;
         if it cannot be recorded the grant is removed and 503 AUDIT_UNAVAILABLE
@@ -3689,12 +3690,15 @@ components:
         name: {type: string}
         created_by: {type: string}
         created_at: {type: string, format: date-time}
-        expires_at: {type: string, format: date-time}
+        expires_at:
+          type: string
+          format: date-time
+          description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
     AutomationGrantCreateRequest:
       type: object
-      required: [name, expires_at]
+      required: [name]
       properties:
         name: {type: string}
         tenant_id:
@@ -3703,7 +3707,10 @@ components:
         expires_at:
           type: string
           format: date-time
-          description: In the future and at most 90 days ahead
+          nullable: true
+          description: >-
+            Omitted or null means the grant has no expiry. When present it
+            must be in the future; there is no maximum.
     AutomationGrantCreated:
       type: object
       properties:

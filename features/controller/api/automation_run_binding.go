@@ -606,7 +606,7 @@ func grantRefusalReason(grant *AutomationGrant, now time.Time) string {
 	switch {
 	case grant.Revoked():
 		return "grant_revoked"
-	case !now.Before(grant.ExpiresAt):
+	case grant.ExpiredAt(now):
 		return "grant_expired"
 	}
 	return ""

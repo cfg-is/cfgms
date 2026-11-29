@@ -76,7 +76,24 @@ func (f *grantRoutesFixture) call(method, path string, body any, p *Principal, p
 
 type createBody = automationGrantCreateRequest
 
-func inOneDay() time.Time { return time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second) }
+func inOneDay() *time.Time { return inDays(1) }
+
+func inDays(n int) *time.Time {
+	end := time.Now().Add(time.Duration(n) * 24 * time.Hour).UTC().Truncate(time.Second)
+	return &end
+}
+
+func decodeGrantObject(t *testing.T, body []byte, path ...string) map[string]json.RawMessage {
+	t.Helper()
+	var cur map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &cur), string(body))
+	for _, key := range path {
+		var next map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(cur[key], &next), key)
+		cur = next
+	}
+	return cur
+}
 
 func (f *grantRoutesFixture) create(p *Principal, body createBody) *httptest.ResponseRecorder {
 	return f.call(http.MethodPost, grantsPath, body, p, "automation-grant:create")
@@ -154,9 +171,7 @@ func TestAutomationGrants_CreateValidatesBody(t *testing.T) {
 	admin := grantAdmin("admin-1", runMSP)
 	cases := map[string]any{
 		"missing name":    createBody{ExpiresAt: inOneDay()},
-		"missing expiry":  createBody{Name: "deploy"},
-		"expired":         createBody{Name: "deploy", ExpiresAt: time.Now().Add(-time.Hour)},
-		"beyond the cap":  createBody{Name: "deploy", ExpiresAt: time.Now().Add(MaxGrantLifetime + 24*time.Hour)},
+		"expired":         createBody{Name: "deploy", ExpiresAt: inDays(-1)},
 		"unknown field":   map[string]any{"name": "deploy", "expires_at": inOneDay(), "permissions": []string{"*"}},
 		"bad expiry type": map[string]any{"name": "deploy", "expires_at": "tomorrow"},
 	}
@@ -168,6 +183,111 @@ func TestAutomationGrants_CreateValidatesBody(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	_, listed := f.list(admin, "")
 	assert.Len(t, listed, 1, "only the fixture grant exists")
+
+	end := inDays(400)
+	rec = f.create(admin, createBody{Name: "long-lived", ExpiresAt: end})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp struct {
+		Data automationGrantCreateResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Data.Grant.ExpiresAt)
+	assert.True(t, end.Equal(*resp.Data.Grant.ExpiresAt))
+}
+
+func TestAutomationGrants_CreateWithoutEndDate(t *testing.T) {
+	bodies := map[string]any{
+		"field absent": map[string]any{"name": "deploy"},
+		"null":         map[string]any{"name": "deploy", "expires_at": nil},
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			f := newGrantRoutesFixture(t)
+			admin := grantAdmin("admin-1", runMSP)
+
+			challenge := f.call(http.MethodPost, grantsPath, body, admin, "")
+			require.Equal(t, http.StatusUnauthorized, challenge.Code, challenge.Body.String())
+			assert.Contains(t, challenge.Header().Get("WWW-Authenticate"), `presence="required"`)
+
+			rec := f.call(http.MethodPost, grantsPath, body, admin, "automation-grant:create")
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+			grant := decodeGrantObject(t, rec.Body.Bytes(), "data", "grant")
+			assert.NotContains(t, grant, "expires_at")
+
+			listRec, listed := f.list(admin, "")
+			require.Equal(t, http.StatusOK, listRec.Code)
+			assert.Len(t, listed, 2)
+			var list struct {
+				Data struct {
+					Grants []map[string]json.RawMessage `json:"grants"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(listRec.Body.Bytes(), &list))
+			withoutEnd := 0
+			for _, g := range list.Data.Grants {
+				if _, has := g["expires_at"]; !has {
+					withoutEnd++
+				}
+			}
+			assert.Equal(t, 1, withoutEnd, "the no-end-date grant is listed without expires_at")
+		})
+	}
+}
+
+func TestAutomationGrants_NoEndDateGrantWorksPast90DaysUntilRevoked(t *testing.T) {
+	f := newGrantRoutesFixture(t)
+	admin := grantAdmin("admin-1", runMSP)
+	createGrant := func(body createBody) automationGrantCreateResponse {
+		t.Helper()
+		rec := f.create(admin, body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var resp struct {
+			Data automationGrantCreateResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp.Data
+	}
+	undated := createGrant(createBody{Name: "deploy"})
+	cred := undated.Credential
+	dated := createGrant(createBody{Name: "deploy-dated", ExpiresAt: inDays(30)})
+	datedRun := f.beginOK(t, dated.Credential, runClient1, "ticket-dated")
+
+	f.store.now = func() time.Time { return time.Now().Add(91 * 24 * time.Hour) }
+	refused := f.begin(dated.Credential, runClient1, "ticket-dated-2")
+	assert.Equal(t, http.StatusUnauthorized, refused.Code, refused.Body.String())
+	assert.Equal(t, "INVALID_AUTOMATION_GRANT", codeOf(t, refused))
+
+	// Authentication refuses the dated credential first, so drive the run wrapper
+	// directly to prove its own per-call grant re-read refuses the expired grant.
+	hitsBefore := f.hits
+	req := httptest.NewRequest(http.MethodGet, strings.Replace(probePath, "%s", datedRun, 1), nil)
+	req = mux.SetURLVars(req, map[string]string{"run_id": datedRun})
+	req = req.WithContext(context.WithValue(req.Context(), principalContextKey, automationGrantPrincipal(dated.Grant)))
+	w := httptest.NewRecorder()
+	f.srv.requireAutomationRun(http.HandlerFunc(f.probe)).ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, hitsBefore, f.hits)
+	reasons := map[any]bool{}
+	for _, e := range f.auditEntries(t, runMSP, "automation.call") {
+		reasons[e.Details["reason"]] = true
+	}
+	assert.True(t, reasons["grant_expired"], "the wrapper refused on its own grant re-read")
+
+	runID := f.beginOK(t, cred, runClient1, "ticket-1")
+	require.Equal(t, http.StatusOK, f.probeRun(cred, runID).Code)
+
+	rec := f.revoke(admin, undated.Grant.ID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, decodeGrantObject(t, rec.Body.Bytes(), "data", "grant"), "expires_at")
+	var revoked struct {
+		Data automationGrantRevokeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &revoked))
+	assert.Equal(t, 1, revoked.Data.RunsEnded)
+
+	next := f.probeRun(cred, runID)
+	assert.Equal(t, http.StatusUnauthorized, next.Code)
+	assert.Equal(t, "INVALID_AUTOMATION_GRANT", codeOf(t, next))
 }
 
 func TestAutomationGrants_RevokeNeedsNoTapButStrongAssurance_RefusesRevokedCredentialNext(t *testing.T) {
@@ -386,6 +506,17 @@ func TestAutomationGrants_AuditEventsCarryFieldsAndNoCredential(t *testing.T) {
 		assert.Equal(t, created.Grant.ExpiresAt.UTC().Format(time.RFC3339), e.Details["expires_at"])
 		assert.Equal(t, "admin-1", e.Details["actor"])
 	}
+
+	noEnd := f.create(admin, createBody{Name: "no-end", TenantID: runClient1})
+	require.Equal(t, http.StatusCreated, noEnd.Code, noEnd.Body.String())
+
+	creates := auditEntriesByAction(t, f.srv, automationGrantAuditCreate)
+	require.Len(t, creates, 2)
+	var details []any
+	for _, e := range creates {
+		details = append(details, e.Details["expires_at"])
+	}
+	assert.Contains(t, details, "none")
 
 	require.NoError(t, f.srv.auditManager.Flush(context.Background()))
 	all, err := f.srv.auditManager.QueryEntries(context.Background(), &business.AuditFilter{})

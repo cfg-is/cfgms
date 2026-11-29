@@ -11,7 +11,7 @@ Every script runs as SYSTEM on the endpoint. The question this design answers is
 | Property | Behavior |
 |---|---|
 | Principal | A machine principal with no permissions, never root scoped, never implicit admin. Credential `cfgag_<id>_<secret>`, accepted only as `Authorization: Bearer`. |
-| Creation | Presence tap, strong assurance, audited. Expiry is required and at most 90 days. The secret is shown once; only its SHA-256 is stored, in the secrets provider. |
+| Creation | Presence tap, strong assurance, audited. An end date is optional and has no maximum; without one the grant lasts until it is revoked. The secret is shown once; only its SHA-256 is stored, in the secrets provider. |
 | Revocation | Strong assurance, no tap. Takes effect on the next call, because every call re-reads the grant. Ends the grant's open runs. |
 | Reach | Only the closed route table: begin and end a run, five reads, list and start library scripts, start and read pinned workflow versions. Any other route is refused with `403`. |
 | Tenant | Each run is locked to one tenant, which must be the grant tenant or a descendant. Devices must be in exactly the run tenant. |
@@ -36,13 +36,13 @@ A trigger is not re-authorized when it fires. It runs the latest saved version o
 
 ### Grant theft
 
-An attacker who holds the credential acts as the grant until it expires or is revoked.
+An attacker who holds the credential acts as the grant until it is revoked or, if its creator chose an end date, until that date.
 
 What the attacker can do: open runs on any tenant in the grant's subtree, read steward lists and DNA of devices in the run tenant, list the scripts the run tenant can resolve, and run versions that are already pre-approved on devices of the run tenant.
 
 What bounds it:
 
-- The credential expires after at most 90 days and revocation is immediate on every node.
+- Revocation is immediate on every node. A grant ends on the end date its creator chose, if any; otherwise only revocation ends it.
 - A grant has at most 5 open runs and at most 20 begin attempts per minute, and a run lasts at most one hour.
 - The route table is closed, so the credential cannot push configuration, control services, open a terminal or approve anything. An approval, a library mode change, a grant change and a publication need a human session.
 - Content runs only as a pinned version that was evaluated, with params limited to declared literals. The target count is bounded by the tenant's target limit.
@@ -53,7 +53,7 @@ Response: revoke the grant (`DELETE /api/v1/automation/grants/{id}`), which also
 
 ### Phished admin
 
-An admin account that is taken over for a short time can do what the admin can do with a presence tap. For this design that is: create a grant, approve a script or workflow version, change a library's approval mode and publish a workflow version.
+An admin account that is taken over for a short time can do what the admin can do with a presence tap. For this design that is: create a grant, approve a script or workflow version, change a library's approval mode and publish a workflow version. A grant created during the takeover lasts until it is revoked, or until its end date if the attacker set one.
 
 What bounds it:
 
@@ -107,13 +107,17 @@ In a restricted (grant-started) workflow run, the run guard (run open, grant nei
 
 A run resolves scripts and workflows through the run tenant, then each ancestor up to and including the grant tenant, and never above it. A grant at an MSP tenant can therefore run content owned by the MSP tenant and by every tenant between it and the run tenant, under each owner's mode and records. In `signed` mode the signature must verify under the owner tenant's effective trusted keys and, when the run tenant has trusted keys of its own, under the run tenant's effective keys. A version with no signature, or an owner with no trusted keys, falls back to `approve`, and a signature that is present and does not verify is denied.
 
+### (h) A grant has no maximum age
+
+A grant with no end date works until someone revokes it, so a credential that leaked and was never noticed stays usable. The controller re-reads the grant on every call, so a revocation is seen on the next call. The limits on runs, the closed route table, pre-approved content only and the audit record of every run under the grant's identity bound what a holder can do meanwhile. Give a grant an end date when its use is time-limited. The grant list (`GET /api/v1/automation/grants`, `cfg automation grant list`) lists each grant with its tenant and end date, and the audit records filed under a grant id show whether the grant is still in use. Revoke a grant that is no longer needed.
+
 ## What to monitor in audit
 
 Records of automation calls are filed under the run tenant with the grant id, run id and event reference. Alert on these:
 
 | Event | What to look for |
 |---|---|
-| `automation_grant.create`, `automation_grant.revoke` | A grant you did not expect, a long expiry, a grant at a broad tenant. |
+| `automation_grant.create`, `automation_grant.revoke` | A grant you did not expect, a grant with no end date where one was expected, a grant at a broad tenant. The `expires_at` detail is the end date or `none`. |
 | `content_library.mode_change` | Any change to `comment` or `approve`, especially for a client tenant's library. |
 | `content_approval.approve`, `content_approval.revoke` | Approvals outside the normal change window, and the actor. |
 | `workflow.publish` | A publication of a workflow that opts in to automation. |

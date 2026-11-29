@@ -5,7 +5,6 @@ import {
   createAutomationGrant,
   expiryFromDate,
   grantStatus,
-  latestExpiryDate,
   parseAutomationGrant,
   parseAutomationGrantCreateResult,
   parseAutomationGrantList,
@@ -43,6 +42,15 @@ function grant(over: Partial<AutomationGrant> = {}): AutomationGrant {
 }
 
 describe('parsers', () => {
+  it('parses expires_at: absent, undefined and null are no expiry; strings kept; other types unreadable', () => {
+    expect(parseAutomationGrant({ id: 'g' })?.expires_at).toBeNull()
+    expect(parseAutomationGrant({ id: 'g', expires_at: undefined })?.expires_at).toBeNull()
+    expect(parseAutomationGrant({ id: 'g', expires_at: null })?.expires_at).toBeNull()
+    expect(parseAutomationGrant({ id: 'g', expires_at: '2027-01-01T00:00:00Z' })?.expires_at).toBe('2027-01-01T00:00:00Z')
+    expect(parseAutomationGrant({ id: 'g', expires_at: '' })?.expires_at).toBe('')
+    expect(parseAutomationGrant({ id: 'g', expires_at: 5 })?.expires_at).toBe('')
+  })
+
   it('rejects entries without an id and coerces bad fields', () => {
     expect(parseAutomationGrant(null)).toBeNull()
     expect(parseAutomationGrant({ name: 'x' })).toBeNull()
@@ -84,6 +92,13 @@ describe('grantStatus', () => {
     expect(grantStatus(grant({ revoked_at: '2026-10-02T00:00:00Z' }), now)).toBe('revoked')
   })
 
+  it('a grant with no expiry is active whatever the time, and revoked still wins', () => {
+    const tenYears = now + 10 * 365 * 86_400_000
+    expect(grantStatus(grant({ expires_at: null }), now)).toBe('active')
+    expect(grantStatus(grant({ expires_at: null }), tenYears)).toBe('active')
+    expect(grantStatus(grant({ expires_at: null, revoked_at: '2026-10-02T00:00:00Z' }), tenYears)).toBe('revoked')
+  })
+
   it('revocation wins over expiry and an unreadable expiry is not active', () => {
     expect(grantStatus(grant({ revoked_at: 'x', expires_at: '2026-01-01T00:00:00Z' }), now)).toBe('revoked')
     expect(grantStatus(grant({ expires_at: '' }), now)).toBe('expired')
@@ -97,10 +112,6 @@ describe('expiry helpers', () => {
     expect(expiryFromDate('12/31/2026')).toBe('')
     expect(expiryFromDate('2026-13-45')).toBe('')
   })
-
-  it('latestExpiryDate is the controller cap (90 days) from now', () => {
-    expect(latestExpiryDate(Date.parse('2026-01-01T12:00:00Z'))).toBe('2026-04-01')
-  })
 })
 
 describe('createAutomationGrant / revokeAutomationGrant', () => {
@@ -113,6 +124,14 @@ describe('createAutomationGrant / revokeAutomationGrant', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ name: 'n', expires_at: '2026-12-01T00:00:00.000Z' })
   })
 
+  it('createAutomationGrant with a null expiry posts no expires_at key', async () => {
+    fetchMock.mockResolvedValueOnce(json(201, { data: { grant: { id: 'g' }, credential: 'CRED' } }))
+    await createAutomationGrant({ name: 'n', tenantId: '', expiresAt: null })
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>
+    expect(body).toEqual({ name: 'n' })
+    expect('expires_at' in body).toBe(false)
+  })
+
   it('createAutomationGrant sends a named tenant', async () => {
     fetchMock.mockResolvedValueOnce(json(201, { data: { grant: { id: 'g' }, credential: 'CRED' } }))
     await createAutomationGrant({ name: 'n', tenantId: 'msp-a', expiresAt: '2026-12-01T00:00:00.000Z' })
@@ -123,8 +142,8 @@ describe('createAutomationGrant / revokeAutomationGrant', () => {
     const input = { name: 'n', tenantId: '', expiresAt: 'x' }
     fetchMock.mockResolvedValueOnce(json(400, { error: 'bad expiry' }))
     await expect(createAutomationGrant(input)).rejects.toThrow('bad expiry')
-    fetchMock.mockResolvedValueOnce(json(400, { error: { message: 'expiry exceeds the maximum lifetime' } }))
-    await expect(createAutomationGrant(input)).rejects.toThrow('expiry exceeds the maximum lifetime')
+    fetchMock.mockResolvedValueOnce(json(400, { error: { message: 'expiry must be in the future' } }))
+    await expect(createAutomationGrant(input)).rejects.toThrow('expiry must be in the future')
     fetchMock.mockResolvedValueOnce(new Response('', { status: 500 }))
     await expect(createAutomationGrant(input)).rejects.toThrow('Create failed — 500')
   })

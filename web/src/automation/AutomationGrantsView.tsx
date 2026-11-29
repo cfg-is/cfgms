@@ -25,8 +25,6 @@ import {
   createAutomationGrant,
   expiryFromDate,
   grantStatus,
-  latestExpiryDate,
-  maxGrantLifetimeDays,
   revokeAutomationGrant,
   useAutomationGrantList,
   type AutomationGrant,
@@ -98,6 +96,7 @@ function CreateForm({ onCreated }: { onCreated: (credential: string) => void }) 
   const [expiry, setExpiry] = useState('')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const expiryRef = useRef<HTMLInputElement>(null)
   const tenantValue = tenant ?? callerTenant
 
   async function handleSubmit(e: React.FormEvent) {
@@ -106,10 +105,18 @@ function CreateForm({ onCreated }: { onCreated: (credential: string) => void }) 
       setError('Name is required')
       return
     }
-    const expiresAt = expiryFromDate(expiry)
-    if (expiresAt === '') {
-      setError('Expiry date is required')
+    // A date input reports value '' for a half-typed date; only badInput tells it apart from empty.
+    if (expiryRef.current?.validity.badInput === true) {
+      setError('Expiry date is not valid')
       return
+    }
+    let expiresAt: string | null = null
+    if (expiry !== '') {
+      expiresAt = expiryFromDate(expiry)
+      if (expiresAt === '') {
+        setError('Expiry date is not valid')
+        return
+      }
     }
     setError(null)
     setPending(true)
@@ -158,18 +165,18 @@ function CreateForm({ onCreated }: { onCreated: (credential: string) => void }) 
         />
       </div>
       <div className="wf-field">
-        <label htmlFor="grant-expiry">Expires (00:00 UTC on this date)</label>
+        <label htmlFor="grant-expiry">Expires (optional, 00:00 UTC on this date)</label>
         <input
           id="grant-expiry"
+          ref={expiryRef}
           type="date"
           className="wf-input"
           value={expiry}
-          max={latestExpiryDate()}
           onChange={(e) => setExpiry(e.target.value)}
           data-testid="grant-expiry"
         />
-        <span data-testid="grant-expiry-cap">
-          The controller allows at most {maxGrantLifetimeDays} days from now.
+        <span data-testid="grant-expiry-hint">
+          Leave empty for no expiry. The grant then lasts until it is revoked.
         </span>
       </div>
       {error !== null && (
@@ -209,7 +216,7 @@ function GrantRow({
         <td data-testid="grant-name-cell">{grant.name || '—'}</td>
         <td className="mono2" data-testid="grant-tenant-cell">{grant.tenant_id || '—'}</td>
         <td className="mono2" data-testid="grant-created">{grant.created_at || '—'}</td>
-        <td className="mono2" data-testid="grant-expires">{grant.expires_at || '—'}</td>
+        <td className="mono2" data-testid="grant-expires">{grant.expires_at === null ? 'No expiry' : grant.expires_at || '—'}</td>
         <td data-testid="grant-status">{status}</td>
         <td>
           {status !== 'revoked' && !confirming && (

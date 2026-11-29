@@ -107,6 +107,20 @@ describe('AutomationGrantsView list', () => {
     expect(document.body.textContent).not.toContain(CREDENTIAL)
   })
 
+  it('shows No expiry and active for a grant without expires_at, with Revoke; dated grants show the date', async () => {
+    const dated = future()
+    const noExpiry = makeGrant({ id: 'grant-none' })
+    delete (noExpiry as Record<string, unknown>).expires_at
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { data: { grants: [noExpiry, makeGrant({ id: 'grant-dated', expires_at: dated })], count: 2 } }),
+    )
+    renderView()
+    await screen.findAllByTestId('grant-row')
+    expect(screen.getAllByTestId('grant-expires').map((n) => n.textContent)).toEqual(['No expiry', dated])
+    expect(screen.getAllByTestId('grant-status').map((n) => n.textContent)).toEqual(['active', 'active'])
+    expect(screen.getByTestId('grant-revoke-btn-grant-none')).toBeInTheDocument()
+  })
+
   it('renders markup in wire values as text only', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(200, { data: { grants: [makeGrant({ name: '<img src=x onerror=alert(1)>' })], count: 1 } }),
@@ -128,11 +142,63 @@ describe('AutomationGrantsView list', () => {
 })
 
 describe('AutomationGrantsView create', () => {
-  it('shows the controller expiry cap on the form', async () => {
+  it('shows the no-expiry hint, an optional label and a date input without max', async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { data: { grants: [], count: 0 } }))
     renderView()
-    expect(await screen.findByTestId('grant-expiry-cap')).toHaveTextContent('90 days')
-    expect(screen.getByTestId('grant-expiry')).toHaveAttribute('max')
+    expect(await screen.findByTestId('grant-expiry-hint')).toHaveTextContent(
+      'Leave empty for no expiry. The grant then lasts until it is revoked.',
+    )
+    expect(screen.getByText('Expires (optional, 00:00 UTC on this date)')).toBeInTheDocument()
+    expect(screen.getByTestId('grant-expiry')).not.toHaveAttribute('max')
+    expect(screen.queryByTestId('grant-expiry-cap')).toBeNull()
+    expect(document.body.textContent).not.toMatch(/90 days|at most/)
+  })
+
+  it('an empty date creates a grant with no expiry and shows the credential', async () => {
+    fetchMock.mockImplementation((_url, init) =>
+      Promise.resolve(
+        init?.method === 'POST' ? jsonResponse(201, created()) : jsonResponse(200, { data: { grants: [] } }),
+      ),
+    )
+    renderView()
+    await createGrant('nightly-patching', '')
+    expect(await screen.findByTestId('grant-credential-value')).toHaveProperty('value', CREDENTIAL)
+    const body = JSON.parse(String(callsTo('POST')[0]?.[1]?.body)) as Record<string, unknown>
+    expect(body).toEqual({ name: 'nightly-patching' })
+    expect('expires_at' in body).toBe(false)
+    expect(screen.queryByTestId('grant-create-error')).toBeNull()
+  })
+
+  it('a half-typed date the browser reports as bad input is refused and creates nothing', async () => {
+    fetchMock.mockImplementation((_url, init) =>
+      Promise.resolve(
+        init?.method === 'POST' ? jsonResponse(201, created()) : jsonResponse(200, { data: { grants: [] } }),
+      ),
+    )
+    renderView()
+    const input = await screen.findByTestId('grant-expiry')
+    // jsdom never sets badInput for a date input; this stands in for the browser's own state.
+    Object.defineProperty(input, 'validity', { configurable: true, value: { badInput: true } })
+    await createGrant('nightly-patching', '')
+    expect(await screen.findByTestId('grant-create-error')).toHaveTextContent('Expiry date is not valid')
+    expect(callsTo('POST')).toHaveLength(0)
+    expect(screen.queryByTestId('grant-credential-panel')).toBeNull()
+  })
+
+  it('accepts and sends an end date more than 90 days ahead', async () => {
+    fetchMock.mockImplementation((_url, init) =>
+      Promise.resolve(
+        init?.method === 'POST' ? jsonResponse(201, created()) : jsonResponse(200, { data: { grants: [] } }),
+      ),
+    )
+    renderView()
+    const date = new Date(Date.now() + 2 * 365 * 86_400_000).toISOString().slice(0, 10)
+    await createGrant('nightly-patching', date)
+    await screen.findByTestId('grant-credential-value')
+    expect(JSON.parse(String(callsTo('POST')[0]?.[1]?.body))).toEqual({
+      name: 'nightly-patching',
+      expires_at: `${date}T00:00:00.000Z`,
+    })
   })
 
   it('create shows the credential once and clears it from the DOM and state on close', async () => {
@@ -188,25 +254,21 @@ describe('AutomationGrantsView create', () => {
     fetchMock.mockImplementation((_url, init) =>
       Promise.resolve(
         init?.method === 'POST'
-          ? jsonResponse(400, { error: { message: 'expiry exceeds the maximum lifetime of 2160h0m0s' } })
+          ? jsonResponse(400, { error: { message: 'expiry must be in the future' } })
           : jsonResponse(200, { data: { grants: [] } }),
       ),
     )
     renderView()
     await createGrant()
-    expect(await screen.findByTestId('grant-create-error')).toHaveTextContent(/exceeds the maximum lifetime/)
+    expect(await screen.findByTestId('grant-create-error')).toHaveTextContent(/must be in the future/)
     expect(screen.queryByTestId('grant-credential-panel')).toBeNull()
   })
 
-  it('requires a name and an expiry date before sending', async () => {
+  it('requires a name before sending', async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { data: { grants: [] } }))
     renderView()
     await createGrant('  ')
     expect(await screen.findByTestId('grant-create-error')).toHaveTextContent(/name is required/i)
-    fireEvent.change(screen.getByTestId('grant-name'), { target: { value: 'g' } })
-    fireEvent.change(screen.getByTestId('grant-expiry'), { target: { value: '' } })
-    fireEvent.click(screen.getByTestId('grant-create-btn'))
-    expect(await screen.findByText(/expiry date is required/i)).toBeInTheDocument()
     expect(callsTo('POST')).toHaveLength(0)
   })
 
