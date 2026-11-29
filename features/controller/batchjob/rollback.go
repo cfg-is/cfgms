@@ -4,11 +4,8 @@ package batchjob
 
 import (
 	"context"
-	"errors"
 	"time"
 
-	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
-	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -117,49 +114,10 @@ func (e *RollingBatchExecutor) setRollbackJobStatus(ctx context.Context, job *bu
 // in a previously-completed step and waits for callbacks.
 // Returns the IDs of stewards that failed or timed out.
 func (e *RollingBatchExecutor) dispatchRollbackBatch(ctx context.Context, stewardIDs []string, params map[string]interface{}) ([]string, error) {
-	ch := make(chan stewardDispatchResult, len(stewardIDs))
-
-	for _, id := range stewardIDs {
-		id := id
-		_, publishErr := e.publisher.PublishCommandWithCallback(
-			ctx, id,
-			controlplaneTypes.CommandSyncConfig, params,
-			rollbackTimeout,
-			func(event *controlplaneTypes.Event) {
-				success := event.Type == controlplaneTypes.EventCommandCompleted
-				ch <- stewardDispatchResult{stewardID: id, success: success}
-			},
-			func() {
-				e.logger.Warn("Rollback dispatch timed out for steward",
-					"steward_id", logging.SanitizeLogValue(id))
-				ch <- stewardDispatchResult{stewardID: id, success: false}
-			},
-		)
-		if errors.Is(publishErr, controlplaneInterfaces.ErrStewardLockedDown) {
-			// A refusal, not a failure: nothing was sent, so the step neither
-			// fails nor triggers a rollback for this steward (Issue #5665).
-			e.logger.Warn("refused: locked down; steward skipped",
-				"steward_id", logging.SanitizeLogValue(id))
-			ch <- stewardDispatchResult{stewardID: id, success: true, refused: true}
-			continue
-		}
-		if publishErr != nil {
-			e.logger.Error("Failed to dispatch rollback to steward",
-				"steward_id", logging.SanitizeLogValue(id), "error", publishErr)
-			ch <- stewardDispatchResult{stewardID: id, success: false}
-		}
-	}
-
-	var failedIDs []string
-	for range stewardIDs {
-		select {
-		case r := <-ch:
-			if !r.success {
-				failedIDs = append(failedIDs, r.stewardID)
-			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return failedIDs, nil
+	return e.dispatchSyncConfig(ctx, stewardIDs, syncDispatch{
+		params:     params,
+		timeout:    rollbackTimeout,
+		timedOut:   "Rollback dispatch timed out for steward",
+		sendFailed: "Failed to dispatch rollback to steward",
+	})
 }

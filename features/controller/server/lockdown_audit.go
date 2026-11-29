@@ -47,10 +47,17 @@ func (o *lockdownAuditObserver) tenantOf(ctx context.Context, stewardID string) 
 	return lockdownAuditFallbackTenant
 }
 
+func refusalLogMessage(reason string) string {
+	if reason == controlplaneInterfaces.RefusalReasonLookupFailed {
+		return "Command refused: steward lockdown status unavailable"
+	}
+	return "Command refused: steward is locked down"
+}
+
 // CommandRefused implements controlplaneInterfaces.LockdownObserver.
 func (o *lockdownAuditObserver) CommandRefused(ctx context.Context, stewardID string, cmdType controlplaneTypes.CommandType, reason string) {
 	cmd := logging.SanitizeLogValue(string(cmdType))
-	o.logger.Warn("Command refused: steward is locked down",
+	o.logger.Warn(refusalLogMessage(reason),
 		"steward_id", logging.SanitizeLogValue(stewardID),
 		"command_type", cmd,
 		"reason", logging.SanitizeLogValue(reason))

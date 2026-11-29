@@ -495,15 +495,31 @@ func (d *Dispatcher) OperatorOriginForRelay(ctx context.Context, deviceID, execu
 	return commands.NewOperatorOrigin(ctx, entry.operatorPrincipal)
 }
 
-// isLockedDown reports whether the steward is locked down. A lookup failure
-// counts as locked (fail closed). With no predicate configured it is false and
-// the control-plane gate decides alone.
-func (d *Dispatcher) isLockedDown(ctx context.Context, deviceID string) bool {
+// statusUnavailableReason is the failure reason of a steward action whose
+// steward's lockdown status could not be established.
+const statusUnavailableReason = "steward lockdown status unavailable"
+
+// isLockedDown reports whether the steward is locked down. A non-nil err means
+// the status could not be established and the caller must send nothing. With no
+// predicate configured it is (false, nil) and the control-plane gate decides alone.
+func (d *Dispatcher) isLockedDown(ctx context.Context, deviceID string) (locked bool, err error) {
 	if d.lockdown == nil {
-		return false
+		return false, nil
 	}
-	locked, err := d.lockdown.IsLockedDown(ctx, deviceID)
-	return locked || err != nil
+	locked, err = d.lockdown.IsLockedDown(ctx, deviceID)
+	if err != nil {
+		return false, err
+	}
+	return locked, nil
+}
+
+// logStatusUnavailable records that an execution was not sent because the
+// steward's lockdown status could not be established.
+func (d *Dispatcher) logStatusUnavailable(deviceID string, exec *script.QueuedExecution, err error) {
+	d.logger.Warn("Execution not sent: lockdown status unavailable",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+		"error", logging.SanitizeLogValue(err.Error()))
 }
 
 // mayReachLockedSteward reports whether a command of cmdType, sent on ctx, may be
@@ -569,19 +585,31 @@ func (d *Dispatcher) servesDevice(deviceID string) bool {
 }
 
 // refusesLockedDown reports whether the lockdown gate refuses a command of
-// cmdType, sent on ctx, to deviceID: the steward is locked down (or the lookup
-// failed) and the command may not reach a locked steward.
-func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmdType controlplaneTypes.CommandType) bool {
-	return d.isLockedDown(ctx, deviceID) && !d.mayReachLockedSteward(ctx, cmdType)
+// cmdType, sent on ctx, to deviceID: the steward is locked down and the command
+// may not reach a locked steward. A non-nil err means the lockdown status could
+// not be established and nothing may be sent.
+func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmdType controlplaneTypes.CommandType) (refused bool, err error) {
+	locked, err := d.isLockedDown(ctx, deviceID)
+	if err != nil {
+		return false, err
+	}
+	return locked && !d.mayReachLockedSteward(ctx, cmdType), nil
 }
 
 // applyScriptLockdown applies the lockdown gate to an execute_script dispatch
 // before its payload is prepared. For an unlocked steward exec is returned
 // unchanged. For a locked steward an operator-origin execution is returned as a
 // copy that mints no credential and carries no controller-resolved environment;
-// anything else is refused and ok is false.
+// anything else is refused and ok is false. When the lockdown status cannot be
+// established nothing is prepared or sent, the device slot is freed, ok is false
+// and the dispatched entry is left for background maintenance to re-queue.
 func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
-	if !d.isLockedDown(ctx, deviceID) {
+	locked, err := d.isLockedDown(ctx, deviceID)
+	if err != nil {
+		d.skipScriptStatusUnavailable(deviceID, exec, err)
+		return nil, false
+	}
+	if !locked {
 		return exec, true
 	}
 	if !d.mayReachLockedSteward(ctx, controlplaneTypes.CommandExecuteScript) {
@@ -594,12 +622,25 @@ func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, e
 	return &stripped, true
 }
 
+// skipScriptStatusUnavailable frees the device slot of an execute_script that was
+// not sent because the steward's lockdown status could not be established. The
+// dispatched entry is left for background maintenance to re-queue.
+func (d *Dispatcher) skipScriptStatusUnavailable(deviceID string, exec *script.QueuedExecution, err error) {
+	d.logStatusUnavailable(deviceID, exec, err)
+	d.releaseDevice(deviceID)
+}
+
 // abortScriptSend handles a failed execute_script send. A lockdown refusal ends
-// the execution as refused; any other failure frees the device slot and leaves
-// the dispatched entry for background maintenance to re-queue.
+// the execution as refused; an unavailable lockdown status and any other failure
+// free the device slot and leave the dispatched entry for background maintenance
+// to re-queue.
 func (d *Dispatcher) abortScriptSend(ctx context.Context, deviceID string, exec *script.QueuedExecution, err error) {
 	if errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) {
 		d.refuseLockedDown(ctx, deviceID, exec)
+		return
+	}
+	if errors.Is(err, controlplaneInterfaces.ErrStewardStatusUnavailable) {
+		d.skipScriptStatusUnavailable(deviceID, exec, err)
 		return
 	}
 	d.logger.Error("Failed to send execute_script command",
@@ -1435,29 +1476,55 @@ func (d *Dispatcher) dispatchStewardAction(ctx context.Context, deviceID string,
 		return
 	}
 
-	if d.refuseStewardAction(ctx, deviceID, exec) {
+	if d.refuseStewardAction(ctx, deviceID, exec, tracked) {
 		return
 	}
 
 	if err := d.sendStewardAction(ctx, deviceID, exec); err != nil {
-		if errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) {
-			d.refuseLockedDown(ctx, deviceID, exec)
-			return
-		}
-		d.failStewardAction(ctx, deviceID, exec, tracked, "failed to send steward_action command")
-		d.logger.Error("Failed to send steward_action command",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		d.releaseDevice(deviceID)
+		d.abortStewardActionSend(ctx, deviceID, exec, tracked, err)
 	}
 }
 
+// abortStewardActionSend ends a steward action whose send failed. A lockdown
+// refusal ends it as refused; an unavailable lockdown status and any other
+// failure end it as failed.
+func (d *Dispatcher) abortStewardActionSend(ctx context.Context, deviceID string, exec *script.QueuedExecution, tracked bool, err error) {
+	if errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) {
+		d.refuseLockedDown(ctx, deviceID, exec)
+		return
+	}
+	if errors.Is(err, controlplaneInterfaces.ErrStewardStatusUnavailable) {
+		d.failStewardActionStatusUnavailable(ctx, deviceID, exec, tracked, err)
+		return
+	}
+	d.failStewardAction(ctx, deviceID, exec, tracked, "failed to send steward_action command")
+	d.logger.Error("Failed to send steward_action command",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	d.releaseDevice(deviceID)
+}
+
+// failStewardActionStatusUnavailable ends a steward action that was not sent
+// because the steward's lockdown status could not be established: the job
+// records result "failed" and the device slot is freed.
+func (d *Dispatcher) failStewardActionStatusUnavailable(ctx context.Context, deviceID string, exec *script.QueuedExecution, tracked bool, err error) {
+	d.logStatusUnavailable(deviceID, exec, err)
+	d.failStewardAction(ctx, deviceID, exec, tracked, statusUnavailableReason)
+	d.releaseDevice(deviceID)
+}
+
 // refuseStewardAction applies the gates that end a steward action before it is
-// signed or sent, and reports whether one did: the lockdown gate, then the
+// signed or sent, and reports whether one did: the lockdown gate (a refusal for a
+// locked steward, a failure when its status cannot be established), then the
 // check that the target's connection handles steward actions at all.
-func (d *Dispatcher) refuseStewardAction(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
-	if d.refusesLockedDown(ctx, deviceID, controlplaneTypes.CommandStewardAction) {
+func (d *Dispatcher) refuseStewardAction(ctx context.Context, deviceID string, exec *script.QueuedExecution, tracked bool) bool {
+	refused, err := d.refusesLockedDown(ctx, deviceID, controlplaneTypes.CommandStewardAction)
+	if err != nil {
+		d.failStewardActionStatusUnavailable(ctx, deviceID, exec, tracked, err)
+		return true
+	}
+	if refused {
 		d.refuseLockedDown(ctx, deviceID, exec)
 		return true
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/audit"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -84,6 +85,26 @@ func TestLockdownAuditObserver_CommandRefusedWritesEventInStewardTenant(t *testi
 	assert.Equal(t, "steward-known", warn["steward_id"])
 	_, failed := f.logger.FindWarn("Failed to record command refusal audit event")
 	assert.False(t, failed)
+}
+
+// A refusal for an unreadable lockdown status is logged as status unavailable,
+// never as a lockdown; the audit event is unchanged.
+func TestLockdownAuditObserver_LookupFailedLogsStatusUnavailable(t *testing.T) {
+	f := newLockdownAuditFixture(t)
+
+	f.obs.CommandRefused(context.Background(), "steward-known", controlplaneTypes.CommandSyncConfig, controlplaneInterfaces.RefusalReasonLookupFailed)
+
+	warn, ok := f.logger.FindWarn("Command refused: steward lockdown status unavailable")
+	require.True(t, ok)
+	assert.Equal(t, "steward-known", warn["steward_id"])
+	assert.Equal(t, "lookup_failed", warn["reason"])
+	_, lockedDown := f.logger.FindWarn("Command refused: steward is locked down")
+	assert.False(t, lockedDown)
+
+	entries := f.entries(t, auditActionCommandRefusedLockedDown)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "lookup_failed", entries[0].Details["reason"])
+	assert.Equal(t, business.AuditSeverityHigh, entries[0].Severity)
 }
 
 func TestLockdownAuditObserver_OperatorCommandAllowedWritesHumanEvent(t *testing.T) {

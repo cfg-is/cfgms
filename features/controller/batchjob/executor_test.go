@@ -34,6 +34,8 @@ type executorTestCP struct {
 	sentByID     map[string]*controlplaneTypes.SignedCommand
 	eventHandler cpinterfaces.EventHandler
 	refuse       map[string]error // steward ID -> error SendCommand returns (e.g. the lockdown refusal)
+	// refuseRollback is like refuse but applies only to commands carrying a config_ref param.
+	refuseRollback map[string]error
 }
 
 func newExecutorTestCP() *executorTestCP {
@@ -71,6 +73,12 @@ func (p *executorTestCP) SendCommand(_ context.Context, cmd *controlplaneTypes.S
 	if err := p.refuse[cmd.Command.StewardID]; err != nil {
 		p.mu.Unlock()
 		return err
+	}
+	if _, isRollback := cmd.Command.Params["config_ref"]; isRollback {
+		if err := p.refuseRollback[cmd.Command.StewardID]; err != nil {
+			p.mu.Unlock()
+			return err
+		}
 	}
 	p.sent = append(p.sent, cmd)
 	p.sentByID[cmd.Command.ID] = cmd
@@ -906,4 +914,60 @@ func TestRollingBatchExecutor_LockedDownStewardIsSkippedNotFailed(t *testing.T) 
 	assert.Equal(t, business.BatchStepStatusCompleted, got.Steps[0].Status)
 	assert.Empty(t, got.Steps[0].FailedIDs, "a refusal is not a failure")
 	assert.Equal(t, []string{"s-0", "s-2"}, f.cp.sentStewards())
+}
+
+// A steward whose lockdown status cannot be read is a failed steward, not a
+// skipped one: the step fails, nothing is sent to it, and the job follows the
+// failure policy (paused when no baseline is set).
+func TestRollingBatchExecutor_StatusUnavailableStewardFailsStep(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-unavailable", "s-2")
+	defer f.cleanup()
+	f.cp.refuse = map[string]error{"s-unavailable": cpinterfaces.ErrStewardStatusUnavailable}
+
+	job := newPendingJob("job-unavailable", 10)
+	job.Targets = f.ids
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+
+	got, err := f.store.GetBatchJob(f.ctx, "job-unavailable")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	require.Len(t, got.Steps, 1)
+	assert.Equal(t, business.BatchStepStatusFailed, got.Steps[0].Status)
+	assert.Equal(t, []string{"s-unavailable"}, got.Steps[0].FailedIDs)
+	assert.Equal(t, []string{"s-0", "s-2"}, f.cp.sentStewards())
+}
+
+// A rollback dispatch to a steward whose lockdown status cannot be read counts
+// as a failed rollback steward and the job ends failed, not rolled_back.
+func TestRollingBatchExecutor_RollbackStatusUnavailableTransitionsJobFailed(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2", "s-3")
+	defer f.cleanup()
+	f.cp.refuseRollback = map[string]error{"s-0": cpinterfaces.ErrStewardStatusUnavailable}
+
+	job := newPendingJob("job-rollback-unavailable", 2)
+	job.Targets = f.ids
+	job.Config.PreviousConfigRef = "v1"
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+	d := newCompletionDriver(t, f.cp, f.publisher, func(stewardID string) bool {
+		return stewardID == "s-2" || stewardID == "s-3"
+	})
+	d.start(f.ctx)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+
+	got, err := f.store.GetBatchJob(f.ctx, "job-rollback-unavailable")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusFailed, got.Status)
+
+	rollbackSent := f.cp.sentWithParam("config_ref", "v1")
+	require.Len(t, rollbackSent, 1, "only the readable steward receives the rollback")
+	assert.Equal(t, "s-1", rollbackSent[0].Command.StewardID)
+	assert.Equal(t, 5, f.cp.sentCount())
 }

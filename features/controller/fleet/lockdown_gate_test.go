@@ -141,7 +141,36 @@ func TestGate_StoreLookupError_DeniesCommand(t *testing.T) {
 
 	flaky.set(fleet.NewLockdown(failingReadStore{store}, logging.NewNoopLogger()))
 	cmd.Command.ID = "c2"
-	require.ErrorIs(t, server.SendCommand(context.Background(), cmd), interfaces.ErrStewardLockedDown)
+	err := server.SendCommand(context.Background(), cmd)
+	require.ErrorIs(t, err, interfaces.ErrStewardStatusUnavailable)
+	require.NotErrorIs(t, err, interfaces.ErrStewardLockedDown)
+}
+
+// A steward with no record in the real store has unreadable status, which the
+// gate refuses as unavailable rather than as a tamper lockdown.
+func TestGate_StewardWithoutRecord_RefusedAsStatusUnavailable(t *testing.T) {
+	pki := newTestPKI(t)
+	store := newStewardStore(t)
+	audit := &gateAudit{}
+	server, _ := newGatedServer(t, pki, fleet.NewLockdown(store, logging.NewNoopLogger()), audit)
+
+	cmd := &types.SignedCommand{Command: types.Command{ID: "c1", Type: types.CommandSyncDNA, StewardID: "no-record", Timestamp: time.Now()}}
+	err := server.SendCommand(context.Background(), cmd)
+
+	require.ErrorIs(t, err, interfaces.ErrStewardStatusUnavailable)
+	require.NotErrorIs(t, err, interfaces.ErrStewardLockedDown)
+	require.NotErrorIs(t, err, interfaces.ErrStewardNotConnected)
+
+	pub, err := commands.New(&commands.Config{ControlPlane: server, Logger: logging.NewNoopLogger()})
+	require.NoError(t, err)
+	_, err = pub.PublishCommand(context.Background(), "no-record", types.CommandSyncDNA, nil)
+	require.ErrorIs(t, err, interfaces.ErrStewardStatusUnavailable)
+	assert.EqualError(t, err, "failed to send command: steward status unavailable: command refused")
+	assert.NotContains(t, err.Error(), "locked down")
+
+	audit.mu.Lock()
+	defer audit.mu.Unlock()
+	assert.Equal(t, []string{"no-record|sync_dna", "no-record|sync_dna"}, audit.refused)
 }
 
 type swapChecker struct {
