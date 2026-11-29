@@ -3123,7 +3123,7 @@ The controller must have the automation grant store installed for the grant and 
 
 ##### POST /api/v1/automation/grants
 
-Creates a grant. Body: `name` (required), `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule for a client tenant) and `expires_at` (RFC 3339, required, in the future and at most 90 days ahead). Unknown fields are refused.
+Creates a grant. Body: `name` (required), `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule for a client tenant) and `expires_at` (optional, RFC 3339, in the future, no maximum; omitted or `null` means the grant has no expiry and lasts until it is revoked). Unknown fields are refused.
 
 `201 Created`, with `Cache-Control: no-store`:
 
@@ -3143,7 +3143,7 @@ Creates a grant. Body: `name` (required), `tenant_id` (optional; defaults to the
 }
 ```
 
-`credential` is returned once and cannot be read again. Errors: `400` `INVALID_GRANT_REQUEST`, `INVALID_REQUEST` or `TENANT_REQUIRED`; `404` `TENANT_NOT_FOUND` (a tenant outside the caller's subtree is indistinguishable from an unknown one); `503` `SERVICE_UNAVAILABLE` or `AUDIT_UNAVAILABLE` (the create event could not be recorded; the grant is removed and no credential is returned). Audit event `automation_grant.create` (high).
+A grant with no expiry has no `expires_at` field in its record. `credential` is returned once and cannot be read again. Errors: `400` `INVALID_GRANT_REQUEST`, `INVALID_REQUEST` or `TENANT_REQUIRED`; `404` `TENANT_NOT_FOUND` (a tenant outside the caller's subtree is indistinguishable from an unknown one); `503` `SERVICE_UNAVAILABLE` or `AUDIT_UNAVAILABLE` (the create event could not be recorded; the grant is removed and no credential is returned). Audit event `automation_grant.create` (high), with the detail `expires_at` set to the end date or `none`.
 
 ##### GET /api/v1/automation/grants
 
@@ -3151,7 +3151,7 @@ Lists the grants inside the caller's tenant subtree: `{ "grants": [...], "count"
 
 ##### DELETE /api/v1/automation/grants/{id}
 
-Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `404` `GRANT_NOT_FOUND` for an unknown grant or one outside the caller's subtree. The audit event `automation_grant.revoke` is written first; if it cannot be recorded the grant is left unchanged (`503` `AUDIT_UNAVAILABLE`). Repeating the request on a revoked grant keeps the original revocation record and ends any run still open.
+Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `404` `GRANT_NOT_FOUND` for an unknown grant or one outside the caller's subtree. A grant with no expiry has no `expires_at` field. The audit event `automation_grant.revoke` is written first; if it cannot be recorded the grant is left unchanged (`503` `AUDIT_UNAVAILABLE`). Repeating the request on a revoked grant keeps the original revocation record and ends any run still open.
 
 #### Authenticating as a grant
 
@@ -3333,7 +3333,7 @@ Step `config` keys in both places: `script_id` (required), `script_version` (req
 
 | Command | Route |
 |---|---|
-| `cfg automation grant create --name <name> (--expires-in <duration> \| --expires-at <RFC 3339>) [--tenant <id>]` | `POST /api/v1/automation/grants` |
+| `cfg automation grant create --name <name> [--expires-in <duration> \| --expires-at <RFC 3339>] [--tenant <id>]` | `POST /api/v1/automation/grants` |
 | `cfg automation grant list [--tenant <id>]` | `GET /api/v1/automation/grants` |
 | `cfg automation grant revoke <id>` | `DELETE /api/v1/automation/grants/{id}` |
 | `cfg automation approve script <script-id> --version <v> --approval-hash <hash> [--content-hash <hash>]` | `POST /api/v1/automation/approvals/scripts` |

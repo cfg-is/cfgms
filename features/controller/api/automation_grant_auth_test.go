@@ -78,7 +78,7 @@ func admitSentinel(t *testing.T) {
 
 func (f *grantFixture) newGrant(t *testing.T) (*AutomationGrant, string) {
 	t.Helper()
-	g, cred, err := f.store.Create(context.Background(), "msp-a/client-1", "deploy", "admin-1", time.Now().Add(time.Hour))
+	g, cred, err := f.store.Create(context.Background(), "msp-a/client-1", "deploy", "admin-1", grantEnd(time.Hour))
 	require.NoError(t, err)
 	return g, cred
 }

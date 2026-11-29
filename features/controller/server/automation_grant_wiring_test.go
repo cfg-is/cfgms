@@ -94,8 +94,9 @@ func TestServer_New_WiresAutomationGrantStore(t *testing.T) {
 	})
 
 	t.Run("a created grant is listed and its credential authenticates", func(t *testing.T) {
+		grantEnd := time.Now().Add(time.Hour)
 		grant, credential, err := srv.httpServer.AutomationGrantStore().Create(
-			t.Context(), grantWiringTenant, "wired-grant", "operator-1", time.Now().Add(time.Hour))
+			t.Context(), grantWiringTenant, "wired-grant", "operator-1", &grantEnd)
 		require.NoError(t, err)
 
 		rec := serveGrantRequest(srv, http.MethodGet, grantWiringPath, "", apiKey)

@@ -22,13 +22,6 @@ import { apiFetch, unwrapEnvelope } from '../api/client.ts'
 
 const grantsPath = '/api/v1/automation/grants'
 
-/**
- * Longest lifetime the controller accepts for a grant (MaxGrantLifetime in
- * features/controller/api/automation_grant_store.go). The controller enforces it;
- * the create dialog only shows it.
- */
-export const maxGrantLifetimeDays = 90
-
 export type AutomationGrantStatus = 'active' | 'expired' | 'revoked'
 
 export interface AutomationGrant {
@@ -37,7 +30,8 @@ export interface AutomationGrant {
   name: string
   created_by: string
   created_at: string
-  expires_at: string
+  /** RFC 3339 end date; null means no expiry (lasts until revoked); '' means unreadable. */
+  expires_at: string | null
   revoked_at: string | null
   revoked_by: string
 }
@@ -52,11 +46,17 @@ export interface AutomationGrantCreateInput {
   name: string
   /** Empty means the caller's own tenant (the controller's default). */
   tenantId: string
-  /** RFC 3339 timestamp. */
-  expiresAt: string
+  /** RFC 3339 timestamp, or null for a grant with no expiry. */
+  expiresAt: string | null
 }
 
 function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+/** Absent, undefined or null is no expiry; a string is kept; any other type is unreadable (''). */
+function parseExpiresAt(value: unknown): string | null {
+  if (value === undefined || value === null) return null
   return typeof value === 'string' ? value : ''
 }
 
@@ -71,7 +71,7 @@ export function parseAutomationGrant(value: unknown): AutomationGrant | null {
     name: str(r.name),
     created_by: str(r.created_by),
     created_at: str(r.created_at),
-    expires_at: str(r.expires_at),
+    expires_at: parseExpiresAt(r.expires_at),
     revoked_at: typeof r.revoked_at === 'string' && r.revoked_at ? r.revoked_at : null,
     revoked_by: str(r.revoked_by),
   }
@@ -102,11 +102,13 @@ export function parseAutomationGrantCreateResult(data: unknown): AutomationGrant
 }
 
 /**
- * Status from the server fields alone: a revocation wins over expiry, and a grant
- * whose expiry is unreadable is not reported active.
+ * Status from the server fields alone: a revocation wins over expiry, a grant with
+ * no expiry (null) is active, and a grant whose expiry is present but unreadable is
+ * not reported active.
  */
 export function grantStatus(grant: AutomationGrant, now: number = Date.now()): AutomationGrantStatus {
   if (grant.revoked_at !== null) return 'revoked'
+  if (grant.expires_at === null) return 'active'
   const expires = Date.parse(grant.expires_at)
   if (Number.isNaN(expires) || expires <= now) return 'expired'
   return 'active'
@@ -120,11 +122,6 @@ export function expiryFromDate(date: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return ''
   const parsed = new Date(`${date}T00:00:00Z`)
   return Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString()
-}
-
-/** Latest date (YYYY-MM-DD, UTC) whose 00:00 UTC expiry is within the controller cap. */
-export function latestExpiryDate(now: number = Date.now()): string {
-  return new Date(now + maxGrantLifetimeDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
 }
 
 async function failureMessage(response: Response, fallback: string): Promise<string> {
@@ -191,7 +188,8 @@ export function useAutomationGrantList(): UseAutomationGrantListResult {
 export async function createAutomationGrant(
   input: AutomationGrantCreateInput,
 ): Promise<AutomationGrantCreateResult> {
-  const body: Record<string, string> = { name: input.name, expires_at: input.expiresAt }
+  const body: Record<string, string> = { name: input.name }
+  if (input.expiresAt !== null) body.expires_at = input.expiresAt
   if (input.tenantId !== '') body.tenant_id = input.tenantId
   const response = await apiFetch(grantsPath, {
     method: 'POST',

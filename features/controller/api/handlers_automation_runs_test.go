@@ -104,7 +104,7 @@ func (f *runFixture) probe(w http.ResponseWriter, r *http.Request) {
 
 func (f *runFixture) newGrant(t *testing.T, tenantID string) (*AutomationGrant, string) {
 	t.Helper()
-	g, cred, err := f.store.Create(context.Background(), tenantID, "deploy", "admin-1", time.Now().Add(24*time.Hour))
+	g, cred, err := f.store.Create(context.Background(), tenantID, "deploy", "admin-1", grantEnd(24*time.Hour))
 	require.NoError(t, err)
 	return g, cred
 }

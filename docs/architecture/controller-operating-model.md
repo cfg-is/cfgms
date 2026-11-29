@@ -2268,10 +2268,10 @@ Content (a library script or a workflow version) needs a per-action human tap to
 
 #### Principal type
 
-- A grant is created at one tenant with a presence tap (`automation-grant:create`, strong assurance) and has a mandatory expiry of at most 90 days. The credential is `cfgag_<id>_<secret>`, returned once in the create response; the controller keeps the grant record in the config store and only the SHA-256 of the secret in the secrets provider.
+- A grant is created at one tenant with a presence tap (`automation-grant:create`, strong assurance) and has an optional end date with no maximum; without one it lasts until it is revoked. The credential is `cfgag_<id>_<secret>`, returned once in the create response; the controller keeps the grant record in the config store and only the SHA-256 of the secret in the secrets provider.
 - The credential is accepted only as `Authorization: Bearer`. A request that also carries `X-API-Key` is refused with `400`. Failed attempts are throttled per source address.
 - The principal has channel `automation_grant`, machine assurance, no permissions, never root scope and never implicit admin. Its tenant is the grant tenant. It cannot reach any permission that requires presence.
-- Nothing is cached. Every call re-reads the grant, so a revocation or expiry takes effect on the next call. Revoking needs strong assurance but no tap, because it only removes power. Revoke is audited before it is applied and ends every open run of the grant.
+- Nothing is cached. Every call re-reads the grant, so a revocation, or the end date of a grant that has one, takes effect on the next call. Revoking needs strong assurance but no tap, because it only removes power. Revoke is audited before it is applied and ends every open run of the grant.
 - Both changes are audited. Create removes the new grant again and never returns the credential if its audit event cannot be recorded; revoke records its audit event first and leaves the grant unchanged if it cannot.
 
 #### Run binding
