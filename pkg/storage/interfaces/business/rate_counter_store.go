@@ -67,6 +67,21 @@ type RateCounterStore interface {
 	// should deny for; callers fail closed on that error.
 	Increment(ctx context.Context, key string, window time.Duration) (count int, retryAfter time.Duration, err error)
 
+	// IncrementWindow records one attempt exactly as Increment does and
+	// returns the resulting count together with windowStart, the start of the
+	// window the attempt was counted in, as the store itself holds it. No
+	// local-clock arithmetic is applied to it: every caller whose attempt
+	// lands in one window receives an identical windowStart (compare with
+	// time.Time.Equal), on every controller node sharing the store and
+	// whatever each node's clock reads. That makes it a stable identity for a
+	// window, which retryAfter (computed against the calling node's clock and
+	// clamped) is not. A new window has a later windowStart than the one it
+	// replaces. Increment is defined in terms of IncrementWindow.
+	//
+	// Capacity exhaustion is reported as for Increment: an error wrapping
+	// ErrRateCounterCapacityExhausted and a zero windowStart.
+	IncrementWindow(ctx context.Context, key string, window time.Duration) (count int, windowStart time.Time, err error)
+
 	// Peek reports the count and remaining window time currently recorded for
 	// key, without recording a new attempt. found is false when key has no
 	// currently open window — either it has never been incremented, or its

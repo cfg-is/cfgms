@@ -83,7 +83,11 @@ type passkeyLoginWire struct {
 	AccountID    string               `json:"account_id"`
 	Discoverable bool                 `json:"discoverable"`
 	ClientKey    string               `json:"client_key"`
-	// BeginWindowID names the begin-count window the begin was counted in (Issue #6519).
+	// BeginWindowID names the begin-count window the begin was counted in (Issue #6519):
+	// the window's start as the store holds it, in Unix nanoseconds (Issue #6524; before
+	// that it was the window end). A ceremony begun before that change and finished after
+	// it credits a key no begin reads, which fails closed: the begin keeps counting, and
+	// no migration is needed.
 	BeginWindowID int64 `json:"begin_window_id,omitempty"`
 }
 
@@ -434,20 +438,6 @@ func (s *Server) passkeyLoginBeginWindowDuration() time.Duration {
 	return passkeyLoginBeginWindow
 }
 
-// passkeyLoginWindowID derives an identifier for the fixed window whose remaining time
-// is retryAfter: the window end, rounded to a granularity (one second, or a twentieth
-// of a shrunken test window). Every begin in one window yields the same ID, up to
-// call-latency jitter at a rounding boundary, which at worst splits one window across
-// two IDs and so loses a credit; it never merges two windows, because consecutive
-// windows of a key end at least one whole window apart, far more than the granularity.
-func passkeyLoginWindowID(retryAfter, window time.Duration) int64 {
-	granularity := min(time.Second, window/20)
-	if granularity <= 0 {
-		granularity = time.Nanosecond
-	}
-	return time.Now().Add(retryAfter).Round(granularity).UnixNano()
-}
-
 // passkeyLoginCreditKey is the RateCounterStore key counting successful logins whose
 // begin was counted for clientKey in the begin window named windowID.
 func passkeyLoginCreditKey(clientKey string, windowID int64) string {
@@ -463,13 +453,14 @@ func passkeyLoginCreditKey(clientKey string, windowID int64) string {
 // cap counts only begins that did not end in a successful login (abandoned begins and
 // begins whose finish failed). RateCounterStore has no decrement, so successes are
 // counted on a second key (creditPasskeyLoginSuccess) named by the begin window's
-// identity, and the cap compares begins minus successes of the same window. Returns the
+// identity (the store's window start, from IncrementWindow), and the cap compares begins
+// minus successes of the same window. Returns the
 // capped result, or passkeyLoginStored when within limits, and the identity of the
 // client's begin window (zero when clientKey is empty, which counts no per-client begin)
 // for the caller to carry in the stored ceremony. The global counter is not credited.
-// A begin refused here, or by the global cap, gives its per-client count back at once, as
-// a single node releases its slot. A store error (including capacity exhaustion) refuses
-// the begin.
+// A begin refused here, whether by a cap or by a store error after it was counted, gives
+// its per-client count back at once, as a single node releases its slot. A store error
+// (including capacity exhaustion) refuses the begin.
 func (s *Server) reservePasskeyLoginBegin(clientKey string) (passkeyLoginStoreResult, int64, error) {
 	if s.rateCounterStore == nil {
 		return passkeyLoginStored, 0, errCeremonyCounterUnavailable
@@ -478,17 +469,21 @@ func (s *Server) reservePasskeyLoginBegin(clientKey string) (passkeyLoginStoreRe
 	window := s.passkeyLoginBeginWindowDuration()
 	var windowID int64
 	if clientKey != "" {
-		n, retryAfter, err := s.rateCounterStore.Increment(ctx, passkeyLoginBeginKeyPrefix+"client:"+clientKey, window)
+		n, windowStart, err := s.rateCounterStore.IncrementWindow(ctx, passkeyLoginBeginKeyPrefix+"client:"+clientKey, window)
 		if err != nil {
 			return passkeyLoginStored, 0, err
 		}
-		windowID = passkeyLoginWindowID(retryAfter, window)
+		// The store's own window start: identical for every begin in the window on
+		// every node, whatever that node's clock reads (Issue #6524).
+		windowID = windowStart.UnixNano()
 		// Successes of this window only: the key embeds the window identity, so a success
 		// credited against an earlier window is never read here. The credit can never
 		// exceed the begins counted in its own window, since only a stored ceremony
 		// credits and each is consumed once; min keeps that explicit.
 		ok, _, _, err := s.rateCounterStore.Peek(ctx, passkeyLoginCreditKey(clientKey, windowID), window)
 		if err != nil {
+			// The begin was counted but is refused with no ceremony stored: give it back.
+			s.creditPasskeyLoginBegin(clientKey, windowID)
 			return passkeyLoginStored, 0, err
 		}
 		if int64(n)-min(int64(ok), int64(n)) > s.passkeyLoginSessionClientCapacity() {
