@@ -101,6 +101,42 @@ func TestResolveConnectedRuntimeConfig_FixedFileClearsFault(t *testing.T) {
 func TestRegisterAndConnect_CorruptConfigStillConnectsDegraded(t *testing.T) {
 	f := newStoredIdentityFixture(t, "placeholder")
 
+	got := startHeartbeatServer(t, f)
+	srv, httpsCAPEM, _ := registrationCounter(t)
+	writeLocalConfig(t, "steward: [unterminated\n\t:::")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tc, cerr := registerAndConnect(ctx, "one-time-token", srv.URL, trustSourceInstallPinned, httpsCAPEM, nil, false, logging.NewLogger("error"))
+	require.NoError(t, cerr, "a bad local config must not block connecting")
+	require.NotNil(t, tc)
+	releaseReconnected(t, tc)
+
+	// registerAndConnect has returned, so the initial heartbeat has been sent.
+	// The periodic heartbeat can also have fired before it (a slow connect or DNA
+	// refresh), so every heartbeat up to and including the initial one is checked.
+	// No heartbeat may be healthy or lack the config fault.
+	select {
+	case hb := <-got:
+		assertConfigInvalidHeartbeat(t, hb)
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat not received")
+	}
+	for drained := false; !drained; {
+		select {
+		case hb := <-got:
+			assertConfigInvalidHeartbeat(t, hb)
+		default:
+			drained = true
+		}
+	}
+}
+
+// startHeartbeatServer starts a real control-plane server that trusts the
+// fixture CA, points the stored identity at it and returns every heartbeat it
+// receives.
+func startHeartbeatServer(t *testing.T, f *storedIdentityFixture) chan *cpTypes.Heartbeat {
+	t.Helper()
 	serverCert := f.serverCert(t)
 	serverTLS, err := cert.CreateServerTLSConfig(serverCert.CertificatePEM, serverCert.PrivateKeyPEM, []byte(f.caPEM), tls.VersionTLS13)
 	require.NoError(t, err)
@@ -111,7 +147,7 @@ func TestRegisterAndConnect_CorruptConfigStillConnectsDegraded(t *testing.T) {
 	}))
 	require.NoError(t, server.Start(context.Background()))
 	t.Cleanup(server.ForceStop)
-	got := make(chan *cpTypes.Heartbeat, 4)
+	got := make(chan *cpTypes.Heartbeat, 16)
 	require.NoError(t, server.SubscribeHeartbeats(context.Background(), func(_ context.Context, hb *cpTypes.Heartbeat) error {
 		got <- hb
 		return nil
@@ -120,28 +156,52 @@ func TestRegisterAndConnect_CorruptConfigStillConnectsDegraded(t *testing.T) {
 	require.NoError(t, err)
 	id.TransportAddress = server.ListenAddr()
 	require.NoError(t, saveIdentity(f.certStoreDir, *id))
+	return got
+}
 
-	srv, httpsCAPEM, _ := registrationCounter(t)
-	writeLocalConfig(t, "steward: [unterminated\n\t:::")
+func assertConfigInvalidHeartbeat(t *testing.T, hb *cpTypes.Heartbeat) {
+	t.Helper()
+	assert.Equal(t, cpTypes.StatusDegraded, hb.Status)
+	require.Len(t, hb.Reasons, 1)
+	assert.Equal(t, "config", hb.Reasons[0].Component)
+	assert.Equal(t, "config.invalid", hb.Reasons[0].Code)
+	assert.NotEmpty(t, hb.Reasons[0].Message)
+}
 
+// TestStoredIdentityDialerConnect_AppliesConfigFaultBeforeFirstHeartbeat checks
+// the client returned by connect already reports config.invalid, so a periodic
+// heartbeat that fires before sendInitialHeartbeat cannot report healthy.
+func TestStoredIdentityDialerConnect_AppliesConfigFaultBeforeFirstHeartbeat(t *testing.T) {
+	t.Cleanup(func() { pendingRuntimeConfigFault.Store(nil) })
+	f := newStoredIdentityFixture(t, "placeholder")
+	_ = startHeartbeatServer(t, f)
+	id, err := loadIdentity(f.certStoreDir)
+	require.NoError(t, err)
+
+	certMgr, err := cert.NewManager(&cert.ManagerConfig{StoragePath: f.certStoreDir, LoadExistingCA: true})
+	require.NoError(t, err)
+	logger := logging.NewLogger("error")
+	dials := storedIdentityDialer{
+		token:        "one-time-token",
+		certStoreDir: f.certStoreDir,
+		certMgr:      certMgr,
+		runtimeCfg:   invalidConfigRuntimeConfig(),
+		dnaAdapter:   newDNACollectorAdapter(logger, nil),
+		logger:       logger,
+	}
+
+	pendingRuntimeConfigFault.Store(&runtimeConfigFault{message: "bad config"})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	tc, cerr := registerAndConnect(ctx, "one-time-token", srv.URL, trustSourceInstallPinned, httpsCAPEM, nil, false, logging.NewLogger("error"))
-	require.NoError(t, cerr, "a bad local config must not block connecting")
+	tc, err := dials.connect(ctx, id, id.TransportAddress)
+	require.NoError(t, err)
 	require.NotNil(t, tc)
-	t.Cleanup(func() { _ = tc.Disconnect(context.Background()) })
+	releaseReconnected(t, tc)
 
-	// The initial heartbeat is sent inside the connect sequence.
-	select {
-	case hb := <-got:
-		assert.Equal(t, cpTypes.StatusDegraded, hb.Status)
-		require.Len(t, hb.Reasons, 1)
-		assert.Equal(t, "config", hb.Reasons[0].Component)
-		assert.Equal(t, "config.invalid", hb.Reasons[0].Code)
-		assert.NotEmpty(t, hb.Reasons[0].Message)
-	case <-time.After(5 * time.Second):
-		t.Fatal("heartbeat not received")
-	}
+	reasons := tc.HealthReasons()
+	require.Len(t, reasons, 1)
+	assert.Equal(t, "config", reasons[0].Component)
+	assert.Equal(t, "config.invalid", reasons[0].Code)
 }
 
 func TestApplyPendingRuntimeConfigFault_SetsThenClears(t *testing.T) {
