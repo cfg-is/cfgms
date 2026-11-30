@@ -28,8 +28,8 @@ func CheckStewardPull(ctx context.Context, checker LockdownChecker, stewardID st
 // CheckControllerRequest is the gate on a request the controller originates
 // toward a steward over a stream the steward opened (TelemetryRequest,
 // OsqueryQuery). For a locked-down steward the request runs only when ctx
-// carries the operator-origin marker. A lookup error refuses. It returns
-// ErrStewardLockedDown, as the command gate does.
+// carries the operator-origin marker. A lookup error refuses. Both refusals
+// return ErrStewardLockedDown.
 func CheckControllerRequest(ctx context.Context, checker LockdownChecker, stewardID string) error {
 	if checker == nil {
 		return nil

@@ -247,7 +247,8 @@ func TestLockdownGate_LookupErrorFailsClosed(t *testing.T) {
 	opCtx := interfaces.WithOperatorOrigin(context.Background(), "alice")
 	for _, ctx := range []context.Context{context.Background(), opCtx} {
 		err := env.server.SendCommand(ctx, gateCmd("c", "s-flaky", types.CommandSyncDNA))
-		require.ErrorIs(t, err, interfaces.ErrStewardLockedDown)
+		require.ErrorIs(t, err, interfaces.ErrStewardStatusUnavailable)
+		require.NotErrorIs(t, err, interfaces.ErrStewardLockedDown)
 	}
 	env.expectNothing(t, "s-flaky")
 	refused, _ := env.obs.snapshot()

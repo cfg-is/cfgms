@@ -4,6 +4,7 @@ package file
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -245,27 +246,7 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 		"resource_type", "file")
 
 	if fileConfig.State == "absent" {
-		// #nosec G304 -- path validated by security.ValidateAndCleanPath above
-		if err := os.Remove(cleanPath); err != nil {
-			if os.IsNotExist(err) {
-				logger.InfoCtx(ctx, "File already absent",
-					"operation", "file_set",
-					"resource_id", logging.SanitizeLogValue(resourceID),
-					"status", "no_change")
-				return nil
-			}
-			logger.ErrorCtx(ctx, "Failed to remove file",
-				"operation", "file_set",
-				"resource_id", logging.SanitizeLogValue(resourceID),
-				"error_code", "FILE_REMOVAL_FAILED",
-				"error_details", err.Error())
-			return err
-		}
-		logger.InfoCtx(ctx, "File removed successfully",
-			"operation", "file_set",
-			"resource_id", logging.SanitizeLogValue(resourceID),
-			"status", "completed")
-		return nil
+		return m.removeFile(ctx, logger, resourceID, cleanPath)
 	}
 
 	// Reject out-of-range values before any platform-specific handling so that
@@ -284,6 +265,27 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 		return ErrPermissionsNotSupportedOnPlatform
 	}
 
+	exactMode, err := prepareFileConfig(ctx, logger, resourceID, fileConfig)
+	if err != nil {
+		return err
+	}
+	expectation, actual, err := writeConfiguredFile(ctx, logger, resourceID, cleanPath, fileConfig, exactMode)
+	if err != nil {
+		return err
+	}
+
+	logger.InfoCtx(ctx, "File configuration completed successfully", completionFields(resourceID, fileConfig, expectation, actual)...)
+
+	return nil
+}
+
+// prepareFileConfig fills in the default mode when none is declared and validates
+// the config. It reports whether the declared mode is to be enforced exactly.
+func prepareFileConfig(ctx context.Context, logger logging.Logger, resourceID string, fileConfig *FileConfig) (bool, error) {
+	// Only a declared mode is enforced exactly. Without one the create mode stays
+	// umask-reduced and an existing mode is kept, so the module never makes a file
+	// more open than the host's umask or the file's current mode allows.
+	exactMode := fileConfig.Permissions != 0
 	if fileConfig.Permissions == 0 && fileConfig.WindowsACL == nil {
 		fileConfig.Permissions = int(defaultFileMode())
 	}
@@ -293,15 +295,32 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 			"operation", "file_set",
 			"resource_id", logging.SanitizeLogValue(resourceID),
 			"error_code", "CONFIG_VALIDATION_FAILED",
-			"error_details", err.Error())
-		return err
+			"error_details", logging.SanitizeLogValue(err.Error()))
+		return false, err
 	}
+	return exactMode, nil
+}
+
+// writeConfiguredFile writes the content, applies ownership and the Windows ACL,
+// and then, without a declared mode on Unix, checks a newly created file against
+// the umask expectation. The check runs last so that a reported mode mismatch
+// leaves the file fully configured.
+func writeConfiguredFile(ctx context.Context, logger logging.Logger, resourceID, cleanPath string, fileConfig *FileConfig, exactMode bool) (*umaskExpectation, os.FileMode, error) {
+	expectation := noteUmaskExpectation(ctx, logger, resourceID, cleanPath, exactMode)
 	// #nosec G115 -- FileConfig.Validate bounds permissions to the portable
 	// 0000..0777 mode range before converting to os.FileMode.
-	if err := security.SecureWriteFileWithPerms(fileConfig.AllowedBasePath, resourceID, []byte(fileConfig.Content), os.FileMode(fileConfig.Permissions)); err != nil {
-		return err
+	if err := writeFileContent(fileConfig.AllowedBasePath, resourceID, []byte(fileConfig.Content), os.FileMode(fileConfig.Permissions), exactMode); err != nil {
+		return nil, 0, err
 	}
+	if err := applyFileMetadata(ctx, logger, resourceID, cleanPath, fileConfig); err != nil {
+		return nil, 0, err
+	}
+	actual, err := expectation.check(ctx, logger, resourceID, cleanPath)
+	return expectation, actual, err
+}
 
+// applyFileMetadata applies ownership and, when declared, the Windows ACL.
+func applyFileMetadata(ctx context.Context, logger logging.Logger, resourceID, cleanPath string, fileConfig *FileConfig) error {
 	if err := setOwnership(ctx, cleanPath, fileConfig.Owner, fileConfig.Group, logger, resourceID); err != nil {
 		return err
 	}
@@ -312,19 +331,65 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 				"operation", "file_set",
 				"resource_id", logging.SanitizeLogValue(resourceID),
 				"error_code", "WINDOWS_ACL_FAILED",
-				"error_details", err.Error())
+				"error_details", logging.SanitizeLogValue(err.Error()))
 			return err
 		}
 	}
+	return nil
+}
 
-	logger.InfoCtx(ctx, "File configuration completed successfully",
+// completionFields returns the fields of the completion line. Without a declared
+// mode on Unix it reports the mode on disk, and the umask expectation when this
+// write created the file.
+func completionFields(resourceID string, fileConfig *FileConfig, expectation *umaskExpectation, actual os.FileMode) []interface{} {
+	permissions := fmt.Sprintf("0%o", fileConfig.Permissions)
+	if expectation != nil {
+		permissions = fmt.Sprintf("0%o", uint32(actual))
+	}
+	fields := []interface{}{
 		"operation", "file_set",
 		"resource_id", logging.SanitizeLogValue(resourceID),
 		"file_size", len(fileConfig.Content),
-		"permissions", fmt.Sprintf("0%o", fileConfig.Permissions),
-		"status", "completed")
+		"permissions", permissions,
+	}
+	if expectation != nil && expectation.isNew {
+		fields = append(fields, "umask", octalMode(expectation.umask), "expected_mode", octalMode(expectation.expected))
+	}
+	return append(fields, "status", "completed")
+}
 
+// removeFile removes the regular file at cleanPath; an already absent file is not an error.
+func (m *fileModule) removeFile(ctx context.Context, logger logging.Logger, resourceID, cleanPath string) error {
+	// #nosec G304 -- path validated by security.ValidateAndCleanPath in Set
+	if err := os.Remove(cleanPath); err != nil {
+		if os.IsNotExist(err) {
+			logger.InfoCtx(ctx, "File already absent",
+				"operation", "file_set",
+				"resource_id", logging.SanitizeLogValue(resourceID),
+				"status", "no_change")
+			return nil
+		}
+		logger.ErrorCtx(ctx, "Failed to remove file",
+			"operation", "file_set",
+			"resource_id", logging.SanitizeLogValue(resourceID),
+			"error_code", "FILE_REMOVAL_FAILED",
+			"error_details", logging.SanitizeLogValue(err.Error()))
+		return err
+	}
+	logger.InfoCtx(ctx, "File removed successfully",
+		"operation", "file_set",
+		"resource_id", logging.SanitizeLogValue(resourceID),
+		"status", "completed")
 	return nil
+}
+
+// writeFileContent writes data with exactly perm when exactMode, otherwise with
+// perm as the create mode only.
+func writeFileContent(basePath, resourceID string, data []byte, perm os.FileMode, exactMode bool) error {
+	if exactMode {
+		return security.SecureWriteFileExactPerms(basePath, resourceID, data, perm)
+	}
+	return security.SecureWriteFileWithPerms(basePath, resourceID, data, perm)
 }
 
 // setDirectory creates or updates a directory.
@@ -498,4 +563,64 @@ func defaultDirectoryMode() os.FileMode {
 		return 0755
 	}
 	return 0777
+}
+
+// umaskExpectation is the mode a file written without declared permissions is
+// expected to get, noted before the write.
+type umaskExpectation struct {
+	umask    os.FileMode
+	expected os.FileMode
+	isNew    bool
+}
+
+// noteUmaskExpectation logs the umask and the mode a new file is expected to get.
+// It returns nil for a declared mode and on platforms without a umask.
+func noteUmaskExpectation(ctx context.Context, logger logging.Logger, resourceID, cleanPath string, exactMode bool) *umaskExpectation {
+	if exactMode {
+		return nil
+	}
+	umask, ok := processUmask()
+	if !ok {
+		return nil
+	}
+	_, err := os.Lstat(cleanPath)
+	e := &umaskExpectation{umask: umask, expected: defaultFileMode() &^ umask, isNew: errors.Is(err, os.ErrNotExist)}
+	logger.DebugCtx(ctx, "No permissions declared; a new file gets the default mode reduced by the process umask, an existing file keeps its mode",
+		"operation", "file_set",
+		"resource_id", logging.SanitizeLogValue(resourceID),
+		"umask", octalMode(e.umask),
+		"default_mode", octalMode(defaultFileMode()),
+		"expected_mode", octalMode(e.expected),
+		"file_exists", !e.isNew)
+	return e
+}
+
+// check returns the mode of the written file and, when the file was created by
+// this write, ErrUnexpectedFileMode if that mode is not the expected one. A nil
+// expectation checks nothing.
+func (e *umaskExpectation) check(ctx context.Context, logger logging.Logger, resourceID, cleanPath string) (os.FileMode, error) {
+	if e == nil {
+		return 0, nil
+	}
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		return 0, err
+	}
+	actual := info.Mode().Perm()
+	if !e.isNew || actual == e.expected {
+		return actual, nil
+	}
+	logger.ErrorCtx(ctx, "New file does not have the default mode reduced by the process umask",
+		"operation", "file_set",
+		"resource_id", logging.SanitizeLogValue(resourceID),
+		"error_code", "UNEXPECTED_FILE_MODE",
+		"umask", octalMode(e.umask),
+		"expected_mode", octalMode(e.expected),
+		"actual_mode", octalMode(actual))
+	return actual, fmt.Errorf("%w: mode %s, expected %s (default mode %s, umask %s); declare permissions to enforce a mode",
+		ErrUnexpectedFileMode, octalMode(actual), octalMode(e.expected), octalMode(defaultFileMode()), octalMode(e.umask))
+}
+
+func octalMode(mode os.FileMode) string {
+	return fmt.Sprintf("%04o", uint32(mode))
 }

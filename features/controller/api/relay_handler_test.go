@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,9 +18,11 @@ import (
 
 	configsignature "github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/commands"
+	"github.com/cfgis/cfgms/features/controller/health"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -628,4 +631,101 @@ func TestRelayHandler_ResponseVersionFollowsTheStewardConnection(t *testing.T) {
 		require.NoError(t, err)
 		assert.NoError(t, verifier.Verify(b, got.Signature), "%s: verifies over payload v%d", got.Command.StewardID, want)
 	}
+}
+
+// relaySignalsEnv is a relay handler on a tracked memory control plane with one
+// connected steward client whose received commands arrive on received.
+type relaySignalsEnv struct {
+	client   *memory.Provider
+	handler  *RelayHandler
+	tracker  *commands.Tracker
+	reg      *health.SignalRegistry
+	received chan *cpTypes.SignedCommand
+}
+
+func newRelaySignalsEnv(t *testing.T, stewardID string) *relaySignalsEnv {
+	t.Helper()
+	ctx := context.Background()
+	bus := memory.NewBus()
+
+	server := memory.New(memory.ModeServer)
+	require.NoError(t, server.Initialize(ctx, map[string]interface{}{"bus": bus}))
+	require.NoError(t, server.Start(ctx))
+	t.Cleanup(func() { _ = server.Stop(context.Background()) })
+
+	client := memory.New(memory.ModeClient)
+	require.NoError(t, client.Initialize(ctx, map[string]interface{}{"bus": bus, "steward_id": stewardID}))
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+	received := make(chan *cpTypes.SignedCommand, 4)
+	require.NoError(t, client.SubscribeCommands(ctx, stewardID, func(_ context.Context, cmd *cpTypes.SignedCommand) error {
+		received <- cmd
+		return nil
+	}))
+
+	reg := health.NewSignalRegistry()
+	sig, err := commands.NewSignals(reg)
+	require.NoError(t, err)
+	tracker := commands.NewTracker(commands.TrackerConfig{})
+	tracker.SetSignals(sig)
+
+	manager := newRelayRunManager(t)
+	require.NoError(t, manager.CreateGrant(stewardID, "tenant-1", "exec-relay-signals", []string{"runs:read"}, time.Hour))
+	handler := NewRelayHandler(tracker.Track(server), manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	require.NoError(t, handler.Start(ctx))
+
+	return &relaySignalsEnv{client: client, handler: handler, tracker: tracker, reg: reg, received: received}
+}
+
+func (e *relaySignalsEnv) scrape(t *testing.T) string {
+	t.Helper()
+	var sb strings.Builder
+	require.NoError(t, e.reg.WriteText(&sb))
+	return sb.String()
+}
+
+func relaySignalsRequest(stewardID string) *cpTypes.Event {
+	return &cpTypes.Event{
+		ID: "relay-signals-" + stewardID, Type: cpTypes.EventRelayRequest, StewardID: stewardID, Timestamp: time.Now(),
+		Details: map[string]interface{}{
+			"execution_id": "exec-relay-signals", "sequence": float64(1), "method": "GET",
+			"path": "/api/v1/runs", "headers": map[string]interface{}{}, "body": "",
+		},
+	}
+}
+
+const relaySentLine = `cfgms_command_send_total{command_type="relay_response",outcome="sent"} 1`
+
+func TestRelayHandlerSignals_DeliveredResponseCountsSent(t *testing.T) {
+	const device = "device-relay-signals"
+	env := newRelaySignalsEnv(t, device)
+
+	require.NoError(t, env.client.PublishEvent(context.Background(), relaySignalsRequest(device)))
+
+	select {
+	case cmd := <-env.received:
+		require.Equal(t, cpTypes.CommandRelayResponse, cmd.Command.Type)
+		require.Equal(t, float64(http.StatusOK), cmd.Command.Params["status"])
+	case <-time.After(5 * time.Second):
+		t.Fatal("steward received no relay_response")
+	}
+	require.Eventually(t, func() bool {
+		return strings.Contains(env.scrape(t), relaySentLine+"\n")
+	}, 5*time.Second, 5*time.Millisecond, "scrape never contained %q", relaySentLine)
+	assert.Equal(t, 1, env.tracker.InFlight())
+}
+
+// The request is handed to the handler directly, as the control plane would
+// for a steward whose stream closed before its response could be sent.
+func TestRelayHandlerSignals_UndeliverableResponseCountsSendFailed(t *testing.T) {
+	env := newRelaySignalsEnv(t, "device-relay-connected")
+
+	err := env.handler.handleRelayEvent(context.Background(), relaySignalsRequest("device-relay-gone"))
+	require.ErrorIs(t, err, cpInterfaces.ErrStewardNotConnected)
+
+	out := env.scrape(t)
+	assert.Contains(t, out, `cfgms_command_send_total{command_type="relay_response",outcome="send_failed"} 1`+"\n")
+	assert.NotContains(t, out, `outcome="sent"`)
+	assert.Equal(t, 0, env.tracker.InFlight())
 }

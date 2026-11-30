@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/heartbeat"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -374,6 +375,12 @@ func TestSignalDocStatesLimits(t *testing.T) {
 		"dedupe is durable",
 		"Tenant-scoped rollouts write a marker as well as an audit event",
 		"under the owning tenant and a marker under the system tenant",
+		"holds the steward's connection",
+		"where the send started",
+		"tracking window is 5 minutes",
+		"caller timeout",
+		"is recorded once as",
+		"config push has three signals",
 	} {
 		assert.Contains(t, flat, strings.ToLower(phrase), "limit not stated: %s", phrase)
 	}
@@ -395,4 +402,20 @@ func TestSignalDocStatesLimits(t *testing.T) {
 	}
 	assert.Contains(t, readDoc(t, operationsDoc), "service-level-signals.md")
 	assert.Contains(t, readDoc(t, containerDoc), "service-level-signals.md")
+}
+
+// TestSignalDocStatesTrackingWindow fails when the tracking window the signal
+// document states drifts from commands.DefaultTrackingWindow.
+func TestSignalDocStatesTrackingWindow(t *testing.T) {
+	require.Zero(t, commands.DefaultTrackingWindow%time.Minute, "the document states the window in whole minutes")
+	minutes := int(commands.DefaultTrackingWindow / time.Minute)
+	flat := strings.ToLower(strings.Join(strings.Fields(readDoc(t, signalDocPath)), " "))
+	assert.Contains(t, flat, "tracking window is "+strconv.Itoa(minutes)+" minutes")
+}
+
+// TestSignalDocStatesPerStewardCap fails when the per-steward tracking cap the
+// signal document states drifts from commands.MaxTrackedPerSteward.
+func TestSignalDocStatesPerStewardCap(t *testing.T) {
+	flat := strings.ToLower(strings.Join(strings.Fields(readDoc(t, signalDocPath)), " "))
+	assert.Contains(t, flat, "at most "+strconv.Itoa(commands.MaxTrackedPerSteward)+" commands in flight per steward")
 }

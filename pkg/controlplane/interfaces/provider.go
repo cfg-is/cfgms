@@ -313,9 +313,20 @@ type InboundController interface {
 // refused pull is the typed gRPC error above.
 var ErrStewardLockedDown = errors.New("steward is locked down: command refused")
 
+// ErrStewardStatusUnavailable is returned to a controller caller when the
+// command gate cannot establish the steward's lockdown status. The command is
+// refused and nothing is sent. It is distinct from ErrStewardLockedDown so an
+// unreadable status is never reported as a tamper lockdown, and from
+// ErrStewardNotConnected so it is never forwarded to a peer node.
+var ErrStewardStatusUnavailable = errors.New("steward status unavailable: command refused")
+
+// RefusalReasonLookupFailed is the reason a LockdownObserver is given for a
+// command refused with ErrStewardStatusUnavailable.
+const RefusalReasonLookupFailed = "lookup_failed"
+
 // LockdownChecker is the one-method view of the lockdown predicate the command
 // gate consumes. A non-nil error means the status could not be established; the
-// gate then refuses the command (fail closed).
+// gate then refuses the command with ErrStewardStatusUnavailable (fail closed).
 type LockdownChecker interface {
 	IsLockedDown(ctx context.Context, stewardID string) (bool, error)
 }
@@ -404,7 +415,8 @@ func NewLockdownGate(checker LockdownChecker, observer LockdownObserver) *Lockdo
 }
 
 // Check returns nil when cmdType may be delivered to stewardID, and
-// ErrStewardLockedDown when it must be refused. A lookup error refuses.
+// ErrStewardLockedDown when it must be refused because the steward is locked
+// down. A lookup error refuses with ErrStewardStatusUnavailable.
 func (g *LockdownGate) Check(ctx context.Context, stewardID string, cmdType types.CommandType) error {
 	_, err := g.CheckLocked(ctx, stewardID, cmdType)
 	return err
@@ -412,15 +424,16 @@ func (g *LockdownGate) Check(ctx context.Context, stewardID string, cmdType type
 
 // CheckLocked is Check that also reports whether the steward is locked down, so
 // a caller that attaches the signer chain to a locked steward's commands needs
-// one predicate lookup, not two. locked is false when err is non-nil.
+// one predicate lookup, not two. locked is false when err is non-nil. A lookup
+// error yields ErrStewardStatusUnavailable; the lookup error itself is not returned.
 func (g *LockdownGate) CheckLocked(ctx context.Context, stewardID string, cmdType types.CommandType) (locked bool, err error) {
 	if g == nil || g.checker == nil {
 		return false, nil
 	}
 	locked, err = g.checker.IsLockedDown(ctx, stewardID)
 	if err != nil {
-		g.refuse(ctx, stewardID, cmdType, "lookup_failed")
-		return false, ErrStewardLockedDown
+		g.refuse(ctx, stewardID, cmdType, RefusalReasonLookupFailed)
+		return false, ErrStewardStatusUnavailable
 	}
 	if !locked {
 		return false, nil

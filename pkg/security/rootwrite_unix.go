@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -41,4 +42,16 @@ func openLeafForWrite(root *os.Root, rel string, perm os.FileMode) (*os.File, er
 		return nil, &os.PathError{Op: "openat", Path: rel, Err: err}
 	}
 	return os.NewFile(uintptr(fd), rel), nil
+}
+
+// chmodHandle sets the permission bits of the open file f.
+func chmodHandle(f *os.File, perm os.FileMode) error {
+	return f.Chmod(perm.Perm())
+}
+
+// multiplyLinked reports whether info names a file with more than one hard link;
+// an unreadable link count counts as multiply linked.
+func multiplyLinked(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return !ok || st.Nlink > 1
 }
