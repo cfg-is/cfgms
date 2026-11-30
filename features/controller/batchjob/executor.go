@@ -233,23 +233,43 @@ type stewardDispatchResult struct {
 	refused bool
 }
 
+// syncDispatch holds what differs between a forward and a rollback dispatch.
+type syncDispatch struct {
+	params     map[string]interface{}
+	timeout    time.Duration
+	timedOut   string
+	sendFailed string
+}
+
 // dispatchBatch sends CommandSyncConfig to each steward in batch and waits for all
 // callbacks (success, failure, or timeout). Returns the IDs of failed stewards.
 func (e *RollingBatchExecutor) dispatchBatch(ctx context.Context, batch []string) ([]string, error) {
-	ch := make(chan stewardDispatchResult, len(batch))
+	return e.dispatchSyncConfig(ctx, batch, syncDispatch{
+		timeout:    batchStepTimeout,
+		timedOut:   "Batch dispatch timed out for steward",
+		sendFailed: "Failed to dispatch to steward",
+	})
+}
 
-	for _, id := range batch {
+// dispatchSyncConfig sends CommandSyncConfig to each steward and waits for every
+// callback (success, failure or timeout). It returns the IDs of the stewards that
+// failed. A steward the lockdown gate refused as locked down is skipped; every
+// other send error, an unavailable lockdown status included, fails the steward.
+func (e *RollingBatchExecutor) dispatchSyncConfig(ctx context.Context, stewardIDs []string, d syncDispatch) ([]string, error) {
+	ch := make(chan stewardDispatchResult, len(stewardIDs))
+
+	for _, id := range stewardIDs {
 		id := id
 		_, publishErr := e.publisher.PublishCommandWithCallback(
 			ctx, id,
-			controlplaneTypes.CommandSyncConfig, nil,
-			batchStepTimeout,
+			controlplaneTypes.CommandSyncConfig, d.params,
+			d.timeout,
 			func(event *controlplaneTypes.Event) {
 				success := event.Type == controlplaneTypes.EventCommandCompleted
 				ch <- stewardDispatchResult{stewardID: id, success: success}
 			},
 			func() {
-				e.logger.Warn("Batch dispatch timed out for steward",
+				e.logger.Warn(d.timedOut,
 					"steward_id", logging.SanitizeLogValue(id))
 				ch <- stewardDispatchResult{stewardID: id, success: false}
 			},
@@ -263,14 +283,21 @@ func (e *RollingBatchExecutor) dispatchBatch(ctx context.Context, batch []string
 			continue
 		}
 		if publishErr != nil {
-			e.logger.Error("Failed to dispatch to steward",
-				"steward_id", logging.SanitizeLogValue(id), "error", publishErr)
+			e.logger.Error(d.sendFailed,
+				"steward_id", logging.SanitizeLogValue(id),
+				"error", logging.SanitizeLogValue(publishErr.Error()))
 			ch <- stewardDispatchResult{stewardID: id, success: false}
 		}
 	}
 
+	return collectFailed(ctx, ch, len(stewardIDs))
+}
+
+// collectFailed waits for n dispatch results and returns the IDs of the stewards
+// that failed.
+func collectFailed(ctx context.Context, ch <-chan stewardDispatchResult, n int) ([]string, error) {
 	var failedIDs []string
-	for range batch {
+	for i := 0; i < n; i++ {
 		select {
 		case r := <-ch:
 			if !r.success {

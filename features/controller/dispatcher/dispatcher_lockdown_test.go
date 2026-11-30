@@ -6,6 +6,7 @@ package dispatcher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -79,6 +80,7 @@ type lockdownHarness struct {
 	*actionHarness
 	pred  *lockedSet
 	audit *gateAudit
+	logs  *logging.CapturingLogger
 }
 
 // newLockdownHarness wires a dispatcher whose control plane is gated. withPrecheck
@@ -102,9 +104,10 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 	inner := &testControlPlane{}
 	cp := &gatedControlPlane{testControlPlane: inner, gate: cpinterfaces.NewLockdownGate(pred, audit)}
 
+	logs := logging.NewCapturingLogger()
 	cfg := &Config{
 		Queue: q, ControlPlane: cp, Signer: testCommandSigner{}, TermSource: staticTermSource{term: testActionTerm},
-		PollInterval: 24 * time.Hour, Logger: logging.NewNoopLogger(),
+		PollInterval: 24 * time.Hour, Logger: logs,
 	}
 	if withPrecheck {
 		cfg.Lockdown = pred
@@ -119,7 +122,7 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 
 	return &lockdownHarness{
 		actionHarness: &actionHarness{cp: inner, q: q, keys: keys, store: store, manager: manager, d: d},
-		pred:          pred, audit: audit,
+		pred:          pred, audit: audit, logs: logs,
 	}
 }
 
@@ -205,16 +208,68 @@ func TestDispatcher_Lockdown_AutomatedExecutionRefusedAndRecorded(t *testing.T) 
 	}
 }
 
-// A lookup error is treated as locked by the dispatcher pre-check.
-func TestDispatcher_Lockdown_LookupErrorRefuses(t *testing.T) {
-	h := newLockdownHarness(t, true)
-	h.pred.err = errors.New("store unavailable")
-	h.trackedJob(t, "any", "exec-err", map[string]interface{}{script.MetaOperatorPrincipal: "alice"}, inlineExec())
-	// Operator-origin scripts are allowed even on a lookup error only if the gate allows them;
-	// the gate treats a lookup error as a refusal, so nothing is sent.
-	h.d.dispatchForDevice(context.Background(), "any")
-	assert.Zero(t, h.cp.sentCount())
-	assert.Equal(t, run.ResultCodeRefused, h.onlyJob(t, "run-exec-err").ResultCode)
+// An unreadable lockdown status is not a lockdown: nothing is sent, the job is not
+// refused or ended, the device slot is free and the entry stays queued for re-queue.
+func TestDispatcher_Lockdown_LookupErrorLeavesScriptForRequeue(t *testing.T) {
+	origins := map[string]map[string]interface{}{
+		"operator":  {script.MetaOperatorPrincipal: "alice"},
+		"automated": nil,
+	}
+	for _, precheck := range []bool{true, false} {
+		for origin, meta := range origins {
+			t.Run(fmt.Sprintf("precheck=%v/%s", precheck, origin), func(t *testing.T) {
+				h := newLockdownHarness(t, precheck)
+				h.pred.err = errors.New("store unavailable")
+				h.trackedJob(t, "any", "exec-err", meta, inlineExec())
+
+				h.d.dispatchForDevice(context.Background(), "any")
+
+				assert.Zero(t, h.cp.sentCount())
+				if precheck {
+					assert.Zero(t, h.keys.GetKeyCount(), "nothing is prepared when the status is unavailable")
+				}
+				got := h.onlyJob(t, "run-exec-err")
+				assert.NotEqual(t, run.ResultCodeRefused, got.ResultCode)
+				assert.False(t, got.Status.IsTerminal())
+				assert.False(t, h.lockHeld("any"))
+				entries := h.q.PeekForDevice("any")
+				require.Len(t, entries, 1, "the entry is not cancelled")
+				assert.Equal(t, "exec-err", entries[0].ExecutionID)
+				assert.Equal(t, script.QueueStateDispatched, entries[0].State)
+				h.assertLoggedStatusUnavailable(t)
+			})
+		}
+	}
+}
+
+// An unreadable lockdown status ends a steward action as failed, not refused, and
+// nothing is sent.
+func TestDispatcher_Lockdown_LookupErrorFailsStewardAction(t *testing.T) {
+	for _, precheck := range []bool{true, false} {
+		t.Run(fmt.Sprintf("precheck=%v", precheck), func(t *testing.T) {
+			h := newLockdownHarness(t, precheck)
+			h.pred.err = errors.New("store unavailable")
+			runID, _ := h.enqueueAction(t, "any-act", "service.stop", x509ActionProof)
+
+			h.d.dispatchForDevice(context.Background(), "any-act")
+
+			assert.Zero(t, h.cp.sentCount())
+			job := h.onlyJob(t, runID)
+			assert.Equal(t, run.JobStatusFailed, job.Status)
+			assert.Equal(t, run.ResultCodeFailed, job.ResultCode)
+			assert.False(t, h.lockHeld("any-act"))
+			assert.Empty(t, h.q.PeekForDevice("any-act"), "a failed action is not retried")
+			h.assertLoggedStatusUnavailable(t)
+		})
+	}
+}
+
+func (h *lockdownHarness) assertLoggedStatusUnavailable(t *testing.T) {
+	t.Helper()
+	_, unavailable := h.logs.FindWarn("Execution not sent: lockdown status unavailable")
+	assert.True(t, unavailable)
+	_, lockedDown := h.logs.FindWarn("Execution refused: steward is locked down")
+	assert.False(t, lockedDown, "an unreadable status is not logged as a lockdown")
 }
 
 // An execution queued while the steward was normal is refused at send time once it

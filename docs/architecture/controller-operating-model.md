@@ -1082,11 +1082,15 @@ it is never hidden from default steward lists, and fleet health counts it with i
 tamper codes.
 
 **Telling the steward.** The lockdown predicate reads the durable status on every
-call (nothing is cached, so every node sees a transition on its next call) and fails
-closed: a missing store, unknown steward or read error counts as locked. The
-controller sends `TamperState{locked}` as each control stream registers and again on
-every transition (restore, return to trusted, entering `tampered`). An offline steward
-learns on its next connect.
+call (nothing is cached, so every node sees a transition on its next call). When the
+status cannot be established (a missing store, no steward record or a read error) it
+returns an error and every consumer fails closed. The command gate refuses the
+command with `ErrStewardStatusUnavailable` ("steward status unavailable: command
+refused"), which is distinct from the tamper refusal `ErrStewardLockedDown`; steward
+pulls and controller-originated stream requests refuse as the table below describes.
+The controller sends `TamperState{locked}` as each control stream registers and again
+on every transition (restore, return to trusted, entering `tampered`); a lookup error
+is sent as locked. An offline steward learns on its next connect.
 
 #### What `tampered` Blocks and Allows
 
@@ -1095,7 +1099,7 @@ learns on its next connect.
 | Control-channel admission, heartbeats | **Allowed.** The steward must keep reporting; revocation and approval gates still apply |
 | DNA inventory, logs and events, inbound uploads | **Allowed** (a locked steward sends host facts only) |
 | Certificate renewal (`/refresh/complete`) | **Allowed** under the tenant's ordinary refresh policy, with no extra queueing reason. The response is the new client certificate and its issuer chain only: no CA, signing certificate, server certificate, transport address or identity fields. The status is unchanged and the issuance is audited as `steward_tamper_renewal` |
-| Controller-pushed commands | **Denied by default.** The one allow-list `CommandLockdownPolicy` lets `execute_script`, `open_terminal`, `steward_action`, `observe_modules`, `sync_dna`, `reconnect` and `relay_response` through, and only when the context carries the operator-origin marker. `sync_config`, `push_signing_cert`, `push_steward_binary` and any type not listed are denied even from an operator. Every automated or controller-originated command is denied because it carries no marker. The gate runs before the registry lookup, so a locked steward attached to another node is refused and never forwarded. Refusals are audited as `command_refused_locked_down`; each operator command let through as `operator_command_to_locked_steward` |
+| Controller-pushed commands | **Denied by default.** The one allow-list `CommandLockdownPolicy` lets `execute_script`, `open_terminal`, `steward_action`, `observe_modules`, `sync_dna`, `reconnect` and `relay_response` through, and only when the context carries the operator-origin marker. `sync_config`, `push_signing_cert`, `push_steward_binary` and any type not listed are denied even from an operator. Every automated or controller-originated command is denied because it carries no marker. The gate runs before the registry lookup, so a locked steward attached to another node is refused and never forwarded. Refusals are audited as `command_refused_locked_down`; each operator command let through as `operator_command_to_locked_steward`. A command to a steward whose status cannot be read is refused with `ErrStewardStatusUnavailable` and nothing is sent; it is not a tamper lockdown. The refusal is audited under the same action with reason `lookup_failed` and logged as `Command refused: steward lockdown status unavailable`. A batch step counts such a steward as failed, while a tampered steward is refused and skipped. The script dispatcher frees the device slot and leaves an `execute_script` entry in the queue, where a later dispatch cycle for the device tries it again, and ends a `steward_action` as failed |
 | Config fan-out and push | **Excluded**: config fan-out skips a steward whose status is `tampered` |
 | Steward-initiated pulls: `SyncConfig`, `FetchModuleBundle`, the controller-to-steward half of `BulkTransfer`, `IssueInitialCredential` | **Refused** with the typed `FailedPrecondition` error `controller.locked_down` (domain `cfgms.io`), which the steward tells apart from an identity rejection and answers by entering report-only. A lookup error refuses too |
 | Controller-originated requests over a steward-opened stream (`TelemetryRequest`, osquery queries) | **Run only with the operator-origin marker**; otherwise `ErrStewardLockedDown` |
@@ -1679,6 +1683,8 @@ reaches already-connected stewards on their next connect.
 - **Controller-originated and `LockdownDenied`.** Only the `TransportAddressHook`
   connect hook sends it, never an operator path. A locked-down steward refuses it; the
   hook treats that refusal (`ErrStewardLockedDown`) as expected, not as a failure.
+  When the steward's lockdown status cannot be read the command is not sent and the
+  hook returns `ErrStewardStatusUnavailable`, which the connect path logs.
 - **Signed only.** The hook is registered only where a command signer is configured
   (a certificate manager exists).
 - **Unresolvable address sends nothing.** When `listen_addr` binds `0.0.0.0` and
