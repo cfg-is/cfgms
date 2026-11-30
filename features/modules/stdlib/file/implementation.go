@@ -245,27 +245,7 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 		"resource_type", "file")
 
 	if fileConfig.State == "absent" {
-		// #nosec G304 -- path validated by security.ValidateAndCleanPath above
-		if err := os.Remove(cleanPath); err != nil {
-			if os.IsNotExist(err) {
-				logger.InfoCtx(ctx, "File already absent",
-					"operation", "file_set",
-					"resource_id", logging.SanitizeLogValue(resourceID),
-					"status", "no_change")
-				return nil
-			}
-			logger.ErrorCtx(ctx, "Failed to remove file",
-				"operation", "file_set",
-				"resource_id", logging.SanitizeLogValue(resourceID),
-				"error_code", "FILE_REMOVAL_FAILED",
-				"error_details", err.Error())
-			return err
-		}
-		logger.InfoCtx(ctx, "File removed successfully",
-			"operation", "file_set",
-			"resource_id", logging.SanitizeLogValue(resourceID),
-			"status", "completed")
-		return nil
+		return m.removeFile(ctx, logger, resourceID, cleanPath)
 	}
 
 	// Reject out-of-range values before any platform-specific handling so that
@@ -284,6 +264,10 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 		return ErrPermissionsNotSupportedOnPlatform
 	}
 
+	// Only a declared mode is enforced exactly. Without one the create mode stays
+	// umask-reduced and an existing mode is kept, so the module never makes a file
+	// more open than the host's umask or the file's current mode allows.
+	exactMode := fileConfig.Permissions != 0
 	if fileConfig.Permissions == 0 && fileConfig.WindowsACL == nil {
 		fileConfig.Permissions = int(defaultFileMode())
 	}
@@ -293,12 +277,12 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 			"operation", "file_set",
 			"resource_id", logging.SanitizeLogValue(resourceID),
 			"error_code", "CONFIG_VALIDATION_FAILED",
-			"error_details", err.Error())
+			"error_details", logging.SanitizeLogValue(err.Error()))
 		return err
 	}
 	// #nosec G115 -- FileConfig.Validate bounds permissions to the portable
 	// 0000..0777 mode range before converting to os.FileMode.
-	if err := security.SecureWriteFileWithPerms(fileConfig.AllowedBasePath, resourceID, []byte(fileConfig.Content), os.FileMode(fileConfig.Permissions)); err != nil {
+	if err := writeFileContent(fileConfig.AllowedBasePath, resourceID, []byte(fileConfig.Content), os.FileMode(fileConfig.Permissions), exactMode); err != nil {
 		return err
 	}
 
@@ -312,7 +296,7 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 				"operation", "file_set",
 				"resource_id", logging.SanitizeLogValue(resourceID),
 				"error_code", "WINDOWS_ACL_FAILED",
-				"error_details", err.Error())
+				"error_details", logging.SanitizeLogValue(err.Error()))
 			return err
 		}
 	}
@@ -325,6 +309,40 @@ func (m *fileModule) setFile(ctx context.Context, resourceID, cleanPath string, 
 		"status", "completed")
 
 	return nil
+}
+
+// removeFile removes the regular file at cleanPath; an already absent file is not an error.
+func (m *fileModule) removeFile(ctx context.Context, logger logging.Logger, resourceID, cleanPath string) error {
+	// #nosec G304 -- path validated by security.ValidateAndCleanPath in Set
+	if err := os.Remove(cleanPath); err != nil {
+		if os.IsNotExist(err) {
+			logger.InfoCtx(ctx, "File already absent",
+				"operation", "file_set",
+				"resource_id", logging.SanitizeLogValue(resourceID),
+				"status", "no_change")
+			return nil
+		}
+		logger.ErrorCtx(ctx, "Failed to remove file",
+			"operation", "file_set",
+			"resource_id", logging.SanitizeLogValue(resourceID),
+			"error_code", "FILE_REMOVAL_FAILED",
+			"error_details", logging.SanitizeLogValue(err.Error()))
+		return err
+	}
+	logger.InfoCtx(ctx, "File removed successfully",
+		"operation", "file_set",
+		"resource_id", logging.SanitizeLogValue(resourceID),
+		"status", "completed")
+	return nil
+}
+
+// writeFileContent writes data with exactly perm when exactMode, otherwise with
+// perm as the create mode only.
+func writeFileContent(basePath, resourceID string, data []byte, perm os.FileMode, exactMode bool) error {
+	if exactMode {
+		return security.SecureWriteFileExactPerms(basePath, resourceID, data, perm)
+	}
+	return security.SecureWriteFileWithPerms(basePath, resourceID, data, perm)
 }
 
 // setDirectory creates or updates a directory.
