@@ -1041,10 +1041,7 @@ so only a comment from a trusted author counts as the marker.
    `COLLABORATOR` only):
 
    ```bash
-   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{
-     latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""),
-     last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")
-   }'
+   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""), last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")}'
    ```
 
    Go on only when `latest_check` is not empty and is later than

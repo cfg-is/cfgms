@@ -111,6 +111,12 @@ When the founder says "I want…", "we need…", "let's add…":
    flow) for you and the founder. When the founder says its body may be
    public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.
    Pass that flag only on the founder's yes, never on your own judgement.
+   An owner's follow-up can carry a note that the run asked for protected
+   paths; techlead then rejects it as a question for the founder. When the
+   founder approves those paths, start `techlead` with
+   `<kind> --item <ITEM_ID> --protected-approved` (kind `fix` or `feature`).
+   It lists exactly the paths of the note under `## Protected Paths`. Pass
+   that flag only on the founder's yes.
 
 ```markdown
 ## Goal

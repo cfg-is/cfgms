@@ -43,7 +43,7 @@ Read these with the Read tool. A link is not proof that you read a file.
 ### What the caller passes
 
 ```
-<kind> <body_file> [--title "<title>"] [--item <ITEM_ID>] [--pin-update] [--release-private] [--cap <c1,c2>]
+<kind> <body_file> [--title "<title>"] [--item <ITEM_ID>] [--pin-update] [--release-private] [--protected-approved] [--cap <c1,c2>]
 ```
 
 | Argument | Meaning |
@@ -54,6 +54,7 @@ Read these with the Read tool. A link is not proof that you read a file.
 | `--item <ITEM_ID>` | The work already exists as a project item. Read its body with `project-queue.sh get-item`; `<body_file>` is then optional and, when given, replaces the item's body. Which statuses you accept: see [An existing project item](#an-existing-project-item---item). |
 | `--pin-update` | Only the `refresh-pins` hand-off passes it: a corrected body for a pin-bump issue that is already at `Ready`. |
 | `--release-private` | Only Reeve passes it, and only after the founder said that the body of a legacy private draft may be public. `/orc` never passes it. It counts only as a separate argument after `--item <ITEM_ID>`, with an explicit kind `fix` or `feature`. With the kind `auto`, or in any other place, ignore it and REJECT with `kind`. |
+| `--protected-approved` | Only Reeve passes it, and only after the founder approved the protected paths that an owner's follow-up asked for (the supervisor's "Protected paths asked for by the run were removed: …" note). `/orc` never passes it. Same rules as `--release-private`: a separate argument after `--item <ITEM_ID>`, explicit kind `fix` or `feature`; with `auto` or anywhere else, REJECT with `kind`. |
 | `--cap` | `cap:*` capability tags (`docs/product/roadmap.md`, Capability Tags). Optional. |
 
 A caller starts you with the `Agent` tool, `subagent_type: techlead`, and puts
@@ -512,9 +513,16 @@ quote it: REJECT with `private:held for the founder`, write the record, and stop
   that starts `Protected paths asked for by the run were removed: …`.
   Leave both lines out of the body you file: the marker is a routing mark,
   not content. Never add a `## Protected Paths` section for a follow-up on
-  your own. When the note names paths, REJECT with
-  `question:protected paths asked for by the run: <paths>; the founder or Reeve decides`,
-  so that the request reaches the founder. Otherwise create the issue from
+  your own. When the note names paths:
+  - without `--protected-approved`: REJECT with
+    `question:protected paths asked for by the run: <paths>; the founder or Reeve decides`,
+    so that the request reaches the founder;
+  - with `--protected-approved` (the founder said yes, through Reeve): list
+    exactly the paths the note names under `## Protected Paths` in the body
+    you file, one per list item, each an exact file path. No glob and no
+    directory: the owner run matches exact paths only, so a glob unlocks
+    nothing. A note entry that is not an exact file path is a REJECT with
+    `question`. Otherwise create the issue from
   your checked body with the fix or feature steps above, then remove the old
   draft so that it is not built twice:
   `./.claude/tooling/scripts/project-queue.sh delete-item <OLD_ITEM_ID>`.
