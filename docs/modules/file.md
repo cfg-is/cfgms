@@ -38,7 +38,9 @@ The file module manages files, directories, and symlinks on managed endpoints. T
 
 When `type` is absent or `"file"`, the module manages file content, permissions, and ownership. The resource ID passed by the framework is the file path.
 
-On Linux and macOS, when `permissions` (or the `mode` alias) is set, the file has exactly that mode after apply, for new and existing files, whatever the steward's umask. When the mode has to change, a file that has more than one hard link is refused. On Windows `permissions` is rejected (see the field table).
+On Linux and macOS, when `permissions` (or the `mode` alias) is set, the file has exactly that mode after apply, for new and existing files, whatever the steward's umask. On Windows `permissions` is rejected (see the field table).
+
+On Linux and macOS a file that has more than one hard link is always refused, whether or not `permissions` is set: the apply reports the error `file has more than one hard link`, and the file keeps its content and mode under every one of its names.
 
 On Linux and macOS, when `permissions` is not set, a new file is created with mode `0644` reduced by the process umask, and the mode of an existing file is left as it is. The module reads the steward's umask and expects a file it creates to have mode `0644` with the umask bits cleared; the steward's debug log states the umask and that expected mode. When the module creates a file whose mode is different (for example because the directory has a default ACL), that apply reports an error naming the umask, the expected mode and the actual mode. The file stays in place with its content and ownership; declaring `permissions` enforces a mode.
 

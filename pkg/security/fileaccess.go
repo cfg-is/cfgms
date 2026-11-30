@@ -84,6 +84,10 @@ var ErrNotRegularFile = errors.New("not a regular file")
 var ErrSymlinkInPath = errors.New("symbolic link in path")
 
 // ErrHardLinkedLeaf reports that the file to write has more than one hard link.
+//
+// On Linux and macOS every secure write refuses such a file and leaves it
+// unchanged, because the content, and in an exact-mode write the mode, would
+// change under every name of the file, including names outside the base directory.
 var ErrHardLinkedLeaf = errors.New("file has more than one hard link")
 
 // ReadRegularFileNoSymlinks reads relPath from inside the directory baseDir
@@ -142,6 +146,8 @@ func ReadRegularFileNoSymlinks(baseDir, relPath string) ([]byte, os.FileInfo, er
 //
 // Files are written with 0600 permissions (owner read/write only) by default.
 // Directories are created with 0750 permissions if they don't exist.
+// On Linux and macOS a file with more than one hard link is refused with
+// ErrHardLinkedLeaf and left unchanged.
 func SecureWriteFile(basePath, userPath string, data []byte) error {
 	return secureWrite(basePath, userPath, data, 0600, false)
 }
@@ -150,6 +156,8 @@ func SecureWriteFile(basePath, userPath string, data []byte) error {
 //
 // perm is the create mode only: the process umask reduces it and an existing file
 // keeps its mode. SecureWriteFileExactPerms enforces the mode.
+// On Linux and macOS a file with more than one hard link is refused with
+// ErrHardLinkedLeaf and left unchanged.
 func SecureWriteFileWithPerms(basePath, userPath string, data []byte, perm os.FileMode) error {
 	return secureWrite(basePath, userPath, data, perm, false)
 }
@@ -157,8 +165,8 @@ func SecureWriteFileWithPerms(basePath, userPath string, data []byte, perm os.Fi
 // SecureWriteFileExactPerms writes a file like SecureWriteFileWithPerms and leaves
 // it with exactly perm, whatever the umask and whether or not it already existed.
 //
-// When the mode has to change, a file with more than one hard link is refused with
-// ErrHardLinkedLeaf, because the mode would change under every one of its names.
+// On Linux and macOS a file with more than one hard link is refused with
+// ErrHardLinkedLeaf and left unchanged, whether or not its mode has to change.
 // On Windows, which has no permission bits, it behaves as SecureWriteFileWithPerms.
 func SecureWriteFileExactPerms(basePath, userPath string, data []byte, perm os.FileMode) error {
 	return secureWrite(basePath, userPath, data, perm, true)
