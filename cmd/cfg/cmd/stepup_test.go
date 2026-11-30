@@ -791,6 +791,16 @@ type presenceController struct {
 	guarded    []string // X-Presence-Token of each guarded request ("" for the first try)
 	guardedOK  int
 	beginRPID  string // when set, the begin response names this rpId
+	// rejectTokenPlain makes the guarded route answer a request carrying a presence
+	// token with an ordinary 401 (no CFGMS-StepUp).
+	rejectTokenPlain bool
+}
+
+// setRejectTokenPlain sets rejectTokenPlain under the lock the handler reads it with.
+func (pc *presenceController) setRejectTokenPlain(v bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	pc.rejectTokenPlain = v
 }
 
 type presenceCeremony struct {
@@ -925,7 +935,13 @@ func (pc *presenceController) guard(w http.ResponseWriter, r *http.Request) {
 	pc.guarded = append(pc.guarded, token)
 	rec, live := pc.tokens[token]
 	delete(pc.tokens, token)
+	rejectPlain := pc.rejectTokenPlain
 	pc.mu.Unlock()
+
+	if token != "" && rejectPlain {
+		pc.f.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		return
+	}
 
 	if token == "" {
 		w.Header().Set("WWW-Authenticate", guardedPresenceChallenge)

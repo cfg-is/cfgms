@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
+	secretsinterfaces "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/security"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -50,6 +51,10 @@ func TestMain(m *testing.M) {
 	}
 
 	systemBundlePathFn = func() string { return bundleFilePath }
+
+	// No test reaches the real OS keychain: the session store is unavailable unless a
+	// test injects one (overrideSessionStore).
+	sessionStoreFn = func() (secretsinterfaces.SecretStore, error) { return nil, nil }
 
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)

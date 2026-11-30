@@ -173,16 +173,25 @@ the excluded shapes. Fix it and run `enroll` again.
 ### 8. Run as the agent
 
 Every `cfg` command takes `--authenticator <name>` (or `CFGMS_AUTHENTICATOR`). `cfg`
-logs in with the passkey, uses the session for that one command and logs out. Nothing
-is cached on disk. The agent does not use `cfg connect` and cannot combine
-`--authenticator` with `--bundle`.
+uses the authenticator's stored web session, which lives in the OS keychain under
+`cfgms/authenticator-session/<name>`. When there is none, or the controller refuses it
+(expired, revoked), `cfg` logs in again with the passkey, stores the new session and
+repeats the request once; no person is involved. `cfg login --authenticator agent-1`
+logs in ahead of time, and `cfg disconnect --authenticator agent-1` ends the session on
+the controller and removes the keychain entry. On a host where no OS keychain is
+available, `cfg` logs in for that command only, holds the session in memory and logs out
+when the command ends. The agent does not use `cfg connect` and cannot combine
+`--authenticator` with `--bundle`. Details are in
+[Running commands with `--authenticator`](operator-credentials.md#running-commands-with---authenticator).
 
 ```bash
+cfg login --authenticator agent-1
 cfg --authenticator agent-1 workflow list --url <controller-url>
 cfg --authenticator agent-1 steward list acme-corp/all
 cfg --authenticator agent-1 account create --username ops-user-1 --tenant-id acme-corp --permission steward:list
 cfg --authenticator agent-1 steward exec acme-corp/web-01 --command "hostname" --shell bash --passkey
 cfg --authenticator agent-1 workflow publish nightly-patch 1.2.0
+cfg disconnect --authenticator agent-1
 ```
 
 - **Tenant users.** `account create` creates accounts in the agent's own tenant, within

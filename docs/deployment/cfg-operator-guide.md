@@ -223,6 +223,13 @@ reference](../administration/operator-credentials.md#login-and-reconnect))
 and leaves no session behind. A timeout names `cfg credential enrol` (below)
 as the headless alternative.
 
+An automated agent logs in with its software authenticator instead of a browser:
+`cfg login --authenticator <name>` (or `CFGMS_AUTHENTICATOR=<name> cfg login`). It
+needs no `--url`, opens no browser and creates no `cfg connections` entry; the session
+is stored in the OS keychain in its own entry for that authenticator and a person's
+session is not touched. See
+[Running commands with `--authenticator`](../administration/operator-credentials.md#running-commands-with---authenticator).
+
 ## 4. Headless Enrolment (No Browser, No Bundle)
 
 For a machine that cannot open a browser at all — headless, no display, `cfg
@@ -462,6 +469,15 @@ No active session.
 After disconnecting, any `cfg` subcommand that requires authentication will
 return an error until you run `cfg connect` again.
 
+To end an authenticator's session, run `cfg disconnect --authenticator <name>`. It
+ends the session on the controller, removes that authenticator's keychain entry and
+prints `Disconnected authenticator "<name>".` When the controller cannot be reached
+or does not confirm that the session ended, the entry is kept and the command fails,
+so it can be run again. `cfg disconnect` with no authenticator selected (neither
+`--authenticator` nor `CFGMS_AUTHENTICATOR`) never touches an authenticator's
+session. See
+[Running commands with `--authenticator`](../administration/operator-credentials.md#running-commands-with---authenticator).
+
 ## 10. One-Shot Use Without a Session
 
 The session model is the default for interactive operator use. For scripted or
@@ -610,6 +626,8 @@ submitting and reports the remaining stewards as not submitted.
 | Check active session | `cfg connections current` |
 | List all connections | `cfg connections list` |
 | Disconnect | `cfg disconnect` |
+| Log in with a software authenticator (agent) | `cfg login --authenticator <name>` |
+| Disconnect a software authenticator's session (agent) | `cfg disconnect --authenticator <name>` |
 
 ## Related Docs
 

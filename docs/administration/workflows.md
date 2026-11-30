@@ -126,10 +126,10 @@ cfg workflow publish nightly-patch 1.2.0 --authenticator agent-1 --json
 ceremony only over a cookie session established by a passkey login, so an mTLS bundle
 or a bearer session token cannot publish. `--authenticator <name>` (or
 `CFGMS_AUTHENTICATOR`) is therefore required; without it the command fails before any
-network call. The command logs in with that authenticator (see
-[Agent software authenticator](operator-credentials.md#agent-software-authenticator)),
-signs the publish challenge exactly as the controller issued it, and ends the session
-when it finishes. The authenticator's account must hold `workflow:publish` for the
+network call. The command uses that authenticator's stored session, logging in when
+there is none, and leaves it in place (see
+[Running commands with `--authenticator`](operator-credentials.md#running-commands-with---authenticator)).
+It signs the publish challenge exactly as the controller issued it. The authenticator's account must hold `workflow:publish` for the
 workflow's tenant, and the controller must have publishing enabled.
 
 The command does not create or edit the version, and it does not unpublish or list

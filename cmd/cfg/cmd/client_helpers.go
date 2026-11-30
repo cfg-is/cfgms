@@ -135,10 +135,10 @@ func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*A
 // then falls through to resolveBundleClient.
 //
 // When an authenticator is selected (--authenticator or CFGMS_AUTHENTICATOR) it is
-// the only credential: the passkey login ceremony runs first and the resulting web
-// session (held in memory, never stored) is used for the command. The session is
-// ended on the controller when the command finishes (see closeWebSessions).
-// Combining it with --bundle or --no-bundle is refused.
+// the only credential: its web session stored in the OS keychain is reused, and the
+// passkey login ceremony runs when there is none or it has lapsed (see
+// resolveAuthenticatorClient). Combining it with --bundle or --no-bundle is refused.
+// A web record under the person's key is never used here.
 //
 // Falls through to bundle auth unconditionally when:
 //   - bundlePath is set (--bundle flag)
@@ -167,10 +167,22 @@ func resolveSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	}
 
 	rec, err := loadSessionToken()
-	if err != nil || rec == nil || time.Now().After(rec.AbsoluteExpiry) {
+	if err != nil || !personSessionUsable(rec) {
 		return resolveBundleClient(apiURL, tlsInsecure, serverName)
 	}
 	return newSessionTokenClient(rec, tlsInsecure, serverName)
+}
+
+// personSessionUsable reports whether rec (from loadSessionToken, which only returns a
+// person's bearer record) has not passed its absolute expiry.
+func personSessionUsable(rec *sessionRecord) bool {
+	return rec != nil && !time.Now().After(rec.AbsoluteExpiry)
+}
+
+// tlsInsecureRequested reports a TLS-skip request from a command's --tls-insecure flag
+// or CFGMS_TLS_INSECURE=true.
+func tlsInsecureRequested(flag bool) bool {
+	return flag || os.Getenv("CFGMS_TLS_INSECURE") == "true"
 }
 
 // newSessionTokenClient builds the bearer-session client for the stored session rec.
@@ -215,22 +227,27 @@ func newSessionTokenClient(rec *sessionRecord, tlsInsecure bool, serverName stri
 	return client, err
 }
 
-// resolveAuthenticatorClient logs in with the named authenticator and queues the
-// logout that ends its session when the command finishes (see closeWebSessions).
+// resolveAuthenticatorClient returns the client of the named authenticator's web
+// session. The credential refusals and the registered record come first, before any
+// network call or keychain read; then the stored session is reused when it is usable,
+// else a login runs and its session is stored. When it cannot be stored the session is
+// kept for this command only and ended when the command finishes (see
+// sessionNotStored).
 func resolveAuthenticatorClient(name, apiURL string, tlsInsecure bool, serverName string) (*APIClient, error) {
-	client, closeFn, err := loginWithAuthenticator(context.Background(), name, apiURL, tlsInsecure, serverName)
+	ctx := context.Background()
+	// Callers pass their own flag value (some a constant false): the environment's
+	// TLS-skip request is refused here too.
+	session, err := openAuthenticatorSession(ctx, name, apiURL, tlsInsecureRequested(tlsInsecure), serverName)
 	if err != nil {
 		return nil, err
 	}
-	registerWebSessionCloser(closeFn)
-
+	client, err := session.open(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// The session answers presence challenges itself with the same authenticator, so
 	// a guarded request never needs a browser or a human.
-	rec, err := loadRegisteredAuthenticator(context.Background(), name)
-	if err != nil {
-		return nil, err
-	}
-	auth, err := rec.authenticator()
+	auth, err := session.authenticator()
 	if err != nil {
 		return nil, err
 	}

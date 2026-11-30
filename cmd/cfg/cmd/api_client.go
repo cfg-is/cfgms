@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -75,12 +76,18 @@ func requireTLSInsecureForSession() error {
 type APIClient struct {
 	baseURL          string
 	bearerToken      string
-	webSession       bool   // cookie-session mode (APIClientConfig.WebSession)
-	csrfToken        string // sent as X-CSRF-Token on unsafe methods in web-session mode
+	webSession       bool       // cookie-session mode (APIClientConfig.WebSession)
+	csrfMu           sync.Mutex // guards csrfToken: several goroutines may share one client
+	csrfToken        string     // sent as X-CSRF-Token on unsafe methods in web-session mode
 	httpClient       *http.Client
 	onTokenRenewed   func(newToken string) error
 	onUnauthorized   func() (*APIClient, error)
 	onStepUpRequired func(wwwAuthenticate, method, path string, bodyBytes []byte) (presenceToken string, err error)
+
+	onSessionCookieRotated func(newValue string) error
+	webSessionRecovery     []func() bool
+	recoveryMu             sync.Mutex // serialises web-session recovery steps
+	failedCookie           string     // cookie of the request a running recovery step is for; guarded by recoveryMu
 }
 
 // BaseURL returns the controller URL this client is configured against, so a
@@ -102,7 +109,8 @@ type APIClientConfig struct {
 	ServerName    string // Server name for TLS verification (extracted from URL if empty)
 
 	// WebSession selects the web-session mode: the client holds an in-memory cookie
-	// jar (never persisted) and sends the session's CSRF token as X-CSRF-Token on
+	// jar (the jar itself is never written anywhere; storing a session in the OS
+	// keychain is the caller's job, see authenticatorSession) and sends the session's CSRF token as X-CSRF-Token on
 	// unsafe methods. It is mutually exclusive with BearerToken and a client
 	// certificate, requires an https BaseURL, and refuses TLSInsecure: a session
 	// cookie is a replayable credential and must only go to a TLS-verified
@@ -110,6 +118,23 @@ type APIClientConfig struct {
 	// header can be forwarded to another host. The login ceremony that produces the
 	// session lives in authenticator_login.go.
 	WebSession bool
+
+	// WebSessionCookie and WebCSRFToken seed the cookie jar with a stored web session
+	// (the session and CSRF cookies, Secure, Path "/", for BaseURL) and set the CSRF
+	// header token. Both or neither; WebSession only.
+	WebSessionCookie string
+	WebCSRFToken     string
+
+	// OnSessionCookieRotated is called after a response that sets the session cookie
+	// to a new, non-clearing value. Its error never fails the request (best-effort
+	// write-back). WebSession only.
+	OnSessionCookieRotated func(newValue string) error
+
+	// WebSessionRecovery is the ordered list of steps run on an ordinary 401 (no
+	// CFGMS-StepUp) in web-session mode. A step returns true when the client now holds
+	// a different session; the request is then sent once more. Each step runs at most
+	// once per request. WebSession only.
+	WebSessionRecovery []func() bool
 
 	// OnTokenRenewed is called after each response when the server issues a renewed
 	// session token via the X-Session-Token response header. Nil = no-op.
@@ -174,10 +199,8 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 		return nil, fmt.Errorf("config cannot be nil")
 	}
 
-	if cfg.WebSession {
-		if err := validateWebSessionConfig(cfg); err != nil {
-			return nil, err
-		}
+	if err := validateWebSessionConfig(cfg); err != nil {
+		return nil, err
 	}
 
 	tlsConfig, err := buildClientTLSConfig(cfg)
@@ -200,15 +223,21 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 
-	return &APIClient{
-		baseURL:          cfg.BaseURL,
-		bearerToken:      cfg.BearerToken,
-		webSession:       cfg.WebSession,
-		onTokenRenewed:   cfg.OnTokenRenewed,
-		onUnauthorized:   cfg.OnUnauthorized,
-		onStepUpRequired: cfg.OnStepUpRequired,
-		httpClient:       httpClient,
-	}, nil
+	client := &APIClient{
+		baseURL:                cfg.BaseURL,
+		bearerToken:            cfg.BearerToken,
+		webSession:             cfg.WebSession,
+		onTokenRenewed:         cfg.OnTokenRenewed,
+		onUnauthorized:         cfg.OnUnauthorized,
+		onStepUpRequired:       cfg.OnStepUpRequired,
+		onSessionCookieRotated: cfg.OnSessionCookieRotated,
+		webSessionRecovery:     cfg.WebSessionRecovery,
+		httpClient:             httpClient,
+	}
+	if cfg.WebSessionCookie != "" {
+		client.adoptWebSession(cfg.WebSessionCookie, cfg.WebCSRFToken)
+	}
+	return client, nil
 }
 
 // buildClientTLSConfig builds the TLS configuration for cfg using pkg/cert.
@@ -260,8 +289,15 @@ func verifiedClientTLSConfig(cfg *APIClientConfig) (*tls.Config, error) {
 }
 
 // validateWebSessionConfig refuses a web-session configuration that would weaken
-// the credential: a second credential, an unverified server or a non-https URL.
+// the credential: a second credential, an unverified server or a non-https URL, and
+// web-session fields without WebSession or a half-seeded session.
 func validateWebSessionConfig(cfg *APIClientConfig) error {
+	if err := validateWebSessionFields(cfg); err != nil {
+		return err
+	}
+	if !cfg.WebSession {
+		return nil
+	}
 	if cfg.BearerToken != "" || cfg.ClientCertPEM != nil || cfg.ClientKeyPEM != nil {
 		return fmt.Errorf("a web session cannot be combined with another credential: provide exactly one credential")
 	}
@@ -271,6 +307,20 @@ func validateWebSessionConfig(cfg *APIClientConfig) error {
 	u, err := url.Parse(cfg.BaseURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 		return fmt.Errorf("a web session requires an https controller URL")
+	}
+	return nil
+}
+
+// validateWebSessionFields refuses the web-session-only fields without WebSession and
+// one session seed without the other.
+func validateWebSessionFields(cfg *APIClientConfig) error {
+	used := cfg.WebSessionCookie != "" || cfg.WebCSRFToken != "" ||
+		cfg.OnSessionCookieRotated != nil || len(cfg.WebSessionRecovery) > 0
+	if used && !cfg.WebSession {
+		return fmt.Errorf("web-session settings require a web session")
+	}
+	if (cfg.WebSessionCookie == "") != (cfg.WebCSRFToken == "") {
+		return fmt.Errorf("a stored web session needs both its session cookie and its CSRF token")
 	}
 	return nil
 }
@@ -615,22 +665,62 @@ func (c *APIClient) doRequestWithContentType(ctx context.Context, method, path s
 	return c.execRequest(ctx, method, path, bodyBytes, contentType, true, "")
 }
 
+// apiRequest is a buffered request that can be sent again on a retry.
+type apiRequest struct {
+	method, path, contentType string
+	body                      []byte
+}
+
 // execRequest is the inner send-and-receive loop shared by doRequestWithContentType
 // and the 401-fallback retry path. allowFallback prevents infinite recursion.
 // presenceToken, when non-empty, is attached as X-Presence-Token (step-up retry path).
 func (c *APIClient) execRequest(ctx context.Context, method, path string, bodyBytes []byte, contentType string, allowFallback bool, presenceToken string) (*http.Response, error) {
+	r := apiRequest{method: method, path: path, contentType: contentType, body: bodyBytes}
+	resp, sentCookie, err := c.send(ctx, r, presenceToken)
+	if err != nil {
+		return nil, err
+	}
+	if allowFallback && resp.StatusCode == http.StatusUnauthorized {
+		return c.handleUnauthorized(ctx, resp, r, sentCookie)
+	}
+	return resp, nil
+}
+
+// send builds and sends r once, writes back a renewed bearer token or a rotated
+// session cookie, and returns the response with the session cookie value the request
+// was sent with ("" when the client holds none).
+func (c *APIClient) send(ctx context.Context, r apiRequest, presenceToken string) (*http.Response, string, error) {
+	req, err := c.buildRequest(ctx, r, presenceToken)
+	if err != nil {
+		return nil, "", err
+	}
+	sentCookie, sentCSRF := c.sessionCookie(), c.webCSRF()
+	resp, err := c.httpClient.Do(req) // #nosec G704 — see buildRequest
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Rolling token renewal: persist the rotated token when the server issues one.
+	if newToken := resp.Header.Get("X-Session-Token"); newToken != "" && c.onTokenRenewed != nil {
+		_ = c.onTokenRenewed(newToken) // best-effort; never fail the request
+	}
+	c.noteSessionCookieRotation(resp, sentCookie, sentCSRF)
+	return resp, sentCookie, nil
+}
+
+// buildRequest builds the HTTP request for r with the client's credential headers.
+//
+// Go's http.NewRequestWithContext normalizes percent-encoded slashes (%2F → /) in path
+// segments when it re-parses the URL string, so the request URL is built manually: the
+// pre-encoded path is applied via RawPath, which is restored after the request is built.
+func (c *APIClient) buildRequest(ctx context.Context, r apiRequest, presenceToken string) (*http.Request, error) {
 	base, err := url.Parse(c.baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse base URL: %w", err)
 	}
 
 	// Split path from query string — only the path portion needs RawPath treatment.
-	rawPath := path
-	rawQuery := ""
-	if idx := strings.IndexByte(path, '?'); idx >= 0 {
-		rawPath = path[:idx]
-		rawQuery = path[idx+1:]
-	}
+	rawPath, rawQuery, _ := strings.Cut(r.path, "?")
 
 	// Decode the path-only portion so we can set both Path and RawPath correctly.
 	// url.URL.RequestURI() uses RawPath when set (and when it differs from the
@@ -644,14 +734,14 @@ func (c *APIClient) execRequest(ctx context.Context, method, path string, bodyBy
 	base.RawQuery = rawQuery
 
 	var bodyReader io.Reader
-	if bodyBytes != nil {
-		bodyReader = bytes.NewReader(bodyBytes)
+	if r.body != nil {
+		bodyReader = bytes.NewReader(r.body)
 	}
 
 	// #nosec G704 — SSRF FP: this is an admin CLI tool; the base URL is set by the
 	// operator via --url / CFGMS_API_URL or the admin bundle (operator-controlled config).
 	// No user-supplied tainted input reaches this URL construction path.
-	req, err := http.NewRequestWithContext(ctx, method, base.String(), bodyReader)
+	req, err := http.NewRequestWithContext(ctx, r.method, base.String(), bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -659,44 +749,118 @@ func (c *APIClient) execRequest(ctx context.Context, method, path string, bodyBy
 	// Restore our pre-encoded RawPath so the HTTP client sends the correct wire path.
 	req.URL.RawPath = base.RawPath
 
-	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Content-Type", r.contentType)
 	req.Header.Set("Accept", "application/json")
 	c.setCredentialHeaders(req, presenceToken)
+	return req, nil
+}
 
-	resp, err := c.httpClient.Do(req) // #nosec G704 — see comment above
-	if err != nil {
-		return nil, err
-	}
+// isStepUpChallenge reports whether a 401 carries the CFGMS-StepUp scheme.
+func isStepUpChallenge(resp *http.Response) bool {
+	return strings.HasPrefix(resp.Header.Get("WWW-Authenticate"), "CFGMS-StepUp")
+}
 
-	// Rolling token renewal: persist the rotated token when the server issues one.
-	if newToken := resp.Header.Get("X-Session-Token"); newToken != "" && c.onTokenRenewed != nil {
-		_ = c.onTokenRenewed(newToken) // best-effort; never fail the request
-	}
-
-	if allowFallback && resp.StatusCode == http.StatusUnauthorized {
-		wwwAuth := resp.Header.Get("WWW-Authenticate")
-		if strings.HasPrefix(wwwAuth, "CFGMS-StepUp") {
-			// Step-up challenge: distinct from a session-expired 401. Only the presence
-			// of the CFGMS-StepUp scheme in WWW-Authenticate routes here; plain 401s
-			// (session expired/revoked) route to onUnauthorized below.
-			if c.onStepUpRequired != nil {
-				return c.handleStepUp(ctx, resp, wwwAuth, method, path, bodyBytes, contentType)
-			}
-			return resp, nil
+// handleUnauthorized resolves a 401: a step-up challenge goes to the step-up callback;
+// an ordinary 401 (session expired or revoked) runs the web-session recovery steps,
+// or else the bearer session's fallback.
+func (c *APIClient) handleUnauthorized(ctx context.Context, resp *http.Response, r apiRequest, sentCookie string) (*http.Response, error) {
+	if isStepUpChallenge(resp) {
+		// Step-up challenge: distinct from a session-expired 401. Only the presence
+		// of the CFGMS-StepUp scheme in WWW-Authenticate routes here; plain 401s
+		// (session expired/revoked) route to recovery or onUnauthorized below.
+		if c.onStepUpRequired != nil {
+			return c.handleStepUp(ctx, resp, resp.Header.Get("WWW-Authenticate"), r.method, r.path, r.body, r.contentType)
 		}
-		// Ordinary 401 (no CFGMS-StepUp header): session expired or revoked.
-		// Transparently retry with a bundle-auth client if one is available.
-		if c.onUnauthorized != nil {
-			fallbackClient, fallbackErr := c.onUnauthorized()
-			if fallbackErr == nil && fallbackClient != nil {
-				_ = resp.Body.Close()
-				fmt.Fprintln(os.Stderr, "session expired or revoked — falling back to bundle auth")
-				return fallbackClient.execRequest(ctx, method, path, bodyBytes, contentType, false, "")
-			}
+		return resp, nil
+	}
+	if c.webSession && len(c.webSessionRecovery) > 0 {
+		return c.recoverWebSession(ctx, resp, r, sentCookie)
+	}
+	// Ordinary 401 (no CFGMS-StepUp header): session expired or revoked.
+	// Transparently retry with a bundle-auth client if one is available.
+	if c.onUnauthorized != nil {
+		fallbackClient, fallbackErr := c.onUnauthorized()
+		if fallbackErr == nil && fallbackClient != nil {
+			_ = resp.Body.Close()
+			fmt.Fprintln(os.Stderr, "session expired or revoked — falling back to bundle auth")
+			return fallbackClient.execRequest(ctx, r.method, r.path, r.body, r.contentType, false, "")
 		}
 	}
-
 	return resp, nil
+}
+
+// recoverWebSession runs the recovery steps in order after an ordinary 401. Each step
+// that leaves the client holding a different session is followed by one re-send of
+// the request; a re-send answered with an ordinary 401 moves on to the next step.
+// When no step is left the last 401 is returned to the caller.
+func (c *APIClient) recoverWebSession(ctx context.Context, resp *http.Response, r apiRequest, sentCookie string) (*http.Response, error) {
+	for _, step := range c.webSessionRecovery {
+		if !c.runRecoveryStep(step, sentCookie) {
+			continue
+		}
+		_ = resp.Body.Close()
+		next, nextCookie, steppedUp, err := c.resendAfterRecovery(ctx, r)
+		if err != nil || steppedUp {
+			// A presence ceremony ran for this request: its result is final.
+			return next, err
+		}
+		if next.StatusCode != http.StatusUnauthorized || isStepUpChallenge(next) {
+			return next, nil
+		}
+		resp, sentCookie = next, nextCookie
+	}
+	return resp, nil
+}
+
+// runRecoveryStep runs step under the recovery lock. When the client already holds a
+// different, non-empty session cookie than the failed request was sent with, another
+// goroutine recovered (or the session rotated): the request is just sent again. An
+// empty cookie is no session at all (a 401 may clear the cookie in the jar), so the
+// step runs.
+func (c *APIClient) runRecoveryStep(step func() bool, sentCookie string) bool {
+	c.recoveryMu.Lock()
+	defer c.recoveryMu.Unlock()
+	if current := c.sessionCookie(); current != "" && current != sentCookie {
+		return true
+	}
+	c.failedCookie = sentCookie
+	return step()
+}
+
+// recoveringFrom returns the session cookie value the failed request was sent with.
+// Only valid inside a recovery step, which runs under the recovery lock.
+func (c *APIClient) recoveringFrom() string {
+	return c.failedCookie
+}
+
+// resendAfterRecovery sends r once more. It may still answer a CFGMS-StepUp presence
+// challenge through the step-up callback (steppedUp reports it), but never starts
+// another recovery round.
+func (c *APIClient) resendAfterRecovery(ctx context.Context, r apiRequest) (resp *http.Response, sentCookie string, steppedUp bool, err error) {
+	resp, sentCookie, err = c.send(ctx, r, "")
+	if err != nil {
+		return nil, "", false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && isStepUpChallenge(resp) && c.onStepUpRequired != nil {
+		stepped, stepErr := c.handleStepUp(ctx, resp, resp.Header.Get("WWW-Authenticate"), r.method, r.path, r.body, r.contentType)
+		return stepped, sentCookie, true, stepErr
+	}
+	return resp, sentCookie, false, nil
+}
+
+// noteSessionCookieRotation calls the rotation callback when resp sets the session
+// cookie to a new value. A clearing cookie (empty value or negative MaxAge, as on
+// logout and some 401s) and an unchanged value never trigger it, nor does a response
+// to a request sent before the client adopted another session (other CSRF token).
+func (c *APIClient) noteSessionCookieRotation(resp *http.Response, sentCookie, sentCSRF string) {
+	if !c.webSession || c.onSessionCookieRotated == nil || c.webCSRF() != sentCSRF {
+		return
+	}
+	for _, ck := range resp.Cookies() {
+		if ck.Name == webSessionCookieName && ck.Value != "" && ck.MaxAge >= 0 && ck.Value != sentCookie {
+			_ = c.onSessionCookieRotated(ck.Value) // best-effort; never fail the request
+		}
+	}
 }
 
 // setCredentialHeaders attaches the credential the client holds: the bearer token,
@@ -706,8 +870,8 @@ func (c *APIClient) setCredentialHeaders(req *http.Request, presenceToken string
 	if c.bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
 	}
-	if c.webSession && c.csrfToken != "" && unsafeMethod(req.Method) {
-		req.Header.Set("X-CSRF-Token", c.csrfToken)
+	if csrf := c.webCSRF(); c.webSession && csrf != "" && unsafeMethod(req.Method) {
+		req.Header.Set("X-CSRF-Token", csrf)
 	}
 	if presenceToken != "" {
 		req.Header.Set("X-Presence-Token", presenceToken)
@@ -2101,12 +2265,18 @@ func (c *APIClient) CollectCliPresence(ctx context.Context, requestID string) (*
 // shaped {"error":{"code":"...","message":"..."}}, consuming resp.Body. Returns "" when
 // the body does not carry that shape.
 func apiErrorCode(resp *http.Response) string {
+	return apiErrorCodeFrom(resp.Body)
+}
+
+// apiErrorCodeFrom returns the code of the API error envelope read from body, or ""
+// when body is not such an envelope (including one cut short by a size limit).
+func apiErrorCodeFrom(body io.Reader) string {
 	var envelope struct {
 		Error struct {
 			Code string `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+	if err := json.NewDecoder(body).Decode(&envelope); err != nil {
 		return ""
 	}
 	return envelope.Error.Code

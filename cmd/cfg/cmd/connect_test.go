@@ -713,6 +713,53 @@ func TestDisconnect_ServerSideRevokeFailure(t *testing.T) {
 		"a copy of the pre-disconnect token must fail once the server-side revoke has actually succeeded")
 }
 
+// ── TestDisconnect_PersonLeavesAuthenticatorSession ─────────────────────────
+
+// A person's plain `cfg disconnect` revokes and removes only the person's session; an
+// authenticator's stored session in the same store is untouched (the reverse half is
+// TestAuthenticatorSession_CoexistsWithPersonSession).
+func TestDisconnect_PersonLeavesAuthenticatorSession(t *testing.T) {
+	tmpDir := t.TempDir()
+	certs := generateConnectTestCerts(t, "")
+	stub := &sessionStub{sessions: make(map[string]string), revoked: make(map[string]bool)}
+	srv := startSessionServer(t, certs, stub)
+	certs.clientCert.ControllerURL = srv.URL
+	bundleFile := filepath.Join(tmpDir, "admin.bundle.yaml")
+	require.NoError(t, certbundle.Write(bundleFile, certs.clientCert))
+
+	store := newTestSessionStore()
+	overrideSessionStore(t, store)
+	withTempConfigDir(t)
+	overrideCredentialsDir(t, t.TempDir())
+	overrideConnectFlags(t)
+	origSel := authenticatorSelection
+	t.Cleanup(func() { authenticatorSelection = origSel })
+	authenticatorSelection = ""
+	t.Setenv(authenticatorEnvVar, "")
+
+	connectBundlePath = bundleFile
+	connectURL = srv.URL
+	connectName = "test-ctrl-coexist"
+	bundlePath = ""
+	noBundle = false
+	require.NoError(t, runConnect(connectCmd, nil))
+
+	authRec := &sessionRecord{
+		Kind: sessionKindWeb, Authenticator: "agent-1", Token: "cookie", CSRFToken: "csrf",
+		ControllerURL: "https://controller.example.test", AbsoluteExpiry: time.Now().Add(time.Hour).UTC().Truncate(time.Second),
+	}
+	require.NoError(t, storeSessionRecord(authenticatorSessionKey("agent-1"), authRec))
+
+	require.NoError(t, runDisconnect(disconnectCmd, nil))
+
+	rec, err := loadSessionToken()
+	require.NoError(t, err)
+	assert.Nil(t, rec, "the person's session is removed")
+	got, err := loadSessionRecord(authenticatorSessionKey("agent-1"))
+	require.NoError(t, err)
+	assert.Equal(t, authRec, got, "the authenticator's session is untouched")
+}
+
 // ── TestDisconnect_NoActiveSession ────────────────────────────────────────────
 
 func TestDisconnect_NoActiveSession(t *testing.T) {
