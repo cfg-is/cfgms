@@ -1485,6 +1485,13 @@ The controller can send commands to stewards over the gRPC control plane service
 
 Commands are fire-and-forget with completion tracking — the controller publishes the command and monitors for completion/failure events.
 
+A caller that needs the result publishes the command with a completion callback and a timeout (`PublishCommandWithCallback`, `PublishCommandWithSignerAndCallback` in `features/controller/commands`); rolling batch jobs, steward upgrades and the signing-certificate migration do. The command stays pending until one of two things happens, and at most one of the two callbacks runs, once:
+
+- the steward reports `command_completed` or `command_failed`: the completion callback runs with that event;
+- the timeout elapses first: the timeout callback runs, and a completion that arrives afterwards is not delivered.
+
+`command_received` is the steward's acknowledgement that it accepted the command and started work. The controller logs it; it does not resolve the pending command, and the timeout stays armed until a terminal event arrives. A steward that acknowledges a command and then goes silent is therefore reported to the caller as timed out.
+
 **Operator-signed execution of inline commands.** `POST /api/v1/runs/command` runs an inline command only under an operator proof over the envelope (content, shell, targets, nonce, expiry). It accepts exactly one of two proofs; a request with both or neither is refused with `INVALID_SIGNATURE`:
 
 - an **X.509** operator signature (request key `signature`), which `cfg` produces with the operator signing certificate;

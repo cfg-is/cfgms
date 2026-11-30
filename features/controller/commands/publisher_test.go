@@ -466,3 +466,100 @@ func TestPublisher_SignsEveryCommandOverV2(t *testing.T) {
 	require.NoError(t, steward.HandleCommand(ctx, cmd), "a fresh steward must accept the stamped v2 command")
 	steward.Wait()
 }
+
+type callbackPublish func(pub *commands.Publisher, timeout time.Duration, onComplete func(*types.Event), onTimeout func()) (string, error)
+
+// callbackPublishVariants returns both callback publish entry points: they share
+// the pending table, so the completion contract must hold for each.
+func callbackPublishVariants(t *testing.T) map[string]callbackPublish {
+	t.Helper()
+	signer, _ := newTestSignerAndVerifier(t)
+	return map[string]callbackPublish{
+		"PublishCommandWithCallback": func(pub *commands.Publisher, timeout time.Duration, onComplete func(*types.Event), onTimeout func()) (string, error) {
+			return pub.PublishCommandWithCallback(context.Background(), "steward-1",
+				types.CommandSyncConfig, nil, timeout, onComplete, onTimeout)
+		},
+		"PublishCommandWithSignerAndCallback": func(pub *commands.Publisher, timeout time.Duration, onComplete func(*types.Event), onTimeout func()) (string, error) {
+			return pub.PublishCommandWithSignerAndCallback(context.Background(), "steward-1",
+				types.CommandPushSigningCert, nil, signer, timeout, onComplete, onTimeout)
+		},
+	}
+}
+
+func stewardEvent(eventType types.EventType, commandID string) *types.Event {
+	return &types.Event{Type: eventType, StewardID: "steward-1", CommandID: commandID, Timestamp: time.Now()}
+}
+
+// TestHandleEventUpdate_ReceivedThenTerminal_CompletesOnceWithTerminalEvent
+// drives the event order every steward produces: command_received, then the
+// terminal event. The acknowledgement must not be delivered as a completion,
+// and the terminal event must be delivered exactly once.
+func TestHandleEventUpdate_ReceivedThenTerminal_CompletesOnceWithTerminalEvent(t *testing.T) {
+	for name, publish := range callbackPublishVariants(t) {
+		for _, terminal := range []types.EventType{types.EventCommandCompleted, types.EventCommandFailed} {
+			t.Run(name+"/"+string(terminal), func(t *testing.T) {
+				pub := newSendHookPublisher(t, func(*types.SignedCommand) error { return nil })
+				ctx := context.Background()
+
+				delivered := make(chan *types.Event, 4)
+				id, err := publish(pub, time.Minute,
+					func(ev *types.Event) { delivered <- ev },
+					func() { t.Error("timeout must not fire") })
+				require.NoError(t, err)
+
+				require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandReceived, id)))
+				assert.Empty(t, delivered, "command_received must not be delivered as a completion")
+				assert.Equal(t, []string{id}, pub.GetPendingCommands(), "command_received must leave the command pending")
+
+				terminalEvent := stewardEvent(terminal, id)
+				require.NoError(t, pub.HandleEventUpdate(ctx, terminalEvent))
+				require.Len(t, delivered, 1)
+				assert.Same(t, terminalEvent, <-delivered)
+				assert.Empty(t, pub.GetPendingCommands())
+
+				// A repeated terminal event, or a late acknowledgement, finds no
+				// pending entry and is not delivered a second time.
+				require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(terminal, id)))
+				require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandReceived, id)))
+				assert.Empty(t, delivered, "OnComplete must run at most once per command")
+			})
+		}
+	}
+}
+
+// TestHandleEventUpdate_ReceivedOnly_TimesOut covers a steward that acknowledges
+// a command and never finishes it: the timeout stays armed, OnTimeout fires,
+// the entry is removed and OnComplete never runs, not even for a completion
+// that arrives after the timeout.
+func TestHandleEventUpdate_ReceivedOnly_TimesOut(t *testing.T) {
+	const timeout = 150 * time.Millisecond
+
+	for name, publish := range callbackPublishVariants(t) {
+		t.Run(name, func(t *testing.T) {
+			pub := newSendHookPublisher(t, func(*types.SignedCommand) error { return nil })
+			ctx := context.Background()
+
+			var completions atomic.Int32
+			timedOut := make(chan time.Time, 1)
+			start := time.Now()
+			id, err := publish(pub, timeout,
+				func(*types.Event) { completions.Add(1) },
+				func() { timedOut <- time.Now() })
+			require.NoError(t, err)
+
+			require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandReceived, id)))
+			assert.Equal(t, []string{id}, pub.GetPendingCommands())
+
+			select {
+			case firedAt := <-timedOut:
+				assert.GreaterOrEqual(t, firedAt.Sub(start), timeout, "OnTimeout fired before the timeout elapsed")
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnTimeout did not fire after command_received")
+			}
+			assert.Empty(t, pub.GetPendingCommands(), "the timed-out entry must be removed")
+
+			require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandCompleted, id)))
+			assert.Zero(t, completions.Load(), "OnComplete must never run once OnTimeout fired")
+		})
+	}
+}

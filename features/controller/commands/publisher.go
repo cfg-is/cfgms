@@ -616,30 +616,18 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 
 // HandleEventUpdate processes an event from a steward via the ControlPlaneProvider.
 // Story #363: Replaces HandleStatusUpdate via ControlPlaneProvider events.
+//
+// Only a terminal event (command_completed or command_failed) settles a pending
+// command: its OnComplete runs once, with that event. command_received is logged
+// and changes nothing, so the timeout stays armed for a steward that
+// acknowledges a command and never finishes it.
 func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTypes.Event) error {
 	if err := p.tracker.HandleEvent(ctx, event); err != nil {
 		return err
 	}
 
-	// Check if this relates to a pending command
-	if event.CommandID != "" {
-		p.mu.Lock()
-		pending, exists := p.pending[event.CommandID]
-		if exists {
-			// Cancel timeout timer
-			if pending.cancelTimer != nil {
-				pending.cancelTimer.Stop()
-			}
-
-			// Remove from pending if command completed or failed
-			if terminalOutcome(event.Type) != "" {
-				delete(p.pending, event.CommandID)
-			}
-		}
-		p.mu.Unlock()
-
-		// Call completion callback if exists
-		if exists && pending.OnComplete != nil {
+	if pending := p.settlePending(event); pending != nil {
+		if pending.OnComplete != nil {
 			pending.OnComplete(event)
 		}
 	}
@@ -651,6 +639,27 @@ func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTy
 		"command_id", logging.SanitizeLogValue(event.CommandID))
 
 	return nil
+}
+
+// settlePending deletes the entry under the lock, as handleCommandTimeout does,
+// so at most one of OnComplete and OnTimeout runs for a command, and only once.
+func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingCommand {
+	if event.CommandID == "" || terminalOutcome(event.Type) == "" {
+		return nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pending, exists := p.pending[event.CommandID]
+	if !exists {
+		return nil
+	}
+	delete(p.pending, event.CommandID)
+	if pending.cancelTimer != nil {
+		pending.cancelTimer.Stop()
+	}
+	return pending
 }
 
 // handleCommandTimeout handles command timeout.
