@@ -38,6 +38,8 @@ The file module manages files, directories, and symlinks on managed endpoints. T
 
 When `type` is absent or `"file"`, the module manages file content, permissions, and ownership. The resource ID passed by the framework is the file path.
 
+On Linux and macOS, when `permissions` (or the `mode` alias) is set, the file has exactly that mode after apply, for new and existing files, whatever the steward's umask. When the mode has to change, a file that has more than one hard link is refused. When `permissions` is not set, a new file is created with mode `0644` reduced by the process umask, and the mode of an existing file is left as it is. On Windows `permissions` is rejected (see the field table).
+
 ### Example: deploy a configuration file
 
 ```yaml

@@ -576,7 +576,7 @@ func TestWriteFileInRootSwappedIntermediateStaysInRoot(t *testing.T) {
 		t.Skipf("cannot create symlink: %v", err)
 	}
 
-	if err := writeFileInRoot(base, "sub/f.txt", validated, []byte("x"), 0600); err == nil {
+	if err := writeFileInRoot(base, "sub/f.txt", validated, []byte("x"), 0600, false); err == nil {
 		t.Fatal("write through a swapped intermediate directory must fail")
 	}
 	entries, _ := os.ReadDir(outside)

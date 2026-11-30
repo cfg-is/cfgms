@@ -15,3 +15,14 @@ import "os"
 func openLeafForWrite(root *os.Root, rel string, perm os.FileMode) (*os.File, error) {
 	return root.OpenFile(rel, os.O_WRONLY|os.O_CREATE, perm)
 }
+
+// chmodHandle is a no-op on Windows, where File.Chmod would toggle the read-only
+// attribute instead of setting permission bits.
+func chmodHandle(_ *os.File, _ os.FileMode) error {
+	return nil
+}
+
+// multiplyLinked always reports false on Windows, where chmodHandle changes nothing.
+func multiplyLinked(_ os.FileInfo) bool {
+	return false
+}

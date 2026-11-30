@@ -19,25 +19,27 @@ var afterValidateHook func()
 // leaf open so a test can swap the leaf itself at the moment an attack would.
 var beforeLeafOpenHook func()
 
+// beforeTruncateHook, when set by a test, runs in an exact-mode write after the
+// mode was narrowed and before the old content is truncated.
+var beforeTruncateHook func()
+
+// modeBits are the bits an exact-mode write controls; a set-id or sticky bit is
+// never part of a requested mode, so one found on the file is a difference.
+const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
 // writeFileInRoot writes data to validatedPath, creating missing parent
 // directories, with every path component resolved relative to an os.Root opened
 // on basePath. A directory swapped for a link after validation cannot redirect
-// the write outside the base, and a leaf that is a link is refused.
-func writeFileInRoot(basePath, userPath, validatedPath string, data []byte, perm os.FileMode) error {
+// the write outside the base, and a leaf that is a link is refused. When
+// exactMode is set the file ends with exactly perm, whatever the umask and
+// whether or not it existed.
+func writeFileInRoot(basePath, userPath, validatedPath string, data []byte, perm os.FileMode, exactMode bool) error {
 	if afterValidateHook != nil {
 		afterValidateHook()
 	}
-	absBase, err := filepath.Abs(basePath)
+	absBase, rootBase, rel, err := resolveInBase(basePath, validatedPath)
 	if err != nil {
-		return fmt.Errorf("failed to resolve base path: %w", err)
-	}
-	rootBase, err := filepath.EvalSymlinks(absBase)
-	if err != nil {
-		return fmt.Errorf("failed to resolve base path: %w", err)
-	}
-	rel, err := filepath.Rel(rootBase, validatedPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q escapes the base directory", filepath.Base(validatedPath))
+		return err
 	}
 
 	root, err := os.OpenRoot(rootBase)
@@ -52,28 +54,8 @@ func writeFileInRoot(basePath, userPath, validatedPath string, data []byte, perm
 		}
 	}
 
-	// ValidateAndCleanPath resolves an in-base leaf link to its target, so the link
-	// itself is checked as the caller named it.
-	rawAbs := userPath
-	if !filepath.IsAbs(rawAbs) {
-		rawAbs = filepath.Join(absBase, rawAbs)
-	}
-	if rawRel, rerr := filepath.Rel(absBase, rawAbs); rerr == nil && filepath.IsLocal(rawRel) {
-		if info, lerr := root.Lstat(rawRel); lerr == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return ErrSymlinkInPath
-		}
-	}
-
-	// Root.OpenFile follows leaf links that stay inside the root, so refuse them here.
-	before, err := root.Lstat(rel)
-	switch {
-	case err == nil:
-		if before.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return ErrSymlinkInPath
-		}
-	case errors.Is(err, os.ErrNotExist):
-		before = nil
-	default:
+	before, err := precheckLeaf(root, absBase, userPath, rel)
+	if err != nil {
 		return err
 	}
 
@@ -84,45 +66,132 @@ func writeFileInRoot(basePath, userPath, validatedPath string, data []byte, perm
 	if beforeLeafOpenHook != nil {
 		beforeLeafOpenHook()
 	}
+	return writeOpenedLeaf(root, rel, before, data, perm, exactMode)
+}
+
+// resolveInBase returns the absolute base, the base with links resolved, and
+// validatedPath relative to the resolved base, refusing a path outside it.
+func resolveInBase(basePath, validatedPath string) (absBase, rootBase, rel string, err error) {
+	absBase, err = filepath.Abs(basePath)
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to resolve base path: %w", err)
+	}
+	rootBase, err = filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to resolve base path: %w", err)
+	}
+	rel, err = filepath.Rel(rootBase, validatedPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", "", fmt.Errorf("path %q escapes the base directory", filepath.Base(validatedPath))
+	}
+	return absBase, rootBase, rel, nil
+}
+
+// precheckLeaf refuses a leaf that is a link, both as the caller named it and as
+// rel, and returns the leaf's info, or nil when it does not exist yet.
+func precheckLeaf(root *os.Root, absBase, userPath, rel string) (os.FileInfo, error) {
+	// ValidateAndCleanPath resolves an in-base leaf link to its target, so the link
+	// itself is checked as the caller named it.
+	rawAbs := userPath
+	if !filepath.IsAbs(rawAbs) {
+		rawAbs = filepath.Join(absBase, rawAbs)
+	}
+	if rawRel, rerr := filepath.Rel(absBase, rawAbs); rerr == nil && filepath.IsLocal(rawRel) {
+		if info, lerr := root.Lstat(rawRel); lerr == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return nil, ErrSymlinkInPath
+		}
+	}
+
+	// Root.OpenFile follows leaf links that stay inside the root, so refuse them here.
+	before, err := root.Lstat(rel)
+	switch {
+	case err == nil:
+		if before.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return nil, ErrSymlinkInPath
+		}
+		return before, nil
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	default:
+		return nil, err
+	}
+}
+
+// writeOpenedLeaf opens the leaf, fills it through the handle and closes it; a
+// write error wins over a close error.
+func writeOpenedLeaf(root *os.Root, rel string, before os.FileInfo, data []byte, perm os.FileMode, exactMode bool) error {
 	f, err := openLeafForWrite(root, rel, perm)
 	if err != nil {
 		return err
 	}
-	if err := verifyOpenedLeaf(root, rel, f, before); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Truncate(0); err != nil {
-		_ = f.Close()
-		return err
-	}
-	_, err = f.Write(data)
+	err = fillVerifiedLeaf(root, rel, f, before, data, perm, exactMode)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	return err
 }
 
-// verifyOpenedLeaf checks that f, opened at rel inside root, is a regular file and
-// is the file currently linked at rel and, when before is non-nil, the file that
-// was there before the open.
-func verifyOpenedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo) error {
-	opened, err := f.Stat()
+// fillVerifiedLeaf verifies the handle f opened at rel and replaces its content
+// with data, setting the mode to perm first when exactMode requires a change.
+func fillVerifiedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo, data []byte, perm os.FileMode, exactMode bool) error {
+	opened, err := verifyOpenedLeaf(root, rel, f, before)
 	if err != nil {
 		return err
 	}
+	current := opened.Mode() & modeBits
+	if !exactMode || current == perm.Perm() {
+		return truncateAndWrite(f, data)
+	}
+	if multiplyLinked(opened) {
+		return ErrHardLinkedLeaf
+	}
+	// Narrow, truncate, widen, write: for every open from here on, old content is
+	// never readable under bits it did not have and new content never under bits
+	// not in perm, and a file we may not chmod fails before it is truncated.
+	if err := chmodHandle(f, current&perm); err != nil {
+		return err
+	}
+	if beforeTruncateHook != nil {
+		beforeTruncateHook()
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if err := chmodHandle(f, perm); err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return err
+}
+
+func truncateAndWrite(f *os.File, data []byte) error {
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err := f.Write(data)
+	return err
+}
+
+// verifyOpenedLeaf checks that f, opened at rel inside root, is a regular file and
+// is the file currently linked at rel and, when before is non-nil, the file that
+// was there before the open. It returns the handle's info.
+func verifyOpenedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo) (os.FileInfo, error) {
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
 	if !opened.Mode().IsRegular() {
-		return ErrSymlinkInPath
+		return nil, ErrSymlinkInPath
 	}
 	if before != nil && !os.SameFile(before, opened) {
-		return ErrSymlinkInPath
+		return nil, ErrSymlinkInPath
 	}
 	now, err := root.Lstat(rel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if now.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !os.SameFile(now, opened) {
-		return ErrSymlinkInPath
+		return nil, ErrSymlinkInPath
 	}
-	return nil
+	return opened, nil
 }
