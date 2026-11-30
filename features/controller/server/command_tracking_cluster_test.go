@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+
+	deliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
+	"github.com/cfgis/cfgms/features/controller/commands"
+	"github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/features/controller/health"
+	certpkg "github.com/cfgis/cfgms/pkg/cert"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	"github.com/cfgis/cfgms/pkg/controlplane/internaldelivery"
+	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
+	"github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
+)
+
+const (
+	trackingNodeA      = "node-a"
+	trackingNodeB      = "node-b"
+	trackingSteward    = "steward-on-b"
+	trackingWindowA    = 40 * time.Millisecond
+	trackingQuietAfter = 5 * trackingWindowA
+)
+
+// trackingNode is one controller node wired the way server.New wires it.
+type trackingNode struct {
+	server    *memory.Provider
+	bus       *memory.Bus
+	tracker   *commands.Tracker
+	reg       *health.SignalRegistry
+	local     controlplaneInterfaces.ControlPlaneProvider
+	publisher *commands.Publisher
+}
+
+// staticNodeResolver is a role fake for internaldelivery.NodeResolver, a seam
+// interface that decouples delivery from pkg/ha membership, as in that package's tests.
+type staticNodeResolver map[string]string
+
+func (r staticNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+	addr, ok := r[nodeID]
+	return addr, ok
+}
+
+// discardSender stands in for a steward stream in the connection registry; the
+// memory provider, not the registry, carries the command to the steward.
+type discardSender struct{}
+
+func (discardSender) SendMsg(interface{}) error { return nil }
+
+func newTrackingNode(t *testing.T, window time.Duration, newSender func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender) *trackingNode {
+	t.Helper()
+	ctx := context.Background()
+	bus := memory.NewBus()
+	srv := memory.New(memory.ModeServer)
+	require.NoError(t, srv.Initialize(ctx, map[string]interface{}{"bus": bus}))
+	require.NoError(t, srv.Start(ctx))
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+
+	tracker := commands.NewTracker(commands.TrackerConfig{Window: window})
+	local, _, dispatch := trackCommandDelivery(tracker, srv, newSender)
+
+	reg := health.NewSignalRegistry()
+	signals, err := commands.NewSignals(reg)
+	require.NoError(t, err)
+	pub, err := commands.New(&commands.Config{ControlPlane: dispatch, Logger: logging.NewNoopLogger()})
+	require.NoError(t, err)
+	require.NoError(t, pub.Start(ctx))
+	t.Cleanup(func() { _ = pub.Stop(context.Background()) })
+	pub.SetSignals(signals)
+
+	return &trackingNode{server: srv, bus: bus, tracker: tracker, reg: reg, local: local, publisher: pub}
+}
+
+func (n *trackingNode) scrape(t *testing.T) string {
+	t.Helper()
+	var sb strings.Builder
+	require.NoError(t, n.reg.WriteText(&sb))
+	return sb.String()
+}
+
+func (n *trackingNode) eventuallyScrapeContains(t *testing.T, want string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return strings.Contains(n.scrape(t), want+"\n")
+	}, 5*time.Second, 5*time.Millisecond, "scrape never contained %q", want)
+}
+
+// connectAnsweringSteward connects a real memory steward client to n that
+// answers every command it receives with command_completed.
+func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
+	t.Helper()
+	ctx := context.Background()
+	client := memory.New(memory.ModeClient)
+	require.NoError(t, client.Initialize(ctx, map[string]interface{}{"bus": n.bus, "steward_id": stewardID}))
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	require.NoError(t, client.SubscribeCommands(ctx, stewardID, controlplaneInterfaces.CommandHandler(
+		func(ctx context.Context, cmd *types.SignedCommand) error {
+			return client.PublishEvent(ctx, &types.Event{
+				ID:        cmd.Command.ID + "-completed",
+				Type:      types.EventCommandCompleted,
+				StewardID: cmd.Command.StewardID,
+				CommandID: cmd.Command.ID,
+			})
+		})))
+}
+
+// serveDelivery starts the production internal delivery server over n's tracked
+// local provider on a real mTLS gRPC listener and returns its address.
+func (n *trackingNode) serveDelivery(t *testing.T, reg registry.Registry, serverTLS *tls.Config) string {
+	t.Helper()
+	deliveryServer := newInternalDeliveryServer(&config.Config{}, reg, n.local, nil, logging.NewNoopLogger())
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
+	deliverypb.RegisterDeliveryServiceServer(grpcServer, deliveryServer)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+	return lis.Addr().String()
+}
+
+func trackingTLSPair(t *testing.T) (serverTLS, clientTLS *tls.Config) {
+	t.Helper()
+	certDir, cleanup := testutil.SetupTestCerts(t)
+	t.Cleanup(cleanup)
+	read := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join(certDir, name)) // #nosec G304 -- test-generated path under the test's own temp dir
+		require.NoError(t, err)
+		return data
+	}
+	ca := read("ca.crt")
+	serverTLS, err := certpkg.CreateServerTLSConfig(read("server.crt"), read("server.key"), ca, tls.VersionTLS13)
+	require.NoError(t, err)
+	clientTLS, err = certpkg.CreateClientTLSConfig(read("client.crt"), read("client.key"), ca, "cfgms-controller", tls.VersionTLS13)
+	require.NoError(t, err)
+	return serverTLS, clientTLS
+}
+
+// newTrackingCluster builds node A (no steward, a cluster sender) and node B
+// (the steward, the delivery server). With stewardOnB the routing store names
+// node B for the steward and B holds its connection; otherwise neither does.
+func newTrackingCluster(t *testing.T, stewardOnB bool) (a, b *trackingNode) {
+	t.Helper()
+	serverTLS, clientTLS := trackingTLSPair(t)
+	routingStore := newFlatFileRoutingStore(t)
+	resolver := staticNodeResolver{}
+
+	b = newTrackingNode(t, 0, func(controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender { return nil })
+	reg := registry.NewRegistry()
+	resolver[trackingNodeB] = b.serveDelivery(t, reg, serverTLS)
+	if stewardOnB {
+		b.connectAnsweringSteward(t, trackingSteward)
+		require.NoError(t, reg.Register(&registry.StewardConnection{StewardID: trackingSteward, Sender: discardSender{}, ConnectedAt: time.Now()}))
+		require.NoError(t, routingStore.RecordConnection(context.Background(), trackingSteward, trackingNodeB))
+	}
+
+	a = newTrackingNode(t, trackingWindowA, func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
+		return newTrackingSender(t, local, routingStore, resolver, clientTLS)
+	})
+	return a, b
+}
+
+func newTrackingSender(t *testing.T, local controlplaneInterfaces.ControlPlaneProvider, routingStore business.RoutingStore, resolver internaldelivery.NodeResolver, clientTLS *tls.Config) *internaldelivery.ClusterAwareSender {
+	t.Helper()
+	sender := internaldelivery.NewClusterAwareSender(local, trackingNodeA, routingStore, resolver, clientTLS, logging.NewNoopLogger())
+	t.Cleanup(func() { _ = sender.Close() })
+	return sender
+}
+
+func trackingSendLine(outcome string, n int) string {
+	return `cfgms_command_send_total{command_type="sync_config",outcome="` + outcome + `"} ` + string(rune('0'+n))
+}
+
+func trackingCompletionCount(outcome string, n int) string {
+	return `cfgms_command_completion_seconds_count{command_type="sync_config",outcome="` + outcome + `"} ` + string(rune('0'+n))
+}
+
+// assertOriginRecordedNothing waits past node A's tracking window and checks A
+// recorded no timeout and no failed send for a command a peer delivered.
+func assertOriginRecordedNothing(t *testing.T, a *trackingNode) {
+	t.Helper()
+	<-time.After(trackingQuietAfter)
+	out := a.scrape(t)
+	assert.NotContains(t, out, `cfgms_command_completion_seconds_count{command_type="sync_config",outcome="timeout"}`)
+	assert.NotContains(t, out, `outcome="send_failed"`)
+	assert.Equal(t, 0, a.tracker.InFlight())
+}
+
+// TestCommandTrackingClusterCallbackCommand proves a callback command forwarded
+// to a peer is recorded as sent and completed on the peer only, while the
+// caller's timeout still fires on the origin node.
+func TestCommandTrackingClusterCallbackCommand(t *testing.T) {
+	a, b := newTrackingCluster(t, true)
+
+	var timedOut atomic.Bool
+	_, err := a.publisher.PublishCommandWithCallback(context.Background(), trackingSteward, types.CommandSyncConfig, nil,
+		trackingWindowA, nil, func() { timedOut.Store(true) })
+	require.NoError(t, err)
+
+	b.eventuallyScrapeContains(t, trackingSendLine(commands.OutcomeSent, 1))
+	b.eventuallyScrapeContains(t, trackingCompletionCount(commands.OutcomeCompleted, 1))
+	require.Eventually(t, timedOut.Load, 5*time.Second, 5*time.Millisecond, "the origin caller's timeout must still fire")
+	assertOriginRecordedNothing(t, a)
+}
+
+// TestCommandTrackingClusterCommandWithoutCallerTimeout proves a command without
+// a caller timeout forwarded to a peer leaves nothing to expire on the origin.
+func TestCommandTrackingClusterCommandWithoutCallerTimeout(t *testing.T) {
+	a, b := newTrackingCluster(t, true)
+
+	require.NoError(t, a.publisher.TriggerConfigSyncWithID(context.Background(), "cluster-sync-1", trackingSteward))
+
+	b.eventuallyScrapeContains(t, trackingSendLine(commands.OutcomeSent, 1))
+	b.eventuallyScrapeContains(t, trackingCompletionCount(commands.OutcomeCompleted, 1))
+	assertOriginRecordedNothing(t, a)
+}
+
+// TestCommandTrackingClusterUnreachableSteward proves a send no node can deliver
+// is recorded once as send_failed on the origin and nowhere else.
+func TestCommandTrackingClusterUnreachableSteward(t *testing.T) {
+	a, b := newTrackingCluster(t, false)
+
+	require.Error(t, a.publisher.TriggerConfigSyncWithID(context.Background(), "cluster-sync-2", trackingSteward))
+
+	outA := a.scrape(t)
+	assert.Contains(t, outA, trackingSendLine(commands.OutcomeSendFailed, 1)+"\n")
+	assert.Equal(t, 1, strings.Count(outA, `outcome="send_failed"`))
+	assert.NotContains(t, outA, `outcome="sent"`)
+	assert.Equal(t, 0, a.tracker.InFlight())
+
+	<-time.After(trackingQuietAfter)
+	outB := b.scrape(t)
+	assert.NotContains(t, outB, "cfgms_command_send_total{")
+	assert.NotContains(t, outB, "cfgms_command_completion_seconds_count{")
+	assert.Equal(t, 0, b.tracker.InFlight())
+}

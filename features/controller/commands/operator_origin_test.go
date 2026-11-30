@@ -101,6 +101,7 @@ func TestInventory_SendCommandFanOutCommandCallers(t *testing.T) {
 	assert.Equal(t, []string{
 		"features/controller/api/relay_handler.go",            // relay_response; origin from the dispatcher's open operator execution
 		"features/controller/commands/publisher.go",           // Publisher: never creates the marker
+		"features/controller/commands/tracker.go",             // signal decorators; pass the caller's context through, never create the marker
 		"features/controller/dispatcher/dispatcher.go",        // execute_script / steward_action; operator marker only for operator-created runs
 		"pkg/controlplane/internaldelivery/cluster_sender.go", // forwards the context's marker to the peer
 		"pkg/controlplane/internaldelivery/server.go",         // receiving node; marker restored only from an authenticated peer

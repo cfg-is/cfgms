@@ -1690,14 +1690,20 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// wrapper when this deployment actually has both a routing store and HA
 		// cluster mode — a single-node deployment dispatches exactly as before.
 		//
-		// deliveryServer wraps the RAW controlPlane (never dispatchControlPlane):
-		// it is what a PEER node's forwarded command resolves to locally, and
-		// wrapping the cluster-aware sender here would let a delivery attempt for
-		// a steward this node does not have recurse into forwarding it right back
-		// out.
-		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, controlPlane, haManager, logger)
-		clusterAwareSender = newClusterDispatchSender(cfg, logger, certManager, haManager, routingStore, controlPlane)
-		dispatchControlPlane := selectDispatchControlPlane(controlPlane, clusterAwareSender)
+		// deliveryServer wraps the tracked node-local controlPlane (never
+		// dispatchControlPlane): it is what a PEER node's forwarded command
+		// resolves to locally, and wrapping the cluster-aware sender here would
+		// let a delivery attempt for a steward this node does not have recurse
+		// into forwarding it right back out. The command signals are recorded on
+		// the node that holds the steward's stream, which is the only node that
+		// sees its terminal event (see trackCommandDelivery).
+		commandTracker := commands.NewTracker(commands.TrackerConfig{Logger: logger})
+		trackedLocal, sender, dispatchControlPlane := trackCommandDelivery(commandTracker, controlPlane,
+			func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
+				return newClusterDispatchSender(cfg, logger, certManager, haManager, routingStore, local)
+			})
+		clusterAwareSender = sender
+		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, haManager, logger)
 		registerRoutingDisconnectCleanup(connRegistry, routingStore, routingHook.localNodeID, logger)
 
 		// Initialize execution queue and job dispatcher (Issue #1672).
@@ -1803,8 +1809,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 
 		// Issue #4569: record steward receive-path rejections on the delivery
 		// record. Responses reach only the node holding the steward's stream, so
-		// subscribe on the raw controlPlane (the provider deliveryServer wraps),
-		// never dispatchControlPlane. The command store is shared across nodes.
+		// subscribe on the raw controlPlane (the provider under the tracked one
+		// deliveryServer wraps; the recorder asserts an optional interface the
+		// tracking decorator does not expose), never dispatchControlPlane. The
+		// command store is shared across nodes.
 		rejectionRecorder := newCommandRejectionRecorder(logger, storageManager, controlPlane)
 
 		// Initialize command publisher (Story #198, Story #363, Story #514, Story #919)
@@ -1828,13 +1836,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// Issue #1817: Wire the publisher into the signing rotation service now
 		// that it is available. The service was created before the provider to
 		// break the init cycle (hook → provider → publisher → provider).
-		if signingRotationSvc != nil {
-			signingRotationSvc.SetPublisher(commandPublisher)
-			logger.Info("Signing rotation service wired (refresh-on-connect enabled)")
-		}
-		if stewardMigrationSvc != nil {
-			stewardMigrationSvc.SetPublisher(commandPublisher)
-		}
+		wireSigningServicesPublisher(commandPublisher, signingRotationSvc, stewardMigrationSvc, logger)
 		// Issue #3757/#3764, #4866, #6254: wire the publisher into the connect
 		// hooks and the rejection recorder now that it exists (same init-cycle
 		// break as above).
@@ -5450,6 +5452,17 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 	}
 }
 
+// wireSigningServicesPublisher hands the publisher to the signing rotation and steward migration services, either of which may be nil.
+func wireSigningServicesPublisher(publisher *commands.Publisher, rotation *service.SigningRotationService, migration *service.StewardSigningMigrationService, logger logging.Logger) {
+	if rotation != nil {
+		rotation.SetPublisher(publisher)
+		logger.Info("Signing rotation service wired (refresh-on-connect enabled)")
+	}
+	if migration != nil {
+		migration.SetPublisher(publisher)
+	}
+}
+
 // wireCommandPublisherConsumers injects the command publisher into the
 // components built before it existed (init-cycle break). Issue #3757/#3764: the
 // pending-delivery drain hook. Issue #6254: the transport-address hook; a nil
@@ -5469,10 +5482,10 @@ func wireCommandPublisherConsumers(publisher *commands.Publisher, drainHook *ser
 
 // newCommandRejectionRecorder records steward receive-path rejections on the
 // delivery record (Issue #4569). Responses reach only the node holding the
-// steward's stream, so it subscribes on the raw controlPlane (the provider the
-// delivery server wraps), never the dispatch control plane. The command store is
-// shared across nodes. It returns nil when the provider cannot deliver
-// responses or no command store is available.
+// steward's stream, so it subscribes on the raw controlPlane (the provider under
+// the tracked one the delivery server wraps), never the dispatch control plane.
+// The command store is shared across nodes. It returns nil when the provider
+// cannot deliver responses or no command store is available.
 func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfaces.StorageManager, controlPlane controlplaneInterfaces.ControlPlaneProvider) *service.CommandRejectionRecorder {
 	respSub, ok := controlPlane.(controlplaneInterfaces.ResponseSubscriber)
 	if !ok {

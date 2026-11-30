@@ -118,17 +118,41 @@ signals are rendered.
   registered: no heartbeat service means no `cfgms_stewards_heartbeat_fresh`, no
   control plane means no `cfgms_transport_*_total`, no command publisher means
   no `cfgms_command_*`, and no controller service means no `cfgms_storage_*`.
-- **Config push has two signals.** The send outcome is
-  `cfgms_command_send_total{command_type="sync_config"}`. Convergence time is
+- **Command signals cover every command, on the node that delivers it.**
+  `cfgms_command_send_total` and `cfgms_command_completion_seconds` count every
+  command a controller node hands to a steward, whichever component sent it,
+  including a command a peer node forwarded to this node. `outcome="sent"` and the completion are
+  recorded on the node that holds the steward's connection, which is the node
+  the steward's terminal event arrives on. `outcome="send_failed"` is recorded
+  once, on the node where the send started, when neither that node nor a peer
+  delivered the command. A command is tracked from the hand-off until the
+  steward's command-completed or command-failed event. The tracking window is
+  5 minutes. A command sent with a caller timeout (batch jobs, rollbacks,
+  upgrades, the signing migration) and delivered by the sending node is tracked
+  for that timeout instead. A command with no terminal event inside its window,
+  such as a script that runs longer, is recorded once as `outcome="timeout"`.
+  A terminal event that arrives after the window, a duplicate event, and an
+  event for a command the node is not tracking record nothing. A node tracks at
+  most 1024 commands in flight per steward; a command beyond that is sent and
+  counted as `sent`, and its completion is not recorded. Tracking is held in
+  memory, so a restart forgets the commands in flight without recording them.
+- **Config push has three signals.** The send outcome is
+  `cfgms_command_send_total{command_type="sync_config"}`.
+  `cfgms_command_completion_seconds{command_type="sync_config"}` is the time
+  from handing one `sync_config` command to the steward to its terminal event
+  or the end of the tracking window, for every `sync_config` command a node
+  delivers, with failures and timeouts as outcomes. Convergence time is
   `cfgms_config_convergence_seconds`, measured from the delivery row being
   issued to the steward's command-completed event, and only for pushes that
-  have a delivery row. On-connect and periodic applies, and stewards that do not
-  emit the event, record nothing. A command-failed event increments
-  `cfgms_config_apply_failed_total` and is not observed in the histogram. The
-  dedupe is durable: the row is marked terminal before anything is recorded, so
-  a duplicate or redelivered event, including after a restart, records nothing.
-  The issued and receipt times can come from different nodes' clocks; a negative
-  difference is recorded as 0.
+  have a delivery row. It includes the time a push waited for its steward to
+  connect, which the command histogram does not. On-connect and periodic
+  applies, and stewards that do not emit the event, record nothing in the
+  convergence histogram. A command-failed event increments
+  `cfgms_config_apply_failed_total` and is not observed in the convergence
+  histogram. The convergence dedupe is durable: the row is marked terminal
+  before anything is recorded, so a duplicate or redelivered event, including
+  after a restart, records nothing. The issued and receipt times can come from
+  different nodes' clocks; a negative difference is recorded as 0.
 - **API request signals record the matched route, not the path.** `route_class`
   comes from the route template mux matched, never from the request path, so no
   tenant, steward, credential or other identifier is ever a label value. The
