@@ -37,9 +37,11 @@ software authenticator, then print the resulting publication: name, version,
 content hash and signer.
 
 The controller only accepts a publish ceremony over a passkey-authenticated web
-session, so --authenticator (or CFGMS_AUTHENTICATOR) is required: the command logs
-in with that authenticator, signs the challenge exactly as the controller issued it
-and ends the session when it finishes. The authenticator's account must hold
+session, so --authenticator (or CFGMS_AUTHENTICATOR) is required: the command uses
+that authenticator's stored session (logging in when there is none or it has
+lapsed) and signs the challenge exactly as the controller issued it. The session
+stays stored for later commands; 'cfg disconnect --authenticator <name>' ends it.
+The authenticator's account must hold
 workflow:publish for the workflow's tenant.
 
 The printed content hash is the canonical hash of the version the controller will

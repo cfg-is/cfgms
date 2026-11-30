@@ -139,6 +139,8 @@ func (s *CredentialStore) Exists(_ context.Context, name string) (bool, error) {
 	if err := credential.ValidateCredentialName(name); err != nil {
 		return false, err
 	}
+	// #nosec G703 - path is the fixed credentials dir joined with a name that passed
+	// ValidateCredentialName just above (a plain file name, no directory component).
 	if _, err := os.Lstat(filepath.Join(s.dir, name+".enc")); err == nil {
 		return true, nil
 	} else if !errors.Is(err, os.ErrNotExist) {

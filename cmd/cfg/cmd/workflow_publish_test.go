@@ -235,8 +235,8 @@ func (ps *publishServer) counts() (begins, finishes int, published []wfpkg.Publi
 }
 
 // runPublish executes `cfg workflow publish ...` through the root command, so flag
-// parsing, the command's registration and cobra's finalizers (which end the web
-// session) all run as they do for the shipped binary.
+// parsing, the command's registration and cobra's finalizers (which end a web
+// session that could not be stored) all run as they do for the shipped binary.
 func runPublish(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	origURL, origServer, origJSON := workflowURL, workflowServerName, workflowPublishJSON
@@ -285,12 +285,10 @@ func TestWorkflowPublish_SucceedsAndPrintsPublication(t *testing.T) {
 	require.Len(t, published, 1, "the controller verified the assertion and stored one publication")
 	assert.Equal(t, hash, published[0].ContentHash)
 
-	// The login session did not outlive the command.
+	// The login session is stored for the next command, not ended with this one.
 	_, _, logouts := ps.stats()
-	assert.Equal(t, 1, logouts)
-	for _, tok := range ps.sessionTokens() {
-		assert.Equal(t, http.StatusUnauthorized, ps.replay(t, tok), "the session is revoked once the command ends")
-	}
+	assert.Zero(t, logouts)
+	assert.NotNil(t, ps.storedEntry(t), "the session is stored under the authenticator's key")
 }
 
 // The assertion is made over the begin challenge as issued: the controller verified it
@@ -423,7 +421,8 @@ func TestWorkflowPublish_ServerRefusals(t *testing.T) {
 			assert.Empty(t, published, "a refused ceremony publishes nothing")
 
 			_, _, logouts := ps.stats()
-			assert.Equal(t, 1, logouts, "the session ends even when the publish is refused")
+			assert.Zero(t, logouts, "a refused publish does not end the stored session")
+			assert.NotNil(t, ps.storedEntry(t))
 		})
 	}
 }

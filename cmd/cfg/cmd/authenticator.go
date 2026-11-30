@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/cfgis/cfgms/pkg/cert"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 )
@@ -595,6 +596,13 @@ func runAuthenticatorDelete(cmd *cobra.Command, args []string) error {
 	}
 	if err := store.Delete(ctx, authenticatorCredentialName(name)); err != nil {
 		return fmt.Errorf("failed to delete authenticator: %w", err)
+	}
+	// Its stored web session goes too, or no command could ever remove that cookie
+	// from the keychain. Local and best effort: no network call, nothing to report
+	// when there is none, a warning when it cannot be removed.
+	if err := deleteSessionRecord(authenticatorSessionKey(name)); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not remove the stored session of authenticator %q: %s\n",
+			name, logging.SanitizeLogValue(err.Error()))
 	}
 	_, _ = fmt.Fprintf(out, "Authenticator %q deleted.\n", name)
 	_, _ = fmt.Fprintln(out, "The controller still lists its credential until it is revoked: cfg webauthn revoke <credential-id>")

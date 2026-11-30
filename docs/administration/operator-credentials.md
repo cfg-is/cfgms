@@ -1355,6 +1355,10 @@ of the key itself):
 - A record decrypts only for the same user on the same machine; copy it elsewhere
   and `list` fails with the credential store's different-user-or-machine error;
   delete the authenticator and create it again there.
+- The stored web session of an authenticator (see
+  [Running commands with `--authenticator`](#running-commands-with---authenticator))
+  is a replayable credential for its lifetime. It is kept only in the OS keychain
+  and is readable by code running as the same user, like a person's stored session.
 - The software authenticator's user-verified flag only shows that the holder can
   use the key; it does not verify a person.
 
@@ -1362,25 +1366,91 @@ of the key itself):
 
 With `--authenticator <name>` (or `CFGMS_AUTHENTICATOR=<name>`), every `cfg`
 command that uses a session or admin bundle (everything except `cfg webauthn ...`,
-which only ever uses the admin bundle) first logs in with that authenticator and
-uses the resulting web session for the command:
+which only ever uses the admin bundle) uses the web session of that authenticator
+for the command:
 
 ```
+cfg login --authenticator agent-1
 cfg --authenticator agent-1 token list
 CFGMS_AUTHENTICATOR=agent-1 cfg token list
+cfg disconnect --authenticator agent-1
 ```
 
 The login is the controller's usernameless passkey login: `cfg` fetches the
 pre-session CSRF token, begins the login, signs the challenge with the
-authenticator's key, and finishes. The controller's session cookie and CSRF token
-are held in memory only and sent over `https` to the controller the authenticator
-is bound to. When the command ends, whether it succeeded or failed, `cfg` calls
-`POST /api/v1/web/logout`, which revokes the session on the controller.
+authenticator's key, and finishes. The session is an ordinary web session (cookie
+and CSRF token) with the same permissions as any other web session, and it is sent
+over `https` to the controller the authenticator is bound to. It is stored in the
+OS keychain in its own entry for each authenticator, `cfgms/authenticator-session/<name>`.
+A person's session (`cfgms/active-session`) is not touched, no browser opens and no
+`cfg connections` entry is created.
 
-- **One session per command.** Nothing is cached: no session is written to disk,
-  the OS keychain or the `cfg connect` session store, and the next command logs in
-  again. A failed logout prints a warning that names no cookie or token value and
-  does not change the command's result; the session then ends when it expires.
+- **`cfg login --authenticator <name>`** (or `CFGMS_AUTHENTICATOR=<name> cfg login`)
+  logs in and stores the session. `--url` is not needed: the authenticator's
+  controller URL is used, and a given `--url` must equal it. It prints
+  `Logged in with authenticator "agent-1" (expires 2026-12-01T02:15:00Z)`. When a
+  session of that authenticator was already stored, the new session replaces it and
+  the replaced one is ended on the controller. On a host where no OS keychain is
+  available it fails before any network call.
+- **Reuse.** `cfg --authenticator <name> <command>` uses the stored session: no
+  login at the start and no logout at the end. When there is no stored session yet,
+  the command logs in and stores one, so running `cfg login --authenticator` first
+  is optional.
+- **Cookie rotation.** The controller rotates the session cookie as the session is
+  used. `cfg` writes the new value back to the keychain entry after each response
+  that rotates it. When several `cfg` processes use one authenticator they share the
+  entry; a process whose cookie value was rotated away by another process first
+  re-reads the entry and uses the newer value, and logs in again only if that does
+  not help.
+- **Automatic login again.** When the stored session is missing, past its absolute
+  expiry, or the controller refuses it with an ordinary `401` (expired, revoked,
+  account or credential disabled), `cfg` logs in again with the same authenticator,
+  stores the new session and repeats the request once. No person is involved.
+  stderr shows `session expired or revoked: logged in again with authenticator "agent-1"`.
+  If the controller still answers `401` after that fresh login, the command fails;
+  it does not log in a second time.
+- **Limits.** The limits are the controller's web-session limits: 60 minutes idle
+  and 12 hours absolute.
+- **`cfg disconnect --authenticator <name>`** ends the session on the controller
+  (`POST /api/v1/web/logout`) and removes the keychain entry. It prints
+  `Disconnected authenticator "agent-1".` The entry is removed only when the session
+  is known to be gone: the controller ended it now, the controller reports it as
+  expired or revoked, or the entry is past the session's absolute expiry. When the
+  controller cannot be reached, or does not confirm that the session ended, the
+  entry is kept and the command fails, so it can be run again; the error says so,
+  and `cfg login --authenticator <name>` replaces the session in that case. With no
+  stored session it prints `No active session.` and exits 0. `cfg disconnect` with
+  no authenticator selected (neither `--authenticator` nor `CFGMS_AUTHENTICATOR`)
+  never touches an authenticator's session, and `cfg disconnect --authenticator`
+  never touches a person's.
+- **One registration, one session.** A stored session belongs to the registration it
+  was created with: the authenticator's credential and the account it is enrolled
+  for, on the controller it is bound to. After the same name is enrolled for another
+  account, or deleted and created again, the stored session is not used; the next
+  command removes it and logs in. `cfg disconnect --authenticator <name>` removes
+  such an entry too and prints
+  `Removed a stored session entry of authenticator "agent-1" that it cannot use; nothing was ended on the controller.`
+- **`cfg authenticator delete <name>`** also removes that authenticator's stored
+  session entry from the keychain. It does not contact the controller; run
+  `cfg disconnect --authenticator <name>` first to end the session there. When the
+  entry cannot be removed, the command prints a warning and still succeeds.
+- **Where the session is stored.** On macOS and Windows the session lives in the OS
+  keychain. On Linux it lives in the Secret Service when a session bus exposes one,
+  and otherwise in the kernel session keyring. The kernel session keyring is emptied
+  at logout and at reboot, after which the next command logs in again. This concerns
+  the session entry only; the authenticator key is kept as described in
+  [Where the key lives](#where-the-key-lives).
+- **No OS keychain.** On a host where no OS keychain is available (for example a
+  minimal Linux container with neither a Secret Service nor a usable kernel session
+  keyring), or when a keychain write fails, the command logs in,
+  holds the session in memory only and calls `POST /api/v1/web/logout` when the
+  command ends, whether it succeeded or failed. It prints one line on stderr:
+  `Notice: the OS keychain is unavailable, so the session of authenticator "agent-1" is not stored and ends with this command`,
+  or, for a failed write,
+  `Notice: could not store the session of authenticator "agent-1" (<reason>); it ends with this command`.
+  A session is never written to a file. A failed logout prints a warning that names
+  no cookie or token value and does not change the command's result; the session
+  then ends when it expires.
 - **Exactly one credential.** `--authenticator` cannot be combined with `--bundle`
   or `--no-bundle`; the command fails before any network call with an error that
   says to provide exactly one credential. `--authenticator` takes the place of the

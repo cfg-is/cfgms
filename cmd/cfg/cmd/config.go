@@ -156,7 +156,8 @@ Examples:
 		err := runConfigDiff(cmd, args)
 		if errors.Is(err, errDifferencesFound) {
 			// os.Exit skips cobra's finalizers, so end any --authenticator web
-			// session here; otherwise it would stay live on the controller.
+			// session that could not be stored (and so must end with this command)
+			// here; otherwise it would stay live on the controller.
 			closeWebSessions()
 			exitProcess(1)
 		}
