@@ -54,7 +54,7 @@ Read these with the Read tool. A link is not proof that you read a file.
 | `--item <ITEM_ID>` | The work already exists as a project item. Read its body with `project-queue.sh get-item`; `<body_file>` is then optional and, when given, replaces the item's body. Which statuses you accept: see [An existing project item](#an-existing-project-item---item). |
 | `--pin-update` | Only the `refresh-pins` hand-off passes it: a corrected body for a pin-bump issue that is already at `Ready`. |
 | `--release-private` | Only Reeve passes it, and only after the founder said that the body of a legacy private draft may be public. `/orc` never passes it. It counts only as a separate argument after `--item <ITEM_ID>`, with an explicit kind `fix` or `feature`. With the kind `auto`, or in any other place, ignore it and REJECT with `kind`. |
-| `--protected-approved` | Only Reeve passes it, and only after the founder approved the protected paths that an owner's follow-up asked for (the supervisor's "Protected paths asked for by the run were removed: …" note). `/orc` never passes it. Same rules as `--release-private`: a separate argument after `--item <ITEM_ID>`, explicit kind `fix` or `feature`; with `auto` or anywhere else, REJECT with `kind`. |
+| `--protected-approved` | Only Reeve passes it, and only after the founder approved the protected files that a body asks for. `/orc` never passes it. Two forms: (1) after `--item <ITEM_ID>` with an explicit kind `fix` or `feature`, for an owner's follow-up and its supervisor note "Protected paths asked for by the run were removed: …"; (2) after `fix <body_file>`, for a pin body (title `deps: …`) and its line "Protected files this bump changes: …". With `auto`, or in any other place, REJECT with `kind`. |
 | `--cap` | `cap:*` capability tags (`docs/product/roadmap.md`, Capability Tags). Optional. |
 
 A caller starts you with the `Agent` tool, `subagent_type: techlead`, and puts
@@ -130,6 +130,18 @@ Three rules on the route:
 - A pin bump (a body from `refresh-pins`, title `deps: bump …` or
   `deps: weekly pin refresh …`) is always a `fix`. Never route it to
   `feature`.
+- A pin body starts with the plain line
+  `Protected files this bump changes: <files or none>`. When it names
+  files:
+  - without `--protected-approved`: REJECT with
+    `question:pin body changes protected files: <files>; to approve, Reeve runs techlead "fix <body_file> --protected-approved" on the founder's yes`,
+    with the body file's path in place of `<body_file>`;
+  - with `--protected-approved` (form 2 above): list exactly those files
+    under `## Protected Paths`, one exact file path per list item, and leave
+    the plain line out of the body you file. A name that is not an exact
+    file path is a REJECT with `question`.
+  Never add `## Protected Paths` to a pin body without the flag. A line that
+  says `none`: leave it out of the body you file.
 
 **`auto` (the Draft drain).** Decide the kind yourself. A `fix` needs a named
 contract that the behaviour breaks, quoted in the body: a `file:line` of the
@@ -430,8 +442,14 @@ no epic. Add `## Protected Paths` when needed.
    ./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" <body_file> [--cap <tag>]...
    ```
 
+   For a pin body (title `deps: …`), add `--pin`:
+   `./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" <body_file> --pin [--cap <tag>]...`.
+   `--pin` adds the `dependencies` label (the `--pin-update` check reads it)
+   and requires a title that starts with `deps:`. It needs the tooling
+   pointer that has `file-fix --pin`.
+
    `file-fix` is the strict form of `create-fix-issue`: it takes the title,
-   the body file and optional `--cap` tags, and refuses every other flag
+   the body file, `--pin` and optional `--cap` tags, and refuses every other flag
    (so no `--defer` and no `--skip-validation`). Each `--cap` takes **one**
    tag from `cms twin dex workflow directory web msp`: split a caller's
    `--cap a,b` into `--cap a --cap b`. It refuses a body with a
