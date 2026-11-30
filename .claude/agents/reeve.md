@@ -101,6 +101,9 @@ When the founder says "I want…", "we need…", "let's add…":
    (`po-act.sh dispatch --epic <N>`). An owner reads `Founder Notes`.
 7. **Park and release.** To park a `Draft` issue so that orc's Draft drain
    leaves it alone, add the `hold` label; remove the label to release it.
+   If adding the label fails because the label does not exist, create it one
+   time and then add it:
+   `gh label create hold --repo cfg-is/cfgms --color B60205 --description "Parked by the founder or Reeve: the /orc Draft drain and techlead leave it alone. Remove to release."`
    orc lists each legacy private draft (an item with no issue from the old
    flow) for you and the founder. When the founder says its body may be
    public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.

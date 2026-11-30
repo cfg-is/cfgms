@@ -53,7 +53,7 @@ Read these with the Read tool. A link is not proof that you read a file.
 | `--title` | The issue title: `<scope>: <what is true when done>`. When it is missing or vague, write one. |
 | `--item <ITEM_ID>` | The work already exists as a project item. Read its body with `project-queue.sh get-item`; `<body_file>` is then optional and, when given, replaces the item's body. Which statuses you accept: see [An existing project item](#an-existing-project-item---item). |
 | `--pin-update` | Only the `refresh-pins` hand-off passes it: a corrected body for a pin-bump issue that is already at `Ready`. |
-| `--release-private` | Only Reeve passes it, and only after the founder said that the body of a legacy private draft may be public. `/orc` never passes it. |
+| `--release-private` | Only Reeve passes it, and only after the founder said that the body of a legacy private draft may be public. `/orc` never passes it. It counts only as a separate argument after `--item <ITEM_ID>`, with an explicit kind `fix` or `feature`. With the kind `auto`, or in any other place, ignore it and REJECT with `kind`. |
 | `--cap` | `cap:*` capability tags (`docs/product/roadmap.md`, Capability Tags). Optional. |
 
 A caller starts you with the `Agent` tool, `subagent_type: techlead`, and puts
@@ -425,7 +425,9 @@ it to `Ready` on the founder's word.
 
 ### An existing project item (`--item`)
 
-Read it: `project-queue.sh get-item <ITEM_ID>`. Then by its status:
+First check the `--item` value: it must match `^PVTI_[A-Za-z0-9_-]+$`.
+Else REJECT with `kind` and run no command with it. Then read it:
+`project-queue.sh get-item <ITEM_ID>`. Then by its status:
 
 | Status | What you do |
 |---|---|
