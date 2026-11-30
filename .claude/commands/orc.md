@@ -21,7 +21,15 @@ is left for the orchestrator:
   PRs with no story); it repairs none of them;
 - resume crashed runs and clean up ended ones;
 - audit and close an epic when its owner run ends;
-- commit and push the shared notes.
+- commit and push the shared notes;
+- hand the items that wait at `Draft` (and the other unchecked items) to
+  `techlead`, so that they become issues an owner builds;
+- run the weekly dependency pin refresh, and keep closed issues at `Done` on
+  the board.
+
+All build and repair work is an owner's: one owner for each `Ready` internal
+issue or epic, and the owner repairs its own PRs. The founder is asked only
+the questions that no rule here answers.
 
 This file is complete by itself. New work reaches it as an issue at `Ready`.
 Only `techlead` (`.claude/agents/techlead.md`) and Reeve create an issue or
@@ -46,7 +54,8 @@ and `Workflow` (the epic audit).
 1. **The preflight is the source.** Read state from
    `./.claude/tooling/scripts/po-act.sh preflight` and
    `po-act.sh state '<jq filter>'`. Do not rebuild its lists with your own
-   `gh` queries. The only other reads are the ones this file gives.
+   `gh` queries. The only other reads are the ones this file gives (the
+   epic audit, the Draft drain and the pin refresh name theirs).
 2. **Helpers only, one helper for each Bash call.** No `cd … &&`, no loops
    around helpers, no pipes into other commands. A compound command asks a
    person for approval, and a background session then waits with no report.
@@ -135,8 +144,12 @@ After the subagent returns:
 
 1. Run the [epic audit](#epic-audit) for each epic under `Epic audit due` in
    the summary.
-2. Give the founder the summary in a few lines. Lead with `Needs a person`.
-3. When the watcher is armed, record the cycle
+2. Run the [Draft drain](#draft-drain) (a full cycle, a `board_up` event, a
+   `merged` event).
+3. On a `merged` event or a full cycle: run the [board sync](#board-sync).
+4. On a full cycle: run the [weekly pin refresh](#weekly-pin-refresh) check.
+5. Give the founder the summary in a few lines. Lead with `Needs a person`.
+6. When the watcher is armed, record the cycle
    ([Reporting each cycle back](#reporting-each-cycle-back)). This is done
    for every cycle, also one that a person started with `/orc once`.
 
@@ -381,8 +394,9 @@ PR and never merges one (rule 7).
 the last row above, a `skip` that the fix cycle owns, a `REBASE_CONFLICT`,
 or a `REBASE_NOOP` after `rebase_then_investigate`) gets no action here:
 
-- a story PR: list its number under `Not handled here` as story repair. No
-  command repairs a story PR: a person repairs or closes it;
+- a story PR (a legacy item, see [Legacy story items](#legacy-story-items)):
+  `Needs a person`, one line: "legacy story PR #<PR>: <action>, no repair
+  cycle exists";
 - a PR with no story: `Needs a person`, one line with the action and the
   reason.
 
@@ -415,8 +429,8 @@ delete a lease that another host took.
 | Output of `rebase-pr.sh` | Exit | Do |
 |---|---|---|
 | `REBASE_OK:<PR>` | 0 | CI runs again on the new head. |
-| `REBASE_NOOP:<PR>` | 0 | The branch was current. After `rebase_then_investigate`: repair (a story PR goes under `Not handled here`; a PR with no story goes under `Needs a person`). After `rebase` or `ci_stuck`: `Needs a person` (this repeats each cycle until a person acts). |
-| `REBASE_CONFLICT:<PR>` | 2 | Repair: a story PR goes under `Not handled here`; a PR with no story goes under `Needs a person`. |
+| `REBASE_NOOP:<PR>` | 0 | The branch was current. After `rebase_then_investigate`: repair (a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`). After `rebase` or `ci_stuck`: `Needs a person` (this repeats each cycle until a person acts). |
+| `REBASE_CONFLICT:<PR>` | 2 | Repair: a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`. |
 | `REBASE_REFUSED:<PR>:pr_state_<S>` or `:pr_not_found` | 3 | Nothing. The PR is closed or gone. |
 | `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_develop_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
 | no `REBASE_` line, exit not 0 | — | `Needs a person`: "rebase-pr.sh failed for PR #<PR>", with its last line. |
@@ -433,8 +447,12 @@ issue with the `epic` label and no sub-issues) or `issue` (any other open
 issue at `Ready` that has the `internal` label, no parent issue and no
 sub-issues, that no PR or story run works on, and that needs no other
 environment than this host gives). A bug fix issue at `Ready` is such an
-issue. An issue under an old epic, and an issue that needs another
-environment, get no owner; no command here builds them.
+issue. An issue under an old epic is a [legacy story item](#legacy-story-items).
+An issue whose `## Environment` (or `needs-windows` / `needs-macos` label)
+names Windows or macOS gets no owner: an owner container is Linux.
+`techlead` rejects such work with `environment`, and that line goes under
+`Needs a person`; an older issue at `Ready` with such an environment shows
+in no list here, so the Draft drain does not catch it either.
 
 - `action: start` → run
   `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
@@ -465,7 +483,18 @@ environment, get no owner; no command here builds them.
     starts on an issue that an outside party could have written.
   - `parent_unknown` — the preflight could not read if the issue belongs to
     an epic. The next cycle tries again.
+  - `dependency_open`, `dependency_unknown`, `dependency_cycle` — the
+    issue's `## Dependencies` hold the start: a named issue is open, its
+    state could not be read, or the issues form a cycle. A held start is
+    not an error. Show `blocked_by` (and `cycle` when present). The start
+    follows by itself when the blockers close. Only `dependency_cycle` goes
+    under `Needs a person`: a person must break the cycle.
   - `develop_broken`, `degraded` — the gates of step 1.
+
+Any entry, held or started, can have `file_overlap_with`: issues that its
+`## Dependencies` mark `file-conflict`. A `file-conflict` dependency never
+holds an owner start; it is information only. Show it under `Owners held`
+or `Owners started` as "may edit the same files as #<N>".
 
 **`Ready` is the start signal.** An issue gets an owner by itself only when
 its project item is at `Ready`. For an epic the founder decides that: the
@@ -561,10 +590,10 @@ Copy the last line into the summary:
 
 ### Step 9 — Report and close the cycle
 
-First read the runs, and the work that this command does not handle: drafts
-(they wait until a session hands them to `techlead`), ready stories (not
-epics), items at `Fix`, story PRs that need a repair, in-progress stories
-with no PR, and failed stories:
+First read the runs, and the legacy story items (see
+[Legacy story items](#legacy-story-items)): ready stories (not epics), items
+at `Fix`, story PRs that need a repair, in-progress stories with no PR, and
+failed stories. `drafts` counts what the Draft drain has still to work:
 
 ```bash
 ./.claude/tooling/scripts/po-act.sh dispatch status
@@ -593,7 +622,7 @@ Other open PRs: <PR, story or "no story": action taken + result line>
 External PR quarantine: <PR: author, branch, title>
 Notes: <the NOTES_SYNC line>
 Cleanup: <KEPT / ORPHAN_KEPT / DOCKER_PRUNED lines>
-Not handled here: <the counts from the read above, when not 0; "story repair: <PR numbers>" from story_repair_prs, and the story PRs with REBASE_NOOP or REBASE_CONFLICT from step 5 (after rebase_then_investigate), from what you saw>
+Legacy story items: <the counts from the read above, when not 0; the PR numbers from story_repair_prs, and the story PRs with REBASE_NOOP or REBASE_CONFLICT from step 5 (after rebase_then_investigate), from what you saw. Each PR also goes under Needs a person>
 Gates: <dispatch_blocked, degraded_reasons, code_health.skipped, SYNC_FAILED>
 Work done: yes | no
 ```
@@ -716,11 +745,11 @@ starts a subagent.
 | Event line | Steps |
 |---|---|
 | `full_cycle reason=startup\|interval\|resume_gap` | All steps. `prs_green=` / `prs_red=` need nothing more: step 5 reads each PR from the preflight. |
-| `merged develop_sha=<sha>` | 3, 5, 6. Another PR can now be behind or in conflict; step 5 rebases it when the preflight says so. |
+| `merged develop_sha=<sha>` | 3, 5, 6. Another PR can now be behind or in conflict; step 5 rebases it when the preflight says so. The main session then runs the Draft drain (a closed issue can free a `Blocked` item) and the board sync. |
 | `checks_green pr=<N>` | 5. The PR gets a review, or an enqueue after a PASS. |
-| `checks_red pr=<N>` | 5. For a slice the preflight says `skip` in most cases: the supervisor wakes the owner. For another PR, a red check is repair: a story PR goes under `Not handled here`, a PR with no story under `Needs a person` (its `skip` says so). A reviewed PASS gets one rerun first. |
+| `checks_red pr=<N>` | 5. For a slice the preflight says `skip` in most cases: the supervisor wakes the owner. For another PR, a red check is repair: a story PR goes under `Needs a person` as a legacy story item, a PR with no story under `Needs a person` (its `skip` says so). A reviewed PASS gets one rerun first. |
 | `queue_removed pr=<N> reason=<reason>` | 5. For a slice the preflight recommends a new enqueue after the first removal of a head with a PASS, and not after the second; the supervisor then wakes the owner. For another PR with a PASS: a new enqueue after one removal; after two removals since its last review or commit, repair: `investigate_queue_failures` for a story PR (not in this command), a `skip` that needs a person for a PR with no story. |
-| `board_up status=Ready count=<n> prev=<n>` | 6 |
+| `board_up status=Ready count=<n> prev=<n>` | 6. The main session then runs the Draft drain (a `Ready` item with no issue is new unchecked work). |
 | `container_exited name=<c>` | 3, 5 |
 | `container_exited name=<c> run=<id> state=<STATE>` | 3, 6, 7, 8. `<STATE>` is `REPORT`, `NO_OP`, `REFUSED`, `FAILED`, `ABANDONED` or `gone`. For `run=epic-<N>-…` with `state=REPORT`: the main session also runs the [epic audit](#epic-audit) for `<N>`. |
 | `container_stalled name=<c> age_min=<m> run=<id> reason=heartbeat` | 4, 6. A crashed run is resumed when the preflight says so; a hung run goes under `Needs a person`. |
@@ -833,9 +862,9 @@ a new run for an epic at `Blocked`.
 ## Filing work
 
 This command never creates an issue and never sets one to `Ready`. When the
-main session finds a defect or work that must be done (a broken `develop`, a
-gap that an epic audit found, a follow-up draft of an owner), it writes a
-draft body to a file in the session scratchpad and starts `techlead`:
+main session finds a defect or work that must be done (for example a gap that
+an epic audit found), it writes a draft body with the Write tool to a file in
+the session scratchpad and starts `techlead`:
 
 ```
 Agent tool:
@@ -843,10 +872,9 @@ Agent tool:
   prompt: "<kind> <body_file> --title \"<title>\""
 ```
 
-`<kind>` is `fix`, `feature`, `tooling` or `item`. For a draft that is
-already a project item at `Draft`, pass `--item <ITEM_ID>` instead of a body
-file. `techlead` checks the body against `origin/develop` and ends with one
-line:
+`<kind>` is `fix`, `feature`, `tooling` or `item`. A broken `develop` is not
+filed: step 1 puts its failing checks under `Needs a person`. `techlead`
+checks the body against `origin/develop` and ends with one line:
 
 - `TECHLEAD_PASS:#<N>:<ITEM_ID>:Ready` — a fix issue at `Ready`. Step 6 of a
   later cycle starts its owner.
@@ -857,32 +885,133 @@ line:
 - `TECHLEAD_PASS:none:<ITEM_ID>:Draft` — not a repo deliverable. It stays a
   project item.
 - `TECHLEAD_REJECT:<category>:<reason>` — fix the body and start `techlead`
-  again, or, for `question`, put the question under `Needs a person`.
+  again. For `question`, `environment` and `private`, put the line under
+  `Needs a person`.
 
 Only the main session starts `techlead`; the cycle subagent of Part 1 does
-not start other agents.
+not start other agents. Start one `techlead` at a time, never two in
+parallel: two runs can create the same issue.
 
-## Not in this command
+## Draft drain
 
-Step 5 runs the mechanical actions (review, enqueue, dequeue, rerun,
-rebase) on story PRs and on PRs with no story. No command runs these parts
-of the story flow: the story repair cycle (`dispatch-fix`,
-`resolve-conflict`, `diagnose`, the status `Fix`), story dispatch, the
-recovery of a stalled story dispatch, the weekly dependency pin refresh,
-the pipeline sweep and self-dispatch on a Windows host. The summary heading
-`Not handled here` counts the story items and story PRs that wait. A person
-repairs, finishes or closes them.
+Each cycle that the table in Part 2 names, the main session hands unchecked
+board items to `techlead`, **one at a time, at most 5 in one cycle**. The
+rest wait for the next cycle. An item is unchecked when it is:
 
-A PR with no story has no fix cycle at all. When it needs a repair, or a
+1. at `Draft` (this covers an owner's follow-ups, which the supervisor files
+   as private drafts);
+2. at `Ready` with no issue (`issue_num` null): nothing checked it;
+3. at `Blocked`: when the reason it was blocked is gone (for example every
+   issue its `## Dependencies` names is closed now), `techlead` checks it
+   again and sets it to `Ready` (a fix) or `Draft` (a feature).
+
+Read the candidates (oldest first, in this order of lists):
+
+```bash
+./.claude/tooling/scripts/po-act.sh state '{drafts: [.pipeline_state.drafts[]? | {item_id, number}], ready_no_issue: [.pipeline_state.ready[]? | select(.number == null) | {item_id}], blocked: [.pipeline_state.blocked[]? | {item_id, number}]}'
+```
+
+**Skip an item that `techlead` already handled and that has not changed.**
+`techlead` writes a record for each item it rejects and for each feature it
+passes (a feature stays at `Draft` until the founder's word):
+`<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json`, with the item's
+content time (`content_updated_at`) and, for `still_blocked`, the issue
+numbers it waits on (`waits_on`). `<repo>` is the host checkout that runs
+`/orc`; the folder is not tracked by git. For each candidate, read its record with
+the Read tool (no record: hand it). When there is a record, read the item's
+content time now:
+
+```bash
+gh api graphql -f query='query{node(id:"<ITEM_ID>"){... on ProjectV2Item{content{... on DraftIssue{updatedAt} ... on Issue{updatedAt}}}}}' --jq .data.node.content.updatedAt
+```
+
+Hand the item again only when that time differs from `content_updated_at`
+(someone changed the body), or when an issue in `waits_on` is closed now
+(`gh issue view <N> --repo cfg-is/cfgms --json state --jq .state`). Else
+skip it.
+
+For each item to hand:
+
+```
+Agent tool:
+  subagent_type: techlead
+  prompt: "auto --item <ITEM_ID>"
+```
+
+Wait for its final line before you start the next one.
+
+- `TECHLEAD_PASS:…:Ready`: the next preflight starts an owner (step 6).
+- `TECHLEAD_PASS:…:Draft` (a feature): tell the founder in one line.
+- `TECHLEAD_REJECT:…`: put the line under `Needs a person` in this cycle's
+  summary, one line for the item. It is not handed again until its body
+  changes or what it waits on closes, so the line is not repeated.
+
+## Board sync
+
+On a `merged` event and on a full cycle, after the Draft drain, run the
+board status sync: Phase 2 of the `pipeline-sweep` skill only. It sets every
+closed issue whose project item is not at `Done` (and not at `Blocked`) to
+`Done`, and lists a `Blocked` item whose issue is closed under
+`Needs a person`.
+
+```
+Skill: pipeline-sweep  (args: sync)
+```
+
+The epic review part of that skill does not run here: owner-run epics are
+closed by the [epic audit](#epic-audit).
+
+## Weekly pin refresh
+
+On a full cycle, the main session checks whether the weekly dependency pin
+check has new findings. The `dependency-pin-check` workflow posts a
+`## Weekly Pin Check — <date>` comment (author `github-actions`) on the open
+issue with the `dependency-pins` label.
+
+1. Find the issue:
+
+   ```bash
+   gh issue list --repo cfg-is/cfgms --label dependency-pins --state open --json number --jq '.[0].number'
+   ```
+
+   No issue: skip.
+2. Compare the newest weekly comment with the last time this step ran (the
+   `<!-- po-pin-refresh -->` marker comment):
+
+   ```bash
+   gh issue view <PIN_ISSUE> --repo cfg-is/cfgms --json comments --jq '{
+     latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""),
+     last_processed: ([.comments[] | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")
+   }'
+   ```
+
+   Go on only when `latest_check` is not empty and is later than
+   `last_processed` (or `last_processed` is empty).
+3. Take the lease: `./.claude/tooling/scripts/pipeline-helper.sh lease-acquire "pin-refresh-<latest_check>" 3600`.
+   `HELD:…`: another host does it; skip.
+4. Run the full `refresh-pins` sweep (`Skill: refresh-pins`, no arguments).
+   It writes bodies for `techlead`: **one** body for all the bumps of the
+   sweep (one issue, one owner, who slices it), and one more body for each
+   bump that a CVE drives (cooldown override). Hand each body to `techlead`
+   with the kind `fix`, one at a time, as in [Filing work](#filing-work).
+5. Only after a full sweep, post the marker:
+   `./.claude/tooling/scripts/pipeline-helper.sh comment-inline <PIN_ISSUE> "<!-- po-pin-refresh --> Processed by /orc: <issue numbers or none>"`.
+   After a partial sweep, post no marker: the next full cycle tries again.
+6. Release the lease on every path:
+   `./.claude/tooling/scripts/pipeline-helper.sh lease-release "pin-refresh-<latest_check>"`.
+
+## Legacy story items
+
+Before the owner model, work ran as stories under epics, one container per
+story. There is no story repair cycle and no story dispatch any more. A
+legacy item is an issue with a parent epic at `Fix`, `Failed`, `Ready` or
+`In Progress` with no PR, or a story PR that needs a repair or was removed
+from the merge queue. Step 5 still runs the mechanical actions (review,
+enqueue, dequeue, rerun, rebase) on a story PR. Anything more is listed under
+`Needs a person`, one line per item; no command here repairs it.
+
+A PR with no story has no fix cycle either. When it needs a repair, or a
 person's release (class approval), it goes under `Needs a person`.
-
-These things have no automatic path in the owner flow yet:
-
-- an owner's follow-up stays a private draft until a session hands it to
-  `techlead` ([Filing work](#filing-work)); no cycle step does that;
-- the weekly dependency pin refresh;
-- a fix for a broken `develop`: this command holds all owner starts and
-  tells a person.
 
 Founder intent becomes an epic through Reeve (`.claude/agents/reeve.md`),
 not through this command.

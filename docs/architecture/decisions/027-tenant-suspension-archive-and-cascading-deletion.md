@@ -148,7 +148,7 @@ restores only some of the subtree.
   ordinary administrative access to the subtree in question.
 - **Not fixing the hold-period length or break-glass-style justification requirements for
   delete** — the config toggle and `Duration` field shape are decided here; the default
-  values are a PO/founder tunable (see below).
+  values are a founder tunable (see below).
 - **Not building a UI in this ADR** — #3131's story body is rescoped separately to reflect
   this pipeline once both this ADR and ADR-025 are accepted.
 - **Not changing `default`-tenant protection or the RBAC-cleanup cascade** — both are kept
@@ -199,7 +199,7 @@ restores only some of the subtree.
 
 ---
 
-## Remaining tunables (PO-set, founder may override)
+## Remaining tunables (founder-set)
 
 1. **Default hold-period length** (`tenant_admin.delete_hold_period`) — no default is fixed by
    this ADR. 30 days is a reasonable starting point to propose at decomposition.

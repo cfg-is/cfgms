@@ -224,24 +224,24 @@ If `$ARGUMENTS` started with `--urgent`, force BUMP NOW for the named pin regard
 
 ## Phase 4: Write issue bodies
 
-### Group before you create
+### One body per sweep, one more per CVE
 
-A sweep over ~100 pins must not emit ~100 stories. Each story costs a dispatch,
-a review cycle and a merge-queue passage, and a one-line version bump does not
-justify that on its own. **Group pins into the fewest stories that keep each
-story independently reviewable and revertible.**
+A sweep writes **one** body for all its routine bumps: one issue, built by
+one owner, who cuts it into slices. A bump that a CVE drives (cooldown
+override, BUMP NOW) gets its **own** body: the urgency and the audit trail
+belong to that pin alone. Every body takes the `fix` route; `techlead` never
+routes a pin bump to `feature`.
 
-Group pins together when **all** of these hold:
+Inside the routine body, group the pins into suggested slices so the owner
+does not have to re-derive them. Put pins in one slice when **all** of these
+hold:
 
-- same verdict (all BUMP, or all BUMP NOW — never mix urgency)
 - no file overlap between them, or they are already lockstep with each other
 - no interaction: a failure in one does not implicate the others
-- cooldown unlock dates within ~2 days (the latest one governs the group)
+- cooldown unlock dates within ~2 days (the latest one governs the slice)
 
-Keep a pin in its **own** story when any of these hold:
+Give a pin its **own** slice when any of these hold:
 
-- it carries a CVE justification the others do not — the urgency and the audit
-  trail belong to that pin alone
 - it is a `mcp` rewire (breaking tool delta), which is human-reviewed
 - it touches more than ~5 files, or its blast radius differs in kind from the
   rest (e.g. `go-toolchain` rebuilds everything)
@@ -249,22 +249,19 @@ Keep a pin in its **own** story when any of these hold:
   minimum version selection can raise siblings, so the diff is not what the
   title says
 
-Natural groupings that usually hold:
+Natural slices that usually hold:
 
-| Group | Rationale |
+| Slice | Rationale |
 |---|---|
 | GitHub Action SHA pins | all `.github/workflows/`, mechanical, verified by `zizmor` |
 | Security CLI tools (gosec, trivy, …) | independent binaries, one workflow each |
 | `docker` base images | few files, verified by one image scan |
 | Direct `gomod` bumps with no CVE | one `go mod tidy`, one `go.sum` diff |
 
-Title a grouped story for the group, not the first member — e.g.
-`deps: refresh 6 GitHub Action pins (routine, cooldown elapsed)` — and give it a
-table of every pin with from/to/released/unlock so the dev agent has the full
-list without re-running discovery.
-
-Split a group the moment one member needs real work: a grouped story that turns
-into a debugging session for one pin blocks the other five.
+Title the routine body for the sweep — e.g.
+`deps: weekly pin refresh <date> (N pins, cooldown elapsed)` — and give it a
+table of every pin with from/to/released/unlock and its suggested slice, so
+the owner has the full list without re-running discovery.
 
 **Say in the story which members are load-bearing.** A grouped bump reads as
 uniformly mechanical and is reviewed that way. On the 2026-08-14 sweep, one
@@ -281,9 +278,9 @@ language version in `go.mod` as a side effect, independently of any module's own
 requirement. It is easy to describe such a PR as "go.mod and go.sum only" and be
 wrong about which *lines* changed. Diff `go.mod` explicitly and disclose it.
 
-### Per-story mechanics
+### Per-body mechanics
 
-For each story (one pin, or one group):
+For each body (the routine body, or one CVE bump):
 
 > **`kind: mcp` pins** carry an extra blast-radius classification (decision-matrix.md "MCP server pins"). If the consumed-tool delta (Phase 2 step 4) shows a tool we use was renamed/removed/changed, this is a **REWIRE story** — expand the scope to every `.claude/agents/*.md` that names the tool (allowlist + prose) plus `.mcp.json`, title it `deps: rewire <server> ... (breaking: ...)`, require a fresh-spawn smoke test in the ACs, and mark it **not auto-mergeable** (human-reviewed). A non-breaking `mcp` bump uses the standard one-line template below.
 
@@ -337,8 +334,11 @@ identical pin+SHA bump can have completely different titles. Instead:
 3. If a match is found, write no new body. Diff its "Files In Scope" list
    against the live discovery-script inventory. When the inventory has more
    locations, write the corrected body and list it under
-   `Bodies for techlead` with `--item <ITEM_ID>` of the existing item, so
-   that `techlead` updates it in place.
+   `Bodies for techlead` as `fix --item <ITEM_ID> --pin-update`, so that
+   `techlead` updates it in place. `--pin-update` is how `techlead` knows
+   that a body for an issue already at `Ready` is a pin correction; it accepts
+   it only for a title that starts with `deps: bump` or `deps: weekly pin
+   refresh`.
 4. Write a new body only once you have confirmed that no open issue already
    targets this pin.
 
@@ -377,14 +377,14 @@ Single Markdown summary, sections in this order (omit empty sections):
 
 ### Bodies for techlead
 - <path> — fix — deps: bump <name> <from> → <to> (<short-reason>)
-- <path> — fix --item <ITEM_ID> — (update of an existing issue)
+- <path> — fix --item <ITEM_ID> --pin-update — (correction of an existing issue)
 - ...
 ```
 
 ## Rules
 
 - **Lazy-load references**: do not read `references/decision-matrix.md`, `references/cooldown-policy.md`, or `references/inventory-schema.md` until Phase 2/3 needs them. They are not in your context until you Read them.
-- **One story per logical pin**, not per file. `go-toolchain` is one story that touches all 13 file:line locations in lockstep.
+- **One slice per logical pin**, not per file. `go-toolchain` is one slice that touches all 13 file:line locations in lockstep.
 - **No code edits, no issues**: this skill writes issue bodies, it does not edit go.mod / workflows / Dockerfiles and does not create issues. `techlead` creates the issues; owners apply the bumps.
 - **CI-blocking pins skip cooldown**: a vulnerability that's actively failing required CI is its own justification — don't wait the 3 days.
 - **A reachable stdlib vulnerability skips cooldown for `go-toolchain`**: if OSV lists a `stdlib` entry against the current toolchain with a fixed patch release, and `govulncheck` reports it reachable, the verdict is BUMP NOW (decision-matrix.md row 1a), even with every CI gate green. The vulnerable stdlib is already compiled into shipped binaries.

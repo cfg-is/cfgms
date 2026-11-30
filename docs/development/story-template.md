@@ -13,11 +13,15 @@
 <Form 1 — no deps:>
 None
 
-<Form 2 — issue deps (siblings included — stories are created in dependency
-order and each create-story call returns its real #NNN immediately, so sibling
-references always use real numbers; placeholder tokens are retired):>
-- #NNN — <reason> — must be merged into develop before this story starts
+<Form 2 — issue deps. Every open dependency holds an owner start until the
+named issue is closed:>
+- #NNN — <reason>
 - #MMM — <reason> — <when external PR known: (PR PPP)>
+
+<Form 3 — a pure file overlap with another open issue. It never holds an owner
+start; it is shown as information only. Exactly this form: one issue number,
+a dash, `file-conflict`, then `:` and a reason:>
+- #NNN — file-conflict: both edit `path/to/file.go`
 
 <IMPORTANT: the preflight parser rejects prose without #NNN. Only `None` / `none.` / `n/a` / empty are accepted as empty markers. Put PR numbers in the form `PR 123`, never `#123`: every #NNN in this section becomes an issue dependency.>
 

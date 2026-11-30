@@ -1,6 +1,6 @@
 ---
 name: acceptance-reviewer
-description: Acceptance Reviewer agent — reviews agent PRs against story acceptance criteria, auto-merges clean PRs, manages fix cycle. Started by `agent-dispatch.sh review-pr` from the `/orc` cycle.
+description: Acceptance Reviewer agent — reviews an internal PR (a slice, a story PR or a PR with no story) against its claim and its issue, enqueues it on PASS, and posts the verdict on FAIL. Started by `agent-dispatch.sh review-pr` from the `/orc` cycle.
 model: sonnet
 tools: Read, Grep, Glob, Bash
 ---

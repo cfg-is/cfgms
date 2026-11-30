@@ -339,10 +339,15 @@ Summarize for the user: coverage, headline findings, what looks real.
 **Nothing becomes an issue automatically.** Findings are triaged with the user first. When one is
 agreed as real work, write a world-readable fix body (say that a gap exists, where, and what is
 true when it is closed) and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind
-`fix`; only `techlead` and Reeve create issues. A finding that cannot be described without
-exploit-grade detail stays a private project draft (`pipeline-helper.sh create-story 0 <title>
-<body_file> --defer`), never a world-readable issue on a public repo. The owner flow builds only
-issues, so such a draft waits for a person.
+`fix`; only `techlead` and Reeve create issues.
+
+**The one exception:** a finding that cannot be described without exploit-grade detail. The
+security review session makes it a private project draft itself
+(`pipeline-helper.sh create-story 0 <title> <body_file> --defer`), never a world-readable issue on
+a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
+hands every `Draft` item to `techlead`; for a body with that first line `techlead` checks nothing,
+quotes nothing and rejects it as `private`, so the draft stays private and waits for the founder.
+No owner builds it.
 
 ## Adversarial review of security-fix PRs
 

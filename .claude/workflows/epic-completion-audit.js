@@ -372,10 +372,12 @@ const results = await pipeline(
       annotated = (author && author.annotated) || []
       remediationBlocked = (author && author.blocked) || ''
       if (bodies.length) {
-        const tlVotes = await parallel(bodies.map((b, i) => () =>
-          agent(tlPrompt(b), { label: `techlead:#${epic.number}:${i + 1}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'techlead' }),
-        ))
-        const votes = tlVotes.filter(Boolean)
+        // One techlead at a time: two parallel runs can create the same issue.
+        const votes = []
+        for (let i = 0; i < bodies.length; i++) {
+          const v = await agent(tlPrompt(bodies[i]), { label: `techlead:#${epic.number}:${i + 1}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'techlead' })
+          if (v) votes.push(v)
+        }
         created = votes.filter(v => v.ready && v.issue).map(v => ({ number: v.issue, line: v.line }))
         readied = created.map(c => c.number)
         rejected = votes.filter(v => !v.ready).map(v => v.line || v.reason || 'no result')

@@ -1,6 +1,6 @@
 ---
 name: pipeline-sweep
-description: Run the closeout and reconciliation sweep — epic review followed by project board status sync. Closes fully-delivered epics, writes remediation bodies for techlead for epics with AC gaps, and moves closed GitHub issues whose project status is stale to Done. Run on demand.
+description: Run the closeout and reconciliation sweep — epic review followed by project board status sync. Closes fully-delivered epics, writes remediation bodies for techlead for epics with AC gaps, and moves closed GitHub issues whose project status is stale to Done. `sync` runs only the board sync (the /orc cycle does that); with no argument it runs on demand.
 context: fork
 agent: general-purpose
 allowed-tools: Bash, Read, Grep, Skill
@@ -12,6 +12,10 @@ You run two reconciliation passes against the pipeline:
 
 1. **Epic review** — close every open epic whose work is fully delivered; write a remediation body for `techlead` for each epic whose sub-tasks are done but AC verification fails.
 2. **Project status sync** — for every CLOSED GitHub issue on the project board, ensure its project status is `Done`.
+
+**`$ARGUMENTS` = `sync`** runs Phase 2 only. The `/orc` main session runs it
+that way after each `merged` event and each full cycle (`.claude/commands/orc.md`,
+Board sync). With no argument, both phases run.
 
 The sync direction is **one-way only**: CLOSED-on-GitHub → status `Done`. Never close a GH issue based on its project status — that hides bad merges into sibling branches (see #1760/#1773).
 
@@ -150,5 +154,5 @@ Copy the `Bodies for techlead` list from Phase 1. The session that ran this swee
 - One-way sync only: closed-GH → `Done`. Never close GH from project state.
 - Blocked items are surfaced, never mutated.
 - Safe to run repeatedly — idempotent. No-ops when state is already correct.
-- Runs on demand: `/pipeline-sweep`. No cycle runs it.
+- `/orc` runs Phase 2 (`sync`) after each `merged` event and each full cycle. The full sweep runs on demand: `/pipeline-sweep`.
 - Read-only on the working tree. All side effects go through `gh issue` and `project-queue.sh` — no file edits, no commits.

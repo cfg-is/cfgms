@@ -60,7 +60,10 @@ the founder makes on the way becomes a canon entry.
 ### 2. The techlead check
 
 Reeve hands the body to `techlead` with the kind `feature`. Any other session
-hands a defect with the kind `fix`. `techlead`:
+hands a defect with the kind `fix`. Each `/orc` cycle also hands over, one at
+a time and at most 5 per cycle, the board items that nothing has checked: items
+at `Draft` (an owner's follow-ups among them), `Ready` items with no issue,
+and `Blocked` items whose reason may be gone. `techlead`:
 
 - verifies every named file, symbol, route and claim on `origin/develop`;
 - checks that each criterion is desired-state, fails on revert and can be
@@ -121,8 +124,8 @@ COMPLETE closes the issue and sets the item to `Done`. INCOMPLETE sets it to
 | `Done` | The audit passed and the issue is closed |
 
 `Reviewing`, `Fix` and `Failed` belong to story items and story PRs that
-were dispatched one container per story. No command dispatches or repairs
-those now; `/orc` counts them under `Not handled here`.
+were dispatched one container per story. There is no story repair cycle:
+`/orc` lists each such legacy item under `Needs a person`.
 
 ## Design principles
 

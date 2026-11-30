@@ -509,7 +509,7 @@ implementation question for that story.
 
 ---
 
-## Remaining tunables (PO-set, founder may override)
+## Remaining tunables (founder-set)
 
 These do not block decomposition and are config, not design:
 

@@ -69,6 +69,7 @@ In interactive mode, use these for ALL development work:
 - **`/story-commit`** — Commit with validation and progress tracking
 - **`/story-complete`** — Complete story with parallel QA + Security review and PR creation
 - **`/pr-review [number]`** — 6-phase PR review with CI verification
+- **`/orc`** — the orchestrator: starts an owner on each `Ready` issue, reviews and merges PRs, hands unchecked board items to `techlead`, audits and closes finished work
 
 See `.claude/commands/` for documentation.
 
