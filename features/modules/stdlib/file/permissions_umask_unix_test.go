@@ -200,21 +200,21 @@ func TestSetFileWithPermissionsRefusesLeafSymlink(t *testing.T) {
 	}
 }
 
-func TestSetFileWithPermissionsRefusesHardLinkedFile(t *testing.T) {
-	setUmask(t, 0o077)
-	base := t.TempDir()
-	path := filepath.Join(base, "app.conf")
-	second := filepath.Join(base, "second.conf")
+// hardLinkedFile creates a 0600 file in base with a second hard link beside it.
+func hardLinkedFile(t *testing.T, base string) (path, second string) {
+	t.Helper()
+	path = filepath.Join(base, "app.conf")
+	second = filepath.Join(base, "second.conf")
 	createWithMode(t, path, "original", 0o600)
 	if err := os.Link(path, second); err != nil {
 		t.Fatalf("hard link: %v", err)
 	}
+	return path, second
+}
 
-	err := file.New().Set(context.Background(), path, desiredState(base, "changed", 0o644))
-	if !errors.Is(err, security.ErrHardLinkedLeaf) {
-		t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
-	}
-	for _, name := range []string{path, second} {
+func requireOriginal(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
 		requireMode(t, name, 0o600)
 		got, err := os.ReadFile(name)
 		if err != nil {
@@ -224,6 +224,30 @@ func TestSetFileWithPermissionsRefusesHardLinkedFile(t *testing.T) {
 			t.Fatalf("%s content changed to %q", filepath.Base(name), got)
 		}
 	}
+}
+
+func TestSetFileWithPermissionsRefusesHardLinkedFile(t *testing.T) {
+	setUmask(t, 0o077)
+	base := t.TempDir()
+	path, second := hardLinkedFile(t, base)
+
+	err := file.New().Set(context.Background(), path, desiredState(base, "changed", 0o644))
+	if !errors.Is(err, security.ErrHardLinkedLeaf) {
+		t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+	}
+	requireOriginal(t, path, second)
+}
+
+func TestSetFileWithoutPermissionsRefusesHardLinkedFile(t *testing.T) {
+	setUmask(t, 0o077)
+	base := t.TempDir()
+	path, second := hardLinkedFile(t, base)
+
+	err := file.New().Set(context.Background(), path, desiredState(base, "changed", 0))
+	if !errors.Is(err, security.ErrHardLinkedLeaf) {
+		t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+	}
+	requireOriginal(t, path, second)
 }
 
 const completionMessage = "File configuration completed successfully"

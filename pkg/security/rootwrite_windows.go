@@ -22,7 +22,8 @@ func chmodHandle(_ *os.File, _ os.FileMode) error {
 	return nil
 }
 
-// multiplyLinked always reports false on Windows, where chmodHandle changes nothing.
+// multiplyLinked always reports false on Windows, where os.FileInfo carries no
+// link count; the secure write does not refuse a hard-linked file there.
 func multiplyLinked(_ os.FileInfo) bool {
 	return false
 }

@@ -201,8 +201,8 @@ func TestSecureWriteFileExactPermsLeafSwappedForHardLinkRefused(t *testing.T) {
 	requireFile(t, other, "other", 0o600)
 }
 
-// hardLinkedVictim returns base and a 0600 victim in a sibling of base that is
-// hard-linked at base/leaf.txt.
+// hardLinkedVictim returns base and a victim with the given mode in a sibling of
+// base that is hard-linked at base/leaf.txt.
 func hardLinkedVictim(t *testing.T, mode os.FileMode) (base, victim string) {
 	t.Helper()
 	parent := t.TempDir()
@@ -248,24 +248,127 @@ func TestSecureWriteFileExactPermsNewLeafHardLinkedRefused(t *testing.T) {
 	requireFile(t, other, "other", 0o600)
 }
 
-func TestSecureWriteHardLinkedLeafWithoutModeChangeWrites(t *testing.T) {
+func TestSecureWriteHardLinkedLeafRefusedOnEveryPath(t *testing.T) {
 	setUmask(t, 0o077)
+	const mode = 0o640
+	changed := []byte("changed")
+	cases := []struct {
+		name  string
+		write func(base string) error
+	}{
+		{"SecureWriteFile", func(base string) error {
+			return SecureWriteFile(base, "leaf.txt", changed)
+		}},
+		{"SecureWriteFileWithPerms", func(base string) error {
+			return SecureWriteFileWithPerms(base, "leaf.txt", changed, 0o644)
+		}},
+		{"SecureWriteFileExactPerms with the current mode", func(base string) error {
+			return SecureWriteFileExactPerms(base, "leaf.txt", changed, mode)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, victim := hardLinkedVictim(t, mode)
 
-	t.Run("ExactPerms with the current mode", func(t *testing.T) {
-		base, victim := hardLinkedVictim(t, 0o640)
-		if err := SecureWriteFileExactPerms(base, "leaf.txt", []byte("changed"), 0o640); err != nil {
-			t.Fatal(err)
-		}
-		requireFile(t, victim, "changed", 0o640)
-	})
+			err := tc.write(base)
+			if !errors.Is(err, ErrHardLinkedLeaf) {
+				t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+			}
+			requireFile(t, victim, "victim", mode)
+			requireFile(t, filepath.Join(base, "leaf.txt"), "victim", mode)
+		})
+	}
+}
 
-	t.Run("WithPerms", func(t *testing.T) {
-		base, victim := hardLinkedVictim(t, 0o600)
-		if err := SecureWriteFileWithPerms(base, "leaf.txt", []byte("changed"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		requireFile(t, victim, "changed", 0o600)
-	})
+func TestSecureWriteNewLeafHardLinkedDuringOpenRefused(t *testing.T) {
+	setUmask(t, 0o077)
+	base := t.TempDir()
+	leaf := filepath.Join(base, "leaf.txt")
+	other := filepath.Join(base, "other.txt")
+	writeWithMode(t, other, "other", 0o600)
+	swapped := swapHook(t, func() { mustLink(t, other, leaf) })
+
+	err := SecureWriteFileWithPerms(base, "leaf.txt", []byte("changed"), 0o644)
+	if !errors.Is(err, ErrHardLinkedLeaf) {
+		t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+	}
+	if !*swapped {
+		t.Fatal("swap hook did not run")
+	}
+	requireFile(t, other, "other", 0o600)
+}
+
+func recheckHook(t *testing.T, change func()) *bool {
+	t.Helper()
+	ran := false
+	beforeLeafRecheckHook = func() {
+		change()
+		ran = true
+	}
+	t.Cleanup(func() { beforeLeafRecheckHook = nil })
+	return &ran
+}
+
+// The link count is read twice, on the handle and then at the name. "second name
+// appears" is all the write path can observe of a link that is removed before the
+// first read and put back before the second; "second name goes away" is the
+// reverse order. Either one refuses the write.
+func TestSecureWriteLeafLinkCountChangedDuringVerifyRefused(t *testing.T) {
+	writers := []struct {
+		name  string
+		write func(base string) error
+	}{
+		{"WithPerms", func(base string) error {
+			return SecureWriteFileWithPerms(base, "leaf.txt", []byte("changed"), 0o644)
+		}},
+		{"ExactPerms", func(base string) error {
+			return SecureWriteFileExactPerms(base, "leaf.txt", []byte("changed"), 0o644)
+		}},
+	}
+	for _, w := range writers {
+		t.Run(w.name+" second name appears", func(t *testing.T) {
+			setUmask(t, 0o077)
+			parent := t.TempDir()
+			base := filepath.Join(parent, "base")
+			if err := os.Mkdir(base, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			leaf := filepath.Join(base, "leaf.txt")
+			outside := filepath.Join(parent, "victim.txt")
+			writeWithMode(t, leaf, "victim", 0o600)
+			ran := recheckHook(t, func() { mustLink(t, leaf, outside) })
+
+			err := w.write(base)
+			if !errors.Is(err, ErrHardLinkedLeaf) {
+				t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+			}
+			if !*ran {
+				t.Fatal("recheck hook did not run")
+			}
+			requireFile(t, outside, "victim", 0o600)
+			requireFile(t, leaf, "victim", 0o600)
+		})
+
+		t.Run(w.name+" second name goes away", func(t *testing.T) {
+			setUmask(t, 0o077)
+			base, victim := hardLinkedVictim(t, 0o600)
+			leaf := filepath.Join(base, "leaf.txt")
+			ran := recheckHook(t, func() {
+				if err := os.Remove(victim); err != nil {
+					t.Fatal(err)
+				}
+			})
+
+			err := w.write(base)
+			if !errors.Is(err, ErrHardLinkedLeaf) {
+				t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
+			}
+			if !*ran {
+				t.Fatal("recheck hook did not run")
+			}
+			requireFile(t, leaf, "victim", 0o600)
+		})
+	}
 }
 
 // The mode is narrowed to the bits old and new mode share before the old content
