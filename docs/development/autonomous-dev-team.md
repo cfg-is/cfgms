@@ -60,10 +60,11 @@ the founder makes on the way becomes a canon entry.
 ### 2. The techlead check
 
 Reeve hands the body to `techlead` with the kind `feature`. Any other session
-hands a defect with the kind `fix`. Each `/orc` cycle also hands over, one at
-a time and at most 5 per cycle, the board items that nothing has checked: items
-at `Draft` (an owner's follow-ups among them), `Ready` items with no issue,
-and `Blocked` items whose reason may be gone. `techlead`:
+hands a defect with the kind `fix`. Each full `/orc` cycle also hands over,
+one at a time and at most 5 per cycle, the `Draft` items whose body may be
+public: a `Draft` item that already has an issue, and an owner's follow-up
+draft (first body line `<!-- owner-followup -->`). Every other item with no
+issue stays private and is listed once for Reeve or the founder. `techlead`:
 
 - verifies every named file, symbol, route and claim on `origin/develop`;
 - checks that each criterion is desired-state, fails on revert and can be

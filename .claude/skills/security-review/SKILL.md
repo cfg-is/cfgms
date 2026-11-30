@@ -345,9 +345,10 @@ true when it is closed) and hand it to `techlead` (`.claude/agents/techlead.md`)
 security review session makes it a private project draft itself
 (`pipeline-helper.sh create-story 0 <title> <body_file> --defer`), never a world-readable issue on
 a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
-hands every `Draft` item to `techlead`; for a body with that first line `techlead` checks nothing,
-quotes nothing and rejects it as `private`, so the draft stays private and waits for the founder.
-No owner builds it.
+never hands a draft that has no issue and no `<!-- owner-followup -->` marker; it lists it once
+under `Needs a person` as a legacy private draft for Reeve or the founder. If `techlead` is ever
+handed such a body, it checks nothing, quotes nothing and rejects it as `private`. No owner builds
+it.
 
 ## Adversarial review of security-fix PRs
 
