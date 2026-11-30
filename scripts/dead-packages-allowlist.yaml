@@ -33,7 +33,7 @@
 # Issue #4345 classified every package that Issue #4317 had parked under a
 # generic "baseline" placeholder reason as CONTRACT, WIRE, or DELETE, with
 # specific evidence for each. The full classification, including the exact
-# follow-up issue titles/bodies drafted for the PO to file, is recorded as a
+# follow-up issue titles/bodies drafted for filing (through techlead), is recorded as a
 # comment on Issue #4345 — this file carries only the one-line reason each
 # entry needs to justify its place in the allowlist. Three packages this
 # story classified (pkg/controlplane/providers/memory,
@@ -131,8 +131,8 @@ packages:
 
   # --- DELETE (Issue #4345): superseded, orphaned, or abandoned — a ---------
   # --- capability-map-then-delete follow-up is drafted in the #4345 ---------
-  # --- classification comment, pending PO creation. Deleting any of these ---
-  # --- is explicitly out of scope for #4345 — see its Out of Scope section.
+  # --- classification comment, pending creation via techlead. Deleting any
+  # --- of these is explicitly out of scope for #4345 — see its Out of Scope section.
   #
   # features/controller (root), features/controller/cirunner,
   # internal/cli/commands and internal/controller were all deleted by Issue

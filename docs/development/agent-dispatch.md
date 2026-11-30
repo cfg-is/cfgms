@@ -9,8 +9,8 @@ Developer reference for the CFGMS agent dispatch system — headless Claude agen
 /agent-setup
 
 # 2. Have a well-scoped story at status Ready on the project board
-#    (pipeline stories come from `pipeline-helper.sh create-story` and are
-#    promoted by the Tech Lead; see story writing guidelines below)
+#    (issues are created and set to Ready by `techlead`,
+#    .claude/agents/techlead.md; see story writing guidelines below)
 
 # 3. Dispatch one or more agents
 /dispatch 123 124 125
@@ -84,7 +84,7 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 
 Headless agent containers authenticate with a separate long-lived subscription token (`claude setup-token`) passed as `CLAUDE_CODE_OAUTH_TOKEN`, so they no longer share the host's refreshing OAuth session (a refresh by either side used to invalidate the other). The token is a TPM2-bound `systemd-creds` credential at `~/.config/cfgms/claude-oauth-token.cred`; the launcher decrypts it under a 15 s timeout, hands it to `docker run` through the process environment only (`-e CLAUDE_CODE_OAUTH_TOKEN`, never in argv, never on disk), and does not mount the host credentials file. One-time operator setup and rotation: `/agent-setup` ("Agent token setup").
 
-If the credential is absent, cannot be decrypted, or times out, the launch falls back to bind-mounting the host's live `~/.claude/.credentials.json` and prints one `WARN:agent_token:<absent|decrypt_failed|timeout>` line. In fallback mode a `LOW` or `EXPIRED` token is not a dispatch blocker; only a missing or unparseable file blocks a launch (`CREDS_MISSING`; a dev dispatch prints `DISPATCH_DEFERRED:<N>:creds` and exits 10). `po-live` still bind-mounts the whole host `~/.claude` directory.
+If the credential is absent, cannot be decrypted, or times out, the launch falls back to bind-mounting the host's live `~/.claude/.credentials.json` and prints one `WARN:agent_token:<absent|decrypt_failed|timeout>` line. In fallback mode a `LOW` or `EXPIRED` token is not a dispatch blocker; only a missing or unparseable file blocks a launch (`CREDS_MISSING`; a dev dispatch prints `DISPATCH_DEFERRED:<N>:creds` and exits 10).
 
 ### Rotate GitHub PAT
 

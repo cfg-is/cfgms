@@ -90,6 +90,7 @@ certs/
 .claude/worktrees/
 .claude/scheduled_tasks.lock
 .claude/scratch/
+.pipeline-scratch/
 
 # Test/development storage data
 features/controller/**/data/

@@ -135,7 +135,7 @@ them):
   `features/rbac/engine.go:72` already enforces `ExpiresAt`) but as a **new**,
   tenant-crossing-specific permission — not a reuse of the system-resource-only template.
   Requires a mandatory recorded justification string; whether it additionally requires a
-  second approver by default is a PO/founder tunable (see Remaining Tunables).
+  second approver by default is a founder tunable (see Remaining Tunables).
 
 Neither mechanism grants standing access: both expire, and expiry ends the elevation without
 requiring an explicit revoke.
@@ -246,7 +246,7 @@ not a backdoor into tenant administration.
 
 ---
 
-## Remaining tunables (PO-set, founder may override)
+## Remaining tunables (founder-set)
 
 1. **Whether break-glass requires a second approver by default** — **resolved by
    [Amendment 8](#a86--second-approver-a-setting-off-by-default) (A8.6):** a controller

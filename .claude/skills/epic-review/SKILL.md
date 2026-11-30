@@ -1,6 +1,6 @@
 ---
 name: epic-review
-description: Review every open epic — confirm sub-task completion is reflected in the epic body, verify the desired functionality was actually delivered for fully-complete epics, close passing epics with a closeout comment, and draft remediation stories under epics whose AC verification fails. Use when sweeping for closeable epics, after a story batch lands, or as part of /pipeline-sweep.
+description: Review every open epic — confirm sub-task completion is reflected in the epic body, verify the desired functionality was actually delivered for fully-complete epics, close passing epics with a closeout comment, and write a remediation body for techlead when AC verification fails. Use when sweeping for closeable epics, after a story batch lands, or as part of /pipeline-sweep.
 context: fork
 agent: general-purpose
 allowed-tools: Bash, Read, Grep, Glob
@@ -11,7 +11,7 @@ allowed-tools: Bash, Read, Grep, Glob
 You review every OPEN epic and decide one of three outcomes per epic:
 
 1. **CLOSE** — sub-tasks all done, AC verification passes on `origin/develop`
-2. **FLAG + REMEDIATE** — sub-tasks all done, but AC verification fails → draft a remediation story
+2. **FLAG + REMEDIATE** — sub-tasks all done, but AC verification fails → write a remediation body for `techlead`
 3. **KEEP OPEN (no-op)** — sub-tasks still in progress, or epic not yet decomposed
 
 Always verify against `origin/develop`, never your local checkout (memory `feedback_verify_against_origin_develop.md`).
@@ -141,12 +141,17 @@ gh issue comment <epic_num> --body-file /tmp/epic-closeout-<N>.md
 gh issue close <epic_num> --reason completed
 ```
 
-### FAIL — flag the gap, draft remediation
+### FAIL — flag the gap, write a remediation body
 
-Post a comment naming the gap. Then create one Draft remediation story under the epic. If multiple claims fail, list all in one story — never create more than one remediation per epic per run.
+Post a comment naming the gap. Then write one remediation body for
+`techlead`. If multiple claims fail, list all in one body — never more than
+one remediation per epic per run. This skill creates no issue and no project
+item: only `techlead` (`.claude/agents/techlead.md`) and Reeve do. A defect
+found after an epic's scope was set is a standalone fix with no epic parent.
 
 ```bash
-cat > /tmp/epic-acfail-<N>.md <<'EOF'
+work=$(mktemp -d)
+cat > "$work/epic-acfail-<N>.md" <<'EOF'
 ## Epic AC verification FAIL — <YYYY-MM-DD>
 
 All <N> sub-issues are closed, but the following claim(s) from the epic body could not be verified on `origin/develop`:
@@ -158,46 +163,40 @@ All <N> sub-issues are closed, but the following claim(s) from the epic body cou
   ```
 - **<claim 2>** — <reason>
 
-Drafted remediation story: #<remediation_num>.
-Epic stays OPEN until remediation lands.
+A remediation fix goes to the techlead check before it can be built.
+Epic stays OPEN until the remediation lands.
 EOF
 
-gh issue comment <epic_num> --body-file /tmp/epic-acfail-<N>.md
+gh issue comment <epic_num> --body-file "$work/epic-acfail-<N>.md"
 
-# Create remediation story
-cat > /tmp/epic-remediation-<N>.md <<'EOF'
-## Parent epic
-#<epic_num> — <epic title>
+# Remediation body, in the fix format of docs/development/story-template.md
+# without "## Parent Epic". It names the epic in the Goal, not as a parent.
+# It goes under .pipeline-scratch/techlead/ (repo-relative): the filing helpers
+# accept a body file only under <repo>/.pipeline-scratch/ with a .md name.
+mkdir -p .pipeline-scratch/techlead
+cat > ".pipeline-scratch/techlead/epic-remediation-<N>.md" <<'EOF'
+## Goal
+<what is true when the gap in epic #<epic_num> is closed>
 
-## Gap
-The epic's sub-issues are all closed, but AC verification on `origin/develop` failed:
+## Dependencies
+None
 
-- <claim 1> — <reason, verbatim from the fail comment>
-- <claim 2> — <reason>
+## Out of Scope
+- <adjacent code that must not change>
+
+## Files In Scope
+- `<path the fix edits>` — <what changes>
 
 ## Acceptance Criteria
 - [ ] <claim 1> satisfied on origin/develop (verifiable via `<command>`)
 - [ ] <claim 2> satisfied on origin/develop (verifiable via `<command>`)
-- [ ] Re-running /epic-review on #<epic_num> reports PASS
-
-## Notes
-Drafted by /epic-review on <YYYY-MM-DD>. Tech Lead to refine implementation notes before dispatch.
 EOF
-
-# Remediation is repo-artifact dev work → a PRIVATE project draft under the epic,
-# never a public issue. create-story returns CREATED_DRAFT:<item_id> at Draft
-# status (Tech Lead validates before it becomes Ready/dispatchable).
-#
-# Resolve the helper from the repo root so this works in BOTH the container
-# (repo at /workspace) and a host session (repo elsewhere). Do NOT hardcode
-# /workspace — on the host that path does not exist, so this branch dies with
-# "No such file or directory" and the epic's remediation is silently never
-# drafted. Same rule as pipeline-sweep's Phase 2.
-HELPER="$(git rev-parse --show-toplevel)/.claude/tooling/scripts/pipeline-helper.sh"
-"$HELPER" create-story <epic_num> \
-  "remediation: <shortened epic title> — <one-line gap>" \
-  /tmp/epic-remediation-<N>.md
 ```
+
+List each remediation body path in the report under `Bodies for techlead`,
+with the kind `fix` and a title of the form
+`remediation: <shortened epic title> — <one-line gap>`. The session that ran
+this skill starts `techlead` for each one.
 
 ### KEEP OPEN — record only
 
@@ -211,15 +210,17 @@ Print one verdict table:
 |---|---|---|---|---|
 | #1523 | steward job execution | 9/9 | PASS | CLOSED with closeout comment |
 | #1754 | controller decoupling | 5/6 | IN PROGRESS | — |
-| #XXXX | <title> | N/N | FAIL | Remediation #YYYY drafted |
+| #XXXX | <title> | N/N | FAIL | Remediation body written for techlead |
 | #YYYY | <title> | 0/0 | NOT DECOMPOSED | — |
 
-Then a one-line summary: `Reviewed: X. Closed: Y. Remediation drafted: Z. In progress: W. Not decomposed: V.`
+Then a one-line summary: `Reviewed: X. Closed: Y. Remediation bodies: Z. In progress: W. Not decomposed: V.`
+
+Then `Bodies for techlead:` with one line per body: path, kind, title.
 
 ## Conventions
 
 - `git fetch origin develop` is mandatory before any AC verification. The skill is designed for long-running sessions where the local checkout drifts behind develop.
 - AC spot-check uses 2-4 claims chosen for signal, not coverage. Per-sub-issue exhaustive verification is the acceptance-checker agent's job, not this skill's.
 - Closeout comments must cross-link follow-up work that landed in *other* epics — readers should never have to guess whether a deferred concern was tracked forward.
-- Maximum one remediation story per epic per run. Multi-claim failures get one story listing all claims.
+- Maximum one remediation body per epic per run. Multi-claim failures get one body listing all claims.
 - Never modify CLAUDE.md, roadmap.md, or any doc the epic itself listed as untouchable per its body.

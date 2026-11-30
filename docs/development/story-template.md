@@ -13,15 +13,19 @@
 <Form 1 — no deps:>
 None
 
-<Form 2 — issue deps (siblings included — stories are created in dependency
-order and each create-story call returns its real #NNN immediately, so sibling
-references always use real numbers; placeholder tokens are retired):>
-- #NNN — <reason> — must be merged into develop before this story starts
+<Form 2 — issue deps. Every open dependency holds an owner start until the
+named issue is closed:>
+- #NNN — <reason>
 - #MMM — <reason> — <when external PR known: (PR PPP)>
 
-<IMPORTANT: PO cron preflight rejects prose without #NNN. Only `None` / `none.` / `n/a` / empty are accepted as empty markers. Put PR numbers in the form `PR 123`, never `#123`: every #NNN in this section becomes an issue dependency.>
+<Form 3 — a pure file overlap with another open issue. It never holds an owner
+start; it is shown as information only. Exactly this form: one issue number,
+a dash, `file-conflict`, then `:` and a reason:>
+- #NNN — file-conflict: both edit `path/to/file.go`
 
-<IMPORTANT: story bodies are world-readable at creation (ADR-015). No secrets, no customer/business specifics, no exploit-grade vulnerability detail — use create-story --defer for bodies that must stay private until dispatch.>
+<IMPORTANT: the preflight parser rejects prose without #NNN. Only `None` / `none.` / `n/a` / empty are accepted as empty markers. Put PR numbers in the form `PR 123`, never `#123`: every #NNN in this section becomes an issue dependency.>
+
+<IMPORTANT: story bodies are world-readable at creation (ADR-015). No secrets, no customer/business specifics, no exploit-grade vulnerability detail — a body that must stay private cannot become an issue (see check 7 in .claude/agents/techlead.md).>
 
 ## Out of Scope
 
@@ -33,13 +37,13 @@ references always use real numbers; placeholder tokens are retired):>
 - `path/to/file.go` — <what to do with this file>
 - `path/to/file_test.go` — <what tests to add>
 
-<IMPORTANT: PO cron preflight requires at least one file path (backticked or bare) in this section.>
+<IMPORTANT: the preflight parser requires at least one file path (backticked or bare) in this section.>
 
 ## Docs In Scope
 
 - `docs/path/to/doc.md` — <what to update>
 
-<Use "None — no product-shape change" with justification only if the story genuinely doesn't change observable shape. See ba.md "Documentation & Tests Currency" rule.>
+<Use "None — no product-shape change" with justification only if the story genuinely doesn't change observable shape. See check 6 ("Docs and tests currency") in .claude/agents/techlead.md.>
 
 ## Mockup
 
@@ -54,8 +58,8 @@ docs/design/web-ui-design-system.md.>
 (or `macos`) when the story needs that host's environment: (1) native OS behavior
 a Linux container can't build/live-test, OR (2) full end-to-end deployment tests
 and troubleshooting — the Windows host runs the Linux-controller + Linux/Windows-
-minion matrix that a container can't. Routes the story off the Linux orchestrator
-to a host serving that environment (see po.md §7).>
+minion matrix that a container can't. An owner container is Linux, so `/orc`
+starts no owner for an issue that names another environment.>
 
 ## Reference Implementation
 

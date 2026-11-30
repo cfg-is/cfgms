@@ -59,7 +59,7 @@ For each issue number:
       ```
       If the issue doesn't exist or is closed, skip with warning.
 
-   b. **Quality check** (warnings only, do not block) — applies when accepting a pre-existing public issue by number; pipeline dev items are materialized locked + `internal` at decomposition (ADR-015; `--defer` drafts at dispatch) and validated by the Planning Team beforehand:
+   b. **Quality check** (warnings only, do not block) — applies when accepting a pre-existing public issue by number; pipeline dev items are materialized locked + `internal` at creation (ADR-015) and checked by `techlead` (`.claude/agents/techlead.md`) before they reach `Ready`:
       - Check issue body has acceptance criteria (`- [ ]` checkboxes) — warn if missing
       - Check issue body length — warn if < 200 characters (likely under-specified)
       - Check for reference implementation mention — warn if absent
@@ -71,7 +71,7 @@ For each issue number:
       ```
       The story must be `Ready` on the project board: otherwise `po-act.sh` prints `ERROR: story #<NUM> not found in project queue with Ready status` and exits 1. Before any side effect it applies the capacity gate, the image staleness gate, the Dependencies gate (any open `#NNN` in `## Dependencies` refuses with `DISPATCH_REFUSED:<NUM>:dependency_open …`, exit 3) the unfinished-run gate (`DISPATCH_SKIPPED:<NUM>:run_in_flight:…` or `:run_resumable:<run>`, exit 0; `DISPATCH_REFUSED:<NUM>:run_index_unreadable`, exit 3) and the duplicate-PR gate (`DISPATCH_REFUSED:<NUM>:open_pr_exists:<PR>` when an open PR on any branch already references the story, `:open_pr_check_failed` when the lookup fails; exit 3). It then acquires the `story-<item>` lease, claims the story (Ready → In Progress) and starts the supervisor run, which clones, works on and publishes `feature/story-<NUM>-agent` itself. No clone or container conflict check is needed: the unfinished-run gate and the lease replace it.
 
-      On success it prints `FSM_RUN:<run>`, `FSM_LAUNCHED:<NUM>:<container>` (or `FSM_LAUNCH_PENDING:<NUM>:<status>`) and `DISPATCHED:<NUM>`. Every other output and exit code is listed in `.claude/agents/po.md` → Helper scripts → Launch outputs; report the line to the user as printed.
+      On success it prints `FSM_RUN:<run>`, `FSM_LAUNCHED:<NUM>:<container>` (or `FSM_LAUNCH_PENDING:<NUM>:<status>`) and `DISPATCHED:<NUM>`. Every other output and exit code is listed under [Launch outputs](#launch-outputs) below; report the line to the user as printed.
 
 ### 4b. Branch Dispatch
 
@@ -90,7 +90,7 @@ For each branch name:
       ```bash
       ./.claude/tooling/scripts/po-act.sh dispatch --branch <BRANCH> [--issue <NUM>]
       ```
-      Include `--issue <NUM>` only if auto-detected from branch name. When the branch has an open PR whose author is not trusted at its current head, `po-act.sh` refuses with `DISPATCH_REFUSED:<BRANCH>:external_author (…)` (exit 3). The run holds the `branch-<sanitized>` lease (`/` → `--`) and applies the capacity, image staleness and unfinished-run gates; there is no Dependencies gate, no duplicate-PR gate and no board claim. Branch mode passes no project item, so the agent's `spec.md` is empty: it works from the branch's existing commits. On success it prints `DISPATCHED_BRANCH:<BRANCH>`; other outputs are listed in `.claude/agents/po.md` → Helper scripts → Launch outputs.
+      Include `--issue <NUM>` only if auto-detected from branch name. When the branch has an open PR whose author is not trusted at its current head, `po-act.sh` refuses with `DISPATCH_REFUSED:<BRANCH>:external_author (…)` (exit 3). The run holds the `branch-<sanitized>` lease (`/` → `--`) and applies the capacity, image staleness and unfinished-run gates; there is no Dependencies gate, no duplicate-PR gate and no board claim. Branch mode passes no project item, so the agent's `spec.md` is empty: it works from the branch's existing commits. On success it prints `DISPATCHED_BRANCH:<BRANCH>`; other outputs are listed under [Launch outputs](#launch-outputs) below.
 
 ### 4c. PR-Fix Dispatch
 
@@ -109,7 +109,7 @@ For each `fix-pr <NUM>`:
       ```bash
       ./.claude/tooling/scripts/po-act.sh dispatch-fix <NUM>
       ```
-      `po-act.sh` checks author trust against the PR's current head, applies the capacity, image staleness and unfinished-run gates, resolves the story's project item from the PR (`DISPATCH_FIX_REFUSED:<NUM>:no_story_item`, exit 3, when there is none), refuses when another open PR references the same story (`DISPATCH_FIX_REFUSED:<NUM>:open_pr_exists:<PR>`, exit 3) and starts a `fix-pr` run under the `pr-<NUM>` lease. The run gives the agent the PR body, reviews, comments and failing checks, validates the result and pushes one new commit. On success it prints `DISPATCHED_FIX:<NUM>`; other outputs are listed in `.claude/agents/po.md` → Helper scripts → Launch outputs.
+      `po-act.sh` checks author trust against the PR's current head, applies the capacity, image staleness and unfinished-run gates, resolves the story's project item from the PR (`DISPATCH_FIX_REFUSED:<NUM>:no_story_item`, exit 3, when there is none), refuses when another open PR references the same story (`DISPATCH_FIX_REFUSED:<NUM>:open_pr_exists:<PR>`, exit 3) and starts a `fix-pr` run under the `pr-<NUM>` lease. The run gives the agent the PR body, reviews, comments and failing checks, validates the result and pushes one new commit. On success it prints `DISPATCHED_FIX:<NUM>`; other outputs are listed under [Launch outputs](#launch-outputs) below.
 
 ### 4d. Interactive Dispatch
 
@@ -199,6 +199,32 @@ For each `acceptance-review <PR_NUM>`:
    Notes: uptime for running, PR URL for exited with code 0, failure hint for exited with non-zero
 
 6. **Remind user**: "Agents are running. Use `/isoagents` to check progress (typically 15-45 minutes)."
+
+## Launch outputs
+
+Outputs of `dispatch`, `dispatch --branch`, `dispatch-fix` and `resolve-conflict`. `<P>` is the subcommand's prefix (`DISPATCH`, `DISPATCH_FIX`, `RESOLVE_CONFLICT`); a successful launch prints `FSM_RUN:<run>` first.
+
+| Output | Exit | Meaning / action |
+|---|---|---|
+| `FSM_LAUNCHED:<label>:<container>` or `FSM_AGENTLESS:<label>:<state>`, then `DISPATCHED:<N>` / `DISPATCHED_BRANCH:<B>` / `DISPATCHED_FIX:<PR>` / `DISPATCHED_RESOLVE_CONFLICT:<PR>` | 0 | The run started an agent, or passed its gates and moved on without one (resolve-conflict goes straight to SYNC). Move on. |
+| `FSM_LAUNCH_PENDING:<label>:<status>`, then the `DISPATCHED*` token | 0 | The run is still running but has not launched an agent within the wait window: `CFGMS_FSM_LAUNCH_WAIT_SECS` (120 s) once its gates passed (`<status>` = `GATES_OK`), otherwise up to `CFGMS_FSM_PREPARE_WAIT_SECS` (600 s). It owns the lease and finishes on its own; check it with `dispatch status`. |
+| `<P>_DEFERRED:<label>:resources (…)` or `<P>_DEFERRED:<label>:<reason>` | 0 | Capacity, or a resource deferral from the run (for example a lease held by another host). Dispatch it again later. |
+| `<P>_DEFERRED:<label>:creds` | 10 | No agent token and no credentials file. A `dispatch` claim is rolled back; fix credentials (`/agent-setup creds`) before the next dispatch. |
+| `IMAGE_STALE:<image>:<checkout>` + `<P>_REFUSED:<label>:image_stale (…)` | 3 | `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree. The launch path never rebuilds the image: rebuild it (`/agent-setup rebuild`), then dispatch again. `image_unavailable` means docker was not found. |
+| `DISPATCH_REFUSED:<STORY>:dependency_open #N(<state>),…` | 3 | An `#NNN` in the story's `## Dependencies` is still open, or its state could not be read (fails closed). `dispatch` only. Leave the story; it is dispatchable once the dependency closes. |
+| `<P>_REFUSED:<label>:open_pr_exists:<PR>` | 3 | Duplicate-PR gate: an open PR on any branch references the story (closing reference, or `#N` in its title). For `dispatch-fix` / `resolve-conflict` the PR being worked is excepted. Not applied to `dispatch --branch` or to an issueless draft before it is materialized. Work the existing PR instead (a WIP draft is resumed with `dispatch-fix`). |
+| `<P>_REFUSED:<label>:open_pr_check_failed` | 3 | The duplicate-PR lookup failed; the gate fails closed. Retry later. |
+| `<P>_REFUSED:<label>:run_index_unreadable` | 3 | The FSM run index could not be read, so no unfinished run can be ruled out. Check `po-act.sh dispatch status`; do not launch. |
+| `<P>_SKIPPED:<label>:run_in_flight:<run>:<status>:<state>` | 0 | An unfinished run (`live`, `hung`, `starting`) already holds this story, item, branch or PR. Never start a second one beside it. |
+| `<P>_SKIPPED:<label>:run_resumable:<run> (resume with: …)` | 0 | The previous run for this work crashed. Resume it (`dispatch resume <run>`); do not re-dispatch. |
+| `DISPATCH_SKIPPED:<lease label>:lease_held (…)` or `:lease_error (…)` | 0 | Another host holds the lease (all four subcommands use this prefix; the label is the story, branch or `pr-<N>`). |
+| `DISPATCH_SKIPPED:<label>:run_locked` | 4 | Another live supervisor holds the run lock. |
+| `<P>_REFUSED:<label>:<reason>` | 3 | Any other gate refusal: `external_author` (for `dispatch --branch`: `DISPATCH_REFUSED:<BRANCH>:external_author (<detail>)`), `head_unknown`, `no_story_item`, or the supervisor's own PREPARE refusal (for example `fsm_attempt_cap`, which also sets the item Blocked). |
+| `FSM_INTERRUPTED:<label>:<run> (resume with: …)` | 75 | The supervisor was interrupted by a signal before `po-act.sh` saw a launch outcome. The run is resumable (`dispatch resume <run>`). |
+| `LAUNCH_FAILED:<label>:fsm_failed:<run> (…)` | 1 | The run ended in `FAILED` before an agent launched. |
+| `LAUNCH_FAILED:<label>:supervisor_exit_<rc>:<run> (log …)` | rc | Any other supervisor exit; the launch log path is in the line. |
+
+On every outcome that leaves no run working on the story, a claimed story goes back to Ready (only while it is still In Progress) and prints `ROLLED_BACK:<ITEM_ID> -> Ready`. `po-act.sh` releases the lease only when the run never got far enough to own it.
 
 ## Error Handling
 

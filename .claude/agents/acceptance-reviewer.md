@@ -1,6 +1,6 @@
 ---
 name: acceptance-reviewer
-description: Acceptance Reviewer agent — reviews agent PRs against story acceptance criteria, auto-merges clean PRs, manages fix cycle. Spawned by PO agent during pipeline cycles.
+description: Acceptance Reviewer agent — reviews an internal PR (a slice, a story PR or a PR with no story) against its claim and its issue, enqueues it on PASS, and posts the verdict on FAIL. Started by `agent-dispatch.sh review-pr` from the `/orc` cycle.
 model: sonnet
 tools: Read, Grep, Glob, Bash
 ---
@@ -32,7 +32,7 @@ You are NOT the same as `/story-complete` QA. The distinction:
 | QA Pass | Question | Timing |
 |---------|----------|--------|
 | `/story-complete` QA | "Is the code clean?" | Pre-PR, inside dev agent |
-| **You (Acceptance Reviewer)** | "Does this PR fulfill the story and should it merge?" | Post-PR, spawned by PO |
+| **You (Acceptance Reviewer)** | "Does this PR fulfill the story and should it merge?" | Post-PR, started by `review-pr` |
 
 ## Input
 
@@ -87,7 +87,7 @@ If `isDraft == true`:
   ```
   Acceptance Reviewer — skipping draft PR.
 
-  Draft PRs are typically WIP from a failed agent run (validation or fix budget spent, token reauth, token limit). The PO will dispatch `fix-pr` to resume the work; the supervisor marks this PR ready for review once the resumed run passes its own validation. No findings to report at this stage.
+  Draft PRs are typically WIP from a failed agent run (validation or fix budget spent, token reauth, token limit). A person dispatches `fix-pr` (`/dispatch fix-pr <PR>`) to resume the work; the supervisor marks this PR ready for review once the resumed run passes its own validation. No findings to report at this stage.
   ```
 
 - Update the project item status so the failsafe doesn't think the review is still in flight:
@@ -168,7 +168,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 
 - ALL PASSING → continue to Phase 2.1
 - ANY FAILING → verdict is FAIL, stop here. Report which checks failed.
-- ANY PENDING → verdict is WAIT, stop here. Report which checks are pending. **Do NOT post the structured review comment** (the one containing `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading) — those markers signal a *completed* review and would cause the PO preflight to treat this PR as permanently reviewed once CI goes green, skipping re-spawn of the acceptance reviewer. Instead, either omit the comment entirely and report pending checks via your completion message, or post a plain comment using a heading like `## CI Status — Checks Pending` that does not contain `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading.
+- ANY PENDING → verdict is WAIT, stop here. Report which checks are pending. **Do NOT post the structured review comment** (the one containing `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading) — those markers signal a *completed* review and would cause the preflight to treat this PR as permanently reviewed once CI goes green, skipping re-spawn of the acceptance reviewer. Instead, either omit the comment entirely and report pending checks via your completion message, or post a plain comment using a heading like `## CI Status — Checks Pending` that does not contain `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading.
 
 ## Phase 2.1: GitHub Advanced Security Findings (BLOCKING)
 
@@ -256,7 +256,7 @@ A criterion is "met" only when (a) the mechanical reference checks for that AC a
 
 If the story body has a `## Docs In Scope` section listing files, **every file listed must appear in the PR diff**. If any listed doc file is missing from the diff, that is a finding:
 
-- **Severity**: High — docs currency is a product-shape commitment from the Tech Lead
+- **Severity**: High — docs currency is a product-shape commitment in the story's spec
 - **Description**: "Story lists `<file>` in Docs In Scope but no change present in PR diff"
 
 If the story changes product shape (adds/removes a backend, changes a public interface, changes CLI/API surface, changes the OSS/commercial boundary) but the PR has **no doc changes at all**, that is also a finding — even if the story body didn't list them. Check for obvious missed updates:
@@ -265,7 +265,7 @@ If the story changes product shape (adds/removes a backend, changes a public int
 - Public interface changed → the relevant `pkg/*/README.md` expected
 - Architecture changed → relevant `docs/architecture/*.md` expected
 
-Same rule for tests: if the PR changes behavior but has no corresponding test diffs, flag it as a finding. "Docs will come later" and "tests in a follow-up" are not acceptable — the story should have been split by the Tech Lead, not deferred here.
+Same rule for tests: if the PR changes behavior but has no corresponding test diffs, flag it as a finding. "Docs will come later" and "tests in a follow-up" are not acceptable — the story should have been split before it reached `Ready`, not deferred here.
 
 ## Phase 4: Code Review
 
@@ -425,8 +425,8 @@ The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no pro
 - **Any FAIL row in Code-Reference Verification forces `## Acceptance Review — FAIL`.** The reviewer CANNOT issue PASS while any reference is failing or unverified. "New functions added + tests pass" is NOT sufficient when the AC names a specific symbol that must change.
 - **Diff-blindness rule**: when an AC names existing code that must change, verify the post-change state by fetching the file from the PR's HEAD ref. Searching only `gh pr diff` will miss unchanged stubs (they're absent from the diff by definition).
 - **Grounding rule — never assert that something does not exist without searching for it.** Before writing any claim of the form "there is no X", "the type doesn't carry Y", "this would require a new Z", or "this can't be done without <bigger change>", grep the **whole file and the whole package**, not the region you happened to read. A false non-existence claim is worse than no claim: the fix agent treats your review as authoritative and will defer or over-build on it. PR #3115 lost two review rounds and two days because a review asserted the data for a UI element "would require a separate executions fetch" after reading lines 72-110 of a file whose line 353 already exported exactly that fetch hook. If you have not run the search, do not make the claim — say "I did not verify whether X exists" instead.
-- **Never offer a remedy the fix agent cannot perform.** A fix-pr agent can change code, tests, and docs on the PR branch. It **cannot** obtain a Tech Lead sign-off, get a founder decision, change acceptance criteria, merge a dependency, or file an issue. Offering "implement it, or get an explicit Tech Lead scope-down" as the alternative to work you have declared impossible leaves it no reachable action — it will take the unreachable option and be failed on the attempt, which is exactly what happened on #3115. State remedies the agent can actually execute; if the only real remedy is a human decision, say so plainly and escalate rather than dressing it up as an option for the agent.
-- **When an AC cannot be satisfied on this branch at all, say so explicitly and recommend against a fix cycle.** Some ACs demand evidence that cannot exist pre-merge (see the Tech Lead's pre-merge-evidence check). Dispatching a fix agent at an unsatisfiable AC burns a cycle and can escalate a false `Blocked`. Report the gap accurately, then add a clear recommendation that the PO amend the AC or land the PR — a FAIL verdict plus "this is not fixable here" is a legitimate and useful review outcome.
+- **Never offer a remedy the fix agent cannot perform.** A fix-pr agent can change code, tests, and docs on the PR branch. It **cannot** obtain a scope change, get a founder decision, change acceptance criteria, merge a dependency, or file an issue. Offering "implement it, or get an explicit scope-down" as the alternative to work you have declared impossible leaves it no reachable action — it will take the unreachable option and be failed on the attempt, which is exactly what happened on #3115. State remedies the agent can actually execute; if the only real remedy is a human decision, say so plainly and escalate rather than dressing it up as an option for the agent.
+- **When an AC cannot be satisfied on this branch at all, say so explicitly and recommend against a fix cycle.** Some ACs demand evidence that cannot exist pre-merge (see check 6, "Checkable before merge", in `.claude/agents/techlead.md`). Dispatching a fix agent at an unsatisfiable AC burns a cycle and can escalate a false `Blocked`. Report the gap accurately, then add a clear recommendation that a person amend the AC or land the PR — a FAIL verdict plus "this is not fixable here" is a legitimate and useful review outcome.
 - The fix cycle gets exactly one attempt. **Round 1** failure = `status Fix`. **Round 2** failure = `status Blocked`. No third attempt. The round is `prior <!-- cfgms-acceptance-review --> comment count + 1` (see Phase 1) — **never** the project status, which a CI-driven fix cycle also sets to `Fix`.
 - Merge enqueue uses `--squash` — merge queue handles the rest (rebase + re-validation + actual merge)
 - **A PASS verdict is not self-executing.** The PR moves only when `po-act.sh enqueue` runs and prints `ENQUEUED:<PR>`. Never write the verdict as though the merge happened without that line in hand — a PASS that was never enqueued is indistinguishable, from the outside, from a review that never ran.

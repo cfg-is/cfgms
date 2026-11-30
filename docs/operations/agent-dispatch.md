@@ -236,7 +236,7 @@ the container, and removes the clone worktree.
 
 ### `cleanup-stale` — periodic orphan sweep
 
-Runs on the PO cron cycle. For every `cfg-agent-<NUM>` container found (running
+Runs in every `/orc` cycle (step 3). For every `cfg-agent-<NUM>` container found (running
 or exited), checks:
 
 - Is the GitHub issue CLOSED? → clean up.

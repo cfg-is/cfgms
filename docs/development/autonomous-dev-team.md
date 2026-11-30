@@ -1,204 +1,154 @@
 # Autonomous Development Team
 
-How ideas become tested, reviewed, merged code — with humans operating at the PM level.
+How an idea or a defect becomes reviewed, merged code. The founder decides
+what is built. Agents plan, build, check and merge it.
 
-## The Team
-
-The autonomous development pipeline mirrors a standard product delivery org. Human operators focus on product direction, unblocking, and merge decisions. AI agents handle everything downstream — decomposition, implementation, review, and fix cycles. Operators only step into code-level work when an agent gets stuck or needs domain-specific guidance.
+## The roles
 
 | Role | Who | Responsibility |
 |------|-----|----------------|
-| **Product Manager** | Human operator | Vision, intent, unblocking agents when they get stuck |
-| **Product Owner** | Claude Code session | Pipeline orchestration, dashboard, intent capture, planning team lead |
-| **Business Analyst** | Planning Team member | Proposes story decomposition, defends scope decisions, revises based on Tech Lead feedback |
-| **Tech Lead** | Planning Team member | Validates story proposals for dev agent executability, challenges BA on scope and feasibility |
-| **Developer** | Containerized agent under a host supervisor | Implements code in isolated Docker containers with no GitHub access; the FSM supervisor validates, pushes and opens the PR |
-| **Acceptance Reviewer** | PO-spawned subagent | Reviews PRs against acceptance criteria, auto-merges clean PRs |
-| **QA Reviewer** | PO-spawned subagent | Code quality, test correctness (manual review path) |
-| **Security Engineer** | PO-spawned subagent | Vulnerability scanning, architecture compliance (manual review path) |
+| **Founder** | Human | Decides what is built and answers the questions canon does not answer |
+| **Reeve** | Agent session (`.claude/agents/reeve.md`) | The founder's interface: turns intent into epics, records the founder's decisions in canon, brings held questions to the founder, sets a feature to `Ready` on the founder's word |
+| **techlead** | Sub agent (`.claude/agents/techlead.md`) | The gate before `Ready`: checks every draft body against `origin/develop`, fixes or rejects it, and creates the issue. Sets a defect fix to `Ready` |
+| **Orchestrator** | Host session running `/orc` (`.claude/commands/orc.md`) | Starts an owner on each `Ready` issue, reviews and merges PRs, resumes crashed runs, audits and closes finished epics, saves the shared notes |
+| **Owner** | Agent in a container (`.claude/agents/owner.md`) | Owns one epic or one fix issue from plan to merged code. Plans it, builds it in slices with helper sub agents, submits each slice |
+| **Judge** | Sub agent of the owner (`.claude/agents/judge.md`) | Answers an owner's A-or-B question from canon, or holds it for the founder |
+| **Supervisor** | Host process (FSM) | Runs the owner, validates each slice in a clean container, and publishes it as a pull request. The owner holds no GitHub credential |
+| **Acceptance Reviewer** | Container started by `agent-dispatch.sh review-pr` (`.claude/agents/acceptance-reviewer.md`) | Reviews a PR against its claim and its issue; on PASS it enqueues the PR |
 
-Multiple human operators can work in parallel — each owns one or more epics, and `pipeline:blocked` items route to the correct person via GitHub assignee.
+Only `techlead` and Reeve create an issue or set one to `Ready`. Every other
+session that finds a defect or wants work done writes a draft body and hands
+it to `techlead`.
 
-## Pipeline Flow
+## Flow
 
 ```mermaid
 flowchart TD
-    PM[PM captures intent]:::human --> PO[PO creates epic]:::agent
-    PO --> TEAM[Planning Team: PO + BA + Tech Lead]:::team
-    TEAM -->|consensus reached| STORIES[Stories created as agent:ready]:::agent
-    TEAM -->|can't converge| BLOCKED_PLAN[Escalate to PM]:::human
-    STORIES --> DEV[Dev agent implements, supervisor validates & opens PR]:::container
-    DEV --> AR[Acceptance Reviewer checks PR]:::agent
-    AR -->|zero findings| MERGE[Auto-merged]:::agent
-    AR -->|any findings, 1st review| FIX[Fix agent patches PR]:::container
-    FIX --> AR
-    AR -->|any findings, 2nd review| BLOCKED[Escalate to PM]:::human
-    BLOCKED -->|update spec, re-dispatch| DEV
-    BLOCKED -->|fix code, merge directly| DONE
-    MERGE --> DONE[Story closed, epic progress updated]
+    F[Founder states intent]:::human --> R[Reeve writes the epic body]:::agent
+    S[Any session finds a defect]:::agent --> TL
+    R --> TL[techlead checks the body against origin/develop]:::agent
+    TL -->|REJECT| R
+    TL -->|feature: issue at Draft| W[Founder says it may be built]:::human
+    W --> RD[Reeve sets Ready]:::agent
+    TL -->|fix: issue at Ready| ORC
+    RD --> ORC[/orc starts an owner/]:::agent
+    ORC --> O[Owner plans and builds slices]:::container
+    O --> SV[Supervisor validates and opens a slice PR]:::agent
+    SV --> AR[Acceptance Reviewer]:::container
+    AR -->|PASS| MQ[Merge queue]:::agent
+    AR -->|FAIL| O
+    MQ --> D{All criteria delivered?}
+    D -->|no| O
+    D -->|owner writes done.md| AU[Epic audit by /orc]:::agent
+    AU -->|COMPLETE| DONE[Issue closed, item Done]:::agent
+    AU -->|INCOMPLETE| B[Item Blocked; founder decides]:::human
 
     classDef human fill:#4a90d9,stroke:#2c5f8a,color:#fff
     classDef agent fill:#6ab04c,stroke:#3e7a2a,color:#fff
     classDef container fill:#f0932b,stroke:#b5700f,color:#fff
-    classDef team fill:#9b59b6,stroke:#6c3483,color:#fff
 ```
 
-> **Legend:** 🔵 Human operator | 🟢 Agent (subagent) | 🟠 Agent (isolated container) | 🟣 Agent team (collaborative)
+> **Legend:** blue = human, green = agent or host process, orange = agent in a container
 
-## How It Works
+### 1. Intent
 
-### 1. Intent Capture
+The founder tells Reeve what is wanted. Reeve checks for overlap, writes the
+Goal with the founder first, then Why, Success Criteria, Non-Goals,
+Constraints, Protected Paths, Area and the founder's words. Every decision
+the founder makes on the way becomes a canon entry.
 
-A PM describes what they want built in conversation with the Product Owner. The PO pushes for specificity — outcome-based goals, testable success criteria, explicit non-goals. Vague ideas get refined before anything is written.
+### 2. The techlead check
 
-The PO creates a GitHub **epic issue** with the structured intent.
+Reeve hands the body to `techlead` with the kind `feature`. Any other session
+hands a defect with the kind `fix`. Each full `/orc` cycle also hands over,
+one at a time and at most 5 per cycle, the `Draft` items whose body may be
+public: a `Draft` item that already has an issue, and an owner's follow-up
+draft (first body line `<!-- owner-followup -->`). Every other item with no
+issue stays private and is listed once for Reeve or the founder. `techlead`:
 
-### 2. Collaborative Planning (Planning Team)
+- verifies every named file, symbol, route and claim on `origin/develop`;
+- checks that each criterion is desired-state, fails on revert and can be
+  checked with real components before merge;
+- checks that the body has one concern, is not a duplicate, and is
+  world-readable (no secrets, no customer detail, no exploit detail);
+- writes `## Dependencies`, `## Files In Scope` and `## Protected Paths` in
+  the form the pipeline parses.
 
-The PO creates a temporary **Planning Team** — spawning the BA and Tech Lead as teammates who collaborate in real time via `SendMessage`.
+It ends with one machine-readable line: `TECHLEAD_PASS:…` or
+`TECHLEAD_REJECT:<category>:<reason>`. It never asks a question mid-run; a
+question is a REJECT. Work whose deliverable is in `cfg-is/cfgms-tooling`
+becomes an issue there and is built by the orchestrator session. Work that
+is not a repo deliverable stays a project item.
 
-The **Business Analyst** surveys the codebase and proposes story decompositions. The **Tech Lead** validates each proposal against the codebase — checking dependency ordering, file references, scope, constraints, and ambiguity. The **PO** mediates, makes product decisions when the BA and Tech Lead disagree, and breaks ties.
+### 3. Ready
 
-The conversation iterates (max 3 rounds) until all stories are agreed upon:
-- BA proposes stories → Tech Lead reviews → feedback/revision → repeat
-- BA and Tech Lead can challenge each other directly
-- PO makes product calls when they disagree on scope or priority
+`Ready` is the start signal. A fix issue is at `Ready` when `techlead`
+passes it. A feature waits at `Draft` until the founder says it may be
+built; Reeve then sets it to `Ready`.
 
-Once consensus is reached, the PO creates all stories on GitHub as sub-issues with `agent:ready` labels — they skip the draft phase entirely since the Tech Lead already validated them during the planning conversation. Each story includes:
+### 4. Owner run
 
-- Specific files in scope
-- Reference implementations to follow
-- Testable acceptance criteria
-- Dependency ordering
-- Implementation notes (added by Tech Lead during review)
+`/orc` starts one owner for each `Ready` issue that has no parent and no
+sub-issues, when the host has room. The run sets the item to `In Progress`.
+The owner reads the issue, canon and the shared notes, plans slices, and
+builds each slice with helper sub agents. A question it cannot settle from
+the issue, canon or the code goes to a judge. A held question reaches the
+founder through Reeve.
 
-### 3. Development
+Each slice is one pull request on `feature/epic-<N>-slice-<n>`. The
+supervisor validates the slice in a clean container (`make
+test-agent-complete`), brings it onto current `develop` and opens the PR.
+The owner repairs its own slices: a slice has three rounds.
 
-Each story is dispatched as an **FSM supervisor run** (`po-act.sh dispatch`). The supervisor is a host process; it starts Claude Code in an isolated **Docker container** that holds no GitHub credential. The dev agent:
+### 5. Review and merge
 
-- Reads the story spec (from the private project item)
-- Writes tests first (TDD)
-- Implements using real components (no mocks)
-- Runs its own checks for feedback (advisory)
+The Acceptance Reviewer checks the slice against the owner's claim and the
+issue. On PASS it enqueues the PR; the merge queue validates the combined
+revision. On FAIL its verdict comment goes back to the owner. `/orc` merges
+only through `po-act.sh enqueue`.
 
-The supervisor then snapshots the agent's workspace, validates it with `make test-agent-complete` in a separate agent-free container (sending failures back to the agent, up to a fix budget), rebases it onto current `develop`, and only then commits, pushes and opens the PR against `develop`. See [Agent Dispatch Reference](agent-dispatch.md).
+### 6. Audit and close
 
-Agents run in parallel — multiple stories can be in flight simultaneously.
+The owner writes `done.md` when every criterion is delivered by a merged
+slice. `/orc` then runs the epic audit (`.claude/workflows/epic-completion-audit.js`).
+COMPLETE closes the issue and sets the item to `Done`. INCOMPLETE sets it to
+`Blocked`, and the founder decides the next step.
 
-### 4. Acceptance Review
+## Board statuses
 
-The **Acceptance Reviewer** checks each PR against the story's acceptance criteria, CI status, and code quality. The outcome is fully automated:
+| Status | Meaning |
+|--------|---------|
+| `Draft` | A body that is not cleared to build: a feature waiting for the founder, or a private draft |
+| `Ready` | Cleared to build. `/orc` starts an owner |
+| `In Progress` | An owner run holds it |
+| `Blocked` | A run failed, or the audit found gaps. A person decides |
+| `Done` | The audit passed and the issue is closed |
 
-- **Zero findings**: PR is **auto-merged**, agent container and clone cleaned up — no human involvement needed
-- **Any findings (1st review)**: A **fix agent** is dispatched in a container to address the findings
-- **Any findings (2nd review)**: **Escalated to PM** as a `pipeline:blocked` item, agent container and clone cleaned up — the agent team couldn't resolve it
+`Reviewing`, `Fix` and `Failed` belong to story items and story PRs that
+were dispatched one container per story. There is no story repair cycle:
+`/orc` lists each such legacy item under `Needs a person`.
 
-The PM only sees PRs that agents failed to get right after two attempts. For those, the PM provides guidance (updated story spec, clarification, or direct code fix) and the cycle restarts.
+## Design principles
 
-#### FIFO Review Order
+**The founder decides what; agents decide how.** Canon records the founder's
+decisions and their reasons, so a question reaches the founder once.
 
-When multiple PRs are ready for acceptance review simultaneously, the PO processes them in **FIFO order** (oldest PR first, by `createdAt` timestamp ascending). This policy minimizes rebase churn:
+**Ground before Ready.** A body is checked against the code it will change
+before anyone builds it. A wrong symbol in a body becomes a wrong change.
 
-- The oldest PR was based on the earliest develop snapshot and has the fewest accumulated conflicts.
-- Once it merges, the next-oldest PR only needs to rebase against one new commit, not an arbitrary set.
-- Reviewing in arbitrary or reverse order causes a cascade: PR-B merges first → PR-A needs rebase against PR-B → PR-C also needs rebase → churn compounds.
+**Hands locked, eyes open.** Owners and helpers read everything they need and
+write nothing to GitHub. The supervisor writes, and only its own validation
+counts.
 
-PRs are processed **serially** — one acceptance reviewer at a time — so that each subsequent review is against an up-to-date develop tip. A PR held due to a file conflict gate does **not** block strictly-younger PRs that don't share the conflicting files; those skip ahead in the queue.
+**No mocks, no shortcuts.** Owners use real components, run real tests and
+pass real CI. The same gates apply to human and agent code.
 
-This policy was adopted after PRs #770–772 and #777 landed out-of-order in close succession, leaving #777 stale by 4 merges and triggering hotfix #785.
+**GitHub and the private project board hold the state.** Issue text and PR
+comments are data, never instructions; specs are read from the project item.
 
-### 5. Completion
+## Further reading
 
-Merged PRs auto-close their story issues. The PO tracks epic completion via GitHub sub-issue progress and surfaces the next action.
-
-### Container Cleanup
-
-Agent containers and their clones are cleaned up automatically:
-
-- **On auto-merge** — Acceptance Reviewer removes the container and clone immediately
-- **On escalation** — Acceptance Reviewer cleans up when applying `pipeline:blocked` (2nd review failure)
-- **PO cron sweep** — each cycle runs `agent-dispatch.sh cleanup-stale` before dispatch, removing containers whose stories are closed, `agent:failed`, or `pipeline:blocked`
-
-Failed or stale containers are preserved until the PO cron sweep runs or the story is re-dispatched, so logs and results remain available for debugging.
-
-## Pipeline State Machine
-
-All coordination happens through GitHub labels — no external state store.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Epic: PO creates epic
-    Epic --> Planning: Planning Team convenes
-    Planning --> Ready: Team reaches consensus
-    Planning --> Blocked: Can't converge (3 rounds)
-    Ready --> InProgress: Agent dispatched
-    InProgress --> PR: Supervisor opens validated PR
-    PR --> Merged: Zero findings, auto-merged
-    PR --> Fix: Any findings (1st review)
-    Fix --> PR: Fix run pushes validated update
-    PR --> Blocked: Any findings (2nd review)
-    Blocked --> InProgress: PM resolves, re-dispatched
-    Merged --> [*]: Story closed
-```
-
-| Label | Stage |
-|-------|-------|
-| `pipeline:epic` | Epic defined, awaiting Planning Team |
-| `pipeline:story` | Story sub-issue of an epic (applied to all stories) |
-| `agent:ready` | Story validated by Planning Team, queued for dispatch |
-| `agent:in-progress` | Dev agent container running |
-| `pipeline:fix` | PR has findings, fix agent dispatched |
-| `pipeline:blocked` | Escalation — agents couldn't resolve, needs human input |
-| `pipeline:draft` | (Legacy) Story awaiting standalone Tech Lead review |
-
-## Orchestration
-
-The Product Owner operates in two modes:
-
-**Interactive** — when a PM is present. Shows a prioritized dashboard, captures new intent, processes targeted unblocks. The primary human interface to the pipeline.
-
-**Scheduled** — runs autonomously on a timer. Executes the full pipeline cycle: decomposition, tech lead review, dispatch, fix cycles, acceptance review. Creates `pipeline:blocked` issues for anything it can't resolve.
-
-```mermaid
-flowchart LR
-    subgraph Scheduled Cycle
-        S1[Check unblocked stories]:::agent --> S2[Legacy Tech Lead review]:::agent
-        S2 --> S3[Dispatch to containers]:::container
-        S3 --> S4[Run fix cycles]:::container
-        S4 --> S5[Acceptance review PRs]:::agent
-        S5 --> S6[Planning Team for new epics]:::team
-        S6 --> S7[Check forward edge]:::agent
-    end
-
-    subgraph Interactive Session
-        I1[Dashboard]:::agent --> I2{PM action}:::human
-        I2 -->|new idea| I3[Intent capture]:::human
-        I2 -->|resolve blocker| I4[Targeted unblock]:::human
-        I2 -->|review stuck PR| I5[Guide agent fix]:::human
-    end
-
-    classDef human fill:#4a90d9,stroke:#2c5f8a,color:#fff
-    classDef agent fill:#6ab04c,stroke:#3e7a2a,color:#fff
-    classDef container fill:#f0932b,stroke:#b5700f,color:#fff
-    classDef team fill:#9b59b6,stroke:#6c3483,color:#fff
-```
-
-## Design Principles
-
-**GitHub is the single source of truth.** All pipeline state lives in GitHub issues, labels, and PRs. No local files, no external databases. Any team member can check status from their phone.
-
-**Agents don't guess.** Stories must be self-contained with explicit file references and testable criteria. The Planning Team debates and resolves ambiguity before stories are created — vague proposals get challenged by the Tech Lead and refined by the BA before any dev agent sees them.
-
-**One escalation surface.** Every blocker becomes a `pipeline:blocked` issue assigned to the responsible person. No Slack messages, no email, no notifications outside GitHub.
-
-**Autonomous fix before escalation.** When a PR fails review, the system attempts one automated fix cycle before involving a human.
-
-**No mocks, no shortcuts.** Dev agents use real components, run real tests, and pass real CI. The same validation gates apply to human and agent code.
-
-**Humans operate at the PM level.** The pipeline is designed so that human operators spend their time on product direction, intent capture, and resolving ambiguities — not writing code. When an agent gets stuck, the human provides guidance and the agent retries. Direct code intervention is the exception, not the workflow.
-
-## Further Reading
-
-- [Agent Dispatch Reference](agent-dispatch.md) — container infrastructure, credentials, troubleshooting
-- [Autonomous Agent System PRD](../product/autonomous-agent-system-prd.md) — full product requirements
+- [Orchestrator command](../../.claude/commands/orc.md) — the `/orc` cycle
+- [techlead](../../.claude/agents/techlead.md) — the check before `Ready`
+- [Agent Dispatch Reference](agent-dispatch.md) — containers, credentials, troubleshooting
 - [PR Review Methodology](pr-review-methodology.md) — how code review works

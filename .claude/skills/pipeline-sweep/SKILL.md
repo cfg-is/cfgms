@@ -1,6 +1,6 @@
 ---
 name: pipeline-sweep
-description: Run the closeout and reconciliation sweep — epic review followed by project board status sync. Closes fully-delivered epics, drafts remediation stories for epics with AC gaps, and moves closed GitHub issues whose project status is stale to Done. Invoked automatically at the end of /po cron and /po cycle; also runnable on demand.
+description: Run the closeout and reconciliation sweep — epic review followed by project board status sync. Closes fully-delivered epics, writes remediation bodies for techlead for epics with AC gaps, and moves closed GitHub issues whose project status is stale to Done. Run on demand.
 context: fork
 agent: general-purpose
 allowed-tools: Bash, Read, Grep, Skill
@@ -10,7 +10,7 @@ allowed-tools: Bash, Read, Grep, Skill
 
 You run two reconciliation passes against the pipeline:
 
-1. **Epic review** — close every open epic whose work is fully delivered; draft remediation stories for epics whose sub-tasks are done but AC verification fails.
+1. **Epic review** — close every open epic whose work is fully delivered; write a remediation body for `techlead` for each epic whose sub-tasks are done but AC verification fails.
 2. **Project status sync** — for every CLOSED GitHub issue on the project board, ensure its project status is `Done`.
 
 The sync direction is **one-way only**: CLOSED-on-GitHub → status `Done`. Never close a GH issue based on its project status — that hides bad merges into sibling branches (see #1760/#1773).
@@ -25,7 +25,7 @@ Run the epic review over all open epics, then capture its verdict table for the 
 Skill: epic-review
 ```
 
-**If you do not have the `Skill` tool** — which is the case whenever this sweep runs as a spawned `general-purpose` Agent, e.g. under `/pipeline` — then **read `.claude/skills/epic-review/SKILL.md` and execute its steps inline, in this agent.** That is the whole fallback: you perform the review yourself.
+**If you do not have the `Skill` tool** — which is the case whenever this sweep runs as a spawned `general-purpose` Agent — then **read `.claude/skills/epic-review/SKILL.md` and execute its steps inline, in this agent.** That is the whole fallback: you perform the review yourself.
 
 `epic-review` is a **skill, not an agent**. There is no addressable agent by that name, so do **not** attempt to reach one:
 
@@ -36,7 +36,7 @@ A spawned runner also has no reachable reply address of its own, so a peer that 
 
 **The same principle, one level up — for whoever runs this sweep.** Being spawned as a
 runner is itself the unreliable part: between 2026-08-26 and 2026-08-27 a nested sweep
-runner returned no result to its caller **four consecutive times**, and a `po` subagent
+runner returned no result to its caller **four consecutive times**, and a subagent
 parent can neither be re-invoked on its child's completion nor `TaskStop` it. So the
 caller should not spawn this skill as a nested runner at all — it should read this file
 and run both phases inline. That is the only method that has reliably produced numbers.
@@ -141,12 +141,14 @@ If any Blocked anomalies in `/tmp/pipeline-sweep-blocked-anomaly.txt`, surface t
 ### Headline
 
 One line:
-`Epics closed: X. Remediation stories drafted: Y. Status mismatches corrected: Z. Blocked anomalies: W.`
+`Epics closed: X. Remediation bodies for techlead: Y. Status mismatches corrected: Z. Blocked anomalies: W.`
+
+Copy the `Bodies for techlead` list from Phase 1. The session that ran this sweep starts `techlead` for each body.
 
 ## Conventions
 
 - One-way sync only: closed-GH → `Done`. Never close GH from project state.
 - Blocked items are surfaced, never mutated.
 - Safe to run repeatedly — idempotent. No-ops when state is already correct.
-- Designed to run at the tail of `/po cron` and `/po cycle`. Standalone invocation `/pipeline-sweep` is also supported.
+- Runs on demand: `/pipeline-sweep`. No cycle runs it: Phase 2 uses loops, pipes and `/tmp` files and would stop at permission prompts in an unattended cycle. The `/orc` preflight (`auto_close_merged_items`) sets an `In Progress` item to `Done` when its linked PR merges.
 - Read-only on the working tree. All side effects go through `gh issue` and `project-queue.sh` — no file edits, no commits.

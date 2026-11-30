@@ -13,7 +13,7 @@ underlying accounting (`usage_db.py` imports `token_report.py`'s own pricing
 and transcript parsing -- no new math, no guessing):
 
 - **`.claude/tooling/metrics/usage_db.py`** (preferred) -- a unified SQLite store
-  covering local/po-live sessions, dispatched dev/fix/review containers, and
+  covering local and live-container sessions, dispatched dev/fix/review containers, and
   po-act.sh cycle manifests **in one queryable table**, keyed for idempotent
   incremental re-ingest (unchanged transcripts are skipped by mtime/size, so
   a repeat `ingest` after the first is near-instant). Use this for anything
@@ -71,7 +71,7 @@ already handles arbitrary precision.
 | general "usage/cost since X", no further detail | `--composition` **and** `--group-by segment --top 20` |
 | a specific model / "are we routing to the cheap model" | `--group-by model` |
 | a trend / "this week" broken down by day | `--group-by day` |
-| "which role / review lens / tech-lead / fix round costs what" | `--group-by role` |
+| "which role / review lens / techlead / fix round costs what" | `--group-by role` |
 | "main loop vs subagents vs workflow agents" | `--group-by agent` |
 | "where does the money actually go" (cache vs generation) | `--composition` |
 | a specific story/PR number, or "cost per story/PR" | `usage_db.py report --story <N>` (see caveat below) |

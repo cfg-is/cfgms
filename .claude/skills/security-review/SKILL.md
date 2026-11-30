@@ -337,9 +337,23 @@ one bug. The grouping is deliberately over-inclusive.
 Summarize for the user: coverage, headline findings, what looks real.
 
 **Nothing becomes an issue automatically.** Findings are triaged with the user first. When one is
-agreed as real work, file it with `pipeline-helper.sh create-story` — and use `--defer` for
-anything carrying exploit-grade detail, so the body stays a private draft rather than a
-world-readable issue on a public repo.
+agreed as real work, write a world-readable fix body (say that a gap exists, where, and what is
+true when it is closed), write it with the Write tool to `.pipeline-scratch/techlead/<slug>.md`
+(repo-relative; the filing helpers accept a body file only under `<repo>/.pipeline-scratch/` with a
+`.md` name), and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind `fix`; only
+`techlead` and Reeve create issues.
+
+**The one exception:** a finding that cannot be described without exploit-grade detail. The
+security review session makes it a private project draft itself
+(`pipeline-helper.sh create-story 0 <title> <body_file> --defer`), never a world-readable issue on
+a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
+never hands a draft that has no issue and no `<!-- owner-followup -->` marker; it lists it once
+under `Needs a person` as a legacy private draft for Reeve or the founder. If `techlead` is ever
+handed such a body, it checks nothing, quotes nothing and rejects it as `private`. `techlead` itself
+never passes `--defer`; this session (or an interactive session on the founder's direction) files
+the private draft (ADR-015). No owner builds an issueless draft today: it is built when the founder
+releases it (`techlead` with `--release-private`) or in an interactive session. This is a known
+gap, tracked as a tooling issue.
 
 ## Adversarial review of security-fix PRs
 

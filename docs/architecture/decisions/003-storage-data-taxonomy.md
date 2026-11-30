@@ -207,7 +207,7 @@ This ADR ratifies the direction. Implementation is tracked by the epic **Storage
 | H | `SecretStore` interface unifying SOPS and key vaults | P2 | — | Not started |
 | I | Reorganize `pkg/storage/interfaces/` into type-based taxonomy | P2 | A, B, C, D, E, F, G, H | Not started |
 
-**Dependency order** (must be respected by the Planning Team when decomposing this epic):
+**Dependency order** (must be respected when this work is planned):
 
 ```
 A, C  →  D, E, F  →  B  →  G, H  →  I

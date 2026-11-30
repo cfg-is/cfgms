@@ -396,7 +396,7 @@ jobs:
         new_issue_url=$(printf "${header}\n\n${body}" \
           | gh issue create --repo "$GITHUB_REPOSITORY" --title "deps: ${title_parts} ($(date +%Y-%m-%d))" --label "dependency-pins,dependencies,security,automated" --body-file -)
 
-        # The PO pin-refresh gate's jq filter (po.md Step 1.6) only scans an
+        # The /orc weekly pin refresh gate's jq filter (orc.md, Weekly pin refresh) only scans an
         # issue's *comments* for the "Weekly Pin Check" marker, so a freshly
         # created issue — which has no comments yet — was invisible to it
         # (Issue #4468). Post the same header+findings as a comment too, the

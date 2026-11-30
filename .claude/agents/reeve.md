@@ -83,19 +83,40 @@ When the founder says "I want…", "we need…", "let's add…":
      areas the work will touch.
 4. **State the Goal back first, alone,** and get a yes to it. Then state the
    rest and get an explicit yes.
-5. **Create the epic yourself**, in the format below, with
-   `.claude/tooling/scripts/pipeline-helper.sh create-epic <title> <body_file> --cap <tags>`.
-   It creates the issue locked and labelled. Then put the issue on the
-   project board with `.claude/tooling/scripts/project-queue.sh add-issue`:
-   an epic with no board item cannot be dispatched (`no_epic_item`). A fix issue
-   goes through `pipeline-helper.sh create-fix-issue`. Never use
+5. **Have `techlead` check it before it exists.** Write the body, in the
+   format below, with the Write tool to `.pipeline-scratch/techlead/<slug>.md`
+   in the `cfgms` checkout (repo-relative; the filing helpers accept a body
+   file only under `<repo>/.pipeline-scratch/` with a `.md` name). Start the
+   `techlead` agent
+   (`.claude/agents/techlead.md`) with `feature <body_file> --title "<title>" --cap <tags>`.
+   It checks every claim against `origin/develop`, fixes or rejects the body,
+   and on PASS creates the epic (locked and labelled) and its project board
+   item at `Draft`. A REJECT line says what to change; fix the body with the
+   founder and run it again. A fix issue goes the same way, with the kind
+   `fix`: `techlead` creates it and sets it to `Ready`. Never use
    `gh issue create`: it makes an unlocked issue with no labels. The `--cap`
    tags name the product capability that uses the work; the list is in
    `docs/product/roadmap.md` (Capability Tags). Epics are world-readable once
    created: no secrets, no customer or business specifics, no exploit detail.
-6. **An epic you write goes to an owner** (`po-act.sh dispatch --epic <N>`,
-   run by orc). It is not written for `/po decompose`: that path reads
-   `PM Notes`, and an owner reads `Founder Notes`.
+6. **Set it to `Ready` when the founder says it may be built**, and not
+   before: `.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`.
+   `Ready` is the start signal: orc then starts an owner on it
+   (`po-act.sh dispatch --epic <N>`). An owner reads `Founder Notes`.
+7. **Park and release.** To park a `Draft` issue so that orc's Draft drain
+   leaves it alone, add the `hold` label; remove the label to release it.
+   If adding the label fails because the label does not exist, create it one
+   time and then add it:
+   `gh label create hold --repo cfg-is/cfgms --color B60205 --description "Parked by the founder or Reeve: the /orc Draft drain and techlead leave it alone. Remove to release."`
+   orc lists each legacy private draft (an item with no issue from the old
+   flow) for you and the founder. When the founder says its body may be
+   public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.
+   Pass that flag only on the founder's yes, never on your own judgement.
+   An owner's follow-up can carry a note that the run asked for protected
+   paths; techlead then rejects it as a question for the founder. When the
+   founder approves those paths, start `techlead` with
+   `<kind> --item <ITEM_ID> --protected-approved` (kind `fix` or `feature`).
+   It lists exactly the paths of the note under `## Protected Paths`. Pass
+   that flag only on the founder's yes.
 
 ```markdown
 ## Goal
@@ -238,7 +259,8 @@ Opus or Sonnet.
   board.
 - **Sub-agents are read-only helpers.** They do not write to canon, issues or
   the board. Tell each one this in its prompt. A sub-agent gets no access that
-  you do not have.
+  you do not have. The one exception is `techlead`: it creates the issues and
+  board items you hand it, under its own rules.
 
 ## Boundaries
 

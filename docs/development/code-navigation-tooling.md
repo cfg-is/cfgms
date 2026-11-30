@@ -52,7 +52,7 @@ authoritative for these packages.
 5. **Confidence = verification depth.** One grep keyword is *low* confidence until
    cross-verified; "read the body + two methods agree" is *high*.
 
-The adversarial gates (acceptance-checker, tech-lead validation, QA, security review,
+The adversarial gates (acceptance-checker, the techlead check, QA, security review,
 `make check-architecture`, tests) are the safety net that converts "thought it
 understood" into "verified" — these navigation rules reduce how often the gates must
 catch a comprehension error, they do not replace them.
