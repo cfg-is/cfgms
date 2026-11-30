@@ -43,9 +43,26 @@ These steps are **not** pre-approved, because each can run code or change the
 tree: `npm ci` / `npm outdated`, `govulncheck`, `trivy`, `docker build` /
 `docker buildx imagetools inspect`, `make security-deps`, a CI artifact
 download, and any `gh api` call. In an interactive run they ask a person
-first. In an unattended run (started by `/orc`), skip them: the sweep is then
-**partial**, and the summary says, under `Needs a person`, which steps a
-person must run (`/refresh-pins` in an interactive session).
+first. In an unattended run (started by `/orc`), skip them. They do not make
+the sweep partial: an unattended sweep is **complete** when every
+pre-approved step finished. A sweep is **failed** only when a pre-approved
+step failed or the run crashed.
+
+For each skipped step, write one line under `Needs a person` in the summary,
+in the form `not run unattended: <step> — run /refresh-pins to cover it`,
+and add what covers it in CI today:
+
+| Skipped step | CI cover today |
+|---|---|
+| `make security-deps` (Nancy over `go.mod`) | weekly: `dependency-pin-check.yml` job `dependency-cve-scan` (Wednesday 09:00 UTC); also on every PR and merge-queue run: `security-scan.yml` job `nancy-scan` |
+| `trivy fs` (whole tree) | on every PR and merge-queue run that changes code: `security-scan.yml` job `trivy-scan`, `production-gates.yml` job `security-deployment-gate`; no weekly run |
+| `docker build` + `trivy image` (shipped image) | `docker-security.yml`, only on PRs that change `cmd/**/Dockerfile*`, `go.mod` or `go.sum`; no weekly run |
+| `docker buildx imagetools inspect` (base-image digests) | weekly: `dependency-pin-check.yml` job `mirror-new-digests` |
+| `govulncheck` | no CI cover |
+| `npm ci` / `npm outdated` (web staleness) | no CI cover |
+| CI artifact download (the SARIF of a failing `docker-security.yml` run) | no CI cover; the failing run ids are listed instead |
+
+A step with no CI cover says so plainly in its line: `no CI cover`.
 
 ## Inputs
 
@@ -150,7 +167,7 @@ staleness story for it (MVS owns its version); it is covered by 2b.
 This is what actually reaches the 334 indirect Go modules and every transitive
 npm package. Run all three — they have different databases and genuinely
 disagree. None of them is pre-approved: in an unattended run they are the
-steps a person must run, and the sweep is partial.
+steps listed under `Needs a person`; they do not make the sweep partial.
 
 ```bash
 # Go: authoritative for stdlib + module advisories, reachability-aware

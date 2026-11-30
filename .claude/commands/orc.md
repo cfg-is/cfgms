@@ -1063,17 +1063,19 @@ so only a comment from a trusted author counts as the marker.
    each bump that a CVE drives (cooldown override). Hand each body to
    `techlead` with the kind `fix`, one at a time, as in
    [Filing work](#filing-work).
-7. **The end.** When the sweep finished and every body got a `techlead`
-   verdict (PASS or REJECT), post the marker:
+7. **The end.** The unattended sweep is **complete** when every
+   pre-approved step of `refresh-pins` finished and every body it produced
+   got a `techlead` verdict (PASS or REJECT). Then post the marker:
    `./.claude/tooling/scripts/pipeline-helper.sh comment-inline <PIN_ISSUE> "<!-- po-pin-refresh --> Processed by /orc: <issue numbers or none>"`.
-   A REJECT goes under `Needs a person` with its reason; it is not tried
-   again until next week's check. When the sweep itself fails or is
-   partial, post no marker: the attempt file holds the next try for a day.
-   An unattended sweep is partial by design: `refresh-pins` pre-approves
-   only read-only commands, and skips the scans that can run code (`npm`,
-   `govulncheck`, `trivy`, `docker`). Copy the skill's `Needs a person`
-   lines into this cycle's `Needs a person`; a person finishes the sweep
-   with `/refresh-pins` in an interactive session.
+   - A REJECT goes under `Needs a person` with its reason; it is not tried
+     again until next week's check.
+   - The steps that are not pre-approved (`npm`, `govulncheck`, `trivy`,
+     `docker`, `make security-deps`, CI artifact downloads) do not keep the
+     sweep open. Copy the skill's `not run unattended: …` lines under
+     `Needs a person` one time, in this cycle.
+   - Only when a **pre-approved** step failed, or the skill crashed, is the
+     sweep failed: post no marker; the attempt file holds the next try for
+     a day.
 8. Release the lease on every path:
    `./.claude/tooling/scripts/pipeline-helper.sh lease-release "pin-refresh-<latest_check>"`.
 
