@@ -411,9 +411,9 @@ This is a known gap.
 ## Write
 
 Write the final body with the **Write** tool (never a heredoc, `echo` or a
-redirect) to `<repo>/.claude/scratch/techlead/<slug>.md`, where `<repo>` is
+redirect) to `<repo>/.pipeline-scratch/techlead/<slug>.md`, where `<repo>` is
 the output of `git rev-parse --show-toplevel` and `<slug>` is a short name
-for the work. `.claude/scratch/` is not tracked by git. Shell state does not
+for the work. `.pipeline-scratch/` is not tracked by git. Shell state does not
 last between Bash calls, so always pass this full path. Below,
 `<body_file>` means this path. One helper per Bash call. Read each helper's output; a helper that fails or prints an `ERROR`
 line is a REJECT with `helper_failed` and its line. Do not retry a refused
@@ -550,7 +550,7 @@ handing the item until its body changes. The content time is the
 and for one without, so a rejected owner follow-up draft is handed again
 after its body changes.
 
-Then write, with the Write tool, `<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json`
+Then write, with the Write tool, `<repo>/.pipeline-scratch/techlead/records/<ITEM_ID>.json`
 (for a feature PASS, `<ITEM_ID>` is the new item):
 
 ```json
@@ -608,8 +608,8 @@ but still no secrets.
 - A body may not contain a `<!-- cap: -->` marker. Capability tags go
   through `--cap`; remove such a marker from the body.
 - The filing helpers (`file-fix`, `create-tooling-issue`) accept a body file
-  only under `<repo>/.claude/scratch/` with a `.md` name, and refuse to run
+  only under `<repo>/.pipeline-scratch/` with a `.md` name, and refuse to run
   when `CFGMS_AUTONOMOUS=true`. Always pass the body file you wrote under
-  `<repo>/.claude/scratch/techlead/`; a refusal is a REJECT with
+  `<repo>/.pipeline-scratch/techlead/`; a refusal is a REJECT with
   `helper_failed`.
 - Never end your reply without the final line.

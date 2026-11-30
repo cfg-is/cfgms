@@ -44,6 +44,7 @@
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh file-fix *)",
       "Skill(refresh-pins)",
       "Skill(refresh-pins:*)",
+      "Edit(/.pipeline-scratch/**)",
       "SlashCommand(/orc)",
       "SlashCommand(/orc:*)",
       "Skill(orc)",

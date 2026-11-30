@@ -693,7 +693,7 @@ empty, the workflow audited nothing: `Needs a person`.
      `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Done`;
   3. tell the founder in one line.
 - **INCOMPLETE:** the workflow posts nothing.
-  1. Write a body file in the session scratchpad. Its first line is
+  1. Write a body file with the Write tool to `.pipeline-scratch/orc/audit-<N>.md` (repo-relative). Its first line is
      `<!-- cfgms-owner-epic-audit run=<run_id> verdict=INCOMPLETE -->`. Then
      one line for each gap, in your own words; never paste the workflow's
      text (rule 11). Post it:
@@ -874,8 +874,8 @@ a new run for an epic at `Blocked`.
 This command never creates an issue and never sets one to `Ready`. When the
 main session finds a defect or work that must be done (for example a gap that
 an epic audit found), it writes a draft body with the Write tool to
-`.claude/scratch/techlead/<slug>.md` in the host checkout (repo-relative; the
-filing helpers accept a body file only under `<repo>/.claude/scratch/` with a
+`.pipeline-scratch/techlead/<slug>.md` in the host checkout (repo-relative; the
+filing helpers accept a body file only under `<repo>/.pipeline-scratch/` with a
 `.md` name) and starts `techlead`:
 
 ```
@@ -966,7 +966,7 @@ runs `git fetch origin develop` itself. When the checkout still lags,
 `techlead` rejects with `helper_failed` (counted, retried next cycle).
 
 **Records.** Each item that the drain must not see again has a record file:
-`<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json` (`<repo>` is the
+`<repo>/.pipeline-scratch/techlead/records/<ITEM_ID>.json` (`<repo>` is the
 host checkout that runs `/orc`; the folder is not tracked by git). `techlead`
 writes one for each item it handles that stays where the drain would find it
 (see `.claude/agents/techlead.md`, Record). The main session writes one,
@@ -1047,7 +1047,7 @@ so only a comment from a trusted author counts as the marker.
    Go on only when `latest_check` is not empty and is later than
    `last_processed` (or `last_processed` is empty).
 3. **At most one attempt a day.** Read
-   `<repo>/.claude/scratch/orc/pin-refresh-attempt.json` with the Read tool
+   `<repo>/.pipeline-scratch/orc/pin-refresh-attempt.json` with the Read tool
    (`{"latest_check": "<time>", "last_attempt": "<UTC time>"}`; missing or
    not valid JSON counts as no attempt). When its `latest_check` equals this
    one and `last_attempt` is less than 24 hours old, skip.

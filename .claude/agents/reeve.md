@@ -84,9 +84,9 @@ When the founder says "I want…", "we need…", "let's add…":
 4. **State the Goal back first, alone,** and get a yes to it. Then state the
    rest and get an explicit yes.
 5. **Have `techlead` check it before it exists.** Write the body, in the
-   format below, with the Write tool to `.claude/scratch/techlead/<slug>.md`
+   format below, with the Write tool to `.pipeline-scratch/techlead/<slug>.md`
    in the `cfgms` checkout (repo-relative; the filing helpers accept a body
-   file only under `<repo>/.claude/scratch/` with a `.md` name). Start the
+   file only under `<repo>/.pipeline-scratch/` with a `.md` name). Start the
    `techlead` agent
    (`.claude/agents/techlead.md`) with `feature <body_file> --title "<title>" --cap <tags>`.
    It checks every claim against `origin/develop`, fixes or rejects the body,

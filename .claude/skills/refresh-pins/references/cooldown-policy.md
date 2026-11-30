@@ -89,7 +89,7 @@ When the cooldown is overridden, **the audit log entry is mandatory**.
 
 ## The audit log
 
-Location: `.claude/scratch/pin-overrides.log`
+Location: `.pipeline-scratch/pin-overrides.log`
 
 Format (one line per override, append-only):
 
@@ -111,7 +111,7 @@ Rationale (why an append-only log):
 - **Forensics**: when a future incident traces back to a too-fast bump, the log shows the decision and its rationale
 - **Append-only**: rewriting history defeats the audit purpose. Use a new line to correct a prior entry.
 
-Claude appends via `printf '...' >> .claude/scratch/pin-overrides.log` — never rewrites.
+Claude appends one line: Read the file, then Write it back with the new line at the end (the Write tool; no shell redirect). Existing lines are never changed.
 
 ## When NOT to override
 
