@@ -1491,6 +1491,29 @@ callers may delete any key.
 
 - `id` (path): API key ID
 
+#### cfg commands
+
+`cfg api-key` drives the same routes as the console page. Common flags: `--url`, `--tls-insecure`, `--server-name`; `--output json` prints JSON.
+
+| Command | Route | Required permission |
+|---|---|---|
+| `cfg api-key list` | `GET /api/v1/api-keys` | `api-key:list` |
+| `cfg api-key get <id>` | `GET /api/v1/api-keys/{id}` | `api-key:read` |
+| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>]` | `POST /api/v1/api-keys` | `api-key:create` |
+| `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
+
+**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` the software authenticator answers it. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
+
+**Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
+
+`list` and `get` never show the key. `--expires` takes a duration such as `720h` or an RFC 3339 time in the future; without it the key has no expiry. A refusal from the controller is reported as its HTTP status and error code, for example `403 PERMISSION_ESCALATION` or `404 KEY_NOT_FOUND`.
+
+```bash
+cfg api-key create --name example-report --permission steward:read --expires 720h
+cfg api-key list
+cfg api-key revoke key-1
+```
+
 ### Session Management
 
 Admin auth sessions are zero-standing-privilege bearer-token sessions issued to `cfg` CLI users holding an admin mTLS bundle (ADR-014). The raw token is returned once at creation and never re-stored; the controller holds only a SHA-256 hash. Sessions have an idle TTL (15 min) and an absolute cap (8 h). These endpoints require an admin principal (`IsAdmin == true`).
