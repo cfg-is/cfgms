@@ -51,9 +51,12 @@ type trackingNode struct {
 	publisher *commands.Publisher
 }
 
-// staticNodeResolver is a role fake for internaldelivery.NodeResolver, a seam
-// interface that decouples delivery from pkg/ha membership, as in that package's tests.
+// staticNodeResolver is a role fake for internaldelivery.NodeResolver and
+// internaldelivery.PeerLister, seam interfaces that decouple delivery from
+// pkg/ha membership, as in that package's tests.
 type staticNodeResolver map[string]string
+
+func (r staticNodeResolver) PeerDeliveryAddrs() map[string]string { return r }
 
 func (r staticNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
 	addr, ok := r[nodeID]
@@ -104,9 +107,9 @@ func (n *trackingNode) eventuallyScrapeContains(t *testing.T, want string) {
 	}, 5*time.Second, 5*time.Millisecond, "scrape never contained %q", want)
 }
 
-// connectAnsweringSteward connects a real memory steward client to n that
-// answers every command it receives with command_completed.
-func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
+// connectSteward connects a real memory steward client to n and calls onCommand
+// with the client for every command it receives.
+func (n *trackingNode) connectSteward(t *testing.T, stewardID string, onCommand func(client *memory.Provider, cmd *types.SignedCommand) error) *memory.Provider {
 	t.Helper()
 	ctx := context.Background()
 	client := memory.New(memory.ModeClient)
@@ -114,14 +117,22 @@ func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
 	require.NoError(t, client.Start(ctx))
 	t.Cleanup(func() { _ = client.Stop(context.Background()) })
 	require.NoError(t, client.SubscribeCommands(ctx, stewardID, controlplaneInterfaces.CommandHandler(
-		func(ctx context.Context, cmd *types.SignedCommand) error {
-			return client.PublishEvent(ctx, &types.Event{
-				ID:        cmd.Command.ID + "-completed",
-				Type:      types.EventCommandCompleted,
-				StewardID: cmd.Command.StewardID,
-				CommandID: cmd.Command.ID,
-			})
-		})))
+		func(_ context.Context, cmd *types.SignedCommand) error { return onCommand(client, cmd) })))
+	return client
+}
+
+// connectAnsweringSteward connects a real memory steward client to n that
+// answers every command it receives with command_completed.
+func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
+	t.Helper()
+	n.connectSteward(t, stewardID, func(client *memory.Provider, cmd *types.SignedCommand) error {
+		return client.PublishEvent(context.Background(), &types.Event{
+			ID:        cmd.Command.ID + "-completed",
+			Type:      types.EventCommandCompleted,
+			StewardID: cmd.Command.StewardID,
+			CommandID: cmd.Command.ID,
+		})
+	})
 }
 
 // serveDelivery starts the production internal delivery server over n's tracked
@@ -129,9 +140,14 @@ func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
 func (n *trackingNode) serveDelivery(t *testing.T, reg registry.Registry, serverTLS *tls.Config) string {
 	t.Helper()
 	deliveryServer := newInternalDeliveryServer(&config.Config{}, reg, n.local, nil, logging.NewNoopLogger())
+	return n.listenDelivery(t, deliveryServer, serverTLS)
+}
+
+func (n *trackingNode) listenDelivery(t *testing.T, deliveryServer *internaldelivery.Server, serverTLS *tls.Config, opts ...grpc.ServerOption) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
+	grpcServer := grpc.NewServer(append([]grpc.ServerOption{grpc.Creds(credentials.NewTLS(serverTLS))}, opts...)...)
 	deliverypb.RegisterDeliveryServiceServer(grpcServer, deliveryServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(grpcServer.Stop)
@@ -174,24 +190,32 @@ func newTrackingCluster(t *testing.T, stewardOnB bool) (a, b *trackingNode) {
 	}
 
 	a = newTrackingNode(t, trackingWindowA, func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
-		return newTrackingSender(t, local, routingStore, resolver, clientTLS)
+		return newTrackingSender(t, trackingNodeA, local, routingStore, resolver, clientTLS)
 	})
 	return a, b
 }
 
-func newTrackingSender(t *testing.T, local controlplaneInterfaces.ControlPlaneProvider, routingStore business.RoutingStore, resolver internaldelivery.NodeResolver, clientTLS *tls.Config) *internaldelivery.ClusterAwareSender {
+func newTrackingSender(t *testing.T, nodeID string, local controlplaneInterfaces.ControlPlaneProvider, routingStore business.RoutingStore, resolver internaldelivery.NodeResolver, clientTLS *tls.Config) *internaldelivery.ClusterAwareSender {
 	t.Helper()
-	sender := internaldelivery.NewClusterAwareSender(local, trackingNodeA, routingStore, resolver, clientTLS, logging.NewNoopLogger())
+	sender := internaldelivery.NewClusterAwareSender(local, nodeID, routingStore, resolver, clientTLS, logging.NewNoopLogger())
 	t.Cleanup(func() { _ = sender.Close() })
 	return sender
 }
 
 func trackingSendLine(outcome string, n int) string {
-	return `cfgms_command_send_total{command_type="sync_config",outcome="` + outcome + `"} ` + string(rune('0'+n))
+	return trackingSendLineFor(types.CommandSyncConfig, outcome, n)
 }
 
 func trackingCompletionCount(outcome string, n int) string {
-	return `cfgms_command_completion_seconds_count{command_type="sync_config",outcome="` + outcome + `"} ` + string(rune('0'+n))
+	return trackingCompletionCountFor(types.CommandSyncConfig, outcome, n)
+}
+
+func trackingSendLineFor(cmdType types.CommandType, outcome string, n int) string {
+	return `cfgms_command_send_total{command_type="` + string(cmdType) + `",outcome="` + outcome + `"} ` + string(rune('0'+n))
+}
+
+func trackingCompletionCountFor(cmdType types.CommandType, outcome string, n int) string {
+	return `cfgms_command_completion_seconds_count{command_type="` + string(cmdType) + `",outcome="` + outcome + `"} ` + string(rune('0'+n))
 }
 
 // assertOriginRecordedNothing waits past node A's tracking window and checks A

@@ -22,7 +22,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	DeliveryService_DeliverCommand_FullMethodName = "/cfgms.clusterdelivery.DeliveryService/DeliverCommand"
+	DeliveryService_DeliverCommand_FullMethodName      = "/cfgms.clusterdelivery.DeliveryService/DeliverCommand"
+	DeliveryService_ReportCommandEvents_FullMethodName = "/cfgms.clusterdelivery.DeliveryService/ReportCommandEvents"
 )
 
 // DeliveryServiceClient is the client API for DeliveryService service.
@@ -34,6 +35,8 @@ const (
 // Raft's own transport. It lets a controller node that does not hold a
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
+// It also carries a steward's terminal command event from the node the steward
+// reported to back to the node that delivered the command.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -53,6 +56,13 @@ type DeliveryServiceClient interface {
 	// the command, which remains async and is tracked separately via the
 	// durable outbox (Issue #3757).
 	DeliverCommand(ctx context.Context, in *DeliverCommandRequest, opts ...grpc.CallOption) (*DeliverCommandResponse, error)
+	// ReportCommandEvents hands the receiving node steward terminal command
+	// events that arrived on the calling node, for commands the calling node did
+	// not deliver. A steward can reconnect to another node before it reports, so
+	// the node that delivered the command would otherwise never see the event.
+	// It only feeds the receiving node's command tracking: it never causes a
+	// delivery and is never relayed onward.
+	ReportCommandEvents(ctx context.Context, in *ReportCommandEventsRequest, opts ...grpc.CallOption) (*ReportCommandEventsResponse, error)
 }
 
 type deliveryServiceClient struct {
@@ -73,6 +83,16 @@ func (c *deliveryServiceClient) DeliverCommand(ctx context.Context, in *DeliverC
 	return out, nil
 }
 
+func (c *deliveryServiceClient) ReportCommandEvents(ctx context.Context, in *ReportCommandEventsRequest, opts ...grpc.CallOption) (*ReportCommandEventsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportCommandEventsResponse)
+	err := c.cc.Invoke(ctx, DeliveryService_ReportCommandEvents_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeliveryServiceServer is the server API for DeliveryService service.
 // All implementations must embed UnimplementedDeliveryServiceServer
 // for forward compatibility.
@@ -82,6 +102,8 @@ func (c *deliveryServiceClient) DeliverCommand(ctx context.Context, in *DeliverC
 // Raft's own transport. It lets a controller node that does not hold a
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
+// It also carries a steward's terminal command event from the node the steward
+// reported to back to the node that delivered the command.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -101,6 +123,13 @@ type DeliveryServiceServer interface {
 	// the command, which remains async and is tracked separately via the
 	// durable outbox (Issue #3757).
 	DeliverCommand(context.Context, *DeliverCommandRequest) (*DeliverCommandResponse, error)
+	// ReportCommandEvents hands the receiving node steward terminal command
+	// events that arrived on the calling node, for commands the calling node did
+	// not deliver. A steward can reconnect to another node before it reports, so
+	// the node that delivered the command would otherwise never see the event.
+	// It only feeds the receiving node's command tracking: it never causes a
+	// delivery and is never relayed onward.
+	ReportCommandEvents(context.Context, *ReportCommandEventsRequest) (*ReportCommandEventsResponse, error)
 	mustEmbedUnimplementedDeliveryServiceServer()
 }
 
@@ -113,6 +142,9 @@ type UnimplementedDeliveryServiceServer struct{}
 
 func (UnimplementedDeliveryServiceServer) DeliverCommand(context.Context, *DeliverCommandRequest) (*DeliverCommandResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeliverCommand not implemented")
+}
+func (UnimplementedDeliveryServiceServer) ReportCommandEvents(context.Context, *ReportCommandEventsRequest) (*ReportCommandEventsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportCommandEvents not implemented")
 }
 func (UnimplementedDeliveryServiceServer) mustEmbedUnimplementedDeliveryServiceServer() {}
 func (UnimplementedDeliveryServiceServer) testEmbeddedByValue()                         {}
@@ -153,6 +185,24 @@ func _DeliveryService_DeliverCommand_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DeliveryService_ReportCommandEvents_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportCommandEventsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DeliveryServiceServer).ReportCommandEvents(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DeliveryService_ReportCommandEvents_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DeliveryServiceServer).ReportCommandEvents(ctx, req.(*ReportCommandEventsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DeliveryService_ServiceDesc is the grpc.ServiceDesc for DeliveryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -163,6 +213,10 @@ var DeliveryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeliverCommand",
 			Handler:    _DeliveryService_DeliverCommand_Handler,
+		},
+		{
+			MethodName: "ReportCommandEvents",
+			Handler:    _DeliveryService_ReportCommandEvents_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
