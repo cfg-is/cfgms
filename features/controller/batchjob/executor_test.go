@@ -92,7 +92,7 @@ func (p *executorTestCP) SubscribeEvents(_ context.Context, _ *controlplaneTypes
 	return nil
 }
 
-func (p *executorTestCP) injectCommandCompleted(ctx context.Context, cmd *controlplaneTypes.SignedCommand) error {
+func (p *executorTestCP) injectEvent(ctx context.Context, cmd *controlplaneTypes.SignedCommand, eventType controlplaneTypes.EventType) error {
 	p.mu.Lock()
 	h := p.eventHandler
 	p.mu.Unlock()
@@ -100,28 +100,24 @@ func (p *executorTestCP) injectCommandCompleted(ctx context.Context, cmd *contro
 		return nil
 	}
 	return h(ctx, &controlplaneTypes.Event{
-		ID:        "evt-" + cmd.Command.ID,
-		Type:      controlplaneTypes.EventCommandCompleted,
+		ID:        string(eventType) + "-" + cmd.Command.ID,
+		Type:      eventType,
 		StewardID: cmd.Command.StewardID,
 		CommandID: cmd.Command.ID,
 		Timestamp: time.Now(),
 	})
 }
 
+func (p *executorTestCP) injectCommandReceived(ctx context.Context, cmd *controlplaneTypes.SignedCommand) error {
+	return p.injectEvent(ctx, cmd, controlplaneTypes.EventCommandReceived)
+}
+
+func (p *executorTestCP) injectCommandCompleted(ctx context.Context, cmd *controlplaneTypes.SignedCommand) error {
+	return p.injectEvent(ctx, cmd, controlplaneTypes.EventCommandCompleted)
+}
+
 func (p *executorTestCP) injectCommandFailed(ctx context.Context, cmd *controlplaneTypes.SignedCommand) error {
-	p.mu.Lock()
-	h := p.eventHandler
-	p.mu.Unlock()
-	if h == nil {
-		return nil
-	}
-	return h(ctx, &controlplaneTypes.Event{
-		ID:        "fail-" + cmd.Command.ID,
-		Type:      controlplaneTypes.EventCommandFailed,
-		StewardID: cmd.Command.StewardID,
-		CommandID: cmd.Command.ID,
-		Timestamp: time.Now(),
-	})
+	return p.injectEvent(ctx, cmd, controlplaneTypes.EventCommandFailed)
 }
 
 func (p *executorTestCP) getByID(cmdID string) *controlplaneTypes.SignedCommand {
@@ -200,8 +196,9 @@ func newTestFleetQuery(ids ...string) *recordingFleetQuery {
 // event is injected before PublishCommandWithCallback registers the pending entry.
 // ----------------------------------------------------------------------------
 
-// completionDriver polls a Publisher for pending commands and injects completion
-// events. shouldFail(stewardID) controls whether each steward succeeds or fails.
+// completionDriver polls a Publisher for pending commands and, for each one,
+// injects the events a steward sends: command_received, then the terminal
+// event. shouldFail(stewardID) controls whether each steward succeeds or fails.
 type completionDriver struct {
 	t          testing.TB
 	cp         *executorTestCP
@@ -245,11 +242,13 @@ func (d *completionDriver) start(parentCtx context.Context) {
 					continue
 				}
 				completed[cmdID] = true
-				var injectErr error
+				inject := d.cp.injectCommandCompleted
 				if d.shouldFail(cmd.Command.StewardID) {
-					injectErr = d.cp.injectCommandFailed(ctx, cmd)
-				} else {
-					injectErr = d.cp.injectCommandCompleted(ctx, cmd)
+					inject = d.cp.injectCommandFailed
+				}
+				injectErr := d.cp.injectCommandReceived(ctx, cmd)
+				if injectErr == nil {
+					injectErr = inject(ctx, cmd)
 				}
 				if injectErr != nil {
 					d.t.Logf("completionDriver: inject event for %s: %v", cmdID, injectErr)
@@ -427,6 +426,49 @@ func TestRollingBatchExecutor_FailurePausesBatchZero(t *testing.T) {
 	require.Len(t, got.Steps, 1, "only step 0 should be persisted")
 	assert.Equal(t, business.BatchStepStatusFailed, got.Steps[0].Status)
 	assert.NotEmpty(t, got.Steps[0].FailedIDs, "failed IDs must be recorded")
+}
+
+// TestRollingBatchExecutor_ReceivedThenTerminal_OnlyFailedStewardFails sends
+// each steward's events through the real publisher in the order a steward
+// produces them. command_received must not decide the result: a steward that
+// then completes is not failed, and one that then fails is the only failed ID.
+func TestRollingBatchExecutor_ReceivedThenTerminal_OnlyFailedStewardFails(t *testing.T) {
+	run := func(t *testing.T, jobID string, failing string) *business.BatchJob {
+		t.Helper()
+		f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+		defer f.cleanup()
+
+		job := newPendingJob(jobID, 3)
+		job.Targets = f.ids
+		require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+		d := newCompletionDriver(t, f.cp, f.publisher, func(stewardID string) bool { return stewardID == failing })
+		d.start(f.ctx)
+		defer d.stop()
+
+		require.NoError(t, f.executor.Execute(f.ctx, job))
+		assert.Equal(t, 3, f.cp.sentCount())
+		assert.Empty(t, f.publisher.GetPendingCommands())
+
+		got, err := f.store.GetBatchJob(f.ctx, jobID)
+		require.NoError(t, err)
+		require.Len(t, got.Steps, 1)
+		return got
+	}
+
+	t.Run("every steward completes", func(t *testing.T) {
+		got := run(t, "job-received-completed", "")
+		assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+		assert.Equal(t, business.BatchStepStatusCompleted, got.Steps[0].Status)
+		assert.Empty(t, got.Steps[0].FailedIDs)
+	})
+
+	t.Run("one steward fails", func(t *testing.T) {
+		got := run(t, "job-received-failed", "s-1")
+		assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+		assert.Equal(t, business.BatchStepStatusFailed, got.Steps[0].Status)
+		assert.Equal(t, []string{"s-1"}, got.Steps[0].FailedIDs)
+	})
 }
 
 // TestRollingBatchExecutor_AllCompleted validates end-to-end completion

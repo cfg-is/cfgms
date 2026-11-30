@@ -618,39 +618,16 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 
 // HandleEventUpdate processes an event from a steward via the ControlPlaneProvider.
 // Story #363: Replaces HandleStatusUpdate via ControlPlaneProvider events.
+//
+// Only a terminal event (command_completed or command_failed) settles a pending
+// command: its OnComplete runs once, with that event. command_received is logged
+// and changes nothing, so the timeout stays armed for a steward that
+// acknowledges a command and never finishes it.
 func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTypes.Event) error {
-	// Check if this relates to a pending command
-	if event.CommandID != "" {
-		p.mu.Lock()
-		pending, exists := p.pending[event.CommandID]
-		signals := p.signals
-		terminalOutcome := ""
-		if exists {
-			// Cancel timeout timer
-			if pending.cancelTimer != nil {
-				pending.cancelTimer.Stop()
-			}
+	if pending, signals, outcome := p.settlePending(event); pending != nil {
+		signals.recordCompletion(pending.Type, outcome, pending.SentAt)
 
-			// Remove from pending if command completed or failed
-			switch event.Type {
-			case controlplaneTypes.EventCommandCompleted:
-				terminalOutcome = OutcomeCompleted
-			case controlplaneTypes.EventCommandFailed:
-				terminalOutcome = OutcomeFailed
-			}
-			if terminalOutcome != "" {
-				delete(p.pending, event.CommandID)
-			}
-		}
-		p.mu.Unlock()
-
-		// Latency is recorded once, by whichever path removed the pending entry.
-		if terminalOutcome != "" {
-			signals.recordCompletion(pending.Type, terminalOutcome, pending.SentAt)
-		}
-
-		// Call completion callback if exists
-		if exists && pending.OnComplete != nil {
+		if pending.OnComplete != nil {
 			pending.OnComplete(event)
 		}
 	}
@@ -662,6 +639,38 @@ func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTy
 		"command_id", logging.SanitizeLogValue(event.CommandID))
 
 	return nil
+}
+
+// settlePending deletes the entry under the lock, as handleCommandTimeout does,
+// so at most one of OnComplete and OnTimeout runs for a command, and only once.
+func (p *Publisher) settlePending(event *controlplaneTypes.Event) (*pendingCommand, *Signals, string) {
+	outcome := terminalOutcome(event.Type)
+	if event.CommandID == "" || outcome == "" {
+		return nil, nil, ""
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pending, exists := p.pending[event.CommandID]
+	if !exists {
+		return nil, nil, ""
+	}
+	delete(p.pending, event.CommandID)
+	if pending.cancelTimer != nil {
+		pending.cancelTimer.Stop()
+	}
+	return pending, p.signals, outcome
+}
+
+func terminalOutcome(eventType controlplaneTypes.EventType) string {
+	switch eventType {
+	case controlplaneTypes.EventCommandCompleted:
+		return OutcomeCompleted
+	case controlplaneTypes.EventCommandFailed:
+		return OutcomeFailed
+	}
+	return ""
 }
 
 // handleCommandTimeout handles command timeout.
