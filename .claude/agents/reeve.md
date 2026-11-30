@@ -99,6 +99,12 @@ When the founder says "I want…", "we need…", "let's add…":
    before: `.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Ready`.
    `Ready` is the start signal: orc then starts an owner on it
    (`po-act.sh dispatch --epic <N>`). An owner reads `Founder Notes`.
+7. **Park and release.** To park a `Draft` issue so that orc's Draft drain
+   leaves it alone, add the `hold` label; remove the label to release it.
+   orc lists each legacy private draft (an item with no issue from the old
+   flow) for you and the founder. When the founder says its body may be
+   public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.
+   Pass that flag only on the founder's yes, never on your own judgement.
 
 ```markdown
 ## Goal

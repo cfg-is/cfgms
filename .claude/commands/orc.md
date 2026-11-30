@@ -599,9 +599,12 @@ Copy the last line into the summary:
 First read the runs, and the legacy story items (see
 [Legacy story items](#legacy-story-items)): ready stories (not epics), items
 at `Fix`, story PRs that need a repair, in-progress stories with no PR, and
-failed stories. `drafts` counts the items at `Draft`:
+failed stories. `drafts` counts the items at `Draft`. On a full cycle, also
+read the [Draft drain](#draft-drain) candidates, so that the main session
+needs no `po-act.sh` call after `cycle-end`:
 
 ```bash
+./.claude/tooling/scripts/po-act.sh state '{drafts: [.pipeline_state.drafts[]? | {item_id, number}], ready_no_issue: [.pipeline_state.ready[]? | select(.number == null) | {item_id}]}'
 ./.claude/tooling/scripts/po-act.sh dispatch status
 ./.claude/tooling/scripts/po-act.sh state '{drafts: (.pipeline_state.drafts // [] | length), ready_stories: (([.epics_open[]?.number]) as $e | [.ready_stories[]? | select(.number as $n | ($e | index([$n])) == null)] | length), fix_items: (.pipeline_state.fix_cycle // [] | length), story_repair_prs: [.review_recommendations[]? | select(.slice == null and .story != null) | select((.action as $a | ["investigate_queue_failures", "investigate", "resume_failed_session"] | index([$a])) != null or (.action == "skip" and ((.reason // "") | test("fix cycle owns")))) | .pr], in_progress_stories_without_pr: (([.epics_open[]?.number]) as $e | ([.prs_open[]?.story_number | select(. != null)]) as $p | [.pipeline_state.in_progress[]? | select(.number as $n | ($e | index([$n])) == null and ($p | index([$n])) == null)] | length), failed: (.pipeline_state.failed // [] | length)}'
 ```
@@ -624,6 +627,7 @@ Runs: <one line for each run that is not ended: run id, status, state>
 Runs resumed / abandoned: <run ids + result lines>
 Slice PRs: <PR: action taken + result line>
 Epic audit due: <number run_id run_ended_at>
+Drain candidates: <the JSON of the drain read above, as printed; full cycle only>
 Other open PRs: <PR, story or "no story": action taken + result line>
 External PR quarantine: <PR: author, branch, title>
 Notes: <the NOTES_SYNC line>
@@ -917,21 +921,24 @@ be public, and keeps every other item private.
 
 - an item with the `epic` label: an epic body is the founder's, through
   Reeve;
+- an item with the `hold` label: the founder or Reeve parked it. They remove
+  the label to release it;
 - an item at `Blocked`: `Blocked` is a founder hold. Waiting on a dependency
   is not `Blocked`: the owner start gate (step 6) holds a `Ready` issue;
 - any other item with no issue, at `Draft` or at `Ready`. Before the owner
   model, a private draft (`--defer`) meant "this body may not be public".
   List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
-  Reeve or the founder decides", one time (see the record below).
+  Reeve or the founder decides (to publish: Reeve runs techlead with
+  `--release-private` after the founder's yes)", one time (see the record
+  below). `/orc` never passes `--release-private`.
 
-Read the candidates:
-
-```bash
-./.claude/tooling/scripts/po-act.sh state '{drafts: [.pipeline_state.drafts[]? | {item_id, number}], ready_no_issue: [.pipeline_state.ready[]? | select(.number == null) | {item_id}]}'
-```
+The candidates are the `Drain candidates` of the cycle summary (step 9
+reads them before `cycle-end`). The drain runs no `po-act.sh` command, so it
+does not reopen the cycle's cost record; `pipeline-helper.sh`,
+`project-queue.sh` and `gh` record no cycle step.
 
 For a `Draft` entry with a `number`, read its labels and skip it when they
-hold `epic`:
+hold `epic` or `hold`:
 
 ```bash
 gh issue view <number> --repo cfg-is/cfgms --json labels --jq '[.labels[].name]'
@@ -962,7 +969,7 @@ someone changed the body: treat the item as new.
 **Hand one item** under a lease, so that two hosts never check the same item:
 
 ```bash
-./.claude/tooling/scripts/pipeline-helper.sh lease-acquire "techlead-<ITEM_ID>" 1800
+./.claude/tooling/scripts/pipeline-helper.sh lease-acquire "techlead-<ITEM_ID>" 3600
 ```
 
 - `ACQUIRED:…` or `RECLAIMED:…` (exit 0): start `techlead`:
@@ -983,10 +990,17 @@ someone changed the body: treat the item as new.
 
 - `TECHLEAD_PASS:…:Ready`: the next preflight starts an owner (step 6).
 - `TECHLEAD_PASS:…:Draft` (a feature): tell the founder in one line.
-- `TECHLEAD_REJECT:helper_failed:…`: no record; the next full cycle tries
-  again.
+- `TECHLEAD_REJECT:helper_failed:…`: the next full cycle tries again.
+  `techlead` counts these in the record (`result: helper_failed`, `count`).
+  When a record shows `helper_failed` with a `count` of 3 or more, do not hand
+  the item: put it under `Needs a person` one time ("techlead helper failed 3
+  times on <ITEM_ID>"), and hand it again only when its content time
+  changes.
 - any other `TECHLEAD_REJECT:…`: put the line under `Needs a person`. The
   record keeps the item from being handed again until its body changes.
+
+A closed issue whose item is still at `Draft` or `Ready` is board drift.
+Running `/pipeline-sweep` by hand fixes it.
 
 ## Weekly pin refresh
 
