@@ -22,14 +22,14 @@
 //   Adversarial -> N independent skeptics, each a distinct lens, TRY TO REFUTE
 //                that the intent is fully delivered (skeptical bias)
 //   Verdict   -> COMPLETE (evidence + majority-not-refuted, no blocking gap) or
-//                INCOMPLETE (gap list + remediation-story specs) + a closeout
+//                INCOMPLETE (gap list + remediation fix specs) + a closeout
 //                comment; optionally close COMPLETE epics when args.close is set.
-//   Remediate -> (args.remediate) for INCOMPLETE epics, a BA authors remediation
-//                stories via create-story for UNCOVERED gaps / annotates already-
-//                open covering stories (never duplicating); undecomposed epics get
-//                a full decomposition. The BA — not the audit — decides the HOW.
-//   Validate  -> a Tech Lead validates each newly-created story for dev-agent
-//                executability and promotes passing ones to Ready.
+//   Remediate -> (args.remediate) for INCOMPLETE epics, an author agent writes
+//                one fix body per UNCOVERED gap (no epic parent) and annotates
+//                already-open covering sub-issues (never duplicating). It creates
+//                no issue. The author — not the audit — decides the HOW.
+//   Validate  -> techlead (.claude/agents/techlead.md) checks each body against
+//                origin/develop and, on PASS, creates the fix issue at Ready.
 //
 // REPRODUCIBLE: deterministic orchestration, always verifies origin/develop
 // (never a local checkout), same epic -> same process. Report-only by default;
@@ -39,10 +39,10 @@
 //   epic:        number   — audit ONE epic; omit to sweep every open epic
 //   close:       boolean  — default false (dry-run). true => post the closeout
 //                           comment and `gh issue close` epics judged COMPLETE.
-//   remediate:   boolean  — default false. true => BA files/annotates remediation
-//                           stories for INCOMPLETE epics + Tech Lead marks them Ready.
-//   founderNotes:object   — { "<epic#>": "architectural decision the BA authors TO" }.
-//                           The audit finds the gap; the founder/BA decide the fix —
+//   remediate:   boolean  — default false. true => fix bodies are written for
+//                           INCOMPLETE epics and techlead files the ones that pass.
+//   founderNotes:object   — { "<epic#>": "architectural decision the author writes TO" }.
+//                           The audit finds the gap; the founder/author decide the fix —
 //                           the audit agent never prescribes an implementation.
 //   verifiers:   integer  — adversarial skeptics per epic (default 3, max 3 lenses)
 //   founderOwned:number[] — epics never auto-closed in SWEEP mode even if COMPLETE
@@ -71,13 +71,13 @@ export const meta = {
 const cfg = args || {}
 const targetEpic = cfg.epic != null ? String(cfg.epic) : null
 const doClose = cfg.close === true
-// remediate: for INCOMPLETE epics, hand gaps+evidence to a BA to author remediation
-// stories (via create-story) / annotate already-open covering stories, then a Tech
-// Lead validates each new story and promotes it to Ready. Report-only when false.
+// remediate: for INCOMPLETE epics, hand gaps+evidence to an author agent that writes
+// fix bodies / annotates already-open covering sub-issues, then techlead checks each
+// body and files the ones that pass at Ready. Report-only when false.
 const doRemediate = cfg.remediate === true
-// founderNotes: { "<epic#>": "architectural decision the BA must author TO" } — e.g.
+// founderNotes: { "<epic#>": "architectural decision the author must write TO" } — e.g.
 // { "565": "interim fix = register github_runner in the builtin factory like hyperv;
-//   do NOT gate on the ADR-006 pull path" }. The audit finds the gap; the founder/BA
+//   do NOT gate on the ADR-006 pull path" }. The audit finds the gap; the founder/author
 // (not the audit agent) decide the HOW.
 const founderNotes = cfg.founderNotes || {}
 const N_VERIFIERS = Math.max(1, Math.min(3, cfg.verifiers || 3))
@@ -168,21 +168,21 @@ const VERDICT_SCHEMA = {
         type: 'object', additionalProperties: false, required: ['title', 'why'],
         properties: { title: { type: 'string' }, why: { type: 'string' } },
       },
-      description: 'if INCOMPLETE: one story per gap, titled per the story convention',
+      description: 'if INCOMPLETE: one fix per gap, titled "<scope>: <what is true when done>"',
     },
   },
 }
 
-const BA_SCHEMA = {
-  type: 'object', additionalProperties: false, required: ['created', 'annotated'],
+const AUTHOR_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['bodies', 'annotated'],
   properties: {
-    created: {
+    bodies: {
       type: 'array',
       items: {
-        type: 'object', additionalProperties: false, required: ['number', 'title'],
-        properties: { number: { type: 'integer' }, title: { type: 'string' }, gap: { type: 'string' } },
+        type: 'object', additionalProperties: false, required: ['bodyFile', 'title'],
+        properties: { bodyFile: { type: 'string' }, title: { type: 'string' }, gap: { type: 'string' } },
       },
-      description: 'new remediation stories filed via create-story under this epic',
+      description: 'fix bodies written to files for techlead (no issue created)',
     },
     annotated: {
       type: 'array',
@@ -192,17 +192,17 @@ const BA_SCHEMA = {
       },
       description: 'existing OPEN sub-issues updated with the audit gap (NOT duplicated)',
     },
-    decomposed: { type: 'boolean', description: 'true if this was a full decomposition of a previously-undecomposed epic' },
     blocked: { type: 'string', description: 'if a gap needs a founder decision you do not have: the specific question (else empty)' },
   },
 }
 
 const TL_SCHEMA = {
-  type: 'object', additionalProperties: false, required: ['story', 'ready'],
+  type: 'object', additionalProperties: false, required: ['line', 'ready'],
   properties: {
-    story: { type: 'integer' },
-    ready: { type: 'boolean', description: 'true iff promoted to Ready (passes all executability checks)' },
-    revisionNeeded: { type: 'string', description: 'if not ready: exactly what the BA must fix' },
+    line: { type: 'string', description: 'the final TECHLEAD_PASS or TECHLEAD_REJECT line, verbatim' },
+    issue: { type: 'integer', description: 'the fix issue number on PASS' },
+    ready: { type: 'boolean', description: 'true iff the issue was created and set to Ready' },
+    reason: { type: 'string', description: 'on REJECT: what must change' },
   },
 }
 
@@ -281,7 +281,7 @@ ${votes.flatMap(v => (v && v.gaps) || []).map(g => '- ' + g).join('\n') || '(non
 
 Decision rule (be conservative — false-closing an epic is worse than keeping it open):
 - COMPLETE only if evidence.allMet is true AND a majority of verifiers did NOT refute AND there is no blocking gap. Every acceptance criterion must have real, non-stub evidence on origin/develop.
-- Otherwise INCOMPLETE. List the concrete gaps and, for each meaningful gap, a remediation story spec (title in the repo's "<scope>: <what> (under epic #${epic.number})" style + why).
+- Otherwise INCOMPLETE. List the concrete gaps and, for each meaningful gap, a remediation fix (title in the "<scope>: <what is true when done>" style + why).
 
 If COMPLETE, write a closeoutComment (markdown) that cites the concrete per-criterion evidence so the closure is auditable — not just "all sub-tasks done."`
 }
@@ -297,27 +297,29 @@ ${verdict.closeoutComment || 'Epic completion audit: COMPLETE. All acceptance cr
 2. \`gh issue close ${epic.number} --repo cfg-is/cfgms --reason completed\`
 Report CLOSED:${epic.number} on success.`
 
-const baRemediatePrompt = (epic, bundle, verdict, note) => {
+const authorPrompt = (epic, bundle, verdict, note) => {
   const { scope } = bundle
   const openCovering = (scope.subIssues || []).filter(s => s.state && String(s.state).toUpperCase() === 'OPEN')
-  return `Remediate INCOMPLETE epic #${epic.number} ("${epic.title}"). You are the BA. Author real work via \`./.claude/tooling/scripts/pipeline-helper.sh\` ONLY (create-story / comment) — never \`gh issue create\`. Ground EVERY code reference with grep + Read (find the definition, read the body) before you write it (a wrong symbol becomes a dev-agent gap).
+  return `Write remediation for INCOMPLETE epic #${epic.number} ("${epic.title}"). You create NO issue and NO project item: only techlead and Reeve do. Ground EVERY code reference with grep + Read (find the definition, read the body) before you write it (a wrong symbol becomes an owner's gap).
 
 Epic intent: ${scope.intent}
 Confirmed gaps (evidence-backed completion audit vs origin/develop):
 ${(verdict.gaps || []).map((g, i) => `${i + 1}. ${g}`).join('\n') || '(see the epic verdict rationale)'}
 Existing OPEN sub-issues (do NOT duplicate — annotate one if a gap is already its scope): ${openCovering.map(s => '#' + s.number).join(', ') || 'none'}
-Unlinked drafts to fold in or file: ${(scope.unlinkedDrafts || []).join(' | ') || 'none'}
-${note ? `\n>>> FOUNDER ARCHITECTURAL DECISION for this epic — author TO THIS, not your own reading of the code:\n${note}\n` : ''}
+Unlinked drafts to account for: ${(scope.unlinkedDrafts || []).join(' | ') || 'none'}
+${note ? `\n>>> FOUNDER ARCHITECTURAL DECISION for this epic — write TO THIS, not your own reading of the code:\n${note}\n` : ''}
 Rules:
-1. If a gap is already covered by an OPEN sub-issue above, DO NOT create a new story. Instead post the precise audit finding (file:line evidence + what's still missing) to that issue: \`./.claude/tooling/scripts/pipeline-helper.sh comment <issue> <body-file>\`, and record it in "annotated" — so the dev agent that picks it up knows exactly what remains.
-2. For each UNCOVERED gap, create a right-sized remediation story: \`./.claude/tooling/scripts/pipeline-helper.sh create-story ${epic.number} "<scope>: <title> (under epic #${epic.number})" <body-file>\`. Full spec: ## Goal, ## Story Dependencies, ## Files In Scope, ## Out of Scope, ## Docs In Scope, ## Acceptance Criteria (mark [REQUIRED TEST] where the audit named a missing test). Record each in "created".
-3. If this epic has ZERO sub-issues (undecomposed), do a normal full decomposition driven by the audit gaps instead; set decomposed=true. Never exceed 10 stories.
+1. If a gap is already covered by an OPEN sub-issue above, write no body for it. Post the precise audit finding (file:line evidence + what's still missing) to that issue: \`./.claude/tooling/scripts/pipeline-helper.sh comment <issue> <body-file>\`, and record it in "annotated".
+2. For each UNCOVERED gap, write one fix body to a new file in a private directory (\`mktemp -d\`). A defect found after an epic's scope was set has NO epic parent: use the sections of docs/development/story-template.md without "## Parent Epic" (## Goal naming epic #${epic.number}, ## Dependencies, ## Out of Scope, ## Files In Scope, ## Docs In Scope, ## Acceptance Criteria with [REQUIRED TEST] where the audit named a missing test). Record each in "bodies" with its file path and a title "<scope>: <what is true when done>".
+3. Never decompose the epic into stories.
 4. If a gap needs a founder decision you do not have (and no founder note above covers it), DO NOT guess — set "blocked" with the specific question and skip that gap.
 
-Return the created / annotated stories.`
+Return the bodies and the annotated sub-issues.`
 }
 
-const tlPrompt = (storyNum, epic) => `Validate story #${storyNum} (just authored to remediate epic #${epic.number}) for dev-agent executability, per your full Tech Lead rubric. Read its body and verify every code reference against origin/develop with grep + Read (find the definition, read the body). If it passes, promote it to Ready (project Status change via \`./.claude/tooling/scripts/pipeline-helper.sh\` / \`project-queue.sh\`). If it fails, leave it Draft and report exactly what the BA must fix. Return {story:${storyNum}, ready:<bool>, revisionNeeded:<text if not ready>}.`
+const tlPrompt = (body) => `fix ${body.bodyFile} --title "${String(body.title).replace(/"/g, "'")}"
+
+Return {line: <your final TECHLEAD_ line verbatim>, issue: <the issue number on PASS>, ready: <true iff the issue is at Ready>, reason: <on REJECT, what must change>}.`
 
 // ── orchestration ────────────────────────────────────────────────────────────
 phase('Discover')
@@ -359,21 +361,24 @@ const results = await pipeline(
       closed = typeof res === 'string' && res.includes(`CLOSED:${epic.number}`)
     }
 
-    // Remediate INCOMPLETE epics: BA authors/annotates stories -> Tech Lead validates -> Ready.
-    let created = [], annotated = [], readied = [], remediationBlocked = ''
+    // Remediate INCOMPLETE epics: an author writes fix bodies -> techlead checks and files them.
+    let created = [], annotated = [], readied = [], rejected = [], remediationBlocked = ''
     if (doRemediate && verdict.verdict === 'INCOMPLETE') {
-      const ba = await agent(
-        baRemediatePrompt(epic, bundle, verdict, founderNotes[String(epic.number)]),
-        { label: `ba:remediate:#${epic.number}`, phase: 'Remediate', schema: BA_SCHEMA, agentType: 'ba' },
+      const author = await agent(
+        authorPrompt(epic, bundle, verdict, founderNotes[String(epic.number)]),
+        { label: `author:remediate:#${epic.number}`, phase: 'Remediate', schema: AUTHOR_SCHEMA, agentType: 'general-purpose' },
       )
-      created = (ba && ba.created) || []
-      annotated = (ba && ba.annotated) || []
-      remediationBlocked = (ba && ba.blocked) || ''
-      if (created.length) {
-        const tlVotes = await parallel(created.map(s => () =>
-          agent(tlPrompt(s.number, epic), { label: `tl:validate:#${s.number}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'tech-lead' }),
+      const bodies = (author && author.bodies) || []
+      annotated = (author && author.annotated) || []
+      remediationBlocked = (author && author.blocked) || ''
+      if (bodies.length) {
+        const tlVotes = await parallel(bodies.map((b, i) => () =>
+          agent(tlPrompt(b), { label: `techlead:#${epic.number}:${i + 1}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'techlead' }),
         ))
-        readied = tlVotes.filter(Boolean).filter(v => v.ready).map(v => v.story)
+        const votes = tlVotes.filter(Boolean)
+        created = votes.filter(v => v.ready && v.issue).map(v => ({ number: v.issue, line: v.line }))
+        readied = created.map(c => c.number)
+        rejected = votes.filter(v => !v.ready).map(v => v.line || v.reason || 'no result')
       }
     }
 
@@ -395,6 +400,7 @@ const results = await pipeline(
       created,
       annotated,
       readied,
+      rejected,
       remediationBlocked,
     }
   },
@@ -412,7 +418,9 @@ const readiedCount = clean.reduce((a, r) => a + ((r.readied && r.readied.length)
 const annotatedCount = clean.reduce((a, r) => a + ((r.annotated && r.annotated.length) || 0), 0)
 const remediationBlocked = clean.filter(r => r.remediationBlocked).map(r => `#${r.epic}: ${r.remediationBlocked}`)
 if (doRemediate) {
-  log(`Remediation: ${createdCount} stories created · ${readiedCount} promoted to Ready · ${annotatedCount} existing stories annotated.`)
+  log(`Remediation: ${createdCount} fix issues created by techlead · ${readiedCount} at Ready · ${annotatedCount} existing sub-issues annotated.`)
+  const rejectedLines = clean.flatMap(r => (r.rejected || []).map(l => `#${r.epic}: ${l}`))
+  if (rejectedLines.length) log(`Remediation bodies techlead rejected: ${rejectedLines.join(' ; ')}`)
   if (remediationBlocked.length) log(`Remediation BLOCKED (needs founder decision): ${remediationBlocked.join(' ; ')}`)
 }
 

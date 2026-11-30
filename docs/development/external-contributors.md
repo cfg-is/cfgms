@@ -63,6 +63,6 @@ When an external-contributor PR is merged, the maintainer confirms attribution i
 
 The pipeline does **not** use branch names as a trust signal. An external author naming their branch `feature/story-1234-agent` to impersonate a pipeline-dispatched story branch is detected and blocked: the branch-to-story link is suppressed for external PRs, and the author gate fires independently of the branch name.
 
-## Cron dashboard output
+## Orchestrator cycle output
 
-The `po-cycle-preflight.py` preflight emits an `external_prs` list in its JSON output. The PO agent surfaces this in the dashboard under **EXTERNAL PR QUARANTINE**. Each entry shows the PR number, author login, head branch, title, and whether it has been released with `human-reviewed:ok`.
+The `po-cycle-preflight.py` preflight emits an `external_prs` list in its JSON output. The `/orc` cycle (`.claude/commands/orc.md`, step 2) lists each unreleased entry under **External PR quarantine** and takes no other action on it. Each entry shows the PR number, author login, head branch, title, and whether it has been released with `human-reviewed:ok`.

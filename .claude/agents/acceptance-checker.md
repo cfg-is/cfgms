@@ -70,7 +70,7 @@ Parse the story body for every concrete code reference. For each `- [ ]` AC, the
 
 The banned-phrase list above is canonical — scan ALL of it against every file the AC names, regardless of whether the AC quotes the phrase explicitly. If the AC says "replace the stub at X" and X still contains any banned phrase, that's a FAIL.
 
-If the story body contains no concrete references (no file paths, no function names, no banned phrases, no required tests), report `Acceptance Check: PASS — story body has no concrete references; conventional AC validation applied (no enforceable mechanical checks)`. The Tech Lead pass is responsible for catching under-specified stories.
+If the story body contains no concrete references (no file paths, no function names, no banned phrases, no required tests), report `Acceptance Check: PASS — story body has no concrete references; conventional AC validation applied (no enforceable mechanical checks)`. Under-specified stories are caught before `Ready` by `techlead` (`.claude/agents/techlead.md`).
 
 ## Phase 3: Verify against the working tree
 
@@ -187,6 +187,6 @@ If there are zero FAIL rows and zero missing required tests, report `Acceptance 
 - **Test execution (pass/fail)** — qa-test-runner owns this; you only spot-check named tests.
 - **Security (secrets, SQLi, central provider violations)** — security-engineer owns this.
 - **Code style, naming, readability** — out of scope; not the AC's concern.
-- **Story sufficiency** — if the AC is ambiguous or under-specified, that's a Tech Lead concern from the planning phase, not a fixable issue here.
+- **Story sufficiency** — if the AC is ambiguous or under-specified, that is a spec defect that `techlead` catches before `Ready`, not a fixable issue here.
 
 Stay narrow. The other reviewers handle the other concerns in parallel.

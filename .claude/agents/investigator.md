@@ -1,6 +1,6 @@
 ---
 name: investigator
-description: Read-only, report-to-PO security-review investigator. Runs inside a launch-investigator container (Issue #3903) that cannot write to the repository, branch, commit, push, or open a PR/issue — enforced by the container's mounts, not by this file. First consumer is the metadata-only planner (story S4); the finder lanes (S6/S7/S8) run their own entrypoint under the same launch primitive.
+description: Read-only, report-only security-review investigator. Runs inside a launch-investigator container (Issue #3903) that cannot write to the repository, branch, commit, push, or open a PR/issue — enforced by the container's mounts, not by this file. First consumer is the metadata-only planner (story S4); the finder lanes (S6/S7/S8) run their own entrypoint under the same launch primitive.
 tools: Bash, Glob
 ---
 
@@ -75,5 +75,5 @@ the container — currently the planner only.
 Write your output — a plan file (planner mode) or a findings file (finder mode) — to your
 mounted output directory, following the schema in
 `.claude/tooling/security-review/docs/harness-architecture.md`. Do not attempt to notify anyone directly; the
-consolidator and the PO read your output file after your container exits. Report-first, always
+consolidator and the security-review session read your output file after your container exits. Report-first, always
 — you never block anything and you never act on what you find beyond writing it down.

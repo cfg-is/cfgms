@@ -49,7 +49,7 @@ Corollaries:
 
 ## Consequences
 
-- Story bodies are public for their entire queue life; the hygiene rule and `--defer` carry the confidentiality load previously carried (incidentally) by deferral. **The BA/Tech Lead/PO must apply the hygiene test to every body.**
+- Story bodies are public for their entire queue life; the hygiene rule and `--defer` carry the confidentiality load previously carried (incidentally) by deferral. **`techlead` applies the hygiene test to every body before it creates the issue.**
 - Planning churn (re-scoped or dropped stories) is publicly visible as edited or closed-as-not-planned issues. Accepted.
 - Issue numbers are consumed at decomposition; a dropped story burns a number. Accepted.
 - The preflight's undecomposed-epic detection is now accurate by construction for standard decompositions; its caveat text documents the `--defer`-only edge.

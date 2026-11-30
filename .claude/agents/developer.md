@@ -49,7 +49,7 @@ git merge-base --is-ancestor <MERGE_SHA> origin/develop && echo "OK" || echo "NO
 If any dependency is not yet merged into the base branch:
 1. Do NOT start coding.
 2. Post a comment on the story: `Halted: depends on #MMM (PR #PPP) which is not yet merged into develop. Re-queue when dependency lands.`
-3. Exit cleanly (the PO will re-dispatch later).
+3. Exit cleanly (the work is dispatched again later).
 
 This prevents the multi-module conflict that produced PR #970 (issue #923),
 where the dev agent attempted story S5 before its dependencies S4/S6 had merged
@@ -67,7 +67,7 @@ final `git diff`. Specifically:
 
 Before staging, run `git diff --name-only` and grep for any out-of-scope paths;
 if any are present, revert them. Issue #957 shipped a WIP because the agent
-refactored `examples/` even though tech-lead notes excluded it.
+refactored `examples/` even though the story's notes excluded it.
 
 ### 1. Read the findings
 

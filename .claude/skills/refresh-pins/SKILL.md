@@ -2,13 +2,13 @@
 name: refresh-pins
 description: Research all pinned dependencies and the Go toolchain version against
   their upstream latest releases, apply a 3-day cooldown plus CVE-driven override
-  policy, and create stories for pins that should be bumped. Use after the weekly
+  policy, and write issue bodies for techlead for pins that should be bumped. Use after the weekly
   `dependency-pins` GitHub issue lands, when Trivy or the docker-security gate
   flags a CVE in a currently-pinned version, when the weekly dependency-cve-scan
   reports a CVE against a `go.mod` module, or when the founder asks about pin
   freshness. Loads the full decision rationale and cooldown policy from
   references/ lazily — do not pre-load them. Outputs a single Markdown summary
-  and one GitHub story per pin that should be bumped.
+  and one issue body for techlead per pin that should be bumped.
 context: fork
 agent: general-purpose
 allowed-tools: Bash, Read, Write, WebFetch
@@ -16,7 +16,7 @@ allowed-tools: Bash, Read, Write, WebFetch
 
 # Refresh-Pins Skill
 
-You research the state of every pinned dependency in the repo, apply the cooldown + CVE policy, and create dispatchable stories for the ones that need bumping. You produce one Markdown summary back to the founder, no chatter.
+You research the state of every pinned dependency in the repo, apply the cooldown + CVE policy, and write an issue body for `techlead` for each one that needs bumping. You produce one Markdown summary back to the founder, no chatter.
 
 ## Inputs
 
@@ -222,7 +222,7 @@ For each pin, record a 1-paragraph justification block citing: current/latest ve
 
 If `$ARGUMENTS` started with `--urgent`, force BUMP NOW for the named pin regardless of cooldown — but still write the override line to the audit log.
 
-## Phase 4: Create stories
+## Phase 4: Write issue bodies
 
 ### Group before you create
 
@@ -313,50 +313,45 @@ For each story (one pin, or one group):
    #3642), and a `// Issue #3628 bumped pinnedVersion 5.13.1 -> 5.23.1`
    file-header comment (story #3628/PR #3646). Both are prose; neither should
    ever fail AC2 again.
-3. Write the instantiated body to `/tmp/refresh-pins-<slug>.md`
-4. Create the story as a PRIVATE project draft (never a public issue). Pass the
-   dependency-pins tracking epic as the parent, or `0` if there is none:
-   ```bash
-   bash ./.claude/tooling/scripts/pipeline-helper.sh create-story <epic_num_or_0> \
-     "deps: bump <name> <from> → <to> (<short-reason>)" \
-     /tmp/refresh-pins-<slug>.md
-   # Returns CREATED_DRAFT:<item_id>, status Draft by default.
-   ```
-5. Capture the returned `item_id` for the report.
+3. Write the instantiated body to a file in a private directory
+   (`work=$(mktemp -d)`, then `$work/refresh-pins-<slug>.md`).
+4. Do not create the issue. Only `techlead` (`.claude/agents/techlead.md`) and
+   Reeve create issues. List the body under `Bodies for techlead` in the
+   report, with the kind `fix` and the title
+   `deps: bump <name> <from> → <to> (<short-reason>)`. The session that ran
+   this skill starts `techlead` for each body; `techlead` creates the issue
+   and sets it to `Ready`.
 
-**Before creating a story, check for an existing open one for the same pin.**
-Title text is not a reliable match key — story titles have drifted across
-sweeps (`deps: bump X ... (Issue #2675)` vs `ci: bump X ...`), so two stories
-for the identical pin+SHA bump can have completely different titles. Instead:
+**Before writing a body, check for an existing open issue for the same pin.**
+Title text is not a reliable match key — titles have drifted across sweeps
+(`deps: bump X ... (Issue #2675)` vs `ci: bump X ...`), so two issues for the
+identical pin+SHA bump can have completely different titles. Instead:
 
 1. List every open issue for the repo (`gh issue list --state open --json
    number,title,body --limit 200`) plus `project-queue.sh list-by-status
-   Draft` and `list-by-status Ready` for undispatched drafts.
+   Draft` and `list-by-status Ready` for items that are not started.
 2. Match on the pin's **canonical identifier** appearing in the body/scope —
    e.g. the `uses:` action path (`actions/checkout`, `github/codeql-action`),
    the binary/package name (`trufflehog`), or the pin's current SHA/version
    string — not the free-text title.
-3. If a match is found: diff the two stories' "Files In Scope" lists against
-   the live discovery-script inventory. Keep whichever is a superset /
-   more accurate (a later sweep may have found locations, including
-   commented-out lines, that an earlier one missed); update that story's body
-   in place via `project-queue.sh` / `pipeline-helper.sh` rather than creating
-   a new one, and close the other as superseded if it's already a public
-   issue, or delete the draft if it never materialized.
-4. Only create a new story once you've confirmed no open issue already
+3. If a match is found, write no new body. Diff its "Files In Scope" list
+   against the live discovery-script inventory. When the inventory has more
+   locations, write the corrected body and list it under
+   `Bodies for techlead` with `--item <ITEM_ID>` of the existing item, so
+   that `techlead` updates it in place.
+4. Write a new body only once you have confirmed that no open issue already
    targets this pin.
 
-Do not create a public issue for a pin that already has one open — this
-produces duplicate stories racing two dev agents onto the same workflow
-lines (observed 2026-07-29: 4 of 6 stories in a sweep duplicated already-open
-`Ready` stories from a prior sweep, undetected by title matching).
+Two issues for one pin race two owners onto the same lines (observed
+2026-07-29: 4 of 6 stories in a sweep duplicated already-open `Ready`
+stories from a prior sweep, undetected by title matching).
 
 ## Phase 5: Cooldown override audit (if any BUMP NOW)
 
 For each BUMP NOW verdict, append one line to `.claude/scratch/pin-overrides.log`:
 
 ```
-<ISO-8601 UTC>  <pin-name>  <from>→<to>  <CVE-or-reason>  story:#<NNNN>
+<ISO-8601 UTC>  <pin-name>  <from>→<to>  <CVE-or-reason>  body:<file name>
 ```
 
 Create the file if it doesn't exist. Append only — never rewrite.
@@ -369,10 +364,10 @@ Single Markdown summary, sections in this order (omit empty sections):
 ## Pin Refresh — <local time, e.g. 11:51 EDT>
 
 ### Bumping immediately (CVE-driven, cooldown override)
-- <name> <from>→<to> — <CVE-ID> blocking <gate>; story #NNNN
+- <name> <from>→<to> — <CVE-ID> blocking <gate>; body <file>
 
 ### Bumping (cooldown elapsed)
-- <name> <from>→<to> — released <N> days ago; story #NNNN
+- <name> <from>→<to> — released <N> days ago; body <file>
 
 ### Holding (within cooldown window)
 - <name> <from>→<to> — released <N> days ago; waiting until <YYYY-MM-DD>
@@ -380,8 +375,9 @@ Single Markdown summary, sections in this order (omit empty sections):
 ### Up to date
 - <count> pins up to date (collapsed; expand on request)
 
-### Stories created
-- #NNNN — deps: bump <name>
+### Bodies for techlead
+- <path> — fix — deps: bump <name> <from> → <to> (<short-reason>)
+- <path> — fix --item <ITEM_ID> — (update of an existing issue)
 - ...
 ```
 
@@ -389,7 +385,7 @@ Single Markdown summary, sections in this order (omit empty sections):
 
 - **Lazy-load references**: do not read `references/decision-matrix.md`, `references/cooldown-policy.md`, or `references/inventory-schema.md` until Phase 2/3 needs them. They are not in your context until you Read them.
 - **One story per logical pin**, not per file. `go-toolchain` is one story that touches all 13 file:line locations in lockstep.
-- **No code edits**: this skill creates stories, it does not edit go.mod / workflows / Dockerfiles directly. Dispatched dev agents apply the bumps under the regular pipeline.
+- **No code edits, no issues**: this skill writes issue bodies, it does not edit go.mod / workflows / Dockerfiles and does not create issues. `techlead` creates the issues; owners apply the bumps.
 - **CI-blocking pins skip cooldown**: a vulnerability that's actively failing required CI is its own justification — don't wait the 3 days.
 - **A reachable stdlib vulnerability skips cooldown for `go-toolchain`**: if OSV lists a `stdlib` entry against the current toolchain with a fixed patch release, and `govulncheck` reports it reachable, the verdict is BUMP NOW (decision-matrix.md row 1a), even with every CI gate green. The vulnerable stdlib is already compiled into shipped binaries.
 - **Dependency CVEs skip cooldown too**: a `Dependency CVEs` finding is published against code already merged, so the vulnerable version is the status quo, not the risk being soaked against. Bump to the first patched version and log the override.
@@ -413,4 +409,4 @@ Single Markdown summary, sections in this order (omit empty sections):
   date" is a much stronger claim than "3 outdated, 97 not researched", and only
   one of them may be true.
 - **Audit every override**: every BUMP NOW that overrides cooldown gets a line in the audit log. No exceptions.
-- **Idempotent**: re-running the skill produces the same stories (or comments on existing ones if they already exist). No duplicates.
+- **Idempotent**: re-running the skill writes the same bodies, and none for a pin that already has an open issue. No duplicates.

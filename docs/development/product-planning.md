@@ -1,7 +1,7 @@
 # Product discovery and epic planning
 
-Use this contract for PO intent capture, BA decomposition, Tech Lead review and
-epic delivery review. Existing story templates, queue rules and security gates
+Use this contract for intent capture (Reeve), the `techlead` check before
+`Ready`, owner planning and epic delivery review. Existing story templates, queue rules and security gates
 still apply.
 
 ## Sources and disagreements
@@ -56,15 +56,16 @@ Use a bounded discovery spike where evidence is needed. Independent clear scope
 can proceed under existing partial-decomposition rules; ambiguous scope must not
 become speculative implementation acceptance criteria.
 
-## Decomposition and handoff
+## Planning and handoff
 
 Map each epic success criterion to delivering stories and verification evidence.
 Reuse existing stories and interfaces. Identify integration wiring, error states,
 docs and platform validation that otherwise fall between stories. A foundation
 story set does not establish a completed operator journey.
 
-BA proposes the coverage map; Tech Lead verifies feasibility and evidence; PO
-owns product scope and unresolved decisions. Preserve the existing dependency,
+The owner maps each success criterion to slices; `techlead` verifies the
+grounding and evidence of every body before `Ready`; the founder, through
+Reeve, owns product scope and unresolved decisions. Preserve the existing dependency,
 files/docs-in-scope and required-test conventions. Epic-specific
 product rules belong in the epic, linked to the canonical vision and decisions,
 rather than copied as competing global instructions.

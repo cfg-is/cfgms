@@ -337,9 +337,12 @@ one bug. The grouping is deliberately over-inclusive.
 Summarize for the user: coverage, headline findings, what looks real.
 
 **Nothing becomes an issue automatically.** Findings are triaged with the user first. When one is
-agreed as real work, file it with `pipeline-helper.sh create-story` — and use `--defer` for
-anything carrying exploit-grade detail, so the body stays a private draft rather than a
-world-readable issue on a public repo.
+agreed as real work, write a world-readable fix body (say that a gap exists, where, and what is
+true when it is closed) and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind
+`fix`; only `techlead` and Reeve create issues. A finding that cannot be described without
+exploit-grade detail stays a private project draft (`pipeline-helper.sh create-story 0 <title>
+<body_file> --defer`), never a world-readable issue on a public repo. The owner flow builds only
+issues, so such a draft waits for a person.
 
 ## Adversarial review of security-fix PRs
 

@@ -3,7 +3,7 @@
 This document describes the verification model used by two agents to prevent PASS verdicts on work that ships undelivered acceptance criteria:
 
 - **`.claude/agents/acceptance-checker.md`** — runs **pre-PR**, inside the dev agent's container, as part of `/story-complete`'s parallel review team. Reads files from the working tree directly.
-- **`.claude/agents/acceptance-reviewer.md`** — runs **post-PR**, in a dedicated review container spawned by the PO autonomous cycle. Reads files from the PR's HEAD ref via `gh api`.
+- **`.claude/agents/acceptance-reviewer.md`** — runs **post-PR**, in a dedicated review container started by `agent-dispatch.sh review-pr` from the `/orc` cycle. Reads files from the PR's HEAD ref via `gh api`.
 
 Both agents use the same Phase 2.5 extraction + Phase 3 verification model. The fetch mechanism and the verdict actions differ (the in-container checker reports to a team lead and routes failures to the developer agent; the post-PR reviewer posts a PR comment and enqueues or applies fix labels). The verification semantics — what counts as a FAIL — are identical and documented below.
 
@@ -199,7 +199,7 @@ Same as Scenario 4, but issue #1500 is closed.
 
 ## What this verification does not catch
 
-- **AC ambiguity**: if the story body never names specific code, Phase 2.5 has nothing to extract. The reviewer falls back to conventional AC matching. The Tech Lead pass is responsible for catching ambiguous AC during validation, not the reviewer.
+- **AC ambiguity**: if the story body never names specific code, Phase 2.5 has nothing to extract. The reviewer falls back to conventional AC matching. `techlead` catches ambiguous AC before `Ready`, not the reviewer.
 - **Subtle correctness bugs in newly-added code**: the verification model only checks that named code has changed; it doesn't verify that the new code is correct. That's the job of the unit tests, integration tests, and Phase 4 code review.
 - **Unrelated regressions outside named files**: the named-file scan is targeted. Broad regressions are caught by CI, not by the verification model.
 
