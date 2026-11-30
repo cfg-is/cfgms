@@ -17,13 +17,20 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/file"
 	"github.com/cfgis/cfgms/features/steward/execution"
 	stewardtesting "github.com/cfgis/cfgms/features/steward/testing"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/security"
 )
 
+// setUmask also refreshes the module's last known umask, which is the module's
+// only source of the umask where /proc is unavailable (macOS).
 func setUmask(t *testing.T, mask int) {
 	t.Helper()
 	old := syscall.Umask(mask)
-	t.Cleanup(func() { syscall.Umask(old) })
+	file.RefreshUmaskForTest()
+	t.Cleanup(func() {
+		syscall.Umask(old)
+		file.RefreshUmaskForTest()
+	})
 }
 
 // desiredState builds the desired state the steward executor builds; perm 0 means
@@ -217,4 +224,139 @@ func TestSetFileWithPermissionsRefusesHardLinkedFile(t *testing.T) {
 			t.Fatalf("%s content changed to %q", filepath.Base(name), got)
 		}
 	}
+}
+
+const completionMessage = "File configuration completed successfully"
+
+func moduleWithLogger(t *testing.T) (modules.Module, *logging.CapturingLogger) {
+	t.Helper()
+	m := file.New()
+	logger := logging.NewCapturingLogger()
+	injectable, ok := m.(modules.LoggingInjectable)
+	if !ok {
+		t.Fatal("file module must accept an injected logger")
+	}
+	if err := injectable.SetLogger(logger); err != nil {
+		t.Fatal(err)
+	}
+	return m, logger
+}
+
+func umaskDebugEntries(logger *logging.CapturingLogger) []logging.LogEntry {
+	var found []logging.LogEntry
+	for _, entry := range logger.DebugEntries {
+		if _, ok := entry["umask"]; ok {
+			found = append(found, entry)
+		}
+	}
+	return found
+}
+
+func TestUmaskAwareExpectedMode(t *testing.T) {
+	cases := []struct {
+		umask    int
+		umaskStr string
+		expected os.FileMode
+		expStr   string
+	}{
+		{0o077, "0077", 0o600, "0600"},
+		{0o022, "0022", 0o644, "0644"},
+	}
+	for _, tc := range cases {
+		t.Run("new file under umask "+tc.umaskStr, func(t *testing.T) {
+			setUmask(t, tc.umask)
+			base := t.TempDir()
+			path := filepath.Join(base, "app.conf")
+			m, logger := moduleWithLogger(t)
+
+			if err := m.Set(context.Background(), path, desiredState(base, "content", 0)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+			requireMode(t, path, tc.expected)
+
+			debug := umaskDebugEntries(logger)
+			if len(debug) != 1 {
+				t.Fatalf("want exactly one umask debug entry, got %d: %v", len(debug), logger.DebugEntries)
+			}
+			if debug[0]["umask"] != tc.umaskStr || debug[0]["expected_mode"] != tc.expStr ||
+				debug[0]["default_mode"] != "0644" || debug[0]["file_exists"] != false {
+				t.Fatalf("debug entry = %v", debug[0])
+			}
+
+			done, ok := logger.FindInfo(completionMessage)
+			if !ok {
+				t.Fatal("completion line missing")
+			}
+			if done["permissions"] != tc.expStr || done["umask"] != tc.umaskStr || done["expected_mode"] != tc.expStr {
+				t.Fatalf("completion entry = %v", done)
+			}
+
+			if now := syscall.Umask(tc.umask); now != tc.umask {
+				t.Fatalf("process umask changed to %#o, want %#o", now, tc.umask)
+			}
+		})
+	}
+
+	t.Run("existing file is not checked", func(t *testing.T) {
+		setUmask(t, 0o077)
+		base := t.TempDir()
+		path := filepath.Join(base, "app.conf")
+		createWithMode(t, path, "old", 0o640)
+		m, logger := moduleWithLogger(t)
+
+		if err := m.Set(context.Background(), path, desiredState(base, "new", 0)); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		requireMode(t, path, 0o640)
+		debug := umaskDebugEntries(logger)
+		if len(debug) != 1 || debug[0]["file_exists"] != true {
+			t.Fatalf("debug entries = %v", logger.DebugEntries)
+		}
+		done, ok := logger.FindInfo(completionMessage)
+		if !ok {
+			t.Fatal("completion line missing")
+		}
+		if done["permissions"] != "0640" {
+			t.Fatalf("completion must report the real mode, got %v", done)
+		}
+		for _, key := range []string{"umask", "expected_mode"} {
+			if _, present := done[key]; present {
+				t.Fatalf("completion for an existing file must not carry %s, got %v", key, done)
+			}
+		}
+	})
+
+	t.Run("declared permissions are unaffected", func(t *testing.T) {
+		setUmask(t, 0o077)
+		base := t.TempDir()
+		path := filepath.Join(base, "app.conf")
+		m, logger := moduleWithLogger(t)
+
+		if err := m.Set(context.Background(), path, desiredState(base, "content", 0o644)); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		requireMode(t, path, 0o644)
+		if debug := umaskDebugEntries(logger); len(debug) != 0 {
+			t.Fatalf("a declared mode must not log the umask expectation: %v", debug)
+		}
+		done, ok := logger.FindInfo(completionMessage)
+		if !ok {
+			t.Fatal("completion line missing")
+		}
+		want := logging.LogEntry{
+			"operation":   "file_set",
+			"resource_id": logging.SanitizeLogValue(path),
+			"file_size":   len("content"),
+			"permissions": "0644",
+			"status":      "completed",
+		}
+		if len(done) != len(want) {
+			t.Fatalf("completion entry = %v, want %v", done, want)
+		}
+		for k, v := range want {
+			if done[k] != v {
+				t.Fatalf("completion entry = %v, want %v", done, want)
+			}
+		}
+	})
 }

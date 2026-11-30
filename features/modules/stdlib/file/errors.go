@@ -36,6 +36,10 @@ var (
 	// use the windows_acl field instead. See docs/modules/file.md.
 	ErrPermissionsNotSupportedOnPlatform = errors.New("unix-style permissions are not supported on this platform (NTFS uses ACLs); use the windows_acl field instead")
 
+	// ErrUnexpectedFileMode is returned when a file created without declared permissions
+	// does not end with the default mode reduced by the process umask.
+	ErrUnexpectedFileMode = errors.New("a file created without declared permissions does not have the default mode reduced by the process umask")
+
 	// ErrSymlinkNotSupported is returned when type: symlink is requested. Symlink
 	// management is not yet implemented in this version of the file module;
 	// tracking issue planned for a future story.

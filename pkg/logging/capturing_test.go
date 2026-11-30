@@ -122,3 +122,36 @@ func TestCapturingLogger_EmptyKVProducesEmptyEntry(t *testing.T) {
 	require.Len(t, l.WarnEntries, 1)
 	assert.Empty(t, l.WarnEntries[0], "warn with no key-value pairs must produce an empty entry")
 }
+
+func TestCapturingLogger_RecordsDebugEntries(t *testing.T) {
+	l := NewCapturingLogger()
+
+	l.Debug("first debug", "k1", "v1")
+	l.DebugCtx(context.Background(), "second debug", "k2", 7)
+
+	require.Len(t, l.DebugEntries, 2, "must record one entry per Debug/DebugCtx call")
+	assert.Equal(t, []string{"first debug", "second debug"}, l.DebugMessages)
+	assert.Equal(t, "v1", l.DebugEntries[0]["k1"])
+	assert.Equal(t, 7, l.DebugEntries[1]["k2"])
+	assert.Equal(t, 2, l.DebugCount())
+
+	entry, ok := l.FindDebug("second debug")
+	require.True(t, ok, "FindDebug must locate a recorded Debug call by message")
+	assert.Equal(t, 7, entry["k2"])
+
+	assert.Empty(t, l.InfoEntries, "Debug must not populate InfoEntries")
+	assert.Empty(t, l.WarnEntries, "Debug must not populate WarnEntries")
+	_, ok = l.FindInfo("first debug")
+	assert.False(t, ok, "FindInfo must not match a Debug-level message")
+}
+
+func TestCapturingLogger_InfoAndWarnDoNotPopulateDebug(t *testing.T) {
+	l := NewCapturingLogger()
+
+	l.Info("info")
+	l.Warn("warn")
+	l.Error("error")
+
+	assert.Empty(t, l.DebugEntries)
+	assert.Equal(t, 0, l.DebugCount())
+}
