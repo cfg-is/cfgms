@@ -946,7 +946,7 @@ For a `Draft` entry with a `number`, read its labels and skip it when they
 hold `epic` or `hold`:
 
 ```bash
-gh issue view <number> --repo cfg-is/cfgms --json labels --jq '[.labels[].name]'
+gh issue view --repo cfg-is/cfgms <number> --json labels --jq '[.labels[].name]'
 ```
 
 For an entry with no `number`, read its body
@@ -959,14 +959,19 @@ host checkout that runs `/orc`; the folder is not tracked by git). `techlead`
 writes one for each item it handles that stays where the drain would find it
 (see `.claude/agents/techlead.md`, Record). The main session writes one,
 with the Write tool, for each legacy private draft it lists:
-`{"item_id": "<ITEM_ID>", "content_updated_at": "<time>", "result": "legacy_private", "reason": "listed for the founder"}`.
+`{"item_id": "<ITEM_ID>", "content_updated_at": null, "result": "legacy_private", "reason": "listed for the founder"}`.
 Before you hand or list an item, read its record with the Read tool. A record
 that is missing, or that is not valid JSON with these fields, counts as no
-record. When there is a record, read the item's content time:
+record. When there is a record and the item has an issue, read the issue's
+content time:
 
 ```bash
-gh api graphql -f query='query{node(id:"<ITEM_ID>"){... on ProjectV2Item{content{... on DraftIssue{updatedAt} ... on Issue{updatedAt}}}}}' --jq .data.node.content.updatedAt
+gh issue view --repo cfg-is/cfgms <number> --json updatedAt --jq .updatedAt
 ```
+
+An item with no issue has `content_updated_at` `null` in its record: it is
+never handed or listed again, except that a `helper_failed` record with a
+`count` below 3 is handed again (below).
 
 Skip the item when that time equals `content_updated_at`, with one
 exception: a record with `result` `helper_failed` and a `count` below 3 is
@@ -1030,7 +1035,7 @@ so only a comment from a trusted author counts as the marker.
    `COLLABORATOR` only):
 
    ```bash
-   gh issue view <PIN_ISSUE> --repo cfg-is/cfgms --json comments --jq '{
+   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{
      latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""),
      last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")
    }'

@@ -138,17 +138,38 @@ no such quote, or when you are unsure between `fix` and `feature`, route
 
 ## Check the body
 
-Work against the code that the owner will branch from, not against the
-caller's checkout:
+Work against the code that the owner will branch from, not against an old
+checkout. Run these exact commands, one per Bash call (each has a narrow
+allow rule in `.claude/settings.json`; another form asks a person, and an
+unattended run then stops):
 
 ```bash
 git fetch origin develop
-git grep -n '<pattern>' origin/develop -- '<path glob>'
-git show origin/develop:<path>
+git rev-parse HEAD
+git rev-parse origin/develop
+git cat-file -p origin/develop:<path>
 ```
 
-For `tooling`, fetch and read `cfg-is/cfgms-tooling` `main` the same way
-from the `.claude/tooling` checkout (`git -C .claude/tooling fetch origin main`).
+- `git cat-file -p origin/develop:<path>` prints one file as it is on
+  `origin/develop`. Use it to read every file the body names.
+- **Searches** (a definition, the call sites, an error string) use the Grep
+  and Glob tools on the checkout, and only when the two `rev-parse` lines
+  are equal: then the checkout is `origin/develop`. When they differ, read
+  the named files with `git cat-file`; when the check needs a repo-wide
+  search, REJECT with `helper_failed:checkout behind origin/develop` (the
+  `/orc` cycle moves `develop` forward each cycle, and the next run tries
+  again). There is no allow rule for `git grep` or `git show`: `git grep`
+  takes an option that runs a program (`-O`), and `git show` one that writes
+  a file (`--output`).
+
+For `tooling`, the same against `cfg-is/cfgms-tooling` `main`:
+
+```bash
+git -C .claude/tooling fetch origin main
+git -C .claude/tooling rev-parse HEAD
+git -C .claude/tooling rev-parse origin/main
+git -C .claude/tooling cat-file -p origin/main:<path>
+```
 
 Bodies are written ahead of time and merges land while they wait. A claim
 that was true when written can be false now. A claim you "verify" against an
@@ -168,22 +189,27 @@ strongest catch.
 - **Files.** Every path in the body exists on `origin/develop`, or the body
   says the work creates it.
 - **Symbols.** Find each cited function, type or method by its definition
-  (`git grep -nE 'func (\([^)]*\) )?Name\b' origin/develop -- '*.go'`,
-  `git grep -n 'type Name ' origin/develop -- '*.go'`), then read the body. A
-  string match is not enough: that is how a body ends up pointing at the
-  write path when it meant the load path. Find the call sites
-  (`git grep -n '\bName(' origin/develop -- '*.go'`). Reconcile an
-  interface claim with `git grep -n 'var _ Iface = '`. `git grep` reads
-  `//go:build windows` files whatever the host is.
+  (Grep, glob `*.go`, patterns `func (\([^)]*\) )?Name\b` and
+  `type Name `), then read the body. A string match is not enough: that is
+  how a body ends up pointing at the write path when it meant the load path.
+  Find the call sites (pattern `\bName\(`). Reconcile an interface claim
+  with the pattern `var _ Iface = `. Grep reads `//go:build windows` files
+  whatever the host is.
 - **Routes, flags, config keys, CLI verbs.** Find where each is registered
   or parsed.
 - **Claims about behaviour.** "X does Y", "X is unreachable", "nothing calls
   X": prove it, and write the command that proves it into the body
   (`go list -deps` over all `main` packages does not contain X), not only
   the conclusion. The next reader can run it again, and writing it makes you
-  run it. Reachability is a build-graph question:
-  `go list -deps $(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)`;
-  match the exact package directory.
+  run it. Reachability is a build-graph question: the dependency closure of
+  every `main` package; match the exact package directory. The list of
+  `main` packages has an allow rule in exactly this form:
+  `go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...`.
+  `go list -deps <packages>` has none (its arguments vary, and `go list`
+  takes options that build and run tools), so in an unattended run you
+  cannot run it: when a body's claim stands on reachability and the body
+  does not carry the command with its output, REJECT with `question` and
+  name the command a person should run.
 - **The defect still exists.** For a fix, find the defect on
   `origin/develop`. If a merge already fixed it, REJECT with `grounding`
   and name the commit.
@@ -433,7 +459,7 @@ Else REJECT with `kind` and run no command with it. Then read it:
 |---|---|
 | `Draft`, with an issue | Check it like any body. |
 | `Draft`, no issue, first body line `<!-- owner-followup -->` | An owner's follow-up. Check it like any body. |
-| `Ready`, with an issue | Only with `--pin-update`, and only when the **live** issue (read it from GitHub, not from the caller's `--title`) has a title that starts with `deps: bump` or `deps: weekly pin refresh` and has the `dependencies` label: check the corrected body and write it to the issue; it stays `Ready`. Else REJECT with `kind`. |
+| `Ready`, with an issue | Only with `--pin-update`, and only when the **live** issue (`gh issue view --repo cfg-is/cfgms <N> --json title,labels`, not the caller's `--title`) has a title that starts with `deps: bump` or `deps: weekly pin refresh` and has the `dependencies` label: check the corrected body and write it to the issue; it stays `Ready`. Else REJECT with `kind`. |
 | `Draft` or `Ready`, no issue, no marker, with `--release-private` | The founder released a legacy private draft. Run every check, check 7 (world-readable) included; on PASS create the issue and delete the old item, as in the PASS table below. |
 | Any other status or form (a `Draft` or `Ready` with no issue and no marker and no `--release-private`, `Blocked`, …) | REJECT with `kind` and name it. Such an item may hold a body that must stay private, or a founder hold. |
 
@@ -450,7 +476,7 @@ quote it: REJECT with `private:held for the founder`, write the record, and stop
 - **The item has an issue** (`.issue_num` is set): an owner starts only on
   an open issue with the `internal` label, no parent issue and no
   sub-issues. Check that with
-  `gh api graphql -f query='query{repository(owner:"cfg-is",name:"cfgms"){issue(number:<N>){state labels(first:20){nodes{name}} parent{number} subIssuesSummary{total}}}}'`;
+  `gh issue view --repo cfg-is/cfgms <N> --json state,labels,parent,subIssuesSummary`;
   when it does not hold, REJECT with `kind` and say which part fails. When you changed the body, write it
   with the conflict check, then set `Ready` (fix) or leave it at `Draft`
   (feature):
@@ -485,11 +511,16 @@ Write a record when you REJECT an `--item` run, when a feature passes, and
 in the PASS cases the table above names. A `helper_failed` REJECT is tried
 again, so its record is only a counter: `"result": "helper_failed"` and
 `"count": <the earlier record's count + 1, or 1>`. After 3, `/orc` stops
-handing the item until its body changes. First read the item's content time:
+handing the item until its body changes. First read the content time of an
+item that has an issue:
 
 ```bash
-gh api graphql -f query='query{node(id:"<ITEM_ID>"){... on ProjectV2Item{content{... on DraftIssue{updatedAt} ... on Issue{updatedAt}}}}}' --jq .data.node.content.updatedAt
+gh issue view --repo cfg-is/cfgms <N> --json updatedAt --jq .updatedAt
 ```
+
+An item with no issue has no content time that a pinned read can give:
+write `null`. `/orc` then does not hand it again (a `helper_failed` counter
+below 3 excepted); a person or Reeve hands it to you directly.
 
 Then write, with the Write tool, `<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json`
 (for a feature PASS, `<ITEM_ID>` is the new item):
@@ -511,7 +542,7 @@ duplicate search of check 2 in the tooling repo too:
 
 ```bash
 gh issue create --repo cfg-is/cfgms-tooling --title "<title>" --body-file <body_file>
-gh issue lock <N> --repo cfg-is/cfgms-tooling
+gh issue lock --repo cfg-is/cfgms-tooling <N>
 ```
 
 The output URL of the first command ends in the issue number. Lock it in the
