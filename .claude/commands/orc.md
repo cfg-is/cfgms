@@ -958,25 +958,24 @@ For an entry with no `number`, read its body
 (`./.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>`) and check
 the first line.
 
+The host checkout is current when the drain runs: step 1's
+`po-act.sh sync` fast-forwards `develop` in the same cycle, and `techlead`
+runs `git fetch origin develop` itself. When the checkout still lags,
+`techlead` rejects with `helper_failed` (counted, retried next cycle).
+
 **Records.** Each item that the drain must not see again has a record file:
 `<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json` (`<repo>` is the
 host checkout that runs `/orc`; the folder is not tracked by git). `techlead`
 writes one for each item it handles that stays where the drain would find it
 (see `.claude/agents/techlead.md`, Record). The main session writes one,
 with the Write tool, for each legacy private draft it lists:
-`{"item_id": "<ITEM_ID>", "content_updated_at": null, "result": "legacy_private", "reason": "listed for the founder"}`.
+`{"item_id": "<ITEM_ID>", "content_updated_at": "<updated_at>", "result": "legacy_private", "reason": "listed for the founder"}`.
 Before you hand or list an item, read its record with the Read tool. A record
 that is missing, or that is not valid JSON with these fields, counts as no
-record. When there is a record and the item has an issue, read the issue's
-content time:
-
-```bash
-gh issue view --repo cfg-is/cfgms <number> --json updatedAt --jq .updatedAt
-```
-
-An item with no issue has `content_updated_at` `null` in its record: it is
-never handed or listed again, except that a `helper_failed` record with a
-`count` below 3 is handed again (below).
+record. When there is a record, read the item's content time: the
+`updated_at` field of
+`./.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>`, for an item
+with an issue and for one without.
 
 Skip the item when that time equals `content_updated_at`, with one
 exception: a record with `result` `helper_failed` and a `count` below 3 is

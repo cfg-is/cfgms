@@ -420,13 +420,15 @@ no epic. Add `## Protected Paths` when needed.
 1. New body:
 
    ```bash
-   ./.claude/tooling/scripts/pipeline-helper.sh create-fix-issue "<title>" <body_file> [--cap <tags>]
+   ./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" <body_file> [--cap <tag>]...
    ```
 
-   It validates the body with the dispatch parser, creates a project item,
-   converts it to a locked issue with the labels `internal`, `story` and
-   `bug`, and prints `CREATED_ISSUE:<ITEM_ID>:#<N>`. Never pass `--defer`
-   or `--skip-validation`.
+   `file-fix` is the strict form of `create-fix-issue`: it takes the title,
+   the body file and optional `--cap` tags, and refuses every other flag
+   (so no `--defer` and no `--skip-validation`). It always validates the
+   body with the dispatch parser, creates a project item, converts it to a
+   locked issue with the labels `internal`, `story` and `bug`, and prints
+   `CREATED_ISSUE:<ITEM_ID>:#<N>`.
 
 2. Set the item to `Ready`:
 
@@ -517,16 +519,11 @@ Write a record when you REJECT an `--item` run, when a feature passes, and
 in the PASS cases the table above names. A `helper_failed` REJECT is tried
 again, so its record is only a counter: `"result": "helper_failed"` and
 `"count": <the earlier record's count + 1, or 1>`. After 3, `/orc` stops
-handing the item until its body changes. First read the content time of an
-item that has an issue:
-
-```bash
-gh issue view --repo cfg-is/cfgms <N> --json updatedAt --jq .updatedAt
-```
-
-An item with no issue has no content time that a pinned read can give:
-write `null`. `/orc` then does not hand it again (a `helper_failed` counter
-below 3 excepted); a person or Reeve hands it to you directly.
+handing the item until its body changes. The content time is the
+`updated_at` field of `./.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>`
+(you read the item with it already). It is there for an item with an issue
+and for one without, so a rejected owner follow-up draft is handed again
+after its body changes.
 
 Then write, with the Write tool, `<repo>/.claude/scratch/techlead/records/<ITEM_ID>.json`
 (for a feature PASS, `<ITEM_ID>` is the new item):
@@ -547,18 +544,16 @@ duplicate search of check 2 in the tooling repo too:
 `gh issue list --repo cfg-is/cfgms-tooling --state open --search '"<identifier>" in:body' --json number,title`.
 
 ```bash
-gh issue create --repo cfg-is/cfgms-tooling --title "<title>" --body-file <body_file>
-gh issue lock --repo cfg-is/cfgms-tooling <N>
+./.claude/tooling/scripts/pipeline-helper.sh create-tooling-issue "<title>" <body_file>
 ```
 
-The output URL of the first command ends in the issue number. Lock it in the
-same step, right after: the tooling repo is public, and an unlocked issue
-lets an outside party write comments that a later session could read as
-instructions. Between the two commands the issue is unlocked for a moment;
-that window is short, and the body is its only content. The body rules are
-the same as for `cfgms`: world-readable. When
-the session runs with `CFGMS_AUTONOMOUS=true`, the issue-create hook blocks
-the create: REJECT with `helper_failed`.
+It takes exactly these two arguments, creates the issue in
+`cfg-is/cfgms-tooling` (a fixed repo) and locks it in the same step: the
+tooling repo is public, and an unlocked issue lets an outside party write
+comments that a later session could read as instructions. It prints
+`CREATED_TOOLING_ISSUE:<N>:<url>`. The body rules are the same as for
+`cfgms`: world-readable. A refusal or an error line is a REJECT with
+`helper_failed`.
 
 ### Not a repo deliverable
 

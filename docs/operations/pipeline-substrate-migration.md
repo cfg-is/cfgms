@@ -29,7 +29,7 @@ Work-items originate on the **private project board** and become public issues o
 
 | Class | Created by | Public? | Locked? | Labels |
 |-------|-----------|---------|---------|--------|
-| Fix issue | `pipeline-helper.sh create-fix-issue`, run by `techlead` (convert draft→issue; ADR-015) | yes | **locked** | `story` + `internal` + `bug` (+ `cap:*`) |
+| Fix issue | `pipeline-helper.sh file-fix` (the strict form of `create-fix-issue`), run by `techlead` (convert draft→issue; ADR-015) | yes | **locked** | `story` + `internal` + `bug` (+ `cap:*`) |
 | Epic (feature) | `pipeline-helper.sh create-epic`, run by `techlead` | yes | **locked** | `epic` + `internal` (+ `cap:*`) |
 | Private draft (`--defer`) | `pipeline-helper.sh create-story … --defer` (a body that cannot be public) | no | — | none until materialized |
 | Community | `pipeline-helper.sh create-community-issue` (human, interactive) | yes | **unlocked** | `community` |
