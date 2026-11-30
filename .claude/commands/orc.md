@@ -926,7 +926,12 @@ be public, and keeps every other item private.
 - an item at `Blocked`: `Blocked` is a founder hold. Waiting on a dependency
   is not `Blocked`: the owner start gate (step 6) holds a `Ready` issue;
 - any other item with no issue, at `Draft` or at `Ready`. Before the owner
-  model, a private draft (`--defer`) meant "this body may not be public".
+  model, a private draft (`--defer`) meant "this body may not be public",
+  and it still does (ADR-015): the security-review session, or an
+  interactive session on the founder's direction, files one; `techlead`
+  never does. No owner builds an issueless draft today: it is built when the
+  founder releases it or in an interactive session. This is a known gap,
+  tracked as a tooling issue.
   List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record

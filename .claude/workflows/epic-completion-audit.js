@@ -310,14 +310,19 @@ Unlinked drafts to account for: ${(scope.unlinkedDrafts || []).join(' | ') || 'n
 ${note ? `\n>>> FOUNDER ARCHITECTURAL DECISION for this epic — write TO THIS, not your own reading of the code:\n${note}\n` : ''}
 Rules:
 1. If a gap is already covered by an OPEN sub-issue above, write no body for it. Post the precise audit finding (file:line evidence + what's still missing) to that issue: \`./.claude/tooling/scripts/pipeline-helper.sh comment <issue> <body-file>\`, and record it in "annotated".
-2. For each UNCOVERED gap, write one fix body to a new file in a private directory (\`mktemp -d\`). A defect found after an epic's scope was set has NO epic parent: use the sections of docs/development/story-template.md without "## Parent Epic" (## Goal naming epic #${epic.number}, ## Dependencies, ## Out of Scope, ## Files In Scope, ## Docs In Scope, ## Acceptance Criteria with [REQUIRED TEST] where the audit named a missing test). Record each in "bodies" with its file path and a title "<scope>: <what is true when done>".
+2. For each UNCOVERED gap, write one fix body with the Write tool to \`.claude/scratch/techlead/remediation-${epic.number}-<n>.md\` (repo-relative; the name uses only letters, digits, dots, dashes and underscores). A defect found after an epic's scope was set has NO epic parent: use the sections of docs/development/story-template.md without "## Parent Epic" (## Goal naming epic #${epic.number}, ## Dependencies, ## Out of Scope, ## Files In Scope, ## Docs In Scope, ## Acceptance Criteria with [REQUIRED TEST] where the audit named a missing test). Record each in "bodies" with its file path and a title "<scope>: <what is true when done>".
 3. Never decompose the epic into stories.
 4. If a gap needs a founder decision you do not have (and no founder note above covers it), DO NOT guess — set "blocked" with the specific question and skip that gap.
 
 Return the bodies and the annotated sub-issues.`
 }
 
-const tlPrompt = (body) => `fix ${body.bodyFile} --title "${String(body.title).replace(/"/g, "'")}"
+// A body file path goes into techlead's prompt: accept only a file directly
+// under the repo-relative scratch folder (letters, digits, . _ -), ending in
+// .md, with no "--" (no option text).
+const SAFE_BODY_FILE = /^\.claude\/scratch\/techlead\/[A-Za-z0-9._-]+\.md$/
+const safeBodyFile = (f) => typeof f === 'string' && SAFE_BODY_FILE.test(f) && !f.includes('--')
+const tlPrompt = (body) => `fix "${body.bodyFile}" --title "${String(body.title).replace(/"/g, "'")}"
 
 Return {line: <your final TECHLEAD_ line verbatim>, issue: <the issue number on PASS>, ready: <true iff the issue is at Ready>, reason: <on REJECT, what must change>}.`
 
@@ -371,16 +376,21 @@ const results = await pipeline(
       const bodies = (author && author.bodies) || []
       annotated = (author && author.annotated) || []
       remediationBlocked = (author && author.blocked) || ''
-      if (bodies.length) {
+      const badBodies = bodies.filter(b => !safeBodyFile(b && b.bodyFile))
+      if (badBodies.length) {
+        rejected.push(...badBodies.map(b => `skipped: unsafe body file path ${JSON.stringify(b && b.bodyFile)}`))
+      }
+      const goodBodies = bodies.filter(b => safeBodyFile(b && b.bodyFile))
+      if (goodBodies.length) {
         // One techlead at a time: two parallel runs can create the same issue.
         const votes = []
-        for (let i = 0; i < bodies.length; i++) {
-          const v = await agent(tlPrompt(bodies[i]), { label: `techlead:#${epic.number}:${i + 1}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'techlead' })
+        for (let i = 0; i < goodBodies.length; i++) {
+          const v = await agent(tlPrompt(goodBodies[i]), { label: `techlead:#${epic.number}:${i + 1}`, phase: 'Validate', schema: TL_SCHEMA, agentType: 'techlead' })
           if (v) votes.push(v)
         }
         created = votes.filter(v => v.ready && v.issue).map(v => ({ number: v.issue, line: v.line }))
         readied = created.map(c => c.number)
-        rejected = votes.filter(v => !v.ready).map(v => v.line || v.reason || 'no result')
+        rejected.push(...votes.filter(v => !v.ready).map(v => v.line || v.reason || 'no result'))
       }
     }
 

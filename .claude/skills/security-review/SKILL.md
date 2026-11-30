@@ -347,8 +347,11 @@ security review session makes it a private project draft itself
 a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
 never hands a draft that has no issue and no `<!-- owner-followup -->` marker; it lists it once
 under `Needs a person` as a legacy private draft for Reeve or the founder. If `techlead` is ever
-handed such a body, it checks nothing, quotes nothing and rejects it as `private`. No owner builds
-it.
+handed such a body, it checks nothing, quotes nothing and rejects it as `private`. `techlead` itself
+never passes `--defer`; this session (or an interactive session on the founder's direction) files
+the private draft (ADR-015). No owner builds an issueless draft today: it is built when the founder
+releases it (`techlead` with `--release-private`) or in an interactive session. This is a known
+gap, tracked as a tooling issue.
 
 ## Adversarial review of security-fix PRs
 
