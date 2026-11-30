@@ -92,23 +92,31 @@ func dequeue(path string, w *lockWaiter) {
 	}
 }
 
+// noProgressTimer arms one no-progress timer for waitForHead. It is a variable
+// so that a test can fire the timer itself instead of waiting on the clock; a
+// test that replaces it must not run in parallel with other tests.
+var noProgressTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+	t := time.NewTimer(d)
+	return t.C, t.Stop
+}
+
 // waitForHead blocks until w is the head of its queue. It returns the caller's
 // ctx error if ctx ends first, and ErrLockNoProgress if the head did not change
 // for noProgress.
 func waitForHead(ctx context.Context, path string, w *lockWaiter, changed <-chan struct{}, noProgress time.Duration) error {
 	for {
-		timer := time.NewTimer(noProgress)
+		fired, stop := noProgressTimer(noProgress)
 		select {
 		case <-w.head:
-			timer.Stop()
+			stop()
 			return nil
 		case <-ctx.Done():
-			timer.Stop()
+			stop()
 			return ctx.Err()
 		case <-changed:
-			timer.Stop()
+			stop()
 			changed = currentChanged(path)
-		case <-timer.C:
+		case <-fired:
 			return ErrLockNoProgress
 		}
 	}
