@@ -873,8 +873,10 @@ a new run for an epic at `Blocked`.
 
 This command never creates an issue and never sets one to `Ready`. When the
 main session finds a defect or work that must be done (for example a gap that
-an epic audit found), it writes a draft body with the Write tool to a file in
-the session scratchpad and starts `techlead`:
+an epic audit found), it writes a draft body with the Write tool to
+`.claude/scratch/techlead/<slug>.md` in the host checkout (repo-relative; the
+filing helpers accept a body file only under `<repo>/.claude/scratch/` with a
+`.md` name) and starts `techlead`:
 
 ```
 Agent tool:

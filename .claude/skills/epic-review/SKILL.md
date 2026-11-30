@@ -171,7 +171,10 @@ gh issue comment <epic_num> --body-file "$work/epic-acfail-<N>.md"
 
 # Remediation body, in the fix format of docs/development/story-template.md
 # without "## Parent Epic". It names the epic in the Goal, not as a parent.
-cat > "$work/epic-remediation-<N>.md" <<'EOF'
+# It goes under .claude/scratch/techlead/ (repo-relative): the filing helpers
+# accept a body file only under <repo>/.claude/scratch/ with a .md name.
+mkdir -p .claude/scratch/techlead
+cat > ".claude/scratch/techlead/epic-remediation-<N>.md" <<'EOF'
 ## Goal
 <what is true when the gap in epic #<epic_num> is closed>
 

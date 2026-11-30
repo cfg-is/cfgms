@@ -310,8 +310,10 @@ For each body (the routine body, or one CVE bump):
    #3642), and a `// Issue #3628 bumped pinnedVersion 5.13.1 -> 5.23.1`
    file-header comment (story #3628/PR #3646). Both are prose; neither should
    ever fail AC2 again.
-3. Write the instantiated body to a file in a private directory
-   (`work=$(mktemp -d)`, then `$work/refresh-pins-<slug>.md`).
+3. Write the instantiated body with the Write tool to
+   `.claude/scratch/techlead/refresh-pins-<slug>.md` (repo-relative). The
+   filing helpers accept a body file only under `<repo>/.claude/scratch/`
+   with a `.md` name.
 4. Do not create the issue. Only `techlead` (`.claude/agents/techlead.md`) and
    Reeve create issues. List the body under `Bodies for techlead` in the
    report, with the kind `fix` and the title

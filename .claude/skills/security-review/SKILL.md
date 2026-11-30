@@ -338,8 +338,10 @@ Summarize for the user: coverage, headline findings, what looks real.
 
 **Nothing becomes an issue automatically.** Findings are triaged with the user first. When one is
 agreed as real work, write a world-readable fix body (say that a gap exists, where, and what is
-true when it is closed) and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind
-`fix`; only `techlead` and Reeve create issues.
+true when it is closed), write it with the Write tool to `.claude/scratch/techlead/<slug>.md`
+(repo-relative; the filing helpers accept a body file only under `<repo>/.claude/scratch/` with a
+`.md` name), and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind `fix`; only
+`techlead` and Reeve create issues.
 
 **The one exception:** a finding that cannot be described without exploit-grade detail. The
 security review session makes it a private project draft itself
