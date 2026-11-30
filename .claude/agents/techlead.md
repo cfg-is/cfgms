@@ -307,17 +307,23 @@ form the parser reads:
   context or as a pattern belongs in `## Implementation Notes`: here it
   makes a false overlap with an unrelated issue. Directories match nothing;
   list files.
-- **`## Protected Paths`** lists every protected path the work must change.
-  The owner run refuses a change to a protected path that this section does
-  not list, and the owner cannot widen the list. The protected set is
-  `PROTECTED_GLOBS` in `.claude/tooling/scripts/fsm/snapshot.py` (today:
-  `Makefile`, `scripts/complexity/**`, `.github/**`, `.claude/**`,
-  `.gitattributes`, `.gitignore`, `.gitmodules`, `go.mod`, `go.sum`,
-  `web/package*.json`, `CODEOWNERS`, `docs/CODEOWNERS`) plus the gate
-  scripts that the `Makefile` names. Read the file; do not trust this list.
-  For a fix, list each such path under `## Files In Scope` too. Leave the
-  section out when the work changes no protected path. A protected path the
-  work needs and the caller did not justify is a `question`.
+- **Protected paths.** The owner run refuses a change to a protected path
+  that the issue does not unlock, and the owner cannot widen the list. The
+  protected set is `PROTECTED_GLOBS` in
+  `.claude/tooling/scripts/fsm/snapshot.py` (today: `Makefile`,
+  `scripts/complexity/**`, `.github/**`, `.claude/**`, `.gitattributes`,
+  `.gitignore`, `.gitmodules`, `go.mod`, `go.sum`, `web/package*.json`,
+  `CODEOWNERS`, `docs/CODEOWNERS`) plus the gate scripts that the
+  `Makefile` names. Read the file; do not trust this list.
+  - `## Files In Scope` unlocks only the root dependency manifests:
+    `go.mod`, `go.sum`, `web/package.json`, `web/package-lock.json`
+    (`FILES_IN_SCOPE_UNLOCKS` in `snapshot.py`). A dependency bump lists
+    them there.
+  - Every other protected path needs a `## Protected Paths` section that
+    lists it. You add that section **only** when the founder or Reeve says
+    so in the hand-off. A protected path the work needs without that
+    instruction is a REJECT with `question`.
+  - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
 - **Parse it.** For a fix, run the dispatch parser over the final body and
@@ -425,9 +431,13 @@ no epic. Add `## Protected Paths` when needed.
 
    `file-fix` is the strict form of `create-fix-issue`: it takes the title,
    the body file and optional `--cap` tags, and refuses every other flag
-   (so no `--defer` and no `--skip-validation`). It always validates the
-   body with the dispatch parser, creates a project item, converts it to a
-   locked issue with the labels `internal`, `story` and `bug`, and prints
+   (so no `--defer` and no `--skip-validation`). Each `--cap` takes **one**
+   tag from `cms twin dex workflow directory web msp`: split a caller's
+   `--cap a,b` into `--cap a --cap b`. It refuses a body with a
+   `<!-- cap: -->` marker, a title that starts with `-`, and a body that
+   matches a known credential shape. It always validates the body with the
+   dispatch parser, creates a project item, converts it to a locked issue
+   with the labels `internal`, `story` and `bug`, and prints
    `CREATED_ISSUE:<ITEM_ID>:#<N>`.
 
 2. Set the item to `Ready`:
@@ -497,7 +507,14 @@ quote it: REJECT with `private:held for the founder`, write the record, and stop
   Read the live body right before the write. `edit-body` refuses when the
   issue changed since that read: read again, merge, write again once. Read
   the body back after the write and check that your change is in it.
-- **The item has no issue** (an owner's follow-up): create the issue from
+- **The item has no issue** (an owner's follow-up): the supervisor wrote
+  line 1, `<!-- owner-followup -->`, and may have put a line near the top
+  that starts `Protected paths asked for by the run were removed: …`.
+  Leave both lines out of the body you file: the marker is a routing mark,
+  not content. Never add a `## Protected Paths` section for a follow-up on
+  your own. When the note names paths, REJECT with
+  `question:protected paths asked for by the run: <paths>; the founder or Reeve decides`,
+  so that the request reaches the founder. Otherwise create the issue from
   your checked body with the fix or feature steps above, then remove the old
   draft so that it is not built twice:
   `./.claude/tooling/scripts/project-queue.sh delete-item <OLD_ITEM_ID>`.
