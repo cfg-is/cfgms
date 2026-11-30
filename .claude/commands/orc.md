@@ -1069,6 +1069,11 @@ so only a comment from a trusted author counts as the marker.
    A REJECT goes under `Needs a person` with its reason; it is not tried
    again until next week's check. When the sweep itself fails or is
    partial, post no marker: the attempt file holds the next try for a day.
+   An unattended sweep is partial by design: `refresh-pins` pre-approves
+   only read-only commands, and skips the scans that can run code (`npm`,
+   `govulncheck`, `trivy`, `docker`). Copy the skill's `Needs a person`
+   lines into this cycle's `Needs a person`; a person finishes the sweep
+   with `/refresh-pins` in an interactive session.
 8. Release the lease on every path:
    `./.claude/tooling/scripts/pipeline-helper.sh lease-release "pin-refresh-<latest_check>"`.
 
