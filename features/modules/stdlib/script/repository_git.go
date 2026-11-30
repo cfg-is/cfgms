@@ -3,9 +3,12 @@
 package script
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -340,31 +343,52 @@ func (r *GitScriptRepository) Rollback(id string, version string) error {
 
 // storeScript stores a script using ConfigStore
 func (r *GitScriptRepository) storeScript(ctx context.Context, script *VersionedScript) error {
-	// Serialize script to YAML
+	data, checksum, err := encodeScript(script)
+	if err != nil {
+		return err
+	}
+
+	versionEntry := r.scriptEntry(script, script.Metadata.Version.String(), data, checksum, script.Metadata.Tags)
+	if err := r.configStore.StoreConfig(ctx, versionEntry); err != nil {
+		return fmt.Errorf("failed to store script version: %w", err)
+	}
+
+	latestEntry := r.scriptEntry(script, "latest", data, checksum, append(script.Metadata.Tags, "latest"))
+	if err := r.configStore.StoreConfig(ctx, latestEntry); err != nil {
+		return fmt.Errorf("failed to update latest version: %w", err)
+	}
+
+	return nil
+}
+
+// encodeScript serializes a script to YAML and returns the data and its checksum.
+func encodeScript(script *VersionedScript) ([]byte, string, error) {
 	data, err := yaml.Marshal(script)
 	if err != nil {
-		return fmt.Errorf("failed to serialize script: %w", err)
+		return nil, "", fmt.Errorf("failed to serialize script: %w", err)
 	}
+	return data, fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
 
-	// Calculate checksum
-	checksum := fmt.Sprintf("%x", sha256.Sum256(data))
-
-	// Store versioned entry
-	versionKey := &cfgconfig.ConfigKey{
+func (r *GitScriptRepository) scriptKey(id, scope string) *cfgconfig.ConfigKey {
+	return &cfgconfig.ConfigKey{
 		TenantID:  r.tenantID,
 		Namespace: r.namespace,
-		Name:      script.Metadata.ID,
-		Scope:     script.Metadata.Version.String(),
+		Name:      id,
+		Scope:     scope,
 	}
+}
 
-	versionEntry := &cfgconfig.ConfigEntry{
-		Key:       versionKey,
+// scriptEntry builds the config entry for one scope (a version or "latest") of a script.
+func (r *GitScriptRepository) scriptEntry(script *VersionedScript, scope string, data []byte, checksum string, tags []string) *cfgconfig.ConfigEntry {
+	return &cfgconfig.ConfigEntry{
+		Key:       r.scriptKey(script.Metadata.ID, scope),
 		Data:      data,
 		Format:    cfgconfig.ConfigFormatYAML,
 		Checksum:  checksum,
 		CreatedAt: script.Metadata.CreatedAt,
 		UpdatedAt: script.Metadata.UpdatedAt,
-		Tags:      script.Metadata.Tags,
+		Tags:      tags,
 		Source:    "script-repository",
 		Metadata: map[string]interface{}{
 			"script_id":      script.Metadata.ID,
@@ -376,36 +400,231 @@ func (r *GitScriptRepository) storeScript(ctx context.Context, script *Versioned
 			"author":         script.Metadata.Author,
 		},
 	}
+}
 
-	if err := r.configStore.StoreConfig(ctx, versionEntry); err != nil {
-		return fmt.Errorf("failed to store script version: %w", err)
+// errLatestUnchanged aborts an AtomicUpdate of the latest pointer without writing.
+var errLatestUnchanged = errors.New("latest version is not older than the published version")
+
+// storeImmutableVersion stores vs as a version that is never rewritten. An
+// existing identical record (timestamps aside) is returned with created=false;
+// a differing one is ErrVersionExists. beforeStore runs only when the version is
+// new, before the first write; its error is returned unchanged. The latest
+// pointer only moves forward, and is repaired on an identical re-publish. A
+// store that cannot write atomically across a configured cluster is refused
+// before anything is read, so beforeStore never runs for a version that could
+// not be stored.
+func (r *GitScriptRepository) storeImmutableVersion(ctx context.Context, vs *VersionedScript, beforeStore func(*VersionedScript) error) (*VersionedScript, bool, error) {
+	if cfgconfig.ClusterConfigured() && !cfgconfig.ClusterAtomic(r.configStore) {
+		return nil, false, cfgconfig.ErrNotClusterAtomic
 	}
-
-	// Update "latest" pointer
-	latestKey := &cfgconfig.ConfigKey{
-		TenantID:  r.tenantID,
-		Namespace: r.namespace,
-		Name:      script.Metadata.ID,
-		Scope:     "latest",
+	if err := r.checkLatestOwner(ctx, vs.Metadata.ID); err != nil {
+		return nil, false, err
 	}
-
-	latestEntry := &cfgconfig.ConfigEntry{
-		Key:       latestKey,
-		Data:      data,
-		Format:    cfgconfig.ConfigFormatYAML,
-		Checksum:  checksum,
-		CreatedAt: script.Metadata.CreatedAt,
-		UpdatedAt: script.Metadata.UpdatedAt,
-		Tags:      append(script.Metadata.Tags, "latest"),
-		Source:    "script-repository",
-		Metadata:  versionEntry.Metadata,
+	key := r.scriptKey(vs.Metadata.ID, vs.Metadata.Version.String())
+	existing, err := r.readRawScript(ctx, key)
+	if err != nil {
+		return nil, false, err
 	}
+	if existing != nil {
+		return r.resolveExistingVersion(ctx, vs, existing)
+	}
+	if beforeStore != nil {
+		if err := beforeStore(vs); err != nil {
+			return nil, false, err
+		}
+	}
+	return r.createVersion(ctx, vs, key)
+}
 
-	if err := r.configStore.StoreConfig(ctx, latestEntry); err != nil {
+func (r *GitScriptRepository) createVersion(ctx context.Context, vs *VersionedScript, key *cfgconfig.ConfigKey) (*VersionedScript, bool, error) {
+	data, checksum, err := encodeScript(vs)
+	if err != nil {
+		return nil, false, err
+	}
+	err = cfgconfig.CreateIfAbsent(ctx, r.configStore, r.scriptEntry(vs, key.Scope, data, checksum, vs.Metadata.Tags))
+	if errors.Is(err, cfgconfig.ErrAlreadyExists) {
+		existing, rerr := r.readRawScript(ctx, key)
+		if rerr != nil {
+			return nil, false, rerr
+		}
+		if existing == nil {
+			return nil, false, fmt.Errorf("script version %s was removed during publish", key.Scope)
+		}
+		return r.resolveExistingVersion(ctx, vs, existing)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to store script version: %w", err)
+	}
+	stored, err := decodeStoredScript(data)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := r.advanceLatest(ctx, stored, data, checksum); err != nil {
+		return nil, false, err
+	}
+	return stored, true, nil
+}
+
+// storedScript is a raw version entry and its decoded record.
+type storedScript struct {
+	entry  *cfgconfig.ConfigEntry
+	script *VersionedScript
+}
+
+// readRawScript reads a version entry without the defaults Get applies. It
+// returns nil when the entry does not exist, and an error when the record is not
+// the one the key names: a store on a case-insensitive file system maps ids that
+// differ only by case onto one entry.
+func (r *GitScriptRepository) readRawScript(ctx context.Context, key *cfgconfig.ConfigKey) (*storedScript, error) {
+	entry, err := r.configStore.GetConfig(ctx, key)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read script version: %w", err)
+	}
+	script, err := decodeStoredScript(entry.Data)
+	if err != nil {
+		return nil, err
+	}
+	if script.Metadata.ID != key.Name || script.Metadata.Version.String() != key.Scope {
+		return nil, errors.New("stored script version does not match the id and version it is stored under")
+	}
+	return &storedScript{entry: entry, script: script}, nil
+}
+
+// errLatestOwnedByOtherID refuses an id whose latest entry holds a record for a
+// different id, which a case-insensitive store produces for ids that differ only
+// by case.
+var errLatestOwnedByOtherID = fmt.Errorf("%w: id collides with a stored script whose id differs only by case", ErrInvalidScript)
+
+// checkLatestOwner refuses id when its latest entry decodes to a record for
+// another id. An unreadable latest entry is not a collision: advanceLatest
+// rebuilds it from the version entries.
+func (r *GitScriptRepository) checkLatestOwner(ctx context.Context, id string) error {
+	entry, err := r.configStore.GetConfig(ctx, r.scriptKey(id, "latest"))
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read latest version: %w", err)
+	}
+	held, err := decodeStoredScript(entry.Data)
+	if err == nil && held.Metadata.ID != id {
+		return errLatestOwnedByOtherID
+	}
+	return nil
+}
+
+func decodeStoredScript(data []byte) (*VersionedScript, error) {
+	var script VersionedScript
+	if err := yaml.Unmarshal(data, &script); err != nil {
+		return nil, fmt.Errorf("failed to parse script: %w", err)
+	}
+	if script.Metadata == nil || script.Metadata.Version == nil {
+		return nil, fmt.Errorf("failed to parse script: metadata or version missing")
+	}
+	return &script, nil
+}
+
+func (r *GitScriptRepository) resolveExistingVersion(ctx context.Context, vs *VersionedScript, existing *storedScript) (*VersionedScript, bool, error) {
+	same, err := sameScriptRecord(vs, existing.script)
+	if err != nil {
+		return nil, false, err
+	}
+	if !same {
+		return nil, false, fmt.Errorf("%w: %s differs from the stored version", ErrVersionExists, vs.Metadata.Version.String())
+	}
+	if err := r.advanceLatest(ctx, existing.script, existing.entry.Data, existing.entry.Checksum); err != nil {
+		return nil, false, err
+	}
+	return existing.script, false, nil
+}
+
+// sameScriptRecord compares two records on their canonical YAML form with
+// timestamps cleared, so values that differ only by decoded Go type (a JSON
+// float64 against a YAML int) compare equal.
+func sameScriptRecord(a, b *VersionedScript) (bool, error) {
+	ca, err := canonicalScriptYAML(a)
+	if err != nil {
+		return false, err
+	}
+	cb, err := canonicalScriptYAML(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ca, cb), nil
+}
+
+func canonicalScriptYAML(vs *VersionedScript) ([]byte, error) {
+	data, _, err := encodeScript(vs)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := decodeStoredScript(data)
+	if err != nil {
+		return nil, err
+	}
+	decoded.Metadata.CreatedAt = time.Time{}
+	decoded.Metadata.UpdatedAt = time.Time{}
+	out, _, err := encodeScript(decoded)
+	return out, err
+}
+
+func (r *GitScriptRepository) latestEntry(script *VersionedScript, data []byte, checksum string) *cfgconfig.ConfigEntry {
+	tags := append(slices.Clone(script.Metadata.Tags), "latest")
+	return r.scriptEntry(script, "latest", data, checksum, tags)
+}
+
+// advanceLatest points latest at script only when latest is absent or holds a
+// lower version. The version entries are the source of truth: an unreadable
+// latest entry is rebuilt from the highest stored version. A readable latest
+// entry for another id is an error and is left in place.
+func (r *GitScriptRepository) advanceLatest(ctx context.Context, script *VersionedScript, data []byte, checksum string) error {
+	next := r.latestEntry(script, data, checksum)
+	err := cfgconfig.AtomicUpdate(ctx, r.configStore, next.Key, func(current *cfgconfig.ConfigEntry) (*cfgconfig.ConfigEntry, error) {
+		if current == nil {
+			return next, nil
+		}
+		held, err := decodeStoredScript(current.Data)
+		if err != nil {
+			return r.rebuiltLatest(ctx, script.Metadata.ID)
+		}
+		if held.Metadata.ID != script.Metadata.ID {
+			return nil, errLatestOwnedByOtherID
+		}
+		if script.Metadata.Version.Compare(held.Metadata.Version) <= 0 {
+			return nil, errLatestUnchanged
+		}
+		return next, nil
+	})
+	if errors.Is(err, errLatestUnchanged) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("failed to update latest version: %w", err)
 	}
-
 	return nil
+}
+
+// rebuiltLatest returns the latest entry derived from the highest stored version
+// of id.
+func (r *GitScriptRepository) rebuiltLatest(ctx context.Context, id string) (*cfgconfig.ConfigEntry, error) {
+	versions, err := r.ListVersions(id)
+	if err != nil {
+		return nil, err
+	}
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("script %s has no stored version to rebuild latest from", id)
+	}
+	top, err := r.readRawScript(ctx, r.scriptKey(id, versions[0].String()))
+	if err != nil {
+		return nil, err
+	}
+	if top == nil {
+		return nil, fmt.Errorf("script version %s was removed while rebuilding latest", versions[0].String())
+	}
+	return r.latestEntry(top.script, top.entry.Data, top.entry.Checksum), nil
 }
 
 // calculateHash calculates SHA256 hash of script content
