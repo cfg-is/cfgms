@@ -17,8 +17,7 @@ allowed-tools:
   - "Glob"
   - "WebFetch"
   - "Bash(./.claude/tooling/refresh-pins/discover-pins.py)"
-  - "Bash(go list -m -u -f '{{.Path}} {{.Version}}{{if .Update}} -> {{.Update.Version}}{{end}}' all)"
-  - "Bash(go list -m -f '{{if .Indirect}}indirect{{else}}direct{{end}}' *)"
+  - "Bash(go list -m -u -f '{{.Path}} {{.Version}} {{if .Indirect}}indirect{{else}}direct{{end}}{{if .Update}} -> {{.Update.Version}}{{end}}' all)"
   - "Bash(gh release view --repo *)"
   - "Bash(gh release list --repo *)"
   - "Bash(gh issue view --repo cfg-is/cfgms *)"
@@ -106,8 +105,9 @@ For each affected module:
    advisory; the GitHub advisory page for the module (WebFetch
    `https://github.com/advisories?query=ecosystem%3Ago+<module>`) or its OSV
    page names the patched version.
-2. Check whether the module is a direct or indirect requirement
-   (`go list -m -f '{{if .Indirect}}indirect{{else}}direct{{end}}' <module>`).
+2. Check whether the module is a direct or indirect requirement: the third
+   field of its line in the Phase 2a `go list -m -u` output says `direct` or
+   `indirect`.
    An indirect dependency usually moves by bumping its parent instead.
 3. **Skip the cooldown gate.** A CVE against a merged dependency is already
    shipping; the 3-day soak protects against regressions in fresh releases, not
@@ -127,11 +127,12 @@ query per pin — `gomod`, `npm` and `docker` are researched in bulk, and only
 
 One command per ecosystem, not one per package:
 
-Go: current + available update for every module, direct and indirect (read
-the lines that contain ` -> `):
+Go: current version, `direct` or `indirect`, and available update for every
+module (read the lines that contain ` -> `; the third field is `direct` or
+`indirect`; the first line, the main module itself, has no version):
 
 ```bash
-go list -m -u -f '{{.Path}} {{.Version}}{{if .Update}} -> {{.Update.Version}}{{end}}' all
+go list -m -u -f '{{.Path}} {{.Version}} {{if .Indirect}}indirect{{else}}direct{{end}}{{if .Update}} -> {{.Update.Version}}{{end}}' all
 ```
 
 npm (not pre-approved; a person runs it, from `web/`): ALWAYS `npm ci` first,

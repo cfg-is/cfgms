@@ -376,11 +376,14 @@ const results = await pipeline(
       const bodies = (author && author.bodies) || []
       annotated = (author && author.annotated) || []
       remediationBlocked = (author && author.blocked) || ''
-      const badBodies = bodies.filter(b => !safeBodyFile(b && b.bodyFile))
+      // A title also goes into techlead's prompt: refuse one that holds "--" (option text).
+      const safeTitle = (t) => typeof t === 'string' && t.length > 0 && !t.includes('--')
+      const isSafe = (b) => b && safeBodyFile(b.bodyFile) && safeTitle(b.title)
+      const badBodies = bodies.filter(b => !isSafe(b))
       if (badBodies.length) {
-        rejected.push(...badBodies.map(b => `skipped: unsafe body file path ${JSON.stringify(b && b.bodyFile)}`))
+        rejected.push(...badBodies.map(b => `skipped: unsafe body file path or title ${JSON.stringify({ bodyFile: b && b.bodyFile, title: b && b.title })}`))
       }
-      const goodBodies = bodies.filter(b => safeBodyFile(b && b.bodyFile))
+      const goodBodies = bodies.filter(isSafe)
       if (goodBodies.length) {
         // One techlead at a time: two parallel runs can create the same issue.
         const votes = []
