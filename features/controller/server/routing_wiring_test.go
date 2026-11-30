@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/controlplane/internaldelivery"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
 	teststorage "github.com/cfgis/cfgms/pkg/testing/storage"
@@ -86,6 +87,17 @@ func TestClusterPeerNodeIDs_IncludesLocalNode(t *testing.T) {
 	ids := clusterPeerNodeIDs(manager)()
 
 	assert.Contains(t, ids, "node-a-0001", "the local node must be an authorized delivery caller")
+}
+
+// TestHAClusterNodeResolver_ListsLocalNodeAsPeer proves the production resolver
+// is the PeerLister the event relay needs and lists the local node.
+func TestHAClusterNodeResolver_ListsLocalNodeAsPeer(t *testing.T) {
+	manager := newTestHAManager(t, "node-a-0001", "10.0.0.5:7000")
+	resolver, err := newHAClusterNodeResolver(manager, "0.0.0.0:9443", logging.NewNoopLogger())
+	require.NoError(t, err)
+
+	var lister internaldelivery.PeerLister = resolver
+	assert.Equal(t, map[string]string{"node-a-0001": "10.0.0.5:9443"}, lister.PeerDeliveryAddrs())
 }
 
 // TestClusterPeerNodeIDs_NilManagerDeniesEveryone is the fail-closed half: with

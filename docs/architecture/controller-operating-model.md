@@ -1573,7 +1573,7 @@ of which node that is:
   than the staleness window is not trusted and is treated as absent.
 - **Internal controller-to-controller delivery RPC**
   (`pkg/controlplane/internaldelivery`, `cfgms.clusterdelivery.DeliveryService`) —
-  the one inter-node RPC this deployment shape has. mTLS-secured on a
+  the one inter-node RPC service this deployment shape has. mTLS-secured on a
   dedicated internal listener (`InternalDeliveryListenAddr`), sharing the same
   mTLS trust material as the internal admin listener but its own port —
   gRPC needs to own its listener's connections directly, so it cannot share
@@ -1581,7 +1581,14 @@ of which node that is:
   deliver locally; B returns a normal `DeliverCommandResponse` with
   `not_connected = true` if the steward is not connected there at that instant —
   never a gRPC error — since "not here right now" is an expected outcome the
-  caller falls back on, not a failure.
+  caller falls back on, not a failure. The same service carries
+  `ReportCommandEvent`: a node that receives a steward's command-completed or
+  command-failed event for a command it did not deliver (the steward reconnected
+  to it after another node delivered the command) reports the event to its
+  peers, so the node that delivered the command records the completion in the
+  [command signals](../operations/service-level-signals.md#limits). The call
+  feeds only that recording; it delivers nothing and is not passed on by the
+  node that receives it.
 
 `pkg/controlplane/internaldelivery.ClusterAwareSender` wraps the node-local
 `ControlPlaneProvider` (the grpc/memory `SendCommand`/`FanOutCommand`

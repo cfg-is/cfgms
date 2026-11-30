@@ -15,6 +15,7 @@ package internaldelivery
 import (
 	"context"
 	"errors"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,6 +23,7 @@ import (
 	deliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcconvert "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
+	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -126,4 +128,76 @@ func (s *Server) DeliverCommand(ctx context.Context, req *deliverypb.DeliverComm
 	}
 
 	return &deliverypb.DeliverCommandResponse{Delivered: true}, nil
+}
+
+// maxCommandEventIDLen bounds the identifiers a peer may report so a forged
+// event cannot make this node hold or log arbitrarily large values.
+const maxCommandEventIDLen = 256
+
+// maxCommandEventsPerReport bounds one ReportCommandEvents request so a forged
+// request cannot make this node run unbounded tracking work.
+const maxCommandEventsPerReport = 512
+
+// CommandEventReceiver is an optional capability of the node-local provider a
+// Server delivers through: it lets the node's command tracking take a terminal
+// event a steward reported to a peer node.
+type CommandEventReceiver interface {
+	// ReceiveCommandEvent takes a terminal command event a steward reported to a peer node and reports whether
+	// this node was tracking the command.
+	ReceiveCommandEvent(ctx context.Context, event *types.Event) bool
+}
+
+// ReportCommandEvents implements deliverypb.DeliveryServiceServer.ReportCommandEvents.
+// It only feeds this node's command tracking; it never delivers a command,
+// reads the registry, or relays the events onward.
+func (s *Server) ReportCommandEvents(ctx context.Context, req *deliverypb.ReportCommandEventsRequest) (*deliverypb.ReportCommandEventsResponse, error) {
+	// Checked here as well as by the listener's interceptor so the RPC stays
+	// closed to non-peers however the server is mounted; a nil authorizer
+	// denies rather than allows.
+	if s.authorizer == nil || s.authorizer.Authorize(ctx) != nil {
+		return nil, status.Error(codes.PermissionDenied, "permission denied")
+	}
+	events, ok := commandEventsFromProto(req.GetEvents())
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "between 1 and %d events with steward_id, command_id and a terminal event_type are required", maxCommandEventsPerReport)
+	}
+	resolved := make([]bool, len(events))
+	if receiver, ok := s.controlPlane.(CommandEventReceiver); ok {
+		for i, event := range events {
+			resolved[i] = receiver.ReceiveCommandEvent(ctx, event)
+		}
+	}
+	return &deliverypb.ReportCommandEventsResponse{Resolved: resolved}, nil
+}
+
+// commandEventsFromProto converts the whole report, or reports false when any part of it is invalid.
+func commandEventsFromProto(reports []*deliverypb.CommandEventReport) ([]*types.Event, bool) {
+	if len(reports) == 0 || len(reports) > maxCommandEventsPerReport {
+		return nil, false
+	}
+	now := time.Now()
+	events := make([]*types.Event, len(reports))
+	for i, r := range reports {
+		eventType, ok := commandEventTypeFromProto(r.GetEventType())
+		if !ok || !validCommandEventID(r.GetStewardId()) || !validCommandEventID(r.GetCommandId()) {
+			return nil, false
+		}
+		events[i] = &types.Event{Type: eventType, StewardID: r.GetStewardId(), CommandID: r.GetCommandId(), Timestamp: now}
+	}
+	return events, true
+}
+
+func validCommandEventID(id string) bool {
+	return id != "" && len(id) <= maxCommandEventIDLen
+}
+
+func commandEventTypeFromProto(t deliverypb.CommandEventType) (types.EventType, bool) {
+	switch t {
+	case deliverypb.CommandEventType_COMMAND_EVENT_TYPE_COMPLETED:
+		return types.EventCommandCompleted, true
+	case deliverypb.CommandEventType_COMMAND_EVENT_TYPE_FAILED:
+		return types.EventCommandFailed, true
+	default:
+		return "", false
+	}
 }

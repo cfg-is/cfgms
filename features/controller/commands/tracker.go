@@ -43,6 +43,7 @@ type Tracker struct {
 	signals    *Signals
 	entries    map[trackKey]*trackEntry
 	perSteward map[string]int
+	relay      func(event *controlplaneTypes.Event)
 }
 
 type trackKey struct {
@@ -51,10 +52,13 @@ type trackKey struct {
 }
 
 type trackEntry struct {
-	cmdType   controlplaneTypes.CommandType
-	start     time.Time
-	timer     *time.Timer
-	delivered bool
+	cmdType controlplaneTypes.CommandType
+	start   time.Time
+	timer   *time.Timer
+	// outstanding counts hand-offs of this command ID that are under way or
+	// delivered and not refused. It is raised before the inner send so a refusal
+	// handled before that send returns is matched by a count.
+	outstanding int
 }
 
 // NewTracker returns a tracker with no signals set.
@@ -87,9 +91,25 @@ func (t *Tracker) SetSignals(s *Signals) {
 	t.signals = s
 }
 
+// SetRelay sets the function that receives a terminal steward event for a
+// command this tracker does not track. Nil means none.
+func (t *Tracker) SetRelay(relay func(event *controlplaneTypes.Event)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.relay = relay
+}
+
 // Local decorates the node-local provider, the one holding steward streams: it
-// tracks each command it delivers and records the "sent" outcome.
+// tracks each command it delivers and records the "sent" outcome. When cp can
+// deliver steward responses it also subscribes the tracker to them, so a
+// command the steward refuses is recorded as failed.
 func (t *Tracker) Local(cp controlplaneInterfaces.ControlPlaneProvider) controlplaneInterfaces.ControlPlaneProvider {
+	if sub, ok := cp.(controlplaneInterfaces.ResponseSubscriber); ok {
+		if err := sub.SubscribeResponses(context.Background(), t.HandleResponse); err != nil {
+			t.logger.Debug("Command tracker not subscribed to steward responses",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
 	return &localProvider{ControlPlaneProvider: cp, tracker: t}
 }
 
@@ -105,16 +125,29 @@ func (t *Tracker) Track(cp controlplaneInterfaces.ControlPlaneProvider) controlp
 }
 
 // HandleEvent resolves a tracked command on its terminal steward event and
-// records its completion latency once. It always returns nil.
+// records its completion latency once. A terminal event for a command this
+// tracker does not track goes to the relay function. It always returns nil.
 func (t *Tracker) HandleEvent(_ context.Context, event *controlplaneTypes.Event) error {
-	if event == nil || event.CommandID == "" {
+	if !isTrackableTerminal(event) {
 		return nil
 	}
-	outcome := terminalOutcome(event.Type)
-	if outcome == "" {
+	if !t.resolve(event) {
+		t.relayEvent(event)
+	}
+	return nil
+}
+
+// HandleResponse records a command the steward refused on its receive path as
+// failed. It always returns nil.
+func (t *Tracker) HandleResponse(_ context.Context, resp *controlplaneTypes.Response) error {
+	if resp == nil || resp.Success || resp.CommandID == "" || resp.StewardID == "" {
 		return nil
 	}
-	t.finish(trackKey{stewardID: event.StewardID, commandID: event.CommandID}, nil, outcome)
+	reason := resp.RejectionReason()
+	if !knownRejectionReason(reason) {
+		return nil
+	}
+	t.refused(trackKey{stewardID: resp.StewardID, commandID: resp.CommandID}, reason)
 	return nil
 }
 
@@ -135,6 +168,58 @@ func (t *Tracker) Stop() {
 	}
 	t.entries = make(map[trackKey]*trackEntry)
 	t.perSteward = make(map[string]int)
+}
+
+func knownRejectionReason(reason string) bool {
+	switch reason {
+	case controlplaneTypes.RejectionTermFenced,
+		controlplaneTypes.RejectionUnauthenticated,
+		controlplaneTypes.RejectionWrongSteward,
+		controlplaneTypes.RejectionStaleTimestamp,
+		controlplaneTypes.RejectionDuplicateID,
+		controlplaneTypes.RejectionParamsTooLarge,
+		controlplaneTypes.RejectionInvalidCommand:
+		return true
+	}
+	return false
+}
+
+func isTrackableTerminal(event *controlplaneTypes.Event) bool {
+	return event != nil && event.StewardID != "" && event.CommandID != "" && terminalOutcome(event.Type) != ""
+}
+
+func (t *Tracker) resolve(event *controlplaneTypes.Event) bool {
+	key := trackKey{stewardID: event.StewardID, commandID: event.CommandID}
+	return t.finish(key, nil, terminalOutcome(event.Type))
+}
+
+// relayEvent runs outside the tracker's lock: the relay may block on the network.
+func (t *Tracker) relayEvent(event *controlplaneTypes.Event) {
+	t.mu.Lock()
+	relay := t.relay
+	t.mu.Unlock()
+	if relay != nil {
+		relay(event)
+	}
+}
+
+// refused accounts for a steward's refusal of one delivery of key's command.
+// term_fenced leaves the entry: the controller re-sends a fenced command under
+// the same ID. Any other reason ends the entry unless an earlier delivery of the
+// same ID is still running on the steward.
+func (t *Tracker) refused(key trackKey, reason string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[key]
+	if !ok {
+		return
+	}
+	e.outstanding--
+	if reason == controlplaneTypes.RejectionTermFenced || e.outstanding > 0 {
+		return
+	}
+	t.remove(key, e)
+	t.signals.recordCompletion(e.cmdType, OutcomeFailed, e.start)
 }
 
 func terminalOutcome(eventType controlplaneTypes.EventType) string {
@@ -171,35 +256,51 @@ func (t *Tracker) windowFor(ctx context.Context) time.Duration {
 	return t.window
 }
 
-// begin creates an entry for key unless one exists or the steward already has
-// the most entries allowed. A re-send under the same ID keeps the first entry,
-// its start time and its timer.
-func (t *Tracker) begin(ctx context.Context, key trackKey, cmdType controlplaneTypes.CommandType) bool {
+// handoff is one counted hand-off of a command to a steward. The zero value
+// is a hand-off the tracker does not count.
+type handoff struct {
+	entry   *trackEntry
+	created bool
+}
+
+// begin counts one hand-off of key's command before it is sent. A re-send under
+// the same ID keeps the first entry, its start time and its timer, and joins it
+// even when the steward is at its cap.
+func (t *Tracker) begin(ctx context.Context, key trackKey, cmdType controlplaneTypes.CommandType) handoff {
 	if key.stewardID == "" || key.commandID == "" {
-		return false
+		return handoff{}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, exists := t.entries[key]; exists || t.perSteward[key.stewardID] >= t.maxPer {
-		return false
+	if e, exists := t.entries[key]; exists {
+		e.outstanding++
+		return handoff{entry: e}
 	}
-	e := &trackEntry{cmdType: cmdType, start: time.Now()}
+	if t.perSteward[key.stewardID] >= t.maxPer {
+		return handoff{}
+	}
+	e := &trackEntry{cmdType: cmdType, start: time.Now(), outstanding: 1}
 	e.timer = time.AfterFunc(t.windowFor(ctx), func() { t.timerFired(key, e) })
 	t.entries[key] = e
 	t.perSteward[key.stewardID]++
-	return true
+	return handoff{entry: e, created: true}
 }
 
-// abandon drops the entry a failed send created, unless another send of the
-// same command has delivered it meanwhile.
-func (t *Tracker) abandon(key trackKey, created bool) {
-	if !created {
+// abandon takes back a hand-off whose send failed. The entry goes only when
+// that hand-off created it and no other is counted. An entry that replaced it
+// under the same key belongs to a later command and is left alone.
+func (t *Tracker) abandon(key trackKey, h handoff) {
+	if h.entry == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if e, ok := t.entries[key]; ok && !e.delivered {
-		t.remove(key, e)
+	if t.entries[key] != h.entry {
+		return
+	}
+	h.entry.outstanding--
+	if h.created && h.entry.outstanding <= 0 {
+		t.remove(key, h.entry)
 	}
 }
 
@@ -214,12 +315,9 @@ func (t *Tracker) remove(key trackKey, e *trackEntry) {
 	}
 }
 
-func (t *Tracker) delivered(key trackKey, cmdType controlplaneTypes.CommandType) {
+func (t *Tracker) delivered(cmdType controlplaneTypes.CommandType) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if e, ok := t.entries[key]; ok {
-		e.delivered = true
-	}
 	t.signals.recordSend(cmdType, OutcomeSent)
 }
 
@@ -278,12 +376,12 @@ func (l *localProvider) SendCommand(ctx context.Context, cmd *controlplaneTypes.
 		return l.ControlPlaneProvider.SendCommand(ctx, cmd)
 	}
 	key := trackKey{stewardID: cmd.Command.StewardID, commandID: cmd.Command.ID}
-	created := l.tracker.begin(ctx, key, cmd.Command.Type)
+	h := l.tracker.begin(ctx, key, cmd.Command.Type)
 	if err := l.ControlPlaneProvider.SendCommand(ctx, cmd); err != nil {
-		l.tracker.abandon(key, created)
+		l.tracker.abandon(key, h)
 		return err
 	}
-	l.tracker.delivered(key, cmd.Command.Type)
+	l.tracker.delivered(cmd.Command.Type)
 	return nil
 }
 
@@ -291,30 +389,45 @@ func (l *localProvider) FanOutCommand(ctx context.Context, cmd *controlplaneType
 	if cmd == nil {
 		return l.ControlPlaneProvider.FanOutCommand(ctx, cmd, stewardIDs)
 	}
-	created := make(map[string]bool, len(stewardIDs))
-	for _, id := range stewardIDs {
-		if l.tracker.begin(ctx, trackKey{stewardID: id, commandID: cmd.Command.ID}, cmd.Command.Type) {
-			created[id] = true
-		}
+	begun := make([]handoff, len(stewardIDs))
+	for i, id := range stewardIDs {
+		begun[i] = l.tracker.begin(ctx, trackKey{stewardID: id, commandID: cmd.Command.ID}, cmd.Command.Type)
 	}
 	result, err := l.ControlPlaneProvider.FanOutCommand(ctx, cmd, stewardIDs)
 	if err != nil || result == nil {
-		for id := range created {
-			l.tracker.abandon(trackKey{stewardID: id, commandID: cmd.Command.ID}, true)
-		}
+		l.abandonUnreached(cmd.Command.ID, stewardIDs, begun, nil)
 		return result, err
 	}
-	l.settleFanOut(cmd.Command, result, created)
+	l.abandonUnreached(cmd.Command.ID, stewardIDs, begun, result)
+	for range result.Succeeded {
+		l.tracker.delivered(cmd.Command.Type)
+	}
 	return result, nil
 }
 
-func (l *localProvider) settleFanOut(cmd controlplaneTypes.Command, result *controlplaneTypes.FanOutResult, created map[string]bool) {
-	for id := range result.Failed {
-		l.tracker.abandon(trackKey{stewardID: id, commandID: cmd.ID}, created[id])
+// abandonUnreached takes back the hand-offs of the stewards a fan-out did not
+// reach; a nil result means it reached none. It goes last to first, so a steward
+// listed twice gives back the hand-off that created its entry last.
+func (l *localProvider) abandonUnreached(commandID string, stewardIDs []string, begun []handoff, result *controlplaneTypes.FanOutResult) {
+	for i := len(stewardIDs) - 1; i >= 0; i-- {
+		id := stewardIDs[i]
+		if result != nil {
+			if _, failed := result.Failed[id]; !failed {
+				continue
+			}
+		}
+		l.tracker.abandon(trackKey{stewardID: id, commandID: commandID}, begun[i])
 	}
-	for _, id := range result.Succeeded {
-		l.tracker.delivered(trackKey{stewardID: id, commandID: cmd.ID}, cmd.Type)
+}
+
+// ReceiveCommandEvent resolves a tracked command on a terminal steward event a
+// peer node relayed, and reports whether it resolved one. It never relays the
+// event further.
+func (l *localProvider) ReceiveCommandEvent(_ context.Context, event *controlplaneTypes.Event) bool {
+	if !isTrackableTerminal(event) {
+		return false
 	}
+	return l.tracker.resolve(event)
 }
 
 type originProvider struct {
