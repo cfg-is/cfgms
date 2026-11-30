@@ -121,6 +121,17 @@ func hasDetachedSignature(sig *ScriptSignature) bool {
 // derived from the presented key or certificate material. The caller-supplied
 // sig.Thumbprint is never trusted: it is an unauthenticated string in the same block.
 func verifyDetachedSignature(content []byte, sig *ScriptSignature, cfg ModuleSigningConfig) error {
+	if err := verifyDetachedSignatureCrypto(content, sig); err != nil {
+		return err
+	}
+
+	// Enforce trust mode policy using the signature's certificate thumbprint.
+	return applyTrustMode(cfg, derivedThumbprints(sig.PublicKey)...)
+}
+
+// verifyDetachedSignatureCrypto checks only that sig verifies over content
+// against sig.PublicKey. It makes no trust decision about the key.
+func verifyDetachedSignatureCrypto(content []byte, sig *ScriptSignature) error {
 	if sig == nil {
 		return fmt.Errorf("%w: signature is nil", modules.ErrInvalidInput)
 	}
@@ -147,9 +158,7 @@ func verifyDetachedSignature(content []byte, sig *ScriptSignature, cfg ModuleSig
 	if err := verifyCryptoSignature(content, sigBytes, sig.Algorithm, pub); err != nil {
 		return fmt.Errorf("cryptographic signature verification failed: %w", err)
 	}
-
-	// Enforce trust mode policy using the signature's certificate thumbprint.
-	return applyTrustMode(cfg, derivedThumbprints(sig.PublicKey)...)
+	return nil
 }
 
 // derivedThumbprints computes the hex SHA-256 and SHA-1 thumbprints of the DER bytes of

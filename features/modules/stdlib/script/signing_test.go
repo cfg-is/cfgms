@@ -868,3 +868,61 @@ func TestModuleVerifySignature_TrustedKeys_ForgedThumbprintString_Refused(t *tes
 		t.Fatalf("validateSignature must fail and not report validated, got validated=%v err=%v", validated, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// verifyDetachedSignatureCrypto — cryptographic check without a trust decision
+// ---------------------------------------------------------------------------
+
+func TestVerifyDetachedSignatureCrypto_ValidSignature_NoTrustConfig(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	ecKey := generateECDSAKey(t, elliptic.P256())
+	content := []byte("#!/bin/bash\necho hello")
+
+	sigs := []*ScriptSignature{
+		{Algorithm: "rsa-sha256", Signature: signRSASHA256(t, rsaKey, content), PublicKey: rsaPublicKeyPEM(rsaKey)},
+		{Algorithm: "ecdsa-sha256", Signature: signECDSASHA256(t, ecKey, content), PublicKey: ecdsaPublicKeyPEM(ecKey)},
+	}
+	for _, sig := range sigs {
+		if err := verifyDetachedSignatureCrypto(content, sig); err != nil {
+			t.Errorf("%s: expected valid signature to pass, got: %v", sig.Algorithm, err)
+		}
+	}
+}
+
+func TestVerifyDetachedSignatureCrypto_TamperedContent_Rejected(t *testing.T) {
+	key := generateRSAKey(t)
+	original := []byte("#!/bin/bash\necho hello")
+	sig := &ScriptSignature{
+		Algorithm: "rsa-sha256",
+		Signature: signRSASHA256(t, key, original),
+		PublicKey: rsaPublicKeyPEM(key),
+	}
+	if err := verifyDetachedSignatureCrypto([]byte("#!/bin/bash\nrm -rf /"), sig); err == nil {
+		t.Error("expected tampered content to fail verification, but it passed")
+	}
+	if err := verifyDetachedSignatureCrypto(original, nil); err == nil {
+		t.Error("expected nil signature to fail, but it passed")
+	}
+}
+
+func TestVerifyDetachedSignature_AppliesTrustModeAfterValidSignature(t *testing.T) {
+	key := generateRSAKey(t)
+	content := []byte("#!/bin/bash\necho hello")
+	sig := &ScriptSignature{
+		Algorithm: "rsa-sha256",
+		Signature: signRSASHA256(t, key, content),
+		PublicKey: rsaPublicKeyPEM(key),
+	}
+	cfg := ModuleSigningConfig{TrustMode: TrustModeTrustedKeys}
+
+	if err := verifyDetachedSignatureCrypto(content, sig); err != nil {
+		t.Fatalf("expected the cryptographic check to pass, got: %v", err)
+	}
+	err := verifyDetachedSignature(content, sig, cfg)
+	if err == nil {
+		t.Fatal("expected an untrusted key to be refused by trust mode, but it passed")
+	}
+	if !strings.Contains(err.Error(), "not in the trusted keys allowlist") {
+		t.Errorf("expected a trust-mode refusal, got: %v", err)
+	}
+}

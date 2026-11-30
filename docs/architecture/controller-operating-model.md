@@ -2284,7 +2284,7 @@ For the operator-facing CLI workflow (first connect, reconnect, session status, 
 
 Content (a library script or a workflow version) needs a per-action human tap to run unless it is pre-approved. An **automation grant** is the one machine principal that may run pre-approved content with no human present. Every route a grant can reach is listed in the [REST API guide](../api/rest-api.md#automation-grants-and-approvals).
 
-**Wiring status.** The grant store, the script-step approver that restricted workflow runs use and the tenant notify channel resolver are implemented in `features/controller/api` and `features/workflow` but are not installed by the controller composition root (`features/controller/server/server.go`). Until they are, grant routes answer `503`, a request that carries a grant credential is refused with `401`, and a script step or notify step of a grant-started workflow refuses to run. The approval store, library modes, approvals and workflow publication are installed.
+**Wiring status.** The controller composition root (`features/controller/server/server.go`) installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver that restricted workflow runs use. The tenant notify channel resolver is not installed, so a notify step of a grant-started workflow refuses to run.
 
 #### Principal type
 
