@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/internaldelivery"
@@ -74,9 +75,10 @@ func newHAClusterNodeResolver(haManager *ha.Manager, localDeliveryListenAddr str
 }
 
 // newInternalDeliveryServer builds the handler a peer node's forwarded command
-// resolves to on this node. It wraps the raw node-local controlPlane, never a
-// cluster-aware sender, and restores the operator-origin marker only from a
-// caller that passes the cluster-peer authorization (Issue #5665).
+// resolves to on this node. It wraps the node-local controlPlane (the tracked
+// one from trackCommandDelivery), never a cluster-aware sender, and restores
+// the operator-origin marker only from a caller that passes the cluster-peer
+// authorization (Issue #5665).
 func newInternalDeliveryServer(cfg *config.Config, reg registry.Registry, controlPlane controlplaneInterfaces.ControlPlaneProvider, haManager *ha.Manager, logger logging.Logger) *internaldelivery.Server {
 	deliveryServer := internaldelivery.NewServer(reg, controlPlane, logger)
 	deliveryServer.SetPeerAuthorizer(internaldelivery.NewPeerAuthorizer(clusterPeerNodeIDs(haManager), logger))
@@ -86,6 +88,18 @@ func newInternalDeliveryServer(cfg *config.Config, reg registry.Registry, contro
 		logger.Warn("internaldelivery: internal_delivery_listen_addr is not set in cluster mode; commands reach only stewards connected to this node")
 	}
 	return deliveryServer
+}
+
+// trackCommandDelivery returns the tracked node-local provider the delivery server and the cluster sender deliver through, the cluster sender newSender builds over it (nil outside cluster mode), and the provider the publisher and dispatcher send through.
+//
+// The order is the contract: "sent" and completion latency are recorded only
+// by the node that hands the command to the steward's stream, because the
+// steward's terminal event arrives only there, while "send_failed" is recorded
+// once on the node where the send started, after any forward to a peer failed.
+func trackCommandDelivery(tracker *commands.Tracker, controlPlane controlplaneInterfaces.ControlPlaneProvider, newSender func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender) (local controlplaneInterfaces.ControlPlaneProvider, sender *internaldelivery.ClusterAwareSender, dispatch controlplaneInterfaces.ControlPlaneProvider) {
+	local = tracker.Local(controlPlane)
+	sender = newSender(local)
+	return local, sender, tracker.Origin(selectDispatchControlPlane(local, sender))
 }
 
 // clusterPeerNodeIDs returns the function the API server hands to

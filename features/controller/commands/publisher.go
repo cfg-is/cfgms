@@ -80,9 +80,9 @@ type Publisher struct {
 	// Logger
 	logger logging.Logger
 
-	// signals records send outcomes and completion latency. Nil records
-	// nothing. Guarded by mu.
-	signals *Signals
+	// tracker records send outcomes and completion latency for every command
+	// sent through controlPlane.
+	tracker *Tracker
 
 	// Fence retry state (Issue #4866), guarded by mu.
 	fenceRetryDelay time.Duration
@@ -105,7 +105,9 @@ type pendingCommand struct {
 
 // Config holds command publisher configuration.
 type Config struct {
-	// ControlPlane is the control plane provider for command publishing (Story #363)
+	// ControlPlane is the control plane provider for command publishing (Story #363).
+	// A provider returned by a Tracker's Origin or Track is used as is and its
+	// tracker shared; any other provider is wrapped by a new tracker's Track.
 	ControlPlane controlplaneInterfaces.ControlPlaneProvider
 
 	// Signer signs each command before transmission (Story #919).
@@ -147,8 +149,16 @@ func New(cfg *Config) (*Publisher, error) {
 		delay = defaultFenceRetryDelay
 	}
 
+	controlPlane := cfg.ControlPlane
+	tracker, ok := trackerOf(controlPlane)
+	if !ok {
+		tracker = NewTracker(TrackerConfig{Logger: cfg.Logger})
+		controlPlane = tracker.Track(controlPlane)
+	}
+
 	return &Publisher{
-		controlPlane:    cfg.ControlPlane,
+		controlPlane:    controlPlane,
+		tracker:         tracker,
 		signer:          cfg.Signer,
 		signerChains:    cfg.SignerChains,
 		termSource:      cfg.TermSource,
@@ -167,8 +177,9 @@ func New(cfg *Config) (*Publisher, error) {
 	}, nil
 }
 
-// Command signal outcomes. Send outcomes are recorded where the command leaves
-// the publisher; completion outcomes where its pending entry resolves.
+// Command signal outcomes. "sent" is recorded where a node hands the command to
+// a steward stream; "send_failed" where the send originated; completion
+// outcomes on the node that handed the command over (see Tracker).
 const (
 	OutcomeSent       = "sent"
 	OutcomeSendFailed = "send_failed"
@@ -200,8 +211,9 @@ var signalCommandTypes = []controlplaneTypes.CommandType{
 var completionLatencyBuckets = []float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
 
 // Signals records command send outcomes and completion latency into a health
-// signal registry. Labels are the command type (a closed set; anything else is
-// "other") and the outcome, never a command, steward or tenant identifier.
+// signal registry; a Tracker feeds it. Labels are the command type (a closed
+// set; anything else is "other") and the outcome, never a command, steward or
+// tenant identifier.
 type Signals struct {
 	sends       *health.Counter
 	completions *health.Histogram
@@ -271,15 +283,7 @@ func (s *Signals) recordCompletion(t controlplaneTypes.CommandType, outcome stri
 // SetSignals sets the recorder for send outcomes and completion latency. A nil
 // recorder records nothing.
 func (p *Publisher) SetSignals(s *Signals) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.signals = s
-}
-
-func (p *Publisher) currentSignals() *Signals {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.signals
+	p.tracker.SetSignals(s)
 }
 
 // RetryFenced schedules one re-send of a command the steward rejected on its
@@ -437,10 +441,8 @@ func (p *Publisher) PublishCommandWithSigner(ctx context.Context, stewardID stri
 	}
 
 	if err := p.controlPlane.SendCommand(ctx, sc); err != nil {
-		p.currentSignals().recordSend(cmdType, OutcomeSendFailed)
 		return "", fmt.Errorf("failed to send command: %w", err)
 	}
-	p.currentSignals().recordSend(cmdType, OutcomeSent)
 
 	p.logger.Info("Sent command to steward",
 		"command_id", commandID,
@@ -489,10 +491,8 @@ func (p *Publisher) PublishCommandWithID(ctx context.Context, commandID, steward
 	}
 
 	if err := p.controlPlane.SendCommand(ctx, sc); err != nil {
-		p.currentSignals().recordSend(cmdType, OutcomeSendFailed)
 		return fmt.Errorf("failed to send command: %w", err)
 	}
-	p.currentSignals().recordSend(cmdType, OutcomeSent)
 
 	p.logger.Info("Sent command to steward",
 		"command_id", logging.SanitizeLogValue(commandID),
@@ -513,7 +513,7 @@ func (p *Publisher) PublishCommandWithCallback(
 	onComplete func(event *controlplaneTypes.Event),
 	onTimeout func(),
 ) (string, error) {
-	commandID, err := p.PublishCommand(ctx, stewardID, cmdType, params)
+	commandID, err := p.PublishCommand(withTrackingWindow(ctx, timeout), stewardID, cmdType, params)
 	if err != nil {
 		return "", err
 	}
@@ -595,17 +595,15 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 	})
 	p.mu.Unlock()
 
-	if err := p.controlPlane.SendCommand(ctx, sc); err != nil {
+	if err := p.controlPlane.SendCommand(withTrackingWindow(ctx, timeout), sc); err != nil {
 		p.mu.Lock()
 		if _, exists := p.pending[commandID]; exists {
 			delete(p.pending, commandID)
 			pending.cancelTimer.Stop()
 		}
 		p.mu.Unlock()
-		p.currentSignals().recordSend(cmdType, OutcomeSendFailed)
 		return "", fmt.Errorf("failed to send command: %w", err)
 	}
-	p.currentSignals().recordSend(cmdType, OutcomeSent)
 
 	p.logger.Info("Sent command to steward",
 		"command_id", commandID,
@@ -624,9 +622,11 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 // and changes nothing, so the timeout stays armed for a steward that
 // acknowledges a command and never finishes it.
 func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTypes.Event) error {
-	if pending, signals, outcome := p.settlePending(event); pending != nil {
-		signals.recordCompletion(pending.Type, outcome, pending.SentAt)
+	if err := p.tracker.HandleEvent(ctx, event); err != nil {
+		return err
+	}
 
+	if pending := p.settlePending(event); pending != nil {
 		if pending.OnComplete != nil {
 			pending.OnComplete(event)
 		}
@@ -643,10 +643,9 @@ func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTy
 
 // settlePending deletes the entry under the lock, as handleCommandTimeout does,
 // so at most one of OnComplete and OnTimeout runs for a command, and only once.
-func (p *Publisher) settlePending(event *controlplaneTypes.Event) (*pendingCommand, *Signals, string) {
-	outcome := terminalOutcome(event.Type)
-	if event.CommandID == "" || outcome == "" {
-		return nil, nil, ""
+func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingCommand {
+	if event.CommandID == "" || terminalOutcome(event.Type) == "" {
+		return nil
 	}
 
 	p.mu.Lock()
@@ -654,23 +653,13 @@ func (p *Publisher) settlePending(event *controlplaneTypes.Event) (*pendingComma
 
 	pending, exists := p.pending[event.CommandID]
 	if !exists {
-		return nil, nil, ""
+		return nil
 	}
 	delete(p.pending, event.CommandID)
 	if pending.cancelTimer != nil {
 		pending.cancelTimer.Stop()
 	}
-	return pending, p.signals, outcome
-}
-
-func terminalOutcome(eventType controlplaneTypes.EventType) string {
-	switch eventType {
-	case controlplaneTypes.EventCommandCompleted:
-		return OutcomeCompleted
-	case controlplaneTypes.EventCommandFailed:
-		return OutcomeFailed
-	}
-	return ""
+	return pending
 }
 
 // handleCommandTimeout handles command timeout.
@@ -683,7 +672,7 @@ func (p *Publisher) handleCommandTimeout(commandID string) {
 	p.mu.Unlock()
 
 	if exists {
-		p.currentSignals().recordCompletion(pending.Type, OutcomeTimeout, pending.SentAt)
+		p.tracker.expire(pending.StewardID, commandID)
 		p.logger.Warn("Command timed out",
 			"command_id", commandID,
 			"steward_id", logging.SanitizeLogValue(pending.StewardID),
@@ -735,6 +724,7 @@ func (p *Publisher) Stop(ctx context.Context) error {
 	p.mu.Unlock()
 
 	p.fenceAttempts.Close()
+	p.tracker.Stop()
 
 	p.logger.Info("Command publisher stopped")
 	return nil
