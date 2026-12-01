@@ -926,12 +926,18 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			completed_jobs INTEGER NOT NULL DEFAULT 0,
 			failed_jobs    INTEGER NOT NULL DEFAULT 0,
 			kind           TEXT NOT NULL DEFAULT 'script',
-			action_json    JSONB
+			action_json    JSONB,
+			script_version TEXT NOT NULL DEFAULT '',
+			script_hash    TEXT NOT NULL DEFAULT '',
+			script_version_requested TEXT NOT NULL DEFAULT ''
 		);`,
 		// Migration for tables created before steward actions (Issue #4625): existing
 		// rows take the 'script' default.
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'script';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS action_json JSONB;",
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_version_requested TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_runs_tenant_created ON cfgms_script_runs(tenant_id, created_at DESC);",
 		`CREATE TABLE IF NOT EXISTS cfgms_script_run_jobs (
 			job_id       TEXT PRIMARY KEY,
@@ -945,10 +951,14 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			stderr       TEXT NOT NULL DEFAULT '',
 			exit_code    INTEGER NOT NULL DEFAULT 0,
 			result_code  TEXT NOT NULL DEFAULT '',
-			dispatched_at TIMESTAMP WITH TIME ZONE
+			dispatched_at TIMESTAMP WITH TIME ZONE,
+			script_version TEXT NOT NULL DEFAULT '',
+			script_hash    TEXT NOT NULL DEFAULT ''
 		);`,
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS result_code TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_run_id ON cfgms_script_run_jobs(run_id);",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_open ON cfgms_script_run_jobs(status) WHERE status IN ('pending', 'dispatched');",
 		`CREATE TABLE IF NOT EXISTS cfgms_execution_grants (

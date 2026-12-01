@@ -118,6 +118,11 @@ type RunRecord struct {
 	// {verb, target_kind, target_name, parameters} for an action run.
 	Kind       string `json:"kind,omitempty"`
 	ActionJSON []byte `json:"-"`
+
+	ScriptVersion string `json:"script_version,omitempty"`
+	ScriptHash    string `json:"script_hash,omitempty"`
+	// ScriptVersionRequested is the version the caller named; empty means the caller asked for the latest.
+	ScriptVersionRequested string `json:"script_version_requested,omitempty"`
 }
 
 // JobRecord tracks the dispatch state for one steward within a run.
@@ -141,6 +146,9 @@ type JobRecord struct {
 	// DispatchedAt is when an action job was handed to its steward.
 	ResultCode   string     `json:"result_code,omitempty"`
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+
+	ScriptVersion string `json:"script_version,omitempty"`
+	ScriptHash    string `json:"script_hash,omitempty"`
 }
 
 // ExecutionGrant records a per-execution API access grant created at dispatch time.
@@ -255,7 +263,10 @@ CREATE TABLE IF NOT EXISTS script_runs (
     completed_jobs INTEGER DEFAULT 0,
     failed_jobs    INTEGER DEFAULT 0,
     kind           TEXT NOT NULL DEFAULT 'script',
-    action_json    TEXT
+    action_json    TEXT,
+    script_version TEXT,
+    script_hash    TEXT,
+    script_version_requested TEXT
 );`
 	const createJobs = `
 CREATE TABLE IF NOT EXISTS script_run_jobs (
@@ -270,7 +281,9 @@ CREATE TABLE IF NOT EXISTS script_run_jobs (
     stderr        TEXT,
     exit_code     INTEGER,
     result_code   TEXT,
-    dispatched_at DATETIME
+    dispatched_at DATETIME,
+    script_version TEXT,
+    script_hash    TEXT
 );`
 	const createJobsIndex = `
 CREATE INDEX IF NOT EXISTS idx_srj_run_id ON script_run_jobs(run_id);`
@@ -310,7 +323,8 @@ CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, executio
 
 // migrateJobColumns adds the columns script_run_jobs gained after its first
 // release when they are missing: output/stderr/exit_code (Issue #1995) and the
-// steward-action result_code/dispatched_at (Issue #4625).
+// steward-action result_code/dispatched_at (Issue #4625), and the pinned
+// script_version/script_hash.
 func (s *RunStoreSQL) migrateJobColumns() error {
 	return s.addMissingColumns("script_run_jobs", []columnDDL{
 		{"output", "ALTER TABLE script_run_jobs ADD COLUMN output TEXT"},
@@ -318,16 +332,22 @@ func (s *RunStoreSQL) migrateJobColumns() error {
 		{"exit_code", "ALTER TABLE script_run_jobs ADD COLUMN exit_code INTEGER"},
 		{"result_code", "ALTER TABLE script_run_jobs ADD COLUMN result_code TEXT"},
 		{"dispatched_at", "ALTER TABLE script_run_jobs ADD COLUMN dispatched_at DATETIME"},
+		{"script_version", "ALTER TABLE script_run_jobs ADD COLUMN script_version TEXT"},
+		{"script_hash", "ALTER TABLE script_run_jobs ADD COLUMN script_hash TEXT"},
 	})
 }
 
-// migrateRunColumns adds the steward-action kind/action_json columns to
-// script_runs when they are missing (Issue #4625). Existing rows take the
-// 'script' default, so runs created before steward actions read back as script.
+// migrateRunColumns adds the steward-action kind/action_json columns (Issue
+// #4625) and the script_version/script_hash/script_version_requested columns to
+// script_runs when they are missing. Existing rows take the 'script' default for
+// kind, so runs created before steward actions read back as script.
 func (s *RunStoreSQL) migrateRunColumns() error {
 	return s.addMissingColumns("script_runs", []columnDDL{
 		{"kind", "ALTER TABLE script_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'script'"},
 		{"action_json", "ALTER TABLE script_runs ADD COLUMN action_json TEXT"},
+		{"script_version", "ALTER TABLE script_runs ADD COLUMN script_version TEXT"},
+		{"script_hash", "ALTER TABLE script_runs ADD COLUMN script_hash TEXT"},
+		{"script_version_requested", "ALTER TABLE script_runs ADD COLUMN script_version_requested TEXT"},
 	})
 }
 
@@ -402,8 +422,9 @@ func (s *RunStoreSQL) CreateRun(r *RunRecord) error {
 	const q = `
 INSERT INTO script_runs
     (run_id, tenant_id, created_by, created_at, status, filter_json,
-     script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
+     script_version, script_hash, script_version_requested)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	kind := r.Kind
 	if kind == "" {
 		kind = RunKindScript
@@ -417,6 +438,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		nullableStr(string(r.Shell)),
 		r.JobCount, r.CompletedJobs, r.FailedJobs,
 		kind, nullableStr(string(r.ActionJSON)),
+		nullableStr(r.ScriptVersion), nullableStr(r.ScriptHash), nullableStr(r.ScriptVersionRequested),
 	)
 	return err
 }
@@ -426,8 +448,8 @@ func (s *RunStoreSQL) CreateJob(j *JobRecord) error {
 	const q = `
 INSERT INTO script_run_jobs
     (job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-     result_code, dispatched_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     result_code, dispatched_at, script_version, script_hash)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	var completedAt, dispatchedAt interface{}
 	if j.CompletedAt != nil {
 		completedAt = *j.CompletedAt
@@ -441,6 +463,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		string(j.Status), j.CreatedAt, completedAt,
 		nullableStr(j.Output), nullableStr(j.Stderr), j.ExitCode,
 		nullableStr(j.ResultCode), dispatchedAt,
+		nullableStr(j.ScriptVersion), nullableStr(j.ScriptHash),
 	)
 	return err
 }
@@ -448,7 +471,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 const runSelectCols = `
 SELECT run_id, tenant_id, created_by, created_at, status, filter_json,
        script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs,
-       kind, action_json
+       kind, action_json, script_version, script_hash, script_version_requested
 FROM script_runs`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
@@ -466,13 +489,16 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		shell         sql.NullString
 		kind          sql.NullString
 		actionJSON    sql.NullString
+		scriptVersion sql.NullString
+		scriptHash    sql.NullString
+		versionReq    sql.NullString
 	)
 	if err := row.Scan(
 		&r.RunID, &r.TenantID, &createdBy, &r.CreatedAt,
 		(*string)(&r.Status), &filterJSON,
 		&scriptRef, &inlineContent, &shell,
 		&r.JobCount, &r.CompletedJobs, &r.FailedJobs,
-		&kind, &actionJSON,
+		&kind, &actionJSON, &scriptVersion, &scriptHash, &versionReq,
 	); err != nil {
 		return nil, err
 	}
@@ -481,6 +507,9 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 	r.InlineContent = inlineContent.String
 	r.Shell = scriptmodule.ShellType(shell.String)
 	r.Kind = kind.String
+	r.ScriptVersion = scriptVersion.String
+	r.ScriptHash = scriptHash.String
+	r.ScriptVersionRequested = versionReq.String
 	if r.Kind == "" {
 		r.Kind = RunKindScript
 	}
@@ -544,13 +573,13 @@ LIMIT ? OFFSET ?`, limit, offset)
 }
 
 const jobSelectCols = `job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-       result_code, dispatched_at`
+       result_code, dispatched_at, script_version, script_hash`
 
 // jobSelectColsQualified is jobSelectCols prefixed with the "j" alias for the
 // jobs/runs join in ListStaleActionJobs. It is a literal so the query text is
 // never built at runtime; a test keeps it in step with jobSelectCols.
 const jobSelectColsQualified = `j.job_id, j.run_id, j.device_id, j.execution_id, j.status, j.created_at, j.completed_at, j.output, j.stderr, j.exit_code,
-       j.result_code, j.dispatched_at`
+       j.result_code, j.dispatched_at, j.script_version, j.script_hash`
 
 func scanJob(row rowScanner) (*JobRecord, error) {
 	j := &JobRecord{}
@@ -562,11 +591,14 @@ func scanJob(row rowScanner) (*JobRecord, error) {
 		exitCode     sql.NullInt64
 		resultCode   sql.NullString
 		dispatchedAt sql.NullTime
+		scriptVer    sql.NullString
+		scriptHash   sql.NullString
 	)
 	if err := row.Scan(
 		&j.JobID, &j.RunID, &j.DeviceID, &executionID,
 		(*string)(&j.Status), &j.CreatedAt, &completedAt,
 		&output, &stderr, &exitCode, &resultCode, &dispatchedAt,
+		&scriptVer, &scriptHash,
 	); err != nil {
 		return nil, err
 	}
@@ -583,6 +615,8 @@ func scanJob(row rowScanner) (*JobRecord, error) {
 	j.Stderr = stderr.String
 	j.ExitCode = int(exitCode.Int64)
 	j.ResultCode = resultCode.String
+	j.ScriptVersion = scriptVer.String
+	j.ScriptHash = scriptHash.String
 	return j, nil
 }
 
