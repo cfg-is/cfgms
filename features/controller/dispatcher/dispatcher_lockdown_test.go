@@ -20,6 +20,7 @@ import (
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // lockedSet is the lockdown predicate for the dispatcher tests.
@@ -81,6 +82,8 @@ type lockdownHarness struct {
 	pred  *lockedSet
 	audit *gateAudit
 	logs  *logging.CapturingLogger
+
+	library *script.TenantScriptRepository
 }
 
 // newLockdownHarness wires a dispatcher whose control plane is gated. withPrecheck
@@ -94,9 +97,9 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 
 	keys := script.NewEphemeralKeyManager()
 	t.Cleanup(keys.Stop)
-	repo := newTestScriptRepo()
-	repo.addScript("lib-script", "echo library")
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, repo, time.Hour)
+	library, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	require.NoError(t, err)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, library, time.Hour)
 	t.Cleanup(q.Stop)
 
 	pred := &lockedSet{locked: map[string]bool{}}
@@ -122,7 +125,29 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 
 	return &lockdownHarness{
 		actionHarness: &actionHarness{cp: inner, q: q, keys: keys, store: store, manager: manager, d: d},
-		pred:          pred, audit: audit, logs: logs,
+		pred:          pred, audit: audit, logs: logs, library: library,
+	}
+}
+
+// libraryPin stores a library script for tenant and returns the pin an operator run
+// of its stored version carries.
+func (h *lockdownHarness) libraryPin(t *testing.T, tenant, id string) run.ScriptRunPin {
+	t.Helper()
+	tenantLib, err := h.library.ForTenant(tenant)
+	require.NoError(t, err)
+	require.NoError(t, tenantLib.Create(&script.VersionedScript{
+		Metadata: &script.ScriptMetadata{
+			ID: id, Name: id, Version: &script.Version{Major: 1},
+			Shell: script.ShellBash, Platform: []string{"linux"},
+		},
+		Content:   "echo library\n",
+		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+	}))
+	vs, err := tenantLib.Get(id, "1.0.0")
+	require.NoError(t, err)
+	return run.ScriptRunPin{
+		OwnerTenant: tenant, Version: vs.Metadata.Version.String(),
+		ApprovalHash: script.ScriptApprovalHash(tenant, vs), ContentHash: vs.Hash,
 	}
 }
 
@@ -292,14 +317,15 @@ func TestSynthesis_LibraryScriptRun_OriginStampOnlyForOperatorCall(t *testing.T)
 	h.pred.lock("locked-lib")
 	h.pred.lock("locked-sched")
 	devices := func(id string) []fleet.StewardResult { return []fleet.StewardResult{{ID: id, TenantID: "tenant-a"}} }
+	pin := h.libraryPin(t, "tenant-a", "lib-script")
 
 	// Operator API call: createdBy is the authenticated principal.
 	_, err := run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-lib"),
-		"tenant-a", "alice", fleet.Filter{}, "lib-script", "", script.ShellBash, nil, nil, nil, nil)
+		"tenant-a", "alice", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
 	require.NoError(t, err)
 	// Scheduled run: no operator principal.
 	_, err = run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-sched"),
-		"tenant-a", "", fleet.Filter{}, "lib-script", "", script.ShellBash, nil, nil, nil, nil)
+		"tenant-a", "", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
 	require.NoError(t, err)
 
 	h.d.dispatchForDevice(context.Background(), "locked-lib")

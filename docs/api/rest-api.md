@@ -741,7 +741,9 @@ Runs a library script on the stewards the `target` selector matches.
 
 **Required permission:** `steward:execute-scripts` (strong assurance)
 
-Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means latest), `shell` (optional shell override) and `params` (script parameters).
+Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
+
+The controller reads the script once, from the caller's tenant library, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
 
 `shell`, when present, must be one of `bash`, `sh`, `powershell`, `pwsh` or `cmd`. Any other value is rejected with `400` and error code `UNSUPPORTED_SHELL` before a run is created. The message lists the allowed shells and never echoes control characters from the submitted value.
 
@@ -749,6 +751,19 @@ Body fields: `target` (fleet selector), `script_id` (required), `script_version`
 |--------|------|---------|
 | 400 | `MISSING_SCRIPT_ID` | `script_id` is empty |
 | 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
+| 400 | `TENANT_REQUIRED` | The caller has no tenant, so there is no tenant library to read the script from |
+| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, is not in the caller's tenant library; no run is created |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller |
+
+#### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
+
+A run of a library script carries the version it was pinned to. The run record returns:
+
+- `script_version`: the library version the run is pinned to.
+- `script_hash`: the library's content hash of that version.
+- `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named. It is absent when the caller named none and the latest version at that time was pinned, and on a run started under an automation grant.
+
+Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
 
 ### Fleet Query
 

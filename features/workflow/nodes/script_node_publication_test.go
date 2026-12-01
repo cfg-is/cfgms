@@ -444,3 +444,46 @@ func TestPublished_QueuedCommandIsPinnedToTheVersionRead(t *testing.T) {
 	_, err = f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entries[0])
 	require.ErrorIs(t, err, script.ErrPinMismatch, "the edited script must not be delivered")
 }
+
+// dequeuePublished publishes and starts a one-step workflow and returns the single
+// command it queued for the run-tenant device, dequeued.
+func (f *publishedFixture) dequeuePublished(t *testing.T, step workflow.Step) *script.QueuedExecution {
+	t.Helper()
+	vw := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "api-access", Steps: []workflow.Step{step}},
+	}
+	f.publisher.publish(t, rsRunTenant, vw)
+	exec, err := f.start(t, vw)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	entries, err := f.queue.DequeueForDevice(rsDevice)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	return entries[0]
+}
+
+func TestPublished_StepWithGenerateAPIKeyIsRefusedAtPrepare(t *testing.T) {
+	f := newPublishedFixture(t)
+	step := publishedStep("collect", "inventory")
+	step.Config["generate_api_key"] = true
+	entry := f.dequeuePublished(t, step)
+	require.True(t, entry.GenerateAPIKey, "the step's generate_api_key reaches the queue entry")
+	assert.NotContains(t, entry.Metadata, script.MetaPinAPIAccess)
+
+	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
+	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
+	assert.Nil(t, prepared)
+}
+
+func TestPublished_StepOfScriptRequiringAPIScopeIsRefusedAtPrepare(t *testing.T) {
+	f := newPublishedFixture(t)
+	f.queue.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
+		return []string{"steward:read-scripts"}, nil
+	})
+	entry := f.dequeuePublished(t, publishedStep("collect", "inventory"))
+
+	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
+	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
+	assert.Nil(t, prepared)
+}

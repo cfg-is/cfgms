@@ -461,13 +461,18 @@ ExecutionComplete:
 	}, nil
 }
 
-// executeQueued enqueues each device. StartExecution is called per device so
-// each queue entry has a unique ExecutionID (the queue store uses ExecutionID as
-// the map key).
+// executeQueued enqueues each device. A step naming a library script reads it once
+// and pins every entry to that version; a step without one queues unpinned.
+// StartExecution is called per device so each queue entry has a unique ExecutionID
+// (the queue store uses ExecutionID as the map key).
 func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput, deviceIDs []string) (workflow.NodeOutput, error) {
 	queueMeta, err := n.queueMetadata(input)
 	if err != nil {
 		return workflow.NodeOutput{Success: false, Error: err.Error()}, err
+	}
+	vs, err := n.readQueuedScript()
+	if err != nil {
+		return refuseStep(err)
 	}
 
 	var firstExecutionID string
@@ -496,6 +501,9 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			ExecutionContext: n.config.ExecutionContext,
 			Metadata:         queueMeta,
 		}
+		if vs != nil {
+			qe.WithPin(n.stepPin(vs))
+		}
 		if err := n.executionQueue.QueueExecution(deviceID, qe); err != nil {
 			if err == script.ErrDuplicateExecution {
 				// Dedup: identical script+device+params already queued.
@@ -517,6 +525,23 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			"queued":       len(deviceIDs),
 		},
 	}, nil
+}
+
+// readQueuedScript reads the library script a plain queued step names, in the
+// execution's authenticated tenant, before anything is started or queued. A step
+// naming no library script returns nil.
+func (n *ScriptNode) readQueuedScript() (*script.VersionedScript, error) {
+	if n.config.ScriptID == "" {
+		return nil, nil
+	}
+	resolver, ok := n.repository.(script.TenantScriptResolver)
+	if !ok {
+		return nil, fmt.Errorf("no tenant-resolved script library is configured; a queued script step naming script %q cannot be pinned", n.config.ScriptID)
+	}
+	if n.tenantID == "" {
+		return nil, fmt.Errorf("execution has no authenticated tenant_id; refusing to run a script step")
+	}
+	return n.readLibraryScript(resolver)
 }
 
 // queueMetadata builds the metadata shared by every queue entry of the step; the
@@ -1067,7 +1092,7 @@ func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeIn
 	if err := n.checkPublishedConfig(); err != nil {
 		return refuseStep(err)
 	}
-	vs, err := n.readPublishedScript()
+	vs, err := n.readLibraryScript(n.repository.(script.TenantScriptResolver))
 	if err != nil {
 		return refuseStep(err)
 	}
@@ -1125,10 +1150,11 @@ func (n *ScriptNode) checkPublishedConfig() error {
 	return nil
 }
 
-// readPublishedScript reads the pinned version from the library of the
-// execution's authenticated tenant, never from a tenant named in the step.
-func (n *ScriptNode) readPublishedScript() (*script.VersionedScript, error) {
-	vs, err := n.repository.(script.TenantScriptResolver).GetForTenant(n.tenantID, n.config.ScriptID, n.config.ScriptVersion)
+// readLibraryScript reads the step's script from the library of the execution's
+// authenticated tenant, never from a tenant named in the step. An empty version
+// reads the latest at this moment.
+func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*script.VersionedScript, error) {
+	vs, err := resolver.GetForTenant(n.tenantID, n.config.ScriptID, n.config.ScriptVersion)
 	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
 		return nil, fmt.Errorf("script %q version %q could not be read from the tenant's library; nothing was queued", n.config.ScriptID, n.config.ScriptVersion)
 	}
@@ -1141,6 +1167,8 @@ func (n *ScriptNode) readPublishedScript() (*script.VersionedScript, error) {
 // tenant and refuses when its content hash differs, so a version edited after this
 // step queued never runs. The shell comes from the library script, never from the
 // step. The pin carries no guard: the Publication, not a grant, covers this run.
+// It refuses API access: the queue gives such a step no ephemeral API key and does
+// not run a script that requires an API scope.
 func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.VersionedScript, meta map[string]interface{}) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
@@ -1154,7 +1182,13 @@ func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.Ver
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
 	}
-	return qe.WithPin(n.tenantID, vs.Metadata.Version.String(), script.ScriptApprovalHash(n.tenantID, vs))
+	return qe.WithPinNoAPIAccess(n.stepPin(vs))
+}
+
+// stepPin returns the pin of the library version vs in the execution's tenant:
+// owner tenant, version and approval hash.
+func (n *ScriptNode) stepPin(vs *script.VersionedScript) (ownerTenant, version, approvalHash string) {
+	return n.tenantID, vs.Metadata.Version.String(), script.ScriptApprovalHash(n.tenantID, vs)
 }
 
 // SetPublished marks the node as the script step of an execution whose workflow
