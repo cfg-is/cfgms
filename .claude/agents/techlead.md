@@ -401,10 +401,12 @@ When a body cannot be made world-readable, REJECT with `public_body` and
 say so; never create the issue. Sensitive-body work uses `create-story
 --defer`: it stays a private draft (ADR-015). You never pass `--defer`; the
 security-review session, or an interactive session on the founder's
-direction, may file such a draft. No owner builds an issueless draft today:
-it is built when the founder releases it (you, with `--release-private`) or
-in an interactive session. This is a known gap, tracked as a tooling
-issue.
+direction, may file such a draft. A private draft at `Ready` whose body has
+`<!-- owner-flow -->` goes to an owner, which makes it a public issue at the
+start; the marker goes in when the draft is filed, on the founder's
+direction. You never add `<!-- owner-flow -->` to a body. Any other private
+draft is built when the founder releases it (you, with `--release-private`)
+or in an interactive session.
 
 ### 8. Environment
 
