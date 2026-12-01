@@ -4225,15 +4225,34 @@ a new link.
 
 **Authentication:** Required  
 **Required permission:** `account:create`  
-**Assurance:** Strong session (passkey or elevated mTLS) required
+**Assurance:** Strong session (passkey or elevated mTLS) and a presence tap: a fresh
+`X-Presence-Token` for each request
 
-**Tenant scope:** both the account being replaced (on reset) and the requested
-destination scope must be within the caller's own tenant subtree — a tenant-scoped
-caller receives `403 FORBIDDEN` targeting a username outside its subtree, or
-requesting `root_scope: true` (root scope is inside no tenant-scoped caller's
-subtree). An account created with neither `root_scope` nor `tenant_id` belongs to the
-caller's own tenant. Root callers may create or reset any account, subject to the
-tenant-crossing boundary (see [Tenant Scope](#tenant-scope)).
+**Presence:** without a presence token the controller answers `401` with a
+`CFGMS-StepUp` challenge (`presence="required"`, `permission="account:create"`). The
+token comes from `POST /api/v1/webauthn/presence/begin` and `.../finish`, which need
+`webauthn:assert-presence`. No account can be granted that permission. Two kinds of
+account hold it, and only they complete this request:
+
+- a root-scope account with a passkey;
+- the [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts),
+  which may only create a new tenant-scoped account. A reset, an existing username or
+  `root_scope: true` is refused with `403 ROOT_AGENT_LIMITED`.
+
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`; `error.details.permission_id` is
+`webauthn:assert-presence`. It gets no token, so it does not complete this request,
+whatever permissions it holds. An API key is below Strong assurance and is refused on
+this route with `403 INSUFFICIENT_PERMISSIONS`.
+
+**Tenant scope:** checked after the presence step, so it applies to the two callers
+above. Both the account being replaced (on reset) and the requested destination scope
+must be within the caller's tenant subtree, otherwise `403 FORBIDDEN`. A root-scope
+caller's subtree is every tenant, subject to the tenant-crossing boundary: an account
+in a client tenant needs an active crossing into that tenant, and without one the
+controller answers `401` with the tenant-crossing challenge (see
+[Tenant Scope](#tenant-scope)). An account created with neither `root_scope` nor
+`tenant_id` belongs to the caller's own tenant.
 
 **Permission ceiling:** the caller must itself hold every permission in the account's
 *resulting* permission set, or the request is refused with `403 PERMISSION_ESCALATION`.
@@ -4380,12 +4399,21 @@ disabled state, and credentials.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
 
-**Tenant scope:** an account owned by another tenant returns `404 ACCOUNT_NOT_FOUND`
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge. The root agent account does not hold
+`account:update`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+
+**Tenant scope:** checked after the presence step. An account owned by another tenant
+returns `404 ACCOUNT_NOT_FOUND`
 (not `403`) — the same response as an unknown username, so this endpoint cannot be
 used to probe for account existence across tenants. Root/unscoped callers may update
-any account. A caller may also only grant a `permissions` entry it itself holds —
+any account, subject to the tenant-crossing boundary (see
+[Tenant Scope](#tenant-scope)). A caller may also only grant a `permissions` entry it itself holds —
 independent of the tenant check.
 
 **Request body:**
