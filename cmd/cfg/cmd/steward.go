@@ -1672,6 +1672,9 @@ type runRecord struct {
 	JobCount      int    `json:"job_count"`
 	CompletedJobs int    `json:"completed_jobs"`
 	FailedJobs    int    `json:"failed_jobs"`
+
+	ScriptVersion string `json:"script_version"`
+	ScriptHash    string `json:"script_hash"`
 }
 
 // runJobRecord mirrors the fields returned by GET /api/v1/runs/{run_id}/jobs.
@@ -1683,6 +1686,9 @@ type runJobRecord struct {
 	Status      string `json:"status"`
 	Output      string `json:"output,omitempty"`
 	ExitCode    int    `json:"exit_code,omitempty"`
+
+	ScriptVersion string `json:"script_version"`
+	ScriptHash    string `json:"script_hash"`
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,6 +2116,10 @@ func runRunStatus(_ *cobra.Command, args []string) error {
 	fmt.Printf("Run ID:    %s\n", run.RunID)
 	fmt.Printf("Status:    %s\n", run.Status)
 	fmt.Printf("Jobs:      %d total, %d completed, %d failed\n", run.JobCount, run.CompletedJobs, run.FailedJobs)
+	if run.ScriptVersion != "" {
+		fmt.Printf("Version:   %s\n", run.ScriptVersion)
+		fmt.Printf("Hash:      %s\n", run.ScriptHash)
+	}
 	return nil
 }
 
@@ -2125,52 +2135,93 @@ func runRunResult(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	resp, err := client.Get(context.Background(), "/api/v1/runs/"+runID+"/jobs")
+	jobs, err := fetchRunJobs(context.Background(), client, runID)
 	if err != nil {
-		return fmt.Errorf("failed to fetch run jobs: %w", err)
+		return err
+	}
+	jobs = filterJobsByDevice(jobs, stewardRunResultDevice)
+
+	if len(jobs) == 0 {
+		fmt.Println("No jobs found.")
+		return nil
+	}
+	return printRunJobsTable(os.Stdout, jobs)
+}
+
+func fetchRunJobs(ctx context.Context, client *APIClient, runID string) ([]runJobRecord, error) {
+	resp, err := client.Get(ctx, "/api/v1/runs/"+runID+"/jobs")
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch run jobs: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("run %s not found", runID)
+		return nil, fmt.Errorf("run %s not found", runID)
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+		return nil, fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
 	}
 
 	var apiResp struct {
 		Data []runJobRecord `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
+	return apiResp.Data, nil
+}
 
-	jobs := apiResp.Data
-	if stewardRunResultDevice != "" {
-		filtered := jobs[:0]
-		for _, j := range jobs {
-			if j.DeviceID == stewardRunResultDevice {
-				filtered = append(filtered, j)
-			}
+func filterJobsByDevice(jobs []runJobRecord, device string) []runJobRecord {
+	if device == "" {
+		return jobs
+	}
+	filtered := jobs[:0]
+	for _, j := range jobs {
+		if j.DeviceID == device {
+			filtered = append(filtered, j)
 		}
-		jobs = filtered
 	}
+	return filtered
+}
 
-	if len(jobs) == 0 {
-		fmt.Println("No jobs found.")
-		return nil
+func anyJobHasVersion(jobs []runJobRecord) bool {
+	for _, j := range jobs {
+		if j.ScriptVersion != "" {
+			return true
+		}
 	}
+	return false
+}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "DEVICE\tSTATUS\tJOB ID\tEXECUTION ID"); err != nil {
+func dashIfEmpty(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func printRunJobsTable(out io.Writer, jobs []runJobRecord) error {
+	versioned := anyJobHasVersion(jobs)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	header := "DEVICE\tSTATUS\tJOB ID\tEXECUTION ID"
+	rule := "------\t------\t------\t------------"
+	if versioned {
+		header += "\tVERSION\tHASH"
+		rule += "\t-------\t----"
+	}
+	if _, err := fmt.Fprintln(w, header); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "------\t------\t------\t------------"); err != nil {
+	if _, err := fmt.Fprintln(w, rule); err != nil {
 		return err
 	}
 	for _, j := range jobs {
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", j.DeviceID, j.Status, j.JobID, j.ExecutionID); err != nil {
+		row := fmt.Sprintf("%s\t%s\t%s\t%s", j.DeviceID, j.Status, j.JobID, j.ExecutionID)
+		if versioned {
+			row += fmt.Sprintf("\t%s\t%s", dashIfEmpty(j.ScriptVersion), dashIfEmpty(j.ScriptHash))
+		}
+		if _, err := fmt.Fprintln(w, row); err != nil {
 			return err
 		}
 	}

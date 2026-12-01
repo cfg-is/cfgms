@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,14 +15,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"text/tabwriter"
 	"time"
 
 	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
@@ -488,6 +492,56 @@ func TestStewardRunStatus_PrintsStatusAndCounts(t *testing.T) {
 	assert.Contains(t, output, "1")
 }
 
+func TestStewardRunStatus_PrintsScriptVersionAndHash(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, map[string]interface{}{
+			"run_id":                   "run-status-id",
+			"status":                   "completed",
+			"job_count":                1,
+			"completed_jobs":           1,
+			"failed_jobs":              0,
+			"script_version":           "v3",
+			"script_hash":              "9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f",
+			"script_version_requested": "",
+		})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runRunStatus(stewardRunStatusCmd, []string{"run-status-id"}))
+	})
+
+	assert.Contains(t, output, "Version:   v3\n")
+	assert.Contains(t, output, "Hash:      9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f\n")
+}
+
+func TestStewardRunStatus_WithoutScriptVersionPrintsNoVersionLines(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, map[string]interface{}{
+			"run_id":         "run-status-id",
+			"status":         "running",
+			"job_count":      3,
+			"completed_jobs": 1,
+			"failed_jobs":    0,
+		})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runRunStatus(stewardRunStatusCmd, []string{"run-status-id"}))
+	})
+
+	assert.Equal(t, "Run ID:    run-status-id\nStatus:    running\nJobs:      3 total, 1 completed, 0 failed\n", output)
+}
+
 func TestStewardRunStatus_NotFoundReturnsError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -586,6 +640,60 @@ func TestStewardRunResult_DeviceFilterShowsOnlyMatchingJobs(t *testing.T) {
 
 	assert.Contains(t, output, "device-alpha")
 	assert.NotContains(t, output, "device-beta")
+}
+
+func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, []map[string]interface{}{
+			{"job_id": "job-001", "device_id": "device-alpha", "status": "completed", "script_version": "1.2.0", "script_hash": "1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d"},
+			{"job_id": "job-002", "device_id": "device-beta", "status": "pending"},
+			{"job_id": "job-003", "device_id": "device-gamma", "status": "completed", "script_version": "1.1.0", "script_hash": "2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a"},
+		})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunResultDevice = ""
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 5)
+	assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID", "VERSION", "HASH"}, strings.Fields(lines[0]))
+	assert.Equal(t, []string{"device-alpha", "completed", "job-001", "1.2.0", "1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d"}, strings.Fields(lines[2]))
+	assert.Equal(t, []string{"device-beta", "pending", "job-002", "-", "-"}, strings.Fields(lines[3]))
+	assert.Equal(t, []string{"device-gamma", "completed", "job-003", "1.1.0", "2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a"}, strings.Fields(lines[4]))
+}
+
+func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, []map[string]interface{}{
+			{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"},
+		})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunResultDevice = ""
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
+	})
+
+	var legacy bytes.Buffer
+	w := tabwriter.NewWriter(&legacy, 0, 0, 2, ' ', 0)
+	_, err := fmt.Fprint(w, "DEVICE\tSTATUS\tJOB ID\tEXECUTION ID\n"+
+		"------\t------\t------\t------------\n"+
+		"device-alpha\tcompleted\tjob-001\texec-111\n")
+	require.NoError(t, err)
+	require.NoError(t, w.Flush())
+	assert.Equal(t, legacy.String(), output, "a job list without versions prints the table as before")
 }
 
 func TestStewardRunResult_NotFoundReturnsError(t *testing.T) {
