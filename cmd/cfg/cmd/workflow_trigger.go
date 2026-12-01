@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+	"unicode"
+
+	"github.com/spf13/cobra"
+)
+
+const (
+	// maxTriggerErrorBodyBytes caps how much of a non-200 response body is read into an error.
+	maxTriggerErrorBodyBytes = 64 << 10
+	// maxTriggerResponseBytes caps how much of a 200 response body is decoded.
+	maxTriggerResponseBytes = 16 << 20
+	// triggerListPath is the controller's trigger list route and the parent of every trigger route.
+	triggerListPath = "/api/v1/triggers"
+)
+
+// workflowTriggerLimit is the --limit flag of cfg workflow trigger executions.
+var workflowTriggerLimit int
+
+// triggerSchedule is the schedule object of a trigger as the controller returns it.
+type triggerSchedule struct {
+	CronExpression string     `json:"cron_expression"`
+	Enabled        bool       `json:"enabled"`
+	LastExecution  *time.Time `json:"last_execution"`
+	NextExecution  *time.Time `json:"next_execution"`
+}
+
+// triggerRecord is the part of a controller trigger the CLI prints.
+type triggerRecord struct {
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	Type         string           `json:"type"`
+	Status       string           `json:"status"`
+	WorkflowName string           `json:"workflow_name"`
+	Ownerless    bool             `json:"ownerless"`
+	Schedule     *triggerSchedule `json:"schedule"`
+}
+
+// triggerListResponse is the JSON shape of GET /api/v1/triggers.
+type triggerListResponse struct {
+	Triggers []triggerRecord `json:"triggers"`
+}
+
+// triggerExecutionRecord is one trigger execution as the controller returns it.
+type triggerExecutionRecord struct {
+	ID                  string     `json:"id"`
+	Status              string     `json:"status"`
+	StartTime           time.Time  `json:"start_time"`
+	EndTime             *time.Time `json:"end_time"`
+	WorkflowExecutionID string     `json:"workflow_execution_id"`
+	Error               string     `json:"error"`
+}
+
+// triggerExecutionsResponse is the JSON shape of GET /api/v1/triggers/{id}/executions.
+type triggerExecutionsResponse struct {
+	Executions []triggerExecutionRecord `json:"executions"`
+}
+
+// triggerStatusResponse is the JSON shape of the enable and disable routes.
+type triggerStatusResponse struct {
+	Status string `json:"status"`
+}
+
+// workflowTriggerCmd groups the commands that inspect and switch workflow triggers.
+var workflowTriggerCmd = &cobra.Command{
+	Use:   "trigger",
+	Short: "Inspect and enable or disable workflow triggers",
+	Long:  `Commands for listing workflow triggers, showing one, printing the executions the controller returns for it, and enabling or disabling it.`,
+}
+
+// workflowTriggerListCmd prints a table of the triggers registered on the controller.
+var workflowTriggerListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List workflow triggers",
+	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow and
+the next execution time the controller reports for the trigger ("-" when it reports none).
+
+Examples:
+  cfg workflow trigger list --url=https://controller.example.com
+  cfg workflow trigger list`,
+	Args: cobra.NoArgs,
+	RunE: runWorkflowTriggerList,
+}
+
+// workflowTriggerShowCmd prints the fields of one trigger.
+var workflowTriggerShowCmd = &cobra.Command{
+	Use:   "show <id>",
+	Short: "Show one workflow trigger",
+	Long: `Print the id, name, type, status and workflow of a trigger. A trigger with a schedule also
+shows its cron expression, whether the schedule is enabled, and the last and next execution
+times the controller reports ("-" when it reports none).
+
+Examples:
+  cfg workflow trigger show nightly-backup --url=https://controller.example.com
+  cfg workflow trigger show nightly-backup`,
+	Args: cobra.ExactArgs(1),
+	RunE: runWorkflowTriggerShow,
+}
+
+// workflowTriggerExecutionsCmd prints the execution history of one trigger.
+var workflowTriggerExecutionsCmd = &cobra.Command{
+	Use:   "executions <id>",
+	Short: "List the executions the controller returns for a workflow trigger",
+	Long: `Print a table of the executions the controller returns for a trigger, in the order it returns
+them (newest first): id, status, start and end time, workflow execution id and error.
+
+The workflow execution id is the id 'cfg workflow status <execution-id> --workflow <name>' takes.
+
+Examples:
+  cfg workflow trigger executions nightly-backup --limit 10 --url=https://controller.example.com
+  cfg workflow trigger executions nightly-backup`,
+	Args: cobra.ExactArgs(1),
+	RunE: runWorkflowTriggerExecutions,
+}
+
+// workflowTriggerDisableCmd switches a trigger off.
+var workflowTriggerDisableCmd = &cobra.Command{
+	Use:   "disable <id>",
+	Short: "Disable a workflow trigger",
+	Long: `Disable a trigger and print the status the controller returns. Disabling takes no presence tap.
+
+Examples:
+  cfg workflow trigger disable nightly-backup --url=https://controller.example.com
+  cfg workflow trigger disable nightly-backup`,
+	Args: cobra.ExactArgs(1),
+	RunE: newWorkflowTriggerToggleRun("disable", "disabled"),
+}
+
+// workflowTriggerEnableCmd switches a trigger on.
+var workflowTriggerEnableCmd = &cobra.Command{
+	Use:   "enable <id>",
+	Short: "Enable a workflow trigger",
+	Long: `Enable a trigger and print the status the controller returns. The controller asks for a
+presence tap for this action, and cfg answers the challenge through its normal step-up path.
+
+Examples:
+  cfg workflow trigger enable nightly-backup --url=https://controller.example.com
+  cfg workflow trigger enable nightly-backup`,
+	Args: cobra.ExactArgs(1),
+	RunE: newWorkflowTriggerToggleRun("enable", "enabled"),
+}
+
+func init() {
+	verbs := []*cobra.Command{
+		workflowTriggerListCmd, workflowTriggerShowCmd, workflowTriggerExecutionsCmd,
+		workflowTriggerDisableCmd, workflowTriggerEnableCmd,
+	}
+	for _, v := range verbs {
+		addWorkflowTriggerConnectionFlags(v)
+	}
+	workflowTriggerExecutionsCmd.Flags().IntVar(&workflowTriggerLimit, "limit", 50, "Maximum number of executions to print")
+
+	workflowTriggerCmd.AddCommand(verbs...)
+	workflowCmd.AddCommand(workflowTriggerCmd)
+}
+
+// addWorkflowTriggerConnectionFlags registers the controller connection flags on a trigger verb.
+func addWorkflowTriggerConnectionFlags(c *cobra.Command) {
+	f := c.Flags()
+	f.StringVar(&workflowURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
+	f.BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
+	f.StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
+}
+
+// validateWorkflowTriggerID applies the controller's trigger id rule plus the empty id and ".",
+// which url.PathEscape leaves alone and the router would clean into the list route.
+func validateWorkflowTriggerID(id string) error {
+	if id == "" || id == "." || strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
+		return fmt.Errorf("trigger id %q invalid: must not be empty or '.', and must not contain '/', '\\' or '..'", id)
+	}
+	return nil
+}
+
+// workflowTriggerPath returns the route of one trigger, or an error for an id the rule refuses.
+func workflowTriggerPath(id, suffix string) (string, error) {
+	if err := validateWorkflowTriggerID(id); err != nil {
+		return "", err
+	}
+	return triggerListPath + "/" + url.PathEscape(id) + suffix, nil
+}
+
+// callWorkflowTrigger sends one request to the controller and decodes a 200 body into out.
+// A non-empty id turns a 404 into a "not found" error naming it.
+func callWorkflowTrigger(ctx context.Context, method, path, id string, out any) error {
+	client, err := getWorkflowClient()
+	if err != nil {
+		return fmt.Errorf("failed to create API client: %w", err)
+	}
+	resp, err := client.doRequest(ctx, method, path, nil)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	switch {
+	case resp.StatusCode == http.StatusNotFound && id != "":
+		return fmt.Errorf("trigger %q not found", id)
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(resp.Body, maxTriggerErrorBodyBytes))
+	}
+	return readTriggerJSON(resp.Body, maxTriggerResponseBytes, out)
+}
+
+// readTriggerJSON decodes a response body of at most limit bytes into out and refuses a longer one.
+func readTriggerJSON(r io.Reader, limit int64, out any) error {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return fmt.Errorf("failed to read response: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return fmt.Errorf("controller response is larger than %d bytes", limit)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("failed to parse response: %w", err)
+	}
+	return nil
+}
+
+// readTriggerErrorBody returns the filtered, trimmed start of an error body, marked when it is cut at limit bytes.
+func readTriggerErrorBody(r io.Reader, limit int64) string {
+	body, _ := io.ReadAll(io.LimitReader(r, limit+1))
+	cut := int64(len(body)) > limit
+	if cut {
+		body = body[:limit]
+	}
+	text := triggerText(strings.TrimSpace(string(body)))
+	if cut {
+		text += " [truncated]"
+	}
+	return text
+}
+
+// triggerText returns s with control characters, bidi and other invisible format characters replaced
+// by '?': a name carrying U+202E can visually reorder the rest of a table row, and sanitizeTerminal
+// leaves format characters alone.
+func triggerText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return '?'
+		}
+		return r
+	}, sanitizeTerminal(s))
+}
+
+// triggerCell makes a controller-supplied string safe to print, with "-" for an empty one.
+func triggerCell(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return triggerText(s)
+}
+
+// triggerTime formats a time as RFC3339 UTC, with "-" for a nil or zero time.
+func triggerTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// writeTriggerRows prints rows as an aligned table.
+func writeTriggerRows(out io.Writer, rows [][]string) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for _, row := range rows {
+		if _, err := fmt.Fprintln(w, strings.Join(row, "\t")); err != nil {
+			return fmt.Errorf("failed to write output: %w", err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("failed to write output: %w", err)
+	}
+	return nil
+}
+
+// writeTriggerLine prints one line.
+func writeTriggerLine(out io.Writer, format string, args ...any) error {
+	if _, err := fmt.Fprintf(out, format+"\n", args...); err != nil {
+		return fmt.Errorf("failed to write output: %w", err)
+	}
+	return nil
+}
+
+func runWorkflowTriggerList(cmd *cobra.Command, _ []string) error {
+	var result triggerListResponse
+	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, triggerListPath, "", &result); err != nil {
+		return err
+	}
+	if len(result.Triggers) == 0 {
+		return writeTriggerLine(cmd.OutOrStdout(), "No triggers.")
+	}
+	sort.SliceStable(result.Triggers, func(i, j int) bool {
+		a, b := result.Triggers[i], result.Triggers[j]
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.ID < b.ID
+	})
+	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN"}}
+	for _, t := range result.Triggers {
+		next := "-"
+		if t.Schedule != nil {
+			next = triggerTime(t.Schedule.NextExecution)
+		}
+		rows = append(rows, []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
+			triggerCell(t.Status), triggerCell(t.WorkflowName), next})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), rows)
+}
+
+func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
+	id := args[0]
+	path, err := workflowTriggerPath(id, "")
+	if err != nil {
+		return err
+	}
+	var t triggerRecord
+	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, path, id, &t); err != nil {
+		return err
+	}
+	if t.ID != id {
+		return fmt.Errorf("controller did not return trigger %q (got id %q)", id, t.ID)
+	}
+	rows := [][]string{
+		{"id:", triggerCell(t.ID)}, {"name:", triggerCell(t.Name)}, {"type:", triggerCell(t.Type)},
+		{"status:", triggerCell(t.Status)}, {"workflow:", triggerCell(t.WorkflowName)},
+	}
+	if t.Ownerless {
+		rows = append(rows, []string{"ownerless:", "true"})
+	}
+	if s := t.Schedule; s != nil {
+		rows = append(rows,
+			[]string{"cron:", triggerCell(s.CronExpression)},
+			[]string{"schedule_enabled:", strconv.FormatBool(s.Enabled)},
+			[]string{"last_run:", triggerTime(s.LastExecution)},
+			[]string{"next_run:", triggerTime(s.NextExecution)})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), rows)
+}
+
+func runWorkflowTriggerExecutions(cmd *cobra.Command, args []string) error {
+	id := args[0]
+	path, err := workflowTriggerPath(id, "/executions")
+	if err != nil {
+		return err
+	}
+	if workflowTriggerLimit < 1 {
+		return fmt.Errorf("--limit must be at least 1, got %d", workflowTriggerLimit)
+	}
+	var result triggerExecutionsResponse
+	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, path+"?limit="+strconv.Itoa(workflowTriggerLimit), id, &result); err != nil {
+		return err
+	}
+	if len(result.Executions) == 0 {
+		return writeTriggerLine(cmd.OutOrStdout(), "No executions.")
+	}
+	rows := [][]string{{"ID", "STATUS", "STARTED", "ENDED", "WORKFLOW EXECUTION", "ERROR"}}
+	for _, e := range result.Executions {
+		rows = append(rows, []string{triggerCell(e.ID), triggerCell(e.Status), triggerTime(&e.StartTime),
+			triggerTime(e.EndTime), triggerCell(e.WorkflowExecutionID), triggerCell(e.Error)})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), rows)
+}
+
+// newWorkflowTriggerToggleRun returns the run function of enable or disable: verb is the route
+// suffix and past the word printed on success.
+func newWorkflowTriggerToggleRun(verb, past string) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		id := args[0]
+		path, err := workflowTriggerPath(id, "/"+verb)
+		if err != nil {
+			return err
+		}
+		var result triggerStatusResponse
+		if err := callWorkflowTrigger(cmd.Context(), http.MethodPost, path, id, &result); err != nil {
+			return err
+		}
+		return writeTriggerLine(cmd.OutOrStdout(), "Trigger %s %s (status: %s)", triggerText(id), past, triggerText(result.Status))
+	}
+}

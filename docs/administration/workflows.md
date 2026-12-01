@@ -224,11 +224,93 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
+### cfg workflow trigger
+
+List workflow triggers, show one, print its executions, and disable or enable it, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
+
+```bash
+cfg workflow trigger list
+cfg workflow trigger show <id>
+cfg workflow trigger executions <id> [--limit N]
+cfg workflow trigger disable <id>
+cfg workflow trigger enable <id>
+```
+
+`<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent.
+
+**`list`** prints a plain-text table with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, sorted by name. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` for a trigger that has none.
+
+```
+ID                                            NAME           TYPE      STATUS    WORKFLOW       NEXT RUN
+trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10  nightly-patch  schedule  active    patch-servers  2026-12-02T02:00:00Z
+trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa  ticket-opened  webhook   inactive  triage-ticket  -
+```
+
+When the controller returns no triggers, exits 0 and prints:
+
+```
+No triggers.
+```
+
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; and for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `-` for a time the trigger does not have).
+
+```
+id:                trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
+name:              nightly-patch
+type:              schedule
+status:            active
+workflow:          patch-servers
+cron:              0 2 * * *
+schedule_enabled:  true
+last_run:          2026-12-01T02:00:00Z
+next_run:          2026-12-02T02:00:00Z
+```
+
+**`executions <id>`** prints the executions that `GET /api/v1/triggers/{id}/executions` returns for the trigger, in the order the controller returns them (newest first), with columns ID, STATUS, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. Times are UTC; `-` stands for a value the execution does not have. `--limit` is sent to the controller as the `limit` query parameter.
+
+```
+ID                                         STATUS   STARTED               ENDED                 WORKFLOW EXECUTION          ERROR
+exec_7c1e4b90-9f6a-4d2c-b0f3-2a5d8e6c4f17  success  2026-12-01T09:30:00Z  2026-12-01T09:30:01Z  exec_1782879897336049056_1  -
+exec_a94f3d06-5b1c-4e8d-8c7a-3f2e1d0b9c58  failed   2026-11-30T16:12:00Z  2026-11-30T16:12:00Z  -                           workflow patch-servers not found
+```
+
+The WORKFLOW EXECUTION value is the execution id that [`cfg workflow status`](#cfg-workflow-status) takes, with the trigger's workflow as `--workflow`:
+
+```bash
+cfg workflow status exec_1782879897336049056_1 --workflow patch-servers --url=https://controller.example.com
+```
+
+When the controller returns no executions, exits 0 and prints:
+
+```
+No executions.
+```
+
+**`disable <id>`** and **`enable <id>`** print the status the controller returns:
+
+```
+Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 disabled (status: inactive)
+Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 enabled (status: active)
+```
+
+`enable` asks for a presence tap, because its route needs one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` takes no tap.
+
+For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--limit` | 50 | Maximum number of executions to print (`executions` only; at least 1) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
+
 ---
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. The `cfg` CLI has no trigger command; triggers are managed in the web console and through the `/api/v1/triggers` routes, which require the `trigger:manage` permission.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which require the `trigger:manage` permission. `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
