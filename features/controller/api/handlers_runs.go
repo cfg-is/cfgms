@@ -484,26 +484,6 @@ func (s *Server) enforceRunIDTargetScope(w http.ResponseWriter, filter fleet.Fil
 	return true
 }
 
-// lookupRunScriptMetadata looks up script metadata for per-steward parameter
-// resolution. Non-fatal if the repo is unavailable or the script is not found —
-// params resolve from runtime overrides and defaults only.
-func (s *Server) lookupRunScriptMetadata(tenantID string, req *postRunScriptRequest) *scriptmodule.ScriptMetadata {
-	if s.scriptRepo == nil {
-		return nil
-	}
-	var vs *scriptmodule.VersionedScript
-	var getErr error
-	if resolver, isTenantLib := s.scriptRepo.(scriptmodule.TenantScriptResolver); isTenantLib {
-		vs, getErr = resolver.GetForTenant(tenantID, req.ScriptID, req.ScriptVersion)
-	} else {
-		vs, getErr = s.scriptRepo.Get(req.ScriptID, req.ScriptVersion)
-	}
-	if getErr == nil && vs != nil {
-		return vs.Metadata
-	}
-	return nil
-}
-
 // lookupRunScriptPrivilege looks up admin-configured privilege metadata: DNA path
 // overrides for parameter resolution and the required API scope (Issue #1675). The
 // scope is read from the store — never from the request body — so callers cannot
@@ -522,8 +502,73 @@ func (s *Server) lookupRunScriptPrivilege(ctx context.Context, tenantID, scriptI
 	return meta.ParamPlatformBindings, meta.RequiredAPIScope
 }
 
+// decodeRunScriptRequest decodes and validates the body of POST /api/v1/runs/script
+// and parses its target. It writes the response and returns ok=false on refusal.
+func (s *Server) decodeRunScriptRequest(w http.ResponseWriter, r *http.Request) (req postRunScriptRequest, filter fleet.Filter, ok bool) {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
+		return req, filter, false
+	}
+	if req.ScriptID == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "script_id is required", "MISSING_SCRIPT_ID")
+		return req, filter, false
+	}
+	if req.Shell != "" && !allowedShells[req.Shell] {
+		s.writeUnsupportedRunShell(w, req.Shell)
+		return req, filter, false
+	}
+	filter, ok = s.parseRunTargetAndRequireFleet(w, req.Target)
+	return req, filter, ok
+}
+
+// authorizeRunScriptTargets applies the tenant scope check for explicit id: targets
+// (Issue #4335), mirroring handlePostRunCommand's enforceExecTenantScope gate: a
+// root-scoped caller (mTLS admin) is unrestricted; a tenant-scoped caller may only
+// target stewards within its own subtree. It then resolves the run's targets once
+// and authorizes them against ADR-025's tenant-crossing boundary; exactly this list
+// is dispatched (Issue #4554).
+func (s *Server) authorizeRunScriptTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	if !scope.IsRoot() { //architecture:allow-root-scope -- a root caller's targets pass the crossing in resolveAuthorizedRunTargets below
+		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
+			return s.enforceExecTenantScopeForCallerScope(r.Context(), deviceID, scope)
+		}) {
+			return nil, false
+		}
+	}
+	return s.resolveAuthorizedRunTargets(w, r, principal, tenantID, filter)
+}
+
+// readRunScript reads the version the run delivers from the caller tenant's library
+// once. It writes the refusal and returns ok=false when the tenant is empty, the
+// library is unavailable or the script or version is not found.
+func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
+	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
+		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
+		return nil, false
+	}
+	resolver, isTenantLib := s.scriptRepo.(scriptmodule.TenantScriptResolver)
+	if !isTenantLib {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	vs, err := resolver.GetForTenant(tenantID, req.ScriptID, req.ScriptVersion)
+	if err != nil {
+		s.logger.Warn("Run script refused: the script could not be read from the library",
+			"script_id", logging.SanitizeLogValue(req.ScriptID),
+			"script_version", logging.SanitizeLogValue(req.ScriptVersion),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
+		s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "SCRIPT_NOT_FOUND")
+		return nil, false
+	}
+	return vs, true
+}
+
 // handlePostRunScript handles POST /api/v1/runs/script.
-// Creates a run record and fans out one QueuedExecution per matched steward.
+// Reads the requested script version from the caller tenant's library once, pins
+// the run to it and fans out one QueuedExecution per matched steward.
 func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 	if s.runManager == nil || s.runExecutionQueue == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE")
@@ -535,48 +580,20 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req postRunScriptRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
-		return
-	}
-	if req.ScriptID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "script_id is required", "MISSING_SCRIPT_ID")
-		return
-	}
-
-	if req.Shell != "" && !allowedShells[req.Shell] {
-		s.writeUnsupportedRunShell(w, req.Shell)
-		return
-	}
-
-	filter, ok := s.parseRunTargetAndRequireFleet(w, req.Target)
+	req, filter, ok := s.decodeRunScriptRequest(w, r)
 	if !ok {
 		return
 	}
 
-	// Tenant scope check for explicit id: targets (Issue #4335), mirroring
-	// handlePostRunCommand's enforceExecTenantScope gate — a root-scoped caller
-	// (mTLS admin) is unrestricted; a tenant-scoped caller may only target stewards
-	// within its own subtree. selector.Parse populates filter.IDs (comma-OR list);
-	// filter.DeviceID is the legacy query-param path only.
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if !scope.IsRoot() { //architecture:allow-root-scope -- a root caller's targets pass the crossing in resolveAuthorizedRunTargets below
-		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
-			return s.enforceExecTenantScopeForCallerScope(r.Context(), deviceID, scope)
-		}) {
-			return
-		}
-	}
-
-	// Resolve the run's targets once and authorize them against ADR-025's
-	// tenant-crossing boundary; exactly this list is dispatched (Issue #4554).
-	devices, ok := s.resolveAuthorizedRunTargets(w, r, principal, tenantID, filter)
+	devices, ok := s.authorizeRunScriptTargets(w, r, principal, tenantID, filter)
 	if !ok {
 		return
 	}
 
-	scriptMeta := s.lookupRunScriptMetadata(tenantID, &req)
+	vs, ok := s.readRunScript(w, tenantID, &req)
+	if !ok {
+		return
+	}
 	paramPlatformBindings, requiredAPIScope := s.lookupRunScriptPrivilege(r.Context(), tenantID, req.ScriptID)
 
 	runID, err := controllerrun.SynthesizeScriptRunForDevices(
@@ -588,10 +605,16 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 		principal.ID,
 		filter,
 		req.ScriptID,
-		req.ScriptVersion,
+		controllerrun.ScriptRunPin{
+			OwnerTenant:      tenantID,
+			Version:          vs.Metadata.Version.String(),
+			ApprovalHash:     scriptmodule.ScriptApprovalHash(tenantID, vs),
+			ContentHash:      vs.Hash,
+			RequestedVersion: req.ScriptVersion,
+		},
 		scriptmodule.ShellType(req.Shell),
 		req.Params,
-		scriptMeta,
+		vs.Metadata,
 		paramPlatformBindings,
 		requiredAPIScope,
 	)

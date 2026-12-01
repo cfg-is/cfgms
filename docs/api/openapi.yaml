@@ -783,7 +783,13 @@ paths:
         optional shell must be one of bash, sh, powershell, pwsh or cmd; any other
         value is rejected with 400 UNSUPPORTED_SHELL. The error message lists the
         allowed shells and never echoes control characters from the submitted
-        value. A missing script_id is 400 MISSING_SCRIPT_ID.
+        value. A missing script_id is 400 MISSING_SCRIPT_ID. The script is read
+        once from the caller's tenant library before the run is created, and the
+        run is pinned to the version read: every matched steward receives exactly
+        that version or nothing. A caller without a tenant is 400
+        TENANT_REQUIRED. An unknown script or script_version is 404
+        SCRIPT_NOT_FOUND and creates no run. A controller with no script library
+        configured answers 503 SERVICE_UNAVAILABLE.
       operationId: postRunScript
       tags:
         - Steward Actions
@@ -802,7 +808,7 @@ paths:
                   type: string
                 script_version:
                   type: string
-                  description: Empty means latest
+                  description: Empty means the latest version at the time of the request
                 shell:
                   type: string
                   enum: [bash, sh, powershell, pwsh, cmd]
@@ -818,6 +824,10 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: SCRIPT_NOT_FOUND; the script or the named version is not in the caller's tenant library
+        '503':
+          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, or no script library is configured
 
   /runs/{runId}:
     get:
@@ -825,7 +835,11 @@ paths:
       description: >-
         Returns the run record, including kind (script or steward_action). Served
         by every node from the shared run store. A run outside the caller's
-        tenant scope is a 404.
+        tenant scope is a 404. A run of a library script also returns
+        script_version (the library version the run is pinned to), script_hash
+        (the library's content hash of that version) and
+        script_version_requested (the version the caller of POST /runs/script
+        named; absent when the caller named none).
       operationId: getRun
       tags:
         - Steward Actions
@@ -853,7 +867,9 @@ paths:
         controller's text for an outcome it assigned itself: "expired, not run"
         for an action never delivered before its 2 minute queue TTL, "sent, no
         result reported" for one sent but never reported. The steward's raw
-        error text is never returned.
+        error text is never returned. Each job of a library script run carries
+        script_version and script_hash, the pinned version and its content hash;
+        for a job that ran they are what its steward received.
       operationId: getRunJobs
       tags:
         - Steward Actions

@@ -130,6 +130,10 @@ func stampOperatorPrincipal(metadata map[string]interface{}, createdBy string) {
 // The filter is tenant-scoped: filter.TenantID is always overwritten with tenantID
 // so that a principal cannot target devices outside its own tenant.
 //
+// pin is the operator pin: every queued command carries it and the run and job
+// records hold its version and content hash. A pin that is incomplete or carries a
+// guard field is refused before anything is created.
+//
 // runtimeParams are operator-supplied overrides. scriptMeta (optional) and
 // paramPlatformBindings (optional) drive per-device parameter resolution via
 // ResolveParams; when scriptMeta is nil the runtime params are used as-is.
@@ -144,20 +148,24 @@ func SynthesizeScriptRun(
 	fleetQuery fleet.FleetQuery,
 	tenantID, createdBy string,
 	filter fleet.Filter,
-	scriptRef, scriptVersion string,
+	scriptRef string,
+	pin ScriptRunPin,
 	shell scriptmodule.ShellType,
 	runtimeParams map[string]string,
 	scriptMeta *scriptmodule.ScriptMetadata,
 	paramPlatformBindings map[string]string,
 	requiredAPIScope []string,
 ) (string, error) {
+	if err := validateOperatorPin(pin); err != nil {
+		return "", err
+	}
 	filter.TenantID = tenantID
 	devices, err := fleetQuery.Search(ctx, filter)
 	if err != nil {
 		return "", fmt.Errorf("synthesize script run: fleet search: %w", err)
 	}
 	return SynthesizeScriptRunForDevices(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, scriptVersion, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope)
+		scriptRef, pin, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope)
 }
 
 // SynthesizeScriptRunForDevices is SynthesizeScriptRun over an already-resolved
@@ -171,36 +179,62 @@ func SynthesizeScriptRunForDevices(
 	devices []fleet.StewardResult,
 	tenantID, createdBy string,
 	filter fleet.Filter,
-	scriptRef, scriptVersion string,
+	scriptRef string,
+	pin ScriptRunPin,
 	shell scriptmodule.ShellType,
 	runtimeParams map[string]string,
 	scriptMeta *scriptmodule.ScriptMetadata,
 	paramPlatformBindings map[string]string,
 	requiredAPIScope []string,
 ) (string, error) {
+	if err := validateOperatorPin(pin); err != nil {
+		return "", err
+	}
 	return synthesizeScriptRun(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, scriptVersion, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope, nil)
+		scriptRef, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope, pin)
 }
 
-// ScriptRunPin binds a synthesized run to the library object an approval
-// evaluation decided on and to the automation run that started it (ADR-036).
-// OwnerTenant, Version and ApprovalHash pin every queued command to exactly that
-// owner-library version; GuardRunID and GuardGrantID are the persisted guard
-// reference the queue re-checks at dequeue and before dispatch.
+// ScriptRunPin binds a synthesized run to the library object it delivers. OwnerTenant,
+// Version and ApprovalHash pin every queued command to exactly that owner-library
+// version; ContentHash is the library's content hash of that version (not the
+// approval hash) and is recorded on the run and its jobs; RequestedVersion is the
+// version the caller named, empty when the caller asked for the latest. A pin
+// without guard fields is an operator run; with both GuardRunID and GuardGrantID
+// it is a grant run (ADR-036), and the guard reference is what the queue re-checks
+// at dequeue and before dispatch.
 type ScriptRunPin struct {
-	OwnerTenant  string
-	Version      string
-	ApprovalHash string
-	GuardRunID   string
-	GuardGrantID string
+	OwnerTenant      string
+	Version          string
+	ApprovalHash     string
+	ContentHash      string
+	RequestedVersion string
+	GuardRunID       string
+	GuardGrantID     string
+}
+
+func (p ScriptRunPin) complete() bool {
+	return p.OwnerTenant != "" && p.Version != "" && p.ApprovalHash != "" && p.ContentHash != ""
+}
+
+// guarded reports whether the pin names any part of a guard reference. Half a
+// reference counts: such a pin is never treated as an operator run.
+func (p ScriptRunPin) guarded() bool {
+	return p.GuardRunID != "" || p.GuardGrantID != ""
+}
+
+func validateOperatorPin(pin ScriptRunPin) error {
+	if !pin.complete() || pin.guarded() {
+		return errors.New("synthesize script run: an operator run needs a pin with owner tenant, version, approval hash and content hash, and no guard")
+	}
+	return nil
 }
 
 // SynthesizeScriptRunForDevicesPinned is SynthesizeScriptRunForDevices for a run
 // started under an automation grant: every queued command carries pin (the
-// evaluated owner tenant, version and approval hash) and the guard reference, and
-// scriptVersion is pin.Version. The run is not stamped with an operator principal,
-// since a grant is not an operator and must not pass the locked-steward operator
-// gate. A pin missing any field is refused before anything is created.
+// evaluated owner tenant, version and approval hash) and the guard reference. The
+// run is not stamped with an operator principal, since a grant is not an operator
+// and must not pass the locked-steward operator gate. A pin missing any field,
+// including ContentHash, is refused before anything is created.
 func SynthesizeScriptRunForDevicesPinned(
 	ctx context.Context,
 	manager *Manager,
@@ -214,14 +248,15 @@ func SynthesizeScriptRunForDevicesPinned(
 	scriptMeta *scriptmodule.ScriptMetadata,
 	pin ScriptRunPin,
 ) (string, error) {
-	if pin.OwnerTenant == "" || pin.Version == "" || pin.ApprovalHash == "" || pin.GuardRunID == "" || pin.GuardGrantID == "" {
-		return "", errors.New("synthesize script run: a pinned run needs owner tenant, version, approval hash, run id and grant id")
+	if !pin.complete() || pin.GuardRunID == "" || pin.GuardGrantID == "" {
+		return "", errors.New("synthesize script run: a pinned run needs owner tenant, version, approval hash, content hash, run id and grant id")
 	}
 	return synthesizeScriptRun(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, pin.Version, shell, runtimeParams, scriptMeta, nil, nil, &pin)
+		scriptRef, shell, runtimeParams, scriptMeta, nil, nil, pin)
 }
 
-// synthesizeScriptRun is the shared body: pin is nil for an operator run.
+// synthesizeScriptRun is the shared body of the operator and grant runs; pin has
+// been validated by the caller.
 func synthesizeScriptRun(
 	ctx context.Context,
 	manager *Manager,
@@ -229,13 +264,13 @@ func synthesizeScriptRun(
 	devices []fleet.StewardResult,
 	tenantID, createdBy string,
 	filter fleet.Filter,
-	scriptRef, scriptVersion string,
+	scriptRef string,
 	shell scriptmodule.ShellType,
 	runtimeParams map[string]string,
 	scriptMeta *scriptmodule.ScriptMetadata,
 	paramPlatformBindings map[string]string,
 	requiredAPIScope []string,
-	pin *ScriptRunPin,
+	pin ScriptRunPin,
 ) (string, error) {
 	filter.TenantID = tenantID
 
@@ -250,15 +285,18 @@ func synthesizeScriptRun(
 	now := time.Now().UTC()
 
 	run := &RunRecord{
-		RunID:     runID,
-		TenantID:  tenantID,
-		CreatedBy: createdBy,
-		CreatedAt: now,
-		Status:    RunStatusPending,
-		Filter:    filter,
-		ScriptRef: scriptRef,
-		Shell:     shell,
-		JobCount:  len(devices),
+		RunID:                  runID,
+		TenantID:               tenantID,
+		CreatedBy:              createdBy,
+		CreatedAt:              now,
+		Status:                 RunStatusPending,
+		Filter:                 filter,
+		ScriptRef:              scriptRef,
+		ScriptVersion:          pin.Version,
+		ScriptHash:             pin.ContentHash,
+		ScriptVersionRequested: pin.RequestedVersion,
+		Shell:                  shell,
+		JobCount:               len(devices),
 	}
 	if err := manager.store.CreateRun(run); err != nil {
 		return "", fmt.Errorf("synthesize script run: create run: %w", err)
@@ -272,12 +310,14 @@ func synthesizeScriptRun(
 		executionID := uuid.New().String()
 
 		job := &JobRecord{
-			JobID:       jobID,
-			RunID:       runID,
-			DeviceID:    device.ID,
-			ExecutionID: executionID,
-			Status:      JobStatusPending,
-			CreatedAt:   now,
+			JobID:         jobID,
+			RunID:         runID,
+			DeviceID:      device.ID,
+			ExecutionID:   executionID,
+			Status:        JobStatusPending,
+			CreatedAt:     now,
+			ScriptVersion: pin.Version,
+			ScriptHash:    pin.ContentHash,
 		}
 		progress.jobIDs = append(progress.jobIDs, jobID)
 		if err := manager.store.CreateJob(job); err != nil {
@@ -286,7 +326,7 @@ func synthesizeScriptRun(
 
 		qe := newScriptExecution(scriptExecutionSpec{
 			executionID: executionID, runID: runID, jobID: jobID, tenantID: tenantID, createdBy: createdBy,
-			scriptRef: scriptRef, scriptVersion: scriptVersion, shell: shell, params: resolvedByDevice[device.ID],
+			scriptRef: scriptRef, shell: shell, params: resolvedByDevice[device.ID],
 			idempotent: idempotent, requiredAPIScope: requiredAPIScope, pin: pin,
 		})
 		if err := progress.enqueue(executionQueue, device.ID, qe); err != nil {
@@ -316,20 +356,21 @@ func resolveDeviceParams(devices []fleet.StewardResult, scriptMeta *scriptmodule
 }
 
 // scriptExecutionSpec is what one queued script execution of a synthesized run is
-// built from. pin is nil for an operator run.
+// built from.
 type scriptExecutionSpec struct {
 	executionID, runID, jobID, tenantID, createdBy string
-	scriptRef, scriptVersion                       string
+	scriptRef                                      string
 	shell                                          scriptmodule.ShellType
 	params                                         map[string]string
 	idempotent                                     bool
 	requiredAPIScope                               []string
-	pin                                            *ScriptRunPin
+	pin                                            ScriptRunPin
 }
 
-// newScriptExecution builds the queue entry of one device. An operator run records
-// the operator on it; a pinned (grant) run carries the pin and the guard reference
-// instead and is never stamped with an operator principal.
+// newScriptExecution builds the queue entry of one device. Every entry carries the
+// pin; an operator run (a pin without guard) also records the operator on it, and a
+// grant run carries the guard reference instead and is never stamped with an
+// operator principal.
 func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution {
 	meta := map[string]interface{}{
 		"workflow_run_id": spec.runID,
@@ -339,7 +380,7 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 	if spec.idempotent {
 		meta["idempotent"] = true
 	}
-	if spec.pin == nil {
+	if !spec.pin.guarded() {
 		stampOperatorPrincipal(meta, spec.createdBy)
 	}
 	if len(spec.requiredAPIScope) > 0 {
@@ -348,13 +389,14 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 	qe := &scriptmodule.QueuedExecution{
 		ExecutionID:   spec.executionID,
 		ScriptRef:     spec.scriptRef,
-		ScriptVersion: spec.scriptVersion,
+		ScriptVersion: spec.pin.Version,
 		Shell:         spec.shell,
 		Parameters:    spec.params,
 		Metadata:      meta,
 	}
-	if spec.pin != nil {
-		qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash).WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
+	qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
+	if spec.pin.guarded() {
+		qe.WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
 	}
 	return qe
 }

@@ -24,6 +24,7 @@ import (
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 
 	_ "modernc.org/sqlite"
@@ -959,6 +960,68 @@ func TestDispatcher_IdempotentScript_RequeuesOnFirstFailure(t *testing.T) {
 		"re-queued execution must carry the original run ID")
 	assert.Equal(t, "job-idem-1", retryExecs[0].Metadata["job_id"],
 		"re-queued execution must carry the original job ID")
+}
+
+func pinnedLibraryScript(version *script.Version, content string) *script.VersionedScript {
+	return &script.VersionedScript{
+		Metadata: &script.ScriptMetadata{
+			ID: "pinned-idem", Name: "pinned-idem", Version: version,
+			Shell: script.ShellBash, Platform: []string{"linux"},
+		},
+		Content:   content,
+		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+	}
+}
+
+// TestDispatcher_IdempotentPinnedScript_RetryKeepsPin verifies that the retry of
+// a pinned idempotent execution is accepted by the queue and still delivers the
+// pinned version after a higher version is published.
+func TestDispatcher_IdempotentPinnedScript_RetryKeepsPin(t *testing.T) {
+	sm := pkgtesting.SetupTestStorage(t)
+	library, err := script.NewTenantScriptRepository(sm.GetConfigStore())
+	require.NoError(t, err)
+	tenantLib, err := library.ForTenant("msp")
+	require.NoError(t, err)
+	v1 := pinnedLibraryScript(&script.Version{Major: 1}, "echo v1\n")
+	require.NoError(t, tenantLib.Create(v1))
+	stored, err := tenantLib.Get("pinned-idem", "1.0.0")
+	require.NoError(t, err)
+
+	cp := &testControlPlane{}
+	q := newTestQueue(t, library)
+	d := newTestDispatcher(t, q, cp)
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(d.Stop)
+
+	qe := idempotentTrackedExec("exec-pin-1", "pinned-idem", "run-pin-1", "job-pin-1")
+	qe.Metadata["tenant_id"] = "msp"
+	qe.WithPin("msp", "1.0.0", script.ScriptApprovalHash("msp", stored))
+	require.NoError(t, q.QueueExecution("device-1", qe))
+	original := q.PeekForDevice("device-1")
+	require.Len(t, original, 1)
+
+	d.OnHeartbeat("device-1")
+	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", "exec-pin-1", 1))
+
+	var retry []*script.QueuedExecution
+	require.Eventually(t, func() bool {
+		retry = q.PeekForDevice("device-1")
+		return len(retry) == 1 && retry[0].ExecutionID != "exec-pin-1"
+	}, 2*time.Second, 10*time.Millisecond, "pinned idempotent failure must re-queue a retry")
+	assert.Equal(t, 1, retry[0].Metadata["retry_count"])
+	for _, k := range []string{script.MetaPinOwnerTenant, script.MetaPinVersion, script.MetaPinApprovalHash} {
+		assert.NotEmpty(t, original[0].Metadata[k], k)
+		assert.Equal(t, original[0].Metadata[k], retry[0].Metadata[k], k)
+	}
+
+	v2 := pinnedLibraryScript(&script.Version{Major: 2}, "echo v2\n")
+	require.NoError(t, tenantLib.Update(v2))
+
+	prep, err := q.PrepareExecutionForDevice(context.Background(), "device-1", "msp", retry[0])
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0", prep.ScriptVersion)
+	assert.Equal(t, "echo v1\n", prep.ScriptContent)
 }
 
 // TestDispatcher_IdempotentScript_SecondFailureSetsJobFailed verifies that when
