@@ -31,6 +31,7 @@ import {
   useRunJobs,
   useJobList,
   setPrivilege,
+  cancelRun,
   RUN_POLL_INTERVAL,
   RUN_TERMINAL,
 } from './useScripts.ts'
@@ -499,6 +500,73 @@ describe('useRunStatus', () => {
     expect(RUN_TERMINAL.has('failed')).toBe(true)
   })
 
+  it('keeps the last run while the next poll is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.run?.status).toBe('running')
+    expect(result.current.loading).toBe(false)
+
+    await act(async () => {
+      answer(makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })))
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+  })
+
+  it('keeps the last run and reports the error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    expect(result.current.run?.status).toBe('running')
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+    expect(result.current.error).toBeNull()
+  })
+
+  it('shows nothing of the previous run after the run ID changes', async () => {
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-a', status: 'completed' })),
+    )
+    const { result, rerender } = renderHook(({ id }) => useRunStatus(id), {
+      initialProps: { id: 'run-a' },
+    })
+    await waitFor(() => expect(result.current.run?.run_id).toBe('run-a'))
+
+    fetchMock.mockReturnValueOnce(new Promise(() => {}))
+    rerender({ id: 'run-b' })
+    expect(result.current.run).toBeNull()
+    expect(result.current.loading).toBe(true)
+  })
+
   it('all terminal states are in RUN_TERMINAL', () => {
     expect(RUN_TERMINAL.has('completed')).toBe(true)
     expect(RUN_TERMINAL.has('failed')).toBe(true)
@@ -530,6 +598,85 @@ describe('useRunJobs', () => {
     expect(result.current.jobs).toHaveLength(1)
     expect(result.current.jobs[0]!.job_id).toBe('job-1')
     expect(result.current.error).toBeNull()
+  })
+
+  it('keeps the last jobs while the next poll is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.jobs).toHaveLength(1)
+    expect(result.current.loading).toBe(false)
+
+    await act(async () => {
+      answer(
+        makeSuccessResponse([makeJobRecord(), makeJobRecord({ job_id: 'job-2', device_id: 's-2' })]),
+      )
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(2))
+  })
+
+  it('keeps the last jobs and reports the error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    expect(result.current.jobs).toHaveLength(1)
+  })
+
+  it('fetches the jobs once more when the run turns terminal', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse([makeJobRecord({ status: 'running', output: '' })]),
+    )
+    const { result, rerender } = renderHook(({ terminal }) => useRunJobs('run-1', terminal), {
+      initialProps: { terminal: false },
+    })
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe('running'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse([makeJobRecord({ status: 'completed', output: 'done' })]),
+    )
+    rerender({ terminal: true })
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe('completed'))
+    expect(result.current.jobs[0]?.output).toBe('done')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows no jobs of the previous run after the run ID changes', async () => {
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result, rerender } = renderHook(({ id }) => useRunJobs(id, true), {
+      initialProps: { id: 'run-a' },
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    fetchMock.mockReturnValueOnce(new Promise(() => {}))
+    rerender({ id: 'run-b' })
+    expect(result.current.jobs).toEqual([])
+    expect(result.current.loading).toBe(true)
   })
 
   it('does not start polling when isRunTerminal is true', async () => {
@@ -622,5 +769,52 @@ describe('useScripts setPrivilege', () => {
     await expect(
       setPrivilege('script-1', { required_api_scope: [], param_platform_bindings: { p: 'amiga' } }),
     ).rejects.toThrow('bad platform "amiga"')
+  })
+})
+
+// ── cancelRun ────────────────────────────────────────────────────────────────
+
+describe('useScripts cancelRun', () => {
+  it('cancelRun sends DELETE', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(makeSuccessResponse({ cancelled: true })),
+    )
+    await expect(cancelRun('run-1')).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('/api/v1/runs/run-1')
+    expect(init?.method).toBe('DELETE')
+
+    await cancelRun('run/1 x')
+    expect(String(fetchMock.mock.calls[1]![0])).toBe('/api/v1/runs/run%2F1%20x')
+
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: { code: 'ALREADY_TERMINAL', message: 'Run is already in a terminal state' },
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    )
+    const rejection = cancelRun('run-1')
+    await expect(rejection).rejects.toBeInstanceOf(Error)
+    await expect(rejection).rejects.toHaveProperty('message', 'Run is already in a terminal state')
+  })
+
+  it('falls back to the status code when the error body is not JSON', async () => {
+    fetchMock.mockResolvedValue(new Response('upstream exploded', { status: 500 }))
+    await expect(cancelRun('run-1')).rejects.toThrow('Cancel failed — 500')
+  })
+
+  it('accepts the string form of the error field', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'boom' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    await expect(cancelRun('run-1')).rejects.toThrow('boom')
   })
 })

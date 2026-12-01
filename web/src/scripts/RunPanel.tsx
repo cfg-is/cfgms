@@ -5,9 +5,9 @@
  * Run panel (Issue #2988): selector-targeted script run with a confirm step
  * that shows the resolved steward count before committing.
  *
- * POST /api/v1/runs/script returns { data: { run_id } }; useRunStatus then
- * polls GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs until
- * the run reaches a terminal state.
+ * POST /api/v1/runs/script returns { data: { run_id } }; RunDetail then
+ * renders the status and per-device jobs, polling GET /api/v1/runs/{run_id}
+ * and GET /api/v1/runs/{run_id}/jobs until the run reaches a terminal state.
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data — rendered as JSX text nodes only, never
@@ -32,7 +32,8 @@ import {
   SignCancelledError,
   signContent,
 } from '../fleet/signAction.ts'
-import { useRunStatus, useRunJobs, type ScriptMetadata } from './useScripts.ts'
+import RunDetail from './RunDetail.tsx'
+import type { ScriptMetadata } from './useScripts.ts'
 
 interface RunPanelProps {
   script: ScriptMetadata
@@ -60,23 +61,6 @@ function utf8ToBase64(text: string): string {
   return btoa(binary)
 }
 
-function runStatusTone(status: string): string {
-  switch (status) {
-    case 'completed':
-      return 'ok'
-    case 'failed':
-    case 'cancelled':
-      return 'crit'
-    case 'running':
-    case 'pending':
-      return 'warn'
-    default:
-      return 'neutral'
-  }
-}
-
-const RUN_TERMINAL_SET = new Set(['completed', 'failed', 'cancelled'])
-
 export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [mode, setMode] = useState<'script' | 'command'>('script')
   const [commandText, setCommandText] = useState('')
@@ -95,10 +79,6 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
-
-  const { run: runStatus } = useRunStatus(activeRunId)
-  const isRunTerminal = runStatus !== null && RUN_TERMINAL_SET.has(runStatus.status)
-  const { jobs: runJobs } = useRunJobs(activeRunId, isRunTerminal)
 
   async function handleResolve() {
     if (!selector.trim()) {
@@ -407,51 +387,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
           </div>
         )}
 
-        {activeRunId !== null && runStatus !== null && (
-          <div className="cfg-push-status" data-testid="run-status">
-            <span className={`pill ${runStatusTone(runStatus.status)}`}>
-              <span className="dot" />
-              {runStatus.status}
-            </span>
-            <span className="mono2">
-              Run ID: {activeRunId}
-            </span>
-            <span className="mono2">
-              Jobs: {runStatus.completed_jobs}/{runStatus.job_count}
-              {runStatus.failed_jobs > 0
-                ? ` (${runStatus.failed_jobs} failed)`
-                : ''}
-            </span>
-          </div>
-        )}
-
-        {runJobs.length > 0 && (
-          <div className="cfg-deployment-breakdown" data-testid="run-jobs-table-container">
-            <table className="tbl" data-testid="run-jobs-table">
-              <thead>
-                <tr>
-                  <th>Steward</th>
-                  <th>Status</th>
-                  <th>Exit code</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runJobs.map((j) => (
-                  <tr key={j.job_id} data-testid="run-job-row">
-                    <td><span className="mono2">{j.device_id}</span></td>
-                    <td>
-                      <span className={`pill ${runStatusTone(j.status)}`}>
-                        <span className="dot" />
-                        {j.status}
-                      </span>
-                    </td>
-                    <td><span className="mono2">{j.exit_code}</span></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        {activeRunId !== null && <RunDetail key={activeRunId} runId={activeRunId} />}
       </div>
 
       {commandConfirm !== null && (
