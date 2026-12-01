@@ -673,9 +673,9 @@ func (s *StewardSigningMigrationService) attempt(ctx context.Context, publisher 
 	holdTimeout := holdCeiling(timeout)
 	_, err := publisher.PublishCommandWithSignerAndCallback(ctx, stewardID, types.CommandPushSigningCert, params, signer, holdTimeout,
 		func(ev *types.Event) {
-			// The publisher calls back for every event naming the command. A
-			// completion counts as proof of trust only from the steward the
-			// command was sent to.
+			// The publisher delivers only the target steward's terminal event.
+			// The check stays as defence in depth: a completion is proof of
+			// trust.
 			if ev.StewardID != stewardID {
 				return
 			}
