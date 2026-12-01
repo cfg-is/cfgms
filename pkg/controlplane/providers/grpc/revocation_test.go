@@ -7,8 +7,11 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,11 +36,14 @@ type revocationEnv struct {
 	caPEM     []byte
 }
 
+var revocationEnvSeq atomic.Uint64
+
 func newRevocationEnv(t *testing.T) *revocationEnv {
 	t.Helper()
+	org := fmt.Sprintf("CFGMS Test %d", revocationEnvSeq.Add(1))
 	mgr, err := cfgcert.NewManager(&cfgcert.ManagerConfig{
 		StoragePath: t.TempDir(),
-		CAConfig:    &cfgcert.CAConfig{Organization: "CFGMS Test", Country: "US", ValidityDays: 1},
+		CAConfig:    &cfgcert.CAConfig{Organization: org, Country: "US", ValidityDays: 1},
 	})
 	require.NoError(t, err)
 	caPEM, err := mgr.GetCACertificate()
@@ -97,6 +103,25 @@ type errRevocationChecker struct{}
 
 func (errRevocationChecker) IsRevoked(string) (bool, error) {
 	return false, errors.New("revocation store unavailable")
+}
+
+func (e *revocationEnv) caSubject(t *testing.T) pkix.Name {
+	t.Helper()
+	block, _ := pem.Decode(e.caPEM)
+	require.NotNil(t, block)
+	ca, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	return ca.Subject
+}
+
+func TestRevocationEnv_CAOrganizationIsUniquePerEnv(t *testing.T) {
+	t.Parallel()
+	first := newRevocationEnv(t).caSubject(t).Organization
+	second := newRevocationEnv(t).caSubject(t).Organization
+
+	require.NotEmpty(t, first)
+	require.NotEmpty(t, second)
+	assert.NotEqual(t, first, second, "a cross-connection between two envs must present a CA the client does not know by name")
 }
 
 func TestRevocation_RevokedSerialRefused(t *testing.T) {

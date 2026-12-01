@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	quicgo "github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -37,19 +36,8 @@ func openStreamFrom(t *testing.T, srcIP, serverAddr string, tlsCfg *tls.Config, 
 	remote, err := net.ResolveUDPAddr("udp", serverAddr)
 	require.NoError(t, err)
 
-	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		qc, err := quicgo.Dial(ctx, udp, remote, tlsCfg, &quicgo.Config{KeepAlivePeriod: time.Second})
-		if err != nil {
-			return nil, err
-		}
-		st, err := qc.OpenStreamSync(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return &quicStreamConn{Stream: st, conn: qc}, nil
-	}
 	cc, err := grpc.NewClient(quictransport.DialTarget(serverAddr),
-		grpc.WithContextDialer(dialer),
+		grpc.WithContextDialer(quicStreamDialer(udp, remote, tlsCfg)),
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cc.Close() })
@@ -163,7 +151,6 @@ func TestControlChannel_PlainPermissionDeniedIsNotIdentityInUse(t *testing.T) {
 }
 
 func TestControlChannel_ApprovedMachineDisplacesCopyOnOtherHost(t *testing.T) {
-	t.Parallel()
 	env := newProvEnv(t, "steward-disp", baselineJSON)
 	_, reg, port := env.startWildcardServer(t, WithProvenanceChecker(env.spy))
 	tlsCfg, _ := env.sharedClientTLS(t, "steward-disp")
@@ -186,7 +173,6 @@ func TestControlChannel_ApprovedMachineDisplacesCopyOnOtherHost(t *testing.T) {
 }
 
 func TestControlChannel_UnknownProvenanceKeepsFirstConnection(t *testing.T) {
-	t.Parallel()
 	env := newProvEnv(t, "steward-keep", baselineJSON)
 	_, reg, port := env.startWildcardServer(t, WithProvenanceChecker(env.spy))
 	tlsCfg, _ := env.sharedClientTLS(t, "steward-keep")
@@ -213,7 +199,6 @@ func TestControlChannel_UnknownProvenanceKeepsFirstConnection(t *testing.T) {
 }
 
 func TestControlChannel_SameHostReconnectStillReplaces(t *testing.T) {
-	t.Parallel()
 	env := newProvEnv(t, "steward-same", baselineJSON)
 	_, reg, port := env.startWildcardServer(t, WithProvenanceChecker(env.spy))
 	tlsCfg, _ := env.sharedClientTLS(t, "steward-same")
