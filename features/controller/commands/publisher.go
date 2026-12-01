@@ -101,6 +101,21 @@ type pendingCommand struct {
 	OnComplete  func(event *controlplaneTypes.Event)
 	OnTimeout   func()
 	cancelTimer *time.Timer
+
+	// publishing is set until the send has returned. An outcome that arrives
+	// meanwhile is held, not delivered: the send can still fail, and a failed
+	// publish runs neither callback. A nil heldEvent is the timeout.
+	publishing bool
+	held       bool
+	heldEvent  *controlplaneTypes.Event
+}
+
+func (c *pendingCommand) hold(event *controlplaneTypes.Event) {
+	if c.held {
+		return
+	}
+	c.held = true
+	c.heldEvent = event
 }
 
 // Config holds command publisher configuration.
@@ -504,6 +519,13 @@ func (p *Publisher) PublishCommandWithID(ctx context.Context, commandID, steward
 }
 
 // PublishCommandWithCallback publishes a command and waits for completion event.
+//
+// The pending entry and its timer are registered before the command is sent. A
+// steward completion event can reach HandleEventUpdate before SendCommand
+// returns, and an entry registered afterwards would miss it. An event or timeout
+// that arrives during the send is delivered once the send has succeeded. When the
+// publish fails the error is returned and neither callback runs. A callback never
+// runs on the goroutine that called this function.
 func (p *Publisher) PublishCommandWithCallback(
 	ctx context.Context,
 	stewardID string,
@@ -513,43 +535,130 @@ func (p *Publisher) PublishCommandWithCallback(
 	onComplete func(event *controlplaneTypes.Event),
 	onTimeout func(),
 ) (string, error) {
-	commandID, err := p.PublishCommand(withTrackingWindow(ctx, timeout), stewardID, cmdType, params)
+	commandID := uuid.New().String()
+	err := p.sendPending(commandID, stewardID, cmdType, timeout, onComplete, onTimeout, func() error {
+		return p.PublishCommandWithID(withTrackingWindow(ctx, timeout), commandID, stewardID, cmdType, params)
+	})
 	if err != nil {
 		return "", err
 	}
 
-	// Track pending command
-	timer := time.AfterFunc(timeout, func() {
-		p.handleCommandTimeout(commandID)
+	return commandID, nil
+}
+
+// sendPending runs send with the entry registered around it. Every way out of
+// send ends the publishing phase: a sent command keeps its entry, an error or a
+// panic drops it.
+func (p *Publisher) sendPending(
+	commandID, stewardID string,
+	cmdType controlplaneTypes.CommandType,
+	timeout time.Duration,
+	onComplete func(event *controlplaneTypes.Event),
+	onTimeout func(),
+	send func() error,
+) error {
+	p.registerPending(&pendingCommand{
+		CommandID:  commandID,
+		StewardID:  stewardID,
+		Type:       cmdType,
+		SentAt:     time.Now(),
+		Timeout:    timeout,
+		OnComplete: onComplete,
+		OnTimeout:  onTimeout,
+		publishing: true,
 	})
+	sent := false
+	defer func() {
+		if sent {
+			p.publishedPending(commandID)
+			return
+		}
+		p.cancelPending(commandID)
+	}()
+
+	if err := send(); err != nil {
+		return err
+	}
+	sent = true
+	return nil
+}
+
+// registerPending stores the entry and arms its timer under one lock, so
+// handleCommandTimeout cannot run against an entry that is not stored yet.
+func (p *Publisher) registerPending(pending *pendingCommand) {
+	commandID := pending.CommandID
 
 	p.mu.Lock()
-	p.pending[commandID] = &pendingCommand{
-		CommandID:   commandID,
-		StewardID:   stewardID,
-		Type:        cmdType,
-		SentAt:      time.Now(),
-		Timeout:     timeout,
-		OnComplete:  onComplete,
-		OnTimeout:   onTimeout,
-		cancelTimer: timer,
+	defer p.mu.Unlock()
+	p.pending[commandID] = pending
+	pending.cancelTimer = time.AfterFunc(pending.Timeout, func() {
+		p.handleCommandTimeout(commandID)
+	})
+}
+
+// cancelPending drops the entry of a command whose publish failed, and with it
+// any outcome held during the send.
+func (p *Publisher) cancelPending(commandID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pending, exists := p.pending[commandID]
+	if !exists {
+		return
 	}
+	delete(p.pending, commandID)
+	pending.cancelTimer.Stop()
+}
+
+// publishedPending ends the publishing phase of a command that was sent and
+// delivers the outcome held during the send, if there is one. The callback gets
+// its own goroutine because the caller may hold a lock the callback takes.
+func (p *Publisher) publishedPending(commandID string) {
+	p.mu.Lock()
+	pending, exists := p.pending[commandID]
+	if !exists {
+		p.mu.Unlock()
+		return
+	}
+	pending.publishing = false
+	if !pending.held {
+		p.mu.Unlock()
+		return
+	}
+	delete(p.pending, commandID)
+	pending.cancelTimer.Stop()
 	p.mu.Unlock()
 
-	return commandID, nil
+	go p.deliver(pending, pending.heldEvent)
+}
+
+// deliver runs the one callback of an entry that has left the pending table:
+// OnComplete for a terminal event, OnTimeout for a nil event.
+func (p *Publisher) deliver(pending *pendingCommand, event *controlplaneTypes.Event) {
+	if event != nil {
+		if pending.OnComplete != nil {
+			pending.OnComplete(event)
+		}
+		return
+	}
+
+	p.tracker.expire(pending.StewardID, pending.CommandID)
+	p.logger.Warn("Command timed out",
+		"command_id", pending.CommandID,
+		"steward_id", logging.SanitizeLogValue(pending.StewardID),
+		"type", pending.Type,
+		"timeout", pending.Timeout)
+
+	if pending.OnTimeout != nil {
+		pending.OnTimeout()
+	}
 }
 
 // PublishCommandWithSignerAndCallback is PublishCommandWithCallback signing with
 // a caller-supplied signer instead of the publisher default (Issue #4797). The
 // signing-cert migration needs it: the key a steward trusts is not the
 // publisher's, and the next step may be sent only once the previous one has
-// completed.
-//
-// The pending entry and its timer are registered before the command is sent. A
-// steward completion event can reach HandleEventUpdate before SendCommand
-// returns, and an entry registered afterwards would miss it. The entry is
-// cancelled when the send fails, so neither callback fires for a command that
-// never left. A nil signer sends the command unsigned, as PublishCommandWithSigner does.
+// completed. A nil signer sends the command unsigned, as PublishCommandWithSigner does.
 func (p *Publisher) PublishCommandWithSignerAndCallback(
 	ctx context.Context,
 	stewardID string,
@@ -579,29 +688,10 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 		return "", fmt.Errorf("failed to sign command: %w", err)
 	}
 
-	pending := &pendingCommand{
-		CommandID:  commandID,
-		StewardID:  stewardID,
-		Type:       cmdType,
-		SentAt:     time.Now(),
-		Timeout:    timeout,
-		OnComplete: onComplete,
-		OnTimeout:  onTimeout,
-	}
-	p.mu.Lock()
-	p.pending[commandID] = pending
-	pending.cancelTimer = time.AfterFunc(timeout, func() {
-		p.handleCommandTimeout(commandID)
+	err = p.sendPending(commandID, stewardID, cmdType, timeout, onComplete, onTimeout, func() error {
+		return p.controlPlane.SendCommand(withTrackingWindow(ctx, timeout), sc)
 	})
-	p.mu.Unlock()
-
-	if err := p.controlPlane.SendCommand(withTrackingWindow(ctx, timeout), sc); err != nil {
-		p.mu.Lock()
-		if _, exists := p.pending[commandID]; exists {
-			delete(p.pending, commandID)
-			pending.cancelTimer.Stop()
-		}
-		p.mu.Unlock()
+	if err != nil {
 		return "", fmt.Errorf("failed to send command: %w", err)
 	}
 
@@ -627,9 +717,7 @@ func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTy
 	}
 
 	if pending := p.settlePending(event); pending != nil {
-		if pending.OnComplete != nil {
-			pending.OnComplete(event)
-		}
+		p.deliver(pending, event)
 	}
 
 	// Log event
@@ -655,6 +743,10 @@ func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingComman
 	if !exists {
 		return nil
 	}
+	if pending.publishing {
+		pending.hold(event)
+		return nil
+	}
 	delete(p.pending, event.CommandID)
 	if pending.cancelTimer != nil {
 		pending.cancelTimer.Stop()
@@ -666,22 +758,18 @@ func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingComman
 func (p *Publisher) handleCommandTimeout(commandID string) {
 	p.mu.Lock()
 	pending, exists := p.pending[commandID]
+	if exists && pending.publishing {
+		pending.hold(nil)
+		p.mu.Unlock()
+		return
+	}
 	if exists {
 		delete(p.pending, commandID)
 	}
 	p.mu.Unlock()
 
 	if exists {
-		p.tracker.expire(pending.StewardID, commandID)
-		p.logger.Warn("Command timed out",
-			"command_id", commandID,
-			"steward_id", logging.SanitizeLogValue(pending.StewardID),
-			"type", pending.Type,
-			"timeout", pending.Timeout)
-
-		if pending.OnTimeout != nil {
-			pending.OnTimeout()
-		}
+		p.deliver(pending, nil)
 	}
 }
 
