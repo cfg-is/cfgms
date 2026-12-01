@@ -618,6 +618,21 @@ will not be tried again, three deferrals in sequence for the same reason,
 or an epic at `In Progress` with no run. Take no action. List each one under `Needs a person` with its
 `why`.
 
+**Items held as ADR publish issues:**
+
+```bash
+./.claude/tooling/scripts/po-act.sh state '[.adr_publish_held[]?]'
+```
+
+Each entry is `{number, item_id, title, status, reason}`: an item that no
+owner start, story dispatch or Draft drain takes. `adr_publish_issue`: the
+body has a line that starts with an `<!-- adr-publish` marker; a person
+publishes it with `adr-publish.sh <number>`, or removes the marker if the
+item is not an ADR issue. `adr_publish_unknown`: the preflight could not read
+a Draft body, so the Draft drain did not get it. Take no action. List each
+one under `Needs a person` with its number (or `item_id` for a private
+draft), `status` and `reason`.
+
 A run that ended in `FAILED` tries to set its epic to `Blocked` (not after
 `lease_lost`). This command then starts one automatic run (reason `retry`).
 When the item is at `Blocked`, the open slice PRs of that epic are not
