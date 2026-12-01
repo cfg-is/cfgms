@@ -102,13 +102,20 @@ signing certificate lacks the payload-signing marker
 independently when the command is delivered (`verifyOperatorCert`).
 
 The endpoint is gated by the `signing-credential:request` permission at
-`AssuranceStrong` plus a fresh user-presence proof, so this command requires an
-authenticated admin mTLS bundle or session (see [Connection
-Management](../deployment/cfg-operator-guide.md#2-first-connect-bootstrap-bundle--one-time-only)). CLI-driven presence assertion is not
-currently supported (see [Step-Up Authentication](../security/architecture.md#auth-tier-policy)),
-so this command fails fast with an actionable error when the controller demands a
-presence gesture — complete the presence-gated action from the controller web UI
-instead.
+`AssuranceStrong` plus a fresh user-presence proof. Run this command with
+`--bundle <path>`: the admin mTLS bundle (see [Connection
+Management](../deployment/cfg-operator-guide.md#2-first-connect-bootstrap-bundle--one-time-only))
+carries Strong assurance. A stored `cfg login` or `cfg connect` session is Basic: the
+controller refuses the request from it with a step-up challenge that `cfg` reports as
+an error. When the controller asks for presence, `cfg` answers through the presence
+relay: it prints a code and a confirmation URL, opens the URL in a browser when it
+runs on a terminal, and waits. Once the same account has confirmed with its passkey
+in the web console, `cfg` repeats the request with the presence token. With no
+terminal, with `--no-browser` or with `CFGMS_NO_BROWSER` set, it prints the URL and
+waits without opening a browser; it stops with a timeout error after five minutes.
+The confirming account needs `webauthn:assert-presence`, which a root-scope account
+holds and a tenant-scoped account cannot (see
+[Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
 the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name),

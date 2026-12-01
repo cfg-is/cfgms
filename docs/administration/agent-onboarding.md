@@ -100,7 +100,6 @@ cfg account create --username agent-1 --tenant-id acme-corp \
   --permission operator-payload:sign \
   --permission workflow:read \
   --permission workflow:list \
-  --permission workflow:write \
   --permission workflow:publish \
   --json
 ```
@@ -199,7 +198,13 @@ cfg disconnect --authenticator agent-1
   See [Passkey-signed exec](steward-management.md#passkey-signed-exec).
 - **Workflow publish.** The version must already be stored on the controller; `publish`
   does not create or edit it. It signs the version with the passkey and prints the
-  content hash; compare it with the hash you expect.
+  content hash; compare it with the hash you expect. Saving a workflow
+  (`workflow:write`) needs a presence tap from a passkey session, which the agent's
+  account cannot give (see
+  [Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)),
+  so step 3 does not grant it. A root-scope operator with a passkey saves the version
+  in the tenant, inside a crossing into it, or an API key of the tenant that holds
+  `workflow:write` saves it through the REST API; an API key is not asked for a tap.
 
 #### Account creation and module approval need a root-scope identity
 
