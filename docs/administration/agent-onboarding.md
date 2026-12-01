@@ -305,8 +305,11 @@ cfg webauthn revoke <credential-id> --username agent-1
 cfg authenticator delete agent-1
 ```
 
-Clearing the flag needs a presence tap; a tenant administrator may do it for an account in
-their tenant.
+Clearing the flag needs a presence tap, as setting it does, and a tenant-scoped account
+cannot give one (see
+[Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)).
+A root-scope operator clears it inside a crossing into the tenant, such as a break-glass
+as in step 2.
 
 ## Verify
 

@@ -1474,7 +1474,25 @@ To sign `cfg steward exec` with the authenticator's passkey instead of the X.509
 Some actions require a fresh proof of presence for each request (the controller
 answers `401` with a `CFGMS-StepUp` challenge that names the permission and sets
 `presence="required"`). In a session opened with `--authenticator`, `cfg` answers
-that challenge itself, with no browser and no person involved:
+that challenge itself, with no browser and no person involved, when the account can
+give presence. That is the root agent account only:
+
+- **Root agent account.** The two presence routes below need
+  `webauthn:assert-presence`, which the
+  [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts)
+  holds. Its session completes the steps below for the presence-protected actions on
+  its permission list, such as `account:create` and `module:approve`.
+- **Tenant-scoped agent account.** No tenant-scoped account can hold
+  `webauthn:assert-presence`, whatever permissions it was given. The controller
+  refuses step 1 with `403 INSUFFICIENT_PERMISSIONS`, and the error details name
+  `webauthn:assert-presence` as the missing permission (`permission_id`). No token is
+  issued, the guarded request is not repeated and the command fails with that error.
+  `cfg account create` and `cfg module approve` end this way for a tenant-scoped
+  agent; see
+  [Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
+  for who can make those requests.
+
+The steps:
 
 1. It begins a presence ceremony with `POST /api/v1/webauthn/presence/begin`,
    naming the exact request it is about to repeat: method, path (with its query),
