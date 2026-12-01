@@ -222,8 +222,8 @@ if ($goBinDir) {
         },
         @{
             Name   = 'trufflehog'
-            Url    = 'https://github.com/trufflesecurity/trufflehog/releases/download/v3.99.9/trufflehog_3.99.9_windows_amd64.tar.gz'
-            Sha256 = 'da6754ea6f16be84fbda9860bdc49492edfa7a141eddc3ac900047fe88d16648'
+            Url    = 'https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_windows_amd64.tar.gz'
+            Sha256 = 'c09bf4660d3d38adb270932bb5cd58ee572867b315cf70dccfe3d217654016ea'
             Member = 'trufflehog.exe'
         },
         @{
