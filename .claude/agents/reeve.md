@@ -203,9 +203,14 @@ before you file.
    `./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" .pipeline-scratch/<slug>.md`.
    Run it yourself; do not hand an ADR body to `techlead`, which can change
    the body. `file-fix` is the verb that does this: in your container `gh`
-   uses your App token, the helper makes the issue locked, and its body
-   checks refuse only a `<!-- cap: -->` marker, known credential shapes and
-   control characters, not the `<!-- adr-publish` lines.
+   uses your App token, the helper makes the issue locked, and it lets the
+   `<!-- adr-publish` lines through. Its body checks refuse: a `<!-- cap: -->`
+   marker, known credential shapes, control characters, a
+   `## Protected Paths` section, a `## Dependencies` section with no `#NNN`
+   or `PVTI_` reference, and a `## Files In Scope` section with no path
+   (the story-body check). If `file-fix` refuses an approved ADR text, do
+   not change the approved text to get past it: take the refusal to the
+   founder, who decides on a text change.
    **Known gap:** no helper verb is made for ADR issues. `file-fix` files the
    issue as a fix (labels `internal`, `story`, `bug` and a project board
    item), so the Draft drain and an owner start can pick it up. Add the
