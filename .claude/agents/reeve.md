@@ -124,8 +124,9 @@ When the founder says "I want…", "we need…", "let's add…":
    run honours a `## Protected Paths` section (in an epic or a fix) only
    when the host holds an approval record whose hash matches the section.
    Records you write stay in your container. So, for every issue with that
-   section, before you set it to `Ready` and again after any change to the
-   section, tell the founder to run on the host:
+   section, right after it is filed (techlead may already have set it to
+   `Ready`) and again after any change to the section, tell the founder to
+   run on the host:
    `./.claude/tooling/scripts/pipeline-helper.sh protected-status <N>`,
    check the paths it prints, then
    `./.claude/tooling/scripts/pipeline-helper.sh approve-protected <N> <sha256>`

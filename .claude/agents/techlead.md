@@ -457,7 +457,9 @@ no epic. Add `## Protected Paths` when needed.
    instead. It runs every `file-fix` check (not `--pin`), refuses a body
    without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
    path after the `CREATED_ISSUE` line. Outside a Reeve session it asks a
-   person for permission; that answer is the approval. Reeve runs in a
+   person for permission. That prompt shows only the command line, not the
+   paths, so before you run it, show the person the exact path list from
+   the body; their yes approves that list. Reeve runs in a
    container, so the approval record it writes does not reach the host: the
    founder then runs `protected-status <N>` and
    `approve-protected <N> <sha256>` on the host. Say so in your explanation.
