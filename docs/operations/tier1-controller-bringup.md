@@ -219,6 +219,11 @@ security add-generic-password -s cfgms -a admin -w "$(cat admin.bundle.yaml)"
 `cfgms-bundle-load` retrieves this OS-keychain copy, writes it to a temp file,
 exports `CFGMS_ADMIN_BUNDLE`, and registers a `trap` to delete the temp file when the
 shell exits — unrelated to and unaffected by `cfg connect`'s own credential store.
+While `CFGMS_ADMIN_BUNDLE` is set in that shell, `cfg` commands run there
+authenticate with this bundle, not with the session that `cfg connect` stored (see
+[One-Shot Use Without a Session](../deployment/cfg-operator-guide.md#10-one-shot-use-without-a-session)).
+Load the bundle in a shell of its own and exit that shell when the bundle-only steps
+are done.
 Windows operators: store it in the platform credential manager instead of `secret-tool`/
 `security`; `cfgms-bundle-load` does not support Windows today, so run
 `tier1-smoke-test.sh --bundle <path>` with a manually retrieved copy.
