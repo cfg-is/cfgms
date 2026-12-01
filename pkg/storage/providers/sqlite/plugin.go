@@ -37,6 +37,8 @@ var (
 
 	// SQLite holds steward upgrade records in its own file (Issue #5977).
 	_ interfaces.UpgradeStoreCreator = (*SQLiteProvider)(nil)
+	// SQLite holds batch jobs in its own connection for a single node (Issue #6568).
+	_ interfaces.BatchJobStoreCreator = (*SQLiteProvider)(nil)
 )
 
 // SQLiteProvider implements the StorageProvider interface using SQLite for persistence.
@@ -245,6 +247,27 @@ func (p *SQLiteProvider) CreateUpgradeStore(config map[string]interface{}) (busi
 // closing the handle again when the schema cannot be created.
 func openUpgradeStore(ctx context.Context, dsn string) (business.UpgradeStore, error) {
 	store, err := NewUpgradeStoreSQLFromDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.Initialize(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+// CreateBatchJobStore returns a SQLite-backed BatchJobStore (Issue #6568) that
+// serves a single node. It opens its own connection to the configured file.
+// Implements interfaces.BatchJobStoreCreator.
+func (p *SQLiteProvider) CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error) {
+	return openBatchJobStore(context.Background(), "file:"+getPath(config))
+}
+
+// openBatchJobStore opens the batch job store at dsn and creates its schema,
+// closing the handle again when the schema cannot be created.
+func openBatchJobStore(ctx context.Context, dsn string) (business.BatchJobStore, error) {
+	store, err := NewBatchJobStoreSQLFromDSN(dsn)
 	if err != nil {
 		return nil, err
 	}

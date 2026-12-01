@@ -1879,6 +1879,15 @@ cfg job status <job-id>
 
 The executor runs asynchronously — the HTTP response returns immediately with the job ID. Callers poll `GET /api/v1/jobs/{id}` for progress.
 
+**Storage:** a batch job, its targets and its steps are stored by the configured storage provider, through the provider's `BatchJobStoreCreator`:
+
+| Deployment | Store | Visibility |
+|------------|-------|------------|
+| Controller cluster | Shared database provider (`cfgms_batch_jobs`, `cfgms_batch_job_steps`, tenant row-level security) | Every node reads the same jobs: `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer the same on any node, whichever node accepted the job |
+| Single node | SQLite provider (`batch_jobs`, `batch_steps` in the controller's SQLite file) | That node |
+
+Jobs survive a controller restart. The controller keeps no batch job in memory only: when the storage provider supplies no batch job store, `POST /api/v1/jobs`, `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer `503 SERVICE_UNAVAILABLE`.
+
 ### Orchestration Model
 
 ```

@@ -109,6 +109,7 @@ and fall back to a node-local default:
 | `ModuleApprovalStoreCreator` | `business.ModuleApprovalStore` | `ModuleCache`'s node-local file-backed `approval.yaml` (ADR-031 Decision 1, Issue #3886) |
 | `RateCounterStoreCreator` | `business.RateCounterStore` | the per-source rate limiters' and the operator-payload sign throttle's node-local in-memory counters (ADR-031 Decision 1, Issue #3896) |
 | `UpgradeStoreCreator` | `business.UpgradeStore` | nothing — no in-memory fallback; the steward upgrade endpoints answer `503 UPGRADE_STORE_UNAVAILABLE`. The database provider shares records across nodes; the SQLite provider serves a single node (Issue #5977) |
+| `BatchJobStoreCreator` | `business.BatchJobStore` | nothing — no in-memory fallback; the batch job endpoints answer `503 SERVICE_UNAVAILABLE`. The database provider shares jobs across nodes; the SQLite provider serves a single node (Issue #6568) |
 
 `RateCounterStoreCreator` backs cluster-visible, fixed-window abuse-budget
 counters — the durable replacement for Issue #3761's `clusterBudgetDivisor`,

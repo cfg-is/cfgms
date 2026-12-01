@@ -64,6 +64,7 @@ var (
 	_ interfaces.ScriptRunStoreCreator       = (*DatabaseProvider)(nil)
 	_ interfaces.RolloutStoreCreator         = (*DatabaseProvider)(nil)
 	_ interfaces.UpgradeStoreCreator         = (*DatabaseProvider)(nil)
+	_ interfaces.BatchJobStoreCreator        = (*DatabaseProvider)(nil)
 	_ interfaces.ExecutionQueueStoreCreator  = (*DatabaseProvider)(nil)
 	_ interfaces.CertRevocationStoreCreator  = (*DatabaseProvider)(nil)
 	_ interfaces.SigningCursorStoreCreator   = (*DatabaseProvider)(nil)
@@ -432,6 +433,20 @@ func (p *DatabaseProvider) CreateUpgradeStore(config map[string]interface{}) (bu
 	store, err := NewDatabaseUpgradeStore(db, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create database upgrade store: %w", err)
+	}
+	return store, nil
+}
+
+// CreateBatchJobStore creates the PostgreSQL-backed BatchJobStore shared by
+// every controller node (Epic #6568). Implements interfaces.BatchJobStoreCreator.
+func (p *DatabaseProvider) CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error) {
+	db, err := p.sharedPool(config)
+	if err != nil {
+		return nil, fmt.Errorf("invalid database configuration: %w", err)
+	}
+	store, err := NewDatabaseBatchJobStore(db, config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create database batch job store: %w", err)
 	}
 	return store, nil
 }

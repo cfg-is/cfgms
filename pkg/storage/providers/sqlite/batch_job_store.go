@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-package batchjob
+package sqlite
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteBatchJobStore is the SQLite-backed implementation of business.BatchJobStore.
@@ -19,11 +20,23 @@ type SQLiteBatchJobStore struct {
 	db *sql.DB
 }
 
-// NewSQLiteBatchJobStore creates a SQLiteBatchJobStore over a connection the
-// caller opened and configured (driver registration, busy_timeout). The store
-// takes ownership of db: Close closes it. The caller must call Initialize.
-func NewSQLiteBatchJobStore(db *sql.DB) *SQLiteBatchJobStore {
-	return &SQLiteBatchJobStore{db: db}
+// NewBatchJobStoreSQLFromDSN opens a SQLite database at dsn and returns a
+// SQLiteBatchJobStore backed by it. The caller must call Initialize before any
+// other method, and Close when done to release the underlying connection.
+func NewBatchJobStoreSQLFromDSN(dsn string) (*SQLiteBatchJobStore, error) {
+	if err := sqlitefile.Prepare(dsn); err != nil {
+		return nil, fmt.Errorf("batch job store: open sqlite %s: %w", dsn, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("batch job store: open sqlite %s: %w", dsn, err)
+	}
+	// busy_timeout prevents SQLITE_BUSY errors when the main connection is writing.
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("batch job store: set busy_timeout: %w", err)
+	}
+	return &SQLiteBatchJobStore{db: db}, nil
 }
 
 // Initialize creates the batch_jobs and batch_steps tables if they do not already exist.
@@ -68,6 +81,9 @@ CREATE INDEX IF NOT EXISTS idx_batch_steps_job_id ON batch_steps(job_id);`
 
 // CreateBatchJob inserts a new batch job. Returns an error if the ID already exists.
 func (s *SQLiteBatchJobStore) CreateBatchJob(_ context.Context, job *business.BatchJob) error {
+	if job == nil {
+		return errors.New("batch job store create: batch job cannot be nil")
+	}
 	configJSON, err := json.Marshal(job.Config)
 	if err != nil {
 		return fmt.Errorf("batch job store create: marshal config: %w", err)
@@ -213,33 +229,17 @@ ORDER BY created_at ASC`
 		return nil, fmt.Errorf("batch job store list: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-
-	var jobs []*business.BatchJob
-	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
-			return nil, fmt.Errorf("batch job store list scan: %w", err)
-		}
-		steps, err := s.loadSteps(job.ID)
-		if err != nil {
-			return nil, err
-		}
-		job.Steps = steps
-		jobs = append(jobs, job)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("batch job store list rows: %w", err)
-	}
-	if jobs == nil {
-		jobs = []*business.BatchJob{}
-	}
-	return jobs, nil
+	return s.scanJobRows(rows)
 }
 
-// ListBatchJobs returns batch jobs ordered by created_at DESC with pagination.
+// ListBatchJobs returns batch jobs ordered by created_at DESC, id DESC with
+// pagination; the id tie-break makes the order total so offset paging is stable.
 // When tenantID is non-empty only jobs belonging to that tenant are returned.
 // An empty tenantID returns all jobs across tenants (global-scope admin callers).
+// A limit <= 0 means no limit and a negative offset is treated as 0, as in the
+// memory and PostgreSQL stores.
 func (s *SQLiteBatchJobStore) ListBatchJobs(_ context.Context, tenantID string, limit, offset int) ([]*business.BatchJob, error) {
+	limit, offset = batchJobPageBounds(limit, offset)
 	const selectCols = `
 SELECT id, tenant_id, selector, config_json, targets_json, status,
        created_at, updated_at, initiated_by
@@ -252,18 +252,35 @@ FROM batch_jobs`
 	if tenantID != "" {
 		rows, err = s.db.Query(selectCols+`
 WHERE tenant_id = ?
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, tenantID, limit, offset)
 	} else {
 		rows, err = s.db.Query(selectCols+`
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, limit, offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("batch job store list: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	return s.scanJobRows(rows)
+}
 
+// batchJobPageBounds maps ListBatchJobs' limit and offset onto SQLite's LIMIT
+// and OFFSET: limit <= 0 becomes -1 (no limit) and a negative offset becomes 0.
+func batchJobPageBounds(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = -1
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+// scanJobRows reads every job row produced by a batch_jobs SELECT, loading each
+// job's steps. No rows yields an empty, non-nil slice.
+func (s *SQLiteBatchJobStore) scanJobRows(rows *sql.Rows) ([]*business.BatchJob, error) {
 	var jobs []*business.BatchJob
 	for rows.Next() {
 		job, err := scanJob(rows)
@@ -357,7 +374,9 @@ ORDER BY step_index ASC`
 	}
 	defer func() { _ = rows.Close() }()
 
-	var steps []business.BatchStep
+	// A job without steps yields an empty, non-nil slice so the job serialises
+	// Steps as [] rather than null.
+	steps := []business.BatchStep{}
 	for rows.Next() {
 		step, err := scanStep(rows)
 		if err != nil {
@@ -486,11 +505,4 @@ func requireOneRow(res sql.Result, op, id string) error {
 		return business.ErrBatchJobNotFound
 	}
 	return nil
-}
-
-func nullableStr(s string) interface{} {
-	if s == "" {
-		return nil
-	}
-	return s
 }

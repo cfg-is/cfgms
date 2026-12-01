@@ -13,6 +13,8 @@ case_content 1
 case_pins 1
 cases 1
 cfgms_alert_states 1
+cfgms_batch_job_steps 1
+cfgms_batch_jobs 1
 cfgms_cert_revocations 1
 cfgms_execution_grants 1
 cfgms_execution_queue 1

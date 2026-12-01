@@ -115,7 +115,6 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/s3"         // register S3 blob provider for cluster mode (Issue #2118)
 	dbprovider "github.com/cfgis/cfgms/pkg/storage/providers/database"    // Postgres-backed stores; used by initializeSessionStore in cluster mode (Issue #2775)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile"             // register flatfile provider for OSS composite manager
-	memoryprovider "github.com/cfgis/cfgms/pkg/storage/providers/memory"  // in-memory fallback stores (Issue #1948, #2296)
 	sqliteprovider "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"  // register sqlite provider
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -2405,22 +2404,11 @@ func (w *apiWiring) wireDurableStores() {
 	s.sessionStore = initializeSessionStore(context.Background(), s.cfg, logger)
 	httpServer.SetDurableSessionStore(s.sessionStore)
 
-	// Issue #2296: Wire batch job store and rolling-batch executor so that
-	// POST /api/v1/jobs and GET /api/v1/jobs/{id} are operational.
-	// The in-memory store is used for the OSS composite deployment; a durable
-	// SQLite-backed store is a follow-on story that shares batchjob/store_sqlite.go.
-	batchJobStore := memoryprovider.NewBatchJobStore()
-	batchJobFleetQuery := &serverBatchjobFleetQuery{svc: s.controllerService}
-	batchJobExecutor := batchjob.NewRollingBatchExecutor(
-		batchJobStore,
-		batchJobFleetQuery,
-		s.commandPublisher,
-		batchjob.NewDnaRoleQuorumChecker(),
-		logger,
-	)
-	httpServer.SetBatchJobStore(batchJobStore)
-	httpServer.SetBatchJobExecutor(batchJobExecutor)
-	logger.Info("Batch job store and executor wired to HTTP API server (Issue #2296)")
+	// Issue #6568: wire the batch job store the storage provider created (shared
+	// database in a cluster, SQLite on a single node) and the rolling-batch
+	// executor over it. No store means the batch job endpoints answer 503; there
+	// is no in-memory fallback.
+	wireBatchJobStore(httpServer, storageManager, &serverBatchjobFleetQuery{svc: s.controllerService}, s.commandPublisher, logger)
 }
 
 // wireRoutingAndDelivery wires the shared connection registry, the steward

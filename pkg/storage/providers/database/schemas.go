@@ -18,6 +18,8 @@ const (
 	tableCommandRecords    = "command_records"
 	tableRolloutRecords    = "cfgms_rollout_records"
 	tableUpgradeRecords    = "cfgms_upgrade_records"
+	tableBatchJobs         = "cfgms_batch_jobs"
+	tableBatchJobSteps     = "cfgms_batch_job_steps"
 	tableSessionTokenStore = "session_token_store"
 )
 
@@ -1779,6 +1781,58 @@ func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schem
 	return applyTenantRLSVia(ctx, db, tableUpgradeRecords, standardTenantPolicies())
 }
 
+// CreateBatchJobTables creates the cfgms_batch_jobs and cfgms_batch_job_steps
+// tables with RLS (Epic #6568): fleet rolling-batch jobs and their steps, shared
+// by every controller node. Idempotent and additive only. Migration 020
+// documents this schema. A step row carries its job's tenant_id so the standard
+// tenant policies apply to it as they do to the job row; there is no foreign key
+// between the two tables, as between the script run tables. The steps' primary
+// key serves the per-job step read. The two listing indexes are declared as
+// unique constraints of cfgms_batch_jobs, (tenant_id, created_at, id) and
+// (created_at, id): id is the primary key, so both always hold, and PostgreSQL
+// builds their indexes together with the table, while it is empty and unused. A
+// backward scan of each serves ORDER BY created_at DESC, id DESC, per tenant and
+// across tenants.
+func (s DatabaseSchemas) CreateBatchJobTables(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS cfgms_batch_jobs (
+			id           TEXT NOT NULL PRIMARY KEY,
+			tenant_id    TEXT NOT NULL,
+			selector     TEXT NOT NULL,
+			config       JSONB NOT NULL,
+			targets      JSONB NOT NULL DEFAULT '[]',
+			status       TEXT NOT NULL,
+			created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
+			updated_at   TIMESTAMP WITH TIME ZONE NOT NULL,
+			initiated_by TEXT NOT NULL DEFAULT '',
+			CONSTRAINT cfgms_batch_jobs_tenant_created_key UNIQUE (tenant_id, created_at, id),
+			CONSTRAINT cfgms_batch_jobs_created_key UNIQUE (created_at, id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS cfgms_batch_job_steps (
+			job_id          TEXT NOT NULL,
+			tenant_id       TEXT NOT NULL,
+			step_index      INTEGER NOT NULL,
+			status          TEXT NOT NULL,
+			steward_ids     JSONB NOT NULL DEFAULT '[]',
+			started_at      TIMESTAMP WITH TIME ZONE,
+			completed_at    TIMESTAMP WITH TIME ZONE,
+			failed_ids      JSONB NOT NULL DEFAULT '[]',
+			rollback_job_id TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (job_id, step_index)
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("failed to create batch job tables: %w", err)
+		}
+	}
+	if err := applyTenantRLSVia(ctx, db, tableBatchJobs, standardTenantPolicies()); err != nil {
+		return err
+	}
+	return applyTenantRLSVia(ctx, db, tableBatchJobSteps, standardTenantPolicies())
+}
+
 // BackfillCommandRecordsDeliveryStatus adds the outbox delivery-lifecycle columns
 // to a pre-existing command_records table (Issue #3757, ADR-031 Decision 2,
 // migration 011). Safe to call on a table that already has these columns —
@@ -1918,6 +1972,8 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS cfgms_execution_grants;",
 		"DROP TABLE IF EXISTS cfgms_rollout_records;",
 		"DROP TABLE IF EXISTS cfgms_upgrade_records;",
+		"DROP TABLE IF EXISTS cfgms_batch_job_steps;",
+		"DROP TABLE IF EXISTS cfgms_batch_jobs;",
 		"DROP TABLE IF EXISTS cfgms_script_run_jobs;",
 		"DROP TABLE IF EXISTS cfgms_script_runs;",
 		"DROP TABLE IF EXISTS cfgms_node_registry;",

@@ -5,6 +5,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -15,6 +16,10 @@ import (
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
+
+// pgInsufficientPrivilege is the SQLSTATE of a statement refused for lack of a
+// privilege (here: CREATEROLE or GRANT rights the test role does not have).
+const pgInsufficientPrivilege = "42501"
 
 const (
 	upgradeProbeRole     = "cfgms_upgrade_probe"
@@ -217,42 +222,61 @@ func TestDatabaseProvider_CreateUpgradeStore_BadConfig(t *testing.T) {
 }
 
 // provisionUpgradeProbe creates a non-superuser role with only the table
-// privileges the store needs and returns a pool connected as that role.
-//
-//duplication:justified pkg/storage/providers/database/rollout_store_test.go -- same non-superuser probe-role provisioning as provisionRolloutProbe; the role name and table differ
+// privileges the upgrade store needs and returns a pool connected as that role.
 func provisionUpgradeProbe(t *testing.T, db *sql.DB) *sql.DB {
 	t.Helper()
+	return provisionTableProbe(t, db, upgradeProbeRole, upgradeProbePassword, tableUpgradeRecords)
+}
+
+// provisionTableProbe creates (or re-creates) the non-superuser, non-BYPASSRLS
+// role named role with SELECT, INSERT and UPDATE on each of tables (the
+// privileges a store needs; no DELETE) and returns a pool connected as that
+// role. The tables must already exist and live in one schema. Superusers bypass
+// row-level security even under FORCE, so only such a role proves a store works
+// under the policies a cluster runs with.
+//
+//duplication:justified pkg/storage/providers/database/rollout_store_test.go -- same non-superuser probe-role provisioning as provisionRolloutProbe; the role name and tables are parameters here
+func provisionTableProbe(t *testing.T, db *sql.DB, role, password string, tables ...string) *sql.DB {
+	t.Helper()
 	ctx := context.Background()
+	require.NotEmpty(t, tables, "a probe role needs at least one table")
 
 	var schemaName string
 	require.NoError(t, db.QueryRowContext(ctx, `
 		SELECT n.nspname FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE c.relname = 'cfgms_upgrade_records'
+		WHERE c.relname = $1
 		ORDER BY array_position(current_schemas(false), n.nspname)
-		LIMIT 1`).Scan(&schemaName), "must resolve the schema cfgms_upgrade_records lives in")
+		LIMIT 1`, tables[0]).Scan(&schemaName), "must resolve the schema %s lives in", tables[0])
 	schemaIdent := pq.QuoteIdentifier(schemaName)
+	roleIdent := pq.QuoteIdentifier(role)
 
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`DROP OWNED BY %s`, upgradeProbeRole))
-	for _, stmt := range []string{
-		fmt.Sprintf(`DROP ROLE IF EXISTS %s`, upgradeProbeRole),
-		fmt.Sprintf(`CREATE ROLE %s LOGIN PASSWORD '%s'`, upgradeProbeRole, upgradeProbePassword),
-		fmt.Sprintf(`ALTER ROLE %s SET search_path = %s, public`, upgradeProbeRole, schemaIdent),
-		fmt.Sprintf(`GRANT USAGE ON SCHEMA %s TO %s`, schemaIdent, upgradeProbeRole),
-		fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE ON cfgms_upgrade_records TO %s`, upgradeProbeRole),
-	} {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`DROP OWNED BY %s`, roleIdent))
+	stmts := []string{
+		fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleIdent),
+		fmt.Sprintf(`CREATE ROLE %s LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD %s`, roleIdent, pq.QuoteLiteral(password)),
+		fmt.Sprintf(`ALTER ROLE %s SET search_path = %s, public`, roleIdent, schemaIdent),
+		fmt.Sprintf(`GRANT USAGE ON SCHEMA %s TO %s`, schemaIdent, roleIdent),
+	}
+	for _, table := range tables {
+		stmts = append(stmts, fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE ON %s TO %s`, pq.QuoteIdentifier(table), roleIdent))
+	}
+	for _, stmt := range stmts {
+		_, err := db.ExecContext(ctx, stmt)
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == pgInsufficientPrivilege {
 			t.Skipf("cannot provision a non-superuser probe role (needs CREATEROLE): %v", err)
 		}
+		require.NoError(t, err, "provisioning probe role %s", role)
 	}
 	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), fmt.Sprintf(`DROP OWNED BY %s`, upgradeProbeRole))
-		_, _ = db.ExecContext(context.Background(), fmt.Sprintf(`DROP ROLE IF EXISTS %s`, upgradeProbeRole))
+		_, _ = db.ExecContext(context.Background(), fmt.Sprintf(`DROP OWNED BY %s`, roleIdent))
+		_, _ = db.ExecContext(context.Background(), fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleIdent))
 	})
 
 	cfg := getTestConfig()
 	probe, err := sql.Open("postgres", fmt.Sprintf("host=%s port=%d dbname=%s user=%s password=%s sslmode=%s",
-		cfg["host"], cfg["port"], cfg["database"], upgradeProbeRole, upgradeProbePassword, cfg["sslmode"]))
+		cfg["host"], cfg["port"], cfg["database"], role, password, cfg["sslmode"]))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = probe.Close() })
 	require.NoError(t, probe.Ping())

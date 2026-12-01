@@ -37,20 +37,9 @@ type DatabaseUpgradeStore struct {
 
 // NewDatabaseUpgradeStore creates the store on the shared connection pool db
 // (owned by DatabaseProvider; ADR-031 Decision 6) and ensures its table exists.
-//
-//duplication:justified pkg/storage/providers/database/rollout_store.go -- same advisory-lock-then-create-schema constructor as NewDatabaseRolloutStore; the lock ID and the schema method differ
 func NewDatabaseUpgradeStore(db *sql.DB, _ map[string]interface{}) (*DatabaseUpgradeStore, error) {
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("database: failed to acquire upgrade schema connection: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", upgradeSchemaLockID); err != nil {
-		return nil, fmt.Errorf("database: failed to acquire upgrade schema lock: %w", err)
-	}
-	defer func() { _, _ = conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", upgradeSchemaLockID) }()
-	if err := NewDatabaseSchemas().CreateUpgradeRecordsTable(ctx, db); err != nil {
+	if err := createSchemaUnderAdvisoryLock(context.Background(), db, upgradeSchemaLockID, "upgrade",
+		NewDatabaseSchemas().CreateUpgradeRecordsTable); err != nil {
 		return nil, err
 	}
 	return &DatabaseUpgradeStore{db: db}, nil
