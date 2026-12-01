@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -325,6 +326,26 @@ func TestResolveRenewalBundlePath_ExplicitFlag(t *testing.T) {
 	got, err := resolveRenewalBundlePath()
 	require.NoError(t, err)
 	assert.Equal(t, bundleFilePath, got)
+}
+
+// A missing --bundle must not let renewal rewrite the default bundle instead.
+func TestResolveRenewalBundlePath_MissingFlagBundleIsAnError(t *testing.T) {
+	defaultBundle := isolateBundleLookup(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(defaultBundle), 0700))
+	b := buildTestAdminBundleWithExpiry(t, "https://x.local", time.Now().Add(24*time.Hour))
+	require.NoError(t, certbundle.Write(defaultBundle, b))
+	before, err := os.ReadFile(defaultBundle) // #nosec G304 -- test-owned temp path
+	require.NoError(t, err)
+	bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+
+	got, err := resolveRenewalBundlePath()
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), bundlePath)
+
+	after, err := os.ReadFile(defaultBundle) // #nosec G304 -- test-owned temp path
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }
 
 // ---- certificateWithinRenewalWindow unit tests -----------------------------------------

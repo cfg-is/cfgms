@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/cert/bundle"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/security"
 )
 
@@ -103,9 +104,10 @@ func newClientFromBundle(bundleFilePath, apiURL string, tlsInsecure bool, server
 	return client, err
 }
 
-// resolveBundleClient walks the admin bundle lookup chain and returns an mTLS-capable
-// APIClient if a bundle file is found. Returns (nil, nil) when bundle discovery is skipped
-// (--no-bundle flag, CFGMS_ADMIN_BUNDLE="" explicitly set) or no bundle file exists.
+// resolveBundleClient returns an mTLS-capable APIClient for the admin bundle chosen by
+// findBundlePath. Returns (nil, nil) when bundle discovery is skipped (--no-bundle flag,
+// CFGMS_ADMIN_BUNDLE="" explicitly set) or no bundle is named and none exists at the
+// default paths; a named bundle that is missing is an error.
 // tlsInsecure and serverName are threaded through to newClientFromBundle.
 func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*APIClient, error) {
 	// --no-bundle flag explicitly opts out of bundle discovery
@@ -280,34 +282,61 @@ func requireSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	return client, nil
 }
 
-// findBundlePath walks the bundle lookup chain and returns the first path that exists.
-// Returns ("", nil) when no bundle file is found at any candidate path.
-// Returns ("", err) when a non-NotExist error occurs (e.g., permission denied).
+// findBundlePath returns the admin bundle file to use. A bundle the operator named
+// (--bundle, then CFGMS_ADMIN_BUNDLE) is the only candidate: when it is missing the
+// lookup fails and never continues to another bundle. The default paths are used only
+// when no bundle is named; ("", nil) means none exists there.
 func findBundlePath(bundleEnvVal string) (string, error) {
+	if named, source := namedBundlePath(bundleEnvVal); named != "" {
+		return statNamedBundle(named, source)
+	}
+	return findDefaultBundlePath()
+}
+
+// namedBundlePath returns the bundle the operator named and where it was named.
+// An empty CFGMS_ADMIN_BUNDLE is an opt-out handled by the callers.
+func namedBundlePath(bundleEnvVal string) (path, source string) {
+	if bundlePath != "" {
+		return bundlePath, "--bundle"
+	}
+	if bundleEnvVal != "" {
+		return bundleEnvVal, "CFGMS_ADMIN_BUNDLE"
+	}
+	return "", ""
+}
+
+// statNamedBundle confirms the named bundle exists. The path comes from the operator's
+// flag or environment and may hold control characters, so it is sanitized in the error,
+// including the OS error text, which repeats the path.
+func statNamedBundle(path, source string) (string, error) {
+	// #nosec G703 -- the path is the operator's explicit CLI/env choice for this local
+	// administrative CLI; it does not serve remote input.
+	_, statErr := os.Stat(path)
+	if statErr == nil {
+		return path, nil
+	}
+	if os.IsNotExist(statErr) {
+		return "", fmt.Errorf("admin bundle named by %s not found: %s", source, logging.SanitizeLogValue(path))
+	}
+	return "", fmt.Errorf("cannot access admin bundle named by %s: %s", source, logging.SanitizeLogValue(statErr.Error()))
+}
+
+// findDefaultBundlePath returns the first existing bundle among the user config path and
+// the system path, or ("", nil) when neither exists.
+func findDefaultBundlePath() (string, error) {
 	var candidates []string
 
-	// 1. --bundle flag (highest priority)
-	if bundlePath != "" {
-		candidates = append(candidates, bundlePath)
-	}
-
-	// 2. CFGMS_ADMIN_BUNDLE env var (non-empty; empty was handled by caller)
-	if bundleEnvVal != "" {
-		candidates = append(candidates, bundleEnvVal)
-	}
-
-	// 3. User config dir: ~/.config/cfgms/admin.bundle.yaml (or OS equivalent)
+	// User config dir: ~/.config/cfgms/admin.bundle.yaml (or OS equivalent)
 	if configDir, err := userConfigDirFn(); err == nil {
 		candidates = append(candidates, filepath.Join(configDir, "cfgms", "admin.bundle.yaml"))
 	}
 
-	// 4. System path: /etc/cfgms/admin.bundle.yaml (Linux/macOS) or %ProgramData%\cfgms\... (Windows)
-	systemPath := systemBundlePathFn()
-	candidates = append(candidates, systemPath)
+	// System path: /etc/cfgms/admin.bundle.yaml (Linux/macOS) or %ProgramData%\cfgms\... (Windows)
+	candidates = append(candidates, systemBundlePathFn())
 
 	for i, p := range candidates {
-		// #nosec G703 -- candidates are explicit operator CLI/env choices or
-		// platform-owned configuration paths used by this local administrative CLI.
+		// #nosec G703 -- candidates are the invoking user's config dir and the system
+		// config path of this local administrative CLI.
 		if _, statErr := os.Stat(p); statErr == nil {
 			// The system path sits in a location other local users may be able
 			// to write; refuse a bundle that is not owned and guarded by admins

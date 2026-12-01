@@ -2194,7 +2194,7 @@ Three authentication mechanisms, used for different purposes.
 - Generated on `--init` and written to a platform-default path; the issued certificate is bound to an administrator account in the same operation (see [mTLS Admin Certificate Principal Resolution](#mtls-admin-certificate-principal-resolution)):
   - Linux/macOS: `/etc/cfgms/admin.bundle.yaml`
   - Windows: `%ProgramData%\cfgms\admin.bundle.yaml`
-- The `cfg` CLI auto-discovers via: `--bundle <path>` flag → `CFGMS_ADMIN_BUNDLE` env → `~/.config/cfgms/admin.bundle.yaml` → system path
+- The `cfg` CLI bundle lookup takes the bundle named by `--bundle <path>` flag, else by the `CFGMS_ADMIN_BUNDLE` env, as its only candidate and fails when that file is missing. With no bundle named it auto-discovers via: `~/.config/cfgms/admin.bundle.yaml` → system path
 - `cfgms-controller bootstrap-admin` manages bundles. It runs on the controller host, reads the controller config and the CA directly, and opens the same secret store the controller service uses (`CFGMS_SECRETS_KEY_FILE`, and `CFGMS_SECRETS_REPO_PATH` where set, must be in its environment):
   - Issue named bundles per operator (`bootstrap-admin --name <op> --output <path>`); `<op>` is also the administrator account username (3–64 characters)
   - Regenerate the system bundle (`bootstrap-admin --regenerate`); the new certificate is bound to the existing `cfgms-admin` account, and the old certificate stays valid until it is revoked
