@@ -203,3 +203,140 @@ func TestRequireSessionOrBundleClient_AuthenticatorErrorsNameTheAuthenticator(t 
 	assert.Contains(t, err.Error(), "provide exactly one credential")
 	assert.NotContains(t, err.Error(), "bundle lookup failed")
 }
+
+// isolateBundleLookup clears every named bundle (--bundle, --no-bundle and
+// CFGMS_ADMIN_BUNDLE, left unset), points the system path at a missing file instead of
+// the TestMain bundle and the user config dir at a fresh directory, and returns the
+// user-config bundle path, which it does not create.
+func isolateBundleLookup(t *testing.T) string {
+	t.Helper()
+	origBundlePath, origNoBundle := bundlePath, noBundle
+	origUserConfigDirFn, origSystemBundlePathFn := userConfigDirFn, systemBundlePathFn
+	t.Cleanup(func() {
+		bundlePath, noBundle = origBundlePath, origNoBundle
+		userConfigDirFn, systemBundlePathFn = origUserConfigDirFn, origSystemBundlePathFn
+	})
+	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
+	require.NoError(t, os.Unsetenv("CFGMS_ADMIN_BUNDLE"))
+
+	bundlePath, noBundle = "", false
+	configDir := t.TempDir()
+	userConfigDirFn = func() (string, error) { return configDir, nil }
+	missingSystem := filepath.Join(t.TempDir(), "no-system.bundle.yaml")
+	systemBundlePathFn = func() string { return missingSystem }
+	return filepath.Join(configDir, "cfgms", "admin.bundle.yaml")
+}
+
+// placeBundleFile creates path (and its directory) with placeholder content; the lookup
+// only checks that a file exists.
+func placeBundleFile(t *testing.T, path string) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, []byte("bundle"), 0600))
+	return path
+}
+
+func TestFindBundlePath_MissingFlagBundleIsAnError(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+
+	got, err := findBundlePath("")
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), bundlePath)
+	assert.Contains(t, err.Error(), "--bundle")
+}
+
+func TestFindBundlePath_MissingEnvBundleIsAnError(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	missing := filepath.Join(t.TempDir(), "missing.bundle.yaml")
+
+	got, err := findBundlePath(missing)
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), missing)
+	assert.Contains(t, err.Error(), "CFGMS_ADMIN_BUNDLE")
+}
+
+func TestFindBundlePath_MissingFlagBundleDoesNotUseEnvBundle(t *testing.T) {
+	isolateBundleLookup(t)
+	envBundle := placeBundleFile(t, filepath.Join(t.TempDir(), "env.bundle.yaml"))
+	bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+
+	got, err := findBundlePath(envBundle)
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), bundlePath)
+	assert.NotContains(t, err.Error(), envBundle)
+}
+
+func TestFindBundlePath_ExistingFlagBundleWins(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	envBundle := placeBundleFile(t, filepath.Join(t.TempDir(), "env.bundle.yaml"))
+	bundlePath = placeBundleFile(t, filepath.Join(t.TempDir(), "flag.bundle.yaml"))
+
+	got, err := findBundlePath(envBundle)
+	require.NoError(t, err)
+	assert.Equal(t, bundlePath, got)
+}
+
+func TestFindBundlePath_NamedBundleErrorSanitizesThePath(t *testing.T) {
+	isolateBundleLookup(t)
+	dir := t.TempDir()
+	bundlePath = filepath.Join(dir, "evil\n\x1b[31mname.yaml")
+
+	got, err := findBundlePath("")
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.NotContains(t, err.Error(), "\x1b")
+	assert.Contains(t, err.Error(), dir)
+	assert.Contains(t, err.Error(), "named by --bundle")
+}
+
+// A named path below a regular file is "not a directory" on Linux and macOS, which is
+// not a not-found error: that branch must stop the lookup as well.
+func TestFindBundlePath_NamedBundleThatCannotBeStatedIsAnError(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	notADir := placeBundleFile(t, filepath.Join(t.TempDir(), "plain-file"))
+	bundlePath = filepath.Join(notADir, "admin.bundle.yaml")
+
+	got, err := findBundlePath("")
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), "named by --bundle")
+	assert.Contains(t, err.Error(), notADir)
+}
+
+func TestResolveBundleClient_ExplicitEmptyEnvStillOptsOut(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
+
+	client, err := resolveBundleClient("", false, "")
+	require.NoError(t, err)
+	assert.Nil(t, client)
+}
+
+func TestFindBundlePath_DefaultPathsUnchanged(t *testing.T) {
+	userBundle := placeBundleFile(t, isolateBundleLookup(t))
+
+	// Windows refuses a system bundle outside an admin-only tree; a no-op elsewhere.
+	systemDir := filepath.Join(t.TempDir(), "cfgms")
+	require.NoError(t, security.EnsureAdminOnlyDir(systemDir))
+	systemBundle := placeBundleFile(t, filepath.Join(systemDir, "admin.bundle.yaml"))
+	systemBundlePathFn = func() string { return systemBundle }
+
+	got, err := findBundlePath("")
+	require.NoError(t, err)
+	assert.Equal(t, userBundle, got, "the user config bundle comes before the system bundle")
+
+	require.NoError(t, os.Remove(userBundle))
+	got, err = findBundlePath("")
+	require.NoError(t, err)
+	assert.Equal(t, systemBundle, got)
+
+	require.NoError(t, os.Remove(systemBundle))
+	got, err = findBundlePath("")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}

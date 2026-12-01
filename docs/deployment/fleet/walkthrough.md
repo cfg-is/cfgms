@@ -144,7 +144,8 @@ scp controller-vm:/etc/cfgms/admin.bundle.yaml ~/.config/cfgms/admin.bundle.yaml
 chmod 600 ~/.config/cfgms/admin.bundle.yaml
 ```
 
-The `cfg` CLI walks the following lookup chain for the bundle:
+When `cfg` authenticates with the admin bundle, it looks for the file in the following
+order:
 
 | Priority | Location |
 |----------|----------|
@@ -152,6 +153,10 @@ The `cfg` CLI walks the following lookup chain for the bundle:
 | 2 | `CFGMS_ADMIN_BUNDLE` environment variable |
 | 3 | `~/.config/cfgms/admin.bundle.yaml` (Linux/macOS) |
 | 4 | `/etc/cfgms/admin.bundle.yaml` (Linux) |
+
+In this lookup a bundle named by the flag or the environment variable is the only
+candidate: when that file does not exist, the lookup fails with an error and the
+default locations (3 and 4) are not tried.
 
 > **Security**: This file grants full admin access to the controller. Treat it like a
 > root SSH key — restrict permissions to `0600` and never commit it to version control.

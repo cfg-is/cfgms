@@ -4074,7 +4074,8 @@ and the controller URL — everything needed for a full mTLS handshake.
 
 ### Bundle file location
 
-The `cfg` CLI walks the following lookup chain in order and uses the first bundle it finds:
+When `cfg` authenticates with an admin bundle, it looks for the bundle file in the
+following order:
 
 | Priority | Source |
 |----------|--------|
@@ -4082,6 +4083,11 @@ The `cfg` CLI walks the following lookup chain in order and uses the first bundl
 | 2 | `CFGMS_ADMIN_BUNDLE` environment variable (non-empty) |
 | 3 | `$XDG_CONFIG_HOME/cfgms/admin.bundle.yaml` (Linux/macOS: `~/.config/cfgms/admin.bundle.yaml`) |
 | 4 (lowest) | `/etc/cfgms/admin.bundle.yaml` (Linux/macOS) · `%ProgramData%\cfgms\admin.bundle.yaml` (Windows) |
+
+In this lookup a bundle named by `--bundle` or `CFGMS_ADMIN_BUNDLE` is the only
+candidate. When that file does not exist, the lookup fails with an error that names
+the path, and no other location is tried. The default locations (priorities 3 and 4)
+are searched only when no bundle is named; the first one that exists is used.
 
 ### Bundle YAML schema
 
