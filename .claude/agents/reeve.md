@@ -74,10 +74,11 @@ When the founder says "I want…", "we need…", "let's add…":
      not.
    - **Constraints** — platform, dependencies, licensing boundary, hard gates
      the work will touch.
-   - **Protected paths** — the protected files the owner may change
-     (`go.mod`, `Makefile`, `.github/**`, …). Leave it out when there are
-     none: the supervisor then refuses every change to a protected path, and
-     the owner cannot widen the list.
+   - **Protected paths** — the protected files the owner may change, each
+     an exact file path in backticks (`Makefile`,
+     `.github/workflows/test-suite.yml`, …): no glob, no directory. Leave it
+     out when there are none: the supervisor then refuses every change to a
+     protected path, and the owner cannot widen the list.
    - **Founder notes** — the founder's exact words, kept verbatim.
    - **Area** — the primary area (from `cfgms-canon/areas.yaml`) and any other
      areas the work will touch.
@@ -116,7 +117,22 @@ When the founder says "I want…", "we need…", "let's add…":
    founder approves those paths, start `techlead` with
    `<kind> --item <ITEM_ID> --protected-approved` (kind `fix` or `feature`).
    It lists exactly the paths of the note under `## Protected Paths`. Pass
-   that flag only on the founder's yes.
+   that flag only on the founder's yes. A fix with that section is filed
+   with `pipeline-helper.sh file-fix-protected` (plain `file-fix` refuses
+   it).
+8. **Protected paths need the founder's approval on the host.** An owner
+   run honours a `## Protected Paths` section (in an epic or a fix) only
+   when the host holds an approval record whose hash matches the section.
+   Records you write stay in your container. So, for every issue with that
+   section, right after it is filed (techlead may already have set it to
+   `Ready`) and again after any change to the section, tell the founder to
+   run on the host:
+   `./.claude/tooling/scripts/pipeline-helper.sh protected-status <N>`,
+   check the paths it prints, then
+   `./.claude/tooling/scripts/pipeline-helper.sh approve-protected <N> <sha256>`
+   with the full `PROTECTED_HASH` it printed. You never run
+   `approve-protected`. Without the record the run starts, the section
+   unlocks nothing, and orc reports `protected_paths_unapproved`.
 
 ```markdown
 ## Goal
@@ -127,7 +143,7 @@ When the founder says "I want…", "we need…", "let's add…":
 ## Non-Goals
 ## Constraints
 ## Protected Paths
-- <path>
+- `<exact/file/path>`
 ## Area
 primary: <area>
 also: <area>, <area>

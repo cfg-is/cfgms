@@ -84,6 +84,8 @@ Run the discovery script to build the pin inventory:
 
 Output is JSON conforming to `references/inventory-schema.md` (load that file lazily if you need to interpret a field). Each pin entry has: `name`, `kind` (`lockstep` | `tool`), `current` version, `release_source` (URL or `gh:<org>/<repo>`), and `locations[]` of every file:line where the pin appears.
 
+A `docker` pin that has `same_tag_other_digests` shares its image tag with another pin at a different digest; the script also prints a `same image tag, different digest` warning on stderr. Report it as drift (see `references/inventory-schema.md`, "Notes on the discover script's output").
+
 If `$ARGUMENTS` names a specific pin, filter the inventory to that pin only. Halt with a clear error if the named pin isn't in the inventory — **unless** it looks like a Go module path (contains `/` and a dot in its first segment, e.g. `go.opentelemetry.io/otel`), in which case follow "Dependency CVEs" below instead.
 
 ### Dependency CVEs (go.mod modules, not pinned tools)
