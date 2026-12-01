@@ -55,6 +55,11 @@ func (r *recordingConflictObserver) snapshot() []IdentityConflict {
 // an IPv6 dual-stack wildcard listener, so the IPv4 dial of a wildcard test can
 // reach another test's server. The port sharing is inferred from a failure on
 // the macOS CI leg; it was not reproduced on a macOS host.
+//
+// The IPv4 dial of such a test goes through startWildcardClient or
+// quicStreamDialer, so that reaching a server of another CA is a failed test
+// that names the issuer that server presented, not a run to the test binary's
+// timeout.
 func (e *revocationEnv) startWildcardServer(t *testing.T, opts ...option) (*Provider, registry.Registry, string) {
 	t.Helper()
 	reg := registry.NewRegistry()
@@ -144,6 +149,75 @@ func TestQUICStreamDialer_CrossConnectionNamesPresentedIssuer(t *testing.T) {
 	assert.NotContains(t, err.Error(), own.caSubject(t).CommonName)
 }
 
+// wildcardConnectBudget is the initial connect budget of a wildcard test's
+// provider client. Without one, a client that reaches a server it cannot verify
+// retries, logging nothing, until the test binary times out.
+const wildcardConnectBudget = 10 * time.Second
+
+// startWildcardClient starts a real provider client for the IPv4 dial of a
+// wildcard test. Its initial connect stops retrying once budget has passed (an
+// attempt that is under way is not cut short), and a failed start is returned
+// with the result of one more handshake with addr added to its text: when that
+// server belongs to another CA, the text names the issuer it presented. The
+// second handshake only adds text; the returned error is still the one from
+// Start, and a failed start is never turned into a started client.
+func startWildcardClient(t *testing.T, addr string, tlsCfg *tls.Config, stewardID string, budget time.Duration) (*Provider, error) {
+	t.Helper()
+	client, err := startConfiguredClient(t, addr, tlsCfg, stewardID, map[string]interface{}{
+		"initial_connect_timeout": budget,
+	})
+	if err == nil {
+		return client, nil
+	}
+	if probeErr := probeHandshake(addr, tlsCfg); probeErr != nil {
+		return client, fmt.Errorf("%w; one more handshake with %s failed: %v", err, addr, probeErr)
+	}
+	return client, fmt.Errorf("%w; one more handshake with %s verified the server certificate", err, addr)
+}
+
+// probeHandshake makes a single QUIC handshake with addr, from a socket bound to
+// the IP of addr (a loopback address in these tests, so the source is the one
+// the provider client used). It returns nil when the handshake completed, else
+// why it did not, with the issuer of the presented certificate added to a
+// verification failure. It waits at most wildcardConnectBudget.
+func probeHandshake(addr string, tlsCfg *tls.Config) error {
+	remote, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return err
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: remote.IP})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = udp.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), wildcardConnectBudget)
+	defer cancel()
+	conn, err := quicgo.Dial(ctx, udp, remote, tlsCfg, &quicgo.Config{})
+	if err != nil {
+		return withPresentedIssuer(err)
+	}
+	_ = conn.CloseWithError(0, "")
+	return nil
+}
+
+func TestStartWildcardClient_CrossConnectionGivesUpAndNamesPresentedIssuer(t *testing.T) {
+	t.Parallel()
+	own, other := newRevocationEnv(t), newRevocationEnv(t)
+	server, _ := other.startServer(t)
+	tlsCfg, _ := own.sharedClientTLS(t, "steward-cross-provider")
+	const budget = 2 * time.Second
+
+	started := time.Now()
+	_, err := startWildcardClient(t, server.ListenAddr(), tlsCfg, "steward-cross-provider", budget)
+	elapsed := time.Since(started)
+
+	require.Error(t, err, "a client must not start against a server of another CA")
+	assert.Contains(t, err.Error(), fmt.Sprintf("initial connect gave up after %s", budget))
+	assert.Less(t, elapsed, 30*time.Second, "the budget, not the test binary timeout, must end the connect")
+	assert.Contains(t, err.Error(), other.caSubject(t).CommonName)
+	assert.NotContains(t, err.Error(), own.caSubject(t).CommonName)
+}
+
 // openControlChannelFrom opens a real ControlChannel stream whose UDP source
 // address is srcIP, so the server observes a distinct peer host. The kernel
 // would otherwise pick 127.0.0.1 for every loopback destination.
@@ -175,7 +249,7 @@ func TestControlChannel_DuplicateIdentityDifferentPeer_ReportsConflict(t *testin
 	_, reg, port := env.startWildcardServer(t, WithRevocationChecker(env.mgr), WithIdentityConflictObserver(obs))
 	tlsCfg, serial := env.sharedClientTLS(t, "steward-dup")
 
-	_, err := startRevocationClient(t, "127.0.0.1:"+port, tlsCfg, "steward-dup", 0)
+	_, err := startWildcardClient(t, "127.0.0.1:"+port, tlsCfg, "steward-dup", wildcardConnectBudget)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, ok := reg.Get("steward-dup"); return ok },
 		5*time.Second, 10*time.Millisecond)
@@ -202,14 +276,14 @@ func TestControlChannel_SameHostReconnect_NoConflict(t *testing.T) {
 	_, reg, port := env.startWildcardServer(t, WithRevocationChecker(env.mgr), WithIdentityConflictObserver(obs))
 	tlsCfg, _ := env.sharedClientTLS(t, "steward-restart")
 
-	_, err := startRevocationClient(t, "127.0.0.1:"+port, tlsCfg, "steward-restart", 0)
+	_, err := startWildcardClient(t, "127.0.0.1:"+port, tlsCfg, "steward-restart", wildcardConnectBudget)
 	require.NoError(t, err)
 	var first *registry.StewardConnection
 	require.Eventually(t, func() bool { c, ok := reg.Get("steward-restart"); first = c; return ok },
 		5*time.Second, 10*time.Millisecond)
 
 	// Second stream from the same host (different source port) while the first is live.
-	_, err = startRevocationClient(t, "127.0.0.1:"+port, tlsCfg, "steward-restart", 0)
+	_, err = startWildcardClient(t, "127.0.0.1:"+port, tlsCfg, "steward-restart", wildcardConnectBudget)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { c, ok := reg.Get("steward-restart"); return ok && c != first },
 		5*time.Second, 10*time.Millisecond, "new stream must still replace the stale one")
@@ -224,7 +298,7 @@ func TestControlChannel_RevokedPeerNeverReportsConflict(t *testing.T) {
 	okCfg, _ := env.sharedClientTLS(t, "steward-rv")
 	revCfg, revSerial := env.sharedClientTLS(t, "steward-rv")
 
-	_, err := startRevocationClient(t, "127.0.0.1:"+port, okCfg, "steward-rv", 0)
+	_, err := startWildcardClient(t, "127.0.0.1:"+port, okCfg, "steward-rv", wildcardConnectBudget)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, ok := reg.Get("steward-rv"); return ok },
 		5*time.Second, 10*time.Millisecond)

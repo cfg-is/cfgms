@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,13 +88,21 @@ func (e *revocationEnv) startServer(t *testing.T, opts ...option) (*Provider, re
 
 func startRevocationClient(t *testing.T, addr string, tlsCfg *tls.Config, stewardID string, window time.Duration) (*Provider, error) {
 	t.Helper()
+	extra := map[string]interface{}{}
+	if window > 0 {
+		extra["admission_window"] = window
+	}
+	return startConfiguredClient(t, addr, tlsCfg, stewardID, extra)
+}
+
+// startConfiguredClient starts a real provider client with extra client config keys.
+func startConfiguredClient(t *testing.T, addr string, tlsCfg *tls.Config, stewardID string, extra map[string]interface{}) (*Provider, error) {
+	t.Helper()
 	client := New(ModeClient)
 	cfg := map[string]interface{}{
 		"mode": "client", "addr": addr, "tls_config": tlsCfg, "steward_id": stewardID,
 	}
-	if window > 0 {
-		cfg["admission_window"] = window
-	}
+	maps.Copy(cfg, extra)
 	require.NoError(t, client.Initialize(context.Background(), cfg))
 	t.Cleanup(func() { _ = client.Stop(context.Background()) })
 	return client, client.Start(context.Background())
