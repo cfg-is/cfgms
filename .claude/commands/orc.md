@@ -913,6 +913,8 @@ a new run for an epic at `Blocked`.
 3. Stop (run `po-act.sh cycle-end` first) and report when:
    - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
      (`dispatch --epic` has no gate of its own for a broken `develop`);
+   - `rec[0].reason` is `adr_publish_issue`: an ADR issue is copied by
+     `adr-publish.sh`, never built by an owner;
    - `rec[0].reason` is `degraded` or `develop_broken`, or
      `degraded_reasons` has an entry that starts with
      `FSM run index unreadable`, `run.json unreadable for FSM run` or
