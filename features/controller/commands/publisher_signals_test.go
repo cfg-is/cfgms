@@ -153,7 +153,7 @@ func TestPublisherNilSignals(t *testing.T) {
 	id, err := pub.PublishCommandWithCallback(ctx, "steward-test", types.CommandSyncDNA, nil, time.Minute,
 		func(*types.Event) { completed.Store(true) }, nil)
 	require.NoError(t, err)
-	require.NoError(t, pub.HandleEventUpdate(ctx, &types.Event{Type: types.EventCommandCompleted, CommandID: id}))
+	require.NoError(t, pub.HandleEventUpdate(ctx, &types.Event{Type: types.EventCommandCompleted, StewardID: "steward-test", CommandID: id}))
 	assert.True(t, completed.Load())
 
 	var timedOut atomic.Bool

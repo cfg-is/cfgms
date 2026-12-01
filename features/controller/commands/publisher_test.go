@@ -158,10 +158,15 @@ func (c *sendHookCP) SendCommand(_ context.Context, cmd *types.SignedCommand) er
 
 func newSendHookPublisher(t *testing.T, onSend func(*types.SignedCommand) error) *commands.Publisher {
 	t.Helper()
+	return newSendHookPublisherWithLogger(t, onSend, logging.NewLogger("error"))
+}
+
+func newSendHookPublisherWithLogger(t *testing.T, onSend func(*types.SignedCommand) error, logger logging.Logger) *commands.Publisher {
+	t.Helper()
 	pub, err := commands.New(&commands.Config{
 		ControlPlane: &sendHookCP{onSend: onSend},
 		TermSource:   &staticTermSource{term: 9},
-		Logger:       logging.NewLogger("error"),
+		Logger:       logger,
 	})
 	require.NoError(t, err)
 	return pub
@@ -737,7 +742,11 @@ func callbackPublishVariants(t *testing.T) map[string]callbackPublish {
 }
 
 func stewardEvent(eventType types.EventType, commandID string) *types.Event {
-	return &types.Event{Type: eventType, StewardID: "steward-1", CommandID: commandID, Timestamp: time.Now()}
+	return eventFrom("steward-1", eventType, commandID)
+}
+
+func eventFrom(stewardID string, eventType types.EventType, commandID string) *types.Event {
+	return &types.Event{Type: eventType, StewardID: stewardID, CommandID: commandID, Timestamp: time.Now()}
 }
 
 // TestHandleEventUpdate_ReceivedThenTerminal_CompletesOnceWithTerminalEvent
@@ -811,5 +820,158 @@ func TestHandleEventUpdate_ReceivedOnly_TimesOut(t *testing.T) {
 			require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandCompleted, id)))
 			assert.Zero(t, completions.Load(), "OnComplete must never run once OnTimeout fired")
 		})
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_DoesNotSettle sends a terminal
+// event for a pending command from a steward the command was not sent to: the
+// command stays pending with no callback, a warning is logged, and the target's
+// own terminal event still settles it once.
+func TestHandleEventUpdate_TerminalFromOtherSteward_DoesNotSettle(t *testing.T) {
+	for name, publish := range callbackPublishVariants(t) {
+		for _, terminal := range []types.EventType{types.EventCommandCompleted, types.EventCommandFailed} {
+			t.Run(name+"/"+string(terminal), func(t *testing.T) {
+				logger := logging.NewCapturingLogger()
+				pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+				ctx := context.Background()
+
+				rec := newCallbackRecorder()
+				id, err := publish(pub, time.Minute, rec.onComplete, rec.onTimeout)
+				require.NoError(t, err)
+
+				require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom("steward-2", terminal, id)))
+				assert.Equal(t, []string{id}, pub.GetPendingCommands(), "a foreign terminal event must leave the command pending")
+				rec.requireSilent(t, 100*time.Millisecond)
+
+				entry, ok := logger.FindWarn("command event steward does not match command target")
+				require.True(t, ok, "the refused event must be logged as a warning")
+				assert.Equal(t, id, entry["command_id"])
+				assert.Equal(t, "steward-1", entry["target_steward_id"])
+				assert.Equal(t, "steward-2", entry["event_steward_id"])
+
+				own := stewardEvent(terminal, id)
+				require.NoError(t, pub.HandleEventUpdate(ctx, own))
+				select {
+				case ev := <-rec.completed:
+					assert.Same(t, own, ev)
+				case <-time.After(5 * time.Second):
+					t.Fatal("the target's terminal event did not settle the command")
+				}
+				assert.Empty(t, pub.GetPendingCommands())
+				rec.requireSilent(t, 100*time.Millisecond)
+				assert.Equal(t, int32(1), rec.completions.Load())
+				assert.Zero(t, rec.timeouts.Load())
+			})
+		}
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_TimeoutStillFires proves a
+// refused terminal event, from another steward or with no steward ID, does not
+// disarm the timeout.
+func TestHandleEventUpdate_TerminalFromOtherSteward_TimeoutStillFires(t *testing.T) {
+	const timeout = 150 * time.Millisecond
+
+	for name, publish := range callbackPublishVariants(t) {
+		for caseName, stewardID := range map[string]string{"mismatched": "steward-2", "empty": ""} {
+			t.Run(name+"/"+caseName, func(t *testing.T) {
+				pub := newSendHookPublisher(t, func(*types.SignedCommand) error { return nil })
+				rec := newCallbackRecorder()
+				id, err := publish(pub, timeout, rec.onComplete, rec.onTimeout)
+				require.NoError(t, err)
+
+				require.NoError(t, pub.HandleEventUpdate(context.Background(),
+					eventFrom(stewardID, types.EventCommandCompleted, id)))
+
+				select {
+				case <-rec.timedOut:
+				case <-rec.completed:
+					t.Fatal("OnComplete ran for a refused event")
+				case <-time.After(5 * time.Second):
+					t.Fatal("OnTimeout did not fire after a refused terminal event")
+				}
+				assert.Empty(t, pub.GetPendingCommands())
+				rec.requireSilent(t, 3*timeout)
+				assert.Equal(t, int32(1), rec.timeouts.Load(), "OnTimeout runs exactly once")
+				assert.Zero(t, rec.completions.Load())
+			})
+		}
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_DuringSendIsNotHeld delivers a
+// foreign terminal event while the send is in flight: it must not be held for
+// delivery once the send returns.
+func TestHandleEventUpdate_TerminalFromOtherSteward_DuringSendIsNotHeld(t *testing.T) {
+	for name, publish := range callbackPublishVariants(t) {
+		t.Run(name, func(t *testing.T) {
+			rec := newCallbackRecorder()
+			var pub *commands.Publisher
+			pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+				return pub.HandleEventUpdate(context.Background(),
+					eventFrom("steward-2", types.EventCommandCompleted, cmd.Command.ID))
+			})
+
+			id, err := publish(pub, time.Minute, rec.onComplete, rec.onTimeout)
+			require.NoError(t, err)
+			assert.Equal(t, []string{id}, pub.GetPendingCommands())
+			rec.requireSilent(t, 100*time.Millisecond)
+
+			own := stewardEvent(types.EventCommandCompleted, id)
+			require.NoError(t, pub.HandleEventUpdate(context.Background(), own))
+			select {
+			case ev := <-rec.completed:
+				assert.Same(t, own, ev)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the target's terminal event did not settle the command")
+			}
+			assert.Empty(t, pub.GetPendingCommands())
+			rec.requireSilent(t, 100*time.Millisecond)
+			assert.Equal(t, int32(1), rec.completions.Load())
+		})
+	}
+}
+
+// TestHandleEventUpdate_EmptyStewardIDNeverSettles pins the fail-closed rule: an
+// event with no steward ID settles nothing, even a command whose recorded
+// target is empty too.
+func TestHandleEventUpdate_EmptyStewardIDNeverSettles(t *testing.T) {
+	logger := logging.NewCapturingLogger()
+	pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+	ctx := context.Background()
+
+	rec := newCallbackRecorder()
+	id, err := pub.PublishCommandWithCallback(ctx, "", types.CommandSyncConfig, nil, time.Minute, rec.onComplete, rec.onTimeout)
+	require.NoError(t, err)
+
+	require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom("", types.EventCommandCompleted, id)))
+	assert.Equal(t, []string{id}, pub.GetPendingCommands())
+	rec.requireSilent(t, 100*time.Millisecond)
+	_, warned := logger.FindWarn("command event steward does not match command target")
+	assert.True(t, warned)
+}
+
+// TestHandleEventUpdate_RefusedEventLogValuesAreSanitized feeds control
+// characters through both steward IDs of the refusal warning.
+func TestHandleEventUpdate_RefusedEventLogValuesAreSanitized(t *testing.T) {
+	const target = "steward-1\nforged=target"
+	const other = "steward-2\r\nforged=event"
+
+	logger := logging.NewCapturingLogger()
+	pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+	ctx := context.Background()
+
+	id, err := pub.PublishCommandWithCallback(ctx, target, types.CommandSyncConfig, nil, time.Minute, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom(other, types.EventCommandCompleted, id)))
+
+	entry, ok := logger.FindWarn("command event steward does not match command target")
+	require.True(t, ok)
+	assert.Equal(t, id, entry["command_id"])
+	assert.Equal(t, logging.SanitizeLogValue(target), entry["target_steward_id"])
+	assert.Equal(t, logging.SanitizeLogValue(other), entry["event_steward_id"])
+	for _, key := range []string{"target_steward_id", "event_steward_id"} {
+		assert.NotContains(t, entry[key], "\n")
+		assert.NotContains(t, entry[key], "\r")
 	}
 }

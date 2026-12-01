@@ -1487,7 +1487,7 @@ Commands are fire-and-forget with completion tracking — the controller publish
 
 A caller that needs the result publishes the command with a completion callback and a timeout (`PublishCommandWithCallback`, `PublishCommandWithSignerAndCallback` in `features/controller/commands`); rolling batch jobs, steward upgrades and the signing-certificate migration do. The command stays pending until one of two things happens, and at most one of the two callbacks runs, once:
 
-- the steward reports `command_completed` or `command_failed`: the completion callback runs with that event;
+- the target steward reports `command_completed` or `command_failed`: the completion callback runs with that event. Only an event whose transport-authenticated steward identity equals the command's target resolves the command; an event from any other steward, or without a steward identity, is ignored and logged as a warning, and the timeout stays armed;
 - the timeout elapses first: the timeout callback runs, and a completion that arrives afterwards is not delivered.
 
 `command_received` is the steward's acknowledgement that it accepted the command and started work. The controller logs it; it does not resolve the pending command, and the timeout stays armed until a terminal event arrives. A steward that acknowledges a command and then goes silent is therefore reported to the caller as timed out.

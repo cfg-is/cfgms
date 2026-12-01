@@ -710,14 +710,24 @@ func (p *Publisher) PublishCommandWithSignerAndCallback(
 // Only a terminal event (command_completed or command_failed) settles a pending
 // command: its OnComplete runs once, with that event. command_received is logged
 // and changes nothing, so the timeout stays armed for a steward that
-// acknowledges a command and never finishes it.
+// acknowledges a command and never finishes it. Only the command's target
+// settles it: an event from another steward, or with no steward ID, is refused.
+// This relies on the control-plane provider setting the event's steward ID to
+// the authenticated identity of the stream the event arrived on.
 func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTypes.Event) error {
 	if err := p.tracker.HandleEvent(ctx, event); err != nil {
 		return err
 	}
 
-	if pending := p.settlePending(event); pending != nil {
-		p.deliver(pending, event)
+	settled, refused := p.settlePending(event)
+	if refused != nil {
+		p.logger.Warn("command event steward does not match command target",
+			"command_id", logging.SanitizeLogValue(event.CommandID),
+			"target_steward_id", logging.SanitizeLogValue(refused.StewardID),
+			"event_steward_id", logging.SanitizeLogValue(event.StewardID))
+	}
+	if settled != nil {
+		p.deliver(settled, event)
 	}
 
 	// Log event
@@ -731,9 +741,12 @@ func (p *Publisher) HandleEventUpdate(ctx context.Context, event *controlplaneTy
 
 // settlePending deletes the entry under the lock, as handleCommandTimeout does,
 // so at most one of OnComplete and OnTimeout runs for a command, and only once.
-func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingCommand {
+// A terminal event whose steward ID is empty or not the command's target is
+// returned as refused and leaves the entry, its timer and any held event as
+// they were.
+func (p *Publisher) settlePending(event *controlplaneTypes.Event) (settled, refused *pendingCommand) {
 	if event.CommandID == "" || terminalOutcome(event.Type) == "" {
-		return nil
+		return nil, nil
 	}
 
 	p.mu.Lock()
@@ -741,17 +754,20 @@ func (p *Publisher) settlePending(event *controlplaneTypes.Event) *pendingComman
 
 	pending, exists := p.pending[event.CommandID]
 	if !exists {
-		return nil
+		return nil, nil
+	}
+	if event.StewardID == "" || event.StewardID != pending.StewardID {
+		return nil, pending
 	}
 	if pending.publishing {
 		pending.hold(event)
-		return nil
+		return nil, nil
 	}
 	delete(p.pending, event.CommandID)
 	if pending.cancelTimer != nil {
 		pending.cancelTimer.Stop()
 	}
-	return pending
+	return pending, nil
 }
 
 // handleCommandTimeout handles command timeout.
