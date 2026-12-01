@@ -377,6 +377,17 @@ the class: `.claude/tooling/README.md`, "Two clean reviews".
 **Approval** (any other path under `.claude/`: settings, hooks, scripts,
 JSON, YAML, a `.md` file whose frontmatter changed; ADRs, product intent,
 `docs/development/`): the review is advice, and a person lets it merge.
+**ADR copy PRs** (branch `adr/issue-<N>`, opened by the founder with
+`adr-publish.sh`): always class approval, and always a PR with no story.
+`review-pr` and `enqueue` refuse one that has a story, a slice, an item or
+a closing reference. `review-pr` runs the host's byte check
+(`adr-publish.sh verify`) on the reviewed head and puts its result in the
+review prompt; the verdict carries it under an `ADR copy check:` line, and
+a result that is not `ADR_VERIFY:PASS` is a finding. The cycle never
+enqueues such a PR, also not after a `human-reviewed:ok` release (the
+founder reads and merges it in GitHub), never rebases it
+(`Needs a person` instead: a rebase makes a new commit that the byte check
+may refuse), and never runs `adr-publish.sh` (publish or verify) itself.
 **Refused** (any other path, such as code, scripts or workflows):
 no review; it needs an issue.
 
@@ -674,7 +685,7 @@ audit.
 of the run):
 
 ```bash
-gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select([.body | scan("cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)") | .[0]] | any(. == "<run_id>"))] | length)}'
+gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select([(.body // "") | scan("cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)") | .[0]] | any(. == "<run_id>"))] | length)}'
 ```
 
 The read compares the whole run id of each marker, as the preflight does: a
@@ -1057,7 +1068,7 @@ so only a comment from a trusted author counts as the marker.
    `COLLABORATOR` only):
 
    ```bash
-   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""), last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")}'
+   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{latest_check: ([.comments[] | select(.author.login=="github-actions") | select((.body // "")|test("Weekly Pin Check")) | .createdAt] | last // ""), last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select((.body // "")|test("po-pin-refresh")) | .createdAt] | last // "")}'
    ```
 
    Go on only when `latest_check` is not empty and is later than

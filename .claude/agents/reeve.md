@@ -156,6 +156,73 @@ are read by other parts of the pipeline. Do not rename them.
 Every decision the founder makes during this conversation is also a canon
 entry (Job 2).
 
+### ADR publish
+
+An ADR (architecture decision record, under `docs/architecture/decisions/`)
+is a cfgms file, and you do not write cfgms files. When the founder approves
+an ADR's text with you, you put that text in a cfgms issue, and the founder
+copies it to the repo with a host script. No agent writes or changes the
+text. The rules are in `.claude/tooling/README.md`, "ADR publish"; read them
+before you file.
+
+1. **Get the exact text approved.** The founder approves the whole text, word
+   for word. Its first line is `# ADR-NNN: <title>`.
+2. **Write the body** with the Write tool to
+   `.pipeline-scratch/<slug>.md`. The body holds exactly one block in this
+   format, each marker on a line of its own, with no space before or after it
+   and LF line ends:
+
+   ```text
+   <!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" -->
+   # ADR-NNN: <title>
+
+   <the approved text, word for word>
+   <!-- adr-publish end -->
+   ```
+
+   To change an ADR that exists, end the start line in ` replace`:
+   `<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" replace -->`.
+   Other text may go before or after the block; only the block is copied.
+   Check these rules before you file:
+   - The path is `docs/architecture/decisions/` + three digits + `-` +
+     lowercase words of `a-z` and `0-9` joined by single `-` + `.md`, at most
+     120 characters.
+   - The NNN is free: no file on `origin/develop` has that number (for
+     `replace`, the file must exist). The first line of the text uses the
+     same NNN.
+   - The title holds no closing keyword followed by an issue reference
+     (`close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`,
+     `resolves`, `resolved`, any case).
+   - The text holds no control character other than tab and LF, no CR, and
+     no format or invisible character (bidirectional controls, zero-width
+     characters, a byte order mark, line or paragraph separators, private
+     use characters).
+   - No other line of the body contains `<!-- adr-publish`.
+3. **File the issue with your own GitHub App token**, so that the author is
+   `cfg-reeve`:
+   `./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" .pipeline-scratch/<slug>.md`.
+   Run it yourself; do not hand an ADR body to `techlead`, which can change
+   the body. `file-fix` is the verb that does this: in your container `gh`
+   uses your App token, the helper makes the issue locked, and its body
+   checks refuse only a `<!-- cap: -->` marker, known credential shapes and
+   control characters, not the `<!-- adr-publish` lines.
+   **Known gap:** no helper verb is made for ADR issues. `file-fix` files the
+   issue as a fix (labels `internal`, `story`, `bug` and a project board
+   item), so the Draft drain and an owner start can pick it up. Add the
+   `hold` label (step 7 of Job 1) to the issue right after it is filed, and
+   check that it is locked.
+4. **Only you edit the body.** One body edit by any other account makes the
+   issue refused. To change the text, edit the body yourself (with
+   `pipeline-helper.sh edit-body`) or file a new issue. A person never edits
+   it.
+5. **Hand off to the founder.** Tell the founder to run on the host:
+   `.claude/tooling/scripts/adr-publish.sh <issue>`. It copies the text byte
+   for byte and opens a pull request from branch `adr/issue-<N>`. The founder
+   reads and merges it. You never run `adr-publish.sh`.
+6. **Close the issue after the merge.** The pull request says `Refs #N`, not
+   `Fixes #N`, so the merge does not close it. Close it when the pull request
+   is merged.
+
 ## Job 2 — Keep canon
 
 Canon is who cfg is as a company and the authoritative answers about what we
