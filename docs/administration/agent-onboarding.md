@@ -25,7 +25,9 @@ authenticator name.
 One root-scope operator crosses into the client tenant **once** (break-glass) to create
 the first account and set its flag. After that the agent logs in with its own
 authenticator and acts inside its tenant with no further crossing and no operator
-present, for the permissions you gave the account.
+present, for the permissions you gave the account. The exception is a request that
+needs a presence tap, such as creating an account or approving a module: see
+[Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity).
 
 The setting is deliberately hard to widen. The tenant list lives in `controller.cfg`,
 which has no API writer, so a phished administrator cannot enable it. Read
@@ -100,7 +102,6 @@ cfg account create --username agent-1 --tenant-id acme-corp \
   --permission workflow:list \
   --permission workflow:write \
   --permission workflow:publish \
-  --permission account:create \
   --json
 ```
 
@@ -188,14 +189,11 @@ when the command ends. The agent does not use `cfg connect` and cannot combine
 cfg login --authenticator agent-1
 cfg --authenticator agent-1 workflow list --url <controller-url>
 cfg --authenticator agent-1 steward list acme-corp/all
-cfg --authenticator agent-1 account create --username ops-user-1 --tenant-id acme-corp --permission steward:list
 cfg --authenticator agent-1 steward exec acme-corp/web-01 --command "hostname" --shell bash --passkey
 cfg --authenticator agent-1 workflow publish nightly-patch 1.2.0
 cfg disconnect --authenticator agent-1
 ```
 
-- **Tenant users.** `account create` creates accounts in the agent's own tenant, within
-  the permissions the controller lets it grant.
 - **Sign-and-exec.** `--passkey` signs the command with the authenticator's passkey
   rather than an X.509 signing credential, so the agent needs no signing certificate.
   See [Passkey-signed exec](steward-management.md#passkey-signed-exec).
@@ -203,19 +201,40 @@ cfg disconnect --authenticator agent-1
   does not create or edit it. It signs the version with the passkey and prints the
   content hash; compare it with the hash you expect.
 
-#### Module approval needs a root agent account
+#### Account creation and module approval need a root-scope identity
 
-`module:approve` requires a fresh proof of presence for each request, and a tenant-scoped
-account cannot give one: the presence routes need `webauthn:assert-presence`, which no
-tenant account can hold. A tenant-scoped agent that runs `cfg module approve` is stopped
-at the presence step (`403 INSUFFICIENT_PERMISSIONS`). Approving modules is the job of
-the separate, more tightly limited
-[root agent account](operator-credentials.md#agent-software-authenticator), which has its
-own setting (`root_agent_accounts`) and its own authenticator:
+`account:create` and `module:approve` require a fresh proof of presence for each request,
+and a tenant-scoped account cannot give one: the presence routes need
+`webauthn:assert-presence`, which no tenant account can hold. Granting the agent's
+account `account:create` or `module:approve` does not change that. A tenant-scoped agent
+that holds the permission and runs `cfg account create` or `cfg module approve` is
+stopped at the presence step: the controller answers `403 INSUFFICIENT_PERMISSIONS`, and
+the error details name `webauthn:assert-presence` as the missing permission
+(`permission_id`).
+
+Two identities can make these requests:
+
+- **A root-scope operator with a passkey**, in the web console or with `cfg`, which
+  prints a confirmation URL for the passkey tap. Step 3 creates the agent's account
+  this way.
+- **The root agent account**, a separate and more tightly limited
+  [root-scope agent account](operator-credentials.md#agent-software-authenticator) with
+  its own setting (`root_agent_accounts`) and its own authenticator. It approves modules
+  and creates new tenant-scoped accounts; see
+  [Root agent accounts](../security/SECURITY_CONFIGURATION.md#root-agent-accounts).
+
+Both are root-scope, so creating an account in a client tenant needs an active
+[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. The
+break-glass of step 2 is the operator's crossing: it admits only the operator who
+started it. A root agent account cannot start a crossing, so it creates an account in a
+client tenant only while a grant given by the tenant's MSP administrator is active
+(`cfg tenant grant`).
 
 ```bash
 cfg --authenticator root-agent-1 module list --status pending
 cfg --authenticator root-agent-1 module approve acme-corp/custom-module@1.3.0
+# While a grant for acme-corp is active:
+cfg --authenticator root-agent-1 account create --username ops-user-1 --tenant-id acme-corp --permission steward:list
 ```
 
 Review the `SIGNATURES` column of `cfg module list` before approving. See
