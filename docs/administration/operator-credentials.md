@@ -1402,13 +1402,28 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
   entry; a process whose cookie value was rotated away by another process first
   re-reads the entry and uses the newer value, and logs in again only if that does
   not help.
-- **Automatic login again.** When the stored session is missing, past its absolute
-  expiry, or the controller refuses it with an ordinary `401` (expired, revoked,
-  account or credential disabled), `cfg` logs in again with the same authenticator,
-  stores the new session and repeats the request once. No person is involved.
-  stderr shows `session expired or revoked: logged in again with authenticator "agent-1"`.
-  If the controller still answers `401` after that fresh login, the command fails;
+- **Automatic login again.** When the stored session is missing or past its absolute
+  expiry, `cfg` logs in with the same authenticator and stores the new session. A
+  stored session that the controller refuses is replaced only when the `401` says
+  that the session itself is not valid, which is a `401` with one of these error
+  codes: `SESSION_EXPIRED`, `SESSION_REVOKED` (also answered when the account or
+  the credential is disabled), `INVALID_SESSION_TOKEN` or `AUTHENTICATION_REQUIRED`.
+  `cfg` then logs in again with the same authenticator, logs the replaced session
+  out on the controller, stores the new session and repeats the request once. No
+  person is involved. stderr names the code:
+  `session SESSION_REVOKED: logged in again with authenticator "agent-1"`. A replaced
+  session that had already ended is logged out silently; when its logout fails for
+  another reason, stderr shows a warning. A `401` with any other code, or with no
+  code, is about the request and not about the session: `cfg` reports it as the
+  command's error, does not log in again and leaves the stored session as it is.
+  If the controller still answers `401` after the fresh login, the command fails;
   it does not log in a second time.
+- **Two logins at the same time.** When two `cfg` processes of one authenticator
+  log in again at the same moment, each reads the keychain entry before it stores
+  its new session and once more after. A process that finds the other's new session
+  there does not log that session out and does not overwrite it: it logs its own
+  new session out and uses the stored one. stderr then shows
+  `session SESSION_REVOKED: another cfg process logged in again with authenticator "agent-1", its stored session is used`.
 - **Limits.** The limits are the controller's web-session limits: 60 minutes idle
   and 12 hours absolute.
 - **`cfg disconnect --authenticator <name>`** ends the session on the controller

@@ -79,17 +79,24 @@ type webLoginServer struct {
 	// Session cookie rotation, as renewSession does: every authenticated answer of a
 	// renewing endpoint sets a new session cookie value; the prior value stays valid for
 	// grace only, and a request with a prior value neither rotates nor extends.
-	grace      time.Duration
-	prior      map[string]priorCookie
-	expiresAt  time.Time      // expires_at of the login finish answer
-	paths      map[string]int // requests per path
-	command401 bool           // the command endpoint answers 401 even to a live session
-	clearOn401 bool           // a 401 of the command endpoint also clears the session cookie
+	grace     time.Duration
+	prior     map[string]priorCookie
+	expiresAt time.Time      // expires_at of the login finish answer
+	paths     map[string]int // requests per path
+	// commandRefuseBody is the 401 body the command endpoint answers, even to a live
+	// session, to the next commandRefuseLeft requests (negative: to every request). It
+	// is checked before authentication, so a refused request does not rotate the cookie.
+	commandRefuseBody string
+	commandRefuseLeft int
+	clearOn401        bool // a 401 of the command endpoint also clears the session cookie
 
 	logoutInvalid bool                    // logout answers 401 SESSION_INVALID and revokes nothing
 	logoutStepUp  bool                    // logout answers a CFGMS-StepUp 401 (code SESSION_REVOKED)
 	logoutBody    string                  // when set, logout answers 401 with this raw body
+	logoutCookies []string                // the session cookie value each logout request carried
+	commandCookie []string                // the session cookie value each command request carried
 	beforeLogout  func(s *webLoginServer) // runs once, under mu, before the next logout is handled
+	beforeFinish  func(s *webLoginServer) // runs once, under mu, before the next login finish is handled
 }
 
 // configure changes the server's behaviour under its lock: every flag above is read by
@@ -201,6 +208,70 @@ func (s *webLoginServer) fail(w http.ResponseWriter, status int, msg string) {
 	s.reply(w, status, map[string]string{"error": msg})
 }
 
+// codeEnvelope is the controller's API error body {"error":{"code":C,"message":M}}.
+func codeEnvelope(code, message string) string {
+	b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": message}})
+	return string(b)
+}
+
+// refuseCommands makes the command endpoint answer 401 with body to the next n requests
+// (n < 0: all of them); it returns the setter for configure.
+func refuseCommands(body string, n int) func(s *webLoginServer) {
+	return func(s *webLoginServer) { s.commandRefuseBody, s.commandRefuseLeft = body, n }
+}
+
+// writeUnauthorized answers 401 with a raw JSON body.
+func (s *webLoginServer) writeUnauthorized(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = io.WriteString(w, body)
+}
+
+// sessionUnauthorized answers the 401 of a command-style endpoint for a request without
+// a valid session, with the controller's code (writeSessionValidationError,
+// authenticateWebCookie, authenticateAPIKey): MISSING_API_KEY without a session cookie
+// (no cookie source applies and the API-key source is the last one),
+// SESSION_EXPIRED past the grace window, SESSION_REVOKED for an ended session and
+// INVALID_SESSION_TOKEN for an unknown value. Callers hold mu.
+func (s *webLoginServer) sessionUnauthorized(w http.ResponseWriter, r *http.Request) {
+	code, message := "MISSING_API_KEY", "API key required"
+	if c, err := r.Cookie(webSessionCookieName); err == nil {
+		switch _, _, rc := s.resolve(c.Value); rc {
+		case "SESSION_EXPIRED":
+			code, message = rc, "Session has expired"
+		case "SESSION_REVOKED":
+			code, message = rc, "Session has been revoked"
+		default:
+			code, message = "INVALID_SESSION_TOKEN", "Invalid session token"
+		}
+	}
+	s.writeUnauthorized(w, codeEnvelope(code, message))
+}
+
+// refusalChallenge is a response header of a refused command request, distinctive
+// enough to prove a 401 reaches the caller unchanged; it is not a step-up challenge.
+const refusalChallenge = `Bearer realm="cfgms"`
+
+// csrfOfCookie returns the CSRF token of the live session a cookie value names (the
+// current value or one within its grace window), "" for an ended or unknown session.
+func (s *webLoginServer) csrfOfCookie(value string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, _, code := s.resolve(value)
+	if code != "" {
+		return ""
+	}
+	return s.live[current]
+}
+
+// cookieValue is the request's session cookie value, "" without one.
+func cookieValue(r *http.Request) string {
+	if c, err := r.Cookie(webSessionCookieName); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
 func (s *webLoginServer) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -250,6 +321,10 @@ func (s *webLoginServer) begin(w http.ResponseWriter, r *http.Request) {
 
 func (s *webLoginServer) finish(w http.ResponseWriter, r *http.Request) {
 	s.finishes++
+	if hook := s.beforeFinish; hook != nil {
+		s.beforeFinish = nil
+		hook(s)
+	}
 	if s.finishMessage != "" {
 		s.fail(w, http.StatusUnauthorized, s.finishMessage)
 		return
@@ -379,6 +454,13 @@ func (s *webLoginServer) count(path string) int {
 	return s.paths[path]
 }
 
+// cookiesOf returns a copy of one of the recorded cookie lists.
+func (s *webLoginServer) cookiesOf(list *[]string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), *list...)
+}
+
 // logoutCSRFs returns whether each logout carried the session's CSRF token.
 func (s *webLoginServer) logoutCSRFs() []bool {
 	s.mu.Lock()
@@ -408,6 +490,7 @@ func (s *webLoginServer) csrfOK(r *http.Request, session string) bool {
 
 func (s *webLoginServer) logout(w http.ResponseWriter, r *http.Request) {
 	s.logouts++
+	s.logoutCookies = append(s.logoutCookies, cookieValue(r))
 	if hook := s.beforeLogout; hook != nil {
 		s.beforeLogout = nil
 		hook(s)
@@ -457,8 +540,13 @@ func (s *webLoginServer) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *webLoginServer) command(w http.ResponseWriter, r *http.Request) {
-	if s.command401 {
-		s.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+	s.commandCookie = append(s.commandCookie, cookieValue(r))
+	if s.commandRefuseLeft != 0 {
+		if s.commandRefuseLeft > 0 {
+			s.commandRefuseLeft--
+		}
+		w.Header().Set("WWW-Authenticate", refusalChallenge)
+		s.writeUnauthorized(w, s.commandRefuseBody)
 		return
 	}
 	session, ok := s.authenticate(w, r)
@@ -466,7 +554,7 @@ func (s *webLoginServer) command(w http.ResponseWriter, r *http.Request) {
 		if s.clearOn401 {
 			s.clearSessionCookies(w)
 		}
-		s.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		s.sessionUnauthorized(w, r)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.csrfOK(r, session) {
@@ -483,7 +571,7 @@ func (s *webLoginServer) command(w http.ResponseWriter, r *http.Request) {
 // stewardConfig serves the stored config `cfg config diff` fetches.
 func (s *webLoginServer) stewardConfig(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
-		s.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		s.sessionUnauthorized(w, r)
 		return
 	}
 	s.reply(w, http.StatusOK, map[string]any{"data": map[string]any{
@@ -494,7 +582,7 @@ func (s *webLoginServer) stewardConfig(w http.ResponseWriter, r *http.Request) {
 // tokenList serves `cfg token list` an empty list.
 func (s *webLoginServer) tokenList(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
-		s.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		s.sessionUnauthorized(w, r)
 		return
 	}
 	s.reply(w, http.StatusOK, map[string]any{"tokens": []any{}, "total": 0})
@@ -1243,13 +1331,13 @@ func TestAuthenticatorSession_RelogsInOnce(t *testing.T) {
 		assert.Contains(t, out.stdout, "command ok")
 		assert.Equal(t, 2, f.count(webLoginFinishPath), "cfg login, then exactly one fresh login")
 		assert.Equal(t, 2, f.count(webLoginCommandPath), "the refused request and exactly one retry")
-		assert.Zero(t, f.count(webLogoutPath))
+		assert.Equal(t, 1, f.count(webLogoutPath), "the replaced session is logged out once")
 
 		entry := f.storedEntry(t)
 		require.NotNil(t, entry)
 		assert.NotEqual(t, old.CSRFToken, entry.CSRFToken, "the new session is stored")
 		assert.True(t, f.isLive(entry.Token), "the stored cookie is the new session's current value")
-		assert.Contains(t, out.all(), fmt.Sprintf("session expired or revoked: logged in again with authenticator %q", f.name))
+		assert.Contains(t, out.all(), fmt.Sprintf("session SESSION_REVOKED: logged in again with authenticator %q", f.name))
 		assert.NotContains(t, out.all(), "bundle")
 		assertNoSecrets(t, f.secrets(), out.all())
 	})
@@ -1258,11 +1346,11 @@ func TestAuthenticatorSession_RelogsInOnce(t *testing.T) {
 		f := newWebLoginFixture(t, nil)
 		f.cfgLogin(t)
 		f.revoke(f.storedEntry(t).Token)
-		f.configure(func(s *webLoginServer) { s.command401 = true })
+		f.configure(refuseCommands(codeEnvelope("SESSION_EXPIRED", "Session has expired"), -1))
 
 		out, err := runProbeCommand(t, "")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "Session expired or invalid", "the 401 is returned to the command")
+		assert.Contains(t, err.Error(), "Session has expired", "the 401 is returned to the command")
 		assert.Equal(t, 2, f.count(webLoginFinishPath), "no second fresh login")
 		assert.Equal(t, 2, f.count(webLoginCommandPath), "one retry, no loop")
 		assert.NotContains(t, out.all(), "bundle")
@@ -2036,7 +2124,7 @@ func TestAPIClient_WebSessionConfigValidation(t *testing.T) {
 	cases := map[string]*APIClientConfig{
 		"seed without web session":     {BaseURL: base, WebSessionCookie: "c", WebCSRFToken: "x"},
 		"callback without web session": {BaseURL: base, OnSessionCookieRotated: func(string) error { return nil }},
-		"recovery without web session": {BaseURL: base, WebSessionRecovery: []func() bool{func() bool { return false }}},
+		"recovery without web session": {BaseURL: base, WebSessionRecovery: []func(string) bool{func(string) bool { return false }}},
 		"cookie without csrf":          {BaseURL: base, WebSession: true, WebSessionCookie: "c"},
 		"csrf without cookie":          {BaseURL: base, WebSession: true, WebCSRFToken: "x"},
 	}
@@ -2318,4 +2406,286 @@ func webLogoutAgainst(t *testing.T, f *webLoginFixture) error {
 	s, err := openAuthenticatorSession(context.Background(), f.name, "", false, "")
 	require.NoError(t, err)
 	return s.logout(f.storedEntry(t))
+}
+
+// ── a 401 is session recovery only for a session-invalid code ────────────────
+
+// storedRaw returns the raw string stored under the authenticator's key.
+func (f *webLoginFixture) storedRaw() string {
+	f.sessions.mu.Lock()
+	defer f.sessions.mu.Unlock()
+	return f.sessions.secrets[authenticatorSessionKey(f.name)]
+}
+
+// [REQUIRED TEST] A 401 whose code is not a session-invalid code (other code, no code,
+// unreadable or oversized envelope) reaches the caller unchanged and costs the stored
+// session nothing: no adopt, no re-send, no login, no logout, entry untouched.
+func TestAuthenticatorSession_NonSessionUnauthorizedNoRelogin(t *testing.T) {
+	cases := []struct{ name, body string }{
+		{"CERTIFICATE_AUTH_REQUIRED", codeEnvelope("CERTIFICATE_AUTH_REQUIRED", "Renewal requires authentication via the certificate being renewed")},
+		{"TOKEN_INVALID", codeEnvelope("TOKEN_INVALID", "Token is not valid")},
+		{"non-JSON body", "<html>unauthorized</html>"},
+		{"JSON without a code", `{"error":"x"}`},
+		{"session code after more than 4096 bytes", `{"error":{"message":"` + strings.Repeat("p", 2*maxWebLoginErrorBytes) + `","code":"SESSION_REVOKED"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebLoginFixture(t, nil)
+			f.cfgLogin(t)
+			f.configure(refuseCommands(tc.body, -1))
+			before := f.storedRaw()
+			require.NotEmpty(t, before)
+
+			client, err := requireSessionOrBundleClient("", false, "")
+			require.NoError(t, err)
+			resp, err := client.doRequest(context.Background(), http.MethodPost, webLoginCommandPath, strings.NewReader(`{"name":"x"}`))
+			require.NoError(t, err)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, tc.body, string(got), "the body comes back byte for byte")
+			assert.Equal(t, refusalChallenge, resp.Header.Get("WWW-Authenticate"), "the header comes back too")
+			assert.Equal(t, 1, f.count(webLoginCommandPath), "no re-send")
+
+			out, err := runProbeCommand(t, "")
+			require.Error(t, err, out.all())
+			assert.Equal(t, 2, f.count(webLoginCommandPath), "exactly one request for the command")
+			assert.Equal(t, 1, f.count(webLoginFinishPath), "no login after cfg login")
+			assert.Zero(t, f.count(webLogoutPath))
+			assert.Equal(t, before, f.storedRaw(), "the stored entry is untouched")
+			assert.NotContains(t, out.all(), "logged in again")
+		})
+	}
+
+	t.Run("adopt step is gated too", func(t *testing.T) {
+		f := newWebLoginFixture(t, nil)
+		f.cfgLogin(t)
+		stale, err := requireSessionOrBundleClient("", false, "")
+		require.NoError(t, err)
+		out, err := runProbeCommand(t, "") // another process rotates the entry
+		require.NoError(t, err, out.all())
+		f.expireGrace()
+		require.NotEqual(t, stale.sessionCookie(), f.storedEntry(t).Token)
+		body := codeEnvelope("CERTIFICATE_AUTH_REQUIRED", "Renewal requires authentication via the certificate being renewed")
+		f.configure(refuseCommands(body, -1))
+		cookie, requests := stale.sessionCookie(), f.count(webLoginCommandPath)
+
+		err = probeRequest(io.Discard, stale)
+		require.Error(t, err)
+		assert.Equal(t, requests+1, f.count(webLoginCommandPath), "one request, no re-send with an adopted session")
+		assert.Equal(t, cookie, stale.sessionCookie(), "nothing adopted")
+		assert.Equal(t, 1, f.count(webLoginFinishPath))
+	})
+}
+
+// [REQUIRED TEST] A fresh login after a session-invalid 401 logs out the session it
+// replaces, with the old cookie and CSRF token, before the new session is stored.
+func TestAuthenticatorSession_ReloginLogsOutReplacedSession(t *testing.T) {
+	// recordCSRFAtLogout notes, at the logout, the CSRF token the entry still holds.
+	recordCSRFAtLogout := func(f *webLoginFixture, seen *[]string) {
+		f.configure(func(s *webLoginServer) {
+			s.beforeLogout = func(*webLoginServer) { // runs under mu: read the store directly
+				if rec, err := loadSessionRecord(authenticatorSessionKey(f.name)); err == nil && rec != nil {
+					*seen = append(*seen, rec.CSRFToken)
+				}
+			}
+		})
+	}
+	// Each session-invalid code leads to one fresh login and one logout of the session
+	// the entry held; arrange returns that session as the entry holds it.
+	cases := []struct {
+		code    string
+		arrange func(t *testing.T, f *webLoginFixture) *sessionRecord
+		ended   bool // the session is reported revoked by the controller afterwards
+	}{
+		{"SESSION_REVOKED", func(t *testing.T, f *webLoginFixture) *sessionRecord {
+			old := f.storedEntry(t)
+			f.revoke(old.Token)
+			return old
+		}, true},
+		{"SESSION_EXPIRED", func(t *testing.T, f *webLoginFixture) *sessionRecord {
+			first := f.storedEntry(t)
+			out, err := runProbeCommand(t, "") // rotates the cookie away from first.Token
+			require.NoError(t, err, out.all())
+			require.NoError(t, storeSessionRecord(authenticatorSessionKey(f.name), first)) // the entry holds the stale value
+			f.expireGrace()
+			// The session stays live under its rotated value: the logout carries the
+			// stale value and is answered 401 SESSION_EXPIRED, which ends nothing.
+			return first
+		}, false},
+		{"INVALID_SESSION_TOKEN", func(t *testing.T, f *webLoginFixture) *sessionRecord {
+			f.configure(refuseCommands(codeEnvelope("INVALID_SESSION_TOKEN", "Invalid session token"), 1))
+			return f.storedEntry(t)
+		}, true},
+		{"AUTHENTICATION_REQUIRED", func(t *testing.T, f *webLoginFixture) *sessionRecord {
+			f.configure(refuseCommands(codeEnvelope("AUTHENTICATION_REQUIRED", "Authentication required"), 1))
+			return f.storedEntry(t)
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			f := newWebLoginFixture(t, nil)
+			f.cfgLogin(t)
+			old := tc.arrange(t, f)
+			finishes, logouts := f.count(webLoginFinishPath), f.count(webLogoutPath)
+			var seen []string
+			recordCSRFAtLogout(f, &seen)
+
+			out, err := runProbeCommand(t, "")
+			require.NoError(t, err, out.all())
+			assert.Equal(t, logouts+1, f.count(webLogoutPath), "exactly one logout")
+			assert.Equal(t, finishes+1, f.count(webLoginFinishPath), "one fresh login")
+			assert.Equal(t, old.Token, f.cookiesOf(&f.logoutCookies)[logouts], "the logout carried the old cookie")
+			assert.Equal(t, []string{old.CSRFToken}, seen, "the entry still held the old session at the logout")
+			assert.Contains(t, out.stdout, "command ok")
+			assert.NotContains(t, out.all(), "Warning:", "a logout answered 401 SESSION_EXPIRED or SESSION_REVOKED is silent")
+			assert.Contains(t, out.all(), fmt.Sprintf("session %s: logged in again with authenticator %q", tc.code, f.name))
+			entry := f.storedEntry(t)
+			assert.NotEqual(t, old.CSRFToken, entry.CSRFToken, "the new session is stored")
+			assert.True(t, f.isLive(entry.Token), "the new session is live")
+			if tc.ended {
+				// A refusal does not rotate the cookie, so old.Token is the session's current value.
+				assert.True(t, f.isRevoked(old.Token), "the controller reports the old session revoked")
+			}
+			if tc.code == "INVALID_SESSION_TOKEN" || tc.code == "AUTHENTICATION_REQUIRED" {
+				assert.Equal(t, []bool{true}, f.logoutCSRFs(), "the logout of the live session carried its CSRF token and succeeded")
+			}
+		})
+	}
+
+	t.Run("a failed logout is reported", func(t *testing.T) {
+		f := newWebLoginFixture(t, nil)
+		f.cfgLogin(t)
+		old := f.storedEntry(t)
+		f.configure(func(s *webLoginServer) { delete(s.live, old.Token) }) // unknown, not revoked
+
+		out, err := runProbeCommand(t, "")
+		require.NoError(t, err, out.all())
+		assert.Equal(t, 1, f.count(webLogoutPath))
+		assert.Equal(t, 2, f.count(webLoginFinishPath))
+		assert.Contains(t, out.stdout, "command ok")
+		assert.Contains(t, out.all(), "Warning: could not end the web session on the controller")
+		assert.Contains(t, out.all(), "session INVALID_SESSION_TOKEN: logged in again")
+	})
+}
+
+// storeHook is a session store that, after the first write under key, runs after.
+type storeHook struct {
+	*testSessionStore
+	key   string
+	mu    sync.Mutex
+	armed bool
+	wrote string // the record cfg wrote under key
+	after func()
+}
+
+func (h *storeHook) StoreSecret(ctx context.Context, req *interfaces.SecretRequest) error {
+	if err := h.testSessionStore.StoreSecret(ctx, req); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	fire := h.armed && req.Key == h.key
+	if fire {
+		h.armed = false
+		h.wrote = req.Value
+	}
+	h.mu.Unlock()
+	if fire {
+		h.after()
+	}
+	return nil
+}
+
+// [REQUIRED TEST] A second cfg process whose login is stored right after ours wins:
+// our just-created session is logged out and the stored one is adopted by the client.
+func TestAuthenticatorSession_ConcurrentReloginAdoptsStored(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	f.cfgLogin(t)
+	old := f.storedEntry(t)
+	other := f.directSession(t) // the second process's session, a real login
+	key := authenticatorSessionKey(f.name)
+
+	hook := &storeHook{testSessionStore: f.sessions, key: key}
+	hook.after = func() {
+		assert.NoError(t, storeSessionRecord(key, other))
+	}
+	overrideSessionStore(t, hook)
+	f.revoke(old.Token)
+	hook.mu.Lock()
+	hook.armed = true
+	hook.mu.Unlock()
+
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	out, err := captureCommand(t, func(io.Writer) error {
+		if err := probeRequest(io.Discard, client); err != nil {
+			return err
+		}
+		return probeRequest(io.Discard, client)
+	})
+	require.NoError(t, err, out.all())
+
+	hook.mu.Lock()
+	wrote := hook.wrote
+	hook.mu.Unlock()
+	require.NotEmpty(t, wrote)
+	var created sessionRecord
+	require.NoError(t, json.Unmarshal([]byte(wrote), &created))
+	assert.True(t, f.isRevoked(created.Token), "the session just created is logged out")
+	assert.NotEqual(t, other.CSRFToken, created.CSRFToken)
+	assert.Equal(t, other.CSRFToken, f.storedEntry(t).CSRFToken, "the entry holds the other session")
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.Len(t, cookies, 3, "the refused request, its re-send, the second request")
+	assert.Equal(t, old.Token, cookies[0])
+	assert.Equal(t, other.Token, cookies[1], "the request after recovery carried the stored session")
+	assert.Equal(t, other.CSRFToken, f.csrfOfCookie(cookies[1]), "the re-send belongs to the stored session")
+	assert.Equal(t, other.CSRFToken, f.csrfOfCookie(cookies[2]), "the second request belongs to the stored session")
+	assert.Contains(t, out.all(), fmt.Sprintf("session SESSION_REVOKED: another cfg process logged in again with authenticator %q, its stored session is used", f.name))
+	assert.Equal(t, 2, f.count(webLogoutPath), "the replaced session, then the one just created")
+	assert.Equal(t, 3, f.count(webLoginFinishPath), "cfg login, the other session, the re-login")
+}
+
+// A second cfg process whose login is stored while ours runs keeps its
+// entry: the re-login finds a session in the entry that is not the refused one, so it
+// neither logs that session out nor overwrites it; it logs out its own new session and
+// adopts the stored one.
+func TestAuthenticatorSession_ReloginYieldsToSessionStoredDuringLogin(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	f.cfgLogin(t)
+	old := f.storedEntry(t)
+	other := f.directSession(t) // the second process's session, a real login
+	key := authenticatorSessionKey(f.name)
+	f.revoke(old.Token)
+	f.configure(func(s *webLoginServer) {
+		s.beforeFinish = func(*webLoginServer) { // under mu: the other process stores its login
+			assert.NoError(t, storeSessionRecord(key, other))
+		}
+	})
+
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	out, err := captureCommand(t, func(io.Writer) error {
+		if err := probeRequest(io.Discard, client); err != nil {
+			return err
+		}
+		return probeRequest(io.Discard, client)
+	})
+	require.NoError(t, err, out.all())
+
+	logoutCookies := f.cookiesOf(&f.logoutCookies)
+	require.Len(t, logoutCookies, 1, "exactly one logout")
+	created := logoutCookies[0]
+	assert.NotEqual(t, old.Token, created, "not the refused session")
+	assert.NotEqual(t, other.Token, created, "not the stored session")
+	assert.True(t, f.isRevoked(created), "the session the re-login created is revoked")
+	assert.Equal(t, other.CSRFToken, f.csrfOfCookie(other.Token), "the stored session is still live")
+	assert.Equal(t, other.CSRFToken, f.storedEntry(t).CSRFToken, "the entry was never overwritten")
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.Len(t, cookies, 3, "the refused request, its re-send, the second request")
+	assert.Equal(t, other.Token, cookies[1], "the re-send carried the stored session")
+	assert.Equal(t, other.CSRFToken, f.csrfOfCookie(cookies[2]), "the second request belongs to the stored session")
+	assert.Contains(t, out.all(), fmt.Sprintf("session SESSION_REVOKED: another cfg process logged in again with authenticator %q, its stored session is used", f.name))
+	assert.NotContains(t, out.all(), "Warning:")
+	assert.Equal(t, 3, f.count(webLoginFinishPath), "cfg login, the other session, the re-login")
 }

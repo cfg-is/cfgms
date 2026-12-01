@@ -669,7 +669,7 @@ func (s *authenticatorSession) seededConfig(entry *sessionRecord) *APIClientConf
 func (s *authenticatorSession) reuse(entry *sessionRecord) (*APIClient, error) {
 	cfg := s.seededConfig(entry)
 	cfg.OnSessionCookieRotated = s.writeBack
-	cfg.WebSessionRecovery = []func() bool{s.adoptStoredEntry, s.loginAgain}
+	cfg.WebSessionRecovery = []func(code string) bool{s.adoptStoredEntry, s.loginAgain}
 	client, err := NewAPIClient(cfg)
 	if err != nil {
 		return nil, err
@@ -700,9 +700,24 @@ func (s *authenticatorSession) writeBack(newValue string) error {
 	})
 }
 
+// webSessionInvalidCode reports whether a 401 with this API error code says that the
+// web session the request carried is not valid: the codes of the controller's session
+// validation and renewal (writeSessionValidationError and renewSession in
+// features/controller/api/middleware.go), and AUTHENTICATION_REQUIRED, answered when no
+// authenticated principal reached the handler. Only such a 401 starts session
+// recovery. Any other 401 is about the request, not the session, and must not cost
+// the stored session.
+func webSessionInvalidCode(code string) bool {
+	switch code {
+	case "SESSION_EXPIRED", "SESSION_REVOKED", "INVALID_SESSION_TOKEN", "AUTHENTICATION_REQUIRED":
+		return true
+	}
+	return false
+}
+
 // adoptStoredEntry is recovery step 1: another cfg process of this authenticator
 // rotated or replaced the session, so the entry holds a session this client does not.
-func (s *authenticatorSession) adoptStoredEntry() bool {
+func (s *authenticatorSession) adoptStoredEntry(string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.storedEntry()
@@ -713,29 +728,67 @@ func (s *authenticatorSession) adoptStoredEntry() bool {
 	return true
 }
 
-// loginAgain is recovery step 2: one passkey login per process and client. The new
-// session goes into the original client, so later requests of the command use it,
-// and is stored; when it cannot be stored it ends with the command.
-func (s *authenticatorSession) loginAgain() bool {
+// loginAgain is recovery step 2: one passkey login per process and client, after a 401
+// with the session-invalid code given. The session the client ends up holding goes
+// into the original client, so later requests of the command use it.
+func (s *authenticatorSession) loginAgain(code string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loggedIn {
 		return false
 	}
 	s.loggedIn = true
+	refused := s.client.webCSRF()
 	fresh, expiry, err := s.login(context.Background())
 	if err != nil {
 		_, _ = fmt.Fprintf(webSessionWarnWriter, "Warning: could not log in again with authenticator %q: %s\n",
 			s.name, logging.SanitizeLogValue(err.Error()))
 		return false
 	}
-	rec := s.record(fresh, expiry)
-	s.client.adoptWebSession(rec.Token, rec.CSRFToken)
-	_, _ = fmt.Fprintf(webSessionWarnWriter, "session expired or revoked: logged in again with authenticator %q\n", s.name)
-	if err := storeSessionRecord(s.key, rec); err != nil {
-		sessionNotStored(s.name, s.client, err)
+	held, outcome, storeErr := s.replaceStoredSession(s.record(fresh, expiry), refused)
+	s.client.adoptWebSession(held.Token, held.CSRFToken)
+	_, _ = fmt.Fprintf(webSessionWarnWriter, "session %s: %s\n", logging.SanitizeLogValue(code), outcome)
+	if storeErr != nil {
+		sessionNotStored(s.name, s.client, storeErr)
 	}
 	return true
+}
+
+// replaceStoredSession puts created, the session of a new login, into the entry in
+// place of the refused session (identified by its CSRF token, constant for a session's
+// life) and returns the session the client must hold, with the words for the stderr
+// line. The refused session is logged out before the write, so no replaced session
+// stays live with nothing pointing at it. There is no lock between cfg processes, so
+// the entry is read before the write and once more after it: when it holds a session
+// that is neither the refused nor the created one, a second process stored its own
+// login meanwhile. That session is never logged out or overwritten here; created is
+// logged out and the stored session is the one to hold. err is a failed write;
+// created is then held for this command only.
+func (s *authenticatorSession) replaceStoredSession(created *sessionRecord, refusedCSRF string) (held *sessionRecord, outcome string, err error) {
+	previous := s.storedEntry()
+	if previous != nil && previous.CSRFToken != refusedCSRF {
+		held, outcome = s.yieldTo(previous, created)
+		return held, outcome, nil
+	}
+	if previous != nil {
+		s.endReplaced(previous)
+	}
+	loggedIn := fmt.Sprintf("logged in again with authenticator %q", s.name)
+	if err := storeSessionRecord(s.key, created); err != nil {
+		return created, loggedIn, err
+	}
+	if stored := s.storedEntry(); stored != nil && stored.CSRFToken != created.CSRFToken {
+		held, outcome = s.yieldTo(stored, created)
+		return held, outcome, nil
+	}
+	return created, loggedIn, nil
+}
+
+// yieldTo ends created, this process's new session, in favour of stored, the session
+// another cfg process put into the entry.
+func (s *authenticatorSession) yieldTo(stored, created *sessionRecord) (held *sessionRecord, outcome string) {
+	s.endReplaced(created)
+	return stored, fmt.Sprintf("another cfg process logged in again with authenticator %q, its stored session is used", s.name)
 }
 
 // logout sends the logout for the session entry holds.
@@ -781,9 +834,9 @@ func (s *authenticatorSession) deleteIfStillHolds(ended *sessionRecord) error {
 	return deleteSessionRecord(s.key)
 }
 
-// endReplaced ends, best effort, the session a new login replaced in the entry. A
-// session that had already ended is silent; any other failure prints the closer's
-// warning.
+// endReplaced ends, best effort, a session the entry no longer holds, or is about to
+// lose, because a new login replaced it. A session that had already ended is silent;
+// any other failure prints the closer's warning.
 func (s *authenticatorSession) endReplaced(previous *sessionRecord) {
 	if err := s.logout(previous); err != nil && !errors.Is(err, errWebSessionAlreadyEnded) {
 		warnLogoutFailed(err)
