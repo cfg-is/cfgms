@@ -1344,7 +1344,11 @@ Founder decision Q1 (a): human sessions need a per-action passkey tap for instal
 
 An agent operations session has no TTY and no browser, but it must drive the whole product on a test cell: passkey enrollment and login, creating tenants and users, signing and running commands as a tenant user, publishing workflows and approving modules. §8 and ADR-036 give automation no path to any permission that requires presence, and this amendment does not change that. API-key principals stay terminal at `AssuranceMachine`.
 
+> Note (2026-12-01): for which accounts can complete a presence tap on this date (root-scope accounts and the root agent account), see [Amendment 11](#amendment-11-2026-11-13-a-software-authenticator-on-a-dedicated-root-scope-agent-account-issue-6225), Context, and Decisions 4 and 5 for the root agent account. For the coming change, see the founder decision of 2026-12-01 recorded in Epic #6576.
+
 The agent instead holds an account of its own with a passkey, like a human administrator. The passkey is a software WebAuthn authenticator that `cfg` runs. Every assurance, presence and tenant-crossing rule applies to that account exactly as it applies to a human.
+
+> Note (2026-12-01): for which accounts can complete a presence tap on this date (root-scope accounts and the root agent account), see [Amendment 11](#amendment-11-2026-11-13-a-software-authenticator-on-a-dedicated-root-scope-agent-account-issue-6225), Context, and Decisions 4 and 5 for the root agent account. For the coming change, see the founder decision of 2026-12-01 recorded in Epic #6576.
 
 ### What a software authenticator proves
 
@@ -1386,6 +1390,7 @@ Honest limits: only the TPM path stops code running as the agent's user from ext
 
 - An agent session can test continuously deployed cells end to end without any gate being weakened for automation in general.
 - **Accepted residual risk:** whoever controls the agent host can use the authenticator key for every presence-gated action that the agent account holds, within its tenant. These bounds limit the risk: the account never reaches the whole fleet (*superseded in part by Amendment 11, which permits a limited root-scope agent account*), the tenant switch lives in `controller.cfg` and the account switch needs a presence tap, every use is audited and flagged, and disabling the account, deleting the credential or turning either switch off revokes it at the next request.
+  Note (2026-12-01): for which accounts can complete a presence tap on this date (root-scope accounts and the root agent account), see [Amendment 11](#amendment-11-2026-11-13-a-software-authenticator-on-a-dedicated-root-scope-agent-account-issue-6225), Context, and Decisions 4 and 5 for the root agent account. For the coming change, see the founder decision of 2026-12-01 recorded in Epic #6576.
 - §8 stands. An agent account is a passkey account at the assurance level its authenticator earns. It is not a machine principal, and it gains no machine exception.
 
 ## Amendment 11 (2026-11-13): A software authenticator on a dedicated root-scope agent account (Issue #6225)
@@ -1472,6 +1477,7 @@ This **supersedes** Amendment 1's statement that "`webauthn:register` (add-to-ex
 ### Consequences
 
 - **Automation keeps working where a `cfg` path exists.** An agent account with a CFGMS software authenticator (Amendment 10) answers a presence challenge headlessly through the `cfg` step-up handler. `cfg account create`, `cfg account update`, `cfg account cert bind` and `rotate`, and `cfg tenant break-glass` use the step-up-aware session client, so `--authenticator` answers presence for them. There is no `cfg api-key` command, so API-key creation is reachable through REST and the web only, and `cfg webauthn register` is unsupported, so adding a passkey is web-only. Amendment 11's root agent allowlist is unchanged: of these permissions only `account:create` is on it, so a root agent still cannot update accounts, bind certificates, create keys or roles, or open break-glass.
+  Note (2026-12-01): for which accounts can complete a presence tap on this date (root-scope accounts and the root agent account), see [Amendment 11](#amendment-11-2026-11-13-a-software-authenticator-on-a-dedicated-root-scope-agent-account-issue-6225), Context, and Decisions 4 and 5 for the root agent account. For the coming change, see the founder decision of 2026-12-01 recorded in Epic #6576.
 - **A principal needs a passkey to tap.** The gated routes are reachable only by a principal that already holds a registered credential. A newly bootstrapped administrator account that holds only an admin certificate holds none, so its first passkey comes from enrollment-token redemption, which is unchanged.
 - **The web needs no new mechanism.** `apiFetch` already runs the step-up modal on any `CFGMS-StepUp` 401 with `presence="required"`.
 - **Not covered here.** Presence for `terminal:create`, `steward:execute-scripts`, `script:admin` and installer writes stays the separate decision Amendment 8 left open. `tenant:crossing-approve-break-glass` is already presence-gated, and the second-approver rules are unchanged.
