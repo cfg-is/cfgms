@@ -839,7 +839,7 @@ func (pc *presenceController) session(w http.ResponseWriter, r *http.Request) (s
 	defer pc.f.mu.Unlock()
 	session, ok := pc.f.session(r)
 	if !ok {
-		pc.f.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		pc.f.sessionUnauthorized(w, r)
 		return "", false
 	}
 	if !pc.f.csrfOK(r, session) {
