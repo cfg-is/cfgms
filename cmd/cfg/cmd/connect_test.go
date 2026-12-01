@@ -1049,10 +1049,11 @@ func TestSessionTLSInsecureFallbackSkipsVerification(t *testing.T) {
 		}))
 
 	// Bundle: CA1 client credential, CA1 trust anchor, pointing at the fallback server.
-	bundleFile := filepath.Join(t.TempDir(), "admin.bundle.yaml")
+	// It sits at the user-config default path: a bundle named by CFGMS_ADMIN_BUNDLE is
+	// used from the start, so the session would never be tried.
+	bundleFile := isolateBundleLookup(t)
 	sessionCerts.clientCert.ControllerURL = fallback.URL
 	require.NoError(t, certbundle.Write(bundleFile, sessionCerts.clientCert))
-	t.Setenv("CFGMS_ADMIN_BUNDLE", bundleFile)
 
 	// Session record with no stored CA → system pool, so the CA1-signed session
 	// server is untrusted unless verification is genuinely skipped.
@@ -1065,10 +1066,6 @@ func TestSessionTLSInsecureFallbackSkipsVerification(t *testing.T) {
 		ConnectionName: "insecure",
 		AbsoluteExpiry: time.Now().Add(8 * time.Hour),
 	}))
-
-	origBundlePath, origNoBundle := bundlePath, noBundle
-	t.Cleanup(func() { bundlePath, noBundle = origBundlePath, origNoBundle })
-	bundlePath, noBundle = "", false
 
 	// Confirmation gate: TTY with exactly one line of input available. A second prompt
 	// would read EOF and fail the call, so this input also proves no re-prompt happens.

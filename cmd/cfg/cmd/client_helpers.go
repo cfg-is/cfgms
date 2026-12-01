@@ -143,7 +143,9 @@ func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*A
 // A web record under the person's key is never used here.
 //
 // Falls through to bundle auth unconditionally when:
-//   - bundlePath is set (--bundle flag)
+//   - a bundle is named: bundlePath is set (--bundle flag) or CFGMS_ADMIN_BUNDLE is
+//     non-empty; a named bundle that is missing is then an error, not a reason to
+//     use the session
 //   - noBundle is set (--no-bundle flag)
 //   - apiURL is non-empty (explicit --url flag or CFGMS_API_URL env var)
 //   - no session token is stored
@@ -164,7 +166,8 @@ func resolveSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	}
 
 	// Explicit one-shot overrides bypass the session entirely.
-	if bundlePath != "" || noBundle || apiURL != "" {
+	namedBundle, _ := namedBundlePath(os.Getenv("CFGMS_ADMIN_BUNDLE"))
+	if namedBundle != "" || noBundle || apiURL != "" {
 		return resolveBundleClient(apiURL, tlsInsecure, serverName)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
 	secretsinterfaces "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -339,4 +340,94 @@ func TestFindBundlePath_DefaultPathsUnchanged(t *testing.T) {
 	got, err = findBundlePath("")
 	require.NoError(t, err)
 	assert.Empty(t, got)
+}
+
+const (
+	storedSessionToken         = "stored-session-token"
+	storedSessionControllerURL = "https://session-controller.local:9443"
+)
+
+// storedSessionWithIsolatedBundles stores a valid person session with no authenticator selected and no
+// bundle reachable; it returns the record and the user-config bundle path, which it does not create.
+func storedSessionWithIsolatedBundles(t *testing.T) (rec *sessionRecord, userConfigBundle string) {
+	t.Helper()
+	origSelection := authenticatorSelection
+	t.Cleanup(func() { authenticatorSelection = origSelection })
+	authenticatorSelection = ""
+	t.Setenv(authenticatorEnvVar, "")
+	userConfigBundle = isolateBundleLookup(t)
+	overrideSessionStore(t, newTestSessionStore())
+	rec = &sessionRecord{
+		Token:          storedSessionToken,
+		SessionID:      "sess-stored",
+		ControllerURL:  storedSessionControllerURL,
+		ConnectionName: "stored",
+		AbsoluteExpiry: time.Now().Add(time.Hour),
+	}
+	require.NoError(t, storeSessionToken(rec))
+	return rec, userConfigBundle
+}
+
+func TestResolveSessionOrBundleClient_NonEmptyBundleEnvWinsOverStoredSession(t *testing.T) {
+	rec, _ := storedSessionWithIsolatedBundles(t)
+	envBundle := filepath.Join(t.TempDir(), "env.bundle.yaml")
+	generateTestBundleFile(t, envBundle, "https://env-bundle.local:9443")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", envBundle)
+
+	client, err := resolveSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	assert.Empty(t, client.bearerToken)
+	assert.Equal(t, "https://env-bundle.local:9443", client.baseURL)
+	assert.NotEqual(t, rec.ControllerURL, client.baseURL)
+}
+
+func TestResolveSessionOrBundleClient_MissingBundleEnvIsErrorWithStoredSession(t *testing.T) {
+	_, userConfigBundle := storedSessionWithIsolatedBundles(t)
+	generateTestBundleFile(t, userConfigBundle, "https://default-bundle.local:9443")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", filepath.Join(t.TempDir(), "missing.bundle.yaml"))
+
+	client, err := resolveSessionOrBundleClient("", false, "")
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Contains(t, err.Error(), "named by CFGMS_ADMIN_BUNDLE")
+}
+
+func TestResolveSessionOrBundleClient_EmptyBundleEnvUsesStoredSession(t *testing.T) {
+	rec, userConfigBundle := storedSessionWithIsolatedBundles(t)
+	generateTestBundleFile(t, userConfigBundle, "https://default-bundle.local:9443")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
+
+	client, err := resolveSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	assert.Equal(t, rec.Token, client.bearerToken)
+	assert.Equal(t, rec.ControllerURL, client.baseURL)
+}
+
+func TestResolveSessionOrBundleClient_BundleFlagsOverBundleEnv(t *testing.T) {
+	storedSessionWithIsolatedBundles(t)
+	envBundle := filepath.Join(t.TempDir(), "env.bundle.yaml")
+	generateTestBundleFile(t, envBundle, "https://env-bundle.local:9443")
+	flagBundle := filepath.Join(t.TempDir(), "flag.bundle.yaml")
+	generateTestBundleFile(t, flagBundle, "https://flag-bundle.local:9443")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", envBundle)
+
+	t.Run("bundle flag", func(t *testing.T) {
+		bundlePath, noBundle = flagBundle, false
+
+		client, err := resolveSessionOrBundleClient("", false, "")
+		require.NoError(t, err)
+		require.NotNil(t, client)
+		assert.Empty(t, client.bearerToken)
+		assert.Equal(t, "https://flag-bundle.local:9443", client.baseURL)
+	})
+
+	t.Run("no-bundle flag", func(t *testing.T) {
+		bundlePath, noBundle = "", true
+
+		client, err := resolveSessionOrBundleClient("", false, "")
+		require.NoError(t, err)
+		assert.Nil(t, client)
+	})
 }
