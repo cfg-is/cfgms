@@ -5,6 +5,7 @@ package run
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -861,4 +862,112 @@ func TestManager_CancelRun_QueueEntryAlreadyAbsent(t *testing.T) {
 	got, err := store.GetRun("run-absent")
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusCancelled, got.Status)
+}
+
+func TestRunStoreSQL_MigratesScriptVersionColumns(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "runs.db"))
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Exec(`CREATE TABLE script_runs (
+    run_id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, created_by TEXT, created_at DATETIME NOT NULL,
+    status TEXT NOT NULL, filter_json TEXT, script_ref TEXT, inline_content TEXT, shell TEXT,
+    job_count INTEGER DEFAULT 0, completed_jobs INTEGER DEFAULT 0, failed_jobs INTEGER DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'script', action_json TEXT);`)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE script_run_jobs (
+    job_id TEXT NOT NULL PRIMARY KEY, run_id TEXT NOT NULL, device_id TEXT NOT NULL, execution_id TEXT,
+    status TEXT NOT NULL, created_at DATETIME NOT NULL, completed_at DATETIME, output TEXT, stderr TEXT,
+    exit_code INTEGER, result_code TEXT, dispatched_at DATETIME);`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO script_runs (run_id, tenant_id, created_at, status) VALUES ('old-run', 't', ?, 'completed')`, time.Now().UTC())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO script_run_jobs (job_id, run_id, device_id, status, created_at) VALUES ('old-job', 'old-run', 'dev', 'completed', ?)`, time.Now().UTC())
+	require.NoError(t, err)
+
+	store := NewRunStoreSQL(db)
+	require.NoError(t, store.Init(context.Background()))
+
+	runCols, err := store.tableColumns("script_runs")
+	require.NoError(t, err)
+	for _, c := range []string{"script_version", "script_hash", "script_version_requested"} {
+		assert.True(t, runCols[c], "script_runs has %s", c)
+	}
+	jobCols, err := store.tableColumns("script_run_jobs")
+	require.NoError(t, err)
+	for _, c := range []string{"script_version", "script_hash"} {
+		assert.True(t, jobCols[c], "script_run_jobs has %s", c)
+	}
+	assert.False(t, jobCols["script_version_requested"])
+
+	old, err := store.GetRun("old-run")
+	require.NoError(t, err)
+	assert.Empty(t, old.ScriptVersion)
+	assert.Empty(t, old.ScriptHash)
+	assert.Empty(t, old.ScriptVersionRequested)
+	oldJobs, err := store.ListRunJobs("old-run")
+	require.NoError(t, err)
+	require.Len(t, oldJobs, 1)
+	assert.Empty(t, oldJobs[0].ScriptVersion)
+	assert.Empty(t, oldJobs[0].ScriptHash)
+
+	run := sampleRun("new-run", "t")
+	run.ScriptVersion, run.ScriptHash, run.ScriptVersionRequested = "1.2.0", "sha256:abc", "1.x"
+	require.NoError(t, store.CreateRun(run))
+	job := sampleJob("new-job", "new-run", "dev-2")
+	job.ScriptVersion, job.ScriptHash = "1.2.0", "sha256:abc"
+	require.NoError(t, store.CreateJob(job))
+
+	got, err := store.GetRun("new-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", got.ScriptVersion)
+	assert.Equal(t, "sha256:abc", got.ScriptHash)
+	assert.Equal(t, "1.x", got.ScriptVersionRequested)
+	listed, err := store.ListRuns("t", 10, 0)
+	require.NoError(t, err)
+	var listedNew *RunRecord
+	for _, r := range listed {
+		if r.RunID == "new-run" {
+			listedNew = r
+		}
+	}
+	require.NotNil(t, listedNew)
+	assert.Equal(t, "1.2.0", listedNew.ScriptVersion)
+	assert.Equal(t, "sha256:abc", listedNew.ScriptHash)
+	assert.Equal(t, "1.x", listedNew.ScriptVersionRequested)
+	jobs, err := store.ListRunJobs("new-run")
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "1.2.0", jobs[0].ScriptVersion)
+	assert.Equal(t, "sha256:abc", jobs[0].ScriptHash)
+
+	require.NoError(t, store.Init(context.Background()), "a second Init is a no-op")
+	again, err := store.GetRun("new-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", again.ScriptVersion)
+}
+
+func TestRunAndJobRecord_ScriptVersionJSONFieldNames(t *testing.T) {
+	decode := func(v interface{}) map[string]interface{} {
+		raw, err := json.Marshal(v)
+		require.NoError(t, err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	run := decode(RunRecord{ScriptVersion: "1.2.0", ScriptHash: "sha256:abc", ScriptVersionRequested: "1.x"})
+	assert.Equal(t, "1.2.0", run["script_version"])
+	assert.Equal(t, "sha256:abc", run["script_hash"])
+	assert.Equal(t, "1.x", run["script_version_requested"])
+
+	job := decode(JobRecord{ScriptVersion: "1.2.0", ScriptHash: "sha256:abc"})
+	assert.Equal(t, "1.2.0", job["script_version"])
+	assert.Equal(t, "sha256:abc", job["script_hash"])
+
+	for _, key := range []string{"script_version", "script_hash", "script_version_requested"} {
+		assert.NotContains(t, decode(RunRecord{}), key, "an unset field is omitted from a run")
+		assert.NotContains(t, decode(JobRecord{}), key, "an unset field is omitted from a job")
+	}
 }

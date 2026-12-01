@@ -47,6 +47,11 @@ type ScriptRun struct {
 	// ActionJSON is {verb, target_kind, target_name, parameters} for a
 	// steward-action run; empty for a script run.
 	ActionJSON []byte
+
+	ScriptVersion string
+	ScriptHash    string
+	// ScriptVersionRequested is the version the caller named; empty means the caller asked for the latest.
+	ScriptVersionRequested string
 }
 
 // ScriptRunJob tracks one steward's share of a ScriptRun.
@@ -66,6 +71,9 @@ type ScriptRunJob struct {
 	ResultCode string
 	// DispatchedAt is when a steward-action job was handed to its steward.
 	DispatchedAt *time.Time
+
+	ScriptVersion string
+	ScriptHash    string
 }
 
 // ExecutionGrant is a per-execution API access grant created at dispatch time.
