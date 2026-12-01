@@ -129,7 +129,7 @@ Three rules on the route:
   no contract, ADR or current-behaviour document promises.
 - A pin bump (a body from `refresh-pins`, title `deps: bump …` or
   `deps: weekly pin refresh …`) is always a `fix`. Never route it to
-  `feature`.
+  `feature`. File it with `file-fix --pin`.
 
 **`auto` (the Draft drain).** Decide the kind yourself. A `fix` needs a named
 contract that the behaviour breaks, quoted in the body: a `file:line` of the
@@ -324,6 +324,14 @@ form the parser reads:
     lists it. You add that section **only** when the founder or Reeve says
     so in the hand-off. A protected path the work needs without that
     instruction is a REJECT with `question`.
+  - Each entry under `## Protected Paths` is one list item with an exact
+    repository-relative file path in backticks (a ` — reason` after it is
+    allowed): no glob, no directory, no `.` or `..`.
+  - The section unlocks nothing until the founder approves it on the host:
+    the founder checks `pipeline-helper.sh protected-status <N>`, then runs
+    `pipeline-helper.sh approve-protected <N> <sha256>`. It needs a new
+    approval after any change to the section. You never run
+    `approve-protected`. Say in your explanation that the issue needs it.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
@@ -427,19 +435,32 @@ no epic. Add `## Protected Paths` when needed.
 1. New body:
 
    ```bash
-   ./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" <body_file> [--cap <tag>]...
+   ./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" <body_file> [--cap <tag>]... [--pin]
    ```
 
    `file-fix` is the strict form of `create-fix-issue`: it takes the title,
-   the body file and optional `--cap` tags, and refuses every other flag
-   (so no `--defer` and no `--skip-validation`). Each `--cap` takes **one**
-   tag from `cms twin dex workflow directory web msp`: split a caller's
-   `--cap a,b` into `--cap a --cap b`. It refuses a body with a
-   `<!-- cap: -->` marker, a title that starts with `-`, and a body that
-   matches a known credential shape. It always validates the body with the
-   dispatch parser, creates a project item, converts it to a locked issue
-   with the labels `internal`, `story` and `bug`, and prints
+   the body file, optional `--cap` tags and `--pin`, and refuses every other
+   flag (so no `--defer` and no `--skip-validation`). Each `--cap` takes
+   **one** tag from `cms twin dex workflow directory web msp`: split a
+   caller's `--cap a,b` into `--cap a --cap b`. Pass `--pin` for a pin bump:
+   the title must start with `deps:`, and the issue also gets the
+   `dependencies` label. It refuses a body with a `<!-- cap: -->` marker, a
+   title that starts with `-`, a body that matches a known credential shape,
+   and a body with a `## Protected Paths` section. It always validates the
+   body with the dispatch parser, creates a project item, converts it to a
+   locked issue with the labels `internal`, `story` and `bug`, and prints
    `CREATED_ISSUE:<ITEM_ID>:#<N>`.
+
+   A body with a `## Protected Paths` section (only on the founder's or
+   Reeve's instruction, see check 5) is filed with
+   `./.claude/tooling/scripts/pipeline-helper.sh file-fix-protected "<title>" <body_file> [--cap <tag>]...`
+   instead. It runs every `file-fix` check (not `--pin`), refuses a body
+   without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
+   path after the `CREATED_ISSUE` line. Outside a Reeve session it asks a
+   person for permission; that answer is the approval. Reeve runs in a
+   container, so the approval record it writes does not reach the host: the
+   founder then runs `protected-status <N>` and
+   `approve-protected <N> <sha256>` on the host. Say so in your explanation.
 
 2. Set the item to `Ready`:
 
@@ -522,7 +543,8 @@ quote it: REJECT with `private:held for the founder`, write the record, and stop
     you file, one per list item, each an exact file path. No glob and no
     directory: the owner run matches exact paths only, so a glob unlocks
     nothing. A note entry that is not an exact file path is a REJECT with
-    `question`. Otherwise create the issue from
+    `question`. A fix with this section is filed with `file-fix-protected`.
+    Otherwise create the issue from
   your checked body with the fix or feature steps above, then remove the old
   draft so that it is not built twice:
   `./.claude/tooling/scripts/project-queue.sh delete-item <OLD_ITEM_ID>`.
@@ -607,7 +629,8 @@ but still no secrets.
 - One helper per Bash call. No `cd … &&`, no loops around helpers.
 - A body may not contain a `<!-- cap: -->` marker. Capability tags go
   through `--cap`; remove such a marker from the body.
-- The filing helpers (`file-fix`, `create-tooling-issue`) accept a body file
+- The filing helpers (`file-fix`, `file-fix-protected`,
+  `create-tooling-issue`) accept a body file
   only under `<repo>/.pipeline-scratch/` with a `.md` name, and refuse to run
   when `CFGMS_AUTONOMOUS=true`. Always pass the body file you wrote under
   `<repo>/.pipeline-scratch/techlead/`; a refusal is a REJECT with

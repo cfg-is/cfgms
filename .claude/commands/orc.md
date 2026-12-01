@@ -306,6 +306,8 @@ For a slice PR the preflight gives only the actions below.
 | `REVIEW_REFUSED:<PR>:no_story_files_unknown`, `:closing_refs_unknown` or `:tooling_pointer_unknown` (each with `: <hint>`) | 3 | GitHub did not answer. The next cycle tries again. |
 | `REVIEW_REFUSED:<PR>:no_story_product_code (<path>): <hint>` | 3 | A PR with no story changes a path that only a story PR may change. `Needs a person`: "PR #<PR> changes <path>; it needs an issue (Fixes #N)". |
 | `REVIEW_REFUSED:<PR>:no_story_draft`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main` or `:tooling_pointer_not_forward` (each with `: <hint>`) | 3 | `Needs a person`, with the line. The hint says what must change (mark it ready; no symlink and no other gitlink; merge the tooling change first; a pointer moves forward only). This repeats each cycle until a person acts. |
+| `REVIEW_REFUSED:<PR>:head_already_reviewed (claude_dir: …)` | 3 | Class claude_dir: two clean reviews of this head are recorded, or one FAILED. Start no third review. The preflight gives the enqueue, or a `skip` that needs a new commit. |
+| `REVIEW_REFUSED:<PR>:review_records_unknown` or `:review_records_unwritable` | 3 | Class claude_dir: the host's review record folder cannot be trusted or written. `Needs a person`, with the line. |
 | `REVIEW_REFUSED:<PR>:<reason>` (some add `: <hint>`) | 3 | Act on the hint, or leave it for the next cycle (`resources` = the host is full). |
 | `IMAGE_STALE:…` then a rebuild | — | `review-pr` rebuilds a stale agent image by itself. This can take longer than the Bash time limit. If the call ends at the limit: `Needs a person` (`/agent-setup rebuild`); do not call `review-pr` again in this cycle. |
 | `IMAGE_REBUILD_FAILED:<lock>` | 11 | `Needs a person`. |
@@ -317,6 +319,8 @@ For a slice PR the preflight gives only the actions below.
 | `AUTOMERGE_METHOD_FIXED:<PR>:<old>->SQUASH` or `PATCHED_FIXES:<PR> (…)` | — | Extra line before the result (not for a slice). Auto-merge was armed with another method and is now SQUASH, or the body got `Fixes #<story>`. |
 | `ENQUEUE_REFUSED:…:head_moved_since_review` | 3 | A new commit came after the review (for a slice: the owner pushed a new round). Nothing changed. The next cycle reviews it. |
 | `ENQUEUE_REFUSED:<PR>:no_story_needs_human_release (<path>): …` | 3 | A PR with no story, class approval, that no person released. Nothing changed. `Needs a person`, with the two ways the line names. |
+| `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)` | 3 | Class claude_dir: the host records fewer than two clean reviews of this head, or a FAIL. Nothing changed. The preflight gives the next `spawn_acceptance_reviewer`, or a `skip` that needs a new commit. |
+| `ENQUEUE_REFUSED:<PR>:claude_dir_review_records_unknown (at <sha7>)` | 3 | Class claude_dir: the host's review records cannot be trusted. Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:<PR>:no_story_files_unknown` or `:tooling_pointer_unknown` | 3 | GitHub did not answer. The next cycle tries again. |
 | `ENQUEUE_REFUSED:<PR>:no_story_product_code (<path>)`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main`, `:tooling_pointer_not_forward` or `:no_story_pr_needs_reviewed_head (…)` | 3 | Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:…:slice_pr_not_queued` or `:no_story_pr_not_queued` | 3 | The merge call left the PR armed and not queued, and `enqueue` disarmed it. **If the line says that the disarm failed, run `po-act.sh dequeue <PR>` now.** |
@@ -362,10 +366,18 @@ reviewed, enqueued, dequeued, re-ran or rebased in this cycle.
 A PR with no story gets an agent review, and its class (from the paths it
 changes) decides who lets it merge. **Auto** (only `docs/` outside ADRs,
 product intent and `docs/development/`): a PASS of its head enqueues it.
-**Approval** (the `.claude/tooling` pointer, anything else under `.claude/`,
-ADRs, product intent, `docs/development/`): the review is advice, and a
-person lets it merge. So a tools pointer PR reaches `Needs a person` after
-its PASS. **Refused** (any other path, such as code, scripts or workflows):
+**Claude_dir** (the `.claude/tooling` pointer, and `.md` files under
+`.claude/` outside any `hooks/` folder whose frontmatter block is the same
+at the base and the head): it merges with no person after two independent
+clean reviews of its head, counted from the host's review records (a PASS
+comment on the PR does not count). The preflight gives
+`spawn_acceptance_reviewer` until two review runs of that head passed, then
+`enqueue_merge`. A FAIL of that head stops it until a new commit. Rules for
+the class: `.claude/tooling/README.md`, "Two clean reviews".
+**Approval** (any other path under `.claude/`: settings, hooks, scripts,
+JSON, YAML, a `.md` file whose frontmatter changed; ADRs, product intent,
+`docs/development/`): the review is advice, and a person lets it merge.
+**Refused** (any other path, such as code, scripts or workflows):
 no review; it needs an issue.
 
 | `action` | Do |
@@ -662,8 +674,11 @@ audit.
 of the run):
 
 ```bash
-gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body | contains("cfgms-owner-epic-audit run=<run_id>"))] | length)}'
+gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select([.body | scan("cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)") | .[0]] | any(. == "<run_id>"))] | length)}'
 ```
+
+The read compares the whole run id of each marker, as the preflight does: a
+marker for `epic-7-ab` does not count for the run `epic-7-a`.
 
 Skip the epic when `state` is `CLOSED` or `audited` is not 0. The list has
 no memory of a finished audit; that comment is the memory.
@@ -764,6 +779,7 @@ starts a subagent.
 | `container_exited name=<c> run=<id> state=<STATE>` | 3, 6, 7, 8. `<STATE>` is `REPORT`, `NO_OP`, `REFUSED`, `FAILED`, `ABANDONED` or `gone`. For `run=epic-<N>-…` with `state=REPORT`: the main session also runs the [epic audit](#epic-audit) for `<N>`. |
 | `container_stalled name=<c> age_min=<m> run=<id> reason=heartbeat` | 4, 6. A crashed run is resumed when the preflight says so; a hung run goes under `Needs a person`. |
 | `container_stalled name=<c> age_min=<m>` | 3 |
+| `protected_paths_unapproved name=<c> run=<id>` | Start no subagent. The run's issue has a `## Protected Paths` section with no matching host approval record, so the section unlocks nothing. `Needs a person`: "the founder runs `pipeline-helper.sh protected-status <N>`, checks the paths, then `pipeline-helper.sh approve-protected <N> <sha256>` on the host". Never run `approve-protected` yourself. |
 | `board_up status=Fix\|Failed count=<n> prev=<n>` | Start no subagent and record nothing. These are states of the story flow. |
 | `stop reason=drained cycles=<n>` | Start no subagent. Tell the founder that the watcher stopped and that `/orc` starts it again. Do **not** arm the watcher again by yourself. |
 
@@ -1090,7 +1106,8 @@ enqueue, dequeue, rerun, rebase) on a story PR. Anything more is listed under
 `Needs a person`, one line per item; no command here repairs it.
 
 A PR with no story has no fix cycle either. When it needs a repair, or a
-person's release (class approval), it goes under `Needs a person`.
+person's release (class approval), it goes under `Needs a person`. A
+claude_dir PR needs no person when its two reviews of the head pass.
 
 Founder intent becomes an epic through Reeve (`.claude/agents/reeve.md`),
 not through this command.
