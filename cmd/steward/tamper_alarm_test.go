@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,6 +353,50 @@ func linkTimeoutReport(srv *roServer) string {
 		srv.reg.Count(), len(serials), serials, lastErr, allGoroutineStacks())
 }
 
+// reasonTimeoutReport takes no tamperAlarm: it is called while run is live, and
+// the run goroutine owns the alarm's fields.
+func reasonTimeoutReport(srv *roServer, latch *tamperLatch, fault *tamperFault) string {
+	faultCode := "none"
+	if fault != nil {
+		faultCode = fault.code
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "fault code: %s\nlatch codes: %v\nstartup reasons:\n", faultCode, latch.codesSnapshot())
+	for _, r := range startupReasons.List() {
+		fmt.Fprintf(&b, "  %s: %s\n", r.Component, r.Code)
+	}
+	b.WriteString(linkTimeoutReport(srv))
+	return b.String()
+}
+
+func TestReasonTimeoutReport_ShowsAlarmStateAndStacks(t *testing.T) {
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	latch := openTamperLatch(e.f.dir, logging.NewNoopLogger())
+	latch.raise(cpTypes.ReasonCodeTamperDataDir)
+	startupReasons.Set(tamperReasonComponent, cpTypes.ReasonCodeTamperDataDir, tamperMessages[cpTypes.ReasonCodeTamperDataDir])
+
+	report := reasonTimeoutReport(e.f.srv, latch, &tamperFault{code: cpTypes.ReasonCodeTamperDataDir})
+
+	ordered := []string{
+		"fault code: " + cpTypes.ReasonCodeTamperDataDir,
+		"latch codes: [" + cpTypes.ReasonCodeTamperDataDir + "]",
+		tamperReasonComponent + ": " + cpTypes.ReasonCodeTamperDataDir,
+		"registered stewards: 0",
+		"all goroutine stacks:",
+		"goroutine ",
+	}
+	rest := report
+	for _, want := range ordered {
+		i := strings.Index(rest, want)
+		require.GreaterOrEqualf(t, i, 0, "%q is missing or out of order in:\n%s", want, report)
+		rest = rest[i+len(want):]
+	}
+
+	withoutFault := reasonTimeoutReport(e.f.srv, latch, nil)
+	assert.Contains(t, withoutFault, "fault code: none")
+	assert.NotContains(t, withoutFault, "fault code: "+cpTypes.ReasonCodeTamperDataDir)
+}
+
 func TestTamperAlarm_Latch_ReleasesOnlyWithBothConditions(t *testing.T) {
 	e := newAlarmEnv(t, trustSourceCompileBaked)
 	e.dirBad.Store(true)
@@ -679,14 +724,17 @@ func TestTamperAlarm_ReasonChangedWhileLinkDown_IsReportedWhenLinkOpens(t *testi
 
 	// The link cannot open (no identity in the store): the fault clears meanwhile.
 	fault.Store(nil)
-	require.Eventually(t, func() bool {
+	if !assert.Eventually(t, func() bool {
 		for _, r := range startupReasons.List() {
 			if r.Component == tamperReasonComponent {
 				return r.Code == client.ReasonTamperLocked
 			}
 		}
 		return false
-	}, 10*time.Second, 20*time.Millisecond, "the cleared fault is recorded while the link is down")
+	}, 10*time.Second, 20*time.Millisecond, "the cleared fault is recorded while the link is down") {
+		t.Logf("cleared fault never recorded while the link was down:\n%s", reasonTimeoutReport(e.f.srv, latch, fault.Load()))
+		t.FailNow()
+	}
 	require.Equal(t, int32(0), e.connect.Load())
 	select {
 	case hb := <-e.f.srv.heartbeats:
