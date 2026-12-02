@@ -10,6 +10,7 @@
  *   GET  /api/v1/runs/{run_id}                  → useRunStatus (polls)
  *   GET  /api/v1/runs/{run_id}/jobs             → useRunJobs (polls while run is non-terminal)
  *   GET  /api/v1/jobs                           → useJobList
+ *   GET  /api/v1/jobs/{id}                      → useBatchJob (polls while pending or running)
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data. Every string field is coerced via str(). Callers must
@@ -109,6 +110,16 @@ export interface BatchJob {
   created_at: string
   updated_at: string
   initiated_by: string
+  steps: BatchStep[]
+}
+
+export interface BatchStep {
+  index: number
+  steward_ids: string[]
+  status: string
+  started_at: string
+  completed_at: string
+  failed_ids: string[]
 }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
@@ -242,22 +253,45 @@ export function parseJobList(data: unknown): JobRecord[] {
   return list
 }
 
+function strArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === 'string')
+    : []
+}
+
+function parseBatchStep(value: unknown): BatchStep | null {
+  if (typeof value !== 'object' || value === null) return null
+  const r = value as Record<string, unknown>
+  return {
+    index: num(r.Index),
+    steward_ids: strArray(r.StewardIDs),
+    status: str(r.Status),
+    started_at: str(r.StartedAt),
+    completed_at: str(r.CompletedAt),
+    failed_ids: strArray(r.FailedIDs),
+  }
+}
+
 export function parseBatchJob(value: unknown): BatchJob | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
-  const id = str(r.id)
+  const id = str(r.ID)
   if (!id) return null
   return {
     id,
-    tenant_id: str(r.tenant_id),
-    selector: str(r.selector),
-    status: str(r.status),
-    targets: Array.isArray(r.targets)
-      ? r.targets.filter((t): t is string => typeof t === 'string')
+    tenant_id: str(r.TenantID),
+    selector: str(r.Selector),
+    status: str(r.Status),
+    targets: strArray(r.Targets),
+    created_at: str(r.CreatedAt),
+    updated_at: str(r.UpdatedAt),
+    initiated_by: str(r.InitiatedBy),
+    steps: Array.isArray(r.Steps)
+      ? r.Steps.flatMap((s) => {
+          const parsed = parseBatchStep(s)
+          return parsed ? [parsed] : []
+        })
       : [],
-    created_at: str(r.created_at),
-    updated_at: str(r.updated_at),
-    initiated_by: str(r.initiated_by),
   }
 }
 
@@ -554,6 +588,78 @@ export function useJobList(): UseJobListResult {
     loading: current === null,
     error: current?.error ?? null,
     retry,
+  }
+}
+
+// ── useBatchJob (polls while pending or running) ──────────────────────────────
+
+export const BATCH_JOB_ACTIVE = new Set(['pending', 'running'])
+
+export interface UseBatchJobResult {
+  job: BatchJob | null
+  loading: boolean
+  error: string | null
+}
+
+interface BatchJobState {
+  jobId: string
+  data: BatchJob | undefined
+  error: string | undefined
+}
+
+export function useBatchJob(jobId: string | null): UseBatchJobResult {
+  const [state, setState] = useState<BatchJobState | null>(null)
+
+  useEffect(() => {
+    if (!jobId) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // The next request is scheduled when an answer arrives, so an answer slower
+    // than the interval is still used instead of being dropped by the next tick.
+    const load = () => {
+      // Asking again helps after a network or server failure, not after an
+      // answer that will stay the same (404, 403, a body that is not a job).
+      let retry = true
+      apiFetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`)
+        .then(async (response) => {
+          if (!response.ok) {
+            retry = response.status >= 500 || response.status === 408 || response.status === 429
+            throw new Error(`GET /api/v1/jobs/${jobId} — ${response.status}`)
+          }
+          const body: unknown = await response.json()
+          const parsed = parseBatchJob((body as Record<string, unknown> | null)?.data)
+          if (parsed === null) {
+            retry = false
+            throw new Error('unexpected response shape')
+          }
+          if (cancelled) return
+          setState({ jobId, data: parsed, error: undefined })
+          if (BATCH_JOB_ACTIVE.has(parsed.status)) timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return
+          // A failed request keeps what the same job last returned.
+          setState((prev) => ({
+            jobId,
+            data: prev?.jobId === jobId ? prev.data : undefined,
+            error: cause instanceof Error && cause.message ? cause.message : 'request failed',
+          }))
+          if (retry) timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+    }
+    load()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [jobId])
+
+  // Matched to the job ID, so one job's answer is never returned for another.
+  const current = state !== null && state.jobId === jobId ? state : null
+  return {
+    job: current?.data ?? null,
+    loading: jobId !== null && current === null,
+    error: current?.error ?? null,
   }
 }
 
