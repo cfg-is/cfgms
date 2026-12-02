@@ -10,6 +10,12 @@ may opt other user-impacting actions in), and interactive operator-console actio
 override it under a distinct permission plus an audit event. Decisions 1 and 6 are rewritten
 in place.
 
+**Amended:** 2026-11-24 — [Amendment 2](#amendment-2-2026-11-24--who-the-window-governs):
+whether a person is in the loop decides how the window applies. Scheduled and triggered
+scripts and workflows, and calls made under an agent identity, are governed by the window. A
+person's action from `cfg` or the web console obeys the window unless the person asks for the
+override explicitly. Remote shell is not gated. Decision 6 is rewritten in place.
+
 **Related:** [ADR-016](016-steward-module-foundation.md) (module foundation — every module that can reboot a host consults this gate). [ADR-006](006-module-packaging-and-distribution.md) (module packaging — the gate is a steward-side capability, not a per-module reimplementation). [ADR-022](022-entity-graph-model-and-access-contract.md) / [ADR-023](023-entity-graph-storage-shape.md) (entity graph — a guest VM is a first-class device/asset, which this ADR depends on for VM-scoped windows). Epic #2898 (implements this ADR). The `patch` stdlib module (`features/modules/stdlib/patch`) whose fail-open window gate this ADR replaces.
 
 ---
@@ -126,17 +132,48 @@ names the day the window opens. No new Go module dependency. Semantics are ancho
 more-legible divergence. A **midnight-wrap** predicate is required (a window may open before
 and close after midnight).
 
-### Decision 6 — No override for declarative policy; interactive operator-console actions may override
+### Decision 6 — Whether a person is in the loop decides how the window applies
 
-There is **no override for declarative policy**: declarative policies (modules, convergence)
-**obey** the window. **Interactive operator-console actions may override the window under a
-distinct permission plus an audit event.** The resolved window is exposed as a readable value
-in script/workflow context.
+Whether a person is in the loop decides how the window applies, not which tool runs the
+action.
+
+- **Declarative policy** (modules, convergence) obeys the window. It has no override.
+- **Scheduled and triggered scripts and workflows.** A script or workflow that runs on a
+  schedule or a trigger with no person in the loop is autonomous. The window governs it when
+  it reboots a device or runs an action that its author opted in.
+- **Agent identities.** A call made under an agent identity is autonomous, and the window
+  governs it. An agent identity cannot use the override. The controller tells an agent from a
+  person by the kind of identity. Where the controller cannot tell, the call is treated as a
+  person's action. Hardware-bound credentials are not required as proof that a caller is a
+  person.
+- **A person's action from `cfg` or the web console** obeys the window by default. To act
+  outside the window, the person must hold the distinct override permission, ask for the
+  override explicitly, and leave an audit event. In `cfg`, the explicit request is the flag
+  `--override-reboot-window`, one name on every verb that can act outside the window.
+  `--yes` / `-y` and `--force` are not this flag. In the web console, it is a check box in the
+  action's own dialog, off by default, with no second prompt and no typed word. The check box
+  is shown every time the action is started, not only when a target is outside its window at
+  that moment.
+- **Remote shell** is not gated by the window. Its own authorization, a passkey tap for each
+  session and its audit govern it.
+
+The window is evaluated when the action runs on each endpoint, not when the person starts it.
+Two choices are made when a person starts an action, and both stay with that action for every
+endpoint it reaches, whenever it reaches it: the override (asked for, or not), and what to do
+with offline devices (skip them, or run when they come back online). An override does not
+lapse with time. An action started without the override follows the window on each endpoint
+when it runs there.
+
+The resolved window is exposed as a readable value in script/workflow context.
 
 Having no override on the declarative path is a **security decision**, not an ergonomics
 oversight: such an override is precisely the bypass a compromised or phished admin would reach
 for. Not building it removes that bypass surface from the declarative path, consistent with
-bounding admin-compromise blast radius.
+bounding admin-compromise blast radius. The same bound covers unattended scripts and
+workflows: a pushed workflow cannot disrupt a fleet at any hour. Remote shell does not bypass
+this bound: each session needs a fresh passkey tap from a person, so a shell always has a
+person in the loop and cannot run unattended.
+
 
 ### Sequencing
 
@@ -281,9 +318,9 @@ policy, widened only by author opt-in (Decision 1), keeps the gate's semantics s
 
 ### An emergency "reboot now" override on the declarative path
 
-Rejected: it is the exact bypass an admin-compromise threat would use. Interactive
-operator-console actions provide the escape, under a distinct permission plus an audit event
-(Decision 6).
+Rejected: it is the exact bypass an admin-compromise threat would use. A person's action from
+`cfg` or the web console provides the escape, under a distinct permission, an explicit request
+and an audit event (Decision 6).
 
 ---
 
@@ -326,6 +363,7 @@ autonomous, so it may override the window, under permission and audit.
 The amendment sets the rule for declarative policy and for interactive operator-console
 actions. It takes no position on whether scripts, workflows, the `cfg` CLI or remote shell
 count as operator-console actions, or on how the window applies to them otherwise.
+[Amendment 2](#amendment-2-2026-11-24--who-the-window-governs) decides these points.
 
 ### A1.5 — Text aligned with the amended decisions
 
@@ -344,3 +382,68 @@ count as operator-console actions, or on how the window applies to them otherwis
 Decisions 2 to 5, the schema, the evaluation semantics and the validation rules: device scope
 (a guest VM is a device), cascade with permissioned override, timezone resolution and the
 structured YAML schedule.
+
+---
+
+## Amendment 2 (2026-11-24) — Who the window governs
+
+**Status:** Accepted · **Deciders:** Founder · **Amends:** Decision 6
+
+The founder decided how the window applies to scripts, workflows, agent identities, actions a
+person starts from `cfg` or the web console, and remote shell (decisions of 2026-11-22,
+2026-11-23 and 2026-11-24). Decision 6 above is rewritten in place and states the current
+rule. This section records what changed.
+
+### A2.1 — The test
+
+- **Previously:** the original Decision 6 said imperative paths (scripts, workflows, `cfg`
+  CLI, remote shell) were ungated. Amendment 1 set the rule for declarative policy and for
+  interactive operator-console actions, and took no position on the imperative paths.
+- **Now:** whether a person is in the loop decides how the window applies, not which tool runs
+  the action. The rule that imperative paths are ungated does not hold.
+
+### A2.2 — Scripts, workflows and agent identities
+
+- **Previously:** ungated (original Decision 6); no position (Amendment 1).
+- **Now:** a script or workflow that runs on a schedule or a trigger with no person in the
+  loop is autonomous, and so is a call made under an agent identity. The window governs both.
+  The controller tells an agent from a person by the kind of identity; where it cannot tell,
+  the call is treated as a person's action.
+
+### A2.3 — A person's action from `cfg` or the web console
+
+- **Previously:** interactive operator-console actions may override the window under a
+  distinct permission plus an audit event (Amendment 1).
+- **Now:** such an action obeys the window by default. Acting outside it needs the permission,
+  an explicit request (`--override-reboot-window` in `cfg`; a check box, shown every time, in
+  the web console) and an audit event.
+
+### A2.4 — Remote shell
+
+- **Previously:** ungated (original Decision 6); no position (Amendment 1).
+- **Now:** not gated by the window. Its own authorization, a passkey tap for each session and
+  its audit govern it.
+
+### A2.5 — Late runs
+
+- **Previously:** not stated.
+- **Now:** the window is evaluated when the action runs on each endpoint. The override choice
+  and the offline-device choice stay with the action for every endpoint it reaches, whenever
+  it reaches it. An override does not lapse with time.
+
+### A2.6 — Why
+
+The window exists to govern autonomous user-impacting actions (A1.3). A person acting in the
+moment exercises judgment and is accountable through permission and audit; an unattended run
+is not. The kind of identity is the signal the controller can trust without requiring
+hardware-bound credentials, which cannot be forced on the expected customer base. Acting
+outside the window must be a choice the person makes, not a result of the permissions the
+person holds, so the override is an explicit request. A shell always has a person in the loop,
+and most shells are opened during the work day, outside most windows; gating shell would give
+nearly every technician the override permission and empty it of meaning. The check box is
+shown every time because the time an action runs on an endpoint is not known when it is
+started.
+
+### A2.7 — Unchanged
+
+Decisions 1 to 5, the schema, the evaluation semantics and the validation rules.
