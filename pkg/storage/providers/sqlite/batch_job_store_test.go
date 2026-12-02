@@ -4,8 +4,10 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,138 @@ func TestSQLiteBatchJobStore_Contract(t *testing.T) {
 	store := newTestBatchJobStore(t, filepath.Join(t.TempDir(), "batch_jobs.db"))
 	// business.BatchJobStoreContract calls Initialize and Close itself.
 	business.BatchJobStoreContract(t, store)
+}
+
+// inMemoryBatchJobStoreConfigs are the two provider configs that open an
+// in-memory database: no path (getPath answers ":memory:") and a named
+// mode=memory path, the form pkg/testing.SetupTestStorage passes.
+func inMemoryBatchJobStoreConfigs() map[string]map[string]interface{} {
+	return map[string]map[string]interface{}{
+		"no path":          {},
+		"mode=memory path": {"path": "file:batch-job-store-test?mode=memory"},
+	}
+}
+
+// TestSQLiteBatchJobStore_InMemoryDSN runs the shared contract against the store
+// the provider creates on an in-memory database. SQLite gives every pooled
+// connection to such a DSN its own empty database, so a store that lets the pool
+// open a second connection reads "no such table" from it.
+func TestSQLiteBatchJobStore_InMemoryDSN(t *testing.T) {
+	for name, cfg := range inMemoryBatchJobStoreConfigs() {
+		t.Run(name, func(t *testing.T) {
+			store, err := (&SQLiteProvider{}).CreateBatchJobStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			// business.BatchJobStoreContract calls Initialize and Close itself.
+			business.BatchJobStoreContract(t, store)
+		})
+	}
+}
+
+// TestSQLiteBatchJobStore_InMemoryDSN_ConcurrentReadsAndWrites lists, reads and
+// writes jobs with steps from several goroutines at once on an in-memory
+// database. Every call must see the one database the store created its tables in.
+func TestSQLiteBatchJobStore_InMemoryDSN_ConcurrentReadsAndWrites(t *testing.T) {
+	const (
+		jobCount   = 4
+		workers    = 8
+		iterations = 25
+	)
+	for name, cfg := range inMemoryBatchJobStoreConfigs() {
+		t.Run(name, func(t *testing.T) {
+			store, err := (&SQLiteProvider{}).CreateBatchJobStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			ctx := context.Background()
+
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			for i := 0; i < jobCount; i++ {
+				require.NoError(t, store.CreateBatchJob(ctx, &business.BatchJob{
+					ID:       fmt.Sprintf("mem-job-%d", i),
+					TenantID: "tenant-mem",
+					Selector: "all",
+					Config:   business.BatchJobConfig{BatchSize: 1},
+					Targets:  []string{"s-1", "s-2"},
+					Status:   business.BatchJobStatusRunning,
+					Steps: []business.BatchStep{
+						{Index: 0, StewardIDs: []string{"s-1"}, Status: business.BatchStepStatusCompleted},
+						{Index: 1, StewardIDs: []string{"s-2"}, Status: business.BatchStepStatusRunning},
+					},
+					CreatedAt: now.Add(time.Duration(i) * time.Second),
+					UpdatedAt: now.Add(time.Duration(i) * time.Second),
+				}))
+			}
+
+			errs := make(chan error, workers)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					errs <- inMemoryBatchJobWorkload(ctx, store, w, iterations, jobCount)
+				}(w)
+			}
+			// A store that runs a statement under open rows waits on its one
+			// connection for ever; fail instead of hanging to the package timeout.
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Minute):
+				t.Fatal("workers did not finish: a store call is waiting on the single in-memory connection")
+			}
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// inMemoryBatchJobWorkload is one goroutine of the concurrent test: it lists all
+// jobs both ways, reads one job and rewrites one of its steps, and returns the
+// first error or the first read that does not show every job with both steps.
+func inMemoryBatchJobWorkload(ctx context.Context, store business.BatchJobStore, worker, iterations, jobCount int) error {
+	for i := 0; i < iterations; i++ {
+		id := fmt.Sprintf("mem-job-%d", (worker+i)%jobCount)
+		all, err := store.ListBatchJobs(ctx, "", 0, 0)
+		if err != nil {
+			return fmt.Errorf("ListBatchJobs: %w", err)
+		}
+		byTenant, err := store.ListBatchJobsByTenant(ctx, "tenant-mem")
+		if err != nil {
+			return fmt.Errorf("ListBatchJobsByTenant: %w", err)
+		}
+		one, err := store.GetBatchJob(ctx, id)
+		if err != nil {
+			return fmt.Errorf("GetBatchJob: %w", err)
+		}
+		for _, jobs := range [][]*business.BatchJob{all, byTenant, {one}} {
+			if err := requireJobsWithTwoSteps(jobs); err != nil {
+				return err
+			}
+		}
+		if len(all) != jobCount || len(byTenant) != jobCount {
+			return fmt.Errorf("listed %d and %d jobs, want %d", len(all), len(byTenant), jobCount)
+		}
+		step := business.BatchStep{Index: 1, StewardIDs: []string{"s-2"}, Status: business.BatchStepStatusCompleted}
+		if err := store.UpdateBatchStep(ctx, id, step); err != nil {
+			return fmt.Errorf("UpdateBatchStep: %w", err)
+		}
+	}
+	return nil
+}
+
+func requireJobsWithTwoSteps(jobs []*business.BatchJob) error {
+	for _, job := range jobs {
+		if len(job.Steps) != 2 {
+			return fmt.Errorf("job %s has %d steps, want 2", job.ID, len(job.Steps))
+		}
+	}
+	return nil
 }
 
 // TestSQLiteBatchJobStore_SurvivesReopen writes a job with two steps through one
