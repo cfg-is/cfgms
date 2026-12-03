@@ -129,7 +129,9 @@ func TestGetTraceClient_NoBundleFlag_FailsWithNoCredential(t *testing.T) {
 	systemBundlePathFn = func() string { return filepath.Join(tmpDir, "no-system.bundle.yaml") }
 	t.Setenv("CFGMS_ADMIN_BUNDLE", bundleFilePath)
 
-	bundlePath = bundleFilePath
+	// The bundle is named by the variable only: --bundle together with --no-bundle is
+	// refused (TestResolveBundleClient_BundleFlagWithNoBundleRefused).
+	bundlePath = ""
 	noBundle = true // explicit opt-out
 	traceURL = "https://api-key-trace.local:9080"
 

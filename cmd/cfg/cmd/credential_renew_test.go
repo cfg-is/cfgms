@@ -289,9 +289,8 @@ func TestCredentialRenewCmd_NoCredential(t *testing.T) {
 // ---- resolveRenewalBundlePath unit tests ----------------------------------------------
 
 func TestResolveRenewalBundlePath_NoBundleFlagSet(t *testing.T) {
-	origNoBundle := noBundle
+	isolateBundleLookup(t)
 	noBundle = true
-	t.Cleanup(func() { noBundle = origNoBundle })
 
 	_, err := resolveRenewalBundlePath()
 	require.Error(t, err)
@@ -299,14 +298,37 @@ func TestResolveRenewalBundlePath_NoBundleFlagSet(t *testing.T) {
 }
 
 func TestResolveRenewalBundlePath_ExplicitEnvEmpty(t *testing.T) {
-	origNoBundle := noBundle
-	noBundle = false
-	t.Cleanup(func() { noBundle = origNoBundle })
+	isolateBundleLookup(t)
 	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
 
 	_, err := resolveRenewalBundlePath()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "CFGMS_ADMIN_BUNDLE")
+}
+
+// --bundle together with an opt-out names both inputs; the bundle it names is a real
+// one, so the refusal does not come from the file.
+func TestResolveRenewalBundlePath_BundleFlagWithOptOutRefused(t *testing.T) {
+	optOuts := map[string]func(t *testing.T){
+		"CFGMS_ADMIN_BUNDLE": func(t *testing.T) { t.Setenv("CFGMS_ADMIN_BUNDLE", "") },
+		"--no-bundle":        func(*testing.T) { noBundle = true },
+	}
+	for optOutName, setOptOut := range optOuts {
+		t.Run(optOutName, func(t *testing.T) {
+			isolateBundleLookup(t)
+			bundlePath = filepath.Join(t.TempDir(), "admin.bundle.yaml")
+			b := buildTestAdminBundleWithExpiry(t, "https://x.local", time.Now().Add(24*time.Hour))
+			require.NoError(t, certbundle.Write(bundlePath, b))
+			setOptOut(t)
+
+			got, err := resolveRenewalBundlePath()
+			require.Error(t, err)
+			assert.Empty(t, got)
+			assert.Contains(t, err.Error(), "--bundle cannot be combined with")
+			assert.Contains(t, err.Error(), optOutName)
+			assert.NotContains(t, err.Error(), bundlePath)
+		})
+	}
 }
 
 func TestResolveRenewalBundlePath_ExplicitFlag(t *testing.T) {

@@ -108,8 +108,14 @@ type renewCredentialResponseBody struct {
 // resolveRenewalBundlePath walks the same admin-bundle lookup chain as
 // resolveBundleClient (client_helpers.go), but returns the resolved path directly
 // instead of an already-built APIClient: renewal needs the path a second time, to
-// write the renewed bundle back to the exact file it was read from.
+// write the renewed bundle back to the exact file it was read from. Like that chain
+// it starts with refuseBundleOptOutConflict: --bundle together with --no-bundle or an
+// empty CFGMS_ADMIN_BUNDLE is refused with an error that names both inputs. An
+// opt-out given without --bundle fails too, since renewal takes a bundle only.
 func resolveRenewalBundlePath() (string, error) {
+	if err := refuseBundleOptOutConflict(); err != nil {
+		return "", err
+	}
 	if noBundle {
 		return "", fmt.Errorf("renewal requires an admin bundle; --no-bundle was set")
 	}

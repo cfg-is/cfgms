@@ -733,10 +733,13 @@ func TestAutomationMode_InvalidInputMakesNoRequest(t *testing.T) {
 
 func TestAutomationCommands_NoCredentialIsAnError(t *testing.T) {
 	h := newAutomationHarness(t, "https://127.0.0.1:1")
-	bundlePath = filepath.Join(t.TempDir(), "absent.bundle.yaml")
+	// No bundle is named: --bundle together with --no-bundle is a refusal of its own,
+	// not the no-credential case.
+	bundlePath = ""
 	noBundle = true
 
 	err := runAutomationGrantList(h.cmd, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create API client")
+	assert.ErrorIs(t, err, errNoCredential)
 }

@@ -790,13 +790,13 @@ func TestGetAPIClient_BundlePrecedence(t *testing.T) {
 func TestGetAPIClient_NoBundleFlag(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// Create bundles at all candidate paths so they'd be found without --no-bundle
-	bundleFlagPath := filepath.Join(tmpDir, "flag.bundle.yaml")
+	// Create bundles at every candidate path --no-bundle may be combined with, so they'd
+	// be found without it. --bundle is not one of them: together with --no-bundle it is
+	// refused (TestResolveBundleClient_BundleFlagWithNoBundleRefused).
 	bundleEnvPath := filepath.Join(tmpDir, "env.bundle.yaml")
 	bundleUserConfigPath := filepath.Join(tmpDir, "userconfig", "cfgms", "admin.bundle.yaml")
 	bundleSystemPath := filepath.Join(tmpDir, "system", "admin.bundle.yaml")
 
-	generateTestBundleFile(t, bundleFlagPath, "https://flag-bundle.local:9443")
 	generateTestBundleFile(t, bundleEnvPath, "https://env-bundle.local:9443")
 	generateTestBundleFile(t, bundleUserConfigPath, "https://userconfig-bundle.local:9443")
 	generateSystemTestBundleFile(t, bundleSystemPath, "https://system-bundle.local:9443")
@@ -818,7 +818,7 @@ func TestGetAPIClient_NoBundleFlag(t *testing.T) {
 	systemBundlePathFn = func() string { return bundleSystemPath }
 	t.Setenv("CFGMS_ADMIN_BUNDLE", bundleEnvPath)
 
-	bundlePath = bundleFlagPath
+	bundlePath = ""
 	noBundle = true // explicit opt-out
 	tokenAPIURL = "https://api-key-controller.local:9080"
 

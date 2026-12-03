@@ -504,9 +504,16 @@ neither the stored session nor another bundle is used in its place.
 
 Setting `CFGMS_ADMIN_BUNDLE` to an empty value (`CFGMS_ADMIN_BUNDLE=""`) opts out
 of bundles: `cfg` reads no bundle file, so a command uses the stored session, when
-a usable one is stored. The opt-out covers `--bundle` too: together with the empty
-variable, a bundle named on the command line is not read, which leaves the command
-without a credential.
+a usable one is stored.
+
+`--bundle` together with an empty `CFGMS_ADMIN_BUNDLE`, or together with
+`--no-bundle`, names a bundle and opts out of bundles at once. `cfg` follows
+neither: the bundle lookup refuses the combination, as its first step, with an
+error that names both inputs. Most commands look up a bundle, `cfg config list`
+among them, and fail with that error: the named file is not looked at, the command
+does not authenticate with the stored session in its place, and it sends no
+request. Unset the variable (or drop `--no-bundle`) to use the named bundle, or
+drop `--bundle` to keep the opt-out.
 
 The default bundle paths, `<user config dir>/cfgms/admin.bundle.yaml` and then the
 system path (`/etc/cfgms/admin.bundle.yaml` on Linux and macOS,

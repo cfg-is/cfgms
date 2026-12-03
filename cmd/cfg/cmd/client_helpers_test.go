@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -316,6 +317,128 @@ func TestResolveBundleClient_ExplicitEmptyEnvStillOptsOut(t *testing.T) {
 	client, err := resolveBundleClient("", false, "")
 	require.NoError(t, err)
 	assert.Nil(t, client)
+}
+
+// A --bundle path that does not exist shows that no file was looked at: the lookup
+// would have answered "not found".
+func TestResolveBundleClient_BundleFlagWithEmptyEnvRefused(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
+
+	client, err := resolveBundleClient("", false, "")
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Contains(t, err.Error(), "--bundle")
+	assert.Contains(t, err.Error(), "CFGMS_ADMIN_BUNDLE")
+	assert.NotContains(t, err.Error(), "not found")
+	assert.NotContains(t, err.Error(), bundlePath)
+}
+
+func TestResolveBundleClient_BundleFlagWithNoBundleRefused(t *testing.T) {
+	placeBundleFile(t, isolateBundleLookup(t))
+	bundlePath = placeBundleFile(t, filepath.Join(t.TempDir(), "flag.bundle.yaml"))
+	noBundle = true
+
+	client, err := resolveBundleClient("", false, "")
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Contains(t, err.Error(), "--bundle")
+	assert.Contains(t, err.Error(), "--no-bundle")
+	assert.NotContains(t, err.Error(), bundlePath)
+}
+
+// The two refusal texts are part of the operator contract (the docs quote what they
+// name), and only --bundle together with an opt-out is a conflict.
+func TestRefuseBundleOptOutConflict(t *testing.T) {
+	const (
+		noBundleConflict = "--bundle cannot be combined with --no-bundle: provide exactly one"
+		emptyEnvConflict = "--bundle cannot be combined with an empty CFGMS_ADMIN_BUNDLE, which opts out of bundles: unset CFGMS_ADMIN_BUNDLE or drop --bundle"
+	)
+	empty, named := "", "/named/by/env.bundle.yaml"
+	cases := map[string]struct {
+		bundleFlag   string
+		noBundleFlag bool
+		env          *string // nil leaves CFGMS_ADMIN_BUNDLE unset
+		want         string  // "" means no refusal
+	}{
+		"bundle flag alone":                        {bundleFlag: "flag.bundle.yaml"},
+		"bundle flag with a non-empty variable":    {bundleFlag: "flag.bundle.yaml", env: &named},
+		"no-bundle alone":                          {noBundleFlag: true},
+		"empty variable alone":                     {env: &empty},
+		"no-bundle with the empty variable":        {noBundleFlag: true, env: &empty},
+		"bundle flag with no-bundle":               {bundleFlag: "flag.bundle.yaml", noBundleFlag: true, want: noBundleConflict},
+		"bundle flag with the empty variable":      {bundleFlag: "flag.bundle.yaml", env: &empty, want: emptyEnvConflict},
+		"bundle flag with both opt-outs":           {bundleFlag: "flag.bundle.yaml", noBundleFlag: true, env: &empty, want: noBundleConflict},
+		"bundle flag, no-bundle, a named variable": {bundleFlag: "flag.bundle.yaml", noBundleFlag: true, env: &named, want: noBundleConflict},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			isolateBundleLookup(t)
+			bundlePath, noBundle = tc.bundleFlag, tc.noBundleFlag
+			if tc.env != nil {
+				t.Setenv("CFGMS_ADMIN_BUNDLE", *tc.env)
+			}
+
+			err := refuseBundleOptOutConflict()
+			if tc.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tc.want)
+		})
+	}
+}
+
+// A stored session is usable here, and --bundle bypasses it: the conflict must not end
+// in the no-credential error, whose text tells the operator to provide --bundle.
+func TestRequireSessionOrBundleClient_BundleOptOutConflictNamesBoth(t *testing.T) {
+	storedSessionWithIsolatedBundles(t)
+	bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+	t.Setenv("CFGMS_ADMIN_BUNDLE", "")
+
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.False(t, errors.Is(err, errNoCredential))
+	assert.Contains(t, err.Error(), "--bundle")
+	assert.Contains(t, err.Error(), "CFGMS_ADMIN_BUNDLE")
+	assert.Contains(t, err.Error(), "cannot be combined")
+}
+
+// The client resolvers that do not go through requireSessionOrBundleClient have their
+// own "no client" outcome (tenant and billing build a client with no credential). The
+// conflict must reach the operator from each of them as an error, with a usable stored
+// session present and a bundle at the default path.
+func TestBundleOptOutConflict_RefusedByEveryClientResolver(t *testing.T) {
+	resolvers := map[string]func() (*APIClient, error){
+		"tenant":                 getTenantAPIClient,
+		"billing":                getBillingAPIClient,
+		"account":                getAccountClient,
+		"credential containment": getCredentialContainmentAPIClient,
+		"webauthn":               getWebAuthnClient,
+	}
+	optOuts := map[string]func(t *testing.T){
+		"--no-bundle":        func(*testing.T) { noBundle = true },
+		"CFGMS_ADMIN_BUNDLE": func(t *testing.T) { t.Setenv("CFGMS_ADMIN_BUNDLE", "") },
+	}
+	for resolverName, resolve := range resolvers {
+		for optOutName, setOptOut := range optOuts {
+			t.Run(resolverName+" with "+optOutName, func(t *testing.T) {
+				_, userConfigBundle := storedSessionWithIsolatedBundles(t)
+				generateTestBundleFile(t, userConfigBundle, "https://default-bundle.local:9443")
+				t.Setenv("CFGMS_API_URL", "https://explicit-url.local:9443")
+				bundlePath = filepath.Join(t.TempDir(), "missing.bundle.yaml")
+				setOptOut(t)
+
+				client, err := resolve()
+				require.Error(t, err)
+				assert.Nil(t, client)
+				assert.Contains(t, err.Error(), "--bundle cannot be combined with")
+				assert.Contains(t, err.Error(), optOutName)
+			})
+		}
+	}
 }
 
 func TestFindBundlePath_DefaultPathsUnchanged(t *testing.T) {

@@ -42,8 +42,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&output, "output", "o", "text", "output format (text, json, html, unified, side-by-side, markdown)")
 
 	// Admin bundle flags for mTLS authentication
-	rootCmd.PersistentFlags().StringVar(&bundlePath, "bundle", "", "Path to admin bundle file for mTLS auth; used instead of a stored session, and an error when the file is missing. A non-empty CFGMS_ADMIN_BUNDLE names the bundle the same way (--bundle wins over it); CFGMS_ADMIN_BUNDLE=\"\" opts out of bundles, this flag included; a command without it then uses the stored session")
-	rootCmd.PersistentFlags().BoolVar(&noBundle, "no-bundle", false, "Skip admin bundle auto-discovery and the active session (most commands will then fail — no fallback credential exists)")
+	rootCmd.PersistentFlags().StringVar(&bundlePath, "bundle", "", "Path to admin bundle file for mTLS auth; used instead of a stored session, and an error when the file is missing. A non-empty CFGMS_ADMIN_BUNDLE names the bundle the same way (--bundle wins over it). Cannot be combined with --no-bundle or with an empty CFGMS_ADMIN_BUNDLE (CFGMS_ADMIN_BUNDLE=\"\" opts out of bundles; a command without --bundle then uses the stored session): the bundle lookup refuses the combination with an error that names both")
+	rootCmd.PersistentFlags().BoolVar(&noBundle, "no-bundle", false, "Skip admin bundle auto-discovery and the active session (most commands will then fail — no fallback credential exists). Cannot be combined with --bundle: the bundle lookup refuses the combination with an error that names both")
 
 	// Add subcommands
 	rootCmd.AddCommand(diffCmd)
