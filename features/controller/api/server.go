@@ -2447,8 +2447,9 @@ func (s *Server) SetBatchJobStore(store business.BatchJobStore) {
 }
 
 // SetBatchJobExecutor wires the rolling-batch executor used to run batch jobs
-// asynchronously (Issue #2296). When nil (default), job creation still persists
-// the record but does not start execution. Call after New() but before Start().
+// asynchronously (Issue #2296). When nil (default), POST /api/v1/jobs answers
+// 503 and stores nothing, while GET /api/v1/jobs and GET /api/v1/jobs/{id} still
+// read the store. Call after New() but before Start().
 func (s *Server) SetBatchJobExecutor(exec jobExecutor) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

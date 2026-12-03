@@ -5,6 +5,7 @@ package server
 import (
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
+	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 )
@@ -21,7 +22,13 @@ import (
 // store nor the executor is set and the batch job endpoints keep answering 503
 // SERVICE_UNAVAILABLE — there is no in-memory fallback. A nil interface is
 // checked before SetBatchJobStore so the server is never handed a typed nil.
-func wireBatchJobStore(httpServer *api.Server, storageManager *interfaces.StorageManager, fleetQuery batchjob.FleetQuery, publisher batchjob.CommandPublisher, logger logging.Logger) {
+//
+// publisher is the concrete *commands.Publisher so a controller built without
+// one (no transport configuration or no certificate manager) is detected as a
+// true nil pointer. Then the store is still set, so GET /api/v1/jobs and
+// GET /api/v1/jobs/{id} read it, but no executor is built: POST /api/v1/jobs
+// answers 503 SERVICE_UNAVAILABLE and stores nothing.
+func wireBatchJobStore(httpServer *api.Server, storageManager *interfaces.StorageManager, fleetQuery batchjob.FleetQuery, publisher *commands.Publisher, logger logging.Logger) {
 	if httpServer == nil || storageManager == nil {
 		return
 	}
@@ -32,6 +39,11 @@ func wireBatchJobStore(httpServer *api.Server, storageManager *interfaces.Storag
 		return
 	}
 	httpServer.SetBatchJobStore(store)
+	if publisher == nil {
+		logger.Warn("no command publisher; batch job execution is disabled and POST /api/v1/jobs answers 503",
+			"provider", logging.SanitizeLogValue(storageManager.GetProviderName()))
+		return
+	}
 	httpServer.SetBatchJobExecutor(batchjob.NewRollingBatchExecutor(
 		store,
 		fleetQuery,

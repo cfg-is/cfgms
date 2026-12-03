@@ -90,6 +90,14 @@ func getJobWithTenant(server *Server, jobID, tenantID string) *httptest.Response
 	return getJobAs(server, p, jobID)
 }
 
+// setRealJobExecutor gives server a real RollingBatchExecutor over store, whose
+// publisher reports every command completed, so handleCreateJob accepts jobs.
+// The executor runs in the background after the 202: a test must not assert on
+// fields it mutates (status, steps, UpdatedAt) without waiting for them.
+func setRealJobExecutor(server *Server, store business.BatchJobStore) {
+	server.batchJobExecutor = batchjob.NewRollingBatchExecutor(store, &wholeFleetQuery{}, &recordingJobPublisher{}, nil, logging.NewNoopLogger())
+}
+
 // ── handleCreateJob: service-unavailable guard ────────────────────────────────
 
 func TestHandleCreateJob_NilStore_Returns503(t *testing.T) {
@@ -101,6 +109,27 @@ func TestHandleCreateJob_NilStore_Returns503(t *testing.T) {
 	var resp ErrorResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+}
+
+// TestHandleCreateJob_NoExecutor_Returns503AndStoresNothing: a server with a
+// batch job store but no executor (the controller has no command publisher)
+// refuses a valid job with 503 SERVICE_UNAVAILABLE and stores nothing.
+func TestHandleCreateJob_NoExecutor_Returns503AndStoresNothing(t *testing.T) {
+	server := setupTestServer(t)
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	// batchJobExecutor is nil by default.
+
+	rec := postCreateJobAs(server, adminPrincipal(), `{"selector":"all","batch_size":3}`)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "body: %s", rec.Body.String())
+
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+
+	jobs, err := store.ListBatchJobs(context.Background(), "", 100, 0)
+	require.NoError(t, err)
+	assert.Empty(t, jobs, "no job may be stored without an executor")
 }
 
 // ── handleCreateJob: auth guard ───────────────────────────────────────────────
@@ -180,7 +209,7 @@ func TestHandleCreateJob_AllSelector_Returns202AndPersists(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
-	// No executor wired — goroutine skipped; job creation is still testable.
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all","batch_size":3}`)
 	require.Equal(t, http.StatusAccepted, rec.Code, "expected 202 Accepted")
@@ -194,13 +223,15 @@ func TestHandleCreateJob_AllSelector_Returns202AndPersists(t *testing.T) {
 	jobID, ok := dataMap["job_id"].(string)
 	require.True(t, ok, "response must contain a non-empty job_id")
 	assert.NotEmpty(t, jobID)
+	// The response is built from the job as persisted, before the executor starts.
+	assert.Equal(t, string(business.BatchJobStatusPending), dataMap["status"])
 
-	// Verify the persisted record.
+	// Verify the persisted record. Its status is not asserted: the executor
+	// moves it on in the background.
 	job, err := store.GetBatchJob(context.Background(), jobID)
 	require.NoError(t, err, "GetBatchJob must find the persisted record")
 	assert.Equal(t, 3, job.Config.BatchSize, "Config.BatchSize must equal the requested batch_size")
 	assert.Equal(t, "all", job.Selector)
-	assert.Equal(t, string(business.BatchJobStatusPending), string(job.Status))
 }
 
 // TestHandleCreateJob_PreviousConfigRef_Passthrough verifies that previous_config_ref
@@ -209,6 +240,7 @@ func TestHandleCreateJob_PreviousConfigRef_Passthrough(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all","batch_size":1,"previous_config_ref":"v1"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -232,6 +264,7 @@ func TestHandleCreateJob_DefaultBatchSize(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -252,6 +285,7 @@ func TestHandleCreateJob_TenantScoped(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJobWithTenant(server, `{"selector":"all","batch_size":5}`, "tenant-x")
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -294,6 +328,7 @@ func TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	// Real tenant tree: msp-a > {client-1, client-2}.
 	seedTenantTree(t, server)
@@ -893,6 +928,7 @@ func TestHandleListJobs_CrossTenantIsolation(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	// Create a job under tenant-a.
 	recA := postCreateJobAs(server, tenantPrincipal("tenant-a"), `{"selector":"all","batch_size":1}`)
@@ -960,6 +996,7 @@ func TestHandleListJobs_PaginationOffsetLimit(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 	p := tenantPrincipal("tenant-pg")
 
 	// Create 3 jobs.
@@ -1017,6 +1054,7 @@ func TestHandleCreateJob_RecordsInitiatedBy(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	principal := tenantPrincipal("")
 	principal.Assurance = session.AssuranceBasic
@@ -1035,7 +1073,8 @@ func TestHandleCreateJob_RecordsInitiatedBy(t *testing.T) {
 
 func TestHandleCreateJob_AuditsCreationOnlyWhenAccepted(t *testing.T) {
 	server := setupTestServer(t)
-	server.batchJobStore = newTestBatchJobStoreForAPI()
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
 	auditMgr, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "controller")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
@@ -1054,6 +1093,12 @@ func TestHandleCreateJob_AuditsCreationOnlyWhenAccepted(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rejected.Code)
 	assert.Empty(t, query(), "a rejected request must record no event")
 
+	// No executor yet: a valid request is refused, not accepted, so it records no event.
+	refused := postCreateJobAs(server, principal, `{"selector":"all"}`)
+	require.Equal(t, http.StatusServiceUnavailable, refused.Code)
+	assert.Empty(t, query(), "a request refused for want of an executor must record no event")
+
+	setRealJobExecutor(server, store)
 	rec := postCreateJobAs(server, principal, `{"selector":"all"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
 	var apiResp APIResponse
@@ -1086,6 +1131,7 @@ func TestHandleCreateJob_NoActor_Returns401(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 	scope := tenantPrincipal("tenant-a")
 
 	create := func(actor *Principal) *httptest.ResponseRecorder {
