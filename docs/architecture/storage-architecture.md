@@ -458,7 +458,7 @@ renames or narrows it. The contract has four rules:
    - a new foreign key or check constraint is added `NOT VALID` and validated in a later
      statement; a unique or primary key constraint uses `USING INDEX` on an index built
      beforehand with `CONCURRENTLY`;
-   - a table created in the same schema version is exempt (it was empty when the
+   - a table that the current schema version creates is exempt (it was empty when the
      statement ran), declared with a `schema:new-table` marker;
    - start-up DDL on row-level-security tables issues no policy DDL when nothing
      changed.
@@ -501,13 +501,19 @@ refuses the pool.
 |--------|------|---------|
 | Contract (Go) | the statement is an element of the `Statements` field of a `ContractStep` literal | Declares a destructive statement with an integer-literal `UnusedSince`. |
 | Contract (SQL) | `-- schema:contract unused-since=<n>` on the line before the statement in `migrations/*.sql` | Declares a destructive statement, with `1 <= n < SchemaVersion`. |
-| New table | `// schema:new-table <table> since=<n>` (Go) or `-- schema:new-table <table> since=<n>` (SQL) directly above the statement | Exempts a statement on a table created in the same schema version from the lock-hazard rules. |
+| New table | `// schema:new-table <table> since=<n>` (Go) or `-- schema:new-table <table> since=<n>` (SQL) directly above the statement | Exempts a statement on a table that the current schema version creates from the lock-hazard rules. Valid only while `since == SchemaVersion` and `SchemaVersion > 1`. |
 
-A new-table marker is valid only when `testdata/table_versions_baseline.txt` records the
-table at version `n`, `n <= SchemaVersion`, and the statement targets that table. A new
-`CREATE TABLE` adds its own line with the current `SchemaVersion` in the same change;
-existing lines are never edited, so a table recorded at an earlier version can not be
-claimed new later.
+A new-table marker is valid only when `since == SchemaVersion`, `SchemaVersion > 1`,
+`testdata/table_versions_baseline.txt` records the table at version `since`, and the
+statement targets that table. A new `CREATE TABLE` adds its own line with the current
+`SchemaVersion` in the same change; existing lines are never edited, so a table recorded
+at an earlier version can not be marked. A table recorded at version 1 can never carry
+the marker. While `SchemaVersion` is 1 no marker is valid: a new table can carry one
+only when the change that adds it records it at a `SchemaVersion` above 1.
+
+A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
+`SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
+is not a way around that, because it may only shrink.
 
 ### Grandfathering
 
