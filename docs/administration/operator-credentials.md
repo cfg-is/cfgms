@@ -823,6 +823,15 @@ removed once the new one is confirmed bound; a failure earlier in that sequence
 (before the new certificate is bound) leaves the old, still-valid certificate as the
 working credential rather than none.
 
+**The bundle path must be the bundle file itself.** The renewed bundle is written by
+replacing the file at the bundle path, and a path that is a symbolic link (on Windows
+also another reparse point, such as a directory junction) is not written to. When a
+renewal would be attempted and the bundle path is such an entry, `cfg credential renew`
+stops before it contacts the controller: nothing is sent, the current certificate stays
+valid, and the entry and the file it points to are unchanged. Put the bundle file
+itself at that path, or name a regular bundle file with `--bundle` or
+`CFGMS_ADMIN_BUNDLE`.
+
 **The renewal window.** The controller refuses renewal outside a 30-day window
 before expiry, for an already-expired certificate, and for a revoked serial — a
 certificate with most of its life left has no reason to renew early. `--unattended`

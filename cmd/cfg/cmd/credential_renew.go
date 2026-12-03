@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/cfgis/cfgms/pkg/cert/bundle"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 var (
@@ -141,6 +143,70 @@ func certificateWithinRenewalWindow(notAfter time.Time) bool {
 	return time.Now().Add(credentialRenewalWindow).After(notAfter)
 }
 
+// checkRenewalBundleTarget refuses a bundle path that the renewed bundle could not
+// be written to (a symbolic link or reparse point, see bundle.CheckTarget). It must
+// run before the renewal request is sent: the controller revokes the old
+// certificate when it answers, and the new private key exists only in memory until
+// bundle.Write saves it, so a bundle that cannot be saved afterwards leaves the
+// admin without a credential.
+//
+// The path comes from a flag or the environment and may hold control characters,
+// so the message carries it sanitized, as statNamedBundle does.
+func checkRenewalBundleTarget(path string) error {
+	err := bundle.CheckTarget(path)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, bundle.ErrSymlinkTarget) {
+		return fmt.Errorf("credential not renewed: %w: %s; put the bundle file itself at that path, "+
+			"or name a regular bundle file with --bundle or CFGMS_ADMIN_BUNDLE",
+			bundle.ErrSymlinkTarget, logging.SanitizeLogValue(path))
+	}
+	return fmt.Errorf("credential not renewed: %w", err)
+}
+
+// newRenewalCSR generates the renewal keypair and returns it with a PEM-encoded
+// certificate signing request for commonName.
+func newRenewalCSR(commonName string) (*ecdsa.PrivateKey, []byte, error) {
+	// A fresh keypair every renewal — reusing the current certificate's key is
+	// refused by the controller (Issue #3724).
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate renewal keypair: %w", err)
+	}
+	csrTemplate := &x509.CertificateRequest{Subject: pkix.Name{CommonName: commonName}}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, csrTemplate, priv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to build certificate signing request: %w", err)
+	}
+	return priv, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}), nil
+}
+
+// newRenewedBundle builds the renewed bundle from the renewal keypair, the
+// controller's renewal response and the current bundle b, preserving everything
+// in b except the fields renewal actually changed.
+func newRenewedBundle(priv *ecdsa.PrivateKey, data renewCredentialResponseBody, b *bundle.Bundle) (*bundle.Bundle, error) {
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal renewed private key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	if _, err := parseBundleCertificate(data.CertificatePEM); err != nil {
+		return nil, fmt.Errorf("failed to parse renewed certificate: %w", err)
+	}
+
+	return &bundle.Bundle{
+		CertPEM:         data.CertificatePEM,
+		KeyPEM:          string(keyPEM),
+		CAPEM:           data.CACertificatePEM,
+		ControllerURL:   b.ControllerURL,
+		AuditSubject:    b.AuditSubject,
+		CertSerial:      data.SerialNumber,
+		CertFingerprint: certificateFingerprint(data.CertificatePEM),
+	}, nil
+}
+
 func runCredentialRenew(cmd *cobra.Command, _ []string) error {
 	bundleFilePath, err := resolveRenewalBundlePath()
 	if err != nil {
@@ -163,23 +229,19 @@ func runCredentialRenew(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
+	if err := checkRenewalBundleTarget(bundleFilePath); err != nil {
+		return err
+	}
+
 	client, err := newClientFromBundle(bundleFilePath, credentialRenewAPIURL, credentialRenewTLSInsecure, credentialRenewServerName)
 	if err != nil {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	// A fresh keypair every renewal — reusing the current certificate's key is
-	// refused by the controller (Issue #3724).
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, csrPEM, err := newRenewalCSR(currentCert.Subject.CommonName)
 	if err != nil {
-		return fmt.Errorf("failed to generate renewal keypair: %w", err)
+		return err
 	}
-	csrTemplate := &x509.CertificateRequest{Subject: pkix.Name{CommonName: currentCert.Subject.CommonName}}
-	csrDER, err := x509.CreateCertificateRequest(rand.Reader, csrTemplate, priv)
-	if err != nil {
-		return fmt.Errorf("failed to build certificate signing request: %w", err)
-	}
-	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 
 	reqBody, err := json.Marshal(renewCredentialRequestBody{CSRPEM: string(csrPEM)})
 	if err != nil {
@@ -204,30 +266,16 @@ func runCredentialRenew(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	renewed, err := newRenewedBundle(priv, envelope.Data, b)
 	if err != nil {
-		return fmt.Errorf("failed to marshal renewed private key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-
-	if _, err := parseBundleCertificate(envelope.Data.CertificatePEM); err != nil {
-		return fmt.Errorf("failed to parse renewed certificate: %w", err)
+		return err
 	}
 
 	// Write the renewed bundle to the exact file it was read from, preserving
-	// everything except the fields renewal actually changed. bundle.Write is
-	// atomic (write-temp-then-rename), so a crash mid-write never leaves a
-	// half-written bundle — the old file remains intact until the new one is
-	// fully staged.
-	renewed := &bundle.Bundle{
-		CertPEM:         envelope.Data.CertificatePEM,
-		KeyPEM:          string(keyPEM),
-		CAPEM:           envelope.Data.CACertificatePEM,
-		ControllerURL:   b.ControllerURL,
-		AuditSubject:    b.AuditSubject,
-		CertSerial:      envelope.Data.SerialNumber,
-		CertFingerprint: certificateFingerprint(envelope.Data.CertificatePEM),
-	}
+	// everything except the fields renewal actually changed (newRenewedBundle).
+	// bundle.Write is atomic (write-temp-then-rename), so a crash mid-write never
+	// leaves a half-written bundle — the old file remains intact until the new one
+	// is fully staged.
 	if err := bundle.Write(bundleFilePath, renewed); err != nil {
 		return fmt.Errorf("failed to write renewed bundle: %w", err)
 	}
