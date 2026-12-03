@@ -46,6 +46,12 @@ type createJobResponse struct {
 // Accepts a fleet selector and batch size, resolves the selector to a steward
 // set, persists an initial BatchJob record, starts the rolling-batch executor
 // asynchronously, and returns 202 Accepted with the job ID and target count.
+//
+// It answers 503 SERVICE_UNAVAILABLE when no batch job store is set, and also
+// when no executor is set (the controller has no command publisher). The
+// no-executor check runs after authentication, body, selector and tenant
+// checks and before the job is built, so a refused request stores no job and
+// emits no batch_job.created audit event.
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	if s.batchJobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Batch job service not available", "SERVICE_UNAVAILABLE")
@@ -85,6 +91,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 
 	targetIDs, ok := s.resolveJobTargets(w, r, req.Selector, safeSelector, tenantID)
 	if !ok {
+		return
+	}
+
+	if s.batchJobExecutor == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Batch job service not available", "SERVICE_UNAVAILABLE")
 		return
 	}
 

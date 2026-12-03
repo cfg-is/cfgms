@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -168,6 +169,36 @@ func TestWireBatchJobStore_ProviderWithoutCreatorLeavesEndpointAt503(t *testing.
 		assert.Equal(t, http.StatusServiceUnavailable, code, "%s %s: %s", req.method, req.path, body)
 		assert.Contains(t, body, "SERVICE_UNAVAILABLE", "%s %s", req.method, req.path)
 	}
+}
+
+// TestWireBatchJobStore_NoPublisherRefusesPostWith503: a server built without
+// transport configuration has no command publisher. The batch job store is still
+// wired, but no executor is, so POST /api/v1/jobs answers 503
+// SERVICE_UNAVAILABLE and stores nothing, while the GET endpoints read the store.
+// The POST resolves to a registered steward, so a job that was accepted would be
+// dispatched through the absent publisher.
+func TestWireBatchJobStore_NoPublisherRefusesPostWith503(t *testing.T) {
+	key := seedJobsAPIKey(t)
+	srv := upgradeWiringServer(t, servernewCharConfig(t))
+
+	require.Nil(t, srv.commandPublisher, "a server built without transport configuration has no command publisher")
+	require.NotNil(t, srv.storageManager.GetBatchJobStore(), "the SQLite provider implements BatchJobStoreCreator")
+	require.NoError(t, srv.controllerService.RegisterSteward("steward-no-publisher", upgradeWiringTenant, "127.0.0.1:0", "online"))
+
+	code, body := callUpgradeAPI(t, srv, key, http.MethodPost, "/api/v1/jobs", batchJobCreateBody)
+	require.Equal(t, http.StatusServiceUnavailable, code, "a job must not be accepted without a command publisher: %s", body)
+	assert.Contains(t, body, "SERVICE_UNAVAILABLE")
+
+	code, body = callUpgradeAPI(t, srv, key, http.MethodGet, "/api/v1/jobs?limit=500", "")
+	require.Equal(t, http.StatusOK, code, "the list still reads the store: %s", body)
+	var list struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &list), body)
+	assert.Empty(t, list.Data, "the refused POST must store no job: %s", body)
+
+	code, body = callUpgradeAPI(t, srv, key, http.MethodGet, "/api/v1/jobs/no-such-job", "")
+	assert.Equal(t, http.StatusNotFound, code, "a wired store answers not-found, not 503: %s", body)
 }
 
 func TestWireBatchJobStore_NilArgumentsAreNoops(t *testing.T) {

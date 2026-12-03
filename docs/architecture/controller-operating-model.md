@@ -1888,6 +1888,8 @@ The executor runs asynchronously — the HTTP response returns immediately with 
 
 Jobs survive a controller restart. The controller keeps no batch job in memory only: when the storage provider supplies no batch job store, `POST /api/v1/jobs`, `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer `503 SERVICE_UNAVAILABLE`.
 
+When the controller has no command publisher (no transport configuration or no certificate manager), the batch job store is still wired but no executor is built. `POST /api/v1/jobs` answers `503 SERVICE_UNAVAILABLE` without storing a job, and `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` read the store as usual.
+
 ### Orchestration Model
 
 ```
