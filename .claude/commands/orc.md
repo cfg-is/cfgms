@@ -77,7 +77,9 @@ and `Workflow` (the epic audit).
    item to `In Progress` as its last gate, before the owner starts. If that
    write fails, the run defers (`board_write_failed`) and starts no owner.
    The run sets the item to `Blocked` when it ends in `FAILED`, except after
-   `lease_lost`. A `Blocked` write that fails is only logged. This command
+   `lease_lost`. The next cycle starts one automatic run for a `Blocked`
+   item (step 6, reason `retry`); a second `FAILED` goes to a person.
+   A `Blocked` write that fails is only logged. This command
    writes the item in two cases only, both after the epic audit: `Done` and
    `Blocked`. Never set `Fix` on an epic.
 6. **Never decompose an epic.** There are no stories. Never run
@@ -190,9 +192,15 @@ Then read the gates:
 
 - **`dispatch_blocked == true`** (`develop` does not build, or the
   architecture check fails; `failing_checks` names the checks): the
-  preflight holds every owner start (`develop_broken`). Put the failing
-  checks under `Needs a person`. Do not invent a fix. The other steps still
-  run.
+  preflight holds every owner start except one: the fix issue for the
+  broken `develop`, an issue whose title starts with `[broken-develop]`.
+  Read `./.claude/tooling/scripts/po-act.sh state '.develop_broken_fix'`.
+  `reason: one_fix`: step 6 starts that issue (its entry has
+  `develop_fix: true`). `no_fix`: put the failing checks under
+  `Needs a person`, with "no `[broken-develop]` fix issue".
+  `several_fixes` or `marker_unclear`: no owner starts; put `fixes` and
+  `unclear` under `Needs a person`, so a person leaves exactly one issue
+  with the prefix. Do not invent a fix. The other steps still run.
 - **`degraded_reasons` is not empty**: the preflight could not read a part
   of the state. Copy every reason into `Gates`. A list can then be empty
   because it was not read, not because there is no work. When the preflight
@@ -480,10 +488,21 @@ names Windows or macOS gets no owner: an owner container is Linux.
 person acts. This is a known gap. An older issue at `Ready` with such an
 environment shows in no list here.
 
+`kind` can also be `draft`: a private draft (ADR-015 `--defer`) at `Ready`
+whose body has `<!-- owner-flow -->`. Its `number` is null; use its
+`item_id`.
+
 - `action: start` → run
   `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
   with the entry's `number` and `item_id`. The entry's `command` field has
   no path; do not run it as written.
+  When `reason` is `retry`, add `--auto-retry` as the last argument:
+  `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id> --auto-retry`.
+  This is the one automatic run after a failed run.
+- `action: start` with `kind: draft` → run
+  `./.claude/tooling/scripts/po-act.sh dispatch --draft <item_id>`. This
+  makes the draft a locked public issue at the start, then starts its owner
+  as `dispatch --epic`.
   **Exception:** do not start an epic whose `number` is also in
   `.epics_audit_due` (read it with the filter of step 7). List it under
   `Needs a person`: "the item is at Ready, but the last run ended in REPORT
@@ -519,6 +538,19 @@ environment shows in no list here.
     only when the previous cycle's summary showed the same entry with the
     same `dependency_detail`.
   - `develop_broken`, `degraded` — the gates of step 1.
+  - `retry_exhausted` — the item is at `Blocked`. The run and its one
+    automatic run both ended in `FAILED` (`failed_runs`). `Needs a person`.
+  - `develop_broken_fix_unclear` — `develop` is broken and the fix issue is
+    not clear (`develop_fix_detail`). `Needs a person`.
+  - `private_security_draft` — the draft has
+    `<!-- private-security-draft -->`. The owner flow never publishes it.
+    `Needs a person`: the founder releases it (techlead) or builds it in an
+    interactive session.
+  - `draft_has_parent_epic` — the draft has the owner-flow marker and names
+    a parent epic. `Needs a person`: remove one of the two.
+  - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
+    issue is copied by `adr-publish.sh`, never built by an owner. No action;
+    it shows only so that nobody waits for an owner on it.
 
 Any entry, held or started, can have `file_overlap_with`: issues that its
 `## Dependencies` mark `file-conflict`. A `file-conflict` dependency never
@@ -560,6 +592,17 @@ stays `Ready`, and the next cycle tries again.
 | `LAUNCH_FAILED:epic-<N>:…` | not 0 | The run ended before the owner started. `Needs a person`, with the line. |
 | `FSM_INTERRUPTED:epic-<N>:<run> (…)` | 75 | Step 4 resumes it in the next cycle. |
 
+| Output of `dispatch --draft` | Exit | Meaning |
+|---|---|---|
+| `MATERIALIZED_AT_START:<item>:#<N>` then the lines of `dispatch --epic` for `<N>` | as `dispatch --epic` | The draft is now issue `#N`; read the rest as for `dispatch --epic`. |
+| `DRAFT_ALREADY_MATERIALIZED:<item>:#<N>` then the lines of `dispatch --epic` | as `dispatch --epic` | An earlier start converted the item; no second issue. |
+| `DISPATCH_DEFERRED:draft-<item>:resources (…)` | 0 | The host has too few free places. Nothing was converted. The next cycle tries again. |
+| `DISPATCH_SKIPPED:draft-<item>:…` (`lease_held`, `lease_error`, `run_in_flight`, `run_resumable`) | 0 | As for `dispatch --epic`. Nothing was converted. |
+| `DISPATCH_REFUSED:draft-<item>:dependency_open …`, `:dependency_unknown …`, `:dependency_cycle …` | 3 | The draft waits for a dependency. Nothing was converted. The next cycle tries again. |
+| `DISPATCH_REFUSED:draft-<item>:story_work_in_flight (…)` or `:draft_changed` | 3 | Nothing was converted. The next cycle tries again. |
+| `DISPATCH_REFUSED:draft-<item>:<other>` (`not_ready`, `not_owner_flow`, `private_security_draft`, `draft_has_parent_epic`, `requires_env_<env>`, `item_unreadable`, `story_lease_unknown`, `no_canon_or_memory_dir`, `image_stale`, …) | 3 | Do not start. `Needs a person`, with the line. Nothing was converted. |
+| `DISPATCH_REFUSED:draft-<item>:materialize_failed` | 1 | The conversion failed. `Needs a person`, with the line. If the line names an issue number, that issue exists without its labels: add `internal` and `story`. |
+
 A run that waits for a pull request has no time limit. That is normal.
 
 **Runs and epics that nobody works on:**
@@ -569,14 +612,32 @@ A run that waits for a pull request has no time limit. That is normal.
 ```
 
 Each entry is `{number, run_id, run_status, run_state, why}`: a run that is
-hung or abandoned, a run that ended in `FAILED`, a run that was refused and
+hung or abandoned, a run that ended in `FAILED` after its automatic run, or
+whose item is not at `Blocked`, a run that was refused and
 will not be tried again, three deferrals in sequence for the same reason,
 or an epic at `In Progress` with no run. Take no action. List each one under `Needs a person` with its
 `why`.
 
+**Items held as ADR publish issues:**
+
+```bash
+./.claude/tooling/scripts/po-act.sh state '[.adr_publish_held[]?]'
+```
+
+Each entry is `{number, item_id, title, status, reason}`: an item that no
+owner start, story dispatch or Draft drain takes. `adr_publish_issue`: the
+body has a line that starts with an `<!-- adr-publish` marker; a person
+publishes it with `adr-publish.sh <number>`, or removes the marker if the
+item is not an ADR issue. `adr_publish_unknown`: the preflight could not read
+a Draft body, so the Draft drain did not get it. Take no action. List each
+one under `Needs a person` with its number (or `item_id` for a private
+draft), `status` and `reason`.
+
 A run that ended in `FAILED` tries to set its epic to `Blocked` (not after
-`lease_lost`). When the item is at `Blocked`, the open slice PRs of that epic
-are not reviewed and not enqueued. A person ends that state: set the
+`lease_lost`). This command then starts one automatic run (reason `retry`).
+When the item is at `Blocked`, the open slice PRs of that epic are not
+reviewed and not enqueued. After the second failure, a person ends that
+state: set the
 item to `Ready` for a new owner run (or `/orc start <N>`), or merge or close
 the slice PRs by hand.
 
@@ -859,20 +920,28 @@ a new run for an epic at `Blocked`.
    run `po-act.sh cycle-end` and stop.
 2. Run
    `./.claude/tooling/scripts/po-act.sh state '{dispatch_blocked, degraded_reasons, rec: [.owner_start_recommendations[]? | select(.number == <N>)]}'`
+   For a private draft, `/orc start <ITEM_ID>` (a `PVTI_…` id): read
+   `rec: [.owner_start_recommendations[]? | select(.item_id == "<ITEM_ID>")]`,
+   apply the same stop rules, then run
+   `./.claude/tooling/scripts/po-act.sh dispatch --draft <ITEM_ID>` in
+   step 4. `dispatch --draft` refuses an item that is not at `Ready`.
 3. Stop (run `po-act.sh cycle-end` first) and report when:
-   - `dispatch_blocked` is true (`dispatch --epic` has no gate of its own
-     for a broken `develop`);
+   - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
+     (`dispatch --epic` has no gate of its own for a broken `develop`);
+   - `rec[0].reason` is `adr_publish_issue`: an ADR issue is copied by
+     `adr-publish.sh`, never built by an owner;
    - `rec[0].reason` is `degraded` or `develop_broken`, or
      `degraded_reasons` has an entry that starts with
      `FSM run index unreadable`, `run.json unreadable for FSM run` or
      `lease-list unavailable`;
    - `rec` is empty: `<N>` is not an open epic without sub-issues, or an
      owner holds it now.
-4. In all other cases (the reason is `ready`, `not_ready`,
-   `no_project_item`, `owner_limit`, `owner_limit_invalid` or `resources`):
-   the founder's word decides. Run
+4. In all other cases (the reason is `ready`, `retry`, `retry_exhausted`,
+   `not_ready`, `no_project_item`, `owner_limit`, `owner_limit_invalid` or
+   `resources`): the founder's word decides. Run
    `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <item_id>`
    with the `item_id` of `rec[0]`; leave `--item-id` out when it is null.
+   For `retry`, add `--auto-retry`.
 5. Run `./.claude/tooling/scripts/po-act.sh cycle-end`.
 6. Report the output line (table in step 6).
 
@@ -958,9 +1027,13 @@ be public, and keeps every other item private.
   model, a private draft (`--defer`) meant "this body may not be public",
   and it still does (ADR-015): the security-review session, or an
   interactive session on the founder's direction, files one; `techlead`
-  never does. No owner builds an issueless draft today: it is built when the
-  founder releases it or in an interactive session. This is a known gap,
-  tracked as a tooling issue.
+  never does. One kind is not listed here: a draft at `Ready` whose body has
+  `<!-- owner-flow -->` goes to an owner in step 6 (`dispatch --draft`),
+  which makes it a public issue at the start. The marker goes in when the
+  draft is filed (`create-story --defer`), by a session that files it on the
+  founder's direction; `techlead` never adds it, and no helper adds it to an
+  existing draft. The owner flow never publishes a draft with
+  `<!-- private-security-draft -->`.
   List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record

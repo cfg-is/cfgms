@@ -7,6 +7,7 @@
  * (batch jobs) from the list endpoints added in Issue #2987. Opening a run
  * renders RunDetail, which reads GET /api/v1/runs/{run_id} and
  * GET /api/v1/runs/{run_id}/jobs and can cancel the run.
+ * Opening a batch job renders BatchJobPanel, which reads GET /api/v1/jobs/{id}.
  *
  * Security A9.1: run IDs, script refs, job IDs, selectors, and status strings
  * are untrusted-origin data — rendered as JSX text nodes only, never
@@ -15,9 +16,10 @@
 import { useRef, useState } from 'react'
 import { useRunList, useJobList } from './useScripts.ts'
 import RunDetail from './RunDetail.tsx'
+import BatchJobPanel from './BatchJobPanel.tsx'
 import ErrorCard from '../shell/ErrorCard.tsx'
 
-function statusTone(status: string): string {
+export function statusTone(status: string): string {
   switch (status) {
     case 'completed':
     case 'rolled_back':
@@ -49,6 +51,8 @@ export default function RunsView() {
     error: jobsError,
     retry: retryJobs,
   } = useJobList()
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const jobOpenerRef = useRef<HTMLButtonElement | null>(null)
 
   return (
     <div data-testid="runs-view">
@@ -179,7 +183,19 @@ export default function RunsView() {
             {jobs.map((j) => (
               <tr key={j.id} data-testid="job-row">
                 <td>
-                  <span className="mono2">{j.id}</span>
+                  <button
+                    type="button"
+                    className={selectedJobId === j.id ? 'cfg-btn mono2' : 'cfg-btn-secondary mono2'}
+                    data-testid="job-open-btn"
+                    aria-expanded={selectedJobId === j.id}
+                    aria-controls={selectedJobId === j.id ? 'batch-job-panel' : undefined}
+                    onClick={(event) => {
+                      jobOpenerRef.current = event.currentTarget
+                      setSelectedJobId(j.id)
+                    }}
+                  >
+                    {j.id}
+                  </button>
                 </td>
                 <td>
                   <span className="nm">{j.selector || '—'}</span>
@@ -201,6 +217,17 @@ export default function RunsView() {
             ))}
           </tbody>
         </table>
+      )}
+
+      {selectedJobId !== null && (
+        <BatchJobPanel
+          key={selectedJobId}
+          jobId={selectedJobId}
+          onClose={() => {
+            setSelectedJobId(null)
+            jobOpenerRef.current?.focus()
+          }}
+        />
       )}
     </div>
   )

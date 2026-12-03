@@ -112,6 +112,12 @@ When the founder says "I want…", "we need…", "let's add…":
    flow) for you and the founder. When the founder says its body may be
    public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.
    Pass that flag only on the founder's yes, never on your own judgement.
+   A private draft whose body has `<!-- owner-flow -->` and is at `Ready`
+   goes to an owner (`po-act.sh dispatch --draft`), which makes it a public
+   issue at the start. The marker goes in when the draft is filed, only on
+   the founder's direction; no helper adds it to an existing draft. Never
+   put it in a body that has `<!-- private-security-draft -->`: the owner
+   flow holds such a draft.
    An owner's follow-up can carry a note that the run asked for protected
    paths; techlead then rejects it as a question for the founder. When the
    founder approves those paths, start `techlead` with
@@ -200,22 +206,22 @@ before you file.
    - No other line of the body contains `<!-- adr-publish`.
 3. **File the issue with your own GitHub App token**, so that the author is
    `cfg-reeve`:
-   `./.claude/tooling/scripts/pipeline-helper.sh file-fix "<title>" .pipeline-scratch/<slug>.md`.
+   `./.claude/tooling/scripts/pipeline-helper.sh file-adr "<title>" .pipeline-scratch/<slug>.md`.
    Run it yourself; do not hand an ADR body to `techlead`, which can change
-   the body. `file-fix` is the verb that does this: in your container `gh`
-   uses your App token, the helper makes the issue locked, and it lets the
-   `<!-- adr-publish` lines through. Its body checks refuse: a `<!-- cap: -->`
-   marker, known credential shapes, control characters, a
-   `## Protected Paths` section, a `## Dependencies` section with no `#NNN`
-   or `PVTI_` reference, and a `## Files In Scope` section with no path
-   (the story-body check). If `file-fix` refuses an approved ADR text, do
-   not change the approved text to get past it: take the refusal to the
-   founder, who decides on a text change.
-   **Known gap:** no helper verb is made for ADR issues. `file-fix` files the
-   issue as a fix (labels `internal`, `story`, `bug` and a project board
-   item), so the Draft drain and an owner start can pick it up. Add the
-   `hold` label (step 7 of Job 1) to the issue right after it is filed, and
-   check that it is locked.
+   the body. In your container `gh` uses your App token. `file-adr` checks
+   the block with `adr_publish.py` before it files anything (exactly one
+   block, the path, the heading, the characters, no closing keyword in the
+   ADR title or the issue title), sends the body byte for byte, labels the
+   issue `internal` only (no `story`, no `bug`, no project board item, so
+   no drain or owner start picks it up), locks it, and reads it back with
+   the same checks `adr-publish.sh` runs. It prints
+   `CREATED_ADR_ISSUE:<n>:<url>` and `ADR_CHECKED:#<n>:<path>:<sha256>`.
+   Its body checks also refuse known credential shapes and a body file
+   outside `.pipeline-scratch/`. If `file-adr` refuses an approved ADR text,
+   do not change the approved text to get past it: take the refusal to the
+   founder, who decides on a text change. If it reports an error after the
+   issue exists, tell the founder the issue number; do not file a second
+   issue for the same ADR.
 4. **Only you edit the body.** One body edit by any other account makes the
    issue refused. To change the text, edit the body yourself (with
    `pipeline-helper.sh edit-body`) or file a new issue. A person never edits
