@@ -47,7 +47,6 @@ type hypervProfileInfo struct {
 
 var (
 	hypervProfileURL         string
-	hypervProfileTLSCACert   string
 	hypervProfileTLSInsecure bool
 	hypervProfileServerName  string
 
@@ -145,7 +144,6 @@ func init() {
 	commonFlags := []*cobra.Command{hypervProfileCreateCmd, hypervProfileLsCmd, hypervProfileShowCmd, hypervProfileDeleteCmd}
 	for _, cmd := range commonFlags {
 		cmd.Flags().StringVar(&hypervProfileURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-		cmd.Flags().StringVar(&hypervProfileTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 		cmd.Flags().BoolVar(&hypervProfileTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		cmd.Flags().StringVar(&hypervProfileServerName, "server-name", "", "Override TLS server name for certificate verification")
 		cmd.Flags().StringVar(&hypervProfileTenant, "tenant", "", "Target tenant ID (required for a global admin; ignored for a tenant-scoped caller)")

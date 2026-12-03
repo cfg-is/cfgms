@@ -26,7 +26,6 @@ var moduleRefRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+@[a-zA-Z0-
 
 var (
 	moduleAPIURL      string
-	moduleTLSCACert   string
 	moduleTLSInsecure bool
 	moduleServerName  string
 
@@ -51,7 +50,6 @@ bundle or an active session (cfg connect). The controller URL can be provided vi
 flags or environment variables:
   - CFGMS_API_URL: Controller REST API URL (default: http://localhost:9080)
   - CFGMS_ADMIN_BUNDLE: Path to the admin mTLS bundle
-  - CFGMS_TLS_CA_CERT: Path to CA certificate for TLS verification
   - CFGMS_TLS_INSECURE: Skip TLS verification (development only)
 
 Examples:
@@ -128,7 +126,6 @@ Examples:
 
 func init() {
 	moduleCmd.PersistentFlags().StringVar(&moduleAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	moduleCmd.PersistentFlags().StringVar(&moduleTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	moduleCmd.PersistentFlags().BoolVar(&moduleTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
 	moduleCmd.PersistentFlags().StringVar(&moduleServerName, "server-name", "", "Override TLS server name for certificate verification")
 

@@ -68,7 +68,6 @@ Exit codes:
 
 var (
 	scriptLibURL         string
-	scriptLibTLSCACert   string
 	scriptLibTLSInsecure bool
 	scriptLibServerName  string
 )
@@ -124,7 +123,6 @@ func init() {
 	// Library subcommand flags
 	for _, cmd := range []*cobra.Command{scriptListCmd, scriptShowCmd, scriptSetPrivilegeCmd} {
 		cmd.Flags().StringVar(&scriptLibURL, "url", "", "Controller API URL")
-		cmd.Flags().StringVar(&scriptLibTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 		cmd.Flags().BoolVar(&scriptLibTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		cmd.Flags().StringVar(&scriptLibServerName, "server-name", "", "Override TLS server name for certificate verification")
 	}

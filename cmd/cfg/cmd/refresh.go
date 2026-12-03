@@ -15,7 +15,6 @@ import (
 
 var (
 	refreshAPIURL      string
-	refreshTLSCACert   string
 	refreshTLSInsecure bool
 	refreshServerName  string
 	refreshTenantID    string
@@ -43,7 +42,6 @@ bundle or an active session (cfg connect). The controller URL can be provided vi
 flags or environment variables:
   - CFGMS_API_URL: Controller REST API URL (default: http://localhost:9080)
   - CFGMS_ADMIN_BUNDLE: Path to the admin mTLS bundle
-  - CFGMS_TLS_CA_CERT: Path to CA certificate for TLS verification
   - CFGMS_TLS_INSECURE: Skip TLS verification (development only)
 
 Examples:
@@ -149,7 +147,6 @@ Examples:
 func init() {
 	// Persistent flags available on all refresh subcommands.
 	refreshCmd.PersistentFlags().StringVar(&refreshAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	refreshCmd.PersistentFlags().StringVar(&refreshTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	refreshCmd.PersistentFlags().BoolVar(&refreshTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	refreshCmd.PersistentFlags().StringVar(&refreshServerName, "server-name", "", "Override TLS server name for certificate verification")
 

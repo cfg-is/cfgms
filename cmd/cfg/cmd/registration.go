@@ -18,7 +18,6 @@ import (
 
 var (
 	registrationAPIURL           string
-	registrationTLSCACert        string
 	registrationTLSInsecure      bool
 	registrationServerName       string
 	registrationJSONOutput       bool
@@ -42,7 +41,6 @@ bundle or an active session (cfg connect). The controller URL can be provided vi
 flags or environment variables:
   - CFGMS_API_URL: Controller REST API URL (default: http://localhost:9080)
   - CFGMS_ADMIN_BUNDLE: Path to the admin mTLS bundle
-  - CFGMS_TLS_CA_CERT: Path to CA certificate for TLS verification
   - CFGMS_TLS_INSECURE: Skip TLS verification (development only)
 
 Examples:
@@ -166,7 +164,6 @@ Examples:
 
 func init() {
 	registrationCmd.PersistentFlags().StringVar(&registrationAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	registrationCmd.PersistentFlags().StringVar(&registrationTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	registrationCmd.PersistentFlags().BoolVar(&registrationTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	registrationCmd.PersistentFlags().StringVar(&registrationServerName, "server-name", "", "Override TLS server name for certificate verification")
 

@@ -337,10 +337,7 @@ func runStewardMoveIdentity(_ *cobra.Command, args []string) error {
 
 func init() {
 	for _, c := range []*cobra.Command{stewardClonesListCmd, stewardRotateCredentialsCmd, stewardMoveIdentityCmd} {
-		c.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-		c.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-		c.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-		c.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
+		addStewardConnFlags(stewardTLSInsecureUsage, c)
 	}
 	stewardClonesListCmd.Flags().StringVar(&stewardClonesFormat, "format", "table", "Output format: table or json")
 	stewardMoveIdentityCmd.Flags().StringVar(&stewardMoveIdentTo, "to", "", "Pending registration ID of the queued copy that becomes the steward (required)")

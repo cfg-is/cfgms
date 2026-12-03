@@ -19,7 +19,6 @@ cfg steward move <steward-id> --to-tenant <tenant-path>
 | `--to-tenant` | Destination tenant path (required). Accepts flat IDs (`corp`) or slash-separated hierarchical paths (`msp-a/client-1`). |
 | `--url` | Controller base URL. Falls back to `CFGMS_API_URL`. |
 | `--bundle` | Path to admin mTLS bundle. Falls back to `CFGMS_ADMIN_BUNDLE`. |
-| `--tls-ca-cert` | Path to CA certificate for TLS verification. Falls back to `CFGMS_TLS_CA_CERT`. |
 | `--tls-insecure` | Skip TLS verification (development only). |
 
 **Authentication**
@@ -27,6 +26,12 @@ cfg steward move <steward-id> --to-tenant <tenant-path>
 `cfg steward move` requires AssuranceStrong (admin mTLS cert, ADR-021). The CLI resolves the
 controller session per ADR-014. `cfg` itself never sends an API key — a direct REST caller
 presenting one is rejected with 403 (Machine assurance is insufficient).
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.
 
 **Authorization**
 
@@ -145,7 +150,7 @@ cfg steward move-identity <steward-id> --to <pending-id> [--yes]
 | `--format` | `clones list` | `table` (default; columns STEWARD, DETECTED, LAST SEEN, EXISTING PEER, OTHER PEER, QUEUED COPY, HOSTNAME) or `json`. |
 | `--to` | `move-identity` | Pending registration ID of the queued copy that becomes the steward (required). |
 | `--yes`, `-y` | `rotate-credentials`, `move-identity` | Skip the confirmation prompt. Without it a non-interactive run is refused. |
-| `--url`, `--tls-ca-cert`, `--tls-insecure`, `--server-name` | all | Controller connection, as for the other `cfg steward` verbs. |
+| `--url`, `--tls-insecure`, `--server-name` | all | Controller connection, as for the other `cfg steward` verbs. |
 
 `rotate-credentials` and `move-identity` require AssuranceStrong (permissions
 `steward:rotate-credentials` and `steward:move-identity`); `clones list` needs `steward:read`.

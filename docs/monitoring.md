@@ -40,8 +40,14 @@ configuration. See [canonical config](deployment/controller.cfg) and
 With a suitable current operator credential:
 
 ```bash
-cfg controller metrics --url https://localhost:9090 --tls-ca-cert /path/to/controller-ca.crt
+cfg controller metrics --url https://localhost:9090
 ```
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store. The example above names a URL, so the saved session does not apply to it.
 
 `CFGMS_METRICS_URL` can select the private metrics listener where supported by
 that command. A development credential or a root principal does not bypass the

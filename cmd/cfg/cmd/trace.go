@@ -20,7 +20,6 @@ var (
 	// Trace command flags
 	traceURL         string
 	traceFormat      string
-	traceTLSCACert   string
 	traceTLSInsecure bool
 	traceServerName  string
 )
@@ -50,7 +49,6 @@ Examples:
 func init() {
 	traceCmd.Flags().StringVar(&traceURL, "url", "", "Controller API URL (required)")
 	traceCmd.Flags().StringVar(&traceFormat, "format", "text", "Output format (text, json)")
-	traceCmd.Flags().StringVar(&traceTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	traceCmd.Flags().BoolVar(&traceTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	traceCmd.Flags().StringVar(&traceServerName, "server-name", "", "Override TLS server name for certificate verification")
 

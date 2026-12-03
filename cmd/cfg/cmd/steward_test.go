@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -130,9 +131,60 @@ func TestStewardList_EmptyList(t *testing.T) {
 	assert.Contains(t, output, "No stewards registered")
 }
 
+// TestAddStewardConnFlags asserts the helper registers --url, --tls-insecure and
+// --server-name on every command it is given, bound to the shared steward variables.
+func TestAddStewardConnFlags(t *testing.T) {
+	origURL, origInsecure, origServerName := stewardURL, stewardTLSInsecure, stewardServerName
+	t.Cleanup(func() {
+		stewardURL, stewardTLSInsecure, stewardServerName = origURL, origInsecure, origServerName
+	})
+
+	first, second := &cobra.Command{Use: "first"}, &cobra.Command{Use: "second"}
+	addStewardConnFlags("usage text", first, second)
+
+	for _, c := range []*cobra.Command{first, second} {
+		stewardURL, stewardTLSInsecure, stewardServerName = "", false, ""
+		url := "https://" + c.Name() + ".example.com"
+		require.NoError(t, c.Flags().Parse([]string{"--url", url, "--tls-insecure", "--server-name", c.Name()}))
+		assert.Equal(t, url, stewardURL)
+		assert.True(t, stewardTLSInsecure)
+		assert.Equal(t, c.Name(), stewardServerName)
+		assert.Equal(t, "usage text", c.Flags().Lookup("tls-insecure").Usage)
+	}
+}
+
+// TestStewardVerbs_ConnectionFlags asserts the verbs registered in steward.go carry
+// the three connection flags, each with the --tls-insecure help text of its group.
+func TestStewardVerbs_ConnectionFlags(t *testing.T) {
+	groups := map[string][]*cobra.Command{
+		"Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)": {
+			stewardListCmd, stewardStatusCmd, stewardDNACmd, stewardModulesCmd,
+		},
+		stewardTLSInsecureUsage: {
+			stewardRunScriptCmd, stewardRunCommandCmd, stewardExecCmd, stewardRunStatusCmd, stewardRunResultCmd,
+			stewardRunCancelCmd, stewardLogsCmd, stewardMoveCmd, stewardDecommissionCmd,
+		},
+	}
+	for insecureUsage, cmds := range groups {
+		for _, c := range cmds {
+			t.Run(c.Name(), func(t *testing.T) {
+				url := c.Flags().Lookup("url")
+				require.NotNil(t, url, "--url must be registered")
+				assert.Equal(t, "Controller API URL", url.Usage)
+				insecure := c.Flags().Lookup("tls-insecure")
+				require.NotNil(t, insecure, "--tls-insecure must be registered")
+				assert.Equal(t, insecureUsage, insecure.Usage)
+				assert.Equal(t, "false", insecure.DefValue)
+				serverName := c.Flags().Lookup("server-name")
+				require.NotNil(t, serverName, "--server-name must be registered")
+				assert.Equal(t, "Override TLS server name for certificate verification", serverName.Usage)
+			})
+		}
+	}
+}
+
 func TestStewardList_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, stewardListCmd.Flags().Lookup("url"), "--url flag must be registered")
-	assert.NotNil(t, stewardListCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered")
 	assert.NotNil(t, stewardListCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered")
 }
 
@@ -1025,7 +1077,6 @@ func TestStewardMove_StewardNotFound_Returns404Error(t *testing.T) {
 
 func TestStewardMove_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, stewardMoveCmd.Flags().Lookup("url"), "--url flag must be registered")
-	assert.NotNil(t, stewardMoveCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered")
 	assert.NotNil(t, stewardMoveCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered")
 	assert.NotNil(t, stewardMoveCmd.Flags().Lookup("to-tenant"), "--to-tenant flag must be registered")
 	assert.NotNil(t, stewardMoveCmd.Flags().Lookup("json"), "--json flag must be registered")
@@ -1206,7 +1257,6 @@ func TestStewardDecommission_OtherHTTPError_ReturnsStatusAndBody(t *testing.T) {
 
 func TestStewardDecommission_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, stewardDecommissionCmd.Flags().Lookup("url"), "--url flag must be registered")
-	assert.NotNil(t, stewardDecommissionCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered")
 	assert.NotNil(t, stewardDecommissionCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered")
 	assert.NotNil(t, stewardDecommissionCmd.Flags().Lookup("json"), "--json flag must be registered")
 }

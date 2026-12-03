@@ -26,7 +26,6 @@ var (
 	installerPlatform    string
 	installerArch        string
 	installerAPIURL      string
-	installerTLSCACert   string
 	installerTLSInsecure bool
 	installerServerName  string
 
@@ -147,7 +146,6 @@ func init() {
 	installerUploadCmd.Flags().StringVar(&uploadSignature, "signature", "", "Path to the file holding the base64 publisher signature (required)")
 	installerUploadCmd.Flags().StringVar(&uploadVersion, "version", "", "Steward release version the signature binds, e.g. v0.9.41 (required)")
 	installerUploadCmd.Flags().StringVar(&installerAPIURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	installerUploadCmd.Flags().StringVar(&installerTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	installerUploadCmd.Flags().BoolVar(&installerTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
 	installerUploadCmd.Flags().StringVar(&installerServerName, "server-name", "", "Override TLS server name for certificate verification")
 	_ = installerUploadCmd.MarkFlagRequired("platform")
@@ -169,7 +167,6 @@ func init() {
 	installerPublishCmd.Flags().StringVar(&publishSignature, "signature", "", "Path to the Ed25519 signature file (required)")
 	installerPublishCmd.Flags().BoolVar(&publishForce, "force", false, "Overwrite an existing binary with the same version/platform/arch")
 	installerPublishCmd.Flags().StringVar(&installerAPIURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	installerPublishCmd.Flags().StringVar(&installerTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	installerPublishCmd.Flags().BoolVar(&installerTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
 	installerPublishCmd.Flags().StringVar(&installerServerName, "server-name", "", "Override TLS server name for certificate verification")
 	_ = installerPublishCmd.MarkFlagRequired("kind")
@@ -186,7 +183,6 @@ func init() {
 	installerApproveCmd.Flags().StringVar(&approveBinary, "binary", "", "Path to the binary file reviewed; its SHA-256 is sent (one of --binary or --sha256)")
 	installerApproveCmd.Flags().StringVar(&approveSHA256, "sha256", "", "Hex SHA-256 of the binary reviewed (one of --binary or --sha256)")
 	installerApproveCmd.Flags().StringVar(&installerAPIURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	installerApproveCmd.Flags().StringVar(&installerTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	installerApproveCmd.Flags().BoolVar(&installerTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
 	installerApproveCmd.Flags().StringVar(&installerServerName, "server-name", "", "Override TLS server name for certificate verification")
 	_ = installerApproveCmd.MarkFlagRequired("kind")
