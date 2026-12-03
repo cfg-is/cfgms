@@ -10,7 +10,24 @@
 #   source scripts/cfgms-bundle-load
 #
 # After sourcing, CFGMS_ADMIN_BUNDLE points to a temp file containing the
-# bundle YAML. The temp file is removed automatically when the shell exits.
+# bundle YAML.
+#
+# The temp file this script created is removed when the shell exits. The EXIT
+# trap holds the path of that file, fixed when the trap is registered: it
+# removes that file and no other one, also when the variable is later pointed
+# at another file or unset. To go back to the session that `cfg connect`
+# stored, exit the shell or run `unset CFGMS_ADMIN_BUNDLE`.
+#
+# In bash, an EXIT trap the shell already has is kept: it runs after the temp
+# file is removed and sees the same `$?`. Sourcing this file a second time
+# creates a second temp file; both are removed at exit. Inside a subshell
+# `( ... )` only an EXIT trap this script registered in that same subshell is
+# kept: bash also shows the EXIT trap of the parent shell there, which the
+# subshell does not run.
+#
+# The removal is an EXIT trap of the shell. It does not run when the shell is
+# replaced with `exec` or killed with SIGKILL, and a `trap ... EXIT` set later
+# in the same shell replaces it.
 #
 # Requires:
 #   Linux:  secret-tool (libsecret-tools package)
@@ -47,15 +64,90 @@ if [[ -z "$_cfgms_bundle" ]]; then
     return 1 2>/dev/null || exit 1
 fi
 
-_cfgms_tmpfile="$(mktemp /tmp/cfgms-bundle-XXXXXX.yaml)"
-printf '%s' "$_cfgms_bundle" > "$_cfgms_tmpfile"
+_cfgms_tmpfile="$(mktemp /tmp/cfgms-bundle-XXXXXX.yaml)" || _cfgms_tmpfile=""
+if [[ -z "$_cfgms_tmpfile" ]]; then
+    echo "cfgms-bundle-load: could not create a temp file for the bundle." >&2
+    unset _cfgms_os _cfgms_bundle _cfgms_tmpfile
+    return 1 2>/dev/null || exit 1
+fi
+
+# Register the removal of the temp file before the bundle is written to it.
+#
+# The command holds the path itself, shell-quoted now. It does not read the
+# path from a variable at exit, so it removes this file whatever the shell does
+# with its variables later.
+_cfgms_trap_cmd="rm -f -- $(printf '%q' "$_cfgms_tmpfile")"
+
+# Keep an EXIT trap the calling shell already has: read its command and run it
+# after the removal. `trap -p EXIT` prints it as
+#     trap -- '<command>' EXIT
+# with each ' inside <command> written as '\''. This form of the output belongs
+# to bash; in another shell the trap set below replaces an existing one.
+#
+# In bash the trap registered here starts with a comment line that names this
+# script and the subshell level (BASH_SUBSHELL) it was registered at. A
+# subshell needs that line: `trap -p` there also prints the EXIT trap of the
+# parent shell, which the subshell does not run. So at a level other than 0
+# only a command that starts with the line for this same level is kept; it was
+# registered by this script in this subshell.
+_cfgms_newline="
+"
+_cfgms_trap_tag=""
+_cfgms_prev_trap=""
+if [[ -n "${BASH_VERSION:-}" ]]; then
+    _cfgms_trap_tag="# cfgms-bundle-load, subshell level ${BASH_SUBSHELL:-0}$_cfgms_newline"
+    _cfgms_prev_trap="$(trap -p EXIT)"
+    _cfgms_trap_head="trap -- '"
+    _cfgms_trap_tail="' EXIT"
+    _cfgms_quote="'"
+    _cfgms_quote_escaped="'\\''"
+    if [[ "$_cfgms_prev_trap" == "trap -- - EXIT" ]]; then
+        # What bash prints in posix mode when no EXIT trap is set.
+        _cfgms_prev_trap=""
+    elif [[ "$_cfgms_prev_trap" == "$_cfgms_trap_head"*"$_cfgms_trap_tail" ]]; then
+        # No double quotes around these expansions: the quotes inside them then
+        # only mark the pattern as literal text, in every bash version.
+        _cfgms_prev_trap=${_cfgms_prev_trap#"$_cfgms_trap_head"}
+        _cfgms_prev_trap=${_cfgms_prev_trap%"$_cfgms_trap_tail"}
+        _cfgms_prev_trap=${_cfgms_prev_trap//"$_cfgms_quote_escaped"/$_cfgms_quote}
+    elif [[ -n "$_cfgms_prev_trap" ]]; then
+        if [[ "${BASH_SUBSHELL:-0}" == "0" ]]; then
+            echo "cfgms-bundle-load: could not read the existing EXIT trap; it is replaced." >&2
+        fi
+        _cfgms_prev_trap=""
+    fi
+    if [[ "${BASH_SUBSHELL:-0}" != "0" && "$_cfgms_prev_trap" != "$_cfgms_trap_tag"* ]]; then
+        _cfgms_prev_trap=""
+    fi
+fi
+if [[ -n "$_cfgms_prev_trap" ]]; then
+    # The existing command must see the `$?` it saw before: the status the
+    # shell exits with, not the status of `rm`. So the removal runs in a
+    # subshell that ends with the status it started with (_cfgms_rc exists only
+    # in that subshell). `&& :` keeps a shell under `set -e` from ending the
+    # trap at a non-zero status before the existing command has run. The
+    # existing command starts on a line of its own: bash runs the removal line
+    # before it reads the next one, so the file is removed also when the
+    # existing command does not parse.
+    _cfgms_trap_cmd="(_cfgms_rc=\$?; $_cfgms_trap_cmd; exit \"\$_cfgms_rc\") && :$_cfgms_newline$_cfgms_prev_trap"
+fi
+trap -- "$_cfgms_trap_tag$_cfgms_trap_cmd" EXIT
+
+# `>|` writes to the file mktemp created also under `set -o noclobber`.
+if ! printf '%s' "$_cfgms_bundle" >| "$_cfgms_tmpfile"; then
+    echo "cfgms-bundle-load: could not write the bundle to $_cfgms_tmpfile." >&2
+    rm -f -- "$_cfgms_tmpfile"
+    unset _cfgms_os _cfgms_bundle _cfgms_tmpfile _cfgms_trap_cmd _cfgms_prev_trap
+    unset _cfgms_trap_head _cfgms_trap_tail _cfgms_quote _cfgms_quote_escaped
+    unset _cfgms_newline _cfgms_trap_tag
+    return 1 2>/dev/null || exit 1
+fi
 chmod 600 "$_cfgms_tmpfile"
 
 export CFGMS_ADMIN_BUNDLE="$_cfgms_tmpfile"
 
-# Ensure temp file is removed when the calling shell exits.
-trap 'rm -f "$CFGMS_ADMIN_BUNDLE"' EXIT
-
 echo "cfgms-bundle-load: CFGMS_ADMIN_BUNDLE=$CFGMS_ADMIN_BUNDLE"
 
-unset _cfgms_os _cfgms_bundle _cfgms_tmpfile
+unset _cfgms_os _cfgms_bundle _cfgms_tmpfile _cfgms_trap_cmd _cfgms_prev_trap
+unset _cfgms_trap_head _cfgms_trap_tail _cfgms_quote _cfgms_quote_escaped
+unset _cfgms_newline _cfgms_trap_tag
