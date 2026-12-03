@@ -354,14 +354,18 @@ describe('WorkflowBuilder — validate and run (Issue #4616)', () => {
     t.validateBody = { valid: false, issues: [{ path: 'steps[1].config', step_name: 'second', message: 'config required' }, { path: 'name', message: 'bad name' }] }
     fireEvent.click(screen.getByTestId('builder-validate'))
     expect(await screen.findByTestId('validate-invalid')).toHaveTextContent('2 issues')
-    expect(screen.getByTestId('node-issue-n1')).toHaveTextContent('config required')
-    expect(screen.queryByTestId('node-issue-n0')).toBeNull()
+    // React Flow propagates node data through its own store a render after the validation result updates.
+    await waitFor(() => {
+      expect(screen.getByTestId('node-issue-n1')).toHaveTextContent('config required')
+      expect(screen.queryByTestId('node-issue-n0')).toBeNull()
+    })
     expect(screen.getByTestId('validate-workflow-issues')).toHaveTextContent('bad name')
 
     t.validateBody = { valid: true, issues: [] }
     fireEvent.click(screen.getByTestId('builder-validate'))
     expect(await screen.findByTestId('validate-valid')).toBeInTheDocument()
-    expect(screen.queryByTestId('node-issue-n1')).toBeNull()
+    // The old issue can stay on the node card for one more render, for the same reason.
+    await waitFor(() => expect(screen.queryByTestId('node-issue-n1')).toBeNull())
   })
 
   it('renders a validate 503 as an error', async () => {
@@ -392,7 +396,8 @@ describe('WorkflowBuilder — validate and run (Issue #4616)', () => {
     fireEvent.click(screen.getByTestId('builder-run'))
     expect(await screen.findByTestId('run-bar-status')).toHaveTextContent('running')
     expect(screen.getByTestId('run-bar-progress')).toHaveTextContent('step 0/2')
-    expect(screen.getByTestId('node-n0')).toHaveClass('running')
+    // React Flow propagates node data through its own store a render after the bar updates.
+    await waitFor(() => expect(screen.getByTestId('node-n0')).toHaveClass('running'))
 
     fireEvent.click(screen.getByTestId('run-bar-cancel'))
     await waitFor(() => expect(t.calls.some((c) => c.method === 'POST' && c.url.endsWith('/workflows/wf/executions/ex1/cancel'))).toBe(true))
