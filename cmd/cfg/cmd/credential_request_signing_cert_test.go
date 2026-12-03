@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -472,4 +473,155 @@ func TestCredentialRequestSigningCertCmd_DefaultsToActiveConnection(t *testing.T
 	assert.Error(t, err, "the legacy name must not be written when a session is active")
 	_, statErr := os.Stat(filepath.Join(env.configDir, "cfgms", "signing-cert.conn-a.pem"))
 	assert.NoError(t, statErr)
+}
+
+// TestCredentialRequestSigningCertCmd_SessionStepUpNamesBundle proves a stored session
+// that gets the controller's step-up challenge fails with an error naming --bundle,
+// without a presence ceremony, a stored key or a certificate file.
+func TestCredentialRequestSigningCertCmd_SessionStepUpNamesBundle(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	var authHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("WWW-Authenticate", `CFGMS-StepUp realm="cfgms", required="strong"`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"step_up_required","required_assurance":"strong"}`))
+	}))
+	defer srv.Close()
+
+	origSelection := authenticatorSelection
+	origURL := credentialRequestSigningCertAPIURL
+	origInsecure := credentialRequestSigningCertTLSInsecure
+	origServerName := credentialRequestSigningCertServerName
+	origFlow, origTerminal := presenceBrowserFlowFn, isTerminalFn
+	t.Cleanup(func() {
+		authenticatorSelection = origSelection
+		credentialRequestSigningCertAPIURL = origURL
+		credentialRequestSigningCertTLSInsecure = origInsecure
+		credentialRequestSigningCertServerName = origServerName
+		presenceBrowserFlowFn, isTerminalFn = origFlow, origTerminal
+	})
+	authenticatorSelection = ""
+	credentialRequestSigningCertAPIURL = ""
+	credentialRequestSigningCertTLSInsecure = false
+	credentialRequestSigningCertServerName = ""
+	t.Setenv(authenticatorEnvVar, "")
+	t.Setenv("CFGMS_API_URL", "")
+	t.Setenv("CFGMS_TLS_INSECURE", "")
+
+	isolateBundleLookup(t)
+	env := newSigningTestEnv(t)
+	configDir, err := userConfigDirFn()
+	require.NoError(t, err)
+	require.Equal(t, env.configDir, configDir)
+	setSigningCertOutputFlags(t, "", "", false)
+
+	require.NoError(t, storeSessionToken(&sessionRecord{
+		Token:          "session-token-xyz",
+		SessionID:      "sess",
+		ControllerURL:  srv.URL,
+		ConnectionName: "conn-a",
+		AbsoluteExpiry: time.Now().Add(time.Hour),
+	}))
+
+	flowCalls := 0
+	isTerminalFn = func() bool { return false }
+	presenceBrowserFlowFn = func(_ *APIClient, _, _ string, _ []byte, _ string) (string, error) {
+		flowCalls++
+		return "unexpected-token", nil
+	}
+
+	err = runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errSigningCertNeedsBundle)
+	assert.Contains(t, err.Error(), "--bundle")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"POST /api/v1/signing-credential/request"}, requests)
+	assert.Equal(t, []string{"Bearer session-token-xyz"}, authHeaders)
+	assert.Equal(t, 0, flowCalls)
+
+	store, err := newCredentialStore()
+	require.NoError(t, err)
+	_, err = store.Load(context.Background(), "signing-key.conn-a")
+	assert.Error(t, err)
+	_, err = store.Load(context.Background(), signingCredentialName)
+	assert.Error(t, err)
+
+	_, statErr := os.Stat(filepath.Join(configDir, "cfgms", "signing-cert.conn-a.pem"))
+	assert.True(t, os.IsNotExist(statErr))
+}
+
+// TestCredentialRequestSigningCertCmd_BundlePresenceStillRelays proves a bundle client
+// still answers a presence="required" challenge with the relay and replays the request
+// with the presence token.
+func TestCredentialRequestSigningCertCmd_BundlePresenceStillRelays(t *testing.T) {
+	var mu sync.Mutex
+	var tokens, authHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/signing-credential/request" {
+			http.NotFound(w, r)
+			return
+		}
+		token := r.Header.Get("X-Presence-Token")
+		mu.Lock()
+		tokens = append(tokens, token)
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if token == "" {
+			w.Header().Set("WWW-Authenticate", `CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="signing-credential:request"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"step_up_required","required_assurance":"strong","presence_required":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"data": map[string]interface{}{
+				"certificate_pem": "-----BEGIN CERTIFICATE-----\nZmFrZS1jZXJ0LWJvZHk=\n-----END CERTIFICATE-----\n",
+				"serial_number":   "1234567890",
+				"expires_at":      time.Now().Add(365 * 24 * time.Hour).UTC().Format(time.RFC3339),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cleanup := setCredentialRequestSigningCertFlags(t, srv.URL)
+	defer cleanup()
+	certOut := filepath.Join(t.TempDir(), "signing-cert.pem")
+	setSigningCertOutputFlags(t, "", certOut, false)
+
+	origFlow, origTerminal := presenceBrowserFlowFn, isTerminalFn
+	t.Cleanup(func() { presenceBrowserFlowFn, isTerminalFn = origFlow, origTerminal })
+	isTerminalFn = func() bool { return false }
+	var permissions []string
+	presenceBrowserFlowFn = func(_ *APIClient, _, _ string, _ []byte, permission string) (string, error) {
+		permissions = append(permissions, permission)
+		return "presence-token-fixed", nil
+	}
+
+	_ = captureStdout(t, func() {
+		require.NoError(t, runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil))
+	})
+
+	assert.Equal(t, []string{"signing-credential:request"}, permissions)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"", "presence-token-fixed"}, tokens)
+	assert.Equal(t, []string{"", ""}, authHeaders, "the bundle client sends no bearer session token")
+	_, statErr := os.Stat(certOut)
+	assert.NoError(t, statErr)
+}
+
+// TestCredentialRequestSigningCertCmd_HelpNamesBundle proves the help text names
+// --bundle and no longer promises that an active session is enough.
+func TestCredentialRequestSigningCertCmd_HelpNamesBundle(t *testing.T) {
+	assert.Contains(t, credentialRequestSigningCertCmd.Long, "--bundle")
+	assert.NotContains(t, credentialRequestSigningCertCmd.Long, "or active session")
 }

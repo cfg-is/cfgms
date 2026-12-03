@@ -19,7 +19,7 @@ was removed (Issue #3688), the only — CLI path to a signing credential: there 
 `--api-key` alternative.
 
 ```bash
-cfg credential request-signing-cert
+cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
 
 cfg credential request-signing-cert \
   --cert-out ~/.config/cfgms/signing-cert.pem
@@ -43,8 +43,9 @@ for mTLS session authentication.
 (`ACCOUNT_BINDING_REQUIRED`) for a principal with no account — the bootstrap mTLS admin
 or a CLI session with no bound account — and such a principal cannot sign an operator
 payload. When a command is submitted, the controller requires that the certificate's
-account is the account of the authenticated session (a credential issued through a CLI
-session works from a web session of the same account), and that the account is enabled
+account is the account of the authenticated caller (the credential is bound to the
+account of the bundle that requested it, and works from `cfg` with a bundle of that
+account or from a web session of that same account), and that the account is enabled
 and still holds `operator-payload:sign`; disabling the account or removing the grant takes
 effect on the next request, not at certificate expiry. The steward independently accepts
 the signature only when the controller's signed signer roster lists the certificate under
@@ -62,7 +63,10 @@ connect` registered) and the certificate is written to
 `signing-cert.<name>.pem` (a `<name>` of the form `signing-key.<x>` uses
 `signing-cert.<x>.pem`, matching the derived form). `--cert-out` and
 `CFGMS_SIGNING_CERT` override only the certificate path. The command prints the
-selector to use.
+selector to use. With a session stored and no `--signing-credential`, a request made
+with `--bundle` still stores the key as `signing-key.<connection>` of that session.
+The credential signs only for the bundle's account, not for the session's when the
+two differ, so use a bundle bound to the session's account.
 
 **Consumers (Issue #3696):** `cfg steward run-command`, `cfg steward exec` and the
 signed steward actions (`cfg steward service`, `cfg steward process`) sign the
@@ -106,8 +110,9 @@ The endpoint is gated by the `signing-credential:request` permission at
 `--bundle <path>`: the admin mTLS bundle (see [Connection
 Management](../deployment/cfg-operator-guide.md#2-first-connect-bootstrap-bundle--one-time-only))
 carries Strong assurance. A stored `cfg login` or `cfg connect` session is Basic: the
-controller refuses the request from it with a step-up challenge that `cfg` reports as
-an error. When the controller asks for presence, `cfg` answers through the presence
+controller refuses the request from it with a step-up challenge, and `cfg` ends with
+an error that names `--bundle`. When the controller asks for presence, `cfg` answers
+through the presence
 relay: it prints a code and a confirmation URL, opens the URL in a browser when it
 runs on a terminal, and waits. Once the same account has confirmed with its passkey
 in the web console, `cfg` repeats the request with the presence token. With no
