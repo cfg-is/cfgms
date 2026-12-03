@@ -10,7 +10,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -46,6 +49,12 @@ type keychainBackend struct {
 	// platformNewBackend leaves it, means the user's default search list. Tests
 	// point it at a temporary keychain. set does not read it.
 	keychain string
+
+	// defaultKeychain is the keychain a "not found" answer is confirmed against:
+	// the user's default keychain, which is where set writes. Empty, as
+	// platformNewBackend leaves it, means ask the tool (`security
+	// default-keychain`). Tests name a keychain file here.
+	defaultKeychain string
 
 	// timeout bounds one lookup; zero means defaultLookupTimeout. Tests shorten
 	// it.
@@ -104,6 +113,9 @@ func (b *keychainBackend) get(key string) ([]byte, error) {
 				timeout, ctxErr, err)
 		}
 		if isItemNotFound(exitStatus(err), stderr.Bytes()) {
+			if confirmErr := b.confirmAbsent(key); confirmErr != nil {
+				return nil, confirmErr
+			}
 			return nil, errSecretNotFound
 		}
 		// Everything else is a failed lookup, never an absent item: a locked or
@@ -122,9 +134,10 @@ func (b *keychainBackend) del(key string) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		// Deleting an absent item is not an error.
+		// Deleting an absent item is not an error. Not being able to see the
+		// keychain the item would be in is.
 		if isItemNotFound(exitStatus(err), stderr.Bytes()) {
-			return nil
+			return b.confirmAbsent(key)
 		}
 		return fmt.Errorf("security delete-generic-password: %w: %s", err, stderr.String())
 	}
@@ -148,6 +161,115 @@ func (b *keychainBackend) withKeychain(args ...string) []string {
 		return args
 	}
 	return append(args, b.keychain)
+}
+
+// confirmAbsent is called when a search answered "item not found". The search
+// runs over the user's keychain search list. A keychain in that list that
+// cannot be opened is, as far as is known, skipped by the search (not measured;
+// this code does not depend on it), so "item not found" can also be the answer
+// when the default keychain, the one set writes to, is missing or cannot be
+// opened. confirmAbsent therefore checks that the default keychain is there and
+// can be searched before the answer is trusted. It returns nil when it can, and
+// an error that says the macOS keychain is unavailable when there is no default
+// keychain, its file does not exist, or it cannot be searched.
+//
+// The check is an attribute-only search of that one keychain (no -w), so it
+// never reads a secret value. The first search still covers the whole search
+// list, so an item in another keychain of the list stays visible; only a "not
+// found" answer costs the extra tool calls.
+func (b *keychainBackend) confirmAbsent(key string) error {
+	timeout := b.lookupTimeout()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	path := b.defaultKeychain
+	if path == "" {
+		var err error
+		if path, err = b.defaultKeychainPath(ctx); err != nil {
+			return err
+		}
+	}
+	// The path is passed to the tool as a positional argument. A value that is
+	// not an absolute path is not a keychain file the tool reported, and one
+	// that begins with "-" would be read as an option.
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("macOS keychain unavailable: the default keychain is named %q, which is not an absolute path", path)
+	}
+	if !keychainFileExists(path) {
+		return fmt.Errorf("macOS keychain unavailable: the default keychain %q does not exist", path)
+	}
+
+	cmd := exec.CommandContext(ctx, b.bin, //nolint:gosec // fixed binary + discrete args, no shell
+		"find-generic-password", "-s", serviceName, "-a", key, path)
+	cmd.WaitDelay = time.Second
+	// stdout (the item's attributes, when the item is there) is not read.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		// The item is in the default keychain although the search of the list
+		// did not find it: the default keychain is usable, and it is not part of
+		// the search list or the item was written a moment ago. The lookup's
+		// answer for the list stands.
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("macOS keychain unavailable: the search of the default keychain gave no answer within %s: %w: %w",
+			timeout, ctxErr, err)
+	}
+	if isItemNotFound(exitStatus(err), stderr.Bytes()) {
+		return nil
+	}
+	return fmt.Errorf("macOS keychain unavailable: the default keychain %q cannot be searched: %w%s",
+		path, err, stderrSuffix(stderr.Bytes()))
+}
+
+// keychainFileExists reports whether the keychain file at path is there. Only
+// "does not exist" counts as missing; any other failure to look at the file is
+// left to the tool to judge. A keychain named "x.keychain" is kept by macOS in
+// the file "x.keychain-db", so either file counts.
+func keychainFileExists(path string) bool {
+	for _, candidate := range []string{path, path + "-db"} {
+		if _, err := os.Stat(candidate); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultKeychainPath asks the tool for the user's default keychain. It returns
+// an error that says the macOS keychain is unavailable when there is none.
+func (b *keychainBackend) defaultKeychainPath(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, b.bin, "default-keychain") //nolint:gosec // fixed binary + fixed arg, no shell
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("macOS keychain unavailable: security default-keychain gave no answer in time: %w: %w",
+				ctxErr, err)
+		}
+		return "", fmt.Errorf("macOS keychain unavailable: no default keychain: security default-keychain: %w%s",
+			err, stderrSuffix(stderr.Bytes()))
+	}
+	path := parseDefaultKeychain(stdout.Bytes())
+	if path == "" {
+		return "", errors.New("macOS keychain unavailable: security default-keychain named no keychain")
+	}
+	return path, nil
+}
+
+// parseDefaultKeychain reads the output of `security default-keychain`: one
+// line with the keychain path, indented and in double quotes. It returns "" when
+// the output names no keychain.
+func parseDefaultKeychain(out []byte) string {
+	line, _, _ := bytes.Cut(bytes.TrimLeft(out, " \t\r\n"), []byte("\n"))
+	line = bytes.TrimSpace(line)
+	if len(line) >= 2 && line[0] == '"' && line[len(line)-1] == '"' {
+		line = line[1 : len(line)-1]
+	}
+	return string(line)
 }
 
 // stderrSuffix returns what the tool printed on stderr as ": <text>" for the end
