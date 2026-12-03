@@ -1375,7 +1375,15 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Create a new role in the authenticated caller's tenant.
 
 **Authentication:** Required  
-**Required permission:** `rbac:create-role`
+**Required permission:** `rbac:create-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:create-role"` in the challenge. The root agent account does not hold
+`rbac:create-role`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
 when present it must equal the session tenant, otherwise the request is rejected with
@@ -1461,7 +1469,15 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Create a new API key.
 
 **Authentication:** Required  
-**Required permission:** `api-key:create`
+**Required permission:** `api-key:create`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="api-key:create"` in the challenge. The root agent account does not hold
+`api-key:create`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** the created key's `tenant_id` (explicit, or the caller's own
 tenant when omitted) must equal or descend from the caller's own tenant subtree —
@@ -4224,7 +4240,7 @@ Each web account has exactly one of:
 |-------|---------|
 | `root_scope: true` | Account sees all tenants' data (subtree-inclusive from root). `tenant_id` is empty. |
 | `tenant_id: "root/msp-a"` | Account sees only the `root/msp-a` subtree. `root_scope` is false. |
-| neither | Account defaults to `"default"` tenant on creation. |
+| neither | Account belongs to the caller's own tenant on creation. A caller with no tenant is refused with `403 NO_TENANT_SCOPE`. |
 
 `root_scope` and `tenant_id` are mutually exclusive — supplying both returns `400 INVALID_SCOPE`. An empty `tenant_id` alone **never** grants root scope; `root_scope: true` must be set explicitly (defense-in-depth).
 
@@ -4478,7 +4494,14 @@ The Accounts page lists an account's certificate bindings and binds, revokes and
 
 **Authentication:** Required  
 **Required permission:** `cert-binding:bind`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="cert-binding:bind"` in the challenge. The root agent account does not hold
+`cert-binding:bind`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** the target account must be within the caller's own tenant
 subtree, checked after confirming the account exists — an unknown username
@@ -4603,7 +4626,14 @@ Atomically bind a new certificate and revoke the old one as a single resumable o
 
 **Authentication:** Required  
 **Required permission:** `cert-binding:rotate`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="cert-binding:rotate"` in the challenge. The root agent account does not hold
+`cert-binding:rotate`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** same rule as bind above — an unknown username returns
 `404 ACCOUNT_NOT_FOUND`; an existing but out-of-subtree account returns
