@@ -1027,26 +1027,22 @@ func (s *Server) setupRouter() {
 		s.requirePermission("refresh", "reject")(http.HandlerFunc(s.handleRejectRefresh))).Methods("POST")
 
 	// Web CSRF / logout / passkey-login endpoints (Issue #2493, #2993, ADR-018 §3,4).
-	// Registered on the BASE router (TierPublic pattern) and explicitly wrapped in
-	// authDefense.Middleware. The api subrouter chain at line ~414 does NOT cover
-	// base-router routes (security A5.4), so wrapping is mandatory here.
-	s.router.Handle("/api/v1/web/csrf",
-		s.authDefense.Middleware(http.HandlerFunc(s.handleGetWebCSRF))).Methods("GET")
-	s.router.Handle("/api/v1/web/logout",
-		s.authDefense.Middleware(http.HandlerFunc(s.handleWebLogout))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/login/begin",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyLoginBegin))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/login/finish",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyLoginFinish))).Methods("POST")
+	// Registered on the BASE router (TierPublic pattern). The router-level
+	// s.router.Use(s.authDefense.Middleware) above covers these routes and the
+	// passkey enrollment routes below, so each request passes auth-defense once
+	// and a refused request is one failure against its source address. Wrapping a
+	// handler here a second time would count it twice (Issue #6631).
+	s.router.HandleFunc("/api/v1/web/csrf", s.handleGetWebCSRF).Methods("GET")
+	s.router.HandleFunc("/api/v1/web/logout", s.handleWebLogout).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/login/begin", s.handlePasskeyLoginBegin).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/login/finish", s.handlePasskeyLoginFinish).Methods("POST")
 
 	// First-passkey enrollment routes (Issue #2966: ADR-021 Amendment 1).
 	// Registered on the BASE router (public pattern): the enrollment token is the bearer
 	// credential; no web session is required. Self-scoped to the account the token identifies —
 	// never to a caller-supplied {username}. Token is passed via X-Enrollment-Token header.
-	s.router.Handle("/api/v1/web/passkey/enroll/begin",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyEnrollBegin))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/enroll/finish",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyEnrollFinish))).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/enroll/begin", s.handlePasskeyEnrollBegin).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/enroll/finish", s.handlePasskeyEnrollFinish).Methods("POST")
 
 	// Installer package download — public, no auth required (Issue #1704).
 	// Assembles a per-platform tar.gz on the fly. The download URL is the distribution mechanism.
