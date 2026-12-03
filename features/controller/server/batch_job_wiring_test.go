@@ -24,6 +24,7 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // batchJobCreateBody is a valid POST /api/v1/jobs body: a selector that parses
@@ -243,6 +244,37 @@ func TestWireBatchJobStore_TwoNodesShareBatchJobs_SQLite(t *testing.T) {
 	_, storeA := batchJobNode(t, smA)
 	nodeB, _ := batchJobNode(t, smB)
 	requireCrossNodeBatchJobs(t, key, nodeB, storeA)
+}
+
+// TestWireBatchJobStore_InMemoryStorageServesJobs runs the job endpoints over
+// the storage manager every test server gets from pkg/testing.SetupTestStorage,
+// whose SQLite path is an in-memory database. Jobs with steps written through
+// the manager's store are listed by GET /api/v1/jobs and returned by
+// GET /api/v1/jobs/{id}.
+//
+// Against a store that lets its pool open a second connection to the in-memory
+// DSN the list answers 500: the step read lands on a connection whose database
+// has no batch_steps table.
+func TestWireBatchJobStore_InMemoryStorageServesJobs(t *testing.T) {
+	key := seedJobsAPIKey(t)
+	srv, store := batchJobNode(t, pkgtesting.SetupTestStorage(t))
+
+	jobs := []*business.BatchJob{batchJobWiringJob("job-in-memory-1"), batchJobWiringJob("job-in-memory-2")}
+	for _, job := range jobs {
+		require.NoError(t, store.CreateBatchJob(context.Background(), job))
+	}
+
+	code, body := callUpgradeAPI(t, srv, key, http.MethodGet, "/api/v1/jobs", "")
+	require.Equal(t, http.StatusOK, code, "the list must read jobs and their steps: %s", body)
+	for _, job := range jobs {
+		assert.Contains(t, body, job.ID)
+	}
+
+	for _, job := range jobs {
+		code, body = callUpgradeAPI(t, srv, key, http.MethodGet, "/api/v1/jobs/"+job.ID, "")
+		require.Equal(t, http.StatusOK, code, body)
+		assertJobBody(t, body, job)
+	}
 }
 
 // batchJobOnlySQLite is the real SQLite provider with BusinessStoreOpener hidden

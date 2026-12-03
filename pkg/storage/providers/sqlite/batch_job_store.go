@@ -31,6 +31,10 @@ func NewBatchJobStoreSQLFromDSN(dsn string) (*SQLiteBatchJobStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("batch job store: open sqlite %s: %w", dsn, err)
 	}
+	// An in-memory database (tests only) lives in one connection; see pinToOneConnection.
+	if isMemoryDSN(dsn) {
+		pinToOneConnection(db)
+	}
 	// busy_timeout prevents SQLITE_BUSY errors when the main connection is writing.
 	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
 		_ = db.Close()
@@ -278,27 +282,33 @@ func batchJobPageBounds(limit, offset int) (int, int) {
 	return limit, offset
 }
 
-// scanJobRows reads every job row produced by a batch_jobs SELECT, loading each
-// job's steps. No rows yields an empty, non-nil slice.
+// scanJobRows reads every job row produced by a batch_jobs SELECT, then loads
+// each job's steps. No rows yields an empty, non-nil slice.
+//
+// rows is read to the end and closed before the first step query: open rows hold
+// a pooled connection, and the pool of an in-memory database has only one
+// (pinToOneConnection), so a step query under open rows would never return.
 func (s *SQLiteBatchJobStore) scanJobRows(rows *sql.Rows) ([]*business.BatchJob, error) {
-	var jobs []*business.BatchJob
+	jobs := []*business.BatchJob{}
 	for rows.Next() {
 		job, err := scanJob(rows)
 		if err != nil {
 			return nil, fmt.Errorf("batch job store list scan: %w", err)
 		}
-		steps, err := s.loadSteps(job.ID)
-		if err != nil {
-			return nil, err
-		}
-		job.Steps = steps
 		jobs = append(jobs, job)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("batch job store list rows: %w", err)
 	}
-	if jobs == nil {
-		jobs = []*business.BatchJob{}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("batch job store list close rows: %w", err)
+	}
+	for _, job := range jobs {
+		steps, err := s.loadSteps(job.ID)
+		if err != nil {
+			return nil, err
+		}
+		job.Steps = steps
 	}
 	return jobs, nil
 }
