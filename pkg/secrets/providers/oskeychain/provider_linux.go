@@ -8,6 +8,8 @@ package oskeychain
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -35,6 +37,18 @@ var (
 // keyringType is the kernel keyring key type used for session tokens.
 const keyringType = "user"
 
+// keyringProbePrefix starts the description of the throwaway key the kernel
+// keyring availability probe adds and unlinks. A random suffix follows it, so a
+// probe key never shares a description with another probe's key or with a key
+// a caller stores.
+const keyringProbePrefix = "cfgms/probe/"
+
+// addKey is the add_key(2) call behind both the kernel keyring availability
+// probe and keyringBackend.set. It is a package variable so that a test can
+// make the kernel refuse the write; the probe and the store go through the same
+// call, so such a test covers both.
+var addKey = unix.AddKey
+
 // platformNewBackend selects the Linux backend in fallback order: the Secret
 // Service (libsecret) if a session bus exposes one, otherwise the kernel
 // session keyring (headless-safe). Returns an unavailable backend if neither is
@@ -50,8 +64,10 @@ func platformNewBackend() (backend, error) {
 }
 
 // unavailableBackend is returned on Linux hosts with no Secret Service and no
-// usable kernel keyring (e.g. a minimal container). Its operations error; the
-// provider reports it as unavailable so callers fall back to the --bundle path.
+// usable kernel keyring (e.g. a minimal container, or a runtime whose seccomp
+// filter lets the keyring be looked up but refuses writes to it). Its operations
+// error; the provider reports it as unavailable so callers fall back to the
+// --bundle path.
 type unavailableBackend struct{}
 
 func (unavailableBackend) name() string    { return "none" }
@@ -225,18 +241,39 @@ func (b *keyringBackend) name() string { return "linux-kernel-keyring" }
 // sessionScoped reports that the session keyring is lost at logout and reboot.
 func (b *keyringBackend) sessionScoped() bool { return true }
 
-// available probes whether the kernel keyring is usable by materializing the
-// session keyring. Returns false on kernels without keyctl support (ENOSYS) or
-// where access is denied.
+// available probes whether the kernel keyring is usable: it materializes the
+// session keyring, adds a one-byte throwaway key to it and unlinks that key
+// again. It returns true only when all three steps succeed. A keyring that can
+// be looked up but refuses writes counts as unusable: a store on it could not
+// take a new secret. Every error is treated alike, so it returns false on
+// kernels without keyctl or add_key support (ENOSYS, from the kernel or from a
+// seccomp filter), where access is denied (EPERM, EACCES), where the user's key
+// quota is full (EDQUOT), and when the throwaway key cannot be removed.
+//
+// Every call runs its own probe under a fresh random key description, so
+// concurrent probes never touch each other's key or a stored one. The answer is
+// not cached: it describes the host at the time of the call.
 func (b *keyringBackend) available() bool {
-	_, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true)
+	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err != nil {
+		return false
+	}
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return false
+	}
+	// A "user" key needs a non-empty payload.
+	id, err := addKey(keyringType, keyringProbePrefix+hex.EncodeToString(suffix), []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING)
+	if err != nil {
+		return false
+	}
+	_, err = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
 	return err == nil
 }
 
 func (b *keyringBackend) set(key string, value []byte) error {
 	// add_key updates the payload in place when a "user" key with this
 	// description already exists in the session keyring.
-	if _, err := unix.AddKey(keyringType, key, value, unix.KEY_SPEC_SESSION_KEYRING); err != nil {
+	if _, err := addKey(keyringType, key, value, unix.KEY_SPEC_SESSION_KEYRING); err != nil {
 		return fmt.Errorf("add_key: %w", err)
 	}
 	return nil
