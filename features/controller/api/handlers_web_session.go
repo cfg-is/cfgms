@@ -4,8 +4,8 @@
 // Issue #2493: web logout endpoint with pre-session CSRF and audit (ADR-018 §3, §4).
 // Issue #2993: password login removed — login is now passkey-only (see handlers_passkey_login.go).
 //
-// Endpoints registered on the base router (TierPublic) with explicit
-// authDefense.Middleware wrapping (security A5.4):
+// Endpoints registered on the base router (TierPublic); the base router's
+// auth-defense middleware (s.router.Use(s.authDefense.Middleware)) covers them:
 //
 //	GET  /api/v1/web/csrf   — issues the ADR-018 §3 pre-session CSRF cookie
 //	POST /api/v1/web/logout — session-CSRF-checked; server-side revocation + cookie clearing

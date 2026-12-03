@@ -221,8 +221,10 @@ pass through `csrfMiddleware` (applied after `authenticationMiddleware`):
 
 The four endpoints on the **base router** (`/api/v1/web/csrf`,
 `/api/v1/web/passkey/login/begin`, `/api/v1/web/passkey/login/finish`,
-`/api/v1/web/logout`) are explicitly wrapped in `s.authDefense.Middleware` because the
-api subrouter middleware chain does not apply to base-router routes (security A5.4).
+`/api/v1/web/logout`) are outside the api subrouter middleware chain. The base router's
+own auth-defense middleware (`s.router.Use(s.authDefense.Middleware)`) covers them: each
+request passes it once, and a request answered 401 or 403 counts as one failure against
+the source address.
 
 #### Logout
 
