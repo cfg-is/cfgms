@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1369,4 +1370,175 @@ func TestAPIClient_WebSessionHoldsCookiesInMemory(t *testing.T) {
 	plain, err := NewAPIClient(&APIClientConfig{BaseURL: srv.URL})
 	require.NoError(t, err)
 	assert.Nil(t, plain.httpClient.Jar)
+}
+
+func TestAPIClientErrorParsing_EscapesControlCharacters(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		escaped string
+		want    []string
+	}{
+		{"error field", http.StatusBadRequest, `{"error": "bad\u001b[2Jrequest"}`, `\x1b`, []string{"bad", "request"}},
+		{"message field", http.StatusBadRequest, `{"message": "bad\u009b2Jmessage"}`, `\x9b`, []string{"bad", "message"}},
+		{"raw body", http.StatusInternalServerError, "plain\x1b[31mbody", `\x1b`, []string{"plain", "body"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+			require.NoError(t, err)
+
+			_, err = client.GetToken(context.Background(), "test")
+			require.Error(t, err)
+			msg := err.Error()
+			assert.NotContains(t, msg, "\x1b")
+			assert.NotContains(t, msg, "\u009b")
+			assert.Contains(t, msg, tc.escaped)
+			for _, w := range tc.want {
+				assert.Contains(t, msg, w)
+			}
+		})
+	}
+}
+
+func TestPresenceCalls_EscapeControllerErrorText(t *testing.T) {
+	binding := PresenceActionBinding{
+		Method:       http.MethodPost,
+		Path:         "/api/v1/tenants/client-1/actions",
+		BodyHash:     strings.Repeat("a", 64),
+		PermissionID: "tenant.write",
+	}
+	calls := map[string]func(*APIClient) error{
+		"WebAuthnPresenceBeginForAction": func(c *APIClient) error {
+			_, err := c.WebAuthnPresenceBeginForAction(context.Background(), binding)
+			return err
+		},
+		"WebAuthnPresenceFinish": func(c *APIClient) error {
+			_, err := c.WebAuthnPresenceFinish(context.Background(), []byte(`{"id":"cred-1","type":"public-key"}`))
+			return err
+		},
+		"LodgeCliPresence": func(c *APIClient) error {
+			_, err := c.LodgeCliPresence(context.Background(), LodgeCliPresenceRequestBody{
+				Method:     binding.Method,
+				Path:       binding.Path,
+				BodyHash:   binding.BodyHash,
+				Permission: binding.PermissionID,
+			})
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error": "denied\u001b]0;title\u0007"}`))
+			}))
+			defer server.Close()
+
+			client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+			require.NoError(t, err)
+
+			err = call(client)
+			require.Error(t, err)
+			require.Greater(t, hits.Load(), int32(0))
+			msg := err.Error()
+			assert.NotContains(t, msg, "\x1b")
+			assert.NotContains(t, msg, "\x07")
+			assert.Contains(t, msg, `\x1b`)
+			assert.Contains(t, msg, `\x07`)
+			assert.Contains(t, msg, "denied")
+			assert.Contains(t, msg, "title")
+		})
+	}
+}
+
+func TestServerMessageSuffix_EscapesControlCharacters(t *testing.T) {
+	calls := map[string]struct {
+		status int
+		call   func(*APIClient) error
+		prefix string
+	}{
+		"tenant not found": {http.StatusNotFound, func(c *APIClient) error {
+			_, err := c.GetTenantViaAPI(context.Background(), "client-1")
+			return err
+		}, "tenant not found: client-1: "},
+		"billing report": {http.StatusForbidden, func(c *APIClient) error {
+			_, err := c.getBillingReportData(context.Background(), "/api/v1/billing/usage")
+			return err
+		}, "billing report request failed (HTTP 403): "},
+	}
+	for name, tc := range calls {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":{"code":"REFUSED","message":"gone\u001b[2Jaway\u009b1m"}}`))
+			}))
+			defer server.Close()
+
+			client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+			require.NoError(t, err)
+
+			err = tc.call(client)
+			require.Error(t, err)
+			assert.Equal(t, tc.prefix+`gone\x1b[2Jaway\x9b1m`, err.Error())
+		})
+	}
+}
+
+func TestAPIClientErrorParsing_PrintableTextUnchanged(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"error field", http.StatusBadRequest, `{"error": "Ungültige Anfrage: 設定 \\ ✓"}`, `API error: Ungültige Anfrage: 設定 \ ✓`},
+		{"message field", http.StatusBadRequest, `{"message": "Ungültige Anfrage: 設定 \\ ✓"}`, `API error: Ungültige Anfrage: 設定 \ ✓`},
+		{"raw body", http.StatusBadGateway, `kein JSON: 設定 \ ✓`, `API error (status 502): kein JSON: 設定 \ ✓`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+			require.NoError(t, err)
+
+			_, err = client.GetToken(context.Background(), "test")
+			require.Error(t, err)
+			assert.Equal(t, tc.want, err.Error())
+		})
+	}
+}
+
+func TestAPIClientErrorParsing_RawC1ByteNeverReachesTheError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("plain\x9b31mbody\x7f"))
+	}))
+	defer server.Close()
+
+	client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+	require.NoError(t, err)
+
+	_, err = client.GetToken(context.Background(), "test")
+	require.Error(t, err)
+	msg := err.Error()
+	assert.NotContains(t, msg, "\x9b")
+	assert.NotContains(t, msg, "\x7f")
+	assert.Equal(t, "API error (status 500): plain�31mbody"+`\x7f`, msg)
 }

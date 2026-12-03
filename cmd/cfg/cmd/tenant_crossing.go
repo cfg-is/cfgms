@@ -62,7 +62,7 @@ func crossingRemedy(breakGlassEndpoint string) string {
 	remedy := "ask an administrator of the target tenant for a grant (`cfg tenant grant <tenant> --duration <duration>`) " +
 		"or, where you hold it, run `cfg tenant break-glass <tenant> --reason <reason> --justification \"...\"`"
 	if breakGlassEndpoint != "" {
-		remedy += " (break-glass endpoint: " + breakGlassEndpoint + ")"
+		remedy += " (break-glass endpoint: " + escapeControl(breakGlassEndpoint) + ")"
 	}
 	return remedy
 }

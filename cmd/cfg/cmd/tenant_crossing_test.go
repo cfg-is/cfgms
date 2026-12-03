@@ -327,3 +327,32 @@ func TestBreakGlass_StepUpReplayKeepsBody(t *testing.T) {
 	assert.Contains(t, bodies[1], "account_recovery")
 	assert.Equal(t, "presence-token", seen[1].Get("X-Presence-Token"))
 }
+
+func TestCrossingError_EscapesControlCharacters(t *testing.T) {
+	t.Run("message and code", func(t *testing.T) {
+		srv := newCrossingServer(t, http.StatusConflict, `{"error":{"code":"NOT\u001bPENDING","message":"cannot\u001b[2Japprove"}}`)
+		setupCrossingCmd(t, srv.URL)
+		err := runTenantApproveBreakGlass(tenantApproveBreakGlassCmd, []string{"client-1", "c-1"})
+		require.Error(t, err)
+		msg := err.Error()
+		assert.NotContains(t, msg, "\x1b")
+		assert.Contains(t, msg, `\x1b`)
+		for _, w := range []string{"cannot", "approve", "NOT", "PENDING", `cannot\x1b[2Japprove (NOT\x1bPENDING)`} {
+			assert.Contains(t, msg, w)
+		}
+	})
+
+	t.Run("break-glass endpoint", func(t *testing.T) {
+		srv := newCrossingServer(t, http.StatusForbidden,
+			`{"error":"tenant_crossing_required","required_assurance":"tenant-crossing","break_glass_endpoint":"/api/v1/tenants/client-1/break-glass\u001b[2J"}`)
+		setupCrossingCmd(t, srv.URL)
+		err := runTenantCrossings(tenantCrossingsCmd, []string{"client-1"})
+		require.Error(t, err)
+		msg := err.Error()
+		assert.NotContains(t, msg, "\x1b")
+		assert.Contains(t, msg, `\x1b`)
+		for _, w := range []string{"tenant_crossing_required", "cfg tenant break-glass", "/api/v1/tenants/client-1/break-glass", `(break-glass endpoint: /api/v1/tenants/client-1/break-glass\x1b[2J)`} {
+			assert.Contains(t, msg, w)
+		}
+	})
+}
