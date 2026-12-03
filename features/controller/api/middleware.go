@@ -2334,7 +2334,7 @@ func (s *Server) checkPresenceAction(w http.ResponseWriter, r *http.Request, pr 
 		return false
 	}
 	if record.boundPermissionID != "" && record.boundMethod == r.Method &&
-		record.boundPath == canonicalRequestTarget(r.URL.Path, r.URL.RawQuery) && record.boundBodyHash == bodyHash &&
+		record.boundPath == canonicalRequestTarget(r.URL.EscapedPath(), r.URL.RawQuery) && record.boundBodyHash == bodyHash &&
 		record.boundPermissionID == pr.permissionID {
 		return true
 	}

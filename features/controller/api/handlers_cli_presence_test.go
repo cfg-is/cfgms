@@ -291,6 +291,58 @@ func TestHandleLodgeCliPresenceRequest_IgnoresCallerSuppliedConsentText(t *testi
 		"the read must return the bound path, which is what requirePermission enforces")
 }
 
+func decodeGetCliPresence(t *testing.T, rec *httptest.ResponseRecorder) GetCliPresenceResponse {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	var resp APIResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	data, err := json.Marshal(resp.Data)
+	require.NoError(t, err)
+	var out GetCliPresenceResponse
+	require.NoError(t, json.Unmarshal(data, &out))
+	return out
+}
+
+// TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath pins the stored path to the form compared at use.
+func TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath(t *testing.T) {
+	const base = "/api/v1/test/presence-action/"
+	principal := testAdminPrincipal()
+
+	accepted := map[string]struct{ lodged, stored string }{
+		"escaped segment":    {base + "my%20id", base + "my%20id"},
+		"byte Go re-encodes": {base + "a|b", base + "a%7Cb"},
+		"unordered query":    {base + "my%20id?b=1&a=2", base + "my%20id?a=2&b=1"},
+		"encoded slash":      {base + "a%2Fb", base + "a%2Fb"},
+	}
+	for name, tc := range accepted {
+		t.Run(name, func(t *testing.T) {
+			server := setupTestServer(t)
+			body := validLodgeBody()
+			body.Path = tc.lodged
+			out := lodgeAndDecode(t, server, principal, body)
+			got := decodeGetCliPresence(t, doGetCliPresence(t, server, principal, out.RequestID))
+			assert.Equal(t, tc.stored, got.Path)
+		})
+	}
+
+	for name, path := range map[string]string{
+		"raw space":                   base + "my id",
+		"bad percent esc":             base + "bad%zzid",
+		"encoded letter":              "/api/v1/accounts/%61dmin",
+		"encoded dot segment":         base + "%2E%2E/x",
+		"canonical form over the cap": base + strings.Repeat("|", cliPresenceMaxPathLen/2),
+		"percent sign cut short":      base + "a%2",
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			body := validLodgeBody()
+			body.Path = path
+			rec := doLodgeCliPresence(t, setupTestServer(t), principal, body)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Equal(t, "INVALID_ACTION", errCode(t, rec.Body.Bytes()))
+		})
+	}
+}
+
 // --- read ---
 
 func TestHandleGetCliPresenceRequest_Success(t *testing.T) {

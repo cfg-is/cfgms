@@ -1302,6 +1302,29 @@ func TestWebAuthnPresenceBegin_PartialBindingRejected(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+// A begin body whose path is not an absolute, parseable request path is rejected up front.
+func TestWebAuthnPresenceBegin_UnparsableBindingPathRejected(t *testing.T) {
+	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
+	_, pubKey := generateSyntheticCredential(t)
+	injectSignCredential(t, server, username, []byte("bad-path-cred"), pubKey, 0)
+	principal := principalForAccount(t, server, username)
+	for name, path := range map[string]string{
+		"bad percent escape": "/api/v1/test/presence-action/bad%zzid",
+		"relative path":      "api/v1/test/presence-action/x",
+		"absolute URL":       "https://controller.example/api/v1/test/presence-action/x",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := doPresenceBeginWithAction(t, server, principal, presenceActionBinding{
+				Method: http.MethodPost, Path: path, BodyHash: emptyBodyHashHex, PermissionID: "module:approve",
+			})
+			require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, "INVALID_REQUEST", errCode(t, rec.Body.Bytes()))
+			_, pending := server.webAuthnPresenceSessions.Load(principal.ID)
+			assert.False(t, pending, "a refused begin must leave no pending ceremony")
+		})
+	}
+}
+
 // --- Issue #2966: first-passkey enrollment via magic link ---
 
 // setupEnrollServer creates a test server with a WebAuthn RP configured for the

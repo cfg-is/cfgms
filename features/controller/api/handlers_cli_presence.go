@@ -40,9 +40,11 @@ package api
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -107,8 +109,9 @@ var cliPresenceAllowedMethods = map[string]struct{}{
 // isDisplaySafeActionPath reports whether p is a bounded, absolute request path made
 // only of printable ASCII (0x21–0x7E).
 //
-// Both halves matter. requirePermission compares the bound path against r.URL.Path, so
-// a path that cannot appear there is never useful; and the relay page renders this
+// Both halves matter. requirePermission compares the bound path against the escaped
+// (percent-encoded) request path, which holds no byte outside this set, so a path that
+// cannot appear there is never useful; and the relay page renders this
 // value as the consent text an admin authorizes with a security-key gesture, so it must
 // not be able to carry control characters, spaces, or bidi-override codepoints that
 // would make the rendered action read as a different one. Rejecting every byte above
@@ -124,6 +127,66 @@ func isDisplaySafeActionPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// lodgedActionPath returns the canonical form of a lodged request target: the one form
+// that is stored, rendered as consent text and compared at use. ok is false when p or
+// its canonical form is not display-safe, or when the path percent-encodes a character
+// that never needs it: the router acts on the decoded path, so "/accounts/%61dmin"
+// would show an admin hex digits for a request that acts on "admin".
+func lodgedActionPath(p string) (canonical string, ok bool) {
+	if !isDisplaySafeActionPath(p) {
+		return "", false
+	}
+	canonical, ok = canonicalizeBindingTarget(p)
+	if !ok || !isDisplaySafeActionPath(canonical) {
+		return "", false
+	}
+	escapedPath, _, _ := strings.Cut(canonical, "?")
+	return canonical, !escapesUnreservedByte(escapedPath)
+}
+
+// rfc3986Unreserved is the set of characters a URL path never needs to percent-encode.
+const rfc3986Unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+
+// escapesUnreservedByte reports whether a validly percent-encoded path encodes an RFC
+// 3986 unreserved character.
+func escapesUnreservedByte(escapedPath string) bool {
+	rest := escapedPath
+	for {
+		_, after, found := strings.Cut(rest, "%")
+		if !found {
+			return false
+		}
+		if len(after) < 2 {
+			return true
+		}
+		decoded, err := hex.DecodeString(after[:2])
+		if err != nil || strings.IndexByte(rfc3986Unreserved, decoded[0]) >= 0 {
+			return true
+		}
+		rest = after[2:]
+	}
+}
+
+// validateCliPresenceLodgeBody checks the action a lodge body names and returns the
+// canonical path to store. A non-empty code is the 400 error code to answer with.
+func validateCliPresenceLodgeBody(body *LodgeCliPresenceRequestBody) (actionPath, message, code string) {
+	if _, methodOK := cliPresenceAllowedMethods[body.Method]; !methodOK {
+		return "", "method must be a standard HTTP method", "INVALID_ACTION"
+	}
+	actionPath, pathOK := lodgedActionPath(body.Path)
+	if !pathOK {
+		return "", "path must be an absolute, validly percent-encoded request path of printable ASCII", "INVALID_ACTION"
+	}
+	if !isValidVerifierHash(body.BodyHash) {
+		return "", "body_sha256 must be a SHA-256 hex digest", "INVALID_BODY_HASH"
+	}
+	req, presenceRequired := permissionAssurance[body.Permission]
+	if body.Permission == "" || !presenceRequired || !req.RequireUserPresence {
+		return "", "permission must name a RequireUserPresence-gated permission", "INVALID_PERMISSION"
+	}
+	return actionPath, "", ""
 }
 
 // errCliPresenceRequestAlreadyCollected signals a lost compare-and-set at collect
@@ -373,24 +436,9 @@ func (s *Server) handleLodgeCliPresenceRequest(w http.ResponseWriter, r *http.Re
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
 		return
 	}
-	if _, methodOK := cliPresenceAllowedMethods[body.Method]; !methodOK {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"method must be a standard HTTP method", "INVALID_ACTION")
-		return
-	}
-	if !isDisplaySafeActionPath(body.Path) {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"path must be an absolute request path of printable ASCII", "INVALID_ACTION")
-		return
-	}
-	if !isValidVerifierHash(body.BodyHash) {
-		s.writeErrorResponse(w, http.StatusBadRequest, "body_sha256 must be a SHA-256 hex digest", "INVALID_BODY_HASH")
-		return
-	}
-	req, presenceRequired := permissionAssurance[body.Permission]
-	if body.Permission == "" || !presenceRequired || !req.RequireUserPresence {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"permission must name a RequireUserPresence-gated permission", "INVALID_PERMISSION")
+	actionPath, message, code := validateCliPresenceLodgeBody(&body)
+	if code != "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, message, code)
 		return
 	}
 
@@ -407,7 +455,7 @@ func (s *Server) handleLodgeCliPresenceRequest(w http.ResponseWriter, r *http.Re
 		Status:              cliPresenceRequestStatusPending,
 		LodgedByPrincipalID: principal.ID,
 		Method:              body.Method,
-		Path:                body.Path,
+		Path:                actionPath,
 		BodyHash:            body.BodyHash,
 		PermissionID:        body.Permission,
 		UserCode:            userCode,
