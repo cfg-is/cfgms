@@ -26,24 +26,29 @@ package database
 // have called Begin or BeginTx before it. The check enforces both, and a DO block, which
 // always runs in a transaction, cannot hold one.
 //
-// New tables are exempt. A table created in the same schema version as the statement
-// was empty when the statement first ran, so there was nothing to lock. The exemption
-// is a comment line directly above the statement literal:
+// Tables of the current schema version are exempt. A table that the current schema
+// version creates was empty when the statement first ran, so there was nothing to lock.
+// The exemption is a comment line directly above the statement literal:
 //
 //	// schema:new-table <table> since=<n>      (Go; the // may be followed by no space)
 //	-- schema:new-table <table> since=<n>      (SQL, on the line before the statement)
 //
-// The marker is valid only when testdata/table_versions_baseline.txt records <table> at
-// version n, n <= SchemaVersion, and the statement's own target table is <table>.
-// Because the file's lines are never edited and SchemaVersion only rises, a marker
-// never goes stale: a table recorded at version 1 can not be claimed new at version 2.
+// The marker is valid only when since == SchemaVersion, SchemaVersion > 1,
+// testdata/table_versions_baseline.txt records <table> at version since, and the
+// statement's own target table is <table>. The file's lines are never edited, so a
+// table recorded at an older version can never be marked; a table recorded at version 1
+// predates the first SchemaVersion rise and may hold rows in any deployed database. A
+// marker is refused once SchemaVersion rises above its since. The change that raises
+// SchemaVersion must therefore bring each marked statement to its online form; the
+// baseline below is not a way around that, because it may only shrink.
 // A CREATE TABLE whose table has no line in that file fails, so a new table must add a
 // line (with the current SchemaVersion) in the same change.
 //
 // Grandfathering: testdata/lock_hazard_baseline.txt lists, exactly, the flagged
 // statements that existed before this check. A flagged statement that matches a line
-// is allowed. The list may only shrink: a line that matches no flagged statement fails
-// the check, and adding a line is a reviewed exception (its header says so).
+// is allowed, marked or not. The list may only shrink: a line that matches no flagged
+// statement fails the check, and adding a line is a reviewed exception (its header says
+// so).
 //
 // The scanner anchors on the start of a statement, so a literal that merely mentions
 // DDL keywords (a regexp, an error message) is not a statement. It folds constant
@@ -438,14 +443,8 @@ func markerProblem(st lockStatement, hazards []lockHazard, versions map[string]i
 	}
 	table := normTable(m[1])
 	since, _ := strconv.Atoi(m[2])
-	recorded, listed := versions[table]
-	switch {
-	case !listed:
-		return fmt.Sprintf("its marker names table %s, which has no line in %s", table, tableVersionsPath)
-	case since > ceiling:
-		return fmt.Sprintf("its marker since=%d is above SchemaVersion (%d)", since, ceiling)
-	case since != recorded:
-		return fmt.Sprintf("its marker says table %s is new in schema version %d, but %s records it at version %d", table, since, tableVersionsPath, recorded)
+	if p := markerVersionProblem(table, since, versions, ceiling); p != "" {
+		return p
 	}
 	for _, h := range hazards {
 		if h.Table != table {
@@ -455,19 +454,62 @@ func markerProblem(st lockStatement, hazards []lockHazard, versions map[string]i
 	return ""
 }
 
+// markerVersionProblem returns why a marker does not name a table that the current
+// schema version creates, or "" when it does: ceiling must be above 1, since must equal
+// ceiling, and the table must be recorded at since.
+func markerVersionProblem(table string, since int, versions map[string]int, ceiling int) string {
+	recorded, listed := versions[table]
+	switch {
+	case ceiling <= 1:
+		return fmt.Sprintf("the marker cannot be used while SchemaVersion is %d: every table recorded so far may hold rows in a deployed database", ceiling)
+	case !listed:
+		return fmt.Sprintf("its marker names table %s, which has no line in %s", table, tableVersionsPath)
+	case since > ceiling:
+		return fmt.Sprintf("its marker since=%d is above SchemaVersion (%d)", since, ceiling)
+	case since < ceiling:
+		return fmt.Sprintf("its marker since=%d is below SchemaVersion (%d): a marker is valid only in the schema version that creates the table", since, ceiling)
+	case since != recorded:
+		return fmt.Sprintf("its marker says table %s is new in schema version %d, but %s records it at version %d", table, since, tableVersionsPath, recorded)
+	}
+	return ""
+}
+
 // lockKey is the identity of a grandfathered statement.
 func lockKey(st lockStatement) string { return baselineKey(st.schemaStatement) }
 
 // flaggedLockKeys returns the sorted, unique identities of every statement that has a
-// lock hazard, exemptions not considered. It is what the baseline file must hold.
+// lock hazard, marked or not.
 func flaggedLockKeys(stmts []lockStatement) []string {
+	return lockKeysWhere(stmts, func(lockStatement, []lockHazard) bool { return true })
+}
+
+// baselineLockKeys returns what the baseline file must hold: the flagged statements
+// that no valid new-table marker exempts. A statement the baseline lists is governed by
+// its line whatever its marker says, so adding a marker to it does not turn the line
+// stale.
+func baselineLockKeys(stmts []lockStatement, baseline []string, tableVersions string, ceiling int) []string {
+	// A bad line is reported by checkLockStatements; here its table is unlisted, so a
+	// marker that names it stays refused.
+	versions, _ := parseTableVersions(tableVersions, ceiling)
+	listed := map[string]bool{}
+	for _, b := range baseline {
+		listed[b] = true
+	}
+	return lockKeysWhere(stmts, func(st lockStatement, hazards []lockHazard) bool {
+		return listed[lockKey(st)] || markerProblem(st, hazards, versions, ceiling) != ""
+	})
+}
+
+func lockKeysWhere(stmts []lockStatement, keep func(lockStatement, []lockHazard) bool) []string {
 	seen := map[string]bool{}
 	var keys []string
 	for _, st := range stmts {
-		if len(analyzeLock(st.Text).Hazards) > 0 && !seen[lockKey(st)] {
-			seen[lockKey(st)] = true
-			keys = append(keys, lockKey(st))
+		hazards := analyzeLock(st.Text).Hazards
+		if len(hazards) == 0 || seen[lockKey(st)] || !keep(st, hazards) {
+			continue
 		}
+		seen[lockKey(st)] = true
+		keys = append(keys, lockKey(st))
 	}
 	sort.Strings(keys)
 	return keys
@@ -526,6 +568,42 @@ func checkLockStatements(stmts []lockStatement, baseline []string, tableVersions
 		if !inBaseline[b] {
 			problems = append(problems, fmt.Sprintf("baseline line %q matches no flagged statement in the tree; remove it", b))
 		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+// lockTreeProblems is the whole-tree assertion and returns nothing when the tree
+// passes: the problems of checkLockStatements, every difference between the baseline
+// and baselineLockKeys, and a baseline longer than existingFlaggedCount.
+func lockTreeProblems(stmts []lockStatement, baseline []string, tableVersions string, ceiling int) []string {
+	problems := checkLockStatements(stmts, baseline, tableVersions, ceiling)
+	problems = append(problems, baselineMismatch(baselineLockKeys(stmts, baseline, tableVersions, ceiling), baseline)...)
+	if len(baseline) > existingFlaggedCount {
+		problems = append(problems, fmt.Sprintf("the baseline holds %d lines, above the %d it was frozen at; it may only shrink", len(baseline), existingFlaggedCount))
+	}
+	return problems
+}
+
+// baselineMismatch returns one problem per difference between want, which holds each
+// key once, and the baseline lines. A line listed twice is a difference.
+func baselineMismatch(want, baseline []string) []string {
+	lines := map[string]int{}
+	for _, b := range baseline {
+		lines[b]++
+	}
+	var problems []string
+	for _, k := range want {
+		switch n := lines[k]; {
+		case n == 0:
+			problems = append(problems, fmt.Sprintf("the baseline has no line for flagged statement %q, which no valid new-table marker exempts", k))
+		case n > 1:
+			problems = append(problems, fmt.Sprintf("the baseline lists %q %d times", k, n))
+		}
+		delete(lines, k)
+	}
+	for b := range lines {
+		problems = append(problems, fmt.Sprintf("the baseline holds %q, which is not a flagged statement of the tree", b))
 	}
 	sort.Strings(problems)
 	return problems
@@ -625,12 +703,8 @@ func TestSchemaLockCheck_CurrentTreePasses(t *testing.T) {
 	baseline := parseBaseline(readFileString(t, lockBaselinePath))
 	versions := readFileString(t, tableVersionsPath)
 
-	assert.Empty(t, checkLockStatements(stmts, baseline, versions, SchemaVersion))
-
-	assert.ElementsMatch(t, flaggedLockKeys(stmts), baseline,
-		"the baseline holds exactly the flagged statements the scanner finds")
+	assert.Empty(t, lockTreeProblems(stmts, baseline, versions, SchemaVersion))
 	assert.NotEmpty(t, baseline)
-	assert.LessOrEqual(t, len(baseline), existingFlaggedCount, "the baseline may only shrink")
 
 	tables, problems := parseTableVersions(versions, SchemaVersion)
 	require.Empty(t, problems)
@@ -885,38 +959,73 @@ func TestSchemaLockCheck_RejectsConstraintWithoutNotValid(t *testing.T) {
 }
 
 func TestSchemaLockCheck_NewTableMarkerExemption(t *testing.T) {
-	const idx = "CREATE INDEX IF NOT EXISTS idx ON new_t(c)"
+	const idx = "CREATE INDEX IF NOT EXISTS idx ON newer_t(c)"
 	withMarker := func(marker, stmt string) string {
 		return "func f() {\n\t" + marker + "\n\t_ = `" + stmt + "`\n}"
 	}
 
 	t.Run("valid marker passes", func(t *testing.T) {
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table new_t since=2", idx)))
-		assert.Empty(t, checkLockGo(t, withMarker("//schema:new-table new_t since=2", idx)), "no space after //")
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table NEW_T since=2", idx)), "table names compare case-insensitively")
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "CREATE UNIQUE INDEX i ON newer_t(c)")), "since equal to the ceiling")
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table new_t since=2", "ALTER TABLE new_t ADD CONSTRAINT ck CHECK (a > 0)")))
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table new_t since=2", "ALTER TABLE new_t ADD CONSTRAINT uq UNIQUE (a)")))
+		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table newer_t since=3", idx)))
+		assert.Empty(t, checkLockGo(t, withMarker("//schema:new-table newer_t since=3", idx)), "no space after //")
+		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table NEWER_T since=3", idx)), "table names compare case-insensitively")
+		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "CREATE UNIQUE INDEX i ON newer_t(c)")))
+		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "ALTER TABLE newer_t ADD CONSTRAINT ck CHECK (a > 0)")))
+		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "ALTER TABLE newer_t ADD CONSTRAINT uq UNIQUE (a)")))
 	})
 	t.Run("a marker in a slice literal and a package variable", func(t *testing.T) {
-		assert.Empty(t, checkLockGo(t, "var idx = []string{\n\t// schema:new-table new_t since=2\n\t\"CREATE INDEX i ON new_t(a)\",\n\t// schema:new-table new_t since=2\n\t\"CREATE INDEX j ON new_t(b)\",\n}"))
-		assert.Empty(t, checkLockGo(t, "// schema:new-table new_t since=2\nvar q = `CREATE INDEX i ON new_t(a)`"))
+		assert.Empty(t, checkLockGo(t, "var idx = []string{\n\t// schema:new-table newer_t since=3\n\t\"CREATE INDEX i ON newer_t(a)\",\n\t// schema:new-table newer_t since=3\n\t\"CREATE INDEX j ON newer_t(b)\",\n}"))
+		assert.Empty(t, checkLockGo(t, "// schema:new-table newer_t since=3\nvar q = `CREATE INDEX i ON newer_t(a)`"))
 	})
 	t.Run("the marker is checked against the table versions file", func(t *testing.T) {
 		// The table was created in version 1: it is not empty when a later version adds an index.
-		problems := checkLockGo(t, withMarker("// schema:new-table existing_t since=2", "CREATE INDEX i ON existing_t(c)"))
+		problems := checkLockGo(t, withMarker("// schema:new-table existing_t since=3", "CREATE INDEX i ON existing_t(c)"))
 		require.Len(t, problems, 1)
 		assert.Contains(t, problems[0], "records it at version 1")
-		// Claiming the recorded version of an old table is valid: the index shipped with the table.
-		assert.Empty(t, checkLockGo(t, withMarker("// schema:new-table existing_t since=1", "CREATE INDEX i ON existing_t(c)")))
 
-		problems = checkLockGo(t, withMarker("// schema:new-table new_t since=3", idx))
-		require.Len(t, problems, 1, "since must equal the recorded version")
-		assert.Contains(t, problems[0], "records it at version 2")
-
-		problems = checkLockGo(t, withMarker("// schema:new-table not_listed since=2", "CREATE INDEX i ON not_listed(c)"))
+		problems = checkLockGo(t, withMarker("// schema:new-table not_listed since=3", "CREATE INDEX i ON not_listed(c)"))
 		require.Len(t, problems, 1)
 		assert.Contains(t, problems[0], "no line in")
+	})
+	t.Run("since below the ceiling fails", func(t *testing.T) {
+		// new_t is recorded at version 2, so the marker was valid until SchemaVersion rose to 3.
+		problems := checkLockGo(t, withMarker("// schema:new-table new_t since=2", "CREATE INDEX i ON new_t(c)"))
+		require.Len(t, problems, 1)
+		assert.Contains(t, problems[0], "since=2 is below SchemaVersion (3)")
+
+		problems = checkLockGo(t, withMarker("// schema:new-table existing_t since=1", "CREATE INDEX i ON existing_t(c)"))
+		require.Len(t, problems, 1, "claiming the recorded version of an old table is not enough")
+		assert.Contains(t, problems[0], "since=1 is below SchemaVersion (3)")
+
+		problems = checkLockSQL(t, "-- schema:new-table new_t since=2\nCREATE INDEX i ON new_t(c);\n")
+		require.Len(t, problems, 1)
+		assert.Contains(t, problems[0], "since=2 is below SchemaVersion (3)")
+	})
+	t.Run("a table recorded at version 1 can never be marked", func(t *testing.T) {
+		const versions = "# header\nexisting_t 1\n"
+		stmts := lockStmts(t, "x.go", "package database\n\n"+withMarker("// schema:new-table existing_t since=1", "CREATE INDEX i ON existing_t(c)"))
+		require.Len(t, stmts, 1)
+		for _, tc := range []struct {
+			ceiling int
+			reason  string
+		}{
+			{1, "cannot be used while SchemaVersion is 1"},
+			{lockCeiling, "since=1 is below SchemaVersion (3)"},
+		} {
+			t.Run(fmt.Sprintf("ceiling %d", tc.ceiling), func(t *testing.T) {
+				parsed, bad := parseTableVersions(versions, tc.ceiling)
+				require.Empty(t, bad)
+				assert.Contains(t, markerProblem(stmts[0], analyzeLock(stmts[0].Text).Hazards, parsed, tc.ceiling), tc.reason)
+
+				problems := checkLockStatements(stmts, nil, versions, tc.ceiling)
+				require.Len(t, problems, 1)
+				assert.Contains(t, problems[0], tc.reason)
+			})
+		}
+	})
+	t.Run("a valid marker on a listed statement still matches its line", func(t *testing.T) {
+		body := withMarker("// schema:new-table newer_t since=3", idx)
+		assert.Empty(t, checkLockGo(t, body, "x.go|f|"+idx))
+		assert.Len(t, checkLockGo(t, body, "x.go|f|"+idx, "x.go|f|CREATE INDEX other ON newer_t(c)"), 1)
 	})
 	t.Run("since above the ceiling fails", func(t *testing.T) {
 		problems := checkLockStatements(
@@ -928,39 +1037,89 @@ func TestSchemaLockCheck_NewTableMarkerExemption(t *testing.T) {
 		assert.Len(t, bad, 1)
 	})
 	t.Run("the statement must target the marked table", func(t *testing.T) {
-		problems := checkLockGo(t, withMarker("// schema:new-table new_t since=2", "CREATE INDEX i ON existing_t(c)"))
+		problems := checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "CREATE INDEX i ON existing_t(c)"))
 		require.Len(t, problems, 1)
 		assert.Contains(t, problems[0], "targets table existing_t")
 
-		problems = checkLockGo(t, withMarker("// schema:new-table new_t since=2", "ALTER TABLE existing_t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES new_t(id)"))
+		problems = checkLockGo(t, withMarker("// schema:new-table newer_t since=3", "ALTER TABLE existing_t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES newer_t(id)"))
 		assert.Len(t, problems, 1, "naming the table only as a reference target is not enough")
 	})
 	t.Run("a marker must be directly above and own its line", func(t *testing.T) {
-		assert.Len(t, checkLockGo(t, "func f() {\n\t// schema:new-table new_t since=2\n\n\t_ = `"+idx+"`\n}"), 1, "blank line between")
-		assert.Len(t, checkLockGo(t, "func f() {\n\t// schema:new-table new_t since=2\n\t// why\n\t_ = `"+idx+"`\n}"), 1, "another comment between")
-		assert.Len(t, checkLockGo(t, "var s = []string{\n\t\"SELECT 1\", // schema:new-table new_t since=2\n\t\"CREATE INDEX i ON new_t(a)\",\n}"), 1, "trailing comment of the previous line")
-		assert.Len(t, checkLockGo(t, "func f() {\n\t_ = `"+idx+"` // schema:new-table new_t since=2\n}"), 1, "comment after the statement")
-		assert.Len(t, checkLockGo(t, "// schema:new-table new_t since=2\nfunc f() {\n\t_ = `"+idx+"`\n}"), 1, "comment above the function, not the literal")
+		assert.Len(t, checkLockGo(t, "func f() {\n\t// schema:new-table newer_t since=3\n\n\t_ = `"+idx+"`\n}"), 1, "blank line between")
+		assert.Len(t, checkLockGo(t, "func f() {\n\t// schema:new-table newer_t since=3\n\t// why\n\t_ = `"+idx+"`\n}"), 1, "another comment between")
+		assert.Len(t, checkLockGo(t, "var s = []string{\n\t\"SELECT 1\", // schema:new-table newer_t since=3\n\t\"CREATE INDEX i ON newer_t(a)\",\n}"), 1, "trailing comment of the previous line")
+		assert.Len(t, checkLockGo(t, "func f() {\n\t_ = `"+idx+"` // schema:new-table newer_t since=3\n}"), 1, "comment after the statement")
+		assert.Len(t, checkLockGo(t, "// schema:new-table newer_t since=3\nfunc f() {\n\t_ = `"+idx+"`\n}"), 1, "comment above the function, not the literal")
 	})
 	t.Run("malformed markers fail", func(t *testing.T) {
 		for _, m := range []string{
-			"// schema:new-table new_t", "// schema:new-table new_t since=x", "// schema:new-table since=2",
-			"// schema:new-table new_t since=2 extra", "// schema:contract unused-since=2",
-			"// schema:new-table  new_t   since=2.", "/* schema:new-table new_t since=2 */",
+			"// schema:new-table newer_t", "// schema:new-table newer_t since=x", "// schema:new-table since=3",
+			"// schema:new-table newer_t since=3 extra", "// schema:contract unused-since=2",
+			"// schema:new-table  newer_t   since=3.", "/* schema:new-table newer_t since=3 */",
 		} {
 			assert.Len(t, checkLockGo(t, withMarker(m, idx)), 1, m)
 		}
 	})
 	t.Run("SQL marker", func(t *testing.T) {
-		assert.Empty(t, checkLockSQL(t, "-- schema:new-table new_t since=2\nCREATE INDEX i ON new_t(c);\n"))
-		assert.Empty(t, checkLockSQL(t, "CREATE TABLE IF NOT EXISTS new_t (c INT);\n\n-- schema:new-table new_t since=2\nCREATE INDEX i ON new_t(c);\n"))
-		assert.Len(t, checkLockSQL(t, "-- schema:new-table new_t since=2\nCREATE INDEX i ON new_t(c);\nCREATE INDEX j ON new_t(d);\n"), 1, "the marker covers the next statement only")
-		assert.Len(t, checkLockSQL(t, "-- schema:new-table existing_t since=2\nCREATE INDEX i ON existing_t(c);\n"), 1)
-		assert.Len(t, checkLockSQL(t, "-- schema:new-table new_t since=2\n\nCREATE INDEX i ON new_t(c);\n"), 1)
+		assert.Empty(t, checkLockSQL(t, "-- schema:new-table newer_t since=3\nCREATE INDEX i ON newer_t(c);\n"))
+		assert.Empty(t, checkLockSQL(t, "CREATE TABLE IF NOT EXISTS newer_t (c INT);\n\n-- schema:new-table newer_t since=3\nCREATE INDEX i ON newer_t(c);\n"))
+		assert.Len(t, checkLockSQL(t, "-- schema:new-table newer_t since=3\nCREATE INDEX i ON newer_t(c);\nCREATE INDEX j ON newer_t(d);\n"), 1, "the marker covers the next statement only")
+		assert.Len(t, checkLockSQL(t, "-- schema:new-table existing_t since=3\nCREATE INDEX i ON existing_t(c);\n"), 1)
+		assert.Len(t, checkLockSQL(t, "-- schema:new-table newer_t since=3\n\nCREATE INDEX i ON newer_t(c);\n"), 1)
 	})
 	t.Run("the marker does not exempt the CONCURRENTLY rules", func(t *testing.T) {
-		problems := checkLockSQL(t, "-- schema:new-table new_t since=2\nCREATE INDEX CONCURRENTLY i ON new_t(c);\nSELECT 1;\n")
+		problems := checkLockSQL(t, "-- schema:new-table newer_t since=3\nCREATE INDEX CONCURRENTLY i ON newer_t(c);\nSELECT 1;\n")
 		assert.NotEmpty(t, problems)
+	})
+}
+
+func TestSchemaLockCheck_TreeAssertionHonoursOnlyValidMarkers(t *testing.T) {
+	const table = "func f() {\n\t_ = `CREATE TABLE IF NOT EXISTS newer_t (c INT)`\n"
+	const index = "\t_ = `CREATE INDEX IF NOT EXISTS idx ON newer_t(c)`\n}"
+	const key = "x.go|f|CREATE INDEX IF NOT EXISTS idx ON newer_t(c)"
+	tree := func(t *testing.T, body string, ceiling int, versions string, baseline ...string) []string {
+		t.Helper()
+		return lockTreeProblems(lockStmts(t, "x.go", "package database\n\n"+body+"\n"), baseline, versions, ceiling)
+	}
+
+	t.Run("a valid marker passes with an empty baseline", func(t *testing.T) {
+		assert.Empty(t, tree(t, table+"\t// schema:new-table newer_t since=3\n"+index, lockCeiling, lockVersions))
+	})
+	t.Run("the same statement without the marker fails", func(t *testing.T) {
+		problems := tree(t, table+index, lockCeiling, lockVersions)
+		require.NotEmpty(t, problems)
+		assert.Contains(t, strings.Join(problems, "\n"), "use the online form")
+		assert.Contains(t, strings.Join(problems, "\n"), "the baseline has no line for flagged statement")
+	})
+	t.Run("a marker of an older schema version fails", func(t *testing.T) {
+		body := "func f() {\n\t// schema:new-table new_t since=2\n\t_ = `CREATE INDEX i ON new_t(c)`\n}"
+		assert.Contains(t, strings.Join(tree(t, body, lockCeiling, lockVersions), "\n"), "since=2 is below SchemaVersion (3)")
+	})
+	t.Run("a marker is refused while the ceiling is 1", func(t *testing.T) {
+		body := "func f() {\n\t// schema:new-table existing_t since=1\n\t_ = `CREATE INDEX i ON existing_t(c)`\n}"
+		assert.Contains(t, strings.Join(tree(t, body, 1, "# header\nexisting_t 1\n"), "\n"), "cannot be used while SchemaVersion is 1")
+	})
+	t.Run("a listed statement keeps its line when it also carries a valid marker", func(t *testing.T) {
+		assert.Empty(t, tree(t, table+"\t// schema:new-table newer_t since=3\n"+index, lockCeiling, lockVersions, key))
+	})
+	t.Run("a line for a statement that is gone fails", func(t *testing.T) {
+		problems := tree(t, lockInFunc("SELECT 1"), lockCeiling, lockVersions, key)
+		assert.Contains(t, strings.Join(problems, "\n"), "is not a flagged statement of the tree")
+	})
+	t.Run("a line listed twice fails", func(t *testing.T) {
+		assert.Equal(t, []string{`the baseline lists "` + key + `" 2 times`}, tree(t, table+index, lockCeiling, lockVersions, key, key))
+	})
+	t.Run("a baseline above its frozen size fails", func(t *testing.T) {
+		var body strings.Builder
+		var baseline []string
+		for i := 0; i <= existingFlaggedCount; i++ {
+			stmt := fmt.Sprintf("CREATE INDEX i%d ON existing_t(c)", i)
+			body.WriteString("var _ = `" + stmt + "`\n")
+			baseline = append(baseline, "x.go|-|"+stmt)
+		}
+		problems := tree(t, body.String(), lockCeiling, lockVersions, baseline...)
+		require.Len(t, problems, 1)
+		assert.Contains(t, problems[0], "it may only shrink")
 	})
 }
 
