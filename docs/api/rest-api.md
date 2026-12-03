@@ -4146,15 +4146,50 @@ cert_fingerprint: "sha256:..."
 
 ### Opting out of bundle discovery
 
-To force API key auth and skip bundle auto-discovery entirely:
+Two settings stop `cfg` from reading an admin bundle file: the `--no-bundle` flag and
+an empty `CFGMS_ADMIN_BUNDLE`. Neither one selects another kind of credential. Most
+`cfg` commands authenticate with an admin bundle, with the stored session from
+`cfg connect` / `cfg login`, or with a selected authenticator (`--authenticator` or
+`CFGMS_AUTHENTICATOR`), and with nothing else; this subsection describes those
+commands.
+
+**`--no-bundle`** skips the bundle lookup and the stored session, which leaves the
+command without a credential. Most commands, `cfg token list` among them, then fail
+with the `no credential found` error:
 
 ```bash
-# Explicit flag
+# Fails with "no credential found": no bundle is looked up and the stored session is not used
 cfg --no-bundle token list
+```
 
-# Set env var to empty string (explicit opt-out; unset env var still triggers lookup)
+**`CFGMS_ADMIN_BUNDLE=""`** (set to an empty value) reads no bundle file: not the
+default locations, and not a path given with `--bundle`. What the command uses
+instead depends on how it is called:
+
+- Called without `--bundle`, `--url` and `CFGMS_API_URL`, it uses the stored session
+  from `cfg connect` / `cfg login` when a usable one is stored (one that has not
+  passed its absolute expiry). When none is, it is left without a credential, as
+  with `--no-bundle`.
+- Called with `--bundle`, `--url` or `CFGMS_API_URL`, it does not use the stored
+  session, so it is left without a credential.
+
+```bash
+# Runs on the stored session; fails with "no credential found" when no usable session is stored
 CFGMS_ADMIN_BUNDLE="" cfg token list
 ```
+
+An unset `CFGMS_ADMIN_BUNDLE` is not an opt-out: the normal lookup described in
+[Bundle file location](#bundle-file-location) runs.
+
+A selected authenticator is used in place of the stored session and the bundle.
+`--bundle` or `--no-bundle` together with it is refused with an error.
+
+The `cfg webauthn` commands and `cfg credential renew` accept an admin bundle only,
+so they fail under either opt-out.
+
+[One-Shot Use Without a Session](../deployment/cfg-operator-guide.md#10-one-shot-use-without-a-session)
+in the operator guide describes how a named bundle, the empty variable and the stored
+session relate.
 
 ### Workstation security guidance
 
