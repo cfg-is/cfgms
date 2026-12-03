@@ -47,14 +47,24 @@ function makeRunRecord(overrides: Partial<Record<string, unknown>> = {}) {
 
 function makeBatchJob(overrides: Partial<Record<string, unknown>> = {}) {
   return {
-    id: 'bjob-1',
-    tenant_id: 'root',
-    selector: 'name:web*',
-    status: 'completed',
-    targets: ['s-1', 's-2'],
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:01:00Z',
-    initiated_by: 'admin',
+    ID: 'bjob-1',
+    TenantID: 'root',
+    Selector: 'name:web*',
+    Status: 'completed',
+    Targets: ['s-1', 's-2'],
+    CreatedAt: '2026-01-01T00:00:00Z',
+    UpdatedAt: '2026-01-01T00:01:00Z',
+    InitiatedBy: 'admin',
+    Steps: [
+      {
+        Index: 0,
+        StewardIDs: ['s-1', 's-2'],
+        Status: 'completed',
+        StartedAt: '2026-01-01T00:00:10Z',
+        CompletedAt: '2026-01-01T00:00:50Z',
+        FailedIDs: [],
+      },
+    ],
     ...overrides,
   }
 }
@@ -237,7 +247,7 @@ describe('RunsView — batch jobs section', () => {
       if (String(input).includes('/api/v1/runs') && !input.toString().includes('/jobs'))
         return Promise.resolve(makeRunsResponse([]))
       return Promise.resolve(
-        makeJobsResponse([makeBatchJob({ selector: '<b>inject</b>' })])
+        makeJobsResponse([makeBatchJob({ Selector: '<b>inject</b>' })])
       )
     })
     renderRunsView()
@@ -246,5 +256,51 @@ describe('RunsView — batch jobs section', () => {
     )
     expect(document.querySelector('b')).toBeNull()
     expect(screen.getByText('<b>inject</b>')).toBeInTheDocument()
+  })
+
+  it('opens a batch job from the batch jobs table', async () => {
+    const json = (data: unknown) =>
+      Promise.resolve(
+        new Response(JSON.stringify({ data, timestamp: new Date().toISOString() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+    fetchMock.mockImplementation((input) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/jobs/bjob-1')) {
+        return json(
+          makeBatchJob({
+            Steps: [
+              {
+                Index: 0,
+                StewardIDs: ['s-detail'],
+                Status: 'completed',
+                StartedAt: null,
+                CompletedAt: null,
+                FailedIDs: null,
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/api/v1/jobs')) return json([makeBatchJob()])
+      return json([])
+    })
+    renderRunsView()
+    const open = await screen.findByTestId('job-open-btn')
+    expect(open).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(open)
+    const panel = await screen.findByTestId('batch-job-panel')
+    expect(open).toHaveAttribute('aria-expanded', 'true')
+    expect(open).toHaveAttribute('aria-controls', panel.id)
+    expect(panel).toHaveAccessibleName('Batch job detail')
+    await waitFor(() => expect(panel).toHaveTextContent('s-detail'))
+
+    fireEvent.click(screen.getByTestId('batch-job-close-btn'))
+    expect(screen.queryByTestId('batch-job-panel')).toBeNull()
+    expect(open).toHaveAttribute('aria-expanded', 'false')
+    expect(open).toHaveFocus()
   })
 })
