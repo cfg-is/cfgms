@@ -2,9 +2,10 @@
 // Copyright 2026 Jordan Ritz
 //
 // Package oskeychain implements a cross-platform OS-native secret-store provider
-// for CFGMS. It holds the short-lived `cfg` session token in the operating
-// system's own credential store so the token is never written to disk as
-// cleartext.
+// for CFGMS. It holds small `cfg` operator secrets in the operating system's own
+// credential store so they are never written to disk as cleartext: the
+// short-lived session token and, in a native-only store, long-lived secrets such
+// as the cfg software authenticator key.
 //
 // Backends (selected at build time):
 //   - Windows: Credential Manager (CredRead/CredWrite/CredDelete, CRED_TYPE_GENERIC)
@@ -12,13 +13,25 @@
 //   - Linux:   Secret Service (libsecret) with a kernel session-keyring (keyctl)
 //     fallback for headless hosts with no Secret Service.
 //
-// A caller that stores a long-lived secret (the cfg software authenticator key)
-// passes ConfigNativeOnly to CreateSecretStore so the Linux kernel session
-// keyring, which is lost at logout and reboot, is never used for it.
+// How long an item lives depends on the platform and on how the store was
+// opened. A caller that stores a long-lived secret passes ConfigNativeOnly to
+// CreateSecretStore and gets a persistent store or an error:
+//   - Windows: a native-only store writes its items with
+//     CRED_PERSIST_LOCAL_MACHINE. They are kept for later logon sessions of the
+//     same user on the same machine and do not roam to other machines.
+//   - macOS: the login Keychain is persistent however the store was opened.
+//   - Linux: a native-only store uses only the Secret Service, which is
+//     persistent. The kernel session keyring, which is lost at logout and
+//     reboot, is refused.
 //
-// The provider stores only the small session token value. Larger credential
-// bundles use the machine-bound encrypted-file path (a separate story) because
-// a full bundle exceeds Windows Credential Manager's per-entry blob limit.
+// A store opened without ConfigNativeOnly is for the session token. On Windows
+// it stays session-scoped: its items are written with CRED_PERSIST_SESSION and
+// are gone at logoff. On Linux it may fall back to the kernel session keyring,
+// which has the same lifetime.
+//
+// The provider stores only small values. Larger credential bundles use the
+// machine-bound encrypted-file path (a separate story) because a full bundle
+// exceeds Windows Credential Manager's per-entry blob limit.
 package oskeychain
 
 import (
@@ -41,7 +54,7 @@ const (
 	// service + account pair (macOS Keychain, Secret Service attributes).
 	serviceName = "cfgms" //nolint:unused // cross-platform: used by provider_darwin.go and provider_linux.go, invisible to a GOOS=windows lint run
 
-	// maxSecretSize bounds the stored value to a session token. Windows
+	// maxSecretSize bounds the stored value to a small secret. Windows
 	// Credential Manager caps a CRED_TYPE_GENERIC blob at 2560 bytes
 	// (CRED_MAX_CREDENTIAL_BLOB_SIZE = 5*512); larger bundles use the
 	// encrypted-file path (story Out of Scope).
@@ -94,12 +107,29 @@ type sessionScopedBackend interface {
 	sessionScoped() bool
 }
 
+// persistentBackend is implemented by a backend whose entries are scoped to the
+// login session unless it is told otherwise (the Windows Credential Manager).
+// CreateSecretStore takes the persistent variant for a ConfigNativeOnly store.
+type persistentBackend interface {
+	// persistent returns the backend configured to write entries that outlive
+	// the login session.
+	persistent() backend
+}
+
 // ConfigNativeOnly is the CreateSecretStore config key that restricts the store
 // to the OS's persistent native credential store: the Windows Credential Manager,
-// the macOS login Keychain or the Linux Secret Service. A true value makes
-// CreateSecretStore return an error rather than a store backed by the Linux kernel
-// session keyring, which is lost at logout and reboot. The session-token callers
-// leave it unset and keep the keyring fallback.
+// the macOS login Keychain or the Linux Secret Service. A true value has two
+// effects:
+//   - On Windows the store writes every item with CRED_PERSIST_LOCAL_MACHINE: the
+//     item is persistent for that user on that machine, across logoff and reboot,
+//     and does not roam.
+//   - On Linux CreateSecretStore returns an error rather than a store backed by
+//     the kernel session keyring, which is lost at logout and reboot.
+//
+// The session-token callers leave it unset. On Windows their store stays
+// session-scoped: it writes with CRED_PERSIST_SESSION, so an item is gone at
+// logoff. On Linux it keeps the keyring fallback. The option changes nothing on
+// macOS, where the login Keychain is persistent either way.
 const ConfigNativeOnly = "native_only"
 
 // Provider implements interfaces.SecretProvider using the host OS keychain.
@@ -110,7 +140,9 @@ func (p *Provider) Name() string { return providerName }
 
 // Description returns a human-readable description.
 func (p *Provider) Description() string {
-	return "OS-native keychain secret storage (Windows Credential Manager, macOS Keychain, Linux Secret Service/keyring) for short-lived session tokens"
+	return "OS-native keychain secret storage (Windows Credential Manager, macOS Keychain, Linux Secret Service/keyring). " +
+		"A native-only store keeps long-lived secrets: on Windows its items persist per user and machine. " +
+		"Any other store is for short-lived session tokens and on Windows stays scoped to the logon session"
 }
 
 // GetVersion returns the provider version.
@@ -118,7 +150,7 @@ func (p *Provider) GetVersion() string { return providerVersion }
 
 // GetCapabilities returns the provider's capabilities. The OS store encrypts at
 // rest; the provider intentionally does not implement versioning, rotation,
-// metadata, or listing (it holds only the session token).
+// metadata, or listing (it holds a few small operator secrets).
 func (p *Provider) GetCapabilities() interfaces.ProviderCapabilities {
 	return interfaces.ProviderCapabilities{
 		SupportsVersioning:     false,
@@ -154,7 +186,8 @@ func (p *Provider) Available() (bool, error) {
 }
 
 // CreateSecretStore creates an OS-keychain-backed secret store. The backend is
-// selected by platform. The only config key read is ConfigNativeOnly (a bool).
+// selected by platform. The only config key read is ConfigNativeOnly (a bool); a
+// true value gives a persistent store or an error, see ConfigNativeOnly.
 func (p *Provider) CreateSecretStore(config map[string]interface{}) (interfaces.SecretStore, error) {
 	nativeOnly := false
 	if v, ok := config[ConfigNativeOnly]; ok {
@@ -170,29 +203,45 @@ func (p *Provider) CreateSecretStore(config map[string]interface{}) (interfaces.
 	if !b.available() {
 		return nil, errors.New("oskeychain: no OS keychain backend available on this host")
 	}
-	if ss, ok := b.(sessionScopedBackend); nativeOnly && ok && ss.sessionScoped() {
-		return nil, fmt.Errorf("oskeychain: no persistent OS keychain is available on this host (only the %s, which is lost at logout)", b.name())
+	if nativeOnly {
+		if b, err = nativeOnlyBackend(b); err != nil {
+			return nil, err
+		}
 	}
 	return newStore(b), nil
 }
 
+// nativeOnlyBackend returns the backend a ConfigNativeOnly store writes through.
+// A backend that is always scoped to the login session is refused. A backend that
+// is session-scoped only by default (persistentBackend) is replaced by its
+// persistent variant. Any other backend is persistent as it is.
+func nativeOnlyBackend(b backend) (backend, error) {
+	if ss, ok := b.(sessionScopedBackend); ok && ss.sessionScoped() {
+		return nil, fmt.Errorf("oskeychain: no persistent OS keychain is available on this host (only the %s, which is lost at logout)", b.name())
+	}
+	if pb, ok := b.(persistentBackend); ok {
+		return pb.persistent(), nil
+	}
+	return b, nil
+}
+
 // Store implements interfaces.SecretStore backed by an OS keychain. Only the
 // three core operations are real; the remaining contract methods are
-// unsupported (the provider holds a single short-lived token, not a versioned,
+// unsupported (the provider holds a few small operator secrets, not a versioned,
 // listable secret database).
 type Store struct {
 	backend backend
 	// casMu serializes CompareAndSwapSecret's read-check-write sequence against
 	// the version companion entry. This is in-process only — oskeychain is not
-	// cluster-capable (ClusterCapable returns false): it holds one local CLI
-	// session token, not state shared across controller nodes.
+	// cluster-capable (ClusterCapable returns false): it holds the local secrets
+	// of one cfg operator, not state shared across controller nodes.
 	casMu sync.Mutex
 }
 
 // newStore wraps a backend in a Store.
 func newStore(b backend) *Store { return &Store{backend: b} }
 
-// StoreSecret persists the session token in the OS keychain.
+// StoreSecret writes the secret to the OS keychain.
 func (s *Store) StoreSecret(_ context.Context, req *interfaces.SecretRequest) error {
 	if req == nil {
 		return errors.New("oskeychain: secret request is nil")
@@ -215,8 +264,8 @@ func (s *Store) StoreSecret(_ context.Context, req *interfaces.SecretRequest) er
 	return nil
 }
 
-// GetSecret retrieves the session token from the OS keychain. Only Key and
-// Value are populated — the OS store holds the token alone, not metadata.
+// GetSecret retrieves the secret from the OS keychain. Only Key and Value are
+// populated — the OS store holds the value alone, not metadata.
 func (s *Store) GetSecret(_ context.Context, key string) (*interfaces.Secret, error) {
 	value, err := s.backend.get(key)
 	if err != nil {
@@ -235,7 +284,7 @@ func (s *Store) GetSecret(_ context.Context, key string) (*interfaces.Secret, er
 	}, nil
 }
 
-// DeleteSecret removes the session token from the OS keychain.
+// DeleteSecret removes the secret from the OS keychain.
 func (s *Store) DeleteSecret(_ context.Context, key string) error {
 	if err := s.backend.del(key); err != nil {
 		return fmt.Errorf("oskeychain: delete %q: %w", key, err)
@@ -252,7 +301,7 @@ func (s *Store) DeleteSecret(_ context.Context, key string) error {
 // this provider has no notion of expiry at all — StoreSecret ignores
 // SecretRequest.TTL, GetSecret never refuses a record as expired, and nothing
 // records an ExpiresAt — so no stored record can ever be in the expired state the
-// rule is about. It holds one local CLI session token, not TTL-bounded claims.
+// rule is about. It holds local cfg operator secrets, not TTL-bounded claims.
 func (s *Store) CompareAndSwapSecret(_ context.Context, key string, expectedVersion int, req *interfaces.SecretRequest) (int, bool, error) {
 	if req == nil {
 		return 0, false, errors.New("oskeychain: secret request is nil")
