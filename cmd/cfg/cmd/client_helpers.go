@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -104,12 +105,37 @@ func newClientFromBundle(bundleFilePath, apiURL string, tlsInsecure bool, server
 	return client, err
 }
 
+// refuseBundleOptOutConflict refuses --bundle given together with a bundle opt-out
+// (--no-bundle, or CFGMS_ADMIN_BUNDLE set to an empty value). The operator named a
+// bundle and asked for no bundle at once, so neither input is followed: the error names
+// both. It is the first step of every bundle lookup (resolveBundleClient,
+// resolveRenewalBundlePath), before any bundle file is looked at. The messages leave
+// the path out.
+func refuseBundleOptOutConflict() error {
+	if bundlePath == "" {
+		return nil
+	}
+	if noBundle {
+		return errors.New("--bundle cannot be combined with --no-bundle: provide exactly one")
+	}
+	if bundleEnvVal, bundleEnvSet := os.LookupEnv("CFGMS_ADMIN_BUNDLE"); bundleEnvSet && bundleEnvVal == "" {
+		return errors.New("--bundle cannot be combined with an empty CFGMS_ADMIN_BUNDLE, which opts out of bundles: unset CFGMS_ADMIN_BUNDLE or drop --bundle")
+	}
+	return nil
+}
+
 // resolveBundleClient returns an mTLS-capable APIClient for the admin bundle chosen by
-// findBundlePath. Returns (nil, nil) when bundle discovery is skipped (--no-bundle flag,
-// CFGMS_ADMIN_BUNDLE="" explicitly set) or no bundle is named and none exists at the
-// default paths; a named bundle that is missing is an error.
+// findBundlePath. --bundle together with an opt-out (--no-bundle, or CFGMS_ADMIN_BUNDLE=""
+// explicitly set) is refused with an error that names both inputs, before any file is
+// looked at (refuseBundleOptOutConflict). Returns (nil, nil) when bundle discovery is
+// skipped by an opt-out given without --bundle, or no bundle is named and none exists at
+// the default paths; a named bundle that is missing is an error.
 // tlsInsecure and serverName are threaded through to newClientFromBundle.
 func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*APIClient, error) {
+	if err := refuseBundleOptOutConflict(); err != nil {
+		return nil, err
+	}
+
 	// --no-bundle flag explicitly opts out of bundle discovery
 	if noBundle {
 		return nil, nil
@@ -141,6 +167,10 @@ func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*A
 // passkey login ceremony runs when there is none or it has lapsed (see
 // resolveAuthenticatorClient). Combining it with --bundle or --no-bundle is refused.
 // A web record under the person's key is never used here.
+//
+// --bundle together with --no-bundle or an empty CFGMS_ADMIN_BUNDLE is refused by
+// resolveBundleClient with an error that names both inputs: --bundle bypasses the
+// session below, so the stored session is not read and no request is sent.
 //
 // Falls through to bundle auth unconditionally when:
 //   - a bundle is named: bundlePath is set (--bundle flag) or CFGMS_ADMIN_BUNDLE is

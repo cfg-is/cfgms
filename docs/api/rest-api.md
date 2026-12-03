@@ -4162,20 +4162,37 @@ with the `no credential found` error:
 cfg --no-bundle token list
 ```
 
-**`CFGMS_ADMIN_BUNDLE=""`** (set to an empty value) reads no bundle file: not the
-default locations, and not a path given with `--bundle`. What the command uses
-instead depends on how it is called:
+**`CFGMS_ADMIN_BUNDLE=""`** (set to an empty value) reads no bundle file. What the
+command uses instead depends on how it is called:
 
-- Called without `--bundle`, `--url` and `CFGMS_API_URL`, it uses the stored session
-  from `cfg connect` / `cfg login` when a usable one is stored (one that has not
-  passed its absolute expiry). When none is, it is left without a credential, as
-  with `--no-bundle`.
-- Called with `--bundle`, `--url` or `CFGMS_API_URL`, it does not use the stored
-  session, so it is left without a credential.
+- Called without `--url` and `CFGMS_API_URL`, it uses the stored session from
+  `cfg connect` / `cfg login` when a usable one is stored (one that has not passed
+  its absolute expiry). When none is, it is left without a credential, as with
+  `--no-bundle`.
+- Called with `--url` or `CFGMS_API_URL`, it does not use the stored session, so it
+  is left without a credential.
 
 ```bash
 # Runs on the stored session; fails with "no credential found" when no usable session is stored
 CFGMS_ADMIN_BUNDLE="" cfg token list
+```
+
+**`--bundle` together with an opt-out** is refused by the bundle lookup.
+`--bundle <path>` names a bundle and the opt-out asks for none, so `cfg` follows
+neither: given `--bundle` together with `--no-bundle`, or together with an empty
+`CFGMS_ADMIN_BUNDLE`, the lookup fails, as its first step, with an error that names
+both inputs. Most commands, `cfg token list` among them, then fail with that error:
+the named file is not looked at, the command does not authenticate with the stored
+session in its place, and it sends no request.
+
+```bash
+# Refused. The error ends with
+# "--bundle cannot be combined with --no-bundle: provide exactly one"
+cfg --bundle /etc/cfgms/admin.bundle.yaml --no-bundle token list
+
+# Refused. The error ends with
+# "--bundle cannot be combined with an empty CFGMS_ADMIN_BUNDLE, which opts out of bundles: unset CFGMS_ADMIN_BUNDLE or drop --bundle"
+CFGMS_ADMIN_BUNDLE="" cfg --bundle /etc/cfgms/admin.bundle.yaml token list
 ```
 
 An unset `CFGMS_ADMIN_BUNDLE` is not an opt-out: the normal lookup described in
