@@ -10,15 +10,16 @@
  * rendered as text nodes — never dangerouslySetInnerHTML.
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
+import { withSessionProbe } from '../test/sessionProbe.ts'
 import RunsView from './RunsView.tsx'
 
 const fetchMock = vi.fn<typeof fetch>()
 
 beforeEach(() => {
-  vi.stubGlobal('fetch', fetchMock)
+  vi.stubGlobal('fetch', withSessionProbe(fetchMock))
   fetchMock.mockReset()
 })
 
@@ -302,5 +303,139 @@ describe('RunsView — batch jobs section', () => {
     expect(screen.queryByTestId('batch-job-panel')).toBeNull()
     expect(open).toHaveAttribute('aria-expanded', 'false')
     expect(open).toHaveFocus()
+  })
+})
+
+// ── Run detail ────────────────────────────────────────────────────────────────
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function requestedPaths(): string[] {
+  return fetchMock.mock.calls.map(([input]) => String(input))
+}
+
+describe('RunsView — run detail', () => {
+  beforeEach(() => {
+    const runs = [
+      makeRunRecord({ run_id: 'run-a', status: 'completed', job_count: 2, completed_jobs: 1, failed_jobs: 1 }),
+      makeRunRecord({ run_id: 'run-b', status: 'completed' }),
+    ]
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path === '/api/v1/runs') return Promise.resolve(jsonResponse({ data: runs }))
+      if (path === '/api/v1/jobs') return Promise.resolve(makeJobsResponse([]))
+      if (path === '/api/v1/runs/run-a/jobs') {
+        return Promise.resolve(
+          jsonResponse({
+            data: [
+              {
+                job_id: 'job-a1',
+                run_id: 'run-a',
+                device_id: 'steward-ok',
+                execution_id: 'e1',
+                status: 'completed',
+                created_at: '2026-01-01T00:00:00Z',
+                output: 'patched 4 packages',
+                stderr: 'warning: 1 package held back',
+                exit_code: 0,
+              },
+              {
+                job_id: 'job-a2',
+                run_id: 'run-a',
+                device_id: 'steward-bad',
+                execution_id: 'e2',
+                status: 'failed',
+                created_at: '2026-01-01T00:00:00Z',
+                output: 'downloading updates',
+                stderr: 'disk full',
+                exit_code: 28,
+              },
+            ],
+          }),
+        )
+      }
+      if (path === '/api/v1/runs/run-b/jobs') return Promise.resolve(jsonResponse({ data: [] }))
+      const m = /^\/api\/v1\/runs\/([^/]+)$/.exec(path)
+      if (m) {
+        return Promise.resolve(
+          jsonResponse({ data: makeRunRecord({ run_id: m[1], status: 'completed' }) }),
+        )
+      }
+      return Promise.resolve(jsonResponse({ data: {} }))
+    })
+  })
+
+  async function openRun(id: string) {
+    await screen.findByTestId('runs-table')
+    const btn = screen
+      .getAllByTestId('run-open-btn')
+      .find((b) => b.textContent === id)
+    expect(btn).toBeDefined()
+    fireEvent.click(btn!)
+  }
+
+  it('opens a past run and shows its per-device results', async () => {
+    renderRunsView()
+    await openRun('run-a')
+
+    const detail = await screen.findByTestId('run-detail')
+    expect(screen.getByTestId('run-detail-close-btn')).toHaveFocus()
+    expect(requestedPaths()).toContain('/api/v1/runs/run-a')
+    await waitFor(() => expect(requestedPaths()).toContain('/api/v1/runs/run-a/jobs'))
+
+    const rows = await within(detail).findAllByTestId('run-job-row')
+    expect(rows).toHaveLength(2)
+    const cellTexts = (row: HTMLElement) =>
+      within(row)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent)
+    expect(cellTexts(rows[0]!)).toEqual([
+      'steward-ok',
+      'completed',
+      '0',
+      'patched 4 packages',
+      'warning: 1 package held back',
+    ])
+    expect(cellTexts(rows[1]!)).toEqual([
+      'steward-bad',
+      'failed',
+      '28',
+      'downloading updates',
+      'disk full',
+    ])
+    for (const cell of within(detail).getAllByRole('cell')) {
+      expect(cell).toBeVisible()
+    }
+  })
+
+  it('closes the detail with the Close button', async () => {
+    renderRunsView()
+    await openRun('run-a')
+    await screen.findByTestId('run-detail')
+    fireEvent.click(screen.getByTestId('run-detail-close-btn'))
+    expect(screen.queryByTestId('run-detail')).not.toBeInTheDocument()
+    const opener = screen.getAllByTestId('run-open-btn').find((b) => b.textContent === 'run-a')
+    expect(opener).toHaveFocus()
+    expect(opener).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('switches the detail when a second run is opened', async () => {
+    renderRunsView()
+    await openRun('run-a')
+    await screen.findByTestId('run-detail')
+    fireEvent.click(
+      screen.getAllByTestId('run-open-btn').find((b) => b.textContent === 'run-b')!,
+    )
+    await waitFor(() => expect(requestedPaths()).toContain('/api/v1/runs/run-b/jobs'))
+    expect(requestedPaths()).toContain('/api/v1/runs/run-b')
+    expect(screen.getAllByTestId('run-detail')).toHaveLength(1)
+    await waitFor(() =>
+      expect(screen.getByTestId('run-status')).toHaveTextContent('Run ID: run-b'),
+    )
   })
 })

@@ -11,6 +11,7 @@
  *   GET  /api/v1/runs/{run_id}/jobs             → useRunJobs (polls while run is non-terminal)
  *   GET  /api/v1/jobs                           → useJobList
  *   GET  /api/v1/jobs/{id}                      → useBatchJob (polls while pending or running)
+ *   DELETE /api/v1/runs/{run_id}                → cancelRun
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data. Every string field is coerced via str(). Callers must
@@ -20,7 +21,9 @@
  *
  * Polling: useRunStatus and useRunJobs use a fixed RUN_POLL_INTERVAL ticker
  * (same pattern as usePushStatus in useConfigs.ts) and stop when the run
- * reaches a terminal state ("completed", "failed", "cancelled").
+ * reaches a terminal state ("completed", "failed", "cancelled"). While a poll
+ * is in flight, and after a failed poll, they keep returning the last data of
+ * the same run. useRunJobs fetches once more when the run turns terminal.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
@@ -431,6 +434,27 @@ export function useRunList(): UseRunListResult {
 export const RUN_POLL_INTERVAL = 3000
 export const RUN_TERMINAL = new Set(['completed', 'failed', 'cancelled'])
 
+// An answer is matched to its run, not to a poll, so the last one stays in use
+// while the next poll is in flight.
+interface RunOutcome<T> {
+  runId: string
+  data: T | undefined
+  error: string | undefined
+}
+
+// A failed poll keeps what the same run last returned and adds the error.
+function failedPoll<T>(
+  prev: RunOutcome<T> | null,
+  runId: string,
+  cause: unknown,
+): RunOutcome<T> {
+  return {
+    runId,
+    data: prev !== null && prev.runId === runId ? prev.data : undefined,
+    error: cause instanceof Error && cause.message ? cause.message : 'request failed',
+  }
+}
+
 export interface UseRunStatusResult {
   run: RunRecord | null
   loading: boolean
@@ -438,11 +462,10 @@ export interface UseRunStatusResult {
 }
 
 export function useRunStatus(runId: string | null): UseRunStatusResult {
-  const [outcome, setOutcome] = useState<FetchOutcome<RunRecord> | null>(null)
+  const [outcome, setOutcome] = useState<RunOutcome<RunRecord> | null>(null)
   const [pollTick, setPollTick] = useState(0)
-  const key = `run-status:${runId ?? ''}:${pollTick}`
 
-  const current = outcome?.key === key ? outcome : null
+  const current = outcome !== null && outcome.runId === runId ? outcome : null
   const isTerminal =
     current?.data !== undefined && RUN_TERMINAL.has(current.data.status)
 
@@ -465,29 +488,22 @@ export function useRunStatus(runId: string | null): UseRunStatusResult {
         const parsed = parseRunRecord((body as Record<string, unknown> | null)?.data)
         if (cancelled) return
         if (parsed !== null) {
-          setOutcome({ key, data: parsed, fetchedAtMs: Date.now() })
+          setOutcome({ runId, data: parsed, error: undefined })
         }
       })
       .catch((cause: unknown) => {
         if (cancelled) return
-        setOutcome({
-          key,
-          error:
-            cause instanceof Error && cause.message
-              ? cause.message
-              : 'request failed',
-          fetchedAtMs: Date.now(),
-        })
+        setOutcome((prev) => failedPoll(prev, runId, cause))
       })
     return () => {
       cancelled = true
     }
-  }, [key, runId, pollTick])
+  }, [runId, pollTick])
 
   return {
-    run: runId ? (current?.data ?? null) : null,
+    run: current?.data ?? null,
     loading: runId !== null && current === null,
-    error: runId ? (current?.error ?? null) : null,
+    error: current?.error ?? null,
   }
 }
 
@@ -503,9 +519,8 @@ export function useRunJobs(
   runId: string | null,
   isRunTerminal: boolean,
 ): UseRunJobsResult {
-  const [outcome, setOutcome] = useState<FetchOutcome<JobRecord[]> | null>(null)
+  const [outcome, setOutcome] = useState<RunOutcome<JobRecord[]> | null>(null)
   const [pollTick, setPollTick] = useState(0)
-  const key = `run-jobs:${runId ?? ''}:${pollTick}`
 
   // Polling ticker — fires every RUN_POLL_INTERVAL while run is non-terminal
   useEffect(() => {
@@ -514,7 +529,9 @@ export function useRunJobs(
     return () => clearInterval(timer)
   }, [runId, isRunTerminal])
 
-  // Fetch on runId change or poll tick
+  // Fetch on runId change, on a poll tick, and once more when the run turns
+  // terminal: the jobs answer of the last tick can be older than the status
+  // answer that ended the polling.
   useEffect(() => {
     if (!runId) return
     let cancelled = false
@@ -525,29 +542,22 @@ export function useRunJobs(
         const body: unknown = await response.json()
         const parsed = parseJobList((body as Record<string, unknown> | null)?.data)
         if (cancelled) return
-        setOutcome({ key, data: parsed, fetchedAtMs: Date.now() })
+        setOutcome({ runId, data: parsed, error: undefined })
       })
       .catch((cause: unknown) => {
         if (cancelled) return
-        setOutcome({
-          key,
-          error:
-            cause instanceof Error && cause.message
-              ? cause.message
-              : 'request failed',
-          fetchedAtMs: Date.now(),
-        })
+        setOutcome((prev) => failedPoll(prev, runId, cause))
       })
     return () => {
       cancelled = true
     }
-  }, [key, runId, pollTick])
+  }, [runId, pollTick, isRunTerminal])
 
-  const current = outcome?.key === key ? outcome : null
+  const current = outcome !== null && outcome.runId === runId ? outcome : null
   return {
     jobs: current?.data ?? [],
     loading: runId !== null && current === null,
-    error: runId ? (current?.error ?? null) : null,
+    error: current?.error ?? null,
   }
 }
 
@@ -680,6 +690,16 @@ export interface SetPrivilegeBody {
   param_platform_bindings: Record<string, string>
 }
 
+async function serverErrorMessage(response: Response): Promise<string> {
+  const errBody = (await response.json().catch(() => null)) as Record<string, unknown> | null
+  const err = errBody?.error
+  return typeof err === 'string'
+    ? err
+    : typeof err === 'object' && err !== null
+      ? str((err as Record<string, unknown>).message)
+      : ''
+}
+
 /**
  * PUT /api/v1/scripts/{id}/privilege. script:admin is Strong + presence gated,
  * so apiFetch runs the passkey tap before the retried request. A 401 that
@@ -696,13 +716,18 @@ export async function setPrivilege(scriptId: string, body: SetPrivilegeBody): Pr
   if (response.status === 401) {
     throw new Error('Passkey confirmation was cancelled or failed — nothing was saved')
   }
-  const errBody = (await response.json().catch(() => null)) as Record<string, unknown> | null
-  const err = errBody?.error
-  const message =
-    typeof err === 'string'
-      ? err
-      : typeof err === 'object' && err !== null
-        ? str((err as Record<string, unknown>).message)
-        : ''
-  throw new Error(message || `Saving privilege failed — ${response.status}`)
+  throw new Error((await serverErrorMessage(response)) || `Saving privilege failed — ${response.status}`)
+}
+
+/**
+ * DELETE /api/v1/runs/{run_id}. The route needs strong assurance, so apiFetch
+ * runs the step-up itself. A non-ok response throws the server's message
+ * verbatim (a 409 means the run had already finished).
+ */
+export async function cancelRun(runId: string): Promise<void> {
+  const response = await apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`, {
+    method: 'DELETE',
+  })
+  if (response.ok) return
+  throw new Error((await serverErrorMessage(response)) || `Cancel failed — ${response.status}`)
 }

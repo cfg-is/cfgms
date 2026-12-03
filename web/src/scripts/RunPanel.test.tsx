@@ -383,6 +383,27 @@ describe('RunPanel — structure', () => {
     expect(screen.getByTestId('run-status')).toHaveTextContent('run-live')
   })
 
+  it('renders the run through RunDetail with a Cancel run control while running', async () => {
+    fetchMock.mockResolvedValueOnce(makeFleetResponse(2))
+    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-live'))
+    fetchMock.mockResolvedValue(makeRunStatusResponse('run-live', 'running'))
+
+    renderRunPanel()
+
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'tag:prod' },
+    })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('run-btn'))
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+
+    const detail = await screen.findByTestId('run-detail')
+    expect(await within(detail).findByTestId('run-cancel-btn')).toBeInTheDocument()
+    expect(within(detail).queryByTestId('run-detail-close-btn')).not.toBeInTheDocument()
+  })
+
   it('shows run jobs table when jobs are returned', async () => {
     fetchMock.mockResolvedValueOnce(makeFleetResponse(1))
     fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-jobs'))
@@ -652,7 +673,13 @@ describe('RunPanel — pinned script version', () => {
     expect(screen.queryByTestId('run-job-version')).not.toBeInTheDocument()
     expect(screen.queryByTestId('run-job-hash')).not.toBeInTheDocument()
     const table = screen.getByTestId('run-jobs-table')
-    expect(within(table).getAllByRole('columnheader')).toHaveLength(3)
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Steward',
+      'Status',
+      'Exit code',
+      'Output',
+      'Stderr',
+    ])
   })
 })
 
