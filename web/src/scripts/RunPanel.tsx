@@ -77,6 +77,8 @@ function runStatusTone(status: string): string {
 
 const RUN_TERMINAL_SET = new Set(['completed', 'failed', 'cancelled'])
 
+const hashStyle = { wordBreak: 'break-all' as const, whiteSpace: 'normal' as const }
+
 export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [mode, setMode] = useState<'script' | 'command'>('script')
   const [commandText, setCommandText] = useState('')
@@ -99,6 +101,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const { run: runStatus } = useRunStatus(activeRunId)
   const isRunTerminal = runStatus !== null && RUN_TERMINAL_SET.has(runStatus.status)
   const { jobs: runJobs } = useRunJobs(activeRunId, isRunTerminal)
+  const jobsVersioned = runJobs.some((j) => j.script_version !== '')
 
   async function handleResolve() {
     if (!selector.trim()) {
@@ -422,6 +425,16 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                 ? ` (${runStatus.failed_jobs} failed)`
                 : ''}
             </span>
+            {runStatus.script_version !== '' && (
+              <>
+                <span className="mono2" data-testid="run-script-version">
+                  Version: {runStatus.script_version}
+                </span>
+                <span className="mono2" style={hashStyle} data-testid="run-script-hash">
+                  Hash: {runStatus.script_hash}
+                </span>
+              </>
+            )}
           </div>
         )}
 
@@ -433,6 +446,8 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                   <th>Steward</th>
                   <th>Status</th>
                   <th>Exit code</th>
+                  {jobsVersioned && <th>Version</th>}
+                  {jobsVersioned && <th>Hash</th>}
                 </tr>
               </thead>
               <tbody>
@@ -446,6 +461,16 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                       </span>
                     </td>
                     <td><span className="mono2">{j.exit_code}</span></td>
+                    {jobsVersioned && (
+                      <td>
+                        <span className="mono2" data-testid="run-job-version">{j.script_version}</span>
+                      </td>
+                    )}
+                    {jobsVersioned && (
+                      <td>
+                        <span className="mono2" style={hashStyle} data-testid="run-job-hash">{j.script_hash}</span>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

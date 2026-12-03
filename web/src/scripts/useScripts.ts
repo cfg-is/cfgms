@@ -86,6 +86,9 @@ export interface RunRecord {
   job_count: number
   completed_jobs: number
   failed_jobs: number
+  script_version: string
+  script_hash: string
+  script_version_requested: string
 }
 
 export interface JobRecord {
@@ -99,6 +102,8 @@ export interface JobRecord {
   output: string
   stderr: string
   exit_code: number
+  script_version: string
+  script_hash: string
 }
 
 export interface BatchJob {
@@ -211,6 +216,9 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     job_count: num(r.job_count),
     completed_jobs: num(r.completed_jobs),
     failed_jobs: num(r.failed_jobs),
+    script_version: str(r.script_version),
+    script_hash: str(r.script_hash),
+    script_version_requested: str(r.script_version_requested),
   }
 }
 
@@ -240,6 +248,8 @@ export function parseJobRecord(value: unknown): JobRecord | null {
     output: str(r.output),
     stderr: str(r.stderr),
     exit_code: num(r.exit_code),
+    script_version: str(r.script_version),
+    script_hash: str(r.script_hash),
   }
 }
 
