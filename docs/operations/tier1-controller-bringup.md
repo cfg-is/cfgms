@@ -217,13 +217,24 @@ security add-generic-password -s cfgms -a admin -w "$(cat admin.bundle.yaml)"
 ```
 
 `cfgms-bundle-load` retrieves this OS-keychain copy, writes it to a temp file,
-exports `CFGMS_ADMIN_BUNDLE`, and registers a `trap` to delete the temp file when the
-shell exits — unrelated to and unaffected by `cfg connect`'s own credential store.
+exports `CFGMS_ADMIN_BUNDLE`, and registers a `trap` that deletes the temp file it
+created when the shell exits — unrelated to and unaffected by `cfg connect`'s own
+credential store. The `trap` holds the path of that temp file, fixed when the script
+runs: it deletes that file and no other one, whatever happens to
+`CFGMS_ADMIN_BUNDLE` afterwards (pointed at another file, or unset). In bash, an
+EXIT `trap` the shell already had still runs at exit, after the temp file is
+deleted; sourcing the script again creates another temp file, and each one is
+deleted at exit. Sourced inside a subshell `( ... )`, the script keeps only a `trap`
+that it registered itself in that subshell. The deletion is an EXIT `trap` of that
+shell: a `trap ... EXIT` set later in the same shell replaces it, and a shell that is
+replaced with `exec` or killed with SIGKILL does not run it.
 While `CFGMS_ADMIN_BUNDLE` is set in that shell, `cfg` commands run there
 authenticate with this bundle, not with the session that `cfg connect` stored (see
 [One-Shot Use Without a Session](../deployment/cfg-operator-guide.md#10-one-shot-use-without-a-session)).
-Load the bundle in a shell of its own and exit that shell when the bundle-only steps
-are done.
+When the bundle-only steps are done, go back to the stored session in one of two
+ways: exit that shell, or run `unset CFGMS_ADMIN_BUNDLE` and keep working in it. After
+`unset`, the temp file stays until that shell exits and is deleted then; to delete it
+at once, run `rm -f -- "$CFGMS_ADMIN_BUNDLE"` before the `unset`.
 Windows operators: store it in the platform credential manager instead of `secret-tool`/
 `security`; `cfgms-bundle-load` does not support Windows today, so run
 `tier1-smoke-test.sh --bundle <path>` with a manually retrieved copy.
