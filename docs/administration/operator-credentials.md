@@ -937,6 +937,27 @@ cfg account create --username alice --tenant-id acme-corp
 | `--json` | false | Output as JSON (includes the enrollment link) |
 | `--url` | env/bundle | Override controller URL |
 
+The endpoint is gated by the `account:create` permission at `AssuranceStrong` plus a
+fresh proof of presence for each request. Only a root-scope identity can give that
+proof: a root-scope operator with a passkey, or the
+[root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts). The
+presence routes need `webauthn:assert-presence`, which no tenant-scoped account can
+hold, so a tenant-scoped account is refused at the presence step even when it holds
+`account:create`: the controller answers `403 INSUFFICIENT_PERMISSIONS`, and the error
+details name `webauthn:assert-presence` as the missing permission (`permission_id`).
+[Presence-protected actions](#presence-protected-actions) describes the presence
+steps and this refusal for a session opened with `--authenticator`.
+
+Both identities are root-scope, so creating an account in a client tenant
+(`--tenant-id`) also needs an active
+[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. A
+root-scope operator starts one with `cfg tenant break-glass`; that crossing admits
+only the operator who started it. The root agent account cannot start a crossing: it
+creates an account in a client tenant only while a grant given by the tenant's MSP
+administrator (`cfg tenant grant`) is active. See
+[Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
+for both identities and an example.
+
 ### cfg account list
 
 Lists all web-admin accounts visible to the caller's tenant scope.

@@ -1146,6 +1146,7 @@ func crossingError(resp *http.Response, action string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 
 	msg, code, challenge := parseCrossingBody(body)
+	msg, code = escapeControl(msg), escapeControl(code)
 
 	if isCrossingChallenge(resp, challenge.RequiredAssurance, challenge.BreakGlassEndpoint) {
 		if msg == "" {
@@ -1294,7 +1295,7 @@ func serverMessageSuffix(resp *http.Response) string {
 		} `json:"error"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Error.Message != "" {
-		return ": " + body.Error.Message
+		return ": " + escapeControl(body.Error.Message)
 	}
 	return ""
 }
@@ -1619,15 +1620,15 @@ func (c *APIClient) parseError(resp *http.Response) error {
 	}
 	if err := json.Unmarshal(body, &errResp); err == nil {
 		if errResp.Error != "" {
-			return fmt.Errorf("API error: %s", errResp.Error)
+			return fmt.Errorf("API error: %s", escapeControl(errResp.Error))
 		}
 		if errResp.Message != "" {
-			return fmt.Errorf("API error: %s", errResp.Message)
+			return fmt.Errorf("API error: %s", escapeControl(errResp.Message))
 		}
 	}
 
 	// Return raw body as error message
-	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, escapeControl(string(body)))
 }
 
 // sessionIssueRequest is the JSON body for POST /api/v1/sessions.

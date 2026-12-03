@@ -229,6 +229,44 @@ describe('RunDetail — results', () => {
     expect(within(rows[1]!).queryByTestId('run-job-output')).not.toBeInTheDocument()
   })
 
+  it('shows the pinned script version and hash of the run and of each job', async () => {
+    const runHash = '9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f'
+    const jobHash = '1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d'
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) {
+        return Promise.resolve(
+          json({ data: [makeJob({ script_version: '1.2.0', script_hash: jobHash })] }),
+        )
+      }
+      return Promise.resolve(
+        json({
+          data: makeRun('run-1', 'completed', { script_version: '1.2.0', script_hash: runHash }),
+        }),
+      )
+    })
+    renderDetail()
+    const table = await screen.findByTestId('run-jobs-table')
+    expect(screen.getByTestId('run-script-version')).toHaveTextContent('Version: 1.2.0')
+    expect(screen.getByTestId('run-script-hash')).toHaveTextContent(`Hash: ${runHash}`)
+    await waitFor(() =>
+      expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+        'Steward',
+        'Status',
+        'Exit code',
+        'Version',
+        'Hash',
+        'Output',
+        'Stderr',
+      ]),
+    )
+    expect(
+      within(screen.getByTestId('run-job-row'))
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['steward-1', 'completed', '0', '1.2.0', jobHash, 'hello out', '—'])
+  })
+
   it('renders HTML-looking output as text', async () => {
     const hostile = '<img src=x onerror=alert(1)>'
     stubApi({ status: 'completed', jobs: [makeJob({ output: hostile })] })

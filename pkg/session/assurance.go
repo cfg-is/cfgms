@@ -14,16 +14,18 @@ const (
 	// use, so they are unsuitable for credential-minting or catastrophic operations.
 	AssuranceMachine AssuranceLevel = 0
 
-	// AssuranceBasic is assigned to cfg-CLI Bearer session principals and web-session
-	// cookie principals. The session was originally established with a stronger
-	// credential (mTLS admin cert or WebAuthn), but the ongoing session token does not
-	// require human presence to present.
+	// AssuranceBasic is the level every session is issued at, and the level a session
+	// holds while it has no current strong proof. A cfg-CLI Bearer session stays here;
+	// a web session is here once Validate has downgraded it (source-IP change, or the
+	// re-proof interval when one is configured). The session token alone does not
+	// show that a person is present.
 	AssuranceBasic AssuranceLevel = 1
 
-	// AssuranceStrong is assigned to mTLS admin-certificate principals. The admin cert
-	// is a hardware-bound or tightly-controlled credential that requires deliberate
-	// operator action to present, making it suitable for credential-minting operations.
-	// Future: WebAuthn assertions will also reach AssuranceStrong.
+	// AssuranceStrong is the level of an mTLS admin-certificate principal and of a
+	// session that Elevate has raised after a WebAuthn assertion: a passkey login, or
+	// the WebAuthn step-up of an existing web session. The certificate is a tightly
+	// controlled credential and the assertion is a deliberate act by its holder, which
+	// makes the level suitable for credential-minting operations.
 	AssuranceStrong AssuranceLevel = 2
 )
 

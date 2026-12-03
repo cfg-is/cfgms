@@ -44,10 +44,13 @@ const OUTPUT_STYLE = {
   overflowWrap: 'anywhere',
 } as const
 
+const hashStyle = { wordBreak: 'break-all' as const, whiteSpace: 'normal' as const }
+
 export default function RunDetail({ runId, onClose }: RunDetailProps) {
   const { run, error: runError } = useRunStatus(runId)
   const isTerminal = run !== null && RUN_TERMINAL.has(run.status)
   const { jobs, error: jobsError } = useRunJobs(runId, isTerminal)
+  const jobsVersioned = jobs.some((j) => j.script_version !== '')
 
   const [confirming, setConfirming] = useState(false)
   const [cancelling, setCancelling] = useState(false)
@@ -116,6 +119,16 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
             Jobs: {run.completed_jobs}/{run.job_count}
             {run.failed_jobs > 0 ? ` (${run.failed_jobs} failed)` : ''}
           </span>
+          {run.script_version !== '' && (
+            <>
+              <span className="mono2" data-testid="run-script-version">
+                Version: {run.script_version}
+              </span>
+              <span className="mono2" style={hashStyle} data-testid="run-script-hash">
+                Hash: {run.script_hash}
+              </span>
+            </>
+          )}
           {!isTerminal && !cancelRequested && (
             <button
               type="button"
@@ -159,6 +172,8 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
                 <th>Steward</th>
                 <th>Status</th>
                 <th>Exit code</th>
+                {jobsVersioned && <th>Version</th>}
+                {jobsVersioned && <th>Hash</th>}
                 <th>Output</th>
                 <th>Stderr</th>
               </tr>
@@ -174,6 +189,16 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
                     </span>
                   </td>
                   <td><span className="mono2">{j.exit_code}</span></td>
+                  {jobsVersioned && (
+                    <td>
+                      <span className="mono2" data-testid="run-job-version">{j.script_version}</span>
+                    </td>
+                  )}
+                  {jobsVersioned && (
+                    <td>
+                      <span className="mono2" style={hashStyle} data-testid="run-job-hash">{j.script_hash}</span>
+                    </td>
+                  )}
                   <td>
                     {j.output !== '' ? (
                       <pre className="mono2" style={OUTPUT_STYLE} data-testid="run-job-output">

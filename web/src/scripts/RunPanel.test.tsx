@@ -593,6 +593,96 @@ describe('RunPanel — Run command mode', () => {
   })
 })
 
+describe('RunPanel — pinned script version', () => {
+  function mockRun(runRecord: Record<string, unknown>, jobs: Record<string, unknown>[]) {
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.includes('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(2))
+      if (url.includes('/api/v1/runs/script')) return Promise.resolve(makeRunScriptResponse('run-v'))
+      if (url.includes('/api/v1/runs/run-v/jobs')) return Promise.resolve(jsonResponse(jobs))
+      return Promise.resolve(
+        jsonResponse({
+          run_id: 'run-v',
+          tenant_id: 'root',
+          created_by: 'admin',
+          created_at: '2026-01-01T00:00:00Z',
+          status: 'completed',
+          script_ref: 'script-1',
+          shell: 'bash',
+          job_count: jobs.length,
+          completed_jobs: jobs.length,
+          failed_jobs: 0,
+          ...runRecord,
+        }),
+      )
+    })
+  }
+
+  async function startRun() {
+    renderRunPanel()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'tag:prod' },
+    })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-jobs-table')).toBeInTheDocument())
+  }
+
+  it('shows the script version and content hash of the run and each job', async () => {
+    mockRun(
+      { script_version: '1.2.0', script_hash: '9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f', script_version_requested: '' },
+      [
+        { job_id: 'job-1', run_id: 'run-v', device_id: 'steward-1', status: 'completed', exit_code: 0, script_version: '1.2.0', script_hash: '1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d' },
+        { job_id: 'job-2', run_id: 'run-v', device_id: 'steward-2', status: 'completed', exit_code: 0, script_version: '1.2.0', script_hash: '2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a' },
+      ],
+    )
+    await startRun()
+
+    expect(screen.getByTestId('run-script-version')).toBeVisible()
+    expect(screen.getByTestId('run-script-version')).toHaveTextContent('1.2.0')
+    expect(screen.getByTestId('run-script-hash')).toBeVisible()
+    expect(screen.getByTestId('run-script-hash')).toHaveTextContent('9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f')
+    expect(screen.getByTestId('run-script-hash')).toHaveStyle({ wordBreak: 'break-all', whiteSpace: 'normal' })
+    const table = screen.getByTestId('run-jobs-table')
+    expect(within(table).getByRole('columnheader', { name: 'Version' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'Hash' })).toBeInTheDocument()
+    expect(screen.getAllByTestId('run-job-version').map((e) => e.textContent)).toEqual(['1.2.0', '1.2.0'])
+    expect(screen.getAllByTestId('run-job-hash').map((e) => e.textContent)).toEqual([
+      '1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d',
+      '2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a',
+    ])
+    for (const cell of [...screen.getAllByTestId('run-job-version'), ...screen.getAllByTestId('run-job-hash')]) {
+      expect(cell).toBeVisible()
+    }
+    for (const cell of screen.getAllByTestId('run-job-hash')) {
+      expect(cell).toHaveStyle({ wordBreak: 'break-all', whiteSpace: 'normal' })
+    }
+  })
+
+  it('renders no version or hash elements when the run and jobs carry none', async () => {
+    mockRun({}, [
+      { job_id: 'job-1', run_id: 'run-v', device_id: 'steward-1', status: 'completed', exit_code: 0 },
+    ])
+    await startRun()
+
+    expect(screen.getByTestId('run-status')).toBeInTheDocument()
+    expect(screen.queryByTestId('run-script-version')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-script-hash')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-job-version')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-job-hash')).not.toBeInTheDocument()
+    const table = screen.getByTestId('run-jobs-table')
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Steward',
+      'Status',
+      'Exit code',
+      'Output',
+      'Stderr',
+    ])
+  })
+})
+
 // ── Per-action passkey tap (Issue #5416) [REQUIRED] ──────────────────────────
 
 describe('RunPanel — presence step-up on POST /api/v1/runs/script [REQUIRED]', () => {
