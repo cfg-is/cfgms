@@ -248,6 +248,10 @@ an internal PR.
   and `LOCK_SWEEP_DONE:<count>`. `LOCK_SKIPPED_PR:#<n> (…)` = a PR with a
   slice branch name (`feature/epic-<N>-slice-<n>`) whose author is not
   internal (a fork, or no push permission); list it under `Needs a person`.
+  `LOCK_SWEEP_ABORTED:rate_limited` (exit 75) = GitHub's rate limit stopped
+  the sweep. Do not run it again in this cycle; the next cycle retries.
+  `LOCK_SWEEP_PARTIAL:<prs|issues>` = a page read failed and some items were
+  not checked; the next cycle checks them. Carry both lines into the summary.
 
 ### Step 4 — Crashed runs
 
