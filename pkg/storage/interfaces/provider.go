@@ -170,6 +170,18 @@ type UpgradeStoreCreator interface {
 	CreateUpgradeStore(config map[string]interface{}) (business.UpgradeStore, error)
 }
 
+// BatchJobStoreCreator is an optional StorageProvider extension for backends that
+// can hold rolling batch jobs durably (Issue #6568): the job, its targets and its
+// steps. The shared database provider implements it so every controller node
+// reads the same jobs; the SQLite provider implements it for a single node.
+// Backends that do not implement it leave the store nil and the batch job
+// endpoints answer 503 SERVICE_UNAVAILABLE — there is no in-memory fallback.
+//
+//duplication:justified pkg/storage/interfaces/provider.go -- same optional-creator interface shape as ScriptRunStoreCreator and its siblings; each store keeps its own creator so providers opt in independently
+type BatchJobStoreCreator interface {
+	CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error)
+}
+
 // ExecutionQueueStoreCreator is an optional StorageProvider extension for
 // backends that can hold the execution queue shared across controller nodes
 // (Issue #4528), so the node holding a steward's session dispatches its work
@@ -773,6 +785,7 @@ func wireAllOptionalStores(w *storageWiring, sm *StorageManager, p StorageProvid
 	wireOptionalStore(w, p, &sm.routingStore, "failed to create routing store", cfg, RoutingStoreCreator.CreateRoutingStore)
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, "failed to create node registry store", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store", cfg, UpgradeStoreCreator.CreateUpgradeStore)
+	wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store", cfg, BatchJobStoreCreator.CreateBatchJobStore)
 }
 
 func CreateAllStoresFromConfig(providerName string, config map[string]interface{}) (*StorageManager, error) {
@@ -847,6 +860,7 @@ type StorageManager struct {
 	scriptRunStore           business.ScriptRunStore             // Issue #4528: shared script runs (cluster mode)
 	rolloutStore             business.RolloutStore               // Issue #5976: shared ring-advance rollouts (cluster mode)
 	upgradeStore             business.UpgradeStore               // Issue #5977: durable steward upgrade records
+	batchJobStore            business.BatchJobStore              // Issue #6568: durable rolling batch jobs
 	executionQueueStore      business.ExecutionQueueStore        // Issue #4528: shared execution queue (cluster mode)
 	nodeRegistryStore        business.NodeRegistryStore          // Issue #3763, ADR-031 Decision 5: post-Raft cluster membership
 	certRevocationStore      certinterfaces.RevocationStore      // Issue #3852, ADR-031: cluster-visible cert revocation list
@@ -1141,6 +1155,17 @@ func (sm *StorageManager) SetUpgradeStore(s business.UpgradeStore) {
 	sm.upgradeStore = s
 }
 
+// GetBatchJobStore returns the durable rolling batch job store (Issue #6568), or
+// nil when the provider does not implement BatchJobStoreCreator.
+func (sm *StorageManager) GetBatchJobStore() business.BatchJobStore {
+	return sm.batchJobStore
+}
+
+// SetBatchJobStore wires the batch job store after construction.
+func (sm *StorageManager) SetBatchJobStore(s business.BatchJobStore) {
+	sm.batchJobStore = s
+}
+
 // GetExecutionQueueStore returns the shared execution queue store (Issue
 // #4528), or nil when the provider does not implement
 // ExecutionQueueStoreCreator.
@@ -1297,6 +1322,7 @@ func (sm *StorageManager) Close() error {
 		sm.scriptRunStore,
 		sm.rolloutStore,
 		sm.upgradeStore,
+		sm.batchJobStore,
 		sm.executionQueueStore,
 	}
 	var firstErr error
@@ -1428,8 +1454,8 @@ func wireClusterPolicyStores(w *storageWiring, sm *StorageManager, p StorageProv
 // #3755), lease store (Issue #3756, the substrate pkg/ha's HasLeadership() and
 // GetTerm() run on, so a failure here must not be swallowed), routing store
 // (Issue #3764), the shared script run and execution queue stores (Issue #4528),
-// the rollout store (Issue #5976), the upgrade store (Issue #5977) and the node
-// registry store (Issue #3763).
+// the rollout store (Issue #5976), the upgrade store (Issue #5977), the batch job
+// store (Issue #6568) and the node registry store (Issue #3763).
 func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProvider, cfg map[string]interface{}) {
 	//duplication:justified pkg/storage/interfaces/provider.go -- one wireOptionalStore call per optional store; the calls share a shape by design and differ only in the store field, label and creator
 	wireOptionalStore(w, p, &sm.nonceStore, clusterWiringPrefix+"nonce store", cfg, NonceStoreCreator.CreateNonceStore)
@@ -1438,6 +1464,7 @@ func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProv
 	wireOptionalStore(w, p, &sm.scriptRunStore, clusterWiringPrefix+"script run store", cfg, ScriptRunStoreCreator.CreateScriptRunStore)
 	wireOptionalStore(w, p, &sm.rolloutStore, clusterWiringPrefix+"rollout store", cfg, RolloutStoreCreator.CreateRolloutStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, clusterWiringPrefix+"upgrade store", cfg, UpgradeStoreCreator.CreateUpgradeStore)
+	wireOptionalStore(w, p, &sm.batchJobStore, clusterWiringPrefix+"batch job store", cfg, BatchJobStoreCreator.CreateBatchJobStore)
 	wireOptionalStore(w, p, &sm.executionQueueStore, clusterWiringPrefix+"execution queue store", cfg, ExecutionQueueStoreCreator.CreateExecutionQueueStore)
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, clusterWiringPrefix+"node registry store", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 }
@@ -1583,6 +1610,7 @@ func wireOSSSQLiteExtraStores(w *storageWiring, sm *StorageManager, p StoragePro
 	wireOptionalStore(w, p, &sm.routingStore, "failed to create routing store (sqlite)", cfg, RoutingStoreCreator.CreateRoutingStore)
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, "failed to create node registry store (sqlite)", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store (sqlite)", cfg, UpgradeStoreCreator.CreateUpgradeStore)
+	wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store (sqlite)", cfg, BatchJobStoreCreator.CreateBatchJobStore)
 }
 
 // CreateOSSStorageManager composes the OSS storage tier from a flatfile provider (for
@@ -1641,9 +1669,10 @@ func CreateOSSStorageManager(flatfileRoot, sqliteConnStr string) (*StorageManage
 		if err := applyOSSBundle(sm, opener, sqliteConnStr); err != nil {
 			return nil, err
 		}
-		// The bundle carries no upgrade store; it comes from the provider's own
-		// creator on the same file (Issue #5977).
+		// The bundle carries no upgrade store and no batch job store; each comes
+		// from the provider's own creator on the same file (Issues #5977, #6568).
 		wireOptionalStore(w, sqProvider, &sm.upgradeStore, "failed to create upgrade store (sqlite)", sqliteCfg, UpgradeStoreCreator.CreateUpgradeStore)
+		wireOptionalStore(w, sqProvider, &sm.batchJobStore, "failed to create batch job store (sqlite)", sqliteCfg, BatchJobStoreCreator.CreateBatchJobStore)
 		if w.err != nil {
 			return nil, w.err
 		}

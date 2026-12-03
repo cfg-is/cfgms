@@ -139,7 +139,9 @@ Connected as "controller.acme-corp.example" (expires 2026-06-29T16:00:00Z)
 
 The session is now active. All subsequent `cfg` subcommands in this shell will
 use the stored session token automatically — you do not need to pass `--bundle`
-to individual commands.
+to individual commands. A command that is given `--bundle`, or that runs with a
+non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that bundle
+instead of the session (see [§10](#10-one-shot-use-without-a-session)).
 
 ### Custom connection name
 
@@ -489,28 +491,37 @@ subcommand accepts a one-shot `--bundle` flag that bypasses the session entirely
 cfg config list --bundle /etc/cfgms/admin.bundle.yaml
 
 # Equivalently, via environment variable (e.g. in CI)
-CFGMS_ADMIN_BUNDLE=/etc/cfgms/admin.bundle.yaml cfg config list --url https://controller.acme-corp.example:9443
+CFGMS_ADMIN_BUNDLE=/etc/cfgms/admin.bundle.yaml cfg config list
 ```
 
-`--bundle` takes precedence over the session token that `cfg connect`, `cfg login`
-or headless enrolment stored. A command that accepts either a session or a bundle
-as its credential refuses `--bundle` together with an authenticator
-(`--authenticator` or `CFGMS_AUTHENTICATOR`).
+A bundle named with `--bundle`, or with a non-empty `CFGMS_ADMIN_BUNDLE`, is an
+explicit choice of identity: the command authenticates with that bundle, not with
+the session that `cfg connect`, `cfg login` or headless enrolment stored. When
+`--bundle` and `CFGMS_ADMIN_BUNDLE` both name a path, `--bundle` is the one used.
+The named bundle is the only bundle `cfg` uses. If that file cannot be read (it is
+missing, unreadable, or not a valid bundle), the command fails with an error;
+neither the stored session nor another bundle is used in its place.
+
+Setting `CFGMS_ADMIN_BUNDLE` to an empty value (`CFGMS_ADMIN_BUNDLE=""`) opts out
+of bundles: `cfg` reads no bundle file, so a command uses the stored session, when
+a usable one is stored. The opt-out covers `--bundle` too: together with the empty
+variable, a bundle named on the command line is not read, which leaves the command
+without a credential.
+
+The default bundle paths, `<user config dir>/cfgms/admin.bundle.yaml` and then the
+system path (`/etc/cfgms/admin.bundle.yaml` on Linux and macOS,
+`%ProgramData%\cfgms\admin.bundle.yaml` on Windows), are looked at only when no
+bundle is named.
+
+A selected authenticator (`--authenticator` or `CFGMS_AUTHENTICATOR`) comes before
+all of the above. A command that accepts either a session or a bundle as its
+credential refuses `--bundle` together with an authenticator.
+
 Use the session model for interactive operator access; use the one-shot bundle
 for unattended scripts. `cfg` accepts only these two credentials — an admin mTLS
 bundle or a session from `cfg connect` — never a bare API key (Issue #3688):
 automation that used to export `CFGMS_API_KEY` should export `CFGMS_ADMIN_BUNDLE`
 instead, as shown above.
-
-When a command authenticates with an admin bundle, a bundle named with `--bundle`
-or `CFGMS_ADMIN_BUNDLE` is the only bundle `cfg` uses. If that file cannot be read
-(it is missing, unreadable, or not a valid bundle), the command fails with an error
-and no other bundle is tried. When `--bundle` and `CFGMS_ADMIN_BUNDLE` both name a
-path, `--bundle` is the one used. The default bundle paths,
-`<user config dir>/cfgms/admin.bundle.yaml` and then the system path
-(`/etc/cfgms/admin.bundle.yaml` on Linux and macOS,
-`%ProgramData%\cfgms\admin.bundle.yaml` on Windows), apply only when no bundle is
-named.
 
 ## 11. Keeping an Unattended Host's Credential Current
 

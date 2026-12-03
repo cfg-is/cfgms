@@ -39,9 +39,10 @@ import (
 const upgradeWiringTenant = "fleet-root/fleet-child-a"
 
 // upgradeNoCreatorSQLite is the real SQLite provider with its optional
-// UpgradeStoreCreator hidden: embedding only the StorageProvider interface drops
-// the creator methods, and OpenBusinessStores is forwarded so the manager still
-// builds from the SQLite bundle. It models a provider that has no upgrade store.
+// UpgradeStoreCreator and BatchJobStoreCreator hidden: embedding only the
+// StorageProvider interface drops the creator methods, and OpenBusinessStores is
+// forwarded so the manager still builds from the SQLite bundle. It models a
+// provider that has no upgrade store and no batch job store (Issues #5977, #6568).
 type upgradeNoCreatorSQLite struct {
 	interfaces.StorageProvider
 	opener interfaces.BusinessStoreOpener
@@ -51,9 +52,9 @@ func (p upgradeNoCreatorSQLite) OpenBusinessStores(path string) (*interfaces.Bus
 	return p.opener.OpenBusinessStores(path)
 }
 
-// installSQLiteWithoutUpgradeCreator swaps the registered sqlite provider for the
-// creator-less wrapper and restores the original on cleanup.
-func installSQLiteWithoutUpgradeCreator(t *testing.T) {
+// installSQLiteWithoutOptionalStoreCreators swaps the registered sqlite provider
+// for the creator-less wrapper and restores the original on cleanup.
+func installSQLiteWithoutOptionalStoreCreators(t *testing.T) {
 	t.Helper()
 	original, err := interfaces.GetStorageProvider("sqlite")
 	require.NoError(t, err, "the sqlite provider must be registered for this test")
@@ -64,6 +65,10 @@ func installSQLiteWithoutUpgradeCreator(t *testing.T) {
 	wrapper := upgradeNoCreatorSQLite{StorageProvider: original, opener: opener}
 	_, hasCreator = interface{}(wrapper).(interfaces.UpgradeStoreCreator)
 	require.False(t, hasCreator, "the wrapper must not implement UpgradeStoreCreator")
+	_, hasCreator = original.(interfaces.BatchJobStoreCreator)
+	require.True(t, hasCreator, "the sqlite provider implements BatchJobStoreCreator")
+	_, hasCreator = interface{}(wrapper).(interfaces.BatchJobStoreCreator)
+	require.False(t, hasCreator, "the wrapper must not implement BatchJobStoreCreator")
 	interfaces.RegisterStorageProvider(wrapper)
 	t.Cleanup(func() { interfaces.RegisterStorageProvider(original) })
 }
@@ -113,7 +118,7 @@ const upgradeDispatchBody = `{"selector":"id:steward-1","version":"v1.2.3","plat
 // provider has no upgrade-store creator answers 503 UPGRADE_STORE_UNAVAILABLE from
 // the dispatch endpoint, and no store — memory or otherwise — is constructed.
 func TestWireUpgradeStore_ProviderWithoutCreatorLeavesEndpointAt503(t *testing.T) {
-	installSQLiteWithoutUpgradeCreator(t)
+	installSQLiteWithoutOptionalStoreCreators(t)
 	key := seedUpgradeAPIKey(t)
 	srv := upgradeWiringServer(t, servernewCharConfig(t))
 

@@ -85,7 +85,7 @@ type APIClient struct {
 	onStepUpRequired func(wwwAuthenticate, method, path string, bodyBytes []byte) (presenceToken string, err error)
 
 	onSessionCookieRotated func(newValue string) error
-	webSessionRecovery     []func() bool
+	webSessionRecovery     []func(code string) bool
 	recoveryMu             sync.Mutex // serialises web-session recovery steps
 	failedCookie           string     // cookie of the request a running recovery step is for; guarded by recoveryMu
 }
@@ -130,11 +130,13 @@ type APIClientConfig struct {
 	// write-back). WebSession only.
 	OnSessionCookieRotated func(newValue string) error
 
-	// WebSessionRecovery is the ordered list of steps run on an ordinary 401 (no
-	// CFGMS-StepUp) in web-session mode. A step returns true when the client now holds
-	// a different session; the request is then sent once more. Each step runs at most
-	// once per request. WebSession only.
-	WebSessionRecovery []func() bool
+	// WebSessionRecovery is the ordered list of steps run in web-session mode on a 401
+	// (no CFGMS-StepUp) whose API error code says the session is not valid
+	// (webSessionInvalidCode); any other 401 is returned to the caller unchanged. A
+	// step receives that code and returns true when the client now holds a different
+	// session; the request is then sent once more. Each step runs at most once per
+	// request. WebSession only.
+	WebSessionRecovery []func(code string) bool
 
 	// OnTokenRenewed is called after each response when the server issues a renewed
 	// session token via the X-Session-Token response header. Nil = no-op.
@@ -761,8 +763,8 @@ func isStepUpChallenge(resp *http.Response) bool {
 }
 
 // handleUnauthorized resolves a 401: a step-up challenge goes to the step-up callback;
-// an ordinary 401 (session expired or revoked) runs the web-session recovery steps,
-// or else the bearer session's fallback.
+// any other 401 goes to web-session recovery (which acts only on a session-invalid
+// code), or else to the bearer session's fallback.
 func (c *APIClient) handleUnauthorized(ctx context.Context, resp *http.Response, r apiRequest, sentCookie string) (*http.Response, error) {
 	if isStepUpChallenge(resp) {
 		// Step-up challenge: distinct from a session-expired 401. Only the presence
@@ -789,13 +791,19 @@ func (c *APIClient) handleUnauthorized(ctx context.Context, resp *http.Response,
 	return resp, nil
 }
 
-// recoverWebSession runs the recovery steps in order after an ordinary 401. Each step
-// that leaves the client holding a different session is followed by one re-send of
-// the request; a re-send answered with an ordinary 401 moves on to the next step.
-// When no step is left the last 401 is returned to the caller.
+// recoverWebSession runs the recovery steps in order after a 401 without a step-up
+// challenge. A 401 whose code does not say that the session is invalid is not about
+// the session: it is returned unchanged, at the start and after any re-send. Each
+// step that leaves the client holding a different session is followed by one re-send
+// of the request; a re-send answered with a session-invalid 401 moves on to the next
+// step. When no step is left the last 401 is returned to the caller.
 func (c *APIClient) recoverWebSession(ctx context.Context, resp *http.Response, r apiRequest, sentCookie string) (*http.Response, error) {
 	for _, step := range c.webSessionRecovery {
-		if !c.runRecoveryStep(step, sentCookie) {
+		code := peekAPIErrorCode(resp)
+		if !webSessionInvalidCode(code) {
+			return resp, nil
+		}
+		if !c.runRecoveryStep(step, code, sentCookie) {
 			continue
 		}
 		_ = resp.Body.Close()
@@ -812,19 +820,31 @@ func (c *APIClient) recoverWebSession(ctx context.Context, resp *http.Response, 
 	return resp, nil
 }
 
+// peekAPIErrorCode returns the API error code of resp and leaves the body as it was:
+// the bytes read are put back in front of the rest. A body whose error envelope does
+// not end within maxWebLoginErrorBytes has no code.
+func peekAPIErrorCode(resp *http.Response) string {
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebLoginErrorBytes))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+	return apiErrorCodeFrom(bytes.NewReader(head))
+}
+
 // runRecoveryStep runs step under the recovery lock. When the client already holds a
 // different, non-empty session cookie than the failed request was sent with, another
 // goroutine recovered (or the session rotated): the request is just sent again. An
 // empty cookie is no session at all (a 401 may clear the cookie in the jar), so the
 // step runs.
-func (c *APIClient) runRecoveryStep(step func() bool, sentCookie string) bool {
+func (c *APIClient) runRecoveryStep(step func(code string) bool, code, sentCookie string) bool {
 	c.recoveryMu.Lock()
 	defer c.recoveryMu.Unlock()
 	if current := c.sessionCookie(); current != "" && current != sentCookie {
 		return true
 	}
 	c.failedCookie = sentCookie
-	return step()
+	return step(code)
 }
 
 // recoveringFrom returns the session cookie value the failed request was sent with.
@@ -1126,6 +1146,7 @@ func crossingError(resp *http.Response, action string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 
 	msg, code, challenge := parseCrossingBody(body)
+	msg, code = escapeControl(msg), escapeControl(code)
 
 	if isCrossingChallenge(resp, challenge.RequiredAssurance, challenge.BreakGlassEndpoint) {
 		if msg == "" {
@@ -1274,7 +1295,7 @@ func serverMessageSuffix(resp *http.Response) string {
 		} `json:"error"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Error.Message != "" {
-		return ": " + body.Error.Message
+		return ": " + escapeControl(body.Error.Message)
 	}
 	return ""
 }
@@ -1599,15 +1620,15 @@ func (c *APIClient) parseError(resp *http.Response) error {
 	}
 	if err := json.Unmarshal(body, &errResp); err == nil {
 		if errResp.Error != "" {
-			return fmt.Errorf("API error: %s", errResp.Error)
+			return fmt.Errorf("API error: %s", escapeControl(errResp.Error))
 		}
 		if errResp.Message != "" {
-			return fmt.Errorf("API error: %s", errResp.Message)
+			return fmt.Errorf("API error: %s", escapeControl(errResp.Message))
 		}
 	}
 
 	// Return raw body as error message
-	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, escapeControl(string(body)))
 }
 
 // sessionIssueRequest is the JSON body for POST /api/v1/sessions.

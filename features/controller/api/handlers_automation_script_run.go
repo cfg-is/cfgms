@@ -196,8 +196,9 @@ func (s *Server) automationScopeLookup(ctx context.Context, tenantID, scriptID s
 //
 // It is the grant counterpart of handlePostRunScript and a separate path on purpose:
 // handlePostRunScript runs for an operator who has just tapped a presence check, takes
-// the library of the caller's tenant and queues whatever version it names. This one
-// has no tap; a pre-approval evaluated for the exact version resolved stands in for it,
+// the library of the caller's tenant and pins the version it names (or the latest at
+// that moment) when the run is queued. This one has no tap; a pre-approval evaluated
+// for the exact version resolved stands in for it,
 // the script is resolved through the run tenant's library chain and the queue is pinned
 // to the owner tenant, version and approval hash that were evaluated, and every queued
 // command carries the run and grant it belongs to so it dies with them. The
@@ -569,7 +570,7 @@ func (s *Server) startGrantScriptRun(w http.ResponseWriter, r *http.Request, pri
 		r.Context(), s.runManager, s.runExecutionQueue, devices, run.TenantID, principal.ID, filter,
 		ev.scriptID, res.vs.Metadata.Shell, params, res.vs.Metadata,
 		controllerrun.ScriptRunPin{
-			OwnerTenant: res.owner, Version: res.version, ApprovalHash: d.ApprovalHash,
+			OwnerTenant: res.owner, Version: res.version, ApprovalHash: d.ApprovalHash, ContentHash: res.vs.Hash,
 			GuardRunID: run.ID, GuardGrantID: run.GrantID,
 		})
 	if err != nil {

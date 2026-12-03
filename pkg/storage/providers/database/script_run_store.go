@@ -43,10 +43,12 @@ func nullJSON(b []byte) interface{} {
 }
 
 const scriptRunColumns = `run_id, tenant_id, created_by, created_at, status, filter_json,
-	script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json`
+	script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
+	script_version, script_hash, script_version_requested`
 
 const scriptRunJobColumns = `job_id, run_id, device_id, execution_id, status,
-	created_at, completed_at, output, stderr, exit_code, result_code, dispatched_at`
+	created_at, completed_at, output, stderr, exit_code, result_code, dispatched_at,
+	script_version, script_hash`
 
 // runKindOrScript normalises the empty kind to the script default.
 func runKindOrScript(kind string) string {
@@ -59,10 +61,11 @@ func runKindOrScript(kind string) string {
 // CreateRun implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) CreateRun(ctx context.Context, r *business.ScriptRun) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_script_runs (`+scriptRunColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
 		r.RunID, r.TenantID, r.CreatedBy, r.CreatedAt.UTC(), r.Status, nullJSON(r.FilterJSON),
 		r.ScriptRef, r.InlineContent, r.Shell, r.JobCount, r.CompletedJobs, r.FailedJobs,
-		runKindOrScript(r.Kind), nullJSON(r.ActionJSON))
+		runKindOrScript(r.Kind), nullJSON(r.ActionJSON),
+		r.ScriptVersion, r.ScriptHash, r.ScriptVersionRequested)
 	if err != nil {
 		return fmt.Errorf("database: create script run: %w", err)
 	}
@@ -77,10 +80,11 @@ func (s *DatabaseScriptRunStore) CreateJob(ctx context.Context, j *business.Scri
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_script_run_jobs
 		(job_id, run_id, device_id, execution_id, status, created_at, completed_at, output, stderr, exit_code,
-		 result_code, dispatched_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		 result_code, dispatched_at, script_version, script_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		j.JobID, j.RunID, j.DeviceID, j.ExecutionID, j.Status, j.CreatedAt.UTC(), completedAt,
-		j.Output, j.Stderr, j.ExitCode, j.ResultCode, nullTime(j.DispatchedAt))
+		j.Output, j.Stderr, j.ExitCode, j.ResultCode, nullTime(j.DispatchedAt),
+		j.ScriptVersion, j.ScriptHash)
 	if err != nil {
 		return fmt.Errorf("database: create script run job: %w", err)
 	}
@@ -92,7 +96,7 @@ func scanScriptRun(row rowScanner) (*business.ScriptRun, error) {
 	var filter, action sql.NullString
 	if err := row.Scan(&r.RunID, &r.TenantID, &r.CreatedBy, &r.CreatedAt, &r.Status, &filter,
 		&r.ScriptRef, &r.InlineContent, &r.Shell, &r.JobCount, &r.CompletedJobs, &r.FailedJobs,
-		&r.Kind, &action); err != nil {
+		&r.Kind, &action, &r.ScriptVersion, &r.ScriptHash, &r.ScriptVersionRequested); err != nil {
 		return nil, err
 	}
 	if filter.Valid {
@@ -153,7 +157,8 @@ func scanScriptRunJob(row rowScanner) (*business.ScriptRunJob, error) {
 	j := &business.ScriptRunJob{}
 	var completedAt, dispatchedAt sql.NullTime
 	if err := row.Scan(&j.JobID, &j.RunID, &j.DeviceID, &j.ExecutionID, &j.Status,
-		&j.CreatedAt, &completedAt, &j.Output, &j.Stderr, &j.ExitCode, &j.ResultCode, &dispatchedAt); err != nil {
+		&j.CreatedAt, &completedAt, &j.Output, &j.Stderr, &j.ExitCode, &j.ResultCode, &dispatchedAt,
+		&j.ScriptVersion, &j.ScriptHash); err != nil {
 		return nil, err
 	}
 	if completedAt.Valid {
@@ -195,7 +200,8 @@ func (s *DatabaseScriptRunStore) ListRunJobs(ctx context.Context, runID string) 
 
 // jobColumnsQualified is scriptRunJobColumns prefixed for the jobs/runs join.
 const jobColumnsQualified = `j.job_id, j.run_id, j.device_id, j.execution_id, j.status,
-	j.created_at, j.completed_at, j.output, j.stderr, j.exit_code, j.result_code, j.dispatched_at`
+	j.created_at, j.completed_at, j.output, j.stderr, j.exit_code, j.result_code, j.dispatched_at,
+	j.script_version, j.script_hash`
 
 func nullTime(t *time.Time) interface{} {
 	if t == nil {

@@ -16,10 +16,18 @@ import (
 const (
 	credTypeGeneric = 1 // CRED_TYPE_GENERIC
 
-	// credPersistSession scopes the credential to the current logon session: it
-	// lives in memory for the session and is never persisted to disk, matching
-	// the short-lived session-token model and the Linux session-keyring fallback.
+	// credPersistSession scopes a credential to the current logon session: it
+	// lives in memory for the session, is never persisted to disk and is gone at
+	// logoff. It is the level of a store that is not native-only, which holds the
+	// short-lived session token; the Linux session-keyring fallback has the same
+	// lifetime.
 	credPersistSession = 1 // CRED_PERSIST_SESSION
+
+	// credPersistLocalMachine keeps a credential for every later logon session of
+	// the same user on this machine. It is not visible to other users and does
+	// not roam to other machines. It is the level of a native-only store
+	// (ConfigNativeOnly), which holds long-lived secrets.
+	credPersistLocalMachine = 2 // CRED_PERSIST_LOCAL_MACHINE
 
 	// errorNotFound is returned by CredReadW/CredDeleteW when the target is absent.
 	errorNotFound = 1168 // ERROR_NOT_FOUND
@@ -51,12 +59,27 @@ type credentialW struct {
 }
 
 // credManBackend implements backend using the Windows Credential Manager.
-type credManBackend struct{}
+type credManBackend struct {
+	// persist is the CRED_PERSIST_* level set writes every item with:
+	// credPersistSession or credPersistLocalMachine. set refuses any other
+	// value, the zero value included, so a backend built as a bare literal
+	// cannot write at a level nobody chose.
+	persist uint32
+}
 
 // platformNewBackend returns the Credential Manager backend. It is always
-// available on Windows.
+// available on Windows. Its items are scoped to the logon session;
+// CreateSecretStore takes the persistent variant for a native-only store.
 func platformNewBackend() (backend, error) {
-	return &credManBackend{}, nil
+	return &credManBackend{persist: credPersistSession}, nil
+}
+
+// persistent implements persistentBackend: the returned backend writes items
+// that outlive the logon session. Reads and deletes are the same for both
+// variants, since the Credential Manager looks an item up by name whatever its
+// persistence level.
+func (b *credManBackend) persistent() backend {
+	return &credManBackend{persist: credPersistLocalMachine}
 }
 
 func (b *credManBackend) name() string { return "windows-credential-manager" }
@@ -64,6 +87,9 @@ func (b *credManBackend) name() string { return "windows-credential-manager" }
 func (b *credManBackend) available() bool { return true }
 
 func (b *credManBackend) set(key string, value []byte) error {
+	if b.persist != credPersistSession && b.persist != credPersistLocalMachine {
+		return fmt.Errorf("credential persistence level %d is not supported", b.persist)
+	}
 	target, err := windows.UTF16PtrFromString(key)
 	if err != nil {
 		return fmt.Errorf("invalid key: %w", err)
@@ -73,7 +99,7 @@ func (b *credManBackend) set(key string, value []byte) error {
 		Type:               credTypeGeneric,
 		TargetName:         target,
 		CredentialBlobSize: uint32(len(value)),
-		Persist:            credPersistSession,
+		Persist:            b.persist,
 	}
 	if len(value) > 0 {
 		cred.CredentialBlob = &value[0]

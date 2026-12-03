@@ -6,20 +6,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 )
 
 // Reserved QueuedExecution.Metadata keys. They carry the evaluated pin and the
 // persisted run guard through the durable queue store. Only QueueExecution writes
-// them, from values set by WithPin and WithGuard; raw Metadata that already holds
-// any pin_* or guard_* key is rejected.
+// them, from values set by WithPin, WithPinNoAPIAccess and WithGuard; raw Metadata
+// that already holds any pin_* or guard_* key is rejected.
 const (
 	MetaPinOwnerTenant  = "pin_owner_tenant"
 	MetaPinVersion      = "pin_version"
 	MetaPinApprovalHash = "pin_approval_hash"
 	MetaGuardRunID      = "guard_run_id"
 	MetaGuardGrantID    = "guard_grant_id"
+	// MetaPinAPIAccess is stored, with the value true, for an unguarded pin made
+	// by WithPin. A stored pin without it refuses API access: one made by
+	// WithPinNoAPIAccess, a guarded one, and every entry pinned before the key
+	// existed.
+	MetaPinAPIAccess = "pin_api_access"
 
 	// maxQueueMetadataEntries bounds caller Metadata before it is copied.
 	maxQueueMetadataEntries = 1024
@@ -40,8 +47,9 @@ var (
 	ErrPinMismatch = errors.New("pinned script differs from the evaluated script")
 	// ErrGuardFailed reports that the run guard no longer holds; the command is cancelled.
 	ErrGuardFailed = errors.New("execution guard failed")
-	// ErrAPIScopeNotGrantable reports a pinned script that requires an API scope;
-	// a grant must never mint an ephemeral API key.
+	// ErrAPIScopeNotGrantable reports an execution that refuses API access (a
+	// guarded one, or one whose pin carries no API access) and asks for an
+	// ephemeral API key or whose script requires an API scope.
 	ErrAPIScopeNotGrantable = errors.New("pinned script requires an API scope")
 )
 
@@ -49,20 +57,41 @@ var (
 // grant is neither revoked nor expired. A non-nil error fails the guard.
 type GuardResolver func(ctx context.Context, runID, grantID string) error
 
-// PrivilegeScopeLookup returns the script's current RequiredAPIScope. An error
-// fails closed.
+// PrivilegeScopeLookup returns the script's current RequiredAPIScope. Prepare
+// consults it only for an execution that refuses API access; an error fails closed.
 type PrivilegeScopeLookup func(ctx context.Context, tenantID, scriptID string) ([]string, error)
 
-type executionPin struct{ ownerTenant, version, approvalHash string }
+type executionPin struct {
+	ownerTenant, version, approvalHash string
+	apiAccess                          bool
+}
 
 type executionGuard struct{ runID, grantID string }
 
 // WithPin pins the execution to the owner library object that was evaluated.
 // QueueExecution persists it; prepare resolves exactly that owner and version
-// and refuses when the recomputed approval hash differs.
+// and refuses when the recomputed approval hash differs. The pin carries API
+// access: unless the execution is also guarded, it may get an ephemeral API key
+// and run a script that requires an API scope.
 func (e *QueuedExecution) WithPin(ownerTenant, version, approvalHash string) *QueuedExecution {
-	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash}
+	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash, apiAccess: true}
 	return e
+}
+
+// WithPinNoAPIAccess is WithPin without API access: prepare refuses an ephemeral
+// API key and a script that requires an API scope with ErrAPIScopeNotGrantable, as
+// it does for a guarded execution.
+func (e *QueuedExecution) WithPinNoAPIAccess(ownerTenant, version, approvalHash string) *QueuedExecution {
+	e.WithPin(ownerTenant, version, approvalHash)
+	e.pin.apiAccess = false
+	return e
+}
+
+// refusesAPIAccess reports whether prepare must refuse an ephemeral API key and a
+// script that requires an API scope. Only an unguarded pin that carries API
+// access, and an execution with no pin at all, are not refused.
+func (e *QueuedExecution) refusesAPIAccess() bool {
+	return e.guard != nil || (e.pin != nil && !e.pin.apiAccess)
 }
 
 // WithGuard attaches a persisted run guard reference. The queue evaluates it at
@@ -72,13 +101,47 @@ func (e *QueuedExecution) WithGuard(runID, grantID string) *QueuedExecution {
 	return e
 }
 
+func isReservedKey(k string) bool {
+	return strings.HasPrefix(k, reservedPinPrefix) || strings.HasPrefix(k, reservedGuardPrefix)
+}
+
 func hasReservedKey(m map[string]interface{}) bool {
 	for k := range m {
-		if strings.HasPrefix(k, reservedPinPrefix) || strings.HasPrefix(k, reservedGuardPrefix) {
+		if isReservedKey(k) {
 			return true
 		}
 	}
 	return false
+}
+
+// RetryCopy returns a copy of the execution to queue again under executionID. The
+// copy keeps the pin and the guard, so a retry delivers the same library version
+// under the same guard checks. It drops the reserved Metadata keys, which
+// QueueExecution writes again, and the queue times, so the retry gets a new expiry.
+func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
+	c := *e
+	c.ExecutionID = executionID
+	c.QueuedAt, c.ExpiresAt, c.State = time.Time{}, time.Time{}, ""
+	c.Parameters = maps.Clone(e.Parameters)
+	c.Environment = maps.Clone(e.Environment)
+	c.APIKeyPermissions = slices.Clone(e.APIKeyPermissions)
+	c.Action = e.Action.clone()
+	c.Metadata = make(map[string]interface{}, len(e.Metadata))
+	for k, v := range e.Metadata {
+		if !isReservedKey(k) {
+			c.Metadata[k] = v
+		}
+	}
+	return &c
+}
+
+func (a *StewardActionSpec) clone() *StewardActionSpec {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	c.Parameters = maps.Clone(a.Parameters)
+	return &c
 }
 
 // metadataWithReserved returns a copy of Metadata plus the reserved keys derived
@@ -103,6 +166,9 @@ func (e *QueuedExecution) metadataWithReserved() (map[string]interface{}, error)
 	if err := e.guard.putReserved(m); err != nil {
 		return nil, err
 	}
+	if e.guard != nil {
+		delete(m, MetaPinAPIAccess)
+	}
 	return m, nil
 }
 
@@ -118,6 +184,9 @@ func (p *executionPin) putReserved(m map[string]interface{}) error {
 	m[MetaPinOwnerTenant] = p.ownerTenant
 	m[MetaPinVersion] = p.version
 	m[MetaPinApprovalHash] = p.approvalHash
+	if p.apiAccess {
+		m[MetaPinAPIAccess] = true
+	}
 	return nil
 }
 
@@ -145,7 +214,11 @@ func reservedFromMetadata(m map[string]interface{}) (*executionPin, *executionGu
 	for k := range m {
 		switch {
 		case strings.HasPrefix(k, reservedPinPrefix):
-			pin = &executionPin{str(MetaPinOwnerTenant), str(MetaPinVersion), str(MetaPinApprovalHash)}
+			apiAccess, _ := m[MetaPinAPIAccess].(bool)
+			pin = &executionPin{
+				ownerTenant: str(MetaPinOwnerTenant), version: str(MetaPinVersion),
+				approvalHash: str(MetaPinApprovalHash), apiAccess: apiAccess,
+			}
 		case strings.HasPrefix(k, reservedGuardPrefix):
 			guard = &executionGuard{str(MetaGuardRunID), str(MetaGuardGrantID)}
 		}
@@ -161,8 +234,8 @@ func (q *ExecutionQueue) SetGuardResolver(r GuardResolver) {
 	q.guardMu.Unlock()
 }
 
-// SetPrivilegeScopeLookup registers the lookup prepare uses to read a pinned
-// script's current RequiredAPIScope.
+// SetPrivilegeScopeLookup registers the lookup prepare uses to read the current
+// RequiredAPIScope of the script of an execution that refuses API access.
 func (q *ExecutionQueue) SetPrivilegeScopeLookup(l PrivilegeScopeLookup) {
 	q.guardMu.Lock()
 	q.scopeLookup = l
@@ -213,7 +286,8 @@ func (q *ExecutionQueue) cancelGuarded(deviceID string, e *QueuedExecution, reas
 }
 
 // resolvePinned reads the pinned owner's exact version once and verifies it
-// against the evaluated approval hash and the no-API-scope rule.
+// against the evaluated approval hash. An execution that refuses API access must
+// also pass the no-API-scope rule.
 func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef string, e *QueuedExecution) (*VersionedScript, error) {
 	p := e.pin
 	if p.ownerTenant == "" || p.version == "" || p.approvalHash == "" {
@@ -230,8 +304,10 @@ func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef
 	if err := p.verify(vs); err != nil {
 		return nil, err
 	}
-	if err := q.checkPinnedScope(ctx, tenantForExecution(runTenant, e), scriptRef, e); err != nil {
-		return nil, err
+	if e.refusesAPIAccess() {
+		if err := q.checkPinnedScope(ctx, tenantForExecution(runTenant, e), scriptRef, e); err != nil {
+			return nil, err
+		}
 	}
 	return vs, nil
 }
@@ -248,8 +324,8 @@ func (p *executionPin) verify(vs *VersionedScript) error {
 	return nil
 }
 
-// checkPinnedScope refuses a pinned script that requires an API scope, either in
-// the queued Metadata or in the script's current RequiredAPIScope. A failed
+// checkPinnedScope refuses an execution whose script requires an API scope, either
+// in the queued Metadata or in the script's current RequiredAPIScope. A failed
 // lookup fails closed.
 func (q *ExecutionQueue) checkPinnedScope(ctx context.Context, tenant, scriptRef string, e *QueuedExecution) error {
 	if !emptyScope(e.Metadata["required_api_scope"]) {

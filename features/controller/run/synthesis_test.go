@@ -43,6 +43,14 @@ func newTestSynthesisManager(t *testing.T) *Manager {
 	return NewManager(store, nil)
 }
 
+// operatorPin is a complete operator pin; version "" defaults to 1.0.0.
+func operatorPin(version string) ScriptRunPin {
+	if version == "" {
+		version = "1.0.0"
+	}
+	return ScriptRunPin{OwnerTenant: "tenant-abc", Version: version, ApprovalHash: "approval-1", ContentHash: "content-1"}
+}
+
 // ---- SynthesizeScriptRun tests ----------------------------------------------
 
 func TestSynthesizeScriptRun_TwoDevices_CreatesTwoJobs(t *testing.T) {
@@ -61,7 +69,7 @@ func TestSynthesizeScriptRun_TwoDevices_CreatesTwoJobs(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-abc", "user-1",
 		fleet.Filter{},
-		"scripts/deploy.sh", "v1.0.0",
+		"scripts/deploy.sh", operatorPin("1.0.0"),
 		scriptmodule.ShellBash,
 		map[string]string{"env": "prod"},
 		nil, nil, nil,
@@ -123,7 +131,7 @@ func TestSynthesizeScriptRun_QueuedExecutionIDs_MatchJobRecords(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-test", "user-x",
 		fleet.Filter{},
-		"scripts/check.sh", "",
+		"scripts/check.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		nil, nil, nil, nil,
 	)
@@ -154,7 +162,7 @@ func TestSynthesizeScriptRun_NoDevices_CreatesEmptyRun(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-abc", "user-1",
 		fleet.Filter{},
-		"scripts/noop.sh", "",
+		"scripts/noop.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		nil, nil, nil, nil,
 	)
@@ -189,7 +197,7 @@ func TestSynthesizeScriptRun_TenantIsolation(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-xyz", "user-2",
 		fleet.Filter{}, // no explicit tenantID
-		"scripts/test.sh", "",
+		"scripts/test.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		nil, nil, nil, nil,
 	)
@@ -340,7 +348,7 @@ func TestSynthesizeScriptRun_ResolveParamsPerDevice(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-abc", "user-1",
 		fleet.Filter{},
-		"scripts/dna.sh", "",
+		"scripts/dna.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		map[string]string{"env": "prod"},
 		meta, nil, nil,
@@ -387,7 +395,7 @@ func TestSynthesizeScriptRun_IdempotentMetadata(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-abc", "user-1",
 		fleet.Filter{},
-		"scripts/idem.sh", "",
+		"scripts/idem.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		nil, meta, nil, nil,
 	)
@@ -427,7 +435,7 @@ func TestSynthesizeScriptRun_MissingRequiredParam_Fails(t *testing.T) {
 		ctx, manager, queue, fq,
 		"tenant-abc", "user-1",
 		fleet.Filter{},
-		"scripts/req.sh", "",
+		"scripts/req.sh", operatorPin(""),
 		scriptmodule.ShellBash,
 		nil, meta, nil, nil,
 	)
@@ -529,7 +537,7 @@ func TestSynthesizeScriptRunForDevices_ResolveFailure_CreatesNothing(t *testing.
 	}}
 
 	_, err := SynthesizeScriptRunForDevices(context.Background(), manager, queue, rollbackDevices(), "t", "u",
-		fleet.Filter{}, "scripts/a.sh", "v1", scriptmodule.ShellBash, nil, meta, nil, nil)
+		fleet.Filter{}, "scripts/a.sh", operatorPin("1.0.0"), scriptmodule.ShellBash, nil, meta, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "device-002")
 
@@ -545,7 +553,7 @@ func TestSynthesizeScriptRunForDevices_EnqueueFailure_RollsBack(t *testing.T) {
 	queue := newFailingQueue(2)
 
 	_, err := SynthesizeScriptRunForDevices(context.Background(), manager, queue, rollbackDevices(), "t", "u",
-		fleet.Filter{}, "scripts/a.sh", "v1", scriptmodule.ShellBash, nil, nil, nil, nil)
+		fleet.Filter{}, "scripts/a.sh", operatorPin("1.0.0"), scriptmodule.ShellBash, nil, nil, nil, nil)
 	assertRolledBack(t, manager, queue, err)
 }
 
@@ -588,7 +596,7 @@ func TestSynthesizeCommandRunForDevices_SetsQueuedTimeout(t *testing.T) {
 func TestSynthesizeScriptRunForDevicesPinned_CarriesPinAndGuard(t *testing.T) {
 	manager := newTestSynthesisManager(t)
 	queue := newTestExecutionQueue()
-	pin := ScriptRunPin{OwnerTenant: "msp", Version: "1.0.0", ApprovalHash: "hash-1", GuardRunID: "run-1", GuardGrantID: "grant-1"}
+	pin := ScriptRunPin{OwnerTenant: "msp", Version: "1.0.0", ApprovalHash: "hash-1", ContentHash: "content-1", GuardRunID: "run-1", GuardGrantID: "grant-1"}
 
 	runID, err := SynthesizeScriptRunForDevicesPinned(context.Background(), manager, queue, rollbackDevices(), "t", "grant-1",
 		fleet.Filter{}, "s1", scriptmodule.ShellBash, map[string]string{"p": "a; rm -rf /"}, nil, pin)
@@ -609,14 +617,25 @@ func TestSynthesizeScriptRunForDevicesPinned_CarriesPinAndGuard(t *testing.T) {
 	rec, err := manager.GetRun(context.Background(), runID)
 	require.NoError(t, err)
 	assert.Equal(t, "grant-1", rec.CreatedBy)
+	assert.Equal(t, "1.0.0", rec.ScriptVersion)
+	assert.Equal(t, "content-1", rec.ScriptHash)
+	assert.Empty(t, rec.ScriptVersionRequested)
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	for _, j := range jobs {
+		assert.Equal(t, "1.0.0", j.ScriptVersion)
+		assert.Equal(t, "content-1", j.ScriptHash)
+	}
 }
 
 func TestSynthesizeScriptRunForDevicesPinned_IncompletePinCreatesNothing(t *testing.T) {
-	complete := ScriptRunPin{OwnerTenant: "msp", Version: "1.0.0", ApprovalHash: "h", GuardRunID: "r", GuardGrantID: "g"}
+	complete := ScriptRunPin{OwnerTenant: "msp", Version: "1.0.0", ApprovalHash: "h", ContentHash: "c", GuardRunID: "r", GuardGrantID: "g"}
 	for name, mutate := range map[string]func(*ScriptRunPin){
 		"owner":    func(p *ScriptRunPin) { p.OwnerTenant = "" },
 		"version":  func(p *ScriptRunPin) { p.Version = "" },
 		"hash":     func(p *ScriptRunPin) { p.ApprovalHash = "" },
+		"content":  func(p *ScriptRunPin) { p.ContentHash = "" },
 		"run id":   func(p *ScriptRunPin) { p.GuardRunID = "" },
 		"grant id": func(p *ScriptRunPin) { p.GuardGrantID = "" },
 	} {
@@ -631,6 +650,95 @@ func TestSynthesizeScriptRunForDevicesPinned_IncompletePinCreatesNothing(t *test
 			runs, lerr := manager.store.ListRuns("t", 10, 0)
 			require.NoError(t, lerr)
 			assert.Empty(t, runs)
+			assert.Empty(t, queue.PeekForDevice("device-001"))
+		})
+	}
+}
+
+func TestSynthesizeScriptRun_OperatorRunPinnedAndStamped(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	pin := ScriptRunPin{OwnerTenant: "t", Version: "1.2.0", ApprovalHash: "approval-9", ContentHash: "content-9", RequestedVersion: "1.2.0"}
+
+	runID, err := SynthesizeScriptRunForDevices(ctx, manager, queue, rollbackDevices(), "t", "operator-1",
+		fleet.Filter{}, "deploy", pin, scriptmodule.ShellBash, nil, nil, nil, []string{"read:things"})
+	require.NoError(t, err)
+
+	for _, dev := range []string{"device-001", "device-002"} {
+		queued := queue.PeekForDevice(dev)
+		require.Len(t, queued, 1)
+		md := queued[0].Metadata
+		assert.Equal(t, "t", md[scriptmodule.MetaPinOwnerTenant])
+		assert.Equal(t, "1.2.0", md[scriptmodule.MetaPinVersion])
+		assert.Equal(t, "approval-9", md[scriptmodule.MetaPinApprovalHash])
+		assert.Equal(t, "operator-1", md[scriptmodule.MetaOperatorPrincipal])
+		assert.Equal(t, []string{"read:things"}, md["required_api_scope"])
+		assert.NotContains(t, md, scriptmodule.MetaGuardRunID)
+		assert.NotContains(t, md, scriptmodule.MetaGuardGrantID)
+	}
+
+	rec, err := manager.GetRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", rec.ScriptVersion)
+	assert.Equal(t, "content-9", rec.ScriptHash)
+	assert.Equal(t, "1.2.0", rec.ScriptVersionRequested)
+	jobs, err := manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	for _, j := range jobs {
+		assert.Equal(t, "1.2.0", j.ScriptVersion)
+		assert.Equal(t, "content-9", j.ScriptHash)
+	}
+}
+
+func TestSynthesizeScriptRun_InvalidPinCreatesNothing(t *testing.T) {
+	complete := ScriptRunPin{OwnerTenant: "t", Version: "1.0.0", ApprovalHash: "h", ContentHash: "c"}
+	for name, mutate := range map[string]func(*ScriptRunPin){
+		"owner":       func(p *ScriptRunPin) { p.OwnerTenant = "" },
+		"version":     func(p *ScriptRunPin) { p.Version = "" },
+		"approval":    func(p *ScriptRunPin) { p.ApprovalHash = "" },
+		"content":     func(p *ScriptRunPin) { p.ContentHash = "" },
+		"guard run":   func(p *ScriptRunPin) { p.GuardRunID = "r" },
+		"guard grant": func(p *ScriptRunPin) { p.GuardGrantID = "g" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager := newTestSynthesisManager(t)
+			queue := newTestExecutionQueue()
+			pin := complete
+			mutate(&pin)
+
+			_, err := SynthesizeScriptRunForDevices(context.Background(), manager, queue, rollbackDevices(), "t", "u",
+				fleet.Filter{}, "s1", pin, scriptmodule.ShellBash, nil, nil, nil, nil)
+			require.Error(t, err)
+			_, err = SynthesizeScriptRun(context.Background(), manager, queue, &staticFleetQuery{results: rollbackDevices()}, "t", "u",
+				fleet.Filter{}, "s1", pin, scriptmodule.ShellBash, nil, nil, nil, nil)
+			require.Error(t, err)
+
+			runs, lerr := manager.store.ListRuns("t", 10, 0)
+			require.NoError(t, lerr)
+			assert.Empty(t, runs)
+			assert.Empty(t, queue.PeekForDevice("device-001"))
+			assert.Empty(t, queue.PeekForDevice("device-002"))
+		})
+	}
+}
+
+func TestNewScriptExecution_HalfGuardedPinIsNotAnOperatorRun(t *testing.T) {
+	for name, pin := range map[string]ScriptRunPin{
+		"run id only":   {OwnerTenant: "t", Version: "1.0.0", ApprovalHash: "h", ContentHash: "c", GuardRunID: "r"},
+		"grant id only": {OwnerTenant: "t", Version: "1.0.0", ApprovalHash: "h", ContentHash: "c", GuardGrantID: "g"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			qe := newScriptExecution(scriptExecutionSpec{
+				executionID: "e1", runID: "run", jobID: "job", tenantID: "t", createdBy: "alice",
+				scriptRef: "s1", shell: scriptmodule.ShellBash, pin: pin,
+			})
+			assert.NotContains(t, qe.Metadata, scriptmodule.MetaOperatorPrincipal)
+
+			queue := newTestExecutionQueue()
+			t.Cleanup(queue.Stop)
+			require.ErrorIs(t, queue.QueueExecution("device-001", qe), scriptmodule.ErrGuardFailed)
 			assert.Empty(t, queue.PeekForDevice("device-001"))
 		})
 	}

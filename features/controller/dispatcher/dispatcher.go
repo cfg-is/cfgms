@@ -1282,23 +1282,8 @@ func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) complet
 // count. The run/job tracking record is NOT advanced yet — it will be updated
 // when the retry completes (success or second failure).
 func (d *Dispatcher) requeueIdempotent(deviceID string, m completionMeta) {
-	origQE := m.origQE
-	retryMeta := make(map[string]interface{}, len(origQE.Metadata))
-	for k, v := range origQE.Metadata {
-		retryMeta[k] = v
-	}
-	retryMeta["retry_count"] = m.retryCount + 1
-
-	retryQE := &script.QueuedExecution{
-		ExecutionID:   uuid.New().String(),
-		ScriptID:      origQE.ScriptID,
-		ScriptVersion: origQE.ScriptVersion,
-		ScriptRef:     origQE.ScriptRef,
-		Shell:         origQE.Shell,
-		Parameters:    origQE.Parameters,
-		Timeout:       origQE.Timeout,
-		Metadata:      retryMeta,
-	}
+	retryQE := m.origQE.RetryCopy(uuid.New().String())
+	retryQE.Metadata["retry_count"] = m.retryCount + 1
 	if err := d.queue.QueueExecution(deviceID, retryQE); err != nil {
 		d.logger.Error("Failed to re-queue idempotent execution after failure",
 			"device_id", logging.SanitizeLogValue(deviceID),

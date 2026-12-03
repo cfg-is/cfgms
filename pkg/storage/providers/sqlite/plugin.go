@@ -37,6 +37,8 @@ var (
 
 	// SQLite holds steward upgrade records in its own file (Issue #5977).
 	_ interfaces.UpgradeStoreCreator = (*SQLiteProvider)(nil)
+	// SQLite holds batch jobs in its own connection for a single node (Issue #6568).
+	_ interfaces.BatchJobStoreCreator = (*SQLiteProvider)(nil)
 )
 
 // SQLiteProvider implements the StorageProvider interface using SQLite for persistence.
@@ -156,7 +158,7 @@ func openDB(path string) (*sql.DB, error) {
 	// would still surface after 15s).
 	// File-backed databases use WAL for genuine multi-connection concurrency.
 	const filePragmas = "_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)"
-	// In-memory databases are pinned to a single connection (see below), so
+	// In-memory databases are pinned to a single connection (pinToOneConnection), so
 	// neither WAL nor shared-cache buys anything: one connection can never
 	// contend with itself. Shared-cache in-memory is actively harmful — it
 	// routes every statement through the pure-Go driver's process-global
@@ -201,21 +203,9 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("sqlite: failed to open %s: %w", path, err)
 	}
 
-	// A private in-memory database exists only while at least one connection to
-	// it remains open: SQLite frees the database the instant the connection pool
-	// drops to zero live handles. Under a parallel test suite the default
-	// multi-connection pool churns and closes idle connections under memory
-	// pressure, tearing the database down mid-run — after which the next query
-	// hits a freed handle and the driver nil-dereferences. Pin such databases to
-	// a single, never-expiring connection so the backing store lives for the
-	// pool's entire lifetime, and so all stores sharing the *sql.DB see one
-	// consistent database. File-backed databases keep the default pool (WAL
-	// gives real concurrency).
+	// File-backed databases keep the default pool (WAL gives real concurrency).
 	if inMemory {
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-		db.SetConnMaxLifetime(0)
-		db.SetConnMaxIdleTime(0)
+		pinToOneConnection(db)
 	}
 
 	if err := db.Ping(); err != nil {
@@ -223,6 +213,26 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("sqlite: failed to ping %s: %w", path, err)
 	}
 	return db, nil
+}
+
+// pinToOneConnection pins db, a pool on an in-memory database, to a single,
+// never-expiring connection. SQLite gives every connection to an in-memory DSN
+// its own private database, and frees that database the instant its connection
+// closes. A default pool therefore reads an empty database from each further
+// connection it opens ("no such table"), and under a parallel test suite it
+// closes idle connections and tears the database down mid-run, after which the
+// next query hits a freed handle and the driver nil-dereferences. With one
+// connection the database lives for the pool's entire lifetime and every store
+// sharing the *sql.DB sees one consistent database.
+//
+// A pinned pool has no second connection to hand out: code that holds open rows
+// and runs another statement on the same pool waits on itself forever. Close
+// the rows first.
+func pinToOneConnection(db *sql.DB) {
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
 }
 
 // getPath extracts the SQLite file path from the config map.
@@ -255,6 +265,27 @@ func openUpgradeStore(ctx context.Context, dsn string) (business.UpgradeStore, e
 	return store, nil
 }
 
+// CreateBatchJobStore returns a SQLite-backed BatchJobStore (Issue #6568) that
+// serves a single node. It opens its own connection to the configured file.
+// Implements interfaces.BatchJobStoreCreator.
+func (p *SQLiteProvider) CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error) {
+	return openBatchJobStore(context.Background(), "file:"+getPath(config))
+}
+
+// openBatchJobStore opens the batch job store at dsn and creates its schema,
+// closing the handle again when the schema cannot be created.
+func openBatchJobStore(ctx context.Context, dsn string) (business.BatchJobStore, error) {
+	store, err := NewBatchJobStoreSQLFromDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.Initialize(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
 // nowUTC returns the current time in UTC (facilitates testing overrides if needed).
 func nowUTC() time.Time { return time.Now().UTC() }
 
@@ -264,6 +295,14 @@ func nowUTC() time.Time { return time.Now().UTC() }
 // can be replaced by the deserialize fast-path in openAndInit.
 func isMemoryPath(path string) bool {
 	return path == ":memory:" || strings.Contains(path, "mode=memory")
+}
+
+// isMemoryDSN is isMemoryPath for a DSN: the "file:" prefix and the query are
+// set aside before the name is compared with ":memory:". Like isMemoryPath it
+// knows the ":memory:" name and the mode=memory parameter, and no other form.
+func isMemoryDSN(dsn string) bool {
+	name, _, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
+	return isMemoryPath(name) || isMemoryPath(dsn)
 }
 
 // schemaTemplate holds a serialized page image of a freshly-initialised database,

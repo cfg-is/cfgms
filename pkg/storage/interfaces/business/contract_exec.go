@@ -45,6 +45,9 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	assert.Equal(t, []string{"steward-1"}, filter.IDs, "the filter round-trips")
 	assert.Equal(t, ScriptRunKindScript, got.Kind, "a run created without a kind reads back as script")
 	assert.Empty(t, got.ActionJSON)
+	assert.Empty(t, got.ScriptVersion, "a run created without a script version reads back empty")
+	assert.Empty(t, got.ScriptHash)
+	assert.Empty(t, got.ScriptVersionRequested)
 
 	runs, err := store.ListRuns(ctx, tenant, 10, 0)
 	require.NoError(t, err)
@@ -76,6 +79,10 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	require.NotNil(t, jobs[0].CompletedAt)
 	assert.Equal(t, 3, jobs[1].ExitCode)
 	assert.Equal(t, "boom", jobs[1].Stderr)
+	for _, j := range jobs {
+		assert.Empty(t, j.ScriptVersion, "a job created without a script version reads back empty")
+		assert.Empty(t, j.ScriptHash)
+	}
 
 	require.NoError(t, store.UpdateRunCounts(ctx, runID, 1, 1))
 	require.NoError(t, store.UpdateRunStatus(ctx, runID, "failed"))
@@ -106,6 +113,61 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	}))
 	_, err = store.LookupGrant(ctx, "steward-0", expiredID)
 	assert.ErrorIs(t, err, ErrExecutionGrantNotFound, "an expired grant is not found")
+
+	verTenant := "tenant-ver-" + suffix
+	verRunID := "ver-run-" + suffix
+	verNow := time.Now().UTC().Truncate(time.Millisecond)
+	verHash := "sha256:" + suffix
+
+	require.NoError(t, store.CreateRun(ctx, &ScriptRun{
+		RunID: verRunID, TenantID: verTenant, CreatedAt: verNow, Status: "pending", Kind: ScriptRunKindScript, JobCount: 1,
+		ScriptVersion: "1.2.0", ScriptHash: verHash, ScriptVersionRequested: "1.x",
+	}))
+	verGot, err := store.GetRun(ctx, verRunID)
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", verGot.ScriptVersion)
+	assert.Equal(t, verHash, verGot.ScriptHash)
+	assert.Equal(t, "1.x", verGot.ScriptVersionRequested)
+	verRuns, err := store.ListRuns(ctx, verTenant, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, verRuns, 1)
+	assert.Equal(t, "1.2.0", verRuns[0].ScriptVersion)
+	assert.Equal(t, verHash, verRuns[0].ScriptHash)
+	assert.Equal(t, "1.x", verRuns[0].ScriptVersionRequested)
+
+	require.NoError(t, store.CreateJob(ctx, &ScriptRunJob{
+		JobID: "ver-job-" + suffix, RunID: verRunID, DeviceID: "steward-ver-" + suffix, Status: "pending", CreatedAt: verNow,
+		ScriptVersion: "1.2.0", ScriptHash: verHash,
+	}))
+	verJobs, err := store.ListRunJobs(ctx, verRunID)
+	require.NoError(t, err)
+	require.Len(t, verJobs, 1)
+	assert.Equal(t, "1.2.0", verJobs[0].ScriptVersion)
+	assert.Equal(t, verHash, verJobs[0].ScriptHash)
+
+	verActionRun := "ver-arun-" + suffix
+	require.NoError(t, store.CreateRun(ctx, &ScriptRun{
+		RunID: verActionRun, TenantID: tenant, CreatedAt: verNow, Status: "running",
+		Kind: ScriptRunKindStewardAction, JobCount: 1,
+	}))
+	require.NoError(t, store.CreateJob(ctx, &ScriptRunJob{
+		JobID: "ver-ajob-" + suffix, RunID: verActionRun, DeviceID: "steward-ver-a-" + suffix, Status: "pending",
+		CreatedAt: verNow.Add(-time.Hour), ScriptVersion: "2.0.0", ScriptHash: verHash,
+	}))
+	verStale, err := store.ListStaleActionJobs(ctx, verNow, verNow)
+	require.NoError(t, err)
+	var verFound *ScriptRunJob
+	for _, j := range verStale {
+		if j.JobID == "ver-ajob-"+suffix {
+			verFound = j
+		}
+	}
+	require.NotNil(t, verFound, "the stale listing returns the job")
+	assert.Equal(t, "2.0.0", verFound.ScriptVersion)
+	assert.Equal(t, verHash, verFound.ScriptHash)
+	closed, err := store.UpdateJobResult(ctx, "ver-ajob-"+suffix, "completed", "", "", "", 0, &verNow)
+	require.NoError(t, err)
+	assert.True(t, closed, "the contract leaves no stale job behind")
 
 	t.Run("steward action kind", func(t *testing.T) { stewardActionContract(t, store) })
 	t.Run("terminal job is not rewritten", func(t *testing.T) { terminalJobContract(t, store) })

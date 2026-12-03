@@ -38,13 +38,13 @@ func (e *JobAlreadyTerminalError) Is(target error) bool { return target == ErrJo
 // are automatically re-queued for retry on next steward reconnect.
 type ExecutionQueue struct {
 	store           QueueStore
-	scriptRepo      ScriptRepository // optional; used for latest-version content resolution
+	scriptRepo      ScriptRepository // optional; the library a pinned or unpinned execution is resolved from
 	monitor         *ExecutionMonitor
 	keyManager      *EphemeralKeyManager
 	tracker         ExecutionTracker // optional; writes durable audit records on terminal state
 	guardMu         sync.RWMutex
 	guardResolver   GuardResolver        // optional; a guarded command is cancelled when none is registered
-	scopeLookup     PrivilegeScopeLookup // optional; current RequiredAPIScope for a pinned script
+	scopeLookup     PrivilegeScopeLookup // optional; current RequiredAPIScope, read for an execution that refuses API access
 	maxAge          time.Duration        // Maximum time to keep queued executions
 	dispatchTimeout time.Duration        // Maximum time a dispatched execution may wait before re-queue
 	controllerURL   string               // Controller external URL for script callbacks
@@ -57,12 +57,13 @@ type ExecutionQueue struct {
 func (q *ExecutionQueue) ScriptRepository() ScriptRepository { return q.scriptRepo }
 
 // QueuedExecution represents a script execution waiting for a device to come online.
-// ScriptRef identifies the script in the repository; actual content is resolved
-// at dispatch time via ScriptRepository.Get(ScriptRef, "").
+// ScriptRef identifies the script in the repository. A library execution is bound
+// to one version by WithPin when it is queued; prepare delivers that version or
+// fails with ErrPinMismatch.
 type QueuedExecution struct {
 	ExecutionID       string                 `json:"execution_id"`
 	ScriptID          string                 `json:"script_id"`
-	ScriptVersion     string                 `json:"script_version"` // empty = resolve latest at dispatch
+	ScriptVersion     string                 `json:"script_version"` // not stored by the queue: WithPin fixes the version, an entry without a pin resolves the latest at prepare
 	ScriptRef         string                 `json:"script_ref"`     // script identifier in the repository
 	Shell             ShellType              `json:"shell"`
 	Parameters        map[string]string      `json:"parameters"`
@@ -356,10 +357,10 @@ func buildQueueTrackingRecord(entry *QueueEntry, state QueueState, result *Execu
 }
 
 // PrepareExecutionForDevice prepares an execution for immediate delivery to a device.
-// It generates ephemeral API keys just-in-time and resolves the latest script content
-// from the script repository. When the repository is a TenantScriptResolver the
-// library is resolved for tenantID (or Metadata["tenant_id"]) and a missing tenant
-// fails closed.
+// It generates ephemeral API keys just-in-time and resolves the script content from
+// the script repository: the pinned version, or the latest for an entry without a
+// pin. When the repository is a TenantScriptResolver an unpinned entry is resolved
+// for tenantID (or Metadata["tenant_id"]) and a missing tenant fails closed.
 func (q *ExecutionQueue) PrepareExecutionForDevice(ctx context.Context, deviceID, tenantID string, execution *QueuedExecution) (*PreparedExecution, error) {
 	// Second guard evaluation: the last check before the bytes go to the steward.
 	if err := q.checkGuard(ctx, execution); err != nil {
@@ -463,12 +464,13 @@ func setPreparedContent(prepared *PreparedExecution, script *VersionedScript, ex
 }
 
 // attachEphemeralKey generates the ephemeral API key just-in-time when the
-// execution requests one and a key manager is wired.
+// execution requests one and a key manager is wired. An execution that refuses API
+// access (a grant, or a pin that carries no API access) never mints a key.
 func (q *ExecutionQueue) attachEphemeralKey(prepared *PreparedExecution, deviceID, tenantID string, execution *QueuedExecution) error {
 	if !execution.GenerateAPIKey {
 		return nil
 	}
-	if execution.pin != nil || execution.guard != nil {
+	if execution.refusesAPIAccess() {
 		return ErrAPIScopeNotGrantable
 	}
 	if q.keyManager == nil {
@@ -629,16 +631,7 @@ func entryToQueued(entry *QueueEntry) *QueuedExecution {
 		Kind:              entry.Kind,
 	}
 
-	if entry.Action != nil {
-		action := *entry.Action
-		if entry.Action.Parameters != nil {
-			action.Parameters = make(map[string]string, len(entry.Action.Parameters))
-			for k, v := range entry.Action.Parameters {
-				action.Parameters[k] = v
-			}
-		}
-		exec.Action = &action
-	}
+	exec.Action = entry.Action.clone()
 
 	// maps.Clone keeps a nil map nil and copies a non-nil one.
 	exec.Parameters = maps.Clone(entry.Parameters)
