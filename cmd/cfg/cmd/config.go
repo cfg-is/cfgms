@@ -43,13 +43,11 @@ var (
 	configUploadStewardID   string
 	configUploadJSONOutput  bool
 	configUploadURL         string
-	configUploadTLSCACert   string
 	configUploadTLSInsecure bool
 	configUploadServerName  string
 
 	// Shared persistent connection flags for all config subcommands
 	configAPIURL      string
-	configTLSCACert   string
 	configTLSInsecure bool
 	configServerName  string
 
@@ -212,55 +210,35 @@ func init() {
 	configUploadCmd.Flags().StringVar(&configUploadStewardID, "steward", "", "Steward ID to upload the config to (required)")
 	configUploadCmd.Flags().BoolVar(&configUploadJSONOutput, "json", false, "Emit raw API response JSON instead of human-readable text")
 	configUploadCmd.Flags().StringVar(&configUploadURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	configUploadCmd.Flags().StringVar(&configUploadTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	configUploadCmd.Flags().BoolVar(&configUploadTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
 	configUploadCmd.Flags().StringVar(&configUploadServerName, "server-name", "", "Override TLS server name for certificate verification")
 	_ = configUploadCmd.MarkFlagRequired("steward")
 
+	// Connection flags of every verb but upload, which binds its own variables.
+	for _, c := range []*cobra.Command{configListCmd, configShowCmd, configDeleteCmd, configDeploymentsCmd, configDiffCmd, configRollbackCmd} {
+		c.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
+		c.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
+		c.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
+	}
+
 	// List command flags
 	configListCmd.Flags().StringVar(&configListTenantID, "tenant", "", "Filter by tenant ID (optional)")
 	configListCmd.Flags().BoolVar(&configListJSON, "json", false, "Emit raw JSON instead of human-readable table")
-	configListCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configListCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configListCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configListCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
 
-	// Show command flags (connection flags share vars with list/delete)
+	// Show command flags
 	configShowCmd.Flags().BoolVar(&configShowJSON, "json", false, "Emit raw JSON instead of human-readable output")
-	configShowCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configShowCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configShowCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configShowCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
-
-	// Delete command flags
-	configDeleteCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configDeleteCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configDeleteCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configDeleteCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
 
 	// Deployments command flags
 	configDeploymentsCmd.Flags().BoolVar(&configDeploymentsJSON, "json", false, "Emit raw JSON instead of human-readable output")
-	configDeploymentsCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configDeploymentsCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configDeploymentsCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configDeploymentsCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
 
 	// Diff command flags
 	configDiffCmd.Flags().BoolVar(&configDiffJSON, "json", false, "Emit JSON diff format instead of human-readable text")
 	configDiffCmd.Flags().BoolVar(&configDiffIncludeSecrets, "include-secrets", false, "Include raw secret values (skips redaction of token/secret/password/credential/api_key keys)")
-	configDiffCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configDiffCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configDiffCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configDiffCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
 
 	// Rollback command flags
 	configRollbackCmd.Flags().StringVar(&configRollbackTo, "to", "", "Version (commit SHA) to roll back to; omit to list available rollback points")
 	configRollbackCmd.Flags().BoolVar(&configRollbackDryRun, "dry-run", false, "Preview the rollback without executing (calls /rollback/preview)")
 	configRollbackCmd.Flags().BoolVar(&configRollbackJSON, "json", false, "Emit raw JSON instead of human-readable output")
-	configRollbackCmd.Flags().StringVar(&configAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	configRollbackCmd.Flags().StringVar(&configTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	configRollbackCmd.Flags().BoolVar(&configTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only)")
-	configRollbackCmd.Flags().StringVar(&configServerName, "server-name", "", "Override TLS server name for certificate verification")
 
 	configCmd.AddCommand(configUploadCmd)
 	configCmd.AddCommand(configListCmd)

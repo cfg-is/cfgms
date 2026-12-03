@@ -15,49 +15,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetControllerClient_TLSCACertFlagWired(t *testing.T) {
-	certPEM := generateTestCACert(t)
-
-	tmpFile, err := os.CreateTemp(t.TempDir(), "ca-cert-*.pem")
-	require.NoError(t, err)
-	_, err = tmpFile.Write(certPEM)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	origURL := healthURL
-	origCACert := controllerTLSCACert
-	origInsecure := controllerTLSInsecure
-	t.Cleanup(func() {
-		healthURL = origURL
-		controllerTLSCACert = origCACert
-		controllerTLSInsecure = origInsecure
-	})
-
-	healthURL = "https://controller.example.com"
-	controllerTLSCACert = tmpFile.Name()
-	controllerTLSInsecure = false
-
-	client, err := getControllerClient()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	transport := client.httpClient.Transport.(*http.Transport)
-	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
-	assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
-}
-
 func TestGetControllerClient_TLSInsecureFlagWired(t *testing.T) {
 	origURL := healthURL
-	origCACert := controllerTLSCACert
 	origInsecure := controllerTLSInsecure
 	t.Cleanup(func() {
 		healthURL = origURL
-		controllerTLSCACert = origCACert
 		controllerTLSInsecure = origInsecure
 	})
 
 	healthURL = "https://controller.example.com"
-	controllerTLSCACert = ""
 	controllerTLSInsecure = true
 
 	client, err := getControllerClient()
@@ -68,51 +34,16 @@ func TestGetControllerClient_TLSInsecureFlagWired(t *testing.T) {
 	assert.True(t, transport.TLSClientConfig.InsecureSkipVerify)
 }
 
-func TestGetControllerClient_TLSCACertEnvWired(t *testing.T) {
-	certPEM := generateTestCACert(t)
-
-	tmpFile, err := os.CreateTemp(t.TempDir(), "ca-cert-*.pem")
-	require.NoError(t, err)
-	_, err = tmpFile.Write(certPEM)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	origURL := healthURL
-	origCACert := controllerTLSCACert
-	origInsecure := controllerTLSInsecure
-	t.Cleanup(func() {
-		healthURL = origURL
-		controllerTLSCACert = origCACert
-		controllerTLSInsecure = origInsecure
-	})
-	t.Setenv("CFGMS_TLS_CA_CERT", tmpFile.Name())
-	t.Setenv("CFGMS_TLS_INSECURE", "")
-
-	healthURL = "https://controller.example.com"
-	controllerTLSCACert = ""
-	controllerTLSInsecure = false
-
-	client, err := getControllerClient()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	transport := client.httpClient.Transport.(*http.Transport)
-	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
-}
-
 func TestGetControllerClient_TLSInsecureEnvWired(t *testing.T) {
 	origURL := healthURL
-	origCACert := controllerTLSCACert
 	origInsecure := controllerTLSInsecure
 	t.Cleanup(func() {
 		healthURL = origURL
-		controllerTLSCACert = origCACert
 		controllerTLSInsecure = origInsecure
 	})
 	t.Setenv("CFGMS_TLS_INSECURE", "true")
 
 	healthURL = "https://controller.example.com"
-	controllerTLSCACert = ""
 	controllerTLSInsecure = false
 
 	client, err := getControllerClient()
@@ -124,7 +55,6 @@ func TestGetControllerClient_TLSInsecureEnvWired(t *testing.T) {
 }
 
 func TestControllerCmd_TLSFlagsRegistered(t *testing.T) {
-	assert.NotNil(t, controllerCmd.PersistentFlags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered on controllerCmd")
 	assert.NotNil(t, controllerCmd.PersistentFlags().Lookup("tls-insecure"), "--tls-insecure flag must be registered on controllerCmd")
 }
 

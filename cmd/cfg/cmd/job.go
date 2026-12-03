@@ -21,7 +21,6 @@ import (
 
 var (
 	jobURL         string
-	jobTLSCACert   string
 	jobTLSInsecure bool
 	jobServerName  string
 
@@ -65,7 +64,6 @@ Examples:
 
 func init() {
 	jobSubmitCmd.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	jobSubmitCmd.Flags().StringVar(&jobTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	jobSubmitCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	jobSubmitCmd.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
 	jobSubmitCmd.Flags().StringVar(&jobSelector, "selector", "", "Fleet selector expression (required)")
@@ -73,7 +71,6 @@ func init() {
 	_ = jobSubmitCmd.MarkFlagRequired("selector")
 
 	jobStatusCmd.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	jobStatusCmd.Flags().StringVar(&jobTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	jobStatusCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	jobStatusCmd.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
 

@@ -49,9 +49,15 @@ No workflows registered.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--url` | — | Controller API URL (required) |
-| `--tls-ca-cert` | — | Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store. The `cfg workflow` verbs that require `--url` name a URL, so the saved session does
+not apply to them.
 
 ### cfg workflow status
 
@@ -80,7 +86,6 @@ error:         -
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
 | `--url` | — | Controller API URL (required) |
-| `--tls-ca-cert` | — | Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
@@ -106,7 +111,6 @@ Cancelled execution exec_1782879897336049056_1
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
 | `--url` | — | Controller API URL (required) |
-| `--tls-ca-cert` | — | Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
@@ -220,7 +224,6 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 |------|---------|-------------|
 | `--cluster` | — | Cluster name (required only when the host belongs to more than one cluster) |
 | `--url` | — | Controller API URL (required) |
-| `--tls-ca-cert` | — | Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 

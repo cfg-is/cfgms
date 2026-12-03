@@ -29,7 +29,6 @@ type roleConfig struct {
 
 var (
 	roleURL         string
-	roleTLSCACert   string
 	roleTLSInsecure bool
 	roleServerName  string
 
@@ -124,7 +123,6 @@ func init() {
 	commonFlags := []*cobra.Command{roleCreateCmd, roleLsCmd, roleShowCmd, roleDeleteCmd}
 	for _, cmd := range commonFlags {
 		cmd.Flags().StringVar(&roleURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-		cmd.Flags().StringVar(&roleTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 		cmd.Flags().BoolVar(&roleTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		cmd.Flags().StringVar(&roleServerName, "server-name", "", "Override TLS server name for certificate verification")
 		cmd.Flags().StringVar(&roleTenant, "tenant", "", "Target tenant ID (required for a global admin; ignored for a tenant-scoped caller)")

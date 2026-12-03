@@ -15,49 +15,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetTraceClient_TLSCACertFlagWired(t *testing.T) {
-	certPEM := generateTestCACert(t)
-
-	tmpFile, err := os.CreateTemp(t.TempDir(), "ca-cert-*.pem")
-	require.NoError(t, err)
-	_, err = tmpFile.Write(certPEM)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	origURL := traceURL
-	origCACert := traceTLSCACert
-	origInsecure := traceTLSInsecure
-	t.Cleanup(func() {
-		traceURL = origURL
-		traceTLSCACert = origCACert
-		traceTLSInsecure = origInsecure
-	})
-
-	traceURL = "https://controller.example.com"
-	traceTLSCACert = tmpFile.Name()
-	traceTLSInsecure = false
-
-	client, err := getTraceClient()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	transport := client.httpClient.Transport.(*http.Transport)
-	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
-	assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
-}
-
 func TestGetTraceClient_TLSInsecureFlagWired(t *testing.T) {
 	origURL := traceURL
-	origCACert := traceTLSCACert
 	origInsecure := traceTLSInsecure
 	t.Cleanup(func() {
 		traceURL = origURL
-		traceTLSCACert = origCACert
 		traceTLSInsecure = origInsecure
 	})
 
 	traceURL = "https://controller.example.com"
-	traceTLSCACert = ""
 	traceTLSInsecure = true
 
 	client, err := getTraceClient()
@@ -68,51 +34,16 @@ func TestGetTraceClient_TLSInsecureFlagWired(t *testing.T) {
 	assert.True(t, transport.TLSClientConfig.InsecureSkipVerify)
 }
 
-func TestGetTraceClient_TLSCACertEnvWired(t *testing.T) {
-	certPEM := generateTestCACert(t)
-
-	tmpFile, err := os.CreateTemp(t.TempDir(), "ca-cert-*.pem")
-	require.NoError(t, err)
-	_, err = tmpFile.Write(certPEM)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	origURL := traceURL
-	origCACert := traceTLSCACert
-	origInsecure := traceTLSInsecure
-	t.Cleanup(func() {
-		traceURL = origURL
-		traceTLSCACert = origCACert
-		traceTLSInsecure = origInsecure
-	})
-	t.Setenv("CFGMS_TLS_CA_CERT", tmpFile.Name())
-	t.Setenv("CFGMS_TLS_INSECURE", "")
-
-	traceURL = "https://controller.example.com"
-	traceTLSCACert = ""
-	traceTLSInsecure = false
-
-	client, err := getTraceClient()
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	transport := client.httpClient.Transport.(*http.Transport)
-	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
-}
-
 func TestGetTraceClient_TLSInsecureEnvWired(t *testing.T) {
 	origURL := traceURL
-	origCACert := traceTLSCACert
 	origInsecure := traceTLSInsecure
 	t.Cleanup(func() {
 		traceURL = origURL
-		traceTLSCACert = origCACert
 		traceTLSInsecure = origInsecure
 	})
 	t.Setenv("CFGMS_TLS_INSECURE", "true")
 
 	traceURL = "https://controller.example.com"
-	traceTLSCACert = ""
 	traceTLSInsecure = false
 
 	client, err := getTraceClient()
@@ -124,7 +55,6 @@ func TestGetTraceClient_TLSInsecureEnvWired(t *testing.T) {
 }
 
 func TestTraceCmd_TLSFlagsRegistered(t *testing.T) {
-	assert.NotNil(t, traceCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered on traceCmd")
 	assert.NotNil(t, traceCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered on traceCmd")
 }
 

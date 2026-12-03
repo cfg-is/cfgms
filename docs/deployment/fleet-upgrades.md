@@ -123,9 +123,14 @@ cfg steward upgrade <selector> --version <version>
 | `--wait` | No | Block until all dispatched stewards reach a terminal state |
 | `--wait-timeout` | No | Maximum wait duration when `--wait` is set (default: `2m`) |
 | `--url` | No | Controller API URL (overrides `CFGMS_API_URL`) |
-| `--tls-ca-cert` | No | Path to CA certificate for TLS verification |
 
 Note: `--tls-insecure` is not available on the upgrade command.
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.
 
 ### Examples
 
@@ -186,7 +191,6 @@ cfg steward upgrade status --upgrade-id <id>
 |------|-------------|
 | `--upgrade-id` | Query a specific upgrade record by ID |
 | `--url` | Controller API URL |
-| `--tls-ca-cert` | Path to CA certificate |
 
 Pass either a positional selector argument or `--upgrade-id`. If a selector is
 given, the most recent upgrade record per matching steward is returned.
@@ -235,7 +239,6 @@ cfg steward upgrade rollback --upgrade-id <id> [--to-version <ver>]
 | `--upgrade-id` | Yes | Upgrade record ID to roll back |
 | `--to-version` | No | Target version to roll back to (optional; used with `--upgrade-id`) |
 | `--url` | No | Controller API URL |
-| `--tls-ca-cert` | No | Path to CA certificate |
 
 Rollback requires an explicit `--upgrade-id`. There is no selector-based
 most-recent rollback — the upgrade record must be identified explicitly to

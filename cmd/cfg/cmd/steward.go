@@ -43,7 +43,6 @@ const (
 
 var (
 	stewardURL              string
-	stewardTLSCACert        string
 	stewardTLSInsecure      bool
 	stewardServerName       string
 	stewardStatusJSONOutput bool
@@ -747,30 +746,33 @@ func runStewardLogs(_ *cobra.Command, args []string) error {
 	return overallErr
 }
 
-func init() {
-	stewardListCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardListCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	stewardListCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	stewardListCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
+// stewardTLSInsecureUsage is the --tls-insecure help text of most cfg steward verbs.
+const stewardTLSInsecureUsage = "Skip TLS verification (env: CFGMS_TLS_INSECURE)"
 
-	stewardStatusCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardStatusCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	stewardStatusCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	stewardStatusCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
+// addStewardConnFlags registers the controller connection flags of the cfg steward
+// verbs (--url, --tls-insecure, --server-name) on each command. The verbs share one
+// set of variables; insecureUsage is the help text of --tls-insecure.
+func addStewardConnFlags(insecureUsage string, cmds ...*cobra.Command) {
+	for _, c := range cmds {
+		c.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
+		c.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, insecureUsage)
+		c.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
+	}
+}
+
+func init() {
+	addStewardConnFlags("Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)",
+		stewardListCmd, stewardStatusCmd, stewardDNACmd, stewardModulesCmd)
+	addStewardConnFlags(stewardTLSInsecureUsage,
+		stewardRunScriptCmd, stewardRunCommandCmd, stewardExecCmd, stewardRunStatusCmd, stewardRunResultCmd,
+		stewardRunCancelCmd, stewardLogsCmd, stewardMoveCmd, stewardDecommissionCmd)
+
 	stewardStatusCmd.Flags().BoolVar(&stewardStatusJSONOutput, "json", false, "Emit JSON output instead of human-readable text")
 
-	stewardDNACmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardDNACmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	stewardDNACmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	stewardDNACmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardDNACmd.Flags().StringVar(&stewardDNAAttribute, "attribute", "", "Return a single attribute value by key (for scripted probes)")
 	stewardDNACmd.Flags().BoolVar(&stewardDNAJSONOutput, "json", false, "Emit JSON output instead of human-readable text")
 
 	// run-script flags
-	stewardRunScriptCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardRunScriptCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardRunScriptCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardRunScriptCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunTarget, "target", "", "Fleet selector (e.g. os:linux, group:prod)")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunScript, "script", "", "Script ID from the controller library")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunVersion, "version", "", "Script version (default: latest)")
@@ -781,10 +783,6 @@ func init() {
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
 
 	// run-command flags
-	stewardRunCommandCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardRunCommandCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardRunCommandCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardRunCommandCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardRunCommandCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", signingCredentialFlagUsage)
 	stewardRunCommandCmd.Flags().StringVar(&stewardRunTarget, "target", "", "Fleet selector (e.g. os:linux, group:prod)")
 	stewardRunCommandCmd.Flags().StringVar(&stewardRunShell, "shell", "", "Shell to use (bash, sh, powershell, pwsh, cmd)")
@@ -795,47 +793,19 @@ func init() {
 	stewardRunCommandCmd.Flags().BoolVar(&stewardRunCommandJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
 
 	// exec flags (single-steward ad-hoc run)
-	stewardExecCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardExecCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardExecCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardExecCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardExecCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", signingCredentialFlagUsage)
 	stewardExecCmd.Flags().StringVar(&stewardExecCommand, "command", "", "Command to execute on the steward (inline string or file path)")
 	stewardExecCmd.Flags().StringVar(&stewardExecShell, "shell", "", "Shell to use (bash, sh, powershell, pwsh, cmd)")
 	stewardExecCmd.Flags().DurationVar(&stewardExecTimeout, "timeout", defaultStewardExecTimeout, "Execution timeout for the command on the steward (the CLI waits this long plus a dispatch margin)")
 	stewardExecCmd.Flags().BoolVar(&stewardExecJSONOutput, "json", false, "Emit JSON job record instead of plain output")
 
-	// run-status flags
-	stewardRunStatusCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardRunStatusCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardRunStatusCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardRunStatusCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
-
 	// run-result flags
-	stewardRunResultCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardRunResultCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardRunResultCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardRunResultCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardRunResultCmd.Flags().StringVar(&stewardRunResultDevice, "device", "", "Filter output to a single device ID")
 
-	// run-cancel flags
-	stewardRunCancelCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardRunCancelCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardRunCancelCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardRunCancelCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
-
 	// modules flags
-	stewardModulesCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardModulesCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	stewardModulesCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	stewardModulesCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardModulesCmd.Flags().BoolVar(&stewardModulesJSON, "json", false, "Emit JSON output instead of human-readable text")
 
 	// logs flags
-	stewardLogsCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardLogsCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardLogsCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardLogsCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardLogsCmd.Flags().IntVar(&stewardLogsTail, "tail", 100, "Number of log lines to return (1-1000)")
 	stewardLogsCmd.Flags().StringVar(&stewardLogsSince, "since", "", "Return logs from this duration ago (e.g. 1h, 30m)")
 	stewardLogsCmd.Flags().StringVar(&stewardLogsLevel, "level", "", "Filter by log level (DEBUG, INFO, WARN, ERROR)")
@@ -843,10 +813,6 @@ func init() {
 	stewardLogsCmd.Flags().BoolVar(&stewardLogsJSON, "json", false, "Emit raw JSON output instead of human-readable text")
 
 	// move flags (Issue #2342, #2444)
-	stewardMoveCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardMoveCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardMoveCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardMoveCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardMoveCmd.Flags().StringVar(&stewardMoveToTenant, "to-tenant", "", "Destination tenant ID (required)")
 	stewardMoveCmd.Flags().BoolVar(&stewardMoveJSONOutput, "json", false, "Emit keyed-by-steward JSON results")
 	if err := stewardMoveCmd.MarkFlagRequired("to-tenant"); err != nil {
@@ -854,10 +820,6 @@ func init() {
 	}
 
 	// decommission flags (Issue #2408, #2444)
-	stewardDecommissionCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardDecommissionCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	stewardDecommissionCmd.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	stewardDecommissionCmd.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
 	stewardDecommissionCmd.Flags().BoolVar(&stewardDecommissionJSONOutput, "json", false, "Emit keyed-by-steward JSON results")
 
 	// --yes/-y is a persistent flag on the steward command tree so it is
@@ -882,7 +844,6 @@ func init() {
 
 	// upgrade subcommands
 	stewardUpgradeCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardUpgradeCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	stewardUpgradeCmd.Flags().StringVar(&stewardUpgradeVersion, "version", "", "Target steward version (required)")
 	stewardUpgradeCmd.Flags().StringVar(&stewardUpgradePlatform, "platform", "", "Target platform (e.g. linux, windows; auto-detected if omitted)")
 	stewardUpgradeCmd.Flags().StringVar(&stewardUpgradeArch, "arch", "", "Target architecture (e.g. amd64, arm64; auto-detected if omitted)")
@@ -891,11 +852,9 @@ func init() {
 	stewardUpgradeCmd.Flags().BoolVar(&stewardUpgradeJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results")
 
 	stewardUpgradeStatusCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardUpgradeStatusCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	stewardUpgradeStatusCmd.Flags().StringVar(&stewardUpgradeID, "upgrade-id", "", "Upgrade record ID to query directly")
 
 	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardUpgradeID, "upgrade-id", "", "Upgrade record ID to roll back")
 	stewardUpgradeRollbackCmd.Flags().StringVar(&stewardUpgradeToVersion, "to-version", "", "Target version to roll back to (optional; used with --upgrade-id)")
 

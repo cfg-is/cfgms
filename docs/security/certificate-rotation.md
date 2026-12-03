@@ -167,9 +167,14 @@ FLAGS:
                        (default: 30)
   --url string         Controller API URL (required, or set CFGMS_API_URL)
   --bundle string      Path to admin bundle file for mTLS auth (env: CFGMS_ADMIN_BUNDLE)
-  --tls-ca-cert string Path to CA cert for TLS verification
   --tls-insecure       Skip TLS verification (dev only)
 ```
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.
 
 **Example output:**
 
