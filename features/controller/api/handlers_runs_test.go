@@ -136,7 +136,7 @@ func newTestRunManager(t *testing.T) *controllerrun.Manager {
 }
 
 // newTestRunQueue creates a real ExecutionQueue backed by an in-memory store.
-// Registers cleanup via t so the queue's EphemeralKeyManager goroutine is stopped.
+// Registers cleanup via t so the queue's maintenance goroutine is stopped.
 func newTestRunQueue(t *testing.T) *scriptmodule.ExecutionQueue {
 	t.Helper()
 	return newTestRunQueueWithLibrary(t, nil)
@@ -147,8 +147,7 @@ func newTestRunQueue(t *testing.T) *scriptmodule.ExecutionQueue {
 func newTestRunQueueWithLibrary(t *testing.T, library scriptmodule.ScriptRepository) *scriptmodule.ExecutionQueue {
 	t.Helper()
 	monitor := scriptmodule.NewExecutionMonitor()
-	keyManager := scriptmodule.NewEphemeralKeyManager()
-	queue := scriptmodule.NewExecutionQueue(monitor, keyManager, 0, "", nil, library, 0)
+	queue := scriptmodule.NewExecutionQueue(monitor, 0, nil, library, 0)
 	t.Cleanup(queue.Stop)
 	return queue
 }

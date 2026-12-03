@@ -195,7 +195,7 @@ func TestRunStore_Init_OldSchema_MigratesStewardActionColumns(t *testing.T) {
 func actionTestManager(t *testing.T) (*Manager, *scriptmodule.ExecutionQueue, *RunStoreSQL) {
 	t.Helper()
 	store := singleConnRunStore(t)
-	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), scriptmodule.NewEphemeralKeyManager(), 0, "", nil, nil, 0)
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, nil, nil, 0)
 	t.Cleanup(queue.Stop)
 	return NewManager(store, queue), queue, store
 }

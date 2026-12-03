@@ -37,16 +37,15 @@ type MonitoredExecution struct {
 
 // DeviceExecution represents execution on a single device
 type DeviceExecution struct {
-	DeviceID     string           `json:"device_id"`
-	DeviceName   string           `json:"device_name"`
-	Status       ExecutionStatus  `json:"status"`
-	Result       *ExecutionResult `json:"result,omitempty"`
-	Stdout       string           `json:"stdout,omitempty"`
-	Stderr       string           `json:"stderr,omitempty"`
-	StartTime    time.Time        `json:"start_time"`
-	EndTime      *time.Time       `json:"end_time,omitempty"`
-	EphemeralKey string           `json:"ephemeral_key,omitempty"`
-	Error        string           `json:"error,omitempty"`
+	DeviceID   string           `json:"device_id"`
+	DeviceName string           `json:"device_name"`
+	Status     ExecutionStatus  `json:"status"`
+	Result     *ExecutionResult `json:"result,omitempty"`
+	Stdout     string           `json:"stdout,omitempty"`
+	Stderr     string           `json:"stderr,omitempty"`
+	StartTime  time.Time        `json:"start_time"`
+	EndTime    *time.Time       `json:"end_time,omitempty"`
+	Error      string           `json:"error,omitempty"`
 }
 
 // ExecutionSummary provides aggregate statistics

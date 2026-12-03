@@ -776,9 +776,7 @@ func (f *failingCancelStore) Cancel(deviceID, executionID string) error {
 func newQueueManager(t *testing.T, qs scriptmodule.QueueStore) (*Manager, *RunStoreSQL, *scriptmodule.ExecutionQueue) {
 	t.Helper()
 	store := newTestRunStore(t)
-	keys := scriptmodule.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", qs, nil, 0)
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), time.Hour, qs, nil, 0)
 	t.Cleanup(queue.Stop)
 	return NewManager(store, queue), store, queue
 }

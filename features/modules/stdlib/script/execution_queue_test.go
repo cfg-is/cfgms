@@ -96,8 +96,8 @@ func testScript(id, content string) *VersionedScript {
 
 // newTestQueue creates an ExecutionQueue backed by an InMemoryQueueStore.
 // It is the standard helper for all existing tests to maintain API parity.
-func newTestQueue(monitor *ExecutionMonitor, keyManager *EphemeralKeyManager, maxAge time.Duration, controllerURL string) *ExecutionQueue {
-	return NewExecutionQueue(monitor, keyManager, maxAge, controllerURL, nil, nil, 0)
+func newTestQueue(monitor *ExecutionMonitor, maxAge time.Duration) *ExecutionQueue {
+	return NewExecutionQueue(monitor, maxAge, nil, nil, 0)
 }
 
 // newQueuedExec creates a minimal QueuedExecution for tests.
@@ -117,10 +117,7 @@ func newQueuedExec(executionID, scriptRef string) *QueuedExecution {
 
 func TestExecutionQueueBasics(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-123")
@@ -154,10 +151,7 @@ func TestExecutionQueueBasics(t *testing.T) {
 
 func TestExecutionQueueMultipleDevices(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	for i := 1; i <= 3; i++ {
@@ -201,10 +195,7 @@ func TestExecutionQueueMultipleDevices(t *testing.T) {
 
 func TestExecutionQueueExpiration(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	// Set ExpiresAt directly to a past time to avoid time.Sleep
@@ -228,10 +219,7 @@ func TestExecutionQueueExpiration(t *testing.T) {
 
 func TestExecutionQueueCancellation(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	for i := 1; i <= 3; i++ {
@@ -260,10 +248,7 @@ func TestExecutionQueueCancellation(t *testing.T) {
 
 func TestExecutionQueueCancelNonExistent(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	err := queue.CancelExecution("device-001", "exec-001")
@@ -279,133 +264,34 @@ func TestExecutionQueueCancelNonExistent(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found in queue")
 }
 
-func TestPrepareExecutionWithoutAPIKey(t *testing.T) {
-	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+// TestPrepareExecutionForDevice_EnvironmentNeverCarriesAPIKey proves on the real
+// queue that an execution queued, dequeued and prepared for delivery carries its
+// own environment variables and no CFGMS_API_KEY: a script run is never given an
+// API key.
+func TestPrepareExecutionForDevice_EnvironmentNeverCarriesAPIKey(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), 1*time.Hour)
 	defer queue.Stop()
 
-	execution := &QueuedExecution{
-		ExecutionID:    "exec-001",
-		ScriptID:       "script-123",
-		ScriptRef:      "script-123",
-		Shell:          ShellBash,
-		Timeout:        5 * time.Minute,
-		GenerateAPIKey: false,
-		Environment: map[string]string{
-			"TEST_VAR": "test_value",
-		},
-	}
+	execution := newQueuedExec("exec-001", "script-123")
+	execution.Environment = map[string]string{"TEST_VAR": "test_value"}
+	require.NoError(t, queue.QueueExecution("device-001", execution))
 
-	prepared, err := queue.PrepareExecutionForDevice(
-		context.Background(),
-		"device-001",
-		"tenant-123",
-		execution,
-	)
+	dequeued, err := queue.DequeueForDevice("device-001")
+	require.NoError(t, err)
+	require.Len(t, dequeued, 1)
 
+	prepared, err := queue.PrepareExecutionForDevice(context.Background(), "device-001", "tenant-123", dequeued[0])
 	require.NoError(t, err)
 	assert.Equal(t, "exec-001", prepared.ExecutionID)
 	assert.Equal(t, "script-123", prepared.ScriptID)
 	assert.Equal(t, ShellBash, prepared.Shell)
-	assert.Equal(t, "test_value", prepared.Environment["TEST_VAR"])
-	assert.Empty(t, prepared.EphemeralKey)
-}
-
-func TestPrepareExecutionWithAPIKey(t *testing.T) {
-	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
-	defer queue.Stop()
-
-	execution := &QueuedExecution{
-		ExecutionID:       "exec-001",
-		ScriptID:          "script-123",
-		ScriptRef:         "script-123",
-		Shell:             ShellBash,
-		Timeout:           5 * time.Minute,
-		GenerateAPIKey:    true,
-		APIKeyTTL:         30 * time.Minute,
-		APIKeyPermissions: []string{"script:callback", "script:log"},
-		Environment: map[string]string{
-			"CUSTOM_VAR": "custom_value",
-		},
-	}
-
-	prepared, err := queue.PrepareExecutionForDevice(
-		context.Background(),
-		"device-001",
-		"tenant-123",
-		execution,
-	)
-
-	require.NoError(t, err)
-	assert.Equal(t, "exec-001", prepared.ExecutionID)
-	assert.NotEmpty(t, prepared.EphemeralKey)
-	assert.False(t, prepared.KeyExpiresAt.IsZero())
-
-	assert.Equal(t, "custom_value", prepared.Environment["CUSTOM_VAR"])
-	assert.Equal(t, prepared.EphemeralKey, prepared.Environment["CFGMS_API_KEY"])
-	assert.Equal(t, "exec-001", prepared.Environment["CFGMS_EXECUTION_ID"])
-	assert.Equal(t, "device-001", prepared.Environment["CFGMS_DEVICE_ID"])
-	assert.Equal(t, "tenant-123", prepared.Environment["CFGMS_TENANT_ID"])
-
-	validated, err := keyManager.ValidateKey(prepared.EphemeralKey)
-	require.NoError(t, err)
-	assert.Equal(t, "script-123", validated.ScriptID)
-	assert.Equal(t, "exec-001", validated.ExecutionID)
-	assert.Equal(t, "tenant-123", validated.TenantID)
-	assert.Equal(t, "device-001", validated.DeviceID)
-}
-
-func TestPrepareExecutionDefaultAPIKeySettings(t *testing.T) {
-	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
-	defer queue.Stop()
-
-	execution := &QueuedExecution{
-		ExecutionID:    "exec-001",
-		ScriptID:       "script-123",
-		ScriptRef:      "script-123",
-		Shell:          ShellBash,
-		GenerateAPIKey: true,
-	}
-
-	prepared, err := queue.PrepareExecutionForDevice(
-		context.Background(),
-		"device-001",
-		"tenant-123",
-		execution,
-	)
-
-	require.NoError(t, err)
-	assert.NotEmpty(t, prepared.EphemeralKey)
-
-	expectedExpiry := time.Now().Add(1 * time.Hour)
-	timeDiff := prepared.KeyExpiresAt.Sub(expectedExpiry)
-	assert.True(t, timeDiff < 5*time.Second && timeDiff > -5*time.Second,
-		"Key expiry should be ~1 hour from now")
-
-	validated, err := keyManager.ValidateKey(prepared.EphemeralKey)
-	require.NoError(t, err)
-	assert.Contains(t, validated.Permissions, "script:callback")
-	assert.Contains(t, validated.Permissions, "script:status")
-	assert.Contains(t, validated.Permissions, "script:log")
+	assert.Equal(t, map[string]string{"TEST_VAR": "test_value"}, prepared.Environment)
+	assert.NotContains(t, prepared.Environment, "CFGMS_API_KEY")
 }
 
 func TestQueueStatistics(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 100*time.Millisecond, "https://localhost:8080")
+	queue := newTestQueue(monitor, 100*time.Millisecond)
 	defer queue.Stop()
 
 	for i := 1; i <= 3; i++ {
@@ -443,10 +329,7 @@ func TestQueueStatistics(t *testing.T) {
 
 func TestListQueuedExecutions(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	for i := 1; i <= 2; i++ {
@@ -471,10 +354,7 @@ func TestListQueuedExecutions(t *testing.T) {
 
 func TestCleanupExpired(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 100*time.Millisecond, "https://localhost:8080")
+	queue := newTestQueue(monitor, 100*time.Millisecond)
 	defer queue.Stop()
 
 	for i := 1; i <= 5; i++ {
@@ -502,10 +382,7 @@ func TestCleanupExpired(t *testing.T) {
 
 func TestDequeuePartialExpiration(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	for i := 1; i <= 3; i++ {
@@ -539,10 +416,7 @@ func TestDequeuePartialExpiration(t *testing.T) {
 
 func TestQueueExecutionAutoTimestamps(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 2*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 2*time.Hour)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-123")
@@ -565,10 +439,7 @@ func TestQueueExecutionAutoTimestamps(t *testing.T) {
 
 func TestPeekReturnsDeepCopy(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-123")
@@ -592,13 +463,10 @@ func TestPeekReturnsDeepCopy(t *testing.T) {
 // QueueStore.
 func TestDurablePersistenceAcrossRestart(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
 
 	// First queue instance — simulate initial controller
-	queue1 := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue1 := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue1.Stop()
 
 	for i := 1; i <= 3; i++ {
@@ -611,7 +479,7 @@ func TestDurablePersistenceAcrossRestart(t *testing.T) {
 	require.Equal(t, 3, queue1.GetQueueDepth("device-001"))
 
 	// Simulate controller restart: create a new ExecutionQueue over the same store
-	queue2 := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue2 := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue2.Stop()
 
 	// All executions must still be present after "restart"
@@ -628,10 +496,7 @@ func TestDurablePersistenceAcrossRestart(t *testing.T) {
 // Different params produce distinct executions.
 func TestDedup(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	base := &QueuedExecution{
@@ -696,13 +561,10 @@ func TestParamHashDeterminism(t *testing.T) {
 // the latest script content from the repository at dispatch time.
 func TestLatestVersionResolution(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	repo := newTestScriptRepo()
 	repo.scripts["script-abc"] = testScript("script-abc", "echo initial-version")
 
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", nil, repo, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, nil, repo, 0)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-abc")
@@ -728,12 +590,9 @@ func TestLatestVersionResolution(t *testing.T) {
 // DispatchedAt exceeds the dispatch timeout are reverted to queued state.
 func TestDispatchedRequeuedOnTimeout(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
 	dispatchTimeout := 1 * time.Hour
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, dispatchTimeout)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, store, nil, dispatchTimeout)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-xyz")
@@ -770,10 +629,7 @@ func TestDispatchedRequeuedOnTimeout(t *testing.T) {
 // re-dispatches it.
 func TestRedispatchOnStewardReconnect(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-reconnect")
@@ -798,11 +654,8 @@ func TestRedispatchOnStewardReconnect(t *testing.T) {
 // queued → dispatched → completed.
 func TestCompletionAcknowledgment(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-ack")
@@ -835,11 +688,8 @@ func TestCompletionAcknowledgment(t *testing.T) {
 // the store for audit purposes.
 func TestFailedCompletionRetained(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-fail")
@@ -860,10 +710,7 @@ func TestFailedCompletionRetained(t *testing.T) {
 // TestAcknowledgeCompletionErrors tests error paths in AcknowledgeCompletion.
 func TestAcknowledgeCompletionErrors(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	// Unknown execution
@@ -882,11 +729,8 @@ func TestAcknowledgeCompletionErrors(t *testing.T) {
 // rejects invalid terminal states (B4: missing error path coverage).
 func TestAcknowledgeCompletionInvalidState(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-invalid-state")
@@ -909,10 +753,7 @@ func TestAcknowledgeCompletionInvalidState(t *testing.T) {
 // can be cancelled (B5: missing dispatched-cancel coverage).
 func TestCancelDispatchedEntry(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := newTestQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080")
+	queue := newTestQueue(monitor, 1*time.Hour)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-cancel-dispatched")
@@ -936,11 +777,8 @@ func TestCancelDispatchedEntry(t *testing.T) {
 // returns an error (B6: missing terminal-state cancel error path).
 func TestCancelTerminalStateEntry(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	store := NewInMemoryQueueStore()
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", store, nil, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, store, nil, 0)
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-terminal-cancel")
@@ -962,12 +800,9 @@ func TestCancelTerminalStateEntry(t *testing.T) {
 // Metadata["inline_script_content"] rather than leaving ScriptContent empty.
 func TestPrepareExecutionForDevice_InlineContentFromMetadata(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	// A repo is wired but must NOT be consulted for inline runs (no scriptRef).
 	repo := newTestScriptRepo()
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", nil, repo, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, nil, repo, 0)
 	defer queue.Stop()
 
 	const inlineBody = "Write-Output 'hello from inline'"
@@ -997,12 +832,9 @@ func TestPrepareExecutionForDevice_InlineContentFromMetadata(t *testing.T) {
 // affected by the inline fallback (Issue #1995 regression guard).
 func TestPrepareExecutionForDevice_LibraryScriptUnchanged(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
 	repo := newTestScriptRepo()
 	repo.scripts["script-lib"] = testScript("script-lib", "echo from-repo")
-	queue := NewExecutionQueue(monitor, keyManager, 1*time.Hour, "https://localhost:8080", nil, repo, 0)
+	queue := NewExecutionQueue(monitor, 1*time.Hour, nil, repo, 0)
 	defer queue.Stop()
 
 	// A library execution that ALSO has stray inline metadata must prefer the repo.
@@ -1026,9 +858,7 @@ func TestPrepareExecutionForDevice_LibraryScriptUnchanged(t *testing.T) {
 // Kind and Action through QueueExecution, the store and DequeueForDevice, and
 // that two different verbs on the same target are distinct entries (Issue #4625).
 func TestStewardActionEntryRoundTrip(t *testing.T) {
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-	queue := newTestQueue(NewExecutionMonitor(), keyManager, time.Hour, "")
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
 	defer queue.Stop()
 
 	action := func(verb string) *StewardActionSpec {
@@ -1088,10 +918,7 @@ func TestParamHashSeparatesStewardActions(t *testing.T) {
 // outcome of Cancel satisfies business.ErrExecutionQueueEntryNotFound.
 func TestInMemoryQueueStoreCancel_NotFoundSentinel(t *testing.T) {
 	monitor := NewExecutionMonitor()
-	keyManager := NewEphemeralKeyManager()
-	defer keyManager.Stop()
-
-	queue := NewExecutionQueue(monitor, keyManager, time.Hour, "https://localhost:8080", NewInMemoryQueueStore(), nil, 0)
+	queue := NewExecutionQueue(monitor, time.Hour, NewInMemoryQueueStore(), nil, 0)
 	defer queue.Stop()
 
 	// No entries at all for the device.
@@ -1127,7 +954,7 @@ func TestPrepareExecution_TenantResolver(t *testing.T) {
 	require.NoError(t, err)
 	seedTenantScript(t, repo, "tenant-a", "lib-script")
 
-	queue := NewExecutionQueue(NewExecutionMonitor(), nil, 0, "", nil, repo, 0)
+	queue := NewExecutionQueue(NewExecutionMonitor(), 0, nil, repo, 0)
 	defer queue.Stop()
 
 	t.Run("signature copied, tenant from metadata", func(t *testing.T) {

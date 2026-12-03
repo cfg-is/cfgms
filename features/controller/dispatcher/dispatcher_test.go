@@ -305,9 +305,7 @@ func (r *testScriptRepo) addScript(id, content string) {
 func newTestQueue(t *testing.T, repo script.ScriptRepository) *script.ExecutionQueue {
 	t.Helper()
 	monitor := script.NewExecutionMonitor()
-	keyManager := script.NewEphemeralKeyManager()
-	t.Cleanup(keyManager.Stop)
-	q := script.NewExecutionQueue(monitor, keyManager, time.Hour, "https://localhost:8080", nil, repo, time.Hour)
+	q := script.NewExecutionQueue(monitor, time.Hour, nil, repo, time.Hour)
 	t.Cleanup(q.Stop)
 	return q
 }
@@ -1847,7 +1845,6 @@ func (a *recordingActionAudit) recorded() []ExpiredActionJob {
 type actionHarness struct {
 	cp      *testControlPlane
 	q       *script.ExecutionQueue
-	keys    *script.EphemeralKeyManager
 	store   *run.RunStoreSQL
 	manager *run.Manager
 	d       *Dispatcher
@@ -1865,9 +1862,7 @@ func newActionHarness(t *testing.T, opts ...func(*Config)) *actionHarness {
 	store := run.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(context.Background()))
 
-	keys := script.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, nil, time.Hour)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, nil, nil, time.Hour)
 	t.Cleanup(q.Stop)
 
 	cp := &testControlPlane{}
@@ -1892,7 +1887,7 @@ func newActionHarness(t *testing.T, opts ...func(*Config)) *actionHarness {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	return &actionHarness{cp: cp, q: q, keys: keys, store: store, manager: manager, d: d, audit: audit}
+	return &actionHarness{cp: cp, q: q, store: store, manager: manager, d: d, audit: audit}
 }
 
 var (
@@ -1966,7 +1961,7 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 			const device = "steward-act-1"
 			runID, job := h.enqueueAction(t, device, "service.restart", proof)
 
-			// Prepare would generate an ephemeral key for this entry; it must not run.
+			// An action entry is never prepared as a script; the stored entry is the action.
 			var stored *script.QueuedExecution
 			for _, qe := range h.q.PeekForDevice(device) {
 				stored = qe
@@ -2014,7 +2009,6 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 				assert.NotContains(t, p, "webauthn_signature")
 			}
 
-			assert.Zero(t, h.keys.GetKeyCount(), "no script was prepared, so no ephemeral key exists")
 			got := h.onlyJob(t, runID)
 			assert.Equal(t, run.JobStatusDispatched, got.Status)
 			require.NotNil(t, got.DispatchedAt)
@@ -2024,22 +2018,28 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 }
 
 func TestDispatcher_StewardAction_PrepareExecutionIsNeverCalled(t *testing.T) {
-	// A script dispatch with GenerateAPIKey creates an ephemeral key in
-	// PrepareExecutionForDevice; the same flag on an action entry must not.
+	// The action entry carries a pin, and the harness queue has no script library:
+	// PrepareExecutionForDevice on this entry fails with ErrPinMismatch (checked
+	// first, on the same real queue). The action is still sent, so the dispatcher
+	// never prepared it.
 	h := newActionHarness(t)
 	const device = "steward-noprepare"
-	require.NoError(t, h.q.QueueExecution(device, &script.QueuedExecution{
+	entry := (&script.QueuedExecution{
 		ExecutionID: "exec-noprepare", Kind: script.QueueKindStewardAction,
-		Action:         &script.StewardActionSpec{Verb: "service.start", TargetKind: "service", TargetName: "x"},
-		GenerateAPIKey: true,
+		Action: &script.StewardActionSpec{Verb: "service.start", TargetKind: "service", TargetName: "x"},
 		Metadata: map[string]interface{}{
 			"signature_algorithm": "a", "signature_value": "v", "signature_public_key": "k",
 		},
-	}))
+	}).WithPin("tenant-a", "1.0.0", "unresolvable-approval-hash")
+	require.NoError(t, h.q.QueueExecution(device, entry))
+	stored := h.q.PeekForDevice(device)
+	require.Len(t, stored, 1)
+	_, prepErr := h.q.PrepareExecutionForDevice(context.Background(), device, "tenant-a", stored[0])
+	require.ErrorIs(t, prepErr, script.ErrPinMismatch, "a prepare call on this entry fails")
+
 	h.d.dispatchForDevice(context.Background(), device)
-	require.Equal(t, 1, h.cp.sentCount())
+	require.Equal(t, 1, h.cp.sentCount(), "the action is sent: it was not prepared")
 	assert.Equal(t, controlplaneTypes.CommandStewardAction, h.cp.lastSent().Command.Type)
-	assert.Zero(t, h.keys.GetKeyCount())
 }
 
 func TestDispatcher_StewardAction_WithoutProofIsNeverSentAndJobFails(t *testing.T) {

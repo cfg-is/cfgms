@@ -153,7 +153,6 @@ func TestParseScriptStepConfig_AllFields(t *testing.T) {
 		"execution_context":   "logged_in_user",
 		"timeout":             "30s",
 		"capture_output":      true,
-		"generate_api_key":    false,
 		"wait_for_completion": true,
 	}
 
@@ -168,7 +167,6 @@ func TestParseScriptStepConfig_AllFields(t *testing.T) {
 	assert.Equal(t, script.ExecutionContextLoggedInUser, cfg.ExecutionContext)
 	assert.Equal(t, 30*time.Second, cfg.Timeout)
 	assert.True(t, cfg.CaptureOutput)
-	assert.False(t, cfg.GenerateAPIKey)
 	assert.True(t, cfg.WaitForCompletion)
 }
 
@@ -201,7 +199,7 @@ func TestScriptNode_Execute_WiresExecutionContext(t *testing.T) {
 		WaitForCompletion: false,
 		Devices:           []string{"test-device"},
 	}
-	node := NewScriptNode("test-node", "Test Script", config, nil, monitor, nil)
+	node := NewScriptNode("test-node", "Test Script", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "test-device")
 
 	output, err := node.Execute(context.Background(), workflow.NodeInput{})
@@ -259,7 +257,7 @@ func newTestStore(t *testing.T) interfaces.SecretStore {
 func TestScriptNode_SetSecretStore(t *testing.T) {
 	store := newTestStore(t)
 
-	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil, nil)
+	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil)
 	assert.Nil(t, node.secretStore, "secretStore must be nil before SetSecretStore")
 
 	node.SetSecretStore(store)
@@ -271,7 +269,7 @@ func TestScriptNode_SetSecretStore(t *testing.T) {
 func TestScriptStepExecutor_SetSecretStore(t *testing.T) {
 	store := newTestStore(t)
 
-	executor := NewScriptStepExecutor(nil, nil, nil)
+	executor := NewScriptStepExecutor(nil, nil)
 	assert.Nil(t, executor.secretStore, "secretStore must be nil before SetSecretStore")
 
 	executor.SetSecretStore(store)
@@ -377,7 +375,7 @@ func TestScriptNode_SetFleetQuery(t *testing.T) {
 	provider := &testStewardProvider{}
 	q := fleet.NewMemoryQuery(provider)
 
-	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil, nil)
+	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil)
 	assert.Nil(t, node.fleetQuery, "fleetQuery must be nil before SetFleetQuery")
 
 	node.SetFleetQuery(q)
@@ -390,7 +388,7 @@ func TestScriptStepExecutor_SetFleetQuery(t *testing.T) {
 	provider := &testStewardProvider{}
 	q := fleet.NewMemoryQuery(provider)
 
-	executor := NewScriptStepExecutor(nil, nil, nil)
+	executor := NewScriptStepExecutor(nil, nil)
 	assert.Nil(t, executor.fleetQuery, "fleetQuery must be nil before SetFleetQuery")
 
 	executor.SetFleetQuery(q)
@@ -413,7 +411,7 @@ func TestResolveDeviceIDs_ExplicitDevicesWin(t *testing.T) {
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		Devices:      []string{"explicit-device-1", "explicit-device-2"},
 		DeviceFilter: &fleet.Filter{OS: "linux"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(q)
 	node.SetTenantID("test-tenant") // matches makeSteward's fixed TenantID
 
@@ -438,7 +436,7 @@ func TestResolveDeviceIDs_ExplicitDevice_OutsideTenant_Filtered(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		Devices: []string{"tenant-a-device", "tenant-b-device"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(q)
 	node.SetTenantID("tenant-a")
 
@@ -455,7 +453,7 @@ func TestResolveDeviceIDs_ExplicitDevice_OutsideTenant_Filtered(t *testing.T) {
 func TestResolveDeviceIDs_ExplicitDevicesWithoutFleetQuery_FailsClosed(t *testing.T) {
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		Devices: []string{"some-device", "other-tenant-device"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetTenantID("tenant-a")
 	// No SetFleetQuery call.
 
@@ -493,7 +491,7 @@ func TestResolveDeviceIDs_EmptyTenant_FailsClosed(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			node := NewScriptNode("id", "name", tt.config, nil, nil, nil)
+			node := NewScriptNode("id", "name", tt.config, nil, nil)
 			node.SetFleetQuery(fleet.NewMemoryQuery(provider))
 			// No SetTenantID call — execution carried no authenticated tenant.
 
@@ -518,7 +516,7 @@ func TestResolveDeviceIDs_FilterTenantMismatch_FailsClosed(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{TenantID: "tenant-b"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(fleet.NewMemoryQuery(provider))
 	node.SetTenantID("tenant-a")
 
@@ -540,7 +538,7 @@ func TestResolveDeviceIDs_FilterTenantMatch_Honoured(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{TenantID: "tenant-a"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(fleet.NewMemoryQuery(provider))
 	node.SetTenantID("tenant-a")
 
@@ -556,10 +554,10 @@ func TestResolveDeviceIDs_FilterTenantMatch_Honoured(t *testing.T) {
 // ring_health executors (Issue #4338).
 func TestScriptStepExecutor_ExecuteStep_NoAuthenticatedTenant_FailsClosed(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	defer q.Stop()
 
-	executor := NewScriptStepExecutor(nil, monitor, nil)
+	executor := NewScriptStepExecutor(nil, monitor)
 	executor.SetExecutionQueue(q)
 	executor.SetFleetQuery(tenantFleetQuery("tenant-a", "tenant-a-device"))
 
@@ -597,10 +595,10 @@ func TestScriptStepExecutor_ExecuteStep_NoAuthenticatedTenant_FailsClosed(t *tes
 // authenticated tenant is refused outright (Issue #4338).
 func TestScriptStepExecutor_ExecuteStep_FilterTenantMismatch_FailsClosed(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	defer q.Stop()
 
-	executor := NewScriptStepExecutor(nil, monitor, nil)
+	executor := NewScriptStepExecutor(nil, monitor)
 	executor.SetExecutionQueue(q)
 	executor.SetFleetQuery(tenantFleetQuery("tenant-b", "tenant-b-device"))
 
@@ -643,7 +641,7 @@ func TestResolveDeviceIDs_FleetFilter(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{OS: "linux"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(q)
 	node.SetTenantID("test-tenant")
 
@@ -658,7 +656,7 @@ func TestResolveDeviceIDs_FleetFilter(t *testing.T) {
 // devices fails closed — no localhost in-process fallback — when neither
 // explicit devices nor a device filter are configured (Issue #4338).
 func TestResolveDeviceIDs_NoTargetConfigured_ReturnsError(t *testing.T) {
-	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil, nil)
+	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil)
 	node.SetTenantID("test-tenant")
 
 	ids, err := node.resolveDeviceIDs(context.Background())
@@ -679,7 +677,7 @@ func TestResolveDeviceIDs_ZeroMatch(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{OS: "linux"}, // no linux devices
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(q)
 	node.SetTenantID("test-tenant")
 
@@ -694,7 +692,7 @@ func TestResolveDeviceIDs_ZeroMatch(t *testing.T) {
 func TestResolveDeviceIDs_FilterWithoutFleetQuery(t *testing.T) {
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{OS: "linux"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetTenantID("test-tenant")
 	// No SetFleetQuery call.
 
@@ -717,7 +715,7 @@ func TestResolveDeviceIDs_ReEvaluatedEachCall(t *testing.T) {
 
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{OS: "linux"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(q)
 	node.SetTenantID("test-tenant")
 
@@ -754,7 +752,7 @@ func TestResolveDeviceIDs_FleetQueryError(t *testing.T) {
 	sentinel := fmt.Errorf("fleet backend unavailable")
 	node := NewScriptNode("id", "name", &ScriptStepConfig{
 		DeviceFilter: &fleet.Filter{OS: "linux"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	node.SetFleetQuery(&errorFleetQuery{err: sentinel})
 	node.SetTenantID("test-tenant")
 
@@ -831,7 +829,7 @@ func queuedLibrary(t *testing.T, tenantID string, scriptIDs ...string) *script.T
 func newTestQueue(t *testing.T) *script.ExecutionQueue {
 	t.Helper()
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	t.Cleanup(q.Stop)
 	return q
 }
@@ -841,7 +839,7 @@ func newTestQueue(t *testing.T) *script.ExecutionQueue {
 func TestScriptNode_SetExecutionQueue(t *testing.T) {
 	q := newTestQueue(t)
 
-	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil, nil)
+	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil)
 	assert.Nil(t, node.executionQueue, "executionQueue must be nil before SetExecutionQueue")
 
 	node.SetExecutionQueue(q)
@@ -853,7 +851,7 @@ func TestScriptNode_SetExecutionQueue(t *testing.T) {
 func TestScriptStepExecutor_SetExecutionQueue(t *testing.T) {
 	q := newTestQueue(t)
 
-	executor := NewScriptStepExecutor(nil, nil, nil)
+	executor := NewScriptStepExecutor(nil, nil)
 	assert.Nil(t, executor.executionQueue, "executionQueue must be nil before SetExecutionQueue")
 
 	executor.SetExecutionQueue(q)
@@ -867,7 +865,7 @@ func TestScriptStepExecutor_SetExecutionQueue(t *testing.T) {
 func TestScriptNode_Execute_DoesNotDispatchToDeviceOutsideTenant(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	provider := &testStewardProvider{
@@ -883,7 +881,7 @@ func TestScriptNode_Execute_DoesNotDispatchToDeviceOutsideTenant(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"own-device", "other-tenant-device"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "tenant-owner", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "tenant-owner", "my-script"), monitor)
 	node.SetFleetQuery(fq)
 	node.SetTenantID("tenant-owner")
 	node.SetExecutionQueue(q)
@@ -911,7 +909,7 @@ func TestScriptNode_Execute_NoResolvableTarget_FailsClosed(t *testing.T) {
 		Timeout:      5 * time.Second,
 		// No Devices, no DeviceFilter, no fleet query wired.
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 
 	output, err := node.Execute(context.Background(), workflow.NodeInput{})
 	require.Error(t, err, "a step with no resolvable target must fail closed")
@@ -925,7 +923,7 @@ func TestScriptNode_Execute_NoResolvableTarget_FailsClosed(t *testing.T) {
 func TestScriptNode_Execute_QueueDispatch(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -933,7 +931,7 @@ func TestScriptNode_Execute_QueueDispatch(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1", "device-2"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1", "device-2")
 	node.SetExecutionQueue(q)
 
@@ -948,7 +946,7 @@ func TestScriptNode_Execute_QueueDispatch(t *testing.T) {
 }
 
 // queuedPinFixture is a plain queued step over a real tenant library, a real queue
-// built over that library and a real ephemeral key manager.
+// built over that library.
 type queuedPinFixture struct {
 	repo    *script.TenantScriptRepository
 	queue   *script.ExecutionQueue
@@ -958,9 +956,8 @@ type queuedPinFixture struct {
 func newQueuedPinFixture(t *testing.T, scriptIDs ...string) *queuedPinFixture {
 	t.Helper()
 	repo := queuedLibrary(t, "test-tenant", scriptIDs...)
-	keys := script.NewEphemeralKeyManager()
 	f := &queuedPinFixture{repo: repo, monitor: script.NewExecutionMonitor()}
-	f.queue = script.NewExecutionQueue(f.monitor, keys, 0, "", script.NewInMemoryQueueStore(), repo, 0)
+	f.queue = script.NewExecutionQueue(f.monitor, 0, script.NewInMemoryQueueStore(), repo, 0)
 	t.Cleanup(f.queue.Stop)
 	return f
 }
@@ -981,7 +978,7 @@ func (f *queuedPinFixture) publishVersion(t *testing.T, id string, minor int, co
 }
 
 func (f *queuedPinFixture) node(cfg *ScriptStepConfig, repo script.ScriptRepository, tenantID string) *ScriptNode {
-	n := NewScriptNode("id", "name", cfg, repo, f.monitor, nil)
+	n := NewScriptNode("id", "name", cfg, repo, f.monitor)
 	n.SetFleetQuery(tenantFleetQuery("test-tenant", "device-1"))
 	n.SetTenantID(tenantID)
 	n.SetExecutionQueue(f.queue)
@@ -1083,11 +1080,9 @@ func TestScriptNode_QueuedStepWithoutTenantResolverQueuesNothing(t *testing.T) {
 	assert.Empty(t, f.monitor.ListExecutions(""))
 }
 
-func TestScriptNode_QueuedStepGenerateAPIKeyReceivesKeyWhenPinned(t *testing.T) {
+func TestScriptNode_QueuedStepPreparesPinnedVersionWithoutAPIKey(t *testing.T) {
 	f := newQueuedPinFixture(t, "lib")
-	cfg := queuedStepConfig("")
-	cfg.GenerateAPIKey = true
-	node := f.node(cfg, f.repo, "test-tenant")
+	node := f.node(queuedStepConfig(""), f.repo, "test-tenant")
 
 	output, err := node.Execute(context.Background(), workflow.NodeInput{})
 	require.NoError(t, err)
@@ -1095,8 +1090,8 @@ func TestScriptNode_QueuedStepGenerateAPIKeyReceivesKeyWhenPinned(t *testing.T) 
 	f.publishVersion(t, "lib", 1, "echo newer\n")
 
 	prepared := f.prepare(t, "lib")
-	assert.NotEmpty(t, prepared.Environment["CFGMS_API_KEY"])
-	assert.Equal(t, "1.0.0", prepared.ScriptVersion, "the key goes to the pinned version, not the newer one")
+	assert.NotContains(t, prepared.Environment, "CFGMS_API_KEY")
+	assert.Equal(t, "1.0.0", prepared.ScriptVersion, "the pinned version is delivered, not the newer one")
 	assert.Equal(t, "echo lib\n", prepared.ScriptContent)
 }
 
@@ -1140,7 +1135,7 @@ func TestScriptNode_QueuedInlineStepStaysUnpinned(t *testing.T) {
 func TestScriptNode_Execute_WorkflowRunIDInQueueMetadata(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1148,7 +1143,7 @@ func TestScriptNode_Execute_WorkflowRunIDInQueueMetadata(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1173,7 +1168,7 @@ func TestScriptNode_Execute_WorkflowRunIDInQueueMetadata(t *testing.T) {
 // is simply absent from metadata when not present in input.Context (ad-hoc execution).
 func TestScriptNode_Execute_WorkflowRunID_OmittedWhenAbsent(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1181,7 +1176,7 @@ func TestScriptNode_Execute_WorkflowRunID_OmittedWhenAbsent(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1201,7 +1196,7 @@ func TestScriptNode_Execute_WorkflowRunID_OmittedWhenAbsent(t *testing.T) {
 func TestScriptNode_Execute_QueueDedup(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1209,7 +1204,7 @@ func TestScriptNode_Execute_QueueDedup(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1235,7 +1230,7 @@ func TestScriptNode_Execute_QueueDedup(t *testing.T) {
 func TestScriptNode_Execute_QueueDedup_NoOrphanedMonitorEntries(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1243,7 +1238,7 @@ func TestScriptNode_Execute_QueueDedup_NoOrphanedMonitorEntries(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1290,7 +1285,7 @@ func TestScriptNode_Execute_QueueDedup_NoOrphanedMonitorEntries(t *testing.T) {
 func TestScriptNode_Execute_CatchUpDequeue(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1298,7 +1293,7 @@ func TestScriptNode_Execute_CatchUpDequeue(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"offline-device"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "offline-device")
 	node.SetExecutionQueue(q)
 
@@ -1319,7 +1314,7 @@ func TestScriptNode_Execute_CatchUpDequeue(t *testing.T) {
 // carried through to the queue entry so the steward receives the correct run-as context.
 func TestScriptNode_Execute_ExecutionContextInQueue(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1328,7 +1323,7 @@ func TestScriptNode_Execute_ExecutionContextInQueue(t *testing.T) {
 		Devices:          []string{"device-1"},
 		ExecutionContext: script.ExecutionContextLoggedInUser,
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1358,7 +1353,7 @@ func TestScriptNode_Execute_NilQueue_InlineFallback(t *testing.T) {
 		Devices:      []string{"fallback-device"},
 	}
 	// No queue set — executionQueue is nil.
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "fallback-device")
 
 	output, err := node.Execute(context.Background(), workflow.NodeInput{})
@@ -1373,10 +1368,10 @@ func TestScriptNode_Execute_NilQueue_InlineFallback(t *testing.T) {
 func TestScriptStepExecutor_ExecuteStep_WorkflowRunIDPropagated(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
-	executor := NewScriptStepExecutor(queuedLibrary(t, "test-tenant", "test-script"), monitor, nil)
+	executor := NewScriptStepExecutor(queuedLibrary(t, "test-tenant", "test-script"), monitor)
 	executor.SetExecutionQueue(q)
 	executor.SetFleetQuery(tenantFleetQuery("test-tenant", "device-1"))
 
@@ -1475,7 +1470,7 @@ func TestScriptNode_Execute_InlinePath_WritesTrackingRecord(t *testing.T) {
 		Devices:      []string{"device-track-1", "device-track-2"},
 		Timeout:      10 * time.Second,
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "device-track-1", "device-track-2")
 	node.SetExecutionTracker(tracker)
 
@@ -1512,7 +1507,7 @@ func TestScriptNode_Execute_InlinePath_DeviceView(t *testing.T) {
 		Devices:      []string{"dev-a", "dev-b"},
 		Timeout:      10 * time.Second,
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "dev-a", "dev-b")
 	node.SetExecutionTracker(tracker)
 
@@ -1548,7 +1543,7 @@ func TestScriptNode_Execute_InlinePath_WorkflowContextPropagated(t *testing.T) {
 		Devices:      []string{"dev-wf"},
 		Timeout:      10 * time.Second,
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "dev-wf")
 	node.SetExecutionTracker(tracker)
 
@@ -1585,7 +1580,7 @@ func TestScriptNode_Execute_InlinePath_AdHocHasEmptyWorkflowRunID(t *testing.T) 
 		Devices:      []string{"dev-adhoc"},
 		Timeout:      10 * time.Second,
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "dev-adhoc")
 	node.SetExecutionTracker(tracker)
 
@@ -1604,7 +1599,7 @@ func TestScriptNode_Execute_InlinePath_AdHocHasEmptyWorkflowRunID(t *testing.T) 
 func TestScriptNode_Execute_QueuePath_WritesTrackingRecord(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	tracker := &inMemoryTracker{}
@@ -1614,7 +1609,7 @@ func TestScriptNode_Execute_QueuePath_WritesTrackingRecord(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"dev-q1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", "dev-q1")
 	node.SetExecutionQueue(q)
 	node.SetExecutionTracker(tracker) // tracker wired into queue via SetExecutionTracker
@@ -1656,7 +1651,7 @@ func TestScriptNode_Execute_QueuePath_WritesTrackingRecord(t *testing.T) {
 func TestScriptNode_Execute_QueuePath_WorkflowRunView(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
 	store := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", store, nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, store, nil, 0)
 	defer q.Stop()
 
 	tracker := &inMemoryTracker{}
@@ -1667,7 +1662,7 @@ func TestScriptNode_Execute_QueuePath_WorkflowRunView(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  devices,
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "test-tenant", "my-script"), monitor)
 	wireTenantFleet(node, "test-tenant", devices...)
 	node.SetExecutionQueue(q)
 	node.SetExecutionTracker(tracker)
@@ -1721,7 +1716,7 @@ func TestScriptNode_Execute_InlinePath_ExactlyOneRecordPerDevice(t *testing.T) {
 		Devices:      []string{"dev-once"},
 		Timeout:      10 * time.Second,
 	}
-	node := NewScriptNode("id", "name", config, nil, monitor, nil)
+	node := NewScriptNode("id", "name", config, nil, monitor)
 	wireTenantFleet(node, "test-tenant", "dev-once")
 	node.SetExecutionTracker(tracker)
 
@@ -1745,7 +1740,7 @@ func TestScriptNode_Execute_InlinePath_ExactlyOneRecordPerDevice(t *testing.T) {
 // resolve the script from that tenant's library (Issue #5422).
 func TestScriptNode_Execute_LibraryRunCarriesTenantID(t *testing.T) {
 	monitor := script.NewExecutionMonitor()
-	q := script.NewExecutionQueue(monitor, nil, 0, "", script.NewInMemoryQueueStore(), nil, 0)
+	q := script.NewExecutionQueue(monitor, 0, script.NewInMemoryQueueStore(), nil, 0)
 	defer q.Stop()
 
 	config := &ScriptStepConfig{
@@ -1753,7 +1748,7 @@ func TestScriptNode_Execute_LibraryRunCarriesTenantID(t *testing.T) {
 		Shell:    script.ShellBash,
 		Devices:  []string{"device-1"},
 	}
-	node := NewScriptNode("id", "name", config, queuedLibrary(t, "tenant-lib", "lib-script"), monitor, nil)
+	node := NewScriptNode("id", "name", config, queuedLibrary(t, "tenant-lib", "lib-script"), monitor)
 	wireTenantFleet(node, "tenant-lib", "device-1")
 	node.SetExecutionQueue(q)
 
@@ -1845,7 +1840,7 @@ func newRestrictedFixture(t *testing.T) *restrictedFixture {
 	repo, err := script.NewTenantScriptRepository(sm.GetConfigStore())
 	require.NoError(t, err)
 	f := &restrictedFixture{repo: repo, monitor: script.NewExecutionMonitor()}
-	f.queue = script.NewExecutionQueue(f.monitor, nil, 0, "", nil, repo, 0)
+	f.queue = script.NewExecutionQueue(f.monitor, 0, nil, repo, 0)
 	t.Cleanup(f.queue.Stop)
 	f.queue.SetGuardResolver(func(_ context.Context, runID, grantID string) error {
 		if f.revoked.Load() {
@@ -1915,7 +1910,7 @@ func (f *restrictedFixture) config(version string) *ScriptStepConfig {
 }
 
 func (f *restrictedFixture) node(cfg *ScriptStepConfig, fq fleet.FleetQuery) *ScriptNode {
-	n := NewScriptNode("collect", "collect", cfg, f.repo, f.monitor, nil)
+	n := NewScriptNode("collect", "collect", cfg, f.repo, f.monitor)
 	n.SetExecutionQueue(f.queue)
 	n.SetFleetQuery(fq)
 	n.SetTenantID(rsRunTenant)
@@ -1926,7 +1921,7 @@ func (f *restrictedFixture) node(cfg *ScriptStepConfig, fq fleet.FleetQuery) *Sc
 }
 
 func (f *restrictedFixture) executor() *ScriptStepExecutor {
-	e := NewScriptStepExecutor(f.repo, f.monitor, nil)
+	e := NewScriptStepExecutor(f.repo, f.monitor)
 	e.SetExecutionQueue(f.queue)
 	e.SetFleetQuery(fleetOf(map[string]string{rsDevice: rsRunTenant}))
 	e.SetApprover(f.approver)
@@ -2038,7 +2033,6 @@ func TestRestrictedNode_RefusesForbiddenForms(t *testing.T) {
 		{"value outside AllowedValues", func(c *ScriptStepConfig) { c.Parameters = map[string]string{"mode": "wipe"} }, "allowed values"},
 		{"template value", func(c *ScriptStepConfig) { c.Parameters = map[string]string{"label": "{{ .inputs.x }}"} }, "literal"},
 		{"variable reference value", func(c *ScriptStepConfig) { c.Parameters = map[string]string{"label": "${HOME}"} }, "literal"},
-		{"ephemeral API key", func(c *ScriptStepConfig) { c.GenerateAPIKey = true }, "ephemeral API key"},
 		{"shell differs from the approved script", func(c *ScriptStepConfig) { c.Shell = script.ShellPowerShell }, "shell"},
 	}
 	for _, tc := range cases {
@@ -2071,7 +2065,7 @@ func TestValidateRestrictedStepConfig_RefusesPathAndCommandForms(t *testing.T) {
 
 	for _, key := range []string{
 		"inline_script", "script_path", "path", "file", "script_file", "command", "cmd", "args",
-		"argument_list", "secret_bindings", "generate_api_key", "api_key_ttl", "on_success", "surprise",
+		"argument_list", "secret_bindings", "on_success", "surprise",
 	} {
 		t.Run(key, func(t *testing.T) {
 			cfg := map[string]interface{}{"script_id": "inventory", "script_version": "1.0.0", key: "x"}

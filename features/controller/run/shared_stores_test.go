@@ -25,8 +25,8 @@ type controllerNode struct {
 func newControllerNode(t *testing.T) controllerNode {
 	t.Helper()
 	sm := newTestClusterStorage(t)
-	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), scriptmodule.NewEphemeralKeyManager(),
-		0, "", NewSharedQueueStore(sm.GetExecutionQueueStore()), nil, 0)
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(),
+		0, NewSharedQueueStore(sm.GetExecutionQueueStore()), nil, 0)
 	return controllerNode{queue: queue, manager: NewManager(NewSharedRunStore(sm.GetScriptRunStore()), queue)}
 }
 

@@ -139,9 +139,7 @@ func newClusterStorage(t *testing.T) *interfaces.StorageManager {
 func newClusterNode(t *testing.T, holdsSession func(string) bool) *clusterNode {
 	t.Helper()
 	sm := newClusterStorage(t)
-	keys := script.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, 0, "",
+	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), 0,
 		run.NewSharedQueueStore(sm.GetExecutionQueueStore()), nil, 0)
 	t.Cleanup(queue.Stop)
 	manager := run.NewManager(run.NewSharedRunStore(sm.GetScriptRunStore()), queue)

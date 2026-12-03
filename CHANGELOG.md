@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be uploaded as root. The seeded `CFGMS_API_KEY_INSTALLER` key is no longer assigned the literal
   `root` tenant when no root tenant resolves: it is not seeded and a warning is logged
   (Issue #4673).
+- A script run is never given an API key. The workflow script step keys `generate_api_key` and
+  `api_key_ttl` are gone: creating or updating a workflow whose `script` step sets either one, with
+  any value, answers `400`, and a stored workflow with such a step fails at that step. Remove the
+  keys from the step `config`. The script environment no longer carries `CFGMS_API_KEY`,
+  `CFGMS_EXECUTION_ID`, `CFGMS_DEVICE_ID`, `CFGMS_TENANT_ID` or `CFGMS_CONTROLLER_URL`
+  (Issue #6621).
 
 ## [0.10.5] - 2026-10-07
 

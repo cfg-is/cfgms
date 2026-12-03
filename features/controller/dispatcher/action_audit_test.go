@@ -51,9 +51,7 @@ func TestDispatcher_PollLoopSweepsStaleActionIntoAuditLog(t *testing.T) {
 	store := run.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(context.Background()))
 
-	keys := script.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, nil, time.Hour)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, nil, nil, time.Hour)
 	t.Cleanup(q.Stop)
 
 	auditMgr, auditStore := newFlatfileAuditManager(t)
