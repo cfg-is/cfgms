@@ -191,7 +191,8 @@ four name shards of `cmd/steward`). Every one of them runs `go test -short -time
 
 **macOS legs run only when the PR touches the macOS package closure (PR side, current state).** The `changes` job in
 `cross-platform-build-pr.yml` emits a second output, `macos` (`true` or `false`), next to `code`; the eight macOS legs run when
-`macos == 'true'` and are skipped otherwise. The Windows legs, the e2e leg and the `code` output are unchanged. `macos` comes
+`macos == 'true'` and are skipped otherwise. The e2e leg and the `code` output are unchanged; the Windows legs have their own
+per-leg filter (below). `macos` comes
 from `scripts/macos-pr-filter.sh`, which runs `GOOS=darwin go list` on the PR merge ref. The closure is (1) the in-module
 packages in the dependency closure of the three macOS binaries (`MACOS_SHIPPED_ROOTS` in the `Makefile`, shared with
 `MACOS_SHIPPED_PKGS`), with no test-file predicate; (2) plus the in-module packages from `go list -deps -test` of those, except
@@ -215,6 +216,23 @@ A skipped macOS leg would also skip the darwin test build of closure-reachable c
 `macos-test-compile` (`make test-macos-compile`) compiles and links every macOS-shipped test binary for `darwin/arm64`
 without running it, on every code PR. `build-gate-pr-stub` needs it and accepts `skipped` only on a docs-only PR.
 
+**Windows legs run only when the PR touches that leg's closure (PR side, current state, CI trim 2026-12-04, founder decision
+F1 = A).** `changes` emits one output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`
+for the four `cmd/steward` shards, `win_rest`) from `scripts/windows-pr-filter.sh`, and each leg runs only when its output is
+`true`. A leg's test packages come from its own `make test-go-group-windows-*` target with `CFGMS_TEST_GROUP_LIST_ONLY=1` and
+`GOOS=windows`, so the filter cannot drift from what the leg runs; its closure is every in-module package of
+`GOOS=windows go list -deps -test` of those packages, with each package's directory, `testdata/` tree and embedded files, as
+for macOS. A leg also runs on its extra paths (for example `scripts/cmd-steward-shard-budget.sh` for the `cmd/steward` shards,
+`examples/ci-runners/` for `windows-rest`) and, on any `.go` change, when it holds a `GOOS=windows` test that scans the
+repository's Go source (the smoke rule: the import graph cannot see those reads). Every test package with the addendum's
+repo-read marker is classified in the script as a scanner or as reviewed (its reads are covered by the closure or extras, a
+temporary directory, or an untracked file); an unclassified one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
+`cross-platform-build-pr.yml`, `scripts/go-fetch-retry.sh` and the filter run every leg. The filter fails closed like the
+macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
+`scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
+filter on the default branch, to catch flakes and graph misses. `test_windows_pr_filter` and `test_build_gate_windows_legs` in
+`scripts/test-scripts.sh` cover the filter and the wiring.
+
 **Live root-to-owner job (PR side, current state, Issue #6464).** The eight macOS legs run as the non-root runner user, so the
 `package` module's switch from root to the Homebrew prefix owner (Issue #6459) never executes in them. The separate job
 `macos-brew-live` is not a unit-test leg and is not part of the count of eight. It runs on `macos-latest` under the same
@@ -229,12 +247,12 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 `scripts/test-scripts.sh` asserts the wiring.
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
-on `merge_group` and `workflow_dispatch`: `make build`, `make test-framework-api-sharded` and
-`make test-go-group-controller-core` against the merge commit. It no longer runs `make test-go-group-heavy-providers`
-or `make test-go-group-rest`; those groups run on every code pull request in `test-suite.yml`
-(`unit-tests-heavy-providers`, `unit-tests-rest`). `build-gate` `needs:` both `native-builds` and `postgres-integration`
-and fails unless both results are `success`. `scripts/test-scripts.sh` (`test_queue_native_build_runs_only_shard_1_content`)
-asserts all three properties. The Linux row in the table above measures the former two-shard layout.
+on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
+(api, controller-core, heavy-providers, rest) run on every code pull request in `test-suite.yml` with the same make targets and
+flags; the api and controller-core rerun here was dropped in the CI trim (2026-12-04). `build-gate` `needs:` both
+`native-builds` and `postgres-integration` and fails unless both results are `success`. `scripts/test-scripts.sh`
+(`test_queue_native_build_runs_only_shard_1_content`) asserts all three properties. The Linux row in the table above measures
+the former two-shard layout.
 
 ### `security-scan.yml`
 
@@ -267,6 +285,10 @@ days — the path filters match often in practice (Dockerfile/go.mod/go.sum chur
 | `Weekly Dependency CVE Scan` / `Check Pinned Tool Versions` | **schedule only** | ubuntu-latest | not required | 3/3 (full population) | 23-27s / 13-19s | — |
 
 ### `codeql-analysis.yml` / `codeql-stub.yml`
+
+**Current state (CI trim, founder decision 2026-12-02):** the real analysis runs on pull requests (path-filtered), on a daily
+schedule on develop and on pushes to main. On `merge_group` the `analyze` job does not run and the `CodeQL` job posts the
+required context as a stub. The measurements below are from when the queue ran the real analysis.
 
 Query per side, n=50 run-level, n=20 job-level sample. PR (path-filtered to Go/module-graph/`.github/codeql/**`/`web/**`): `2026-09-09T14:15:34Z`→`2026-09-18T20:22:21Z` (spans 9.24 days — this workflow fires less often than the daily-active ones below). Queue (unfiltered): `2026-09-16T14:09:48Z`→`2026-09-18T21:38:23Z`.
 
