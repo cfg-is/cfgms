@@ -430,7 +430,7 @@ published ──► approved ──► dispatchable
 
 The approval is a record bound to the exact bytes approved, not a blob label. A `force=true` re-publish with different bytes hashes differently, so the earlier record no longer matches and the binary is unapproved until the new bytes are approved.
 
-Every path that hands a steward binary to a steward requires a matching approval record: upgrade dispatch and rollback, rollout start (every platform and arch among the stewards the rollout's tenant matches must have an approved binary for the target version, otherwise 403 `NOT_APPROVED` and no rollout is created) and the steward self-fetch (`GET /api/v1/public/steward-binaries/...` answers 404 for unapproved bytes). With no approval store, or when an approval read fails, each of these refuses (503 `APPROVAL_UNAVAILABLE`).
+Every path that hands a steward binary to a steward requires a matching approval record: upgrade dispatch and rollback, rollout start (every platform and arch among the stewards the rollout's tenant matches must have an approved binary for the target version, otherwise 403 `NOT_APPROVED` and no rollout is created) and the steward's own download, pushed or self-fetched (`GET /api/v1/public/steward-binaries-authenticated/...`, which authenticates the steward by its mTLS certificate, and the anonymous `GET /api/v1/public/steward-binaries/...` that a self-fetch falls back to against a controller without the authenticated route, both answer 404 for unapproved bytes). With no approval store, or when an approval read fails, each of these refuses (503 `APPROVAL_UNAVAILABLE`).
 
 ### UpgradeRecord lifecycle
 

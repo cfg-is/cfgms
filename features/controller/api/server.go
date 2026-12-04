@@ -1055,8 +1055,9 @@ func (s *Server) setupRouter() {
 
 	// Steward binary public download — no auth required (Issue #1948).
 	// The binary's Ed25519 signature authenticates content at the steward side.
-	// push_steward_binary download URLs use the steward-authenticated route below; this
-	// anonymous route stays for stewards that self-fetch from it.
+	// Stewards of this release download from the steward-authenticated route below, for a
+	// pushed upgrade and for a self-fetch. This anonymous route stays for stewards of older
+	// releases, and for the self-fetch fallback when that route answers 404 under every tenant.
 	s.router.Handle(
 		"/api/v1/public/steward-binaries/{version}/{platform}/{arch}",
 		s.publicDownloadGuard.middleware(s.trustedProxies, http.HandlerFunc(s.handleGetStewardBinaryPublic)),
@@ -1066,6 +1067,7 @@ func (s *Server) setupRouter() {
 	// (stewardTenantFromPeerCertificate); the public prefix only keeps it on the base
 	// router. Budgets: 1 download in flight per steward and steward_binary_download.max_concurrent
 	// per controller node, not the anonymous guard's per-IP budgets.
+	// push_steward_binary download URLs name this route and a self-fetch requests it first.
 	s.router.HandleFunc(
 		"/api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
 		s.handleGetStewardBinaryAuthenticated,
