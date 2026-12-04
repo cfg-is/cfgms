@@ -176,6 +176,74 @@ release-to-prerelease rollback) and rejects opaque candidates after
 semantic-version migration. A direct privileged downgrade requires the
 launcher's explicit `--allow-downgrade` flag.
 
+### How a pushed upgrade downloads the binary
+
+A pushed upgrade carries a `download_url` on the steward-authenticated route of the
+controller's HTTPS endpoint:
+
+```
+GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=<namespace>
+```
+
+The `public` path prefix only reflects where the route is registered; the route is not
+anonymous. The steward authenticates with its own mTLS certificate, and the controller
+answers 403 unless all four conditions hold:
+
+- the certificate chains to the controller CA;
+- the certificate is not revoked;
+- the certificate belongs to a registered steward;
+- that steward's status is not deregistered, revoked, archived or dormant.
+
+`?tenant=` selects the namespace the same way it does on the anonymous
+`/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
+served; an unapproved binary returns 404.
+
+Two budgets limit downloads on this route. At most 1 download per steward is in flight
+at a time (fixed, not configurable), and at most `steward_binary_download.max_concurrent`
+downloads are in flight on one controller node. A request over either budget is answered
+`429` with a `Retry-After` header. The anonymous route keeps its own limits (2 concurrent
+per source IP, 8 per controller and 120 requests per IP per minute), which the installer
+download also uses.
+
+### Sizing `steward_binary_download.max_concurrent`
+
+The cap is the `max_concurrent` key of the `steward_binary_download` block in
+`controller.cfg`. It is per controller node (each node reads its own `controller.cfg` and
+counts only its own in-flight downloads), defaults to 256, must be at least 1, and has no
+environment override. See the [config schema](../reference/config-schema.md#steward_binary_download).
+The per-steward limit of 1 is fixed.
+
+```yaml
+steward_binary_download:
+  max_concurrent: 256
+```
+
+One steward binary is about 40 MB, so the cap times 40 MB is the data in flight on one
+node. A node with bandwidth B (MB/s) serves a full wave of `max_concurrent` downloads in
+about `max_concurrent x 40 / B` seconds, and that is also roughly how long each download
+in a full wave takes. For example, 256 concurrent downloads on a 1 Gbit/s link (about
+125 MB/s) take about 256 x 40 / 125 = 82, or roughly 80 seconds per wave.
+
+A download has to fit in two time limits:
+
+- Up to 5 minutes for one download: the route sets a response write deadline of 5
+  minutes, and the steward's download client gives up after the same time.
+- For a pushed upgrade, the steward's command timeout of 30 seconds, which covers the
+  download, the verification and the launcher swap together.
+
+For pushed upgrades the wave time has to stay well under 30 seconds. On the 1 Gbit/s
+example link, 30 s x 125 MB/s / 40 MB is about 94, so a cap of about 90 concurrent
+downloads or lower keeps a full wave inside the command timeout. The default of 256
+keeps a full pushed wave inside it on a link of about 340 MB/s (2.7 Gbit/s) or faster
+(256 x 40 MB / 30 s).
+
+A download whose connection is lost without being closed keeps its slot until the
+controller's write to it fails, at the latest when the 5-minute deadline passes. Until
+then a new request from the same steward is answered `429`.
+
+Lower the cap when downloads compete with other controller traffic or time out. Raise it
+on a faster link.
+
 ## Step 5a: Check upgrade status
 
 Use `cfg steward upgrade status` to check per-steward upgrade progress:

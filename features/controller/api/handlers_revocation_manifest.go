@@ -601,7 +601,7 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 			return "", false
 		}
 		if revoked {
-			s.logger.Warn("Refused revocation manifest request from a revoked steward certificate",
+			s.logger.Warn("Refused request from a revoked steward certificate",
 				"cert_serial", logging.SanitizeLogValue(serial),
 				"steward_id", logging.SanitizeLogValue(stewardID))
 			return "", false

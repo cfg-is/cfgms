@@ -15,7 +15,9 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -661,8 +663,8 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 // handleGetStewardBinaryPublic handles GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=<tenantID>.
 // No authentication is required — the binary's Ed25519 signature authenticates the content
 // at the steward side. The required tenant parameter identifies which namespace to serve from.
-// This endpoint is called by stewards during the upgrade flow; steward mTLS certs do not
-// carry the admin marker required by the authenticated GET endpoint. (Issue #1948)
+// Stewards that self-fetch a desired_version request it; a pushed upgrade's download_url
+// names handleGetStewardBinaryAuthenticated instead. (Issue #1948)
 //
 // Intentionally pre-authentication: there is no caller identity to scope by
 // (unauthenticated steward download path, upgrade flow), and the binary's
@@ -672,6 +674,13 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 //
 //architecture:allow-unscoped-tenant-read -- pre-authentication download path, no caller identity (Issue #4335)
 func (s *Server) handleGetStewardBinaryPublic(w http.ResponseWriter, r *http.Request) {
+	s.serveApprovedStewardBinary(w, r)
+}
+
+// serveApprovedStewardBinary serves the approved steward binary named by the route
+// variables and the tenant query parameter. The anonymous and the steward-authenticated
+// download routes both end here.
+func (s *Server) serveApprovedStewardBinary(w http.ResponseWriter, r *http.Request) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "SERVICE_UNAVAILABLE")
 		return
@@ -688,26 +697,11 @@ func (s *Server) handleGetStewardBinaryPublic(w http.ResponseWriter, r *http.Req
 	platform := vars["platform"]
 	arch := vars["arch"]
 
-	if !stewardBinaryVersionRe.MatchString(version) {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Invalid version: "+logging.SanitizeLogValue(version)+"; must match ^v\\d+\\.\\d+\\.\\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?",
-			"INVALID_VERSION")
-		return
-	}
-	if !validPlatforms[platform] {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Unknown platform: "+logging.SanitizeLogValue(platform)+"; valid values: windows, darwin, linux",
-			"INVALID_PLATFORM")
-		return
-	}
-	if !validArchs[arch] {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Unknown arch: "+logging.SanitizeLogValue(arch)+"; valid values: amd64, arm64",
-			"INVALID_ARCH")
+	if !s.validateStewardBinaryCoordinates(w, version, platform, arch) {
 		return
 	}
 
-	asset, err := s.publicDownloadCache.getOrBuild(
+	asset, release, err := s.publicDownloadCache.getOrBuildHeld(
 		r.Context(),
 		stewardBinaryDownloadCacheKey(tenantID, version, platform, arch),
 		func() (*publicDownloadAsset, error) {
@@ -715,24 +709,118 @@ func (s *Server) handleGetStewardBinaryPublic(w http.ResponseWriter, r *http.Req
 		},
 	)
 	if err != nil {
-		switch {
-		case errors.Is(err, blob.ErrBlobNotFound):
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward binary not found", "BINARY_NOT_FOUND")
-		case errors.Is(err, errPublicDownloadTooLarge):
-			s.writeErrorResponse(w, http.StatusRequestEntityTooLarge, "Steward binary too large", "BINARY_TOO_LARGE")
-		case errors.Is(err, errStewardBinaryApprovalUnavailable), errors.Is(err, errStewardBinaryApprovalRead):
-			s.writeApprovalUnavailable(w, err)
-		default:
-			s.logger.Error("Failed to get steward binary (public)",
-				"error", logging.SanitizeLogValue(err.Error()),
-				"version", logging.SanitizeLogValue(version),
-				"platform", logging.SanitizeLogValue(platform),
-				"arch", logging.SanitizeLogValue(arch))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get binary", "GET_ERROR")
-		}
+		s.writeStewardBinaryDownloadError(w, err, version, platform, arch)
 		return
 	}
+	defer release()
 	servePublicDownload(w, r, "cfgms-steward-"+platform+"-"+arch, asset)
+}
+
+// writeStewardBinaryDownloadError maps a failure to build the download asset to its response.
+func (s *Server) writeStewardBinaryDownloadError(w http.ResponseWriter, err error, version, platform, arch string) {
+	switch {
+	case errors.Is(err, blob.ErrBlobNotFound):
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward binary not found", "BINARY_NOT_FOUND")
+	case errors.Is(err, errPublicDownloadTooLarge):
+		s.writeErrorResponse(w, http.StatusRequestEntityTooLarge, "Steward binary too large", "BINARY_TOO_LARGE")
+	case errors.Is(err, errStewardBinaryApprovalUnavailable), errors.Is(err, errStewardBinaryApprovalRead):
+		s.writeApprovalUnavailable(w, err)
+	default:
+		s.logger.Error("Failed to get steward binary",
+			"error", logging.SanitizeLogValue(err.Error()),
+			"version", logging.SanitizeLogValue(version),
+			"platform", logging.SanitizeLogValue(platform),
+			"arch", logging.SanitizeLogValue(arch))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get binary", "GET_ERROR")
+	}
+}
+
+// stewardBinaryDownloadMaxPerSteward is how many authenticated downloads one steward may
+// have in flight at once.
+const stewardBinaryDownloadMaxPerSteward = 1
+
+// stewardBinaryDownloadRetryAfterSeconds is the Retry-After a refused download carries.
+const stewardBinaryDownloadRetryAfterSeconds = 1
+
+// stewardBinaryDownloadWriteTimeout equals the steward's upgrade download client timeout;
+// it replaces the server-wide write timeout for the authenticated download route.
+const stewardBinaryDownloadWriteTimeout = 5 * time.Minute
+
+// stewardBinaryDownloadLimiter bounds authenticated steward binary downloads in flight,
+// per steward and per controller node.
+type stewardBinaryDownloadLimiter struct {
+	mu            sync.Mutex
+	maxPerSteward int
+	maxTotal      int
+	perSteward    map[string]int
+	total         int
+}
+
+func newStewardBinaryDownloadLimiter(maxPerSteward, maxTotal int) *stewardBinaryDownloadLimiter {
+	return &stewardBinaryDownloadLimiter{
+		maxPerSteward: maxPerSteward,
+		maxTotal:      maxTotal,
+		perSteward:    make(map[string]int),
+	}
+}
+
+// acquire counts one download for stewardID and returns its release function, or nil when
+// the steward or the node is at its limit. The release function may be called repeatedly.
+func (l *stewardBinaryDownloadLimiter) acquire(stewardID string) (release func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.perSteward[stewardID] >= l.maxPerSteward || l.total >= l.maxTotal {
+		return nil
+	}
+	l.perSteward[stewardID]++
+	l.total++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.total--
+			if l.perSteward[stewardID] <= 1 {
+				delete(l.perSteward, stewardID)
+			} else {
+				l.perSteward[stewardID]--
+			}
+		})
+	}
+}
+
+// handleGetStewardBinaryAuthenticated handles GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=<tenantID>.
+// It sits on the base router because a steward certificate carries no admin marker and so
+// never reaches the authenticated subrouter. Any enrolled, non-revoked, non-terminal steward
+// may read any approved binary in any namespace, the same exposure as the anonymous route.
+//
+//architecture:allow-unscoped-tenant-read -- caller is an authenticated steward and the query-selected namespace holds only publisher-signed, approved binaries
+func (s *Server) handleGetStewardBinaryAuthenticated(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"A registered steward mTLS certificate is required", "FORBIDDEN")
+		return
+	}
+	if s.certManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Certificate manager not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+
+	stewardID := r.TLS.PeerCertificates[0].Subject.CommonName
+	release := s.stewardBinaryDownloads.acquire(stewardID)
+	if release == nil {
+		w.Header().Set("Retry-After", strconv.Itoa(stewardBinaryDownloadRetryAfterSeconds))
+		w.Header().Set("Cache-Control", "no-store")
+		s.writeErrorResponse(w, http.StatusTooManyRequests, "Too many steward binary downloads in flight", "DOWNLOAD_BUDGET_EXCEEDED")
+		return
+	}
+	defer release()
+
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stewardBinaryDownloadWriteTimeout)); err != nil {
+		s.logger.Warn("Could not extend the write deadline for a steward binary download",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	s.serveApprovedStewardBinary(w, r)
 }
 
 func (s *Server) buildPublicStewardBinary(

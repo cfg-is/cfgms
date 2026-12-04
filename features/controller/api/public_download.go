@@ -170,7 +170,7 @@ func newPublicDownloadAsset(body []byte, contentType, disposition, cacheControl 
 	}
 }
 
-type publicDownloadCacheEntry struct {
+type publicDownloadCacheEntry struct { //architecture:allow-custom-cache -- value type of publicDownloadCache, not a cache implementation
 	asset      *publicDownloadAsset
 	expiresAt  time.Time
 	accessSeq  uint64
@@ -180,9 +180,10 @@ type publicDownloadCacheEntry struct {
 // publicDownloadCache coalesces concurrent cache misses and bounds both entry
 // count and resident bytes. Large-object construction is separately limited so
 // distinct cache misses cannot multiply memory use up to the HTTP connection cap.
-type publicDownloadCache struct {
+type publicDownloadCache struct { //architecture:allow-custom-cache -- needs what pkg/cache.Cache lacks: a resident-byte bound with a per-item limit, coalesced builds with a builder limit, a per-key generation check, bodies held by in-flight responses
 	mu          sync.Mutex
 	entries     map[string]*publicDownloadCacheEntry
+	held        map[string]*publicDownloadHeldAsset
 	building    map[string]chan struct{}
 	generations map[string]uint64
 	buildTokens chan struct{}
@@ -198,6 +199,7 @@ type publicDownloadCache struct {
 func newPublicDownloadCache() *publicDownloadCache {
 	return &publicDownloadCache{
 		entries:     make(map[string]*publicDownloadCacheEntry),
+		held:        make(map[string]*publicDownloadHeldAsset),
 		building:    make(map[string]chan struct{}),
 		generations: make(map[string]uint64),
 		buildTokens: make(chan struct{}, publicDownloadMaxBuilders),
@@ -264,6 +266,79 @@ func (c *publicDownloadCache) getOrBuild(
 			return nil, err
 		}
 		return asset, nil
+	}
+}
+
+// publicDownloadHeldAsset is the current asset of a key while responses are still
+// writing it. Eviction drops only the map entry, so without this record the next
+// request would build a second copy of a body that is still resident.
+type publicDownloadHeldAsset struct {
+	asset      *publicDownloadAsset
+	generation uint64
+	expiresAt  time.Time
+	holders    int
+}
+
+// getOrBuildHeld is getOrBuild for responses that outlive the cache entry: it reuses
+// an asset other responses still hold instead of building a copy. The caller must call
+// release when its response has ended.
+func (c *publicDownloadCache) getOrBuildHeld(
+	ctx context.Context,
+	key string,
+	build func() (*publicDownloadAsset, error),
+) (*publicDownloadAsset, func(), error) {
+	if asset, release := c.holdCurrent(key); asset != nil {
+		return asset, release, nil
+	}
+	asset, err := c.getOrBuild(ctx, key, build)
+	if err != nil {
+		return nil, nil, err
+	}
+	return asset, c.hold(key, asset), nil
+}
+
+// holdCurrent adds a holder to the held asset of key. It returns nil when there is
+// none, or when that asset was invalidated or is past its TTL.
+func (c *publicDownloadCache) holdCurrent(key string) (*publicDownloadAsset, func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.held[key]
+	if !ok || h.generation != c.generations[key] || !c.now().Before(h.expiresAt) {
+		return nil, nil
+	}
+	h.holders++
+	return h.asset, c.releaseFunc(key, h)
+}
+
+// hold records the caller as a holder of asset. Only the asset the cache currently
+// stores for key is tracked, because only that one has a known generation and expiry.
+func (c *publicDownloadCache) hold(key string, asset *publicDownloadAsset) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok || entry.asset != asset {
+		return func() {}
+	}
+	h, ok := c.held[key]
+	if !ok || h.asset != asset {
+		h = &publicDownloadHeldAsset{asset: asset, generation: c.generations[key], expiresAt: entry.expiresAt}
+		c.held[key] = h
+	}
+	h.holders++
+	return c.releaseFunc(key, h)
+}
+
+func (c *publicDownloadCache) releaseFunc(key string, h *publicDownloadHeldAsset) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			h.holders--
+			if h.holders == 0 && c.held[key] == h {
+				delete(c.held, key)
+			}
+		})
 	}
 }
 

@@ -1205,14 +1205,14 @@ func TestAdminDispatch_EndToEndDeliveryPath_DefaultNamespace(t *testing.T) {
 		return len(cp.downloadURLs()) > 0
 	}, 2*time.Second, 5*time.Millisecond, "dispatch must publish a PushStewardBinary command")
 
-	// 2a. The download_url must carry tenant=default (not empty), pointing at the public path.
+	// 2a. The download_url must carry tenant=default (not empty), pointing at the steward-authenticated path.
 	urls := cp.downloadURLs()
 	require.Len(t, urls, 1)
 	assert.Contains(t, urls[0], "tenant=default",
 		"admin dispatch download_url must reference the default namespace: %s", urls[0])
 	assert.NotRegexp(t, `tenant=($|&)`, urls[0], "download_url tenant param must not be empty")
-	assert.Contains(t, urls[0], "/api/v1/public/steward-binaries/v0.5.12/linux/amd64",
-		"download_url must target the public download endpoint")
+	assert.Contains(t, urls[0], "/api/v1/public/steward-binaries-authenticated/v0.5.12/linux/amd64",
+		"download_url must target the steward-authenticated download endpoint")
 
 	// 2b. The public download endpoint with ?tenant=default returns the approved binary that
 	//     was published under "default", closing the delivery loop.
