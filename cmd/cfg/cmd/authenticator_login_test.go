@@ -97,6 +97,15 @@ type webLoginServer struct {
 	commandCookie []string                // the session cookie value each command request carried
 	beforeLogout  func(s *webLoginServer) // runs once, under mu, before the next logout is handled
 	beforeFinish  func(s *webLoginServer) // runs once, under mu, before the next login finish is handled
+	// beforeCommand runs once, under mu, when the next command request (or guarded
+	// presence request, see presenceController.session) arrives, before it is
+	// authenticated: the client has already read the entry and sent its cookie. It must
+	// not call anything that locks the server.
+	beforeCommand func(s *webLoginServer)
+	// holdCommand runs once, outside mu, right after beforeCommand: other requests are
+	// served while it runs, and the held request is authenticated after it returns.
+	holdCommand  func()
+	unauthorized map[string]int // 401 answers written through writeUnauthorized, per path
 }
 
 // configure changes the server's behaviour under its lock: every flag above is read by
@@ -122,14 +131,15 @@ const (
 func newWebLoginServer(t *testing.T) *webLoginServer {
 	t.Helper()
 	s := &webLoginServer{
-		ceremonies: map[string]webauthn.SessionData{},
-		live:       map[string]string{},
-		revoked:    map[string]bool{},
-		prior:      map[string]priorCookie{},
-		paths:      map[string]int{},
-		grace:      30 * time.Second,
-		expiresAt:  time.Now().Add(12 * time.Hour).UTC().Truncate(time.Second),
-		user:       &webLoginUser{id: []byte("user-handle-0123456789")},
+		ceremonies:   map[string]webauthn.SessionData{},
+		live:         map[string]string{},
+		revoked:      map[string]bool{},
+		prior:        map[string]priorCookie{},
+		paths:        map[string]int{},
+		unauthorized: map[string]int{},
+		grace:        30 * time.Second,
+		expiresAt:    time.Now().Add(12 * time.Hour).UTC().Truncate(time.Second),
+		user:         &webLoginUser{id: []byte("user-handle-0123456789")},
 	}
 	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	tlsCert, leaf := newLocalhostTLSCert(t)
@@ -220,8 +230,10 @@ func refuseCommands(body string, n int) func(s *webLoginServer) {
 	return func(s *webLoginServer) { s.commandRefuseBody, s.commandRefuseLeft = body, n }
 }
 
-// writeUnauthorized answers 401 with a raw JSON body.
-func (s *webLoginServer) writeUnauthorized(w http.ResponseWriter, body string) {
+// writeUnauthorized answers 401 with a raw JSON body and counts it for r's path.
+// Callers hold mu.
+func (s *webLoginServer) writeUnauthorized(w http.ResponseWriter, r *http.Request, body string) {
+	s.unauthorized[r.URL.Path]++
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = io.WriteString(w, body)
@@ -245,7 +257,7 @@ func (s *webLoginServer) sessionUnauthorized(w http.ResponseWriter, r *http.Requ
 			code, message = "INVALID_SESSION_TOKEN", "Invalid session token"
 		}
 	}
-	s.writeUnauthorized(w, codeEnvelope(code, message))
+	s.writeUnauthorized(w, r, codeEnvelope(code, message))
 }
 
 // refusalChallenge is a response header of a refused command request, distinctive
@@ -441,10 +453,38 @@ func (s *webLoginServer) revoke(value string) {
 func (s *webLoginServer) expireGrace() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireGraceLocked()
+}
+
+// expireGraceLocked is expireGrace for callers that hold mu.
+func (s *webLoginServer) expireGraceLocked() {
 	for k, p := range s.prior {
 		p.until = time.Now().Add(-time.Second)
 		s.prior[k] = p
 	}
+}
+
+// runCommandHooks runs the one-shot beforeCommand hook under mu, then the one-shot
+// holdCommand with mu released. Callers hold mu; it is held again on return.
+func (s *webLoginServer) runCommandHooks() {
+	if hook := s.beforeCommand; hook != nil {
+		s.beforeCommand = nil
+		hook(s)
+	}
+	if hold := s.holdCommand; hold != nil {
+		s.holdCommand = nil
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		hold()
+	}
+}
+
+// unauthorizedCount returns the number of 401 answers written through
+// writeUnauthorized for path.
+func (s *webLoginServer) unauthorizedCount(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unauthorized[path]
 }
 
 // count returns the number of requests the server received for path.
@@ -541,12 +581,13 @@ func (s *webLoginServer) logout(w http.ResponseWriter, r *http.Request) {
 
 func (s *webLoginServer) command(w http.ResponseWriter, r *http.Request) {
 	s.commandCookie = append(s.commandCookie, cookieValue(r))
+	s.runCommandHooks()
 	if s.commandRefuseLeft != 0 {
 		if s.commandRefuseLeft > 0 {
 			s.commandRefuseLeft--
 		}
 		w.Header().Set("WWW-Authenticate", refusalChallenge)
-		s.writeUnauthorized(w, s.commandRefuseBody)
+		s.writeUnauthorized(w, r, s.commandRefuseBody)
 		return
 	}
 	session, ok := s.authenticate(w, r)
@@ -1429,20 +1470,21 @@ func TestAuthenticatorSession_KeychainUnavailableFallsBack(t *testing.T) {
 	f.sessions.mu.Unlock()
 }
 
-// A client whose cookie went stale (past grace) adopts the value another process
-// rotated the entry to, or the newer session that replaced the entry: no login.
+// A client whose cookie went stale (past grace) while its request was on its way
+// adopts, after the 401, the value another process rotated the entry to, or the newer
+// session that replaced the entry: no login. The entry changes after the client's read
+// before the request, so the recovery path after a 401 is what is exercised.
 func TestAuthenticatorSession_AdoptsEntryRotatedByAnotherProcess(t *testing.T) {
 	t.Run("entry rotated by another process", func(t *testing.T) {
 		f := newWebLoginFixture(t, nil)
 		f.cfgLogin(t)
 		stale, err := requireSessionOrBundleClient("", false, "")
 		require.NoError(t, err)
-
-		out, err := runProbeCommand(t, "") // another process rotates the entry
-		require.NoError(t, err, out.all())
-		f.expireGrace()
+		f.rotateEntryBeforeNextCommand(t) // another process rotates the entry meanwhile
 
 		require.NoError(t, probeRequest(io.Discard, stale))
+		assert.GreaterOrEqual(t, f.unauthorizedCount(webLoginCommandPath), 1, "the stale value was refused first")
+		assert.Equal(t, 2, f.count(webLoginCommandPath), "the refused request and its re-send")
 		assert.Equal(t, 1, f.count(webLoginFinishPath), "no login")
 		assert.True(t, f.isLive(f.storedEntry(t).Token))
 	})
@@ -1454,14 +1496,17 @@ func TestAuthenticatorSession_AdoptsEntryRotatedByAnotherProcess(t *testing.T) {
 		stale, err := requireSessionOrBundleClient("", false, "")
 		require.NoError(t, err)
 
-		f.cfgLogin(t) // another process logs in again: other cookie and other CSRF
-		second := f.storedEntry(t)
+		second := f.directSession(t) // another process's login: other cookie and other CSRF
 		require.NotEqual(t, first.CSRFToken, second.CSRFToken)
-		f.revoke(first.Token)
+		f.replaceEntryBeforeNextCommand(t, second, true) // stored, and session 1 ended, meanwhile
 
 		require.NoError(t, probeRequest(io.Discard, stale), "the POST carries the adopted session's CSRF token")
-		assert.Equal(t, 2, f.count(webLoginFinishPath), "the stale client logged in no more")
+		assert.GreaterOrEqual(t, f.unauthorizedCount(webLoginCommandPath), 1, "session 1 was refused first")
+		assert.Equal(t, 2, f.count(webLoginFinishPath), "cfg login and the other process's login: the stale client logged in no more")
 		assert.Equal(t, second.CSRFToken, f.storedEntry(t).CSRFToken)
+		cookies := f.cookiesOf(&f.commandCookie)
+		require.Equal(t, 2, len(cookies), "the refused request and its re-send")
+		assert.True(t, second.Token == cookies[1], "the re-send carried session 2")
 	})
 }
 
@@ -1474,12 +1519,11 @@ func TestAuthenticatorSession_ClearingUnauthorizedStillRecovers(t *testing.T) {
 		f.cfgLogin(t)
 		stale, err := requireSessionOrBundleClient("", false, "")
 		require.NoError(t, err)
-		out, err := runProbeCommand(t, "") // another process rotates the entry
-		require.NoError(t, err, out.all())
-		f.expireGrace()
+		f.rotateEntryBeforeNextCommand(t) // another process rotates the entry meanwhile
 		f.configure(func(s *webLoginServer) { s.clearOn401 = true })
 
 		require.NoError(t, probeRequest(io.Discard, stale))
+		assert.GreaterOrEqual(t, f.unauthorizedCount(webLoginCommandPath), 1, "the clearing 401 was answered")
 		assert.Equal(t, 1, f.count(webLoginFinishPath), "adopted without a login")
 	})
 	t.Run("logs in when the entry holds the refused session", func(t *testing.T) {
@@ -1504,13 +1548,13 @@ func TestAuthenticatorSession_StaleProcessKeepsNewerEntry(t *testing.T) {
 	stale, err := requireSessionOrBundleClient("", false, "")
 	require.NoError(t, err)
 
-	// The second login cannot end session 1 (its logout fails), so it stays live.
-	f.configure(func(s *webLoginServer) { s.failLogout = true })
-	f.cfgLogin(t)
-	f.configure(func(s *webLoginServer) { s.failLogout = false })
-	second := f.storedEntry(t)
+	// A newer login stores session 2 while the request of session 1 is on its way;
+	// session 1 stays live, so the request is answered and rotates its cookie.
+	second := f.directSession(t)
+	f.replaceEntryBeforeNextCommand(t, second, false)
 
 	require.NoError(t, probeRequest(io.Discard, stale), "session 1 is still live and rotates")
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath), "session 1 was answered")
 	assert.Equal(t, second, f.storedEntry(t), "the newer entry is unchanged")
 }
 
@@ -2122,11 +2166,12 @@ func TestAPIClient_SessionCookieRotationCallback(t *testing.T) {
 func TestAPIClient_WebSessionConfigValidation(t *testing.T) {
 	base := "https://controller.example.test"
 	cases := map[string]*APIClientConfig{
-		"seed without web session":     {BaseURL: base, WebSessionCookie: "c", WebCSRFToken: "x"},
-		"callback without web session": {BaseURL: base, OnSessionCookieRotated: func(string) error { return nil }},
-		"recovery without web session": {BaseURL: base, WebSessionRecovery: []func(string) bool{func(string) bool { return false }}},
-		"cookie without csrf":          {BaseURL: base, WebSession: true, WebSessionCookie: "c"},
-		"csrf without cookie":          {BaseURL: base, WebSession: true, WebCSRFToken: "x"},
+		"seed without web session":                              {BaseURL: base, WebSessionCookie: "c", WebCSRFToken: "x"},
+		"callback without web session":                          {BaseURL: base, OnSessionCookieRotated: func(string) error { return nil }},
+		"recovery without web session":                          {BaseURL: base, WebSessionRecovery: []func(string) bool{func(string) bool { return false }}},
+		"BeforeWebSessionRequest without WebSession is refused": {BaseURL: base, BeforeWebSessionRequest: func() {}},
+		"cookie without csrf":                                   {BaseURL: base, WebSession: true, WebSessionCookie: "c"},
+		"csrf without cookie":                                   {BaseURL: base, WebSession: true, WebCSRFToken: "x"},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2215,6 +2260,7 @@ func TestAuthenticatorSession_ConcurrentRotationKeepsNewestCookie(t *testing.T) 
 	assert.Equal(t, client.sessionCookie(), entry.Token, "the entry holds the client's current cookie")
 	assert.True(t, f.isLive(entry.Token), "and it is the session's current value")
 	assert.Equal(t, 1, f.count(webLoginFinishPath))
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath), "no request carried a refused value")
 }
 
 // A second `cfg login --authenticator` ends the session it replaces; a failing logout
@@ -2263,15 +2309,16 @@ func TestAuthenticatorSession_OnePresenceCeremonyPerRequest(t *testing.T) {
 	pc := newPresenceController(t)
 	pc.f.cfgLogin(t)
 	stale := pc.authenticatorClient(t)
-	out, err := runProbeCommand(t, "") // another process rotates the entry
-	require.NoError(t, err, out.all())
-	pc.f.expireGrace()
+	// Another process rotates the entry while the guarded request is on its way: the
+	// stale value is refused, the re-send after adopting the entry meets the challenge.
+	pc.f.rotateEntryBeforeNextCommand(t)
 	pc.setRejectTokenPlain(true) // the guarded route answers the token with an ordinary 401
 
 	resp, err := guardedRequest(stale, guardedPresencePath, `{"reason":"approve"}`)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "the step-up result is returned")
+	assert.GreaterOrEqual(t, pc.f.unauthorizedCount(guardedPresencePath), 1, "the stale session was refused on the guarded route first")
 	_, presenceFinishes, _, _, _ := pc.snapshot()
 	assert.Equal(t, 1, presenceFinishes, "one presence ceremony")
 	assert.Equal(t, 1, pc.f.count(webLoginFinishPath), "no login after the presence ceremony")
@@ -2348,12 +2395,17 @@ func TestAuthenticatorSession_LogoutNeverRecovers(t *testing.T) {
 	other := f.directSession(t)
 	require.NoError(t, storeSessionRecord(authenticatorSessionKey(f.name), other))
 	// The reuse client's session has ended on the controller: its logout answers 401.
-	f.revoke(client.sessionCookie())
+	own := client.sessionCookie()
+	f.revoke(own)
 	logoutsBefore := f.count(webLogoutPath)
 
 	closeWebSessions()
 
 	assert.Equal(t, logoutsBefore+1, f.count(webLogoutPath), "exactly one logout request")
+	logoutCookies := f.cookiesOf(&f.logoutCookies)
+	require.Equal(t, logoutsBefore+1, len(logoutCookies))
+	assert.True(t, own == logoutCookies[logoutsBefore], "the logout carried the client's own session")
+	assert.False(t, other.Token == logoutCookies[logoutsBefore], "not the session the other process stored")
 	assert.True(t, f.isLive(other.Token), "the other process's session stays live")
 	assert.Equal(t, other, f.storedEntry(t), "its entry is unchanged")
 	assert.Contains(t, warnBuf.String(), "logout returned status 401")
@@ -2463,16 +2515,15 @@ func TestAuthenticatorSession_NonSessionUnauthorizedNoRelogin(t *testing.T) {
 		f.cfgLogin(t)
 		stale, err := requireSessionOrBundleClient("", false, "")
 		require.NoError(t, err)
-		out, err := runProbeCommand(t, "") // another process rotates the entry
-		require.NoError(t, err, out.all())
-		f.expireGrace()
-		require.NotEqual(t, stale.sessionCookie(), f.storedEntry(t).Token)
+		f.rotateEntryBeforeNextCommand(t) // another process rotates the entry while the request is on its way
 		body := codeEnvelope("CERTIFICATE_AUTH_REQUIRED", "Renewal requires authentication via the certificate being renewed")
 		f.configure(refuseCommands(body, -1))
 		cookie, requests := stale.sessionCookie(), f.count(webLoginCommandPath)
 
 		err = probeRequest(io.Discard, stale)
 		require.Error(t, err)
+		require.False(t, cookie == f.storedEntry(t).Token, "the entry held a newer value to adopt")
+		assert.Equal(t, 1, f.unauthorizedCount(webLoginCommandPath), "the request was refused with the non-session code")
 		assert.Equal(t, requests+1, f.count(webLoginCommandPath), "one request, no re-send with an adopted session")
 		assert.Equal(t, cookie, stale.sessionCookie(), "nothing adopted")
 		assert.Equal(t, 1, f.count(webLoginFinishPath))
@@ -2688,4 +2739,476 @@ func TestAuthenticatorSession_ReloginYieldsToSessionStoredDuringLogin(t *testing
 	assert.Contains(t, out.all(), fmt.Sprintf("session SESSION_REVOKED: another cfg process logged in again with authenticator %q, its stored session is used", f.name))
 	assert.NotContains(t, out.all(), "Warning:")
 	assert.Equal(t, 3, f.count(webLoginFinishPath), "cfg login, the other session, the re-login")
+}
+
+// ── the read of the stored entry before each request ─────────────────────────
+
+// onNextCommand arms fn as the server's one-shot beforeCommand hook and returns a
+// channel that is closed once fn ran. fn runs under the server lock.
+func (f *webLoginFixture) onNextCommand(fn func(s *webLoginServer)) <-chan struct{} {
+	ran := make(chan struct{})
+	f.configure(func(s *webLoginServer) {
+		s.beforeCommand = func(s *webLoginServer) {
+			fn(s)
+			close(ran)
+		}
+	})
+	return ran
+}
+
+// requireRan fails the test when the hook behind ran has not run.
+func requireRan(t *testing.T, ran <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ran:
+	default:
+		t.Fatal("the request never reached the command hook")
+	}
+}
+
+// rotateEntryBeforeNextCommand stages another cfg process that rotates the session and
+// writes the new value to the entry while this client's next request is on its way:
+// when the request arrives (after the client's read of the entry), the session's
+// current value is rotated, the entry gets the new value and every rotated-away value
+// is past its grace window. The arriving request carries the old value and is
+// answered 401 SESSION_EXPIRED.
+func (f *webLoginFixture) rotateEntryBeforeNextCommand(t *testing.T) {
+	t.Helper()
+	key := authenticatorSessionKey(f.name)
+	f.onNextCommand(func(s *webLoginServer) {
+		entry, err := loadSessionRecord(key)
+		if !assert.NoError(t, err) || !assert.NotNil(t, entry) {
+			return
+		}
+		entry.Token = s.rotateLocked(entry.Token)
+		assert.NoError(t, storeSessionRecord(key, entry))
+		s.expireGraceLocked()
+	})
+}
+
+// replaceEntryBeforeNextCommand stages another cfg process that stores its own session
+// next in the entry while this client's next request is on its way. With endHeld the
+// session the entry held before is ended on the controller at the same moment.
+func (f *webLoginFixture) replaceEntryBeforeNextCommand(t *testing.T, next *sessionRecord, endHeld bool) {
+	t.Helper()
+	key := authenticatorSessionKey(f.name)
+	f.onNextCommand(func(s *webLoginServer) {
+		held, err := loadSessionRecord(key)
+		if !assert.NoError(t, err) || !assert.NotNil(t, held) {
+			return
+		}
+		assert.NoError(t, storeSessionRecord(key, next))
+		if endHeld {
+			current := held.Token
+			if c, _, code := s.resolve(held.Token); code == "" {
+				current = c
+			}
+			s.revoked[current] = true
+			delete(s.live, current)
+		}
+	})
+}
+
+// reuseClient logs in with `cfg login --authenticator` and builds the client of one
+// cfg process from the stored entry.
+func (f *webLoginFixture) reuseClient(t *testing.T) *APIClient {
+	t.Helper()
+	f.cfgLogin(t)
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	return client
+}
+
+// lastCommandCookie is the session cookie value the last command request carried.
+func (f *webLoginFixture) lastCommandCookie(t *testing.T) string {
+	t.Helper()
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.NotEmpty(t, cookies, "no command request")
+	return cookies[len(cookies)-1]
+}
+
+// captureWarnings sends the web-session notices to a buffer until the test ends.
+func captureWarnings(t *testing.T) *lockedWriter {
+	t.Helper()
+	w := &lockedWriter{w: &bytes.Buffer{}}
+	orig := webSessionWarnWriter
+	webSessionWarnWriter = w
+	t.Cleanup(func() { webSessionWarnWriter = orig })
+	return w
+}
+
+// clientWaitTimeout bounds every wait of a test on goroutines that send through a
+// client, so that a client that deadlocks fails the test instead of hanging it.
+const clientWaitTimeout = 10 * time.Second
+
+// receiveWithin returns the next value from ch (the zero value once ch is closed) and
+// fails the test when none arrives within clientWaitTimeout. Call it from the test
+// goroutine only.
+func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(clientWaitTimeout):
+		t.Fatalf("%s did not finish within %s: the client may be deadlocked", what, clientWaitTimeout)
+		var zero T
+		return zero
+	}
+}
+
+// [REQUIRED TEST] A client whose value another cfg process rotated away (past its grace
+// window) sends the value that process wrote to the entry: one request, no 401, no
+// login.
+func TestAuthenticatorSession_SendsEntryValueRotatedByAnotherProcess(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	f.cfgLogin(t)
+	stale, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	out, err := runProbeCommand(t, "") // another process rotates the entry
+	require.NoError(t, err, out.all())
+	f.expireGrace()
+
+	stored, requests := f.storedEntry(t).Token, f.count(webLoginCommandPath)
+	require.False(t, stale.sessionCookie() == stored, "the client holds a value another process rotated away")
+	require.NoError(t, probeRequest(io.Discard, stale))
+	assert.Equal(t, requests+1, f.count(webLoginCommandPath), "exactly one request")
+	assert.True(t, stored == f.lastCommandCookie(t), "the request carried the value the entry held")
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath), "no request was refused")
+	assert.Equal(t, 1, f.count(webLoginFinishPath), "no login")
+}
+
+// [REQUIRED TEST] Eight cfg processes of one authenticator, each with its own client,
+// send a request at the same moment, five rounds, every rotated-away value past its
+// grace window between rounds: every request succeeds and none is refused.
+func TestAuthenticatorSession_ParallelProcessesSendNoRotatedAwayCookie(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	f.cfgLogin(t)
+	const processes, rounds = 8, 5
+	clients := make([]*APIClient, processes)
+	for i := range clients {
+		client, err := requireSessionOrBundleClient("", false, "")
+		require.NoError(t, err)
+		clients[i] = client
+	}
+
+	var failures []error
+	refused := make([]int, rounds) // 401 answers of the command endpoint in each round
+	for round := 0; round < rounds; round++ {
+		before := f.unauthorizedCount(webLoginCommandPath)
+		start := make(chan struct{})
+		errs := make(chan error, processes)
+		var wg sync.WaitGroup
+		for _, client := range clients {
+			wg.Add(1)
+			go func(client *APIClient) {
+				defer wg.Done()
+				<-start
+				if err := probeRequest(io.Discard, client); err != nil {
+					errs <- fmt.Errorf("round %d: %w", round+1, err)
+				}
+			}(client)
+		}
+		close(start)
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		receiveWithin(t, done, fmt.Sprintf("round %d of the parallel requests", round+1))
+		close(errs)
+		for err := range errs {
+			failures = append(failures, err)
+		}
+		refused[round] = f.unauthorizedCount(webLoginCommandPath) - before
+		f.expireGrace()
+	}
+	assert.Empty(t, failures, "every request succeeded")
+	assert.Equal(t, make([]int, rounds), refused, "no request carried a rotated-away value, in any round")
+	assert.Equal(t, processes*rounds, f.count(webLoginCommandPath), "one request each, no re-send")
+	assert.Equal(t, 1, f.count(webLoginFinishPath), "no login")
+}
+
+// [REQUIRED TEST] A value the client held before is never taken back from the entry:
+// after an older value of its session is written to the entry late, the client sends
+// its newer value. The older value is past its grace window, so a client that moved
+// back would be refused.
+func TestAuthenticatorSession_NeverAdoptsAValueItAlreadyHeld(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	f.cfgLogin(t)
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	first := f.storedEntry(t)
+
+	require.NoError(t, probeRequest(io.Discard, client))
+	newer := client.sessionCookie()
+	require.False(t, first.Token == newer, "the first request rotated the value")
+	require.NoError(t, storeSessionRecord(authenticatorSessionKey(f.name), first)) // a late write of the older value
+	f.expireGrace()
+
+	require.NoError(t, probeRequest(io.Discard, client))
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.Equal(t, 2, len(cookies), "one request each, no re-send")
+	assert.True(t, newer == cookies[1], "the second request carried the value the client held after the first")
+	assert.False(t, first.Token == cookies[1], "not the older value from the entry")
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath))
+	assert.Equal(t, 1, f.count(webLoginFinishPath), "no login")
+}
+
+// When the read before the request finds nothing it may adopt (keychain unavailable,
+// missing entry, foreign entry including an undecodable one, expired entry), the request carries the value the client
+// already held, and the read neither deletes nor writes the entry.
+func TestAuthenticatorSession_ReadBeforeRequestKeepsHeldValue(t *testing.T) {
+	key := authenticatorSessionKey("agent-1")
+	// sendsHeld sends one request and asserts it carried held and succeeded.
+	sendsHeld := func(t *testing.T, f *webLoginFixture, client *APIClient, held string) {
+		t.Helper()
+		requests := f.count(webLoginCommandPath)
+		require.NoError(t, probeRequest(io.Discard, client))
+		assert.Equal(t, requests+1, f.count(webLoginCommandPath), "one request")
+		assert.True(t, held == f.lastCommandCookie(t), "the request carried the value the client held")
+		assert.Zero(t, f.unauthorizedCount(webLoginCommandPath))
+		assert.Equal(t, 1, f.count(webLoginFinishPath), "no login")
+	}
+
+	t.Run("keychain unavailable", func(t *testing.T) {
+		f := newWebLoginFixture(t, nil)
+		client := f.reuseClient(t)
+		held := client.sessionCookie()
+		out, err := runProbeCommand(t, "") // another process rotates the entry; held stays in grace
+		require.NoError(t, err, out.all())
+		require.False(t, held == f.storedEntry(t).Token, "the entry holds a newer value")
+		overrideSessionStore(t, nil) // the keychain is gone: the entry cannot be read
+
+		sendsHeld(t, f, client, held)
+	})
+
+	t.Run("entry missing", func(t *testing.T) {
+		f := newWebLoginFixture(t, nil)
+		client := f.reuseClient(t)
+		held := client.sessionCookie()
+		require.NoError(t, deleteSessionRecord(key))
+		ran := f.onNextCommand(func(*webLoginServer) {
+			_, getErr := f.sessions.GetSecret(context.Background(), key)
+			assert.ErrorIs(t, getErr, interfaces.ErrSecretNotFound, "the read did not recreate the entry")
+		})
+
+		sendsHeld(t, f, client, held)
+		requireRan(t, ran)
+		assert.Nil(t, f.storedEntry(t), "the write-back does not recreate a missing entry either")
+	})
+
+	foreign := map[string]func(t *testing.T, f *webLoginFixture){
+		"foreign entry: another registration": func(t *testing.T, f *webLoginFixture) {
+			entry := f.validEntry(t)
+			entry.Credential = strings.Repeat("0", 64)
+			require.NoError(t, storeSessionRecord(key, entry))
+		},
+		"foreign entry: undecodable": func(t *testing.T, f *webLoginFixture) {
+			require.NoError(t, f.sessions.StoreSecret(context.Background(), &interfaces.SecretRequest{Key: key, Value: "{not json"}))
+		},
+		"entry past its absolute expiry holding another value": func(t *testing.T, f *webLoginFixture) {
+			out, err := runProbeCommand(t, "") // another process rotates the entry
+			require.NoError(t, err, out.all())
+			entry := f.storedEntry(t)
+			entry.AbsoluteExpiry = time.Now().Add(-time.Minute)
+			require.NoError(t, storeSessionRecord(key, entry))
+		},
+	}
+	for name, arrange := range foreign {
+		t.Run(name, func(t *testing.T) {
+			f := newWebLoginFixture(t, nil)
+			client := f.reuseClient(t)
+			held := client.sessionCookie()
+			arrange(t, f)
+			raw := f.storedRaw()
+			require.NotEmpty(t, raw)
+			ran := f.onNextCommand(func(*webLoginServer) {
+				assert.True(t, raw == f.storedRaw(), "the entry is still there, byte-identical, when the request arrives")
+			})
+
+			sendsHeld(t, f, client, held)
+			requireRan(t, ran)
+			assert.NotEmpty(t, f.storedRaw(), "the entry is not deleted")
+		})
+	}
+}
+
+// The read before the request never writes or deletes the entry, also when the client
+// adopts the newer value it finds there.
+func TestAuthenticatorSession_ReadBeforeRequestNeverWrites(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	client := f.reuseClient(t)
+	held := client.sessionCookie()
+	out, err := runProbeCommand(t, "") // another process rotates the entry
+	require.NoError(t, err, out.all())
+	newer := f.storedEntry(t).Token
+	require.False(t, held == newer, "the entry holds a newer value")
+
+	// From here on the hook records the first write under the key.
+	key := authenticatorSessionKey(f.name)
+	hook := &storeHook{testSessionStore: f.sessions, key: key, armed: true, after: func() {}}
+	overrideSessionStore(t, hook)
+	raw := f.storedRaw()
+	require.NotEmpty(t, raw)
+	ran := f.onNextCommand(func(*webLoginServer) { // under the server lock: no fixture helper that locks it
+		hook.mu.Lock()
+		wrote := hook.wrote
+		hook.mu.Unlock()
+		assert.True(t, wrote == "", "no write between the start of the request and its arrival")
+		assert.True(t, raw == f.storedRaw(), "the entry is still there, byte-identical, when the request arrives")
+	})
+	require.NoError(t, probeRequest(io.Discard, client))
+	requireRan(t, ran)
+	assert.True(t, newer == f.lastCommandCookie(t), "the client adopted the newer value")
+	hook.mu.Lock()
+	wrote := hook.wrote
+	hook.mu.Unlock()
+	assert.True(t, wrote != "", "the hook sees writes: the write-back after the answer was recorded")
+}
+
+// A newer session that replaced the entry is adopted before the request: the POST
+// carries session 2's cookie and CSRF token, one request, no 401, no login.
+func TestAuthenticatorSession_AdoptsReplacedSessionBeforeRequest(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	stale := f.reuseClient(t)
+	first := f.storedEntry(t)
+	f.cfgLogin(t) // another process logs in again: session 2 replaces session 1
+	second := f.storedEntry(t)
+	require.False(t, first.CSRFToken == second.CSRFToken, "the entry holds another session")
+
+	require.NoError(t, probeRequest(io.Discard, stale), "the POST carries session 2's CSRF token")
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.Equal(t, 1, len(cookies), "exactly one request")
+	assert.True(t, second.Token == cookies[0], "the request carried session 2's stored value")
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath))
+	assert.Equal(t, 2, f.count(webLoginFinishPath), "the two cfg logins, none by the stale client")
+}
+
+// A client that holds a session of its own that could not be stored keeps sending
+// it: the session another process stores in the entry is not taken over, stays live
+// and its entry unchanged.
+func TestAuthenticatorSession_NotStoredSessionIsNotSwapped(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	client := f.reuseClient(t)
+	f.revoke(f.storedEntry(t).Token)
+	warn := captureWarnings(t)
+
+	overrideSessionStore(t, failingWriteStore{f.sessions}) // the re-login cannot be stored
+	require.NoError(t, probeRequest(io.Discard, client))
+	warn.mu.Lock()
+	notice := warn.w.(*bytes.Buffer).String()
+	warn.mu.Unlock()
+	require.Contains(t, notice, "could not store the session")
+	own := client.webCSRF()
+
+	overrideSessionStore(t, f.sessions)
+	other := f.directSession(t)
+	require.NoError(t, storeSessionRecord(authenticatorSessionKey(f.name), other))
+	stored := f.storedRaw()
+
+	require.NoError(t, probeRequest(io.Discard, client))
+	carried := f.lastCommandCookie(t)
+	assert.True(t, own == f.csrfOfCookie(carried), "the request carried the client's own session")
+	assert.False(t, other.CSRFToken == f.csrfOfCookie(carried), "not the other process's session")
+	assert.True(t, f.isLive(other.Token), "the other session stays live")
+	assert.True(t, stored == f.storedRaw(), "its entry is unchanged")
+}
+
+// The late answer of a request sent under session 1 cannot put session 1's rotated
+// cookie into the jar after the client adopted session 2 from the entry: the client
+// would then hold session 1's cookie beside session 2's CSRF token, and its next POST
+// would be refused.
+//
+// Request A (session 1) is held at the server while the entry gets session 2 and a
+// second request B on the same client starts and reads the entry. A is answered
+// (rotating session 1) after a fixed hold; then a third request is sent.
+func TestAuthenticatorSession_LateAnswerOfReplacedSessionCannotMixSessions(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	client := f.reuseClient(t)
+	other := f.directSession(t) // session 2: a real login, not stored yet; session 1 stays live
+	key := authenticatorSessionKey(f.name)
+
+	errB := make(chan error, 1)
+	f.configure(func(s *webLoginServer) {
+		s.beforeCommand = func(*webLoginServer) { // request A arrived, carrying session 1
+			assert.NoError(t, storeSessionRecord(key, other))
+			go func() { errB <- probeRequest(io.Discard, client) }()
+		}
+		s.holdCommand = func() { // A waits outside the server lock: B can be served meanwhile
+			// The pause only serves to make the test fail for a client without the
+			// session gate, whose request B is then answered before A: with the gate, B
+			// waits in the client until A's answer is in, so the outcome does not depend
+			// on timing.
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+
+	require.NoError(t, probeRequest(io.Discard, client), "request A")
+	require.NoError(t, receiveWithin(t, errB, "request B"), "request B")
+	require.NoError(t, probeRequest(io.Discard, client), "the third request: a POST with the held cookie and CSRF token")
+
+	assert.Zero(t, f.unauthorizedCount(webLoginCommandPath), "no 401")
+	assert.Equal(t, 3, f.count(webLoginCommandPath), "each request answered once, so none was refused with a 403 either")
+	cookies := f.cookiesOf(&f.commandCookie)
+	require.Equal(t, 3, len(cookies))
+	assert.True(t, other.CSRFToken == f.csrfOfCookie(cookies[1]), "request B belongs to session 2")
+	assert.True(t, other.CSRFToken == f.csrfOfCookie(cookies[2]), "the third request belongs to session 2")
+	entry := f.storedEntry(t)
+	assert.True(t, other.CSRFToken == entry.CSRFToken, "the entry holds session 2")
+	assert.True(t, entry.CSRFToken == f.csrfOfCookie(entry.Token), "the entry's cookie belongs to its CSRF token's session")
+}
+
+// BeforeWebSessionRequest runs exactly once before every request the client sends: the
+// first send, the re-send after a recovery step, a step-up replay (and the presence
+// begin and finish requests in between). The logout runs it not at all.
+func TestAPIClient_BeforeWebSessionRequestRunsBeforeEverySend(t *testing.T) {
+	pc := newPresenceController(t)
+	pc.f.cfgLogin(t)
+	s, err := openAuthenticatorSession(context.Background(), pc.f.name, "", false, "")
+	require.NoError(t, err)
+	// arrivals is every request the controller has received: those the web-login
+	// server counts, and the presence begin, finish and guarded requests the presence
+	// controller serves itself (each counted before it is answered; in this test every
+	// one of them is answered on its success path).
+	arrivals := func() int {
+		requests, _, _ := pc.f.stats()
+		begins, finishes, _, guarded, _ := pc.snapshot()
+		return requests + len(begins) + finishes + len(guarded)
+	}
+	base := arrivals()
+	// marks has, for each run of the hook, the number of requests the controller had
+	// received by then. The client sends one request at a time, so marks 0, 1, ..., n-1
+	// with n requests received in all is exactly one run before each request.
+	var marks []int
+	steps := 0
+	cfg := s.seededConfig(pc.f.storedEntry(t))
+	cfg.BeforeWebSessionRequest = func() { marks = append(marks, arrivals()-base) }
+	cfg.WebSessionRecovery = []func(string) bool{func(string) bool { steps++; return true }}
+	client, err := NewAPIClient(cfg)
+	require.NoError(t, err)
+	auth, err := s.authenticator()
+	require.NoError(t, err)
+	client.onStepUpRequired = authenticatorStepUpHandler(client, auth)
+
+	require.NoError(t, probeRequest(io.Discard, client), "first send")
+	assert.Equal(t, []int{0}, marks)
+	assert.Equal(t, 1, arrivals()-base)
+
+	pc.f.configure(refuseCommands(codeEnvelope("SESSION_EXPIRED", "Session has expired"), 1))
+	require.NoError(t, probeRequest(io.Discard, client), "refused, recovery step, re-send")
+	assert.Equal(t, 1, steps)
+	assert.Equal(t, []int{0, 1, 2}, marks)
+	assert.Equal(t, 3, arrivals()-base)
+
+	resp, err := guardedRequest(client, guardedPresencePath, `{"reason":"approve"}`)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_, _, ok, guarded, _ := pc.snapshot()
+	assert.Equal(t, 1, ok)
+	assert.Equal(t, 2, len(guarded), "the challenged request and its replay")
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6}, marks, "guarded request, presence begin, presence finish, replay")
+	assert.Equal(t, 7, arrivals()-base)
+
+	require.NoError(t, client.webLogout())
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6}, marks, "the logout is sent without the hook")
+	assert.Equal(t, 8, arrivals()-base, "the logout reached the controller")
+	assert.Equal(t, 1, pc.f.count(webLogoutPath))
 }

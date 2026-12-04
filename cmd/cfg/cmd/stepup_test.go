@@ -757,7 +757,8 @@ func TestStepUp_TenantCrossing_WithoutBreakGlassEndpoint(t *testing.T) {
 // --- Software authenticator: presence challenges answered by direct begin/finish (Issue #6146) ---
 
 const (
-	guardedPresencePath       = "/api/v1/modules/approvals/test-address/approve"
+	guardedPresencePrefix     = "/api/v1/modules/" // every path under it is a presence-guarded route
+	guardedPresencePath       = guardedPresencePrefix + "approvals/test-address/approve"
 	guardedPresencePermission = "module:approve"
 	guardedPresenceChallenge  = `CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="module:approve"`
 )
@@ -823,7 +824,7 @@ func newPresenceController(t *testing.T) *presenceController {
 			pc.begin(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/webauthn/presence/finish":
 			pc.finish(w, r)
-		case strings.HasPrefix(r.URL.Path, "/api/v1/modules/"):
+		case strings.HasPrefix(r.URL.Path, guardedPresencePrefix):
 			pc.guard(w, r)
 		default:
 			inner.ServeHTTP(w, r)
@@ -833,10 +834,14 @@ func newPresenceController(t *testing.T) *presenceController {
 }
 
 // session authenticates r as the logged-in web session with its CSRF token, as the
-// controller's session middleware does for an unsafe request.
+// controller's session middleware does for an unsafe request. A request to a guarded
+// route first runs the server's one-shot command hooks (webLoginServer.beforeCommand).
 func (pc *presenceController) session(w http.ResponseWriter, r *http.Request) (string, bool) {
 	pc.f.mu.Lock()
 	defer pc.f.mu.Unlock()
+	if strings.HasPrefix(r.URL.Path, guardedPresencePrefix) {
+		pc.f.runCommandHooks()
+	}
 	session, ok := pc.f.session(r)
 	if !ok {
 		pc.f.sessionUnauthorized(w, r)

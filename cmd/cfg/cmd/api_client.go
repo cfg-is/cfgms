@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -84,10 +85,28 @@ type APIClient struct {
 	onUnauthorized   func() (*APIClient, error)
 	onStepUpRequired func(wwwAuthenticate, method, path string, bodyBytes []byte) (presenceToken string, err error)
 
-	onSessionCookieRotated func(newValue string) error
-	webSessionRecovery     []func(code string) bool
-	recoveryMu             sync.Mutex // serialises web-session recovery steps
-	failedCookie           string     // cookie of the request a running recovery step is for; guarded by recoveryMu
+	onSessionCookieRotated  func(newValue string) error
+	beforeWebSessionRequest func()
+	webSessionRecovery      []func(code string) bool
+	// recoveryMu serialises every step that may replace the session the client holds:
+	// the read before a request and the recovery steps after a 401.
+	recoveryMu   sync.Mutex
+	failedCookie string // cookie of the request a running recovery step is for; guarded by recoveryMu
+
+	// sessionGate is held shared by a request from the moment its credentials are read
+	// until its response has reached the cookie jar, and exclusively by adoptWebSession
+	// when it replaces the session by another one. The late answer of a request sent
+	// under the replaced session can then never put that session's rotated cookie
+	// beside the new session's CSRF token.
+	sessionGate sync.RWMutex
+
+	heldMu sync.Mutex
+	// heldCookies is every session cookie value the jar has held, as its SHA-256 digest
+	// (a rotated-away value stays out of memory): seeded or adopted (adoptWebSession) or
+	// received in a response (send). A request can carry no other value, so this is
+	// every value the client has sent or received. One digest is added per rotation for
+	// the life of the client. Guarded by heldMu.
+	heldCookies map[[sha256.Size]byte]struct{}
 }
 
 // BaseURL returns the controller URL this client is configured against, so a
@@ -129,6 +148,13 @@ type APIClientConfig struct {
 	// to a new, non-clearing value. Its error never fails the request (best-effort
 	// write-back). WebSession only.
 	OnSessionCookieRotated func(newValue string) error
+
+	// BeforeWebSessionRequest is called before each request is built: the first send,
+	// a re-send after recovery and a step-up replay alike. The holder of a session that
+	// other cfg processes share uses it to take over a newer session from the store
+	// before the request carries an older one. It runs under the lock of the recovery
+	// steps, so it must not send a request through this client. WebSession only.
+	BeforeWebSessionRequest func()
 
 	// WebSessionRecovery is the ordered list of steps run in web-session mode on a 401
 	// (no CFGMS-StepUp) whose API error code says the session is not valid
@@ -226,15 +252,16 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 	}
 
 	client := &APIClient{
-		baseURL:                cfg.BaseURL,
-		bearerToken:            cfg.BearerToken,
-		webSession:             cfg.WebSession,
-		onTokenRenewed:         cfg.OnTokenRenewed,
-		onUnauthorized:         cfg.OnUnauthorized,
-		onStepUpRequired:       cfg.OnStepUpRequired,
-		onSessionCookieRotated: cfg.OnSessionCookieRotated,
-		webSessionRecovery:     cfg.WebSessionRecovery,
-		httpClient:             httpClient,
+		baseURL:                 cfg.BaseURL,
+		bearerToken:             cfg.BearerToken,
+		webSession:              cfg.WebSession,
+		onTokenRenewed:          cfg.OnTokenRenewed,
+		onUnauthorized:          cfg.OnUnauthorized,
+		onStepUpRequired:        cfg.OnStepUpRequired,
+		onSessionCookieRotated:  cfg.OnSessionCookieRotated,
+		beforeWebSessionRequest: cfg.BeforeWebSessionRequest,
+		webSessionRecovery:      cfg.WebSessionRecovery,
+		httpClient:              httpClient,
 	}
 	if cfg.WebSessionCookie != "" {
 		client.adoptWebSession(cfg.WebSessionCookie, cfg.WebCSRFToken)
@@ -317,7 +344,8 @@ func validateWebSessionConfig(cfg *APIClientConfig) error {
 // one session seed without the other.
 func validateWebSessionFields(cfg *APIClientConfig) error {
 	used := cfg.WebSessionCookie != "" || cfg.WebCSRFToken != "" ||
-		cfg.OnSessionCookieRotated != nil || len(cfg.WebSessionRecovery) > 0
+		cfg.OnSessionCookieRotated != nil || cfg.BeforeWebSessionRequest != nil ||
+		len(cfg.WebSessionRecovery) > 0
 	if used && !cfg.WebSession {
 		return fmt.Errorf("web-session settings require a web session")
 	}
@@ -688,16 +716,24 @@ func (c *APIClient) execRequest(ctx context.Context, method, path string, bodyBy
 	return resp, nil
 }
 
-// send builds and sends r once, writes back a renewed bearer token or a rotated
-// session cookie, and returns the response with the session cookie value the request
-// was sent with ("" when the client holds none).
+// send runs the read before the request (BeforeWebSessionRequest), then builds and
+// sends r once, writes back a renewed bearer token or a rotated session cookie, and
+// returns the response with the session cookie value the request was sent with (""
+// when the client holds none).
 func (c *APIClient) send(ctx context.Context, r apiRequest, presenceToken string) (*http.Response, string, error) {
-	req, err := c.buildRequest(ctx, r, presenceToken)
-	if err != nil {
-		return nil, "", err
+	if c.beforeWebSessionRequest != nil {
+		c.recoveryMu.Lock()
+		c.beforeWebSessionRequest()
+		c.recoveryMu.Unlock()
 	}
-	sentCookie, sentCSRF := c.sessionCookie(), c.webCSRF()
-	resp, err := c.httpClient.Do(req) // #nosec G704 — see buildRequest
+	return c.sendHeld(ctx, r, presenceToken)
+}
+
+// sendHeld is send without the read before the request: r carries the session the
+// client holds now and no other. The logout uses it, so that it ends exactly the
+// session it was given.
+func (c *APIClient) sendHeld(ctx context.Context, r apiRequest, presenceToken string) (*http.Response, string, error) {
+	resp, sentCookie, sentCSRF, err := c.exchange(ctx, r, presenceToken)
 	if err != nil {
 		return nil, "", err
 	}
@@ -708,6 +744,20 @@ func (c *APIClient) send(ctx context.Context, r apiRequest, presenceToken string
 	}
 	c.noteSessionCookieRotation(resp, sentCookie, sentCSRF)
 	return resp, sentCookie, nil
+}
+
+// exchange builds r and sends it once under the shared session gate, and returns the
+// response with the session cookie value and CSRF token the request was sent with.
+func (c *APIClient) exchange(ctx context.Context, r apiRequest, presenceToken string) (resp *http.Response, sentCookie, sentCSRF string, err error) {
+	c.sessionGate.RLock()
+	defer c.sessionGate.RUnlock()
+	req, err := c.buildRequest(ctx, r, presenceToken)
+	if err != nil {
+		return nil, "", "", err
+	}
+	sentCookie, sentCSRF = c.sessionCookie(), c.webCSRF()
+	resp, err = c.httpClient.Do(req) // #nosec G704 — see buildRequest
+	return resp, sentCookie, sentCSRF, err
 }
 
 // buildRequest builds the HTTP request for r with the client's credential headers.
@@ -868,19 +918,44 @@ func (c *APIClient) resendAfterRecovery(ctx context.Context, r apiRequest) (resp
 	return resp, sentCookie, false, nil
 }
 
-// noteSessionCookieRotation calls the rotation callback when resp sets the session
-// cookie to a new value. A clearing cookie (empty value or negative MaxAge, as on
-// logout and some 401s) and an unchanged value never trigger it, nor does a response
-// to a request sent before the client adopted another session (other CSRF token).
+// noteSessionCookieRotation records a new session cookie value that resp sets as held
+// and calls the rotation callback for it. A clearing cookie (empty value or negative
+// MaxAge, as on logout and some 401s) and an unchanged value are no rotation. The
+// callback is not called for a response to a request sent before the client adopted
+// another session (other CSRF token).
 func (c *APIClient) noteSessionCookieRotation(resp *http.Response, sentCookie, sentCSRF string) {
-	if !c.webSession || c.onSessionCookieRotated == nil || c.webCSRF() != sentCSRF {
+	if !c.webSession {
 		return
 	}
+	notify := c.onSessionCookieRotated != nil && c.webCSRF() == sentCSRF
 	for _, ck := range resp.Cookies() {
-		if ck.Name == webSessionCookieName && ck.Value != "" && ck.MaxAge >= 0 && ck.Value != sentCookie {
+		if ck.Name != webSessionCookieName || ck.Value == "" || ck.MaxAge < 0 || ck.Value == sentCookie {
+			continue
+		}
+		c.noteHeldSessionCookie(ck.Value)
+		if notify {
 			_ = c.onSessionCookieRotated(ck.Value) // best-effort; never fail the request
 		}
 	}
+}
+
+// noteHeldSessionCookie records value as a session cookie value the jar has held.
+func (c *APIClient) noteHeldSessionCookie(value string) {
+	c.heldMu.Lock()
+	defer c.heldMu.Unlock()
+	if c.heldCookies == nil {
+		c.heldCookies = map[[sha256.Size]byte]struct{}{}
+	}
+	c.heldCookies[sha256.Sum256([]byte(value))] = struct{}{}
+}
+
+// heldSessionCookie reports whether the jar has held value as its session cookie at
+// any time in the client's life.
+func (c *APIClient) heldSessionCookie(value string) bool {
+	c.heldMu.Lock()
+	defer c.heldMu.Unlock()
+	_, held := c.heldCookies[sha256.Sum256([]byte(value))]
+	return held
 }
 
 // setCredentialHeaders attaches the credential the client holds: the bearer token,

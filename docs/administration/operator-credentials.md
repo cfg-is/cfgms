@@ -1441,9 +1441,13 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
 - **Cookie rotation.** The controller rotates the session cookie as the session is
   used. `cfg` writes the new value back to the keychain entry after each response
   that rotates it. When several `cfg` processes use one authenticator they share the
-  entry; a process whose cookie value was rotated away by another process first
-  re-reads the entry and uses the newer value, and logs in again only if that does
-  not help.
+  entry. Before each request `cfg` reads the entry and, when another `cfg` process
+  wrote a value there that this process has not held yet, sends that value, so
+  parallel processes of one authenticator do not send a value another process
+  already rotated away. When the entry changes while a request is on its way and the
+  controller answers with a `401` that says the session is not valid, `cfg` reads
+  the entry once more and repeats the request with the value it now holds; it logs
+  in again only if that does not help.
 - **Automatic login again.** When the stored session is missing or past its absolute
   expiry, `cfg` logs in with the same authenticator and stores the new session. A
   stored session that the controller refuses is replaced only when the `401` says
