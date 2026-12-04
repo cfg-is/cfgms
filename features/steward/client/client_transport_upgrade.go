@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -47,6 +49,20 @@ var ErrDowngradeDenied = errors.New("downgrade denied: target version is not new
 // self-fetch tenant fallback can distinguish 404 (try next tenant) from other
 // failures. (Issue #2833)
 var errUpgradeHTTPStatus = errors.New("unexpected http status")
+
+type upgradeHTTPStatusError struct{ code int }
+
+func (e *upgradeHTTPStatusError) Error() string {
+	return fmt.Sprintf("%s: %d", errUpgradeHTTPStatus.Error(), e.code)
+}
+
+func (e *upgradeHTTPStatusError) Unwrap() error { return errUpgradeHTTPStatus }
+
+const (
+	pushDownloadMaxAttempts      = 5
+	pushDownloadDefaultRetryWait = time.Second
+	pushDownloadMaxRetryWait     = 10 * time.Second
+)
 
 // errSelfFetchNotConfigured is returned by the self-fetch path when no controller
 // HTTPS base URL is configured, so the steward degrades safe to awaiting a push
@@ -187,7 +203,7 @@ func (c *TransportClient) handlePushStewardBinary(ctx context.Context, cmd *cpTy
 	seq := upgradeSeq.Add(1)
 	tmpPath := filepath.Join(upgradesDir, fmt.Sprintf("upgrade-%d.bin", seq))
 
-	recomputedSHA256, sizeBytes, _, dlErr := c.downloadBinaryForUpgrade(ctx, params.DownloadURL, tmpPath)
+	recomputedSHA256, sizeBytes, _, dlErr := c.downloadBinaryForPushUpgrade(ctx, params.DownloadURL, tmpPath)
 	if dlErr != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("push_steward_binary: download failed: %w", dlErr)
@@ -619,7 +635,7 @@ func (c *TransportClient) downloadBinaryForUpgrade(ctx context.Context, rawURL, 
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, resp.Header, fmt.Errorf("%w: %d", errUpgradeHTTPStatus, resp.StatusCode)
+		return "", 0, resp.Header, &upgradeHTTPStatusError{code: resp.StatusCode}
 	}
 
 	// Step 3: size cap via Content-Length header.
@@ -627,10 +643,17 @@ func (c *TransportClient) downloadBinaryForUpgrade(ctx context.Context, rawURL, 
 		return "", 0, resp.Header, fmt.Errorf("Content-Length %d exceeds MaxBinarySizeBytes %d", cl, MaxBinarySizeBytes)
 	}
 
+	hexSHA256, sizeBytes, err = writeUpgradeBinary(resp.Body, dstPath)
+	return hexSHA256, sizeBytes, resp.Header, err
+}
+
+// writeUpgradeBinary streams body to dstPath with mode 0600, aborting once it
+// exceeds MaxBinarySizeBytes, and returns the hex SHA-256 and byte count.
+func writeUpgradeBinary(body io.Reader, dstPath string) (hexSHA256 string, written int64, err error) {
 	// Create temp file with 0600 — only the steward process may read it.
 	f, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //#nosec G304 -- dstPath is built from certStoreDir + seq
 	if err != nil {
-		return "", 0, resp.Header, fmt.Errorf("create temp file: %w", err)
+		return "", 0, fmt.Errorf("create temp file: %w", err)
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
@@ -639,18 +662,62 @@ func (c *TransportClient) downloadBinaryForUpgrade(ctx context.Context, rawURL, 
 	}()
 
 	hasher := sha256.New()
-	limited := &io.LimitedReader{R: resp.Body, N: MaxBinarySizeBytes + 1}
+	limited := &io.LimitedReader{R: body, N: MaxBinarySizeBytes + 1}
 	tee := io.TeeReader(limited, hasher)
 
-	written, err := io.Copy(f, tee)
+	written, err = io.Copy(f, tee)
 	if err != nil {
-		return "", 0, resp.Header, fmt.Errorf("write temp file: %w", err)
+		return "", 0, fmt.Errorf("write temp file: %w", err)
 	}
 	if limited.N == 0 {
-		return "", 0, resp.Header, fmt.Errorf("body exceeds MaxBinarySizeBytes %d; download aborted", MaxBinarySizeBytes)
+		return "", 0, fmt.Errorf("body exceeds MaxBinarySizeBytes %d; download aborted", MaxBinarySizeBytes)
 	}
 
-	return hex.EncodeToString(hasher.Sum(nil)), written, resp.Header, nil
+	return hex.EncodeToString(hasher.Sum(nil)), written, nil
+}
+
+// downloadBinaryForPushUpgrade calls downloadBinaryForUpgrade, retrying up to
+// pushDownloadMaxAttempts in total while the controller answers 429.
+func (c *TransportClient) downloadBinaryForPushUpgrade(ctx context.Context, rawURL, dstPath string) (hexSHA256 string, sizeBytes int64, respHeaders http.Header, err error) {
+	for attempt := 1; ; attempt++ {
+		hexSHA256, sizeBytes, respHeaders, err = c.downloadBinaryForUpgrade(ctx, rawURL, dstPath)
+		var statusErr *upgradeHTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.code != http.StatusTooManyRequests || attempt >= pushDownloadMaxAttempts {
+			return hexSHA256, sizeBytes, respHeaders, err
+		}
+
+		wait := c.pushDownloadRetryWait(respHeaders)
+		c.logger.Info("push_steward_binary: download answered 429, retrying",
+			"attempt", attempt, "max_attempts", pushDownloadMaxAttempts, "wait", wait.String())
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", 0, nil, fmt.Errorf("waiting to retry download after %v: %w", err, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// pushDownloadRetryWait returns the Retry-After seconds in h, defaulting to 1 s
+// when absent or invalid and capped at 10 s, plus up to 1 s of jitter.
+func (c *TransportClient) pushDownloadRetryWait(h http.Header) time.Duration {
+	base := pushDownloadDefaultRetryWait
+	if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && secs >= 0 {
+		base = pushDownloadMaxRetryWait
+		if secs < int(pushDownloadMaxRetryWait/time.Second) {
+			base = time.Duration(secs) * time.Second
+		}
+	}
+
+	c.mu.RLock()
+	jitterFn := c.pushDownloadJitter
+	c.mu.RUnlock()
+	if jitterFn != nil {
+		return base + jitterFn()
+	}
+	return base + time.Duration(rand.Int63n(int64(time.Second))) //#nosec G404 -- retry jitter spreads load and is not a security value
 }
 
 // buildHTTPClientForUpgrade creates an *http.Client that authenticates using the
@@ -697,7 +764,10 @@ func (c *TransportClient) buildHTTPClientForUpgrade() (*http.Client, error) {
 	default:
 		// No mTLS material — connect without client cert.  The server may reject
 		// the request; we surface that as an HTTP error rather than failing here.
-		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13} //#nosec G402
+		tlsCfg, err = cert.CreateClientTLSConfig(nil, nil, nil, "", tls.VersionTLS13)
+		if err != nil {
+			return nil, fmt.Errorf("build TLS config without client cert: %w", err)
+		}
 	}
 
 	return &http.Client{

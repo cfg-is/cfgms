@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,4 +274,27 @@ func TestSelfFetch_NotConfigured(t *testing.T) {
 	// controllerHTTPSBaseURL deliberately left empty.
 	err := c.selfFetchDesiredVersion(context.Background(), "v99.0.0")
 	require.ErrorIs(t, err, errSelfFetchNotConfigured)
+}
+
+func TestSelfFetch_No429Retry(t *testing.T) {
+	ts, _ := testPublisher(t, "cfgms")
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c, swapped := selfFetchClient(t, srv, ts)
+	c.mu.Lock()
+	c.tenantID = "default"
+	c.pushDownloadJitter = func() time.Duration { return 0 }
+	c.mu.Unlock()
+
+	err := c.selfFetchDesiredVersion(context.Background(), "v99.0.0")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errUpgradeHTTPStatus), "error must wrap errUpgradeHTTPStatus: %v", err)
+	assert.Equal(t, int32(1), hits.Load(), "self-fetch must not retry a 429")
+	assert.False(t, *swapped, "nothing may be swapped")
 }

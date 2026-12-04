@@ -18,8 +18,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1379,4 +1381,273 @@ func TestUpgradeCommandRegistered(t *testing.T) {
 	assert.Equal(t, cpTypes.EventType("steward.upgrade.swapped"), cpTypes.EventStewardUpgradeSwapped)
 	assert.Equal(t, cpTypes.EventType("steward.upgrade.committed"), cpTypes.EventStewardUpgradeCommitted)
 	assert.Equal(t, cpTypes.EventType("steward.upgrade.rolled_back"), cpTypes.EventStewardUpgradeRolledBack)
+}
+
+// newRetryTestServer returns an HTTPS test server that answers each request with
+// the status and Retry-After value chosen by respond, serving content on 200.
+func newRetryTestServer(t *testing.T, content []byte, hits *atomic.Int32, respond func(n int32) (int, string)) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		status, retryAfter := respond(hits.Add(1))
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// retryTestClient wires a client that downloads from srv with zero retry jitter.
+func retryTestClient(t *testing.T, srv *httptest.Server) *TransportClient {
+	t.Helper()
+	c := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
+	c.mu.Lock()
+	c.upgradeHTTPClient = srv.Client()
+	c.pushDownloadJitter = func() time.Duration { return 0 }
+	c.mu.Unlock()
+	return c
+}
+
+func TestHandlePushStewardBinary_RetriesOn429ThenSucceeds(t *testing.T) {
+	content := []byte("a valid steward binary served after one 429")
+	sha256Hex := computeSHA256(content)
+
+	const upgradeVer = "v99.1.1"
+
+	ts, sign := testPublisher(t, "cfgms")
+	sig := sign(sha256Hex, upgradeVer)
+
+	var hits atomic.Int32
+	srv := newRetryTestServer(t, content, &hits, func(n int32) (int, string) {
+		if n == 1 {
+			return http.StatusTooManyRequests, "0"
+		}
+		return http.StatusOK, ""
+	})
+
+	certStoreDir := t.TempDir()
+	fakeLauncher := filepath.Join(certStoreDir, "fake-launcher")
+	require.NoError(t, os.WriteFile(fakeLauncher, []byte("#!/bin/sh\necho ok"), 0o755))
+
+	var (
+		launcherCalled bool
+		capturedVer    string
+		capturedBin    string
+	)
+	swapFn := func(_ context.Context, _, ver, bin string) error {
+		launcherCalled = true
+		capturedVer = ver
+		capturedBin = bin
+		return nil
+	}
+
+	queue, err := NewOfflineQueue(OfflineQueueConfig{})
+	require.NoError(t, err)
+
+	c := minimalClientForUpgradeTest(t, certStoreDir, "127.0.0.1", ts, swapFn)
+	c.mu.Lock()
+	c.transportAddress = "127.0.0.1:4433"
+	c.upgradeAllowDowngrade = true
+	c.upgradeHTTPClient = srv.Client()
+	c.launcherPathOverride = fakeLauncher
+	c.offlineQueue = queue
+	c.pushDownloadJitter = func() time.Duration { return 0 }
+	c.mu.Unlock()
+
+	cmd := upgradeTestCmd("cmd-retry-429", upgradeVer, srv.URL+"/", sha256Hex, sig)
+	require.NoError(t, c.handlePushStewardBinary(context.Background(), cmd),
+		"a single 429 must be retried and the upgrade must complete")
+
+	require.True(t, launcherCalled, "launcher swap must have been invoked")
+	assert.Equal(t, upgradeVer, capturedVer, "launcher must receive the target version")
+	assert.NotEmpty(t, capturedBin, "launcher must receive a binary path")
+
+	require.Equal(t, 2, queue.Len(), "downloaded + swapped events must be queued")
+	var gotTypes []cpTypes.EventType
+	queue.Drain(func(e *cpTypes.Event) error {
+		gotTypes = append(gotTypes, e.Type)
+		return nil
+	})
+	assert.Contains(t, gotTypes, cpTypes.EventStewardUpgradeDownloaded)
+	assert.Contains(t, gotTypes, cpTypes.EventStewardUpgradeSwapped)
+
+	assert.Equal(t, int32(2), hits.Load(), "exactly one retry after the 429")
+}
+
+func TestDownloadBinaryForPushUpgrade_GivesUpAfterFiveAttempts(t *testing.T) {
+	var hits atomic.Int32
+	srv := newRetryTestServer(t, nil, &hits, func(int32) (int, string) {
+		return http.StatusTooManyRequests, "0"
+	})
+	c := retryTestClient(t, srv)
+	var waits atomic.Int32
+	c.mu.Lock()
+	c.pushDownloadJitter = func() time.Duration {
+		waits.Add(1)
+		return 0
+	}
+	c.mu.Unlock()
+	dst := filepath.Join(t.TempDir(), "upgrade.bin")
+
+	_, _, _, err := c.downloadBinaryForPushUpgrade(context.Background(), srv.URL+"/", dst)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errUpgradeHTTPStatus), "error must wrap errUpgradeHTTPStatus: %v", err)
+	assert.Contains(t, err.Error(), "429")
+	assert.Equal(t, int32(5), hits.Load(), "exactly pushDownloadMaxAttempts requests")
+	assert.Equal(t, int32(4), waits.Load(), "no wait may follow the last attempt")
+
+	_, statErr := os.Stat(dst)
+	assert.True(t, os.IsNotExist(statErr), "no file may exist at the destination, stat err: %v", statErr)
+}
+
+func TestDownloadBinaryForPushUpgrade_NoRetryOn500(t *testing.T) {
+	var hits atomic.Int32
+	srv := newRetryTestServer(t, nil, &hits, func(int32) (int, string) {
+		return http.StatusInternalServerError, "0"
+	})
+	c := retryTestClient(t, srv)
+	dst := filepath.Join(t.TempDir(), "upgrade.bin")
+
+	_, _, _, err := c.downloadBinaryForPushUpgrade(context.Background(), srv.URL+"/", dst)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errUpgradeHTTPStatus), "error must wrap errUpgradeHTTPStatus: %v", err)
+	assert.Equal(t, int32(1), hits.Load(), "a 500 must not be retried")
+}
+
+func TestDownloadBinaryForPushUpgrade_ContextCancelDuringWait(t *testing.T) {
+	var hits atomic.Int32
+	srv := newRetryTestServer(t, nil, &hits, func(int32) (int, string) {
+		return http.StatusTooManyRequests, "10"
+	})
+	c := retryTestClient(t, srv)
+	waiting := make(chan struct{})
+	var waitingOnce sync.Once
+	c.mu.Lock()
+	c.pushDownloadJitter = func() time.Duration {
+		waitingOnce.Do(func() { close(waiting) })
+		return 0
+	}
+	c.mu.Unlock()
+	dst := filepath.Join(t.TempDir(), "upgrade.bin")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		select {
+		case <-waiting:
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		case <-finished:
+		}
+	}()
+
+	start := time.Now()
+	_, _, _, err := c.downloadBinaryForPushUpgrade(ctx, srv.URL+"/", dst)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled), "error must wrap context.Canceled: %v", err)
+	assert.Contains(t, err.Error(), "waiting to retry download after unexpected http status: 429",
+		"the cancellation must be seen in the retry wait and name the refusal")
+	assert.Less(t, elapsed, 2*time.Second, "cancellation must cut the retry wait short")
+	assert.Equal(t, int32(1), hits.Load(), "no request may follow the cancellation")
+}
+
+func TestDownloadBinaryForPushUpgrade_WaitsBeforeRetry(t *testing.T) {
+	const wait = 200 * time.Millisecond
+	var hits atomic.Int32
+	var first, second atomic.Int64
+	srv := newRetryTestServer(t, []byte("binary"), &hits, func(n int32) (int, string) {
+		if n == 1 {
+			first.Store(time.Now().UnixNano())
+			return http.StatusTooManyRequests, "0"
+		}
+		second.Store(time.Now().UnixNano())
+		return http.StatusOK, ""
+	})
+	c := retryTestClient(t, srv)
+	c.mu.Lock()
+	c.pushDownloadJitter = func() time.Duration { return wait }
+	c.mu.Unlock()
+	dst := filepath.Join(t.TempDir(), "upgrade.bin")
+
+	_, size, _, err := c.downloadBinaryForPushUpgrade(context.Background(), srv.URL+"/", dst)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("binary")), size)
+	require.Equal(t, int32(2), hits.Load())
+	assert.GreaterOrEqual(t, time.Duration(second.Load()-first.Load()), wait,
+		"the retry must not be sent before the computed wait has passed")
+}
+
+func TestPushDownloadRetryWait(t *testing.T) {
+	c := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
+	c.mu.Lock()
+	c.pushDownloadJitter = func() time.Duration { return 0 }
+	c.mu.Unlock()
+
+	header := func(v string) http.Header {
+		h := http.Header{}
+		h.Set("Retry-After", v)
+		return h
+	}
+
+	cases := []struct {
+		name string
+		h    http.Header
+		want time.Duration
+	}{
+		{"zero", header("0"), 0},
+		{"three", header("3"), 3 * time.Second},
+		{"capped", header("60"), 10 * time.Second},
+		{"missing", http.Header{}, time.Second},
+		{"not a number", header("abc"), time.Second},
+		{"negative", header("-1"), time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, c.pushDownloadRetryWait(tc.h))
+		})
+	}
+
+	t.Run("default jitter stays under one second", func(t *testing.T) {
+		d := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
+		got := d.pushDownloadRetryWait(header("3"))
+		assert.GreaterOrEqual(t, got, 3*time.Second)
+		assert.Less(t, got, 4*time.Second)
+	})
+
+	t.Run("cap applies before jitter", func(t *testing.T) {
+		d := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
+		d.mu.Lock()
+		d.pushDownloadJitter = func() time.Duration { return 250 * time.Millisecond }
+		d.mu.Unlock()
+		assert.Equal(t, 10*time.Second+250*time.Millisecond, d.pushDownloadRetryWait(header("60")))
+	})
+}
+
+func TestBuildHTTPClientForUpgrade_WithoutClientCertMaterial(t *testing.T) {
+	c := minimalClientForUpgradeTest(t, t.TempDir(), "127.0.0.1", nil, noopSwap)
+
+	httpClient, err := c.buildHTTPClientForUpgrade()
+	require.NoError(t, err)
+
+	transport, ok := httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "transport must be an *http.Transport")
+	cfg := transport.TLSClientConfig
+	require.NotNil(t, cfg)
+	assert.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion)
+	assert.Empty(t, cfg.Certificates, "no client certificate without mTLS material")
+	assert.Nil(t, cfg.GetClientCertificate)
+	assert.Nil(t, cfg.RootCAs, "system roots verify the server")
+	assert.False(t, cfg.InsecureSkipVerify)
+	assert.Empty(t, cfg.ServerName)
 }

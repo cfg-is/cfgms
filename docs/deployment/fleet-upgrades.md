@@ -168,6 +168,12 @@ steward-3901879957445270929           committed
 
 Exit code is 1 if any steward reaches `failed` or `rolled_back` state.
 
+The controller limits how many binary downloads one source address may run and answers a
+refused download with `429 Too Many Requests` and a `Retry-After` header. A steward that
+receives 429 for a pushed upgrade retries the download, up to 5 attempts in total, waiting
+the `Retry-After` value (capped at 10 s) plus up to 1 s of random jitter before each retry.
+Any other non-200 status fails that steward's upgrade at once.
+
 Both the steward and the privileged launcher enforce the downgrade boundary.
 The steward accepts only valid semantic versions and passes an override to the
 launcher only when `allow_downgrade` is explicitly authorized. The launcher
