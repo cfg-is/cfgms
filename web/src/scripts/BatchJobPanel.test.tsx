@@ -176,6 +176,40 @@ describe('BatchJobPanel', () => {
     expect(panel.querySelector('img')).toBeNull()
   })
 
+  it('shows the rollback job ID only on the wave that was rolled back', async () => {
+    respond(
+      makeBatchJob({
+        Steps: [
+          makeStep({ RollbackJobID: 'rb-123' }),
+          makeStep({ Index: 1, StewardIDs: ['s-3', 's-4'], RollbackJobID: '' }),
+        ],
+      }),
+    )
+    renderPanel()
+    await waitFor(() => expect(screen.getAllByTestId('batch-job-step')).toHaveLength(2))
+
+    const [first, second] = screen.getAllByTestId('batch-job-step')
+    const rollback = within(first!).getByTestId('batch-job-step-rollback')
+    expect(rollback.textContent).toBe('Rollback job: rb-123')
+    expect(within(second!).queryByTestId('batch-job-step-rollback')).toBeNull()
+  })
+
+  it('shows no rollback element when no wave has a rollback job ID', async () => {
+    respond(makeBatchJob())
+    renderPanel()
+    await waitFor(() => expect(screen.getAllByTestId('batch-job-step')).toHaveLength(2))
+    expect(screen.queryByTestId('batch-job-step-rollback')).toBeNull()
+  })
+
+  it('renders a hostile rollback job ID as text (security A9.1)', async () => {
+    const hostile = '<img src=x onerror=alert(1)>'
+    respond(makeBatchJob({ Steps: [makeStep({ RollbackJobID: hostile })] }))
+    renderPanel()
+    const rollback = await screen.findByTestId('batch-job-step-rollback')
+    expect(rollback.textContent).toBe(`Rollback job: ${hostile}`)
+    expect(screen.getByTestId('batch-job-panel').querySelector('img')).toBeNull()
+  })
+
   it('calls onClose from the Close button', async () => {
     respond(makeBatchJob())
     const onClose = vi.fn()

@@ -1860,8 +1860,8 @@ Rolling-batch jobs are the primary orchestration primitive. A batch job:
 
 1. Resolves a fleet selector to a list of steward IDs.
 2. Partitions the list into waves of `batch_size` stewards.
-3. Dispatches a `ConfigSyncBatch` command to each wave via the `RollingBatchExecutor`.
-4. Tracks per-step status in `BatchJobStore` (pending → running → completed/failed).
+3. Dispatches a `sync_config` command to each steward of a wave via the `RollingBatchExecutor`, one wave after the other.
+4. Tracks per-step status in `BatchJobStore` (pending → running → completed/failed; a completed step that is rolled back ends `rolled_back`).
 
 **REST API:**
 
@@ -1878,6 +1878,12 @@ cfg job status <job-id>
 ```
 
 The executor runs asynchronously — the HTTP response returns immediately with the job ID. Callers poll `GET /api/v1/jobs/{id}` for progress.
+
+**Rollback:** a job submitted with `previous_config_ref` has a baseline to return to. When a wave fails in such a job, the controller sends compensating `sync_config` commands, with the baseline as the `config_ref` param, to the stewards of every step that had completed. The failed wave itself is not rolled back.
+
+The controller gives each completed step one rollback job ID and saves it on the step before it sends that step's compensating commands. Each of those commands carries the ID as the `rollback_job_id` param. If the save fails, the controller logs the error and still sends the commands. A step whose stewards all acknowledge ends `rolled_back`; a step with a steward that did not acknowledge stays `completed` and the job ends `failed`. The step keeps its rollback job ID in both cases.
+
+`GET /api/v1/jobs/{id}` returns the ID as the step's `RollbackJobID` (empty for a step that was not rolled back). `cfg job status` shows it in a `ROLLBACK JOB` column, and the web batch job panel shows it on the wave.
 
 **Storage:** a batch job, its targets and its steps are stored by the configured storage provider, through the provider's `BatchJobStoreCreator`:
 

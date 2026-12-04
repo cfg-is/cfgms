@@ -368,6 +368,28 @@ describe('parseBatchJob', () => {
     expect(j!.targets).toEqual([])
   })
 
+  it('parses the rollback job ID of a step', () => {
+    const j = parseBatchJob({ ID: 'j-1', Steps: [{ Index: 0, RollbackJobID: 'rb-123' }] })
+    expect(j!.steps[0]!.rollback_job_id).toBe('rb-123')
+  })
+
+  it('defaults the rollback job ID to empty when the key is absent', () => {
+    const j = parseBatchJob({ ID: 'j-1', Steps: [{ Index: 0 }] })
+    expect(j!.steps[0]!.rollback_job_id).toBe('')
+  })
+
+  it('coerces a non-string rollback job ID to empty', () => {
+    const j = parseBatchJob({
+      ID: 'j-1',
+      Steps: [
+        { Index: 0, RollbackJobID: 7 },
+        { Index: 1, RollbackJobID: null },
+        { Index: 2, RollbackJobID: { id: 'rb-1' } },
+      ],
+    })
+    expect(j!.steps.map((s) => s.rollback_job_id)).toEqual(['', '', ''])
+  })
+
   it('coerces null step slices and times, drops non-string members and non-object steps', () => {
     const j = parseBatchJob({
       ID: 'j-1',
@@ -388,6 +410,7 @@ describe('parseBatchJob', () => {
       started_at: '',
       completed_at: '',
       failed_ids: [],
+      rollback_job_id: '',
     })
     expect(j!.steps[1]!.steward_ids).toEqual(['s-1'])
     expect(j!.steps[1]!.failed_ids).toEqual(['s-1'])

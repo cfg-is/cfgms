@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ type executorTestCP struct {
 	refuse       map[string]error // steward ID -> error SendCommand returns (e.g. the lockdown refusal)
 	// refuseRollback is like refuse but applies only to commands carrying a config_ref param.
 	refuseRollback map[string]error
+	// onSend, when set, runs for every command SendCommand receives, without p.mu held.
+	onSend func(cmd *controlplaneTypes.SignedCommand)
 }
 
 func newExecutorTestCP() *executorTestCP {
@@ -69,6 +72,12 @@ func (p *executorTestCP) GetStats(_ context.Context) (*controlplaneTypes.Control
 	return &controlplaneTypes.ControlPlaneStats{}, nil
 }
 func (p *executorTestCP) SendCommand(_ context.Context, cmd *controlplaneTypes.SignedCommand) error {
+	p.mu.Lock()
+	hook := p.onSend
+	p.mu.Unlock()
+	if hook != nil {
+		hook(cmd)
+	}
 	p.mu.Lock()
 	if err := p.refuse[cmd.Command.StewardID]; err != nil {
 		p.mu.Unlock()
@@ -1012,4 +1021,245 @@ func TestRollingBatchExecutor_RollbackStatusUnavailableTransitionsJobFailed(t *t
 	require.Len(t, rollbackSent, 1, "only the readable steward receives the rollback")
 	assert.Equal(t, "s-1", rollbackSent[0].Command.StewardID)
 	assert.Equal(t, 5, f.cp.sentCount())
+}
+
+func stepByIndex(t *testing.T, job *business.BatchJob, index int) business.BatchStep {
+	t.Helper()
+	for _, s := range job.Steps {
+		if s.Index == index {
+			return s
+		}
+	}
+	require.Failf(t, "step not found", "no step with index %d", index)
+	return business.BatchStep{}
+}
+
+func stepOfSteward(job *business.BatchJob, stewardID string) (business.BatchStep, bool) {
+	for _, s := range job.Steps {
+		for _, id := range s.StewardIDs {
+			if id == stewardID {
+				return s, true
+			}
+		}
+	}
+	return business.BatchStep{}, false
+}
+
+func rollbackParam(cmd *controlplaneTypes.SignedCommand) (string, bool) {
+	v, ok := cmd.Command.Params["rollback_job_id"]
+	if !ok {
+		return "", false
+	}
+	sv, _ := v.(string)
+	return sv, true
+}
+
+func TestRollingBatchExecutor_RollbackRecordsStepRollbackJobID(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+
+	job := newPendingJob("job-rb-id", 1)
+	job.Targets = f.ids
+	job.Config.PreviousConfigRef = "v1"
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+	d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-2" })
+	d.start(f.ctx)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+
+	got, err := f.store.GetBatchJob(f.ctx, "job-rb-id")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusRolledBack, got.Status)
+	require.Len(t, got.Steps, 3)
+
+	step0 := stepByIndex(t, got, 0)
+	step1 := stepByIndex(t, got, 1)
+	step2 := stepByIndex(t, got, 2)
+	for _, s := range []business.BatchStep{step0, step1} {
+		assert.Equal(t, business.BatchStepStatusRolledBack, s.Status)
+		assert.NotEmpty(t, s.RollbackJobID)
+		assert.NotEqual(t, got.ID, s.RollbackJobID)
+	}
+	assert.NotEqual(t, step0.RollbackJobID, step1.RollbackJobID)
+
+	rollbackCmds := f.cp.sentWithParam("config_ref", "v1")
+	require.Len(t, rollbackCmds, 2)
+	for _, cmd := range rollbackCmds {
+		step, ok := stepOfSteward(got, cmd.Command.StewardID)
+		require.True(t, ok, "no step contains steward %s", cmd.Command.StewardID)
+		param, ok := rollbackParam(cmd)
+		require.True(t, ok, "rollback command must carry rollback_job_id")
+		assert.Equal(t, step.RollbackJobID, param)
+	}
+
+	assert.Equal(t, business.BatchStepStatusFailed, step2.Status)
+	assert.Empty(t, step2.RollbackJobID)
+
+	f.cp.mu.Lock()
+	defer f.cp.mu.Unlock()
+	for _, cmd := range f.cp.sent {
+		if _, isRollback := cmd.Command.Params["config_ref"]; !isRollback {
+			_, has := cmd.Command.Params["rollback_job_id"]
+			assert.False(t, has, "forward command to %s must not carry rollback_job_id", cmd.Command.StewardID)
+		}
+	}
+}
+
+func TestRollingBatchExecutor_RollbackJobIDSavedBeforeDispatch(t *testing.T) {
+	t.Run("stored before the first command of a step", func(t *testing.T) {
+		f := newExecutorFixture(t, "s-0", "s-1", "s-2", "s-3", "s-4")
+		defer f.cleanup()
+
+		job := newPendingJob("job-rb-order", 2)
+		job.Targets = f.ids
+		job.Config.PreviousConfigRef = "v1"
+		require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+		type observation struct {
+			steward     string
+			param       string
+			stepIndex   int
+			storedID    string
+			storedState business.BatchStepStatus
+			found       bool
+			getErr      error
+		}
+		var obsMu sync.Mutex
+		var observations []observation
+		f.cp.mu.Lock()
+		f.cp.onSend = func(cmd *controlplaneTypes.SignedCommand) {
+			param, ok := rollbackParam(cmd)
+			if !ok {
+				return
+			}
+			o := observation{steward: cmd.Command.StewardID, param: param}
+			cur, err := f.store.GetBatchJob(f.ctx, job.ID)
+			o.getErr = err
+			if err == nil {
+				step, found := stepOfSteward(cur, cmd.Command.StewardID)
+				o.found = found
+				o.stepIndex = step.Index
+				o.storedID = step.RollbackJobID
+				o.storedState = step.Status
+			}
+			obsMu.Lock()
+			observations = append(observations, o)
+			obsMu.Unlock()
+		}
+		f.cp.mu.Unlock()
+
+		d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-4" })
+		d.start(f.ctx)
+		defer d.stop()
+
+		require.NoError(t, f.executor.Execute(f.ctx, job))
+
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		require.Len(t, observations, 4)
+		idByStep := map[int]string{}
+		for _, o := range observations {
+			require.NoError(t, o.getErr)
+			require.True(t, o.found)
+			assert.NotEmpty(t, o.storedID, "ID must be stored when the command to %s is sent", o.steward)
+			assert.Equal(t, o.param, o.storedID)
+			assert.Equal(t, business.BatchStepStatusCompleted, o.storedState)
+			if prev, seen := idByStep[o.stepIndex]; seen {
+				assert.Equal(t, prev, o.param, "commands of one step share the ID")
+			}
+			idByStep[o.stepIndex] = o.param
+		}
+		require.Len(t, idByStep, 2)
+		assert.NotEqual(t, idByStep[0], idByStep[1])
+	})
+
+	t.Run("kept when a steward's rollback send fails", func(t *testing.T) {
+		f := newExecutorFixture(t, "s-0", "s-1", "s-2", "s-3")
+		defer f.cleanup()
+		f.cp.refuseRollback = map[string]error{"s-0": errors.New("send refused")}
+
+		job := newPendingJob("job-rb-kept", 2)
+		job.Targets = f.ids
+		job.Config.PreviousConfigRef = "v1"
+		require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+		d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-2" || id == "s-3" })
+		d.start(f.ctx)
+		defer d.stop()
+
+		require.NoError(t, f.executor.Execute(f.ctx, job))
+
+		got, err := f.store.GetBatchJob(f.ctx, job.ID)
+		require.NoError(t, err)
+		assert.Equal(t, business.BatchJobStatusFailed, got.Status)
+		step0 := stepByIndex(t, got, 0)
+		assert.Equal(t, business.BatchStepStatusCompleted, step0.Status)
+		require.NotEmpty(t, step0.RollbackJobID)
+
+		rollbackCmds := f.cp.sentWithParam("config_ref", "v1")
+		require.Len(t, rollbackCmds, 1)
+		assert.Equal(t, "s-1", rollbackCmds[0].Command.StewardID)
+		param, _ := rollbackParam(rollbackCmds[0])
+		assert.Equal(t, step0.RollbackJobID, param)
+	})
+}
+
+// rollbackIDSaveFailingStore is a fault-injecting decorator over the real store, not a mock.
+type rollbackIDSaveFailingStore struct {
+	business.BatchJobStore
+	refused atomic.Int32
+}
+
+func (s *rollbackIDSaveFailingStore) UpdateBatchStep(ctx context.Context, jobID string, step business.BatchStep) error {
+	if step.Status == business.BatchStepStatusCompleted && step.RollbackJobID != "" {
+		s.refused.Add(1)
+		return errors.New("injected save failure")
+	}
+	return s.BatchJobStore.UpdateBatchStep(ctx, jobID, step)
+}
+
+func TestRollingBatchExecutor_RollbackDispatchesWhenRollbackJobIDSaveFails(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2", "s-3")
+	defer f.cleanup()
+
+	store := &rollbackIDSaveFailingStore{BatchJobStore: f.store}
+	exec := batchjob.NewRollingBatchExecutor(store, newTestFleetQuery(f.ids...), f.publisher, nil, logging.NewNoopLogger())
+
+	job := newPendingJob("job-rb-save-fails", 2)
+	job.Targets = f.ids
+	job.Config.PreviousConfigRef = "v1"
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+	d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-2" || id == "s-3" })
+	d.start(f.ctx)
+	defer d.stop()
+
+	require.NoError(t, exec.Execute(f.ctx, job))
+
+	rollbackCmds := f.cp.sentWithParam("config_ref", "v1")
+	require.Len(t, rollbackCmds, 2)
+	targets := map[string]bool{}
+	var wantID string
+	for _, cmd := range rollbackCmds {
+		targets[cmd.Command.StewardID] = true
+		param, ok := rollbackParam(cmd)
+		require.True(t, ok)
+		require.NotEmpty(t, param)
+		if wantID == "" {
+			wantID = param
+		}
+		assert.Equal(t, wantID, param)
+	}
+	assert.True(t, targets["s-0"])
+	assert.True(t, targets["s-1"])
+	assert.Equal(t, int32(1), store.refused.Load(), "the one completed step has one pre-dispatch save")
+
+	got, err := f.store.GetBatchJob(f.ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusRolledBack, got.Status)
+	step0 := stepByIndex(t, got, 0)
+	assert.Equal(t, business.BatchStepStatusRolledBack, step0.Status)
+	assert.Equal(t, wantID, step0.RollbackJobID)
 }

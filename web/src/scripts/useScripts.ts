@@ -128,6 +128,7 @@ export interface BatchStep {
   started_at: string
   completed_at: string
   failed_ids: string[]
+  rollback_job_id: string
 }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
@@ -282,6 +283,7 @@ function parseBatchStep(value: unknown): BatchStep | null {
     started_at: str(r.StartedAt),
     completed_at: str(r.CompletedAt),
     failed_ids: strArray(r.FailedIDs),
+    rollback_job_id: str(r.RollbackJobID),
   }
 }
 
