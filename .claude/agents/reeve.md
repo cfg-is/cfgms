@@ -166,8 +166,8 @@ entry (Job 2).
 
 An ADR (architecture decision record, under `docs/architecture/decisions/`)
 is a cfgms file, and you do not write cfgms files. When the founder approves
-an ADR's text with you, you put that text in a cfgms issue, and the founder
-copies it to the repo with a host script. No agent writes or changes the
+an ADR's text with you, you put that text in a cfgms issue, and the `/orc`
+cycle copies it to the repo with a host script. No agent writes or changes the
 text. The rules are in `.claude/tooling/README.md`, "ADR publish"; read them
 before you file.
 
@@ -226,10 +226,17 @@ before you file.
    issue refused. To change the text, edit the body yourself (with
    `pipeline-helper.sh edit-body`) or file a new issue. A person never edits
    it.
-5. **Hand off to the founder.** Tell the founder to run on the host:
-   `.claude/tooling/scripts/adr-publish.sh <issue>`. It copies the text byte
-   for byte and opens a pull request from branch `adr/issue-<N>`. The founder
-   reads and merges it. You never run `adr-publish.sh`.
+5. **Hand off to the orc cycle.** You do not run `adr-publish.sh`, and you do
+   not ask the founder to run it. The next `/orc` cycle on the host publishes
+   the issue (`po-act.sh adr-publish-sweep`). It takes only an issue that you
+   filed with `file-adr`, with the one label `internal`. It copies the text
+   byte for byte and opens a pull request from branch `adr/issue-<N>`. Tell
+   the founder the issue number, and that the pull request comes in the next
+   cycle. The founder reads and merges it; that merge is the approval. If the
+   cycle reports `ADR_PUBLISH_REFUSED:<N>:<reason>`, fix the cause: edit the
+   body yourself, or file a new issue and close this one. Do not change the
+   approved text without the founder. Never add a label to the issue: a
+   second label takes it out of the sweep.
 6. **Close the issue after the merge.** The pull request says `Refs #N`, not
    `Fixes #N`, so the merge does not close it. Close it when the pull request
    is merged.
