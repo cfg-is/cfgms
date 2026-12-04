@@ -1863,12 +1863,18 @@ Rolling-batch jobs are the primary orchestration primitive. A batch job:
 3. Dispatches a `sync_config` command to each steward of a wave via the `RollingBatchExecutor`, one wave after the other.
 4. Tracks per-step status in `BatchJobStore` (pending → running → completed/failed; a completed step that is rolled back ends `rolled_back`).
 
+A job is `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` or `cancelled`. The last four are final. A job is `paused` either because an operator paused it (`PauseReason` `operator`) or because a wave failed in a job with no `previous_config_ref` (`step_failed`).
+
 **REST API:**
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
+| `GET`  | `/api/v1/jobs` | `jobs:write` | List the caller's jobs |
 | `POST` | `/api/v1/jobs` | `jobs:write` | Submit a rolling-batch job; returns 202 Accepted with job ID |
 | `GET`  | `/api/v1/jobs/{id}` | `jobs:write` | Poll job status and step table |
+| `POST` | `/api/v1/jobs/{id}/pause` | `jobs:write` | Stop the job from starting further waves |
+| `POST` | `/api/v1/jobs/{id}/resume` | `jobs:write` | Continue an operator-paused job |
+| `POST` | `/api/v1/jobs/{id}/cancel` | `jobs:write` | End a pending, running or paused job |
 
 **CLI:**
 
@@ -1878,6 +1884,12 @@ cfg job status <job-id>
 ```
 
 The executor runs asynchronously — the HTTP response returns immediately with the job ID. Callers poll `GET /api/v1/jobs/{id}` for progress.
+
+**Pause, resume and cancel:** pause stops a pending or running job from starting further waves, resume continues a job an operator paused, and cancel ends a pending, running or paused job. A job in a state that does not allow the action answers `409 JOB_STATE_CONFLICT`: a job paused with `step_failed` can only be cancelled, a job with a wave still running cannot be resumed, and a final job accepts no action.
+
+Pause and cancel stop new sends only. A command a steward has already received runs to its end, and a wave in flight settles and its result is kept. After a cancel no forward and no rollback command is sent, and a cancelled job cannot be resumed. A resume sends only to the targets no wave has started for and completes the job when none is left. Because a resume makes the controller send, it re-checks, as a submit does, that the caller may write to the tenant of every steward the job targets, and refuses when a target is no longer in the fleet. The routes need `jobs:write`, with no assurance or presence requirement, so a cancel is as reachable as a submit. Each action is recorded on the job with the acting principal and the time, and each successful one writes one audit event.
+
+The executor reads the job's control state from the store before every wave, so an action accepted by any node that shares the store reaches the node that runs the job. A resume starts a new run on the node that accepted it.
 
 **Rollback:** a job submitted with `previous_config_ref` has a baseline to return to. When a wave fails in such a job, the controller sends compensating `sync_config` commands, with the baseline as the `config_ref` param, to the stewards of every step that had completed. The failed wave itself is not rolled back.
 
@@ -1892,9 +1904,9 @@ The controller gives each completed step one rollback job ID and saves it on the
 | Controller cluster | Shared database provider (`cfgms_batch_jobs`, `cfgms_batch_job_steps`, tenant row-level security) | Every node reads the same jobs: `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer the same on any node, whichever node accepted the job |
 | Single node | SQLite provider (`batch_jobs`, `batch_steps` in the controller's SQLite file) | That node |
 
-Jobs survive a controller restart. The controller keeps no batch job in memory only: when the storage provider supplies no batch job store, `POST /api/v1/jobs`, `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer `503 SERVICE_UNAVAILABLE`.
+Jobs survive a controller restart. The controller keeps no batch job in memory only: when the storage provider supplies no batch job store, every job route (`POST /api/v1/jobs`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{id}` and the pause, resume and cancel routes) answers `503 SERVICE_UNAVAILABLE`.
 
-When the controller has no command publisher (no transport configuration or no certificate manager), the batch job store is still wired but no executor is built. `POST /api/v1/jobs` answers `503 SERVICE_UNAVAILABLE` without storing a job, and `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` read the store as usual.
+When the controller has no command publisher (no transport configuration or no certificate manager), the batch job store is still wired but no executor is built. `POST /api/v1/jobs` and `POST /api/v1/jobs/{id}/resume` answer `503 SERVICE_UNAVAILABLE` without storing a job or changing one. `GET /api/v1/jobs`, `GET /api/v1/jobs/{id}`, pause and cancel need only the store and work as usual.
 
 ### Orchestration Model
 
