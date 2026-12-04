@@ -399,6 +399,7 @@ describe('TokensTab — mint', () => {
     const label = document.querySelector(`label[for="${input.id}"]`)
     expect(label).not.toBeNull()
     expect(label).toHaveTextContent('15 minutes')
+    expect(label).toHaveTextContent('no no-expiry')
     expect(label).not.toHaveTextContent(/never/i)
   })
 
