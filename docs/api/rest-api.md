@@ -765,6 +765,145 @@ A run of a library script carries the version it was pinned to. The run record r
 
 Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
 
+### Batch Jobs
+
+A batch job sends a `sync_config` command to a set of stewards, wave by wave: the selector is resolved once, when the job is submitted, to the steward IDs the job targets, and those targets are split into waves of `batch_size` stewards. The next wave starts when every steward of the current wave has completed and the job is still running. All six job routes require `jobs:write`, and none has an assurance or user-presence requirement, so a cancel is as reachable as a submit. Every response is wrapped as described under [Response Format](#response-format).
+
+The job record is serialised with the Go field names as keys:
+
+```json
+{
+  "data": {
+    "ID": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11",
+    "TenantID": "acme-corp",
+    "Selector": "tag:web",
+    "Config": { "BatchSize": 2, "PreviousConfigRef": "cfg-v1" },
+    "Targets": ["steward-a", "steward-b", "steward-c"],
+    "Status": "paused",
+    "PauseReason": "operator",
+    "ControlActions": [
+      { "Action": "pause", "Actor": "operator-1", "At": "2025-01-12T10:31:00Z" }
+    ],
+    "Steps": [
+      {
+        "Index": 0,
+        "StewardIDs": ["steward-a", "steward-b"],
+        "Status": "completed",
+        "StartedAt": "2025-01-12T10:30:01Z",
+        "CompletedAt": "2025-01-12T10:30:40Z",
+        "FailedIDs": [],
+        "RollbackJobID": ""
+      }
+    ],
+    "CreatedAt": "2025-01-12T10:30:00Z",
+    "UpdatedAt": "2025-01-12T10:31:00Z",
+    "InitiatedBy": "operator-1"
+  },
+  "timestamp": "2025-01-12T10:31:00Z"
+}
+```
+
+`Status` is one of `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` and `cancelled`; the last four are final. `PauseReason` is set while the job is `paused` and empty otherwise: `operator` for a job an operator paused, `step_failed` for a job the controller paused after a wave failed in a job that has no `previous_config_ref`. `ControlActions` lists the pause, resume and cancel actions on the job, oldest first, each with the action, the ID of the principal that took it and the time.
+
+A job carries the tenant of the caller that submitted it. A job a root caller submitted carries no tenant, whatever tenant its selector names. A caller outside the job's tenant subtree gets the same `404 NOT_FOUND` as for an ID that does not exist, on every route that takes an ID; a job that carries no tenant can be read, paused and cancelled by a root caller only. A root caller subject to the tenant-crossing boundary gets the crossing challenge described under [Tenant Scope](#tenant-scope) for a job that carries a client tenant. A resume makes the controller send, so it additionally needs the caller to be allowed, at the time of the resume, to write to the tenant of every steward the job targets (for a root caller subject to the boundary, a crossing for each client tenant among them). Otherwise it answers the crossing challenge or `404 STEWARD_NOT_FOUND`, also when a target is no longer in the fleet.
+
+#### GET /api/v1/jobs
+
+Lists the caller's batch jobs.
+
+**Required permission:** `jobs:write`
+
+Query parameters: `limit` (default 50, clamped to 1-500) and `offset` (default 0; a negative or non-numeric value is ignored). A `tenant_id` parameter is ignored: a tenant-scoped caller lists its own tenant's jobs and a root caller lists across tenants, subject to the crossing boundary above. The response is `200` with an array of job records, `[]` when there are none.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 403 | `FORBIDDEN` | The request carries no tenant scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs
+
+Submits a batch job and starts it.
+
+**Required permission:** `jobs:write`
+
+Body fields: `selector` (required; a fleet selector such as `all`, `tag:web` or `os:linux`, with an optional leading tenant path), `batch_size` (optional; a value of 0 or less means 10) and `previous_config_ref` (optional; the config version to return to). When a wave fails in a job that has a `previous_config_ref`, the controller sends the baseline to the stewards of every completed wave and the job ends `rolled_back` or `failed`. In a job without one, the job is paused with `PauseReason` `step_failed`.
+
+The response is `202` with the ID the job is polled under:
+
+```json
+{
+  "data": { "job_id": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11", "status": "pending", "target_count": 3 },
+  "timestamp": "2025-01-12T10:30:00Z"
+}
+```
+
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 400 | `INVALID_JSON` | The body is not valid JSON |
+| 400 | `MISSING_SELECTOR` | `selector` is empty |
+| 400 | `INVALID_SELECTOR` | The selector does not parse |
+| 403 | `CROSS_TENANT` | The selector names a tenant outside the caller's subtree |
+| 404 | `STEWARD_NOT_FOUND` | A matched steward has no tenant or its tenant is outside the caller's scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store, or no command publisher to run jobs with; nothing is stored |
+
+#### GET /api/v1/jobs/{id}
+
+Returns one job record, with `200`.
+
+**Required permission:** `jobs:write`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs/{id}/pause, POST /api/v1/jobs/{id}/resume and POST /api/v1/jobs/{id}/cancel
+
+Pause stops the job from starting further waves. Resume continues a job an operator paused. Cancel ends a job for good.
+
+**Required permission:** `jobs:write`
+
+The requests take no body. Each answers `200` with the job record as the action left it, carrying the new `Status`, the `PauseReason` and the action appended to `ControlActions`. Each successful action writes one audit event (`batch_job.paused`, `batch_job.resumed` or `batch_job.cancelled`, severity high) with the job ID, the acting principal's ID and the job's status after the action. A refused request writes none.
+
+Which states allow each action:
+
+| Action | Allowed when the job is | Result |
+|--------|-------------------------|--------|
+| pause | `pending` or `running` | `paused`, `PauseReason` `operator` |
+| resume | `paused` with `PauseReason` `operator`, and no wave of the job still `running` or failed | `running` |
+| cancel | `pending`, `running` or `paused` (any `PauseReason`) | `cancelled` |
+
+A job in any other state answers `409 JOB_STATE_CONFLICT`, and nothing changes. In particular: a final job cannot be paused, resumed or cancelled; a job paused with `step_failed` can only be cancelled; a job paused while a wave is in flight cannot be resumed until that wave has settled; a cancelled job cannot be resumed.
+
+What an action does:
+
+- Pause and cancel stop new sends only. A command a steward has already received runs to its end. A wave in flight settles and its result is kept on its step.
+- After a cancel no forward command and no rollback command is sent.
+- A resume sends only to the targets that no wave has started for, as new waves after the existing ones, and completes the job when none is left. It starts a new run of the job.
+- A job paused before its first wave starts sends nothing until it is resumed.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `tenant_crossing_required` (challenge) | A root caller subject to the tenant-crossing boundary needs a crossing for the job's tenant or, for a resume, for the tenant of a target; see [Tenant Scope](#tenant-scope) |
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 404 | `STEWARD_NOT_FOUND` | Resume only: a target is no longer in the fleet, has no tenant, or is in a tenant the caller may not write to |
+| 409 | `JOB_STATE_CONFLICT` | The job's current state does not allow the action, or the job changed state while the action was applied (send the request again) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store. For a resume, also no command publisher to run the job with, or no fleet query; the job is left unchanged |
+
 ### Fleet Query
 
 #### GET /api/v1/osquery/catalog
