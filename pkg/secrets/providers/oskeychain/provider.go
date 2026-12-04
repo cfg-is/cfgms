@@ -232,7 +232,8 @@ func nativeOnlyBackend(b backend) (backend, error) {
 type Store struct {
 	backend backend
 	// casMu serializes CompareAndSwapSecret's read-check-write sequence against
-	// the version companion entry. This is in-process only — oskeychain is not
+	// the version companion entry, and DeleteSecret's removal of the value and
+	// that entry. This is in-process only — oskeychain is not
 	// cluster-capable (ClusterCapable returns false): it holds the local secrets
 	// of one cfg operator, not state shared across controller nodes.
 	casMu sync.Mutex
@@ -284,10 +285,23 @@ func (s *Store) GetSecret(_ context.Context, key string) (*interfaces.Secret, er
 	}, nil
 }
 
-// DeleteSecret removes the secret from the OS keychain.
+// DeleteSecret removes the secret from the OS keychain: the value entry first,
+// then the version entry CompareAndSwapSecret keeps beside it
+// (key+casVersionKeySuffix), so that a later create-if-absent finds no secret at
+// key. The value goes first because it is the secret; it is gone even when the
+// second delete fails. A failed second delete returns an error and leaves the
+// version entry behind, as does a crash between the two; a repeated DeleteSecret
+// removes it, since deleting the absent value is not an error. casMu keeps a
+// CompareAndSwapSecret on this store from running between the two.
 func (s *Store) DeleteSecret(_ context.Context, key string) error {
+	s.casMu.Lock()
+	defer s.casMu.Unlock()
+
 	if err := s.backend.del(key); err != nil {
 		return fmt.Errorf("oskeychain: delete %q: %w", key, err)
+	}
+	if err := s.backend.del(key + casVersionKeySuffix); err != nil {
+		return fmt.Errorf("oskeychain: delete version for %q: %w", key, err)
 	}
 	return nil
 }

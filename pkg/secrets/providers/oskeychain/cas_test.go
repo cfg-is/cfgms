@@ -95,3 +95,50 @@ func TestCompareAndSwapSecret_RoundTripAndRace(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, int64(1), successes, "exactly one of N concurrent create-if-absent CAS calls for the same key must succeed")
 }
+
+// TestDeleteSecret_RemovesCompareAndSwapVersion is the [REQUIRED TEST] for
+// DeleteSecret's half of the compare-and-swap contract: after a delete no secret
+// exists at the key, so the companion version entry must be gone too and a
+// create-if-absent must win again at version 1. Skipped when this host offers no
+// usable OS keychain backend, as the round-trip test above is.
+func TestDeleteSecret_RemovesCompareAndSwapVersion(t *testing.T) {
+	b := platformBackend(t)
+	if !b.available() {
+		t.Skip("no usable OS keychain backend on this host; DeleteSecret after CompareAndSwapSecret requires one")
+	}
+	store := newStore(b)
+	ctx := context.Background()
+	key := "cfgms/session/cas-" + randHex(t, 8)
+	t.Cleanup(func() { _ = store.DeleteSecret(ctx, key) })
+
+	version, ok, err := store.CompareAndSwapSecret(ctx, key, 0, &interfaces.SecretRequest{Key: key, Value: "v1"})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 1, version)
+
+	version, ok, err = store.CompareAndSwapSecret(ctx, key, 1, &interfaces.SecretRequest{Key: key, Value: "v2"})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 2, version)
+
+	require.NoError(t, store.DeleteSecret(ctx, key))
+
+	_, err = b.get(key + casVersionKeySuffix)
+	require.ErrorIs(t, err, errSecretNotFound, "the version entry must not outlive the secret it counts")
+	_, err = store.GetSecret(ctx, key)
+	assert.ErrorIs(t, err, interfaces.ErrSecretNotFound)
+
+	version, ok, err = store.CompareAndSwapSecret(ctx, key, 0, &interfaces.SecretRequest{Key: key, Value: "v3"})
+	require.NoError(t, err)
+	require.True(t, ok, "create-if-absent must win after DeleteSecret")
+	assert.Equal(t, 1, version)
+
+	// A key that never went through CompareAndSwapSecret has no version entry;
+	// deleting it is still not an error.
+	plainKey := "cfgms/session/cas-plain-" + randHex(t, 8)
+	t.Cleanup(func() { _ = store.DeleteSecret(ctx, plainKey) })
+	require.NoError(t, store.StoreSecret(ctx, &interfaces.SecretRequest{Key: plainKey, Value: "plain"}))
+	require.NoError(t, store.DeleteSecret(ctx, plainKey))
+	_, err = store.GetSecret(ctx, plainKey)
+	assert.ErrorIs(t, err, interfaces.ErrSecretNotFound)
+}
