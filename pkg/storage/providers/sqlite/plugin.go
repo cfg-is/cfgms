@@ -173,7 +173,7 @@ func openDB(path string) (*sql.DB, error) {
 	// across all stores that hold the same *sql.DB.
 	const memPragmas = "_pragma=busy_timeout(15000)&_pragma=foreign_keys(on)"
 
-	inMemory := path == ":memory:" || strings.Contains(path, "mode=memory")
+	inMemory := isMemoryDSN(path)
 
 	var dsn string
 	switch {
