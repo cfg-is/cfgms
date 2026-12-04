@@ -16,6 +16,8 @@
 #   6. every database test skipped (-short)                -> NOT RUN, exit 2
 #   7. a suite in which no store test passes               -> NOT RUN, exit 2
 #   8. psql missing from PATH                              -> NOT RUN, exit 2
+#   9. an apply step fails with a known error              -> direction B FAIL, exit 1,
+#                                                             the error text is printed
 #
 # Each run is narrowed with CFGMS_SCHEMA_COMPAT_TEST_RUN to the node registry and
 # config store tests, because the check runs several times here.
@@ -148,6 +150,8 @@ run_check
 expect_rc 1 "breaking head"
 expect_out "A (base code, head schema): FAIL" "breaking head"
 expect_out "failing tests" "breaking head"
+# A failing suite test's own output follows its name.
+expect_out "        --- FAIL: TestDatabase" "breaking head"
 
 # --- 2. expand-only head: adds a nullable column ---------------------------
 echo "case 2: head adds a nullable column"
@@ -235,6 +239,35 @@ RC=0
 OUT="$(PATH="$EMPTY_BIN" "$BASH" "$CHECKER" --base-dir "$BASE" --head-dir "$HEAD" 2>&1)" || RC=$?
 expect_rc 2 "psql missing"
 expect_out "NOT RUN: required tool 'psql' is not on PATH" "psql missing"
+
+# --- 9. an apply step fails with a known error -----------------------------
+echo "case 9: an apply step fails with a known error"
+restore_trees
+# The apply test finds every Create*Store method of the provider by reflection,
+# so this method makes the BASE tree's apply step (direction B) fail.
+cat >"$BASE/$PKG_REL/zz_compat_selftest_fail_store_test.go" <<'GO'
+package database
+
+import "errors"
+
+// CreateCompatSelfTestFailStore stands in for a store whose creation fails.
+func (p *DatabaseProvider) CreateCompatSelfTestFailStore(config map[string]interface{}) (interface{}, error) {
+	return nil, errors.New("compat-selftest-sentinel-apply-error")
+}
+GO
+run_check
+expect_rc 1 "failing apply step"
+expect_out "B (head code, base schema): FAIL" "failing apply step"
+expect_out "CreateCompatSelfTestFailStore failed" "failing apply step"
+expect_out "compat-selftest-sentinel-apply-error" "failing apply step"
+# The name keeps its own line, and the error is in the indented block under it.
+if grep -A 20 -xF -- '    TestSchemaCompat_ApplyAllStores' <<<"$OUT" |
+    grep -qE '^ {8}.*compat-selftest-sentinel-apply-error'; then
+    pass "failing apply step: the error is printed under the test's name"
+else
+    fail "failing apply step: the error is not printed under the test's name"
+    echo "$OUT" | tail -n 30 | sed 's/^/      /'
+fi
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"
