@@ -2401,11 +2401,12 @@ complexity-report:
 	@go run ./scripts/complexity report -root . -manifest scripts/complexity/manifest.json -out $(COMPLEXITY_OUT)
 
 # Complexity gate. complexity-check compares the working tree against a fresh measurement of
-# the merge-base with develop; it needs full git history (see docs/development/complexity-gate.md).
+# the merge-base with origin/$CFGMS_BASE_BRANCH (default develop); it needs full git history
+# (see docs/development/complexity-gate.md).
 complexity-check:
 	@go run ./scripts/complexity check -root . -manifest scripts/complexity/manifest.json
 
-# complexity-replay replays gate rule 3 over the last 30 merged develop commits (minutes; needs
+# complexity-replay replays gate rule 3 over the last 30 merged base-branch commits (minutes; needs
 # full history, not part of test-commit). Override the window with COMPLEXITY_REPLAY_N.
 complexity-replay:
 	@go run ./scripts/complexity replay -n $(or $(COMPLEXITY_REPLAY_N),30)
@@ -2417,13 +2418,13 @@ duplication-report:
 	@go run ./scripts/complexity duplication report -root . -out $(DUPLICATION_OUT)
 
 # duplication-replay replays the three duplication rules over the last DUPLICATION_REPLAY_N merged
-# develop commits at DUPLICATION_THRESHOLD tokens (minutes; needs full git history). Set
+# base-branch commits at DUPLICATION_THRESHOLD tokens (minutes; needs full git history). Set
 # DUPLICATION_BASELINE to a ref to also print its baseline measurement.
 duplication-replay:
 	@go run ./scripts/complexity duplication replay -n $(or $(DUPLICATION_REPLAY_N),30) $(if $(DUPLICATION_THRESHOLD),-threshold $(DUPLICATION_THRESHOLD)) $(if $(DUPLICATION_BASELINE),-baseline $(DUPLICATION_BASELINE))
 
 # duplication-check compares the working tree against a fresh measurement of the merge-base with
-# develop and fails on any duplication gate finding; it needs full git history (see
+# origin/$CFGMS_BASE_BRANCH (default develop) and fails on any duplication gate finding; it needs full git history (see
 # docs/development/duplication-gate.md). Part of test-commit.
 duplication-check:
 	@go run ./scripts/complexity duplication check -root .
@@ -3203,17 +3204,20 @@ test-quality: test lint check-license-headers test-production-critical build-cro
 # Frontend validation — mirrors the CI `frontend-checks` job
 # (.github/workflows/frontend-ci.yml): lint, typecheck, unit tests, and a
 # production build over web/. Runs ONLY when web/ actually changed vs the
-# develop merge base (same detection CI uses), so Go-only work does not pay the
-# npm-install cost. Closes the gap where the agent gate had zero frontend
-# coverage, so a web story's lint/typecheck errors first surfaced as CI red
-# instead of being caught locally before the PR (observed on #2740, #2755, #2759).
+# merge base with origin/$(CFGMS_BASE_BRANCH) (same detection CI uses), so Go-only
+# work does not pay the npm-install cost. Closes the gap where the agent gate had
+# zero frontend coverage, so a web story's lint/typecheck errors first surfaced as
+# CI red instead of being caught locally before the PR (observed on #2740, #2755, #2759).
+# CFGMS_BASE_BRANCH is the pipeline's base branch (the same setting cfgms-tooling
+# and the complexity/duplication gates read); an environment value wins.
+CFGMS_BASE_BRANCH ?= develop
 .PHONY: test-frontend
 test-frontend:
-	@MERGE_BASE=$$(git merge-base HEAD origin/develop 2>/dev/null || true); \
+	@MERGE_BASE=$$(git merge-base HEAD "origin/$(CFGMS_BASE_BRANCH)" 2>/dev/null || true); \
 	if [ -n "$$MERGE_BASE" ] && git diff --quiet "$$MERGE_BASE" HEAD -- web/ && git diff --quiet HEAD -- web/; then \
-		echo "⏩ test-frontend: no web/ changes vs develop — skipping (CI parity)"; \
+		echo "⏩ test-frontend: no web/ changes vs $(CFGMS_BASE_BRANCH) — skipping (CI parity)"; \
 	else \
-		[ -z "$$MERGE_BASE" ] && echo "ℹ️  test-frontend: no develop merge base — running checks (safe fallback)" || true; \
+		[ -z "$$MERGE_BASE" ] && echo "ℹ️  test-frontend: no $(CFGMS_BASE_BRANCH) merge base — running checks (safe fallback)" || true; \
 		echo "🧪 test-frontend: web/ changes detected — running frontend checks"; \
 		command -v npm >/dev/null 2>&1 || { echo "❌ test-frontend: npm not found but web/ changed. Install Node (see .claude/tooling/devcontainer/Dockerfile)"; exit 1; }; \
 		( cd web && npm ci && npm run lint && npm run typecheck && npm run test && npm run build ); \

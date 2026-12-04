@@ -34,10 +34,26 @@ func writeFile(t *testing.T, root, name, body string) {
 	require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
 }
 
+// pinBaseBranch sets CFGMS_BASE_BRANCH=develop for the test, so a fixture
+// whose base is develop measures the same whatever the calling environment
+// sets (the validator sets CFGMS_BASE_BRANCH=main once main is the base).
+func pinBaseBranch(t *testing.T) {
+	t.Helper()
+	t.Setenv(baseBranchEnv, "develop")
+}
+
+// unsetBaseBranch removes CFGMS_BASE_BRANCH for the test (restored after).
+func unsetBaseBranch(t *testing.T) {
+	t.Helper()
+	t.Setenv(baseBranchEnv, "")
+	require.NoError(t, os.Unsetenv(baseBranchEnv))
+}
+
 // synthRepo creates a repo whose develop branch holds files, with a feature
-// branch checked out.
+// branch checked out. It pins CFGMS_BASE_BRANCH=develop for the test.
 func synthRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
+	pinBaseBranch(t)
 	root := t.TempDir()
 	runGit(t, root, "init", "-q", "-b", "develop")
 	for n, b := range files {
@@ -70,6 +86,7 @@ func TestTouchedFilesCoversCommittedStagedUnstagedUntracked(t *testing.T) {
 
 func TestMergeBaseFailsClosed(t *testing.T) {
 	t.Run("no base ref", func(t *testing.T) {
+		pinBaseBranch(t)
 		root := t.TempDir()
 		runGit(t, root, "init", "-q", "-b", "main")
 		writeFile(t, root, "a.go", "package a\n")
@@ -90,6 +107,89 @@ func TestMergeBaseFailsClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "history too shallow to compute merge-base")
 	})
+}
+
+// TestMergeBaseFollowsBaseBranchSetting builds a repo whose base branch is
+// main (no develop ref anywhere) and checks MergeBase measures against main
+// when CFGMS_BASE_BRANCH=main, prefers origin/main over a local main, and
+// fails naming origin/develop when the setting is unset.
+func TestMergeBaseFollowsBaseBranchSetting(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-q", "-b", "main")
+	writeFile(t, root, "a.go", "package a\n")
+	runGit(t, root, "add", "-A")
+	runGit(t, root, "commit", "-q", "-m", "base")
+	mainSHA := runGit(t, root, "rev-parse", "main")
+	runGit(t, root, "checkout", "-q", "-b", "feature/x")
+	writeFile(t, root, "b.go", "package a\n")
+	runGit(t, root, "add", "-A")
+	runGit(t, root, "commit", "-q", "-m", "feature")
+
+	t.Run("setting main", func(t *testing.T) {
+		t.Setenv(baseBranchEnv, "main")
+		mb, err := MergeBase(root)
+		require.NoError(t, err)
+		assert.Equal(t, mainSHA, mb)
+	})
+
+	t.Run("origin ref first", func(t *testing.T) {
+		t.Setenv(baseBranchEnv, "main")
+		// A local main that moved ahead of origin/main: origin/main wins.
+		featureSHA := runGit(t, root, "rev-parse", "HEAD")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", mainSHA)
+		runGit(t, root, "update-ref", "refs/heads/main", featureSHA)
+		t.Cleanup(func() {
+			runGit(t, root, "update-ref", "refs/heads/main", mainSHA)
+			runGit(t, root, "update-ref", "-d", "refs/remotes/origin/main")
+		})
+		mb, err := MergeBase(root)
+		require.NoError(t, err)
+		assert.Equal(t, mainSHA, mb)
+	})
+
+	t.Run("setting unset", func(t *testing.T) {
+		unsetBaseBranch(t)
+		_, err := MergeBase(root)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "origin/develop")
+	})
+}
+
+// TestBaseBranchRefusesInvalidValue checks that a CFGMS_BASE_BRANCH that is
+// not a plain branch name is refused before any git command runs: PATH holds
+// no git binary, so a git call would fail with a different error.
+func TestBaseBranchRefusesInvalidValue(t *testing.T) {
+	for _, v := range []string{"-x", "a..b", "HEAD", "x.lock", strings.Repeat("a", 101), "a//b", "/a", "a/", "x.", ".a", "a b"} {
+		t.Run(v[:min(len(v), 12)], func(t *testing.T) {
+			t.Setenv(baseBranchEnv, v)
+			t.Setenv("PATH", t.TempDir())
+			dir := t.TempDir()
+
+			_, err := MergeBase(dir)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errInvalidBaseBranch)
+
+			_, _, err = replayWindow(dir, 1)
+			assert.ErrorIs(t, err, errInvalidBaseBranch)
+
+			_, err = gitBaseCommit(dir)
+			assert.ErrorIs(t, err, errInvalidBaseBranch)
+		})
+	}
+}
+
+// TestBaseBranchAcceptsPlainNames checks the default and accepted values.
+func TestBaseBranchAcceptsPlainNames(t *testing.T) {
+	unsetBaseBranch(t)
+	b, err := BaseBranch()
+	require.NoError(t, err)
+	assert.Equal(t, "develop", b)
+	for _, v := range []string{"main", "develop", "release/v1.2", "a_b-c.d", strings.Repeat("a", 100)} {
+		t.Setenv(baseBranchEnv, v)
+		b, err := BaseBranch()
+		require.NoError(t, err)
+		assert.Equal(t, v, b)
+	}
 }
 
 func TestMaterializeRefLeavesWorktreeAndIndexUnchanged(t *testing.T) {

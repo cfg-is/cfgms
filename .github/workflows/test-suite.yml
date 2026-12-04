@@ -225,6 +225,8 @@ jobs:
       run: bash scripts/go-fetch-retry.sh mod download
 
     - name: Check complexity
+      env:
+        CFGMS_BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
       run: make complexity-check
 
   # Duplication gate (Issue #5792): `make duplication-check` runs on every
@@ -256,6 +258,8 @@ jobs:
       run: bash scripts/go-fetch-retry.sh mod download
 
     - name: Check duplication
+      env:
+        CFGMS_BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
       run: make duplication-check
 
   # Fast unit tests - runs on every push/PR

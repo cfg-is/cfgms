@@ -20,7 +20,7 @@ name: Fleet E2E Tests (PR stub)
 
 on:
   pull_request:
-    branches: [ develop ]
+    branches: [ main, develop ]
 
 # Deny by default; the stub needs no token scope.
 permissions: {}

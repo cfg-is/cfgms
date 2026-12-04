@@ -1,6 +1,6 @@
 # Complexity Report
 
-`make complexity-report` measures every production Go function in the repository, partitions the population into seven segments from a committed manifest, and writes a versioned machine-readable metric file. The report is report-only: high complexity never fails it. The `check` subcommand (see [Gate rules](#gate-rules)) enforces no-worsening rules against a fresh measurement of the merge-base with `develop` (see [The baseline is the merge-base](#the-baseline-is-the-merge-base)). No measurement output is committed.
+`make complexity-report` measures every production Go function in the repository, partitions the population into seven segments from a committed manifest, and writes a versioned machine-readable metric file. The report is report-only: high complexity never fails it. The `check` subcommand (see [Gate rules](#gate-rules)) enforces no-worsening rules against a fresh measurement of the merge-base with `origin/$CFGMS_BASE_BRANCH` (default `develop`; see [The baseline is the merge-base](#the-baseline-is-the-merge-base)). No measurement output is committed.
 
 The in-repo analyzer exists because the per-function Halstead metrics and the exact counting rules below are not available from an off-the-shelf linter, and the measurement must be reproducible from the repository alone with no new module dependency.
 
@@ -55,7 +55,7 @@ Exit codes: 0 report written and partition clean; 1 partition or duplicate-ident
 | Field | Meaning |
 |-------|---------|
 | `schema_version` | Metric-file schema version (1) |
-| `base_commit` | `git rev-parse origin/develop` at run time (`-base-commit` overrides) |
+| `base_commit` | `git rev-parse origin/$CFGMS_BASE_BRANCH` (default `develop`) at run time (`-base-commit` overrides) |
 | `analyzer_version` | Version of the counting rules |
 | `manifest_sha256` | sha256 of the committed `manifest.json` bytes |
 | `hotspot_threshold` | 10 |
@@ -77,12 +77,12 @@ Rules are pure functions in `scripts/complexity/gate`; they do no IO.
 
 ### The baseline is the merge-base
 
-All three rules compare to **Previous**, the tree at the merge-base with `develop`, measured fresh by the same analyzer on every run. Previous and Current are measured over the same population (the whole tree, same exclusions), so a tree identical to its merge-base produces no findings.
+All three rules compare to **Previous**, the tree at the merge-base with the base branch (`origin/$CFGMS_BASE_BRANCH`, default `develop`), measured fresh by the same analyzer on every run. Previous and Current are measured over the same population (the whole tree, same exclusions), so a tree identical to its merge-base produces no findings.
 
 - **Develop is the ratchet.** Develop only receives gate-passing code, so it advances only on passing merges, which is the property a committed ratchet provided.
 - **Analyzer changes cannot go stale.** Both sides are re-measured by the running analyzer, so a counting-rule change compares like with like and there is no regeneration procedure.
 - **Nothing is committed.** No baseline, inventory or other measurement output lives in the repository.
-- **Fail closed.** A shallow clone or an unresolvable `origin/develop` exits 2.
+- **Fail closed.** A shallow clone, an unresolvable base ref or an invalid `CFGMS_BASE_BRANCH` exits 2.
 
 | Rule | Fails when |
 |------|-----------|
@@ -114,14 +114,14 @@ Exit codes: 0 pass (warnings allowed), 1 any finding, 2 IO or git error.
 
 ### Merge-base and touched files
 
-The base ref is `origin/develop`, then `develop`; if neither resolves, `check` exits 2. If `git rev-parse --is-shallow-repository` is true, or `git merge-base HEAD <ref>` fails, `check` exits 2 with `history too shallow to compute merge-base; fetch full history (actions/checkout fetch-depth: 0 or git fetch --unshallow)`. A failure to resolve the merge-base is never treated as "no files touched" or "all files touched".
+The base branch is the `CFGMS_BASE_BRANCH` setting from the environment, default `develop` (the same setting cfgms-tooling passes into the validator container; CI sets it to the pull request's base branch, or the repository's default branch in the merge queue). A value that is not a plain branch name (components of letters, digits and `. _ -` joined by single `/`, at most 100 characters, no `..`, not ending in `.lock` or `.`, not `HEAD`) is refused with exit 2 before any git command runs. The base ref is `origin/<base branch>`, then `<base branch>`; if neither resolves, `check` exits 2. If `git rev-parse --is-shallow-repository` is true, or `git merge-base HEAD <ref>` fails, `check` exits 2 with `history too shallow to compute merge-base; fetch full history (actions/checkout fetch-depth: 0 or git fetch --unshallow)`. A failure to resolve the merge-base is never treated as "no files touched" or "all files touched".
 
 The touched set is `git diff --name-only <merge-base>` (committed, staged and unstaged tracked changes) united with `git ls-files --others --exclude-standard` (untracked files), because the local pre-commit run happens before the commit exists. Paths are repo-root-relative with forward slashes, and are compared to `Function.File` after slash normalisation.
 
 CI event shapes, all needing full history (`fetch-depth: 0`):
 
 - `pull_request`: the checkout is the PR merge commit, so merge-base..HEAD is the PR diff.
-- `merge_group`: the checkout is the queue branch tip, with `origin/develop` as its base.
+- `merge_group`: the checkout is the queue branch tip, with `origin/<default branch>` as its base.
 
 Previous is materialised by `MaterializeRef` in `gittree.go`, which reads `git archive <ref>` with the standard library tar reader into a temporary directory. It never touches the working tree or index.
 
@@ -151,7 +151,7 @@ Phase 2 reduction targets will reference a pinned develop commit SHA, re-measure
 
 ### Baseline
 
-There is no ratchet file to move. Each run re-measures the merge-base with develop and compares the working tree against that fresh measurement, so a pull request is judged against develop as it stands when the check runs. The checkout therefore needs full history (`fetch-depth: 0`).
+There is no ratchet file to move. Each run re-measures the merge-base with `origin/$CFGMS_BASE_BRANCH` (default `develop`) and compares the working tree against that fresh measurement, so a pull request is judged against its base branch as it stands when the check runs. The checkout therefore needs full history (`fetch-depth: 0`).
 
 ### Protected paths
 

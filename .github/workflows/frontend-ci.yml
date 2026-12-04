@@ -40,10 +40,14 @@ jobs:
       - name: Test the web/dist placeholder checker
         run: bash scripts/check-web-dist_test.sh
 
-      - name: Detect web/ changes against develop merge base
+      # A PR is measured against its base branch; merge_group and
+      # workflow_dispatch against the repository's default branch.
+      - name: Detect web/ changes against base branch merge base
         id: changes
+        env:
+          BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
         run: |
-          MERGE_BASE=$(git merge-base HEAD origin/develop 2>/dev/null || true)
+          MERGE_BASE=$(git merge-base HEAD "origin/$BASE_BRANCH" 2>/dev/null || true)
           if [ -z "$MERGE_BASE" ]; then
             echo "No merge base found — assuming web/ changes exist (safe fallback)"
             echo "has_changes=true" >> "$GITHUB_OUTPUT"

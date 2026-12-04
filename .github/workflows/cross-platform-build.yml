@@ -168,11 +168,13 @@ jobs:
         go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...
 
     # The base is the merge group's base commit; a manual dispatch uses the
-    # merge-base with develop. The script resets the database itself.
+    # merge-base with the repository's default branch. The script resets the
+    # database itself.
     - name: Check schema compatibility (N / N-1)
       timeout-minutes: 35
       env:
         MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         set -a
         source .env.test
@@ -180,7 +182,7 @@ jobs:
         if [[ -n "$MERGE_GROUP_BASE_SHA" ]]; then
           CFGMS_SCHEMA_COMPAT_BASE_SHA="$MERGE_GROUP_BASE_SHA"
         else
-          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git merge-base origin/develop HEAD)"
+          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)"
         fi
         export CFGMS_SCHEMA_COMPAT_BASE_SHA
         scripts/check-schema-compat.sh

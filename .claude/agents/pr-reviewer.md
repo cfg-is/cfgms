@@ -20,11 +20,13 @@ Fetch PR details and validate workflow (uses helper to avoid approval prompts):
 ./.claude/tooling/scripts/pr-review-helper.sh pr-overview $ARGUMENTS
 ```
 
-**Validate git workflow FIRST (BLOCKING)**:
-- `feature/*` or `tooling/*` → `develop` = VALID
+**Validate git workflow FIRST (BLOCKING)**. Read the repository's default branch
+(`develop` while `develop` is the default) with
+`gh repo view cfg-is/cfgms --json defaultBranchRef --jq .defaultBranchRef.name`:
+- `feature/*` or `tooling/*` → the default branch = VALID
 - `hotfix/*` → `main` = VALID
-- `feature/*` → `main` = **BLOCKED** — stop review, report workflow violation
-  - Remediation: `gh pr edit $ARGUMENTS --base develop`
+- any other base (for example `feature/*` → `main` while `develop` is the default) = **BLOCKED** — stop review, report workflow violation
+  - Remediation: `gh pr edit $ARGUMENTS --base <default branch>`
 
 **Then assess**:
 - Does the PR clearly state its purpose and scope?
