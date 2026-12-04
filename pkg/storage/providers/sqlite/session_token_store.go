@@ -5,9 +5,12 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
 )
 
@@ -17,7 +20,15 @@ import (
 // Delete removes all rows for a session_id, making revocation visible across restarts and nodes.
 type SQLiteSessionTokenStore struct {
 	db *sql.DB
+
+	// lastProofPurge is the unix time of the last purge of expired proof IDs;
+	// proofPurgeInterval is the minimum gap between two purges.
+	lastProofPurge     atomic.Int64
+	proofPurgeInterval time.Duration
 }
+
+// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
+const defaultProofPurgeInterval = 30 * time.Second
 
 // Compile-time assertion.
 var _ session.Store = (*SQLiteSessionTokenStore)(nil)
@@ -25,7 +36,7 @@ var _ session.Store = (*SQLiteSessionTokenStore)(nil)
 // NewSessionTokenStore wraps an already-opened, schema-initialised *sql.DB as a session.Store.
 // The caller retains ownership of db and must call db.Close() when done.
 func NewSessionTokenStore(db *sql.DB) *SQLiteSessionTokenStore {
-	return &SQLiteSessionTokenStore{db: db}
+	return &SQLiteSessionTokenStore{db: db, proofPurgeInterval: defaultProofPurgeInterval}
 }
 
 // Close closes the underlying database connection. Only call this when the
@@ -93,17 +104,23 @@ func upsertOn(ctx context.Context, db sqlExecer, tokenHash string, sess *session
 		sess.RootScoped,
 		sess.Channel,
 		sess.CSRFTokenHash,
+		sess.KeyThumbprint,
+		sess.KeyAlgorithm,
 	}
 	if requireLive {
 		args = append(args, sess.ID, formatTime(time.Now().UTC()))
 	}
+	// key_thumbprint and key_algorithm are absent from the DO UPDATE list on purpose: a
+	// session's device key is written when its row is inserted and never changed by an
+	// update of that row.
 	// The static query fragments above are constants; all values are bound parameters.
 	result, err := db.ExecContext(ctx, `
 		INSERT INTO session_token_records
 			(token_hash, session_id, principal_id, connection_name, tenant_id,
 			 issued_at, last_activity, absolute_expires_at, hash_expires_at,
-			 assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?
+			 assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+			 key_thumbprint, key_algorithm)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE 1 = 1`+guard+`
 		ON CONFLICT(token_hash) DO UPDATE SET
 			session_id          = excluded.session_id,
@@ -182,7 +199,8 @@ func (s *SQLiteSessionTokenStore) Get(ctx context.Context, tokenHash string) (*s
 	return s.queryLiveSession(ctx, "get", `
 		SELECT session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_records
 		WHERE token_hash = ?
 		  AND (hash_expires_at IS NULL OR hash_expires_at > ?)`, tokenHash)
@@ -195,7 +213,8 @@ func (s *SQLiteSessionTokenStore) GetByID(ctx context.Context, id string) (*sess
 	return s.queryLiveSession(ctx, "get by id", `
 		SELECT session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_records
 		WHERE session_id = ?
 		  AND (hash_expires_at IS NULL OR hash_expires_at > ?)
@@ -216,6 +235,7 @@ func (s *SQLiteSessionTokenStore) queryLiveSession(ctx context.Context, op, quer
 		&sess.ID, &sess.PrincipalID, &sess.ConnectionName, &sess.TenantID,
 		&issuedAt, &lastActivity, &absoluteExpiresAt,
 		&assurance, &sess.BoundIP, &lastProvenAt, &credentialID, &loginCredentialID, &sess.RootScoped, &sess.Channel, &sess.CSRFTokenHash,
+		&sess.KeyThumbprint, &sess.KeyAlgorithm,
 	)
 	if err == sql.ErrNoRows {
 		return nil, session.ErrSessionNotFound
@@ -264,7 +284,8 @@ func (s *SQLiteSessionTokenStore) ListAll(ctx context.Context) ([]*session.Sessi
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT token_hash, session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_records
 		WHERE hash_expires_at IS NULL OR hash_expires_at > ?
 		ORDER BY rowid`, now)
@@ -287,6 +308,7 @@ func (s *SQLiteSessionTokenStore) ListAll(ctx context.Context) ([]*session.Sessi
 			&tokenHash, &sess.ID, &sess.PrincipalID, &sess.ConnectionName, &sess.TenantID,
 			&issuedAt, &lastActivity, &absoluteExpiresAt,
 			&assurance, &sess.BoundIP, &lastProvenAt, &credentialID, &loginCredentialID, &sess.RootScoped, &sess.Channel, &sess.CSRFTokenHash,
+			&sess.KeyThumbprint, &sess.KeyAlgorithm,
 		); err != nil {
 			return nil, fmt.Errorf("sqlite: session token list scan failed: %w", err)
 		}
@@ -321,4 +343,56 @@ func (s *SQLiteSessionTokenStore) StampGraceExpiry(ctx context.Context, tokenHas
 		`UPDATE session_token_records SET hash_expires_at = ? WHERE token_hash = ?`,
 		formatTime(expiresAt.UTC()), tokenHash)
 	return err
+}
+
+// ReserveProofID records id as used until expiresAt and reports whether this call was
+// the first to record it. The insert and the check are one statement: the row is
+// inserted, or an existing row whose expiry has passed is taken over, and the
+// affected-row count tells the two outcomes from "already recorded". SQLite serializes
+// writers, so of two calls with the same id before expiresAt exactly one gets true.
+// An expiresAt that is not after the store's clock is refused with (false, nil) and
+// nothing is recorded. Expired ids are purged at most once per proofPurgeInterval.
+func (s *SQLiteSessionTokenStore) ReserveProofID(ctx context.Context, id string, expiresAt time.Time) (bool, error) {
+	if id == "" {
+		return false, errors.New("sqlite: session proof id reserve: empty id")
+	}
+	now := time.Now().UTC()
+	if !expiresAt.After(now) {
+		// An expired proof is never recorded: this store's clock decides. Compared as
+		// times, not as formatted text, which is not ordered at sub-second precision.
+		return false, nil
+	}
+	result, err := s.db.ExecContext(ctx, `
+		INSERT INTO session_proof_ids (proof_id, expires_at) VALUES (?, ?)
+		ON CONFLICT(proof_id) DO UPDATE SET expires_at = excluded.expires_at
+		WHERE session_proof_ids.expires_at <= ?`,
+		id, expiresAt.UnixNano(), now.UnixNano())
+	if err != nil {
+		return false, fmt.Errorf("sqlite: session proof id reserve failed: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("sqlite: session proof id reserve: rows affected: %w", err)
+	}
+	s.purgeProofIDs(ctx, now)
+	return n == 1, nil
+}
+
+// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per
+// store: the compare-and-swap on lastProofPurge lets one caller win each interval.
+func (s *SQLiteSessionTokenStore) purgeProofIDs(ctx context.Context, now time.Time) {
+	last := s.lastProofPurge.Load()
+	interval := s.proofPurgeInterval
+	if interval <= 0 {
+		interval = defaultProofPurgeInterval
+	}
+	if now.Unix()-last < int64(interval/time.Second) || !s.lastProofPurge.CompareAndSwap(last, now.Unix()) {
+		return
+	}
+	// Best-effort: a failed purge only leaves expired rows for the next one and must
+	// not fail the reservation that already succeeded.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM session_proof_ids WHERE expires_at <= ?`, now.UnixNano()); err != nil {
+		logging.ForComponent("storage_sqlite").Warn("Failed to purge expired session proof ids",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }

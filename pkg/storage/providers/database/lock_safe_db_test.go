@@ -136,6 +136,7 @@ func allSchemaMethods(s DatabaseSchemas) []namedSchemaMethod {
 		{"CreateBatchJobTables", s.CreateBatchJobTables},
 		{"CreateCommandTransitionsTable", s.CreateCommandTransitionsTable},
 		{"CreateSessionTokenStoreTable", s.CreateSessionTokenStoreTable},
+		{"CreateSessionProofIDsTable", s.CreateSessionProofIDsTable},
 		{"CreateTriggersTable", s.CreateTriggersTable},
 		{"CreatePushRecordsTable", s.CreatePushRecordsTable},
 		{"CreateAlertStatesTable", s.CreateAlertStatesTable},

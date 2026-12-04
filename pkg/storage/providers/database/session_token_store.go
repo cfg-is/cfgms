@@ -5,11 +5,14 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/lib/pq"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
 )
 
@@ -23,7 +26,15 @@ import (
 // pre-hashed tokenHash from session.Manager and stores it as-is.
 type DatabaseSessionTokenStore struct {
 	db *sql.DB
+
+	// lastProofPurge is the unix time of this node's last purge of expired proof IDs;
+	// proofPurgeInterval is the minimum gap between two purges (a test may shorten it).
+	lastProofPurge     atomic.Int64
+	proofPurgeInterval time.Duration
 }
+
+// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
+const defaultProofPurgeInterval = 30 * time.Second
 
 // Compile-time assertions.
 var (
@@ -42,7 +53,7 @@ type graceStamperDB interface {
 // config may contain the standard connection-pool keys used by the rest of this package:
 // "max_open_connections", "max_idle_connections", "connection_max_lifetime_minutes".
 func NewDatabaseSessionTokenStore(db *sql.DB, config map[string]interface{}) (*DatabaseSessionTokenStore, error) {
-	store := &DatabaseSessionTokenStore{db: db}
+	store := &DatabaseSessionTokenStore{db: db, proofPurgeInterval: defaultProofPurgeInterval}
 	if err := store.initializeSchema(); err != nil {
 		return nil, fmt.Errorf("database: failed to initialise session token store schema: %w", err)
 	}
@@ -65,7 +76,10 @@ func (s *DatabaseSessionTokenStore) initializeSchema() error {
 	if err := schemas.CreateSessionTokenStoreTable(ctx, s.db); err != nil {
 		return err
 	}
-	return schemas.BackfillSessionTokenStoreContinuity(ctx, s.db)
+	if err := schemas.BackfillSessionTokenStoreContinuity(ctx, s.db); err != nil {
+		return err
+	}
+	return schemas.CreateSessionProofIDsTable(ctx, s.db)
 }
 
 // Close releases the database connection pool.
@@ -189,14 +203,19 @@ func writeRow(ctx context.Context, tx *sql.Tx, tokenHash string, sess *session.S
 		loginCredentialID = sess.LoginCredentialID
 	}
 
+	// key_thumbprint and key_algorithm are absent from the DO UPDATE list on purpose: a
+	// session's device key is written when its row is inserted and never changed by an
+	// update of that row.
 	// The only dynamic fragment is the constant guard above; all values are bound parameters.
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO session_token_store
 			(token_hash, session_id, principal_id, connection_name, tenant_id,
 			 issued_at, last_activity, absolute_expires_at, hash_expires_at,
-			 assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash)
+			 assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+			 key_thumbprint, key_algorithm)
 		SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::timestamptz, $7::timestamptz,
-		       $8::timestamptz, NULL, $9::int, $10::text, $11::timestamptz, $12::bytea, $13::bytea, $14::boolean, $15::text, $16::text`+guard+`
+		       $8::timestamptz, NULL, $9::int, $10::text, $11::timestamptz, $12::bytea, $13::bytea, $14::boolean, $15::text, $16::text,
+		       $17::text, $18::text`+guard+`
 		ON CONFLICT(token_hash) DO UPDATE SET
 			session_id          = EXCLUDED.session_id,
 			principal_id        = EXCLUDED.principal_id,
@@ -229,6 +248,8 @@ func writeRow(ctx context.Context, tx *sql.Tx, tokenHash string, sess *session.S
 		sess.RootScoped,
 		sess.Channel,
 		sess.CSRFTokenHash,
+		sess.KeyThumbprint,
+		sess.KeyAlgorithm,
 	)
 	if err != nil {
 		return fmt.Errorf("database: session token write failed: %w", err)
@@ -247,7 +268,8 @@ func (s *DatabaseSessionTokenStore) Get(ctx context.Context, tokenHash string) (
 	return s.queryLiveSession(ctx, "get", `
 		SELECT session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_store
 		WHERE token_hash = $1
 		  AND (hash_expires_at IS NULL OR hash_expires_at > NOW())`,
@@ -261,7 +283,8 @@ func (s *DatabaseSessionTokenStore) GetByID(ctx context.Context, id string) (*se
 	return s.queryLiveSession(ctx, "get by id", `
 		SELECT session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_store
 		WHERE session_id = $1
 		  AND (hash_expires_at IS NULL OR hash_expires_at > NOW())
@@ -281,6 +304,7 @@ func (s *DatabaseSessionTokenStore) queryLiveSession(ctx context.Context, op, qu
 		&sess.ID, &sess.PrincipalID, &sess.ConnectionName, &sess.TenantID,
 		&sess.IssuedAt, &sess.LastActivity, &sess.AbsoluteExpiresAt,
 		&assurance, &sess.BoundIP, &lastProvenAt, &credentialID, &loginCredentialID, &sess.RootScoped, &sess.Channel, &sess.CSRFTokenHash,
+		&sess.KeyThumbprint, &sess.KeyAlgorithm,
 	)
 	if err == sql.ErrNoRows {
 		return nil, session.ErrSessionNotFound
@@ -355,7 +379,8 @@ func (s *DatabaseSessionTokenStore) ListAll(ctx context.Context) ([]*session.Ses
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT token_hash, session_id, principal_id, connection_name, tenant_id,
 		       issued_at, last_activity, absolute_expires_at,
-		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash
+		       assurance, bound_ip, last_proven_at, credential_id, login_credential_id, root_scoped, channel, csrf_token_hash,
+		       key_thumbprint, key_algorithm
 		FROM session_token_store
 		WHERE hash_expires_at IS NULL OR hash_expires_at > NOW()
 		ORDER BY issued_at`)
@@ -377,6 +402,7 @@ func (s *DatabaseSessionTokenStore) ListAll(ctx context.Context) ([]*session.Ses
 			&tokenHash, &sess.ID, &sess.PrincipalID, &sess.ConnectionName, &sess.TenantID,
 			&sess.IssuedAt, &sess.LastActivity, &sess.AbsoluteExpiresAt,
 			&assurance, &sess.BoundIP, &lastProvenAt, &credentialID, &loginCredentialID, &sess.RootScoped, &sess.Channel, &sess.CSRFTokenHash,
+			&sess.KeyThumbprint, &sess.KeyAlgorithm,
 		); err != nil {
 			return nil, fmt.Errorf("database: session token list scan failed: %w", err)
 		}
@@ -481,4 +507,53 @@ func roundToStorablePrecision(t time.Time) time.Time {
 		return t
 	}
 	return t.Round(time.Microsecond)
+}
+
+// ReserveProofID records id as used until expiresAt and reports whether this call was
+// the first to record it. The insert and the check are one statement against the
+// shared table: the row is inserted, or an existing row whose expiry has passed (by the
+// database clock, as for hash_expires_at) is taken over, and the affected-row count
+// tells the two outcomes from "already recorded". Concurrent calls on any node
+// serialize on the primary key, so exactly one of them gets true. An expiresAt that is
+// not after the database clock is refused (false, nil) and nothing is recorded. Expired ids are
+// purged at most once per proofPurgeInterval per store.
+func (s *DatabaseSessionTokenStore) ReserveProofID(ctx context.Context, id string, expiresAt time.Time) (bool, error) {
+	if id == "" {
+		return false, errors.New("database: session proof id reserve: empty id")
+	}
+	result, err := s.db.ExecContext(ctx, `
+		INSERT INTO session_proof_ids (proof_id, expires_at)
+		SELECT $1::text, $2::timestamptz WHERE $2::timestamptz > NOW()
+		ON CONFLICT (proof_id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+		WHERE session_proof_ids.expires_at <= NOW()`,
+		id, roundToStorablePrecision(expiresAt.UTC()))
+	if err != nil {
+		return false, fmt.Errorf("database: session proof id reserve failed: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("database: session proof id reserve: rows affected: %w", err)
+	}
+	s.purgeProofIDs(ctx)
+	return n == 1, nil
+}
+
+// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per
+// store: the compare-and-swap on lastProofPurge lets one caller win each interval.
+func (s *DatabaseSessionTokenStore) purgeProofIDs(ctx context.Context) {
+	now := time.Now().Unix()
+	last := s.lastProofPurge.Load()
+	interval := s.proofPurgeInterval
+	if interval <= 0 {
+		interval = defaultProofPurgeInterval
+	}
+	if now-last < int64(interval/time.Second) || !s.lastProofPurge.CompareAndSwap(last, now) {
+		return
+	}
+	// Best-effort: a failed purge only leaves expired rows for the next one and must
+	// not fail the reservation that already succeeded.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM session_proof_ids WHERE expires_at <= NOW()`); err != nil {
+		logging.ForComponent("storage_database").Warn("Failed to purge expired session proof ids",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }

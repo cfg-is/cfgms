@@ -36,6 +36,17 @@ var ErrSessionChannelMismatch = errors.New("session: session channel mismatch")
 // grace slot (or past it). The session itself is still live.
 var ErrTokenRotated = errors.New("session: token has already been rotated")
 
+// ErrSessionProofInvalid is returned when a device-bound session (ADR-014 Amendment 1)
+// is presented without a proof from its key, with a proof from another key or of
+// another algorithm, or with a proof whose one-time ID was already used. It is also
+// returned for a session with no key when Config.RequireKeyBinding is set. The
+// middleware maps it to the same generic 401 as an unknown token.
+var ErrSessionProofInvalid = errors.New("session: device key proof missing or invalid")
+
+// ErrKeyAlgorithmNotAllowed is returned at issuance when the device key's algorithm
+// is not in Config.KeyAlgorithms (ADR-014 Amendment 1, A1.5).
+var ErrKeyAlgorithmNotAllowed = errors.New("session: device key algorithm is not allowed")
+
 // Session is the runtime record for a cfg admin session (ADR-014 §2).
 // ID holds the opaque session identifier (not the bearer token; that is never stored).
 // AbsoluteExpiresAt is measured from the original connect, capping even continuously-active sessions.
@@ -93,6 +104,15 @@ type Session struct {
 	// session record so any controller node accepts the token for the whole session
 	// lifetime. Set only by Manager.BindCSRFTokenHash; preserved by Renew and Elevate.
 	CSRFTokenHash string
+	// KeyThumbprint is the RFC 7638 SHA-256 JWK thumbprint (base64url, no padding) of
+	// the device key this session is bound to, and KeyAlgorithm its JWS algorithm
+	// (ADR-014 Amendment 1, A1.3). Both are set once at issuance from
+	// IssueParams.Key and never change: Renew, Elevate and every store write carry
+	// them forward. Both are empty for a session with no device key (a browser
+	// session). Validate and Renew accept a session with a key only together with a
+	// Proof from that key in the context (WithProof).
+	KeyThumbprint string
+	KeyAlgorithm  string
 }
 
 // Config holds the lifecycle tunables for cfg admin sessions (ADR-014 §3).
@@ -115,6 +135,19 @@ type Config struct {
 	// this value, refusing to act across channels. Assigned by SetDurableSessionStore:
 	// "cli" for the cfg-CLI manager, "web" for the browser-cookie manager.
 	Channel string
+	// RequireKeyBinding makes this manager refuse every session that has no device
+	// key (ADR-014 Amendment 1, A1.9): issuance without IssueParams.Key fails with
+	// ErrSessionProofInvalid, and Validate and Renew answer ErrSessionProofInvalid
+	// for a stored session with an empty KeyThumbprint.
+	RequireKeyBinding bool
+	// KeyAlgorithms is the allowlist of device key algorithms (ADR-014 Amendment 1,
+	// A1.5). A nil or empty list means DefaultKeyAlgorithms. Names this package does
+	// not know (anything but KeyAlgorithmES256 and KeyAlgorithmES384) are ignored,
+	// and a list that names only unknown algorithms allows none. Issuance with a key
+	// of another algorithm fails with ErrKeyAlgorithmNotAllowed. Validate and Renew
+	// refuse a session bound with an algorithm that is not in the list, so removing
+	// an algorithm ends every session that uses it at once.
+	KeyAlgorithms []string
 }
 
 // DefaultConfig returns the ratified ADR-014 tunables: idle 15m, absolute 8h, grace 30s.
@@ -194,6 +227,18 @@ type Manager interface {
 	// rootScoped carries the same caller-verification contract as IssueRootScoped.
 	// Elevate remains the only way to set credentials on an existing session.
 	IssueBound(ctx context.Context, principalID, connectionName, tenantID string, rootScoped bool, loginCredentialID, credentialID []byte) (*Session, string, error)
+	// IssueWith mints a session from params. It is the one issuance path that can
+	// bind a device key (params.Key, ADR-014 Amendment 1); Issue, IssueRootScoped and
+	// IssueBound are IssueWith without a key. The caller verifies the proof the key
+	// came from and spends it with ConsumeProof before it calls IssueWith.
+	IssueWith(ctx context.Context, params IssueParams) (*Session, string, error)
+	// ConsumeProof records the one-time ID of a verified proof in the shared store and
+	// returns ErrSessionProofInvalid when that ID was recorded before, on any node. A
+	// proof that this manager already consumed (in Validate, Renew or ConsumeProof) is
+	// accepted again without a second write, so one request spends its proof once.
+	// Validate and Renew call it themselves for the proof in the context; a handler
+	// calls it only for a proof that comes with no session (issuance, login lodge).
+	ConsumeProof(ctx context.Context, proof *Proof) error
 	Validate(ctx context.Context, token string) (*Session, error)
 	Renew(ctx context.Context, token string) (*Session, string, error)
 	Revoke(ctx context.Context, id string) error
@@ -248,7 +293,9 @@ type Manager interface {
 type Store interface {
 	Set(ctx context.Context, tokenHash string, session *Session) error
 	// Update upserts tokenHash for an existing session only if session.ID still has a
-	// live row; otherwise it returns ErrSessionNotFound and writes nothing.
+	// live row; otherwise it returns ErrSessionNotFound and writes nothing. It never
+	// changes KeyThumbprint or KeyAlgorithm of a row that already exists for
+	// tokenHash: a row's device key is written once, when Set or Rotate creates it.
 	Update(ctx context.Context, tokenHash string, session *Session) error
 	// Rotate atomically replaces the session's current token. Only if session.ID still
 	// has a live row AND prevHash is its current token (no grace expiry recorded), it
@@ -268,4 +315,17 @@ type Store interface {
 	GetByID(ctx context.Context, id string) (*Session, error)
 	Delete(ctx context.Context, id string) error
 	ListAll(ctx context.Context) ([]*Session, error)
+	// ReserveProofID records id as used until expiresAt and reports whether this call
+	// was the first to record it (ADR-014 Amendment 1, A1.6). The check and the write
+	// are one atomic step for every caller that shares the store, on any node: of two
+	// calls with the same id before expiresAt, exactly one gets true. It returns
+	// false and records nothing when expiresAt is not after the store's own clock:
+	// an expired proof is never recorded, so the store's clock (one clock for every
+	// node that shares a database) is the last word on when a proof stops being
+	// usable, whatever a node's own clock says. An id whose recorded expiry has
+	// passed counts as never recorded, and can be reserved again only with an
+	// expiry that is still ahead. id is an opaque digest (the Manager derives it
+	// from the key thumbprint and the proof's jti); the store drops expired ids by
+	// itself.
+	ReserveProofID(ctx context.Context, id string, expiresAt time.Time) (bool, error)
 }
