@@ -29,23 +29,22 @@ env:
 permissions: {}
 
 jobs:
-  # One Linux build and unit pass on the MERGE COMMIT, in one job.
+  # One Linux build of every binary on the MERGE COMMIT.
   #
   # The PR side already runs every unit package natively on Linux, Windows and
   # macOS (test-suite.yml's unit-tests-* legs, cross-platform-build-pr.yml's
   # Windows/macOS legs, Issue #4219). What a PR cannot see is its combination
   # with whatever merged ahead of it, so the queue builds every binary against
-  # the merge commit and re-runs the api and controller-core groups there, beside
-  # Controller Integration Tests (Linux), the queue's floor. The heavy-providers
-  # and rest groups are not repeated here: they run on every pull request
-  # (test-suite.yml's unit-tests-heavy-providers and unit-tests-rest legs), and
-  # a 14-day review of queue failures that needed an agent fix found none caught
-  # by the second shard that used to rerun them (Issue #5972). Windows and macOS
-  # are not repeated here either.
+  # the merge commit, beside Controller Integration Tests (Linux), the queue's
+  # floor. No unit group is repeated here: the api and controller-core groups
+  # this job used to rerun are the same make targets with the same flags
+  # (-race -short) as test-suite.yml's unit-tests-api / -controller-core legs,
+  # which run on every pull request (CI trim, 2026-12-04). The heavy-providers
+  # and rest groups were dropped earlier for the same reason (Issue #5972).
   #
   # `build-gate` below `needs:` this job, so its check run does not exist
   # until it finishes. Keep that: a queue-side Build Gate with no `needs:`
-  # barrier would report before the tests it stands for.
+  # barrier would report before the build it stands for.
   native-builds:
     name: Native Build (Linux)
     permissions:
@@ -83,15 +82,8 @@ jobs:
     - name: Download dependencies
       run: bash scripts/go-fetch-retry.sh mod download
 
-    # The same make targets, and so the same packages and flags (-race -short),
-    # as test-suite.yml's unit-tests-api / -controller-core legs.
-    - name: Build all binaries and run api + controller-core groups
-      env:
-        CFGMS_TEST_INTEGRATION: "0"  # no Docker here; Controller Integration Tests (Linux) covers it
-      run: |
-        make build
-        make test-framework-api-sharded
-        make test-go-group-controller-core
+    - name: Build all binaries
+      run: make build
 
   # The Postgres-backed suites no PR job can run (Issue #4220), in parallel
   # with the native build so the queue's wall time stays at its floor (Controller

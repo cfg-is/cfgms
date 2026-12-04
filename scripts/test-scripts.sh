@@ -3827,16 +3827,17 @@ test_tier1_bootstrap() {
     rm -f "$out_file"
 }
 
-# Regression test (Issue #5972): the merge queue's Linux native build is one job
-# that runs `make build` plus the api and controller-core groups. The
-# heavy-providers and rest groups already run on every pull request
-# (test-suite.yml), so a second shard rerunning them in the queue is cost with
-# no coverage. `build-gate` must still `needs:` both the native build and the
-# Postgres job and require both to be `success`, or a failure in either would
-# stop failing the required `Build Gate` context. The workflow path is an
-# optional argument so the test can be pointed at a fixture.
+# Regression test (Issue #5972, CI trim 2026-12-04): the merge queue's Linux
+# native build is one job that runs `make build` only. Every unit group
+# (api, controller-core, heavy-providers, rest) already runs on every pull
+# request with the same make targets and flags (test-suite.yml), so rerunning
+# any of them in the queue is cost with no coverage. `build-gate` must still
+# `needs:` both the native build and the Postgres job and require both to be
+# `success`, or a failure in either would stop failing the required `Build
+# Gate` context. The workflow path is an optional argument so the test can be
+# pointed at a fixture.
 test_queue_native_build_runs_only_shard_1_content() {
-    log_test "Testing queue native build runs only the build + api + controller-core content (Issue #5972)..."
+    log_test "Testing queue native build runs only make build (Issue #5972, CI trim)..."
 
     local workflow="${1:-.github/workflows/cross-platform-build.yml}"
     if [[ ! -f "$workflow" ]]; then
@@ -3871,24 +3872,21 @@ test_queue_native_build_runs_only_shard_1_content() {
     local native_code
     native_code="$(echo "$native" | sed -E 's/^[[:space:]]*#.*$//')"
 
-    # (a) neither group the PR legs already cover runs in the queue job.
+    # (a) no unit group the PR legs already cover runs in the queue job.
     local group ok=true
-    for group in test-go-group-heavy-providers test-go-group-rest; do
+    for group in test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded test-go-group-controller-core; do
         if echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${group}([^A-Za-z0-9-]|\$)"; then
             log_fail "queue native-builds runs ${group}, which every pull request already runs (test-suite.yml)"
             ok=false
         fi
     done
 
-    # (b) the combined-revision check is still there, and the job is not
+    # (b) the combined-revision build is still there, and the job is not
     # sharded (a matrix could reintroduce a second shard).
-    local target
-    for target in "make build" "test-framework-api-sharded" "test-go-group-controller-core"; do
-        if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${target}([^A-Za-z0-9-]|\$)"; then
-            log_fail "queue native-builds no longer runs '${target}'"
-            ok=false
-        fi
-    done
+    if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])make build([^A-Za-z0-9-]|\$)"; then
+        log_fail "queue native-builds no longer runs 'make build'"
+        ok=false
+    fi
     if echo "$native_code" | grep -qE '^[[:space:]]+(matrix|shard):'; then
         log_fail "queue native-builds is sharded again (matrix/shard key present)"
         ok=false
@@ -3913,7 +3911,7 @@ test_queue_native_build_runs_only_shard_1_content() {
     fi
 
     if [[ "$ok" == true ]]; then
-        log_pass "queue native-builds: build + api + controller-core only, one job; build-gate needs and requires both native-builds and postgres-integration"
+        log_pass "queue native-builds: make build only, one job; build-gate needs and requires both native-builds and postgres-integration"
     fi
 }
 
