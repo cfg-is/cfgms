@@ -32,8 +32,7 @@ func (q *staticFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error)
 // newTestExecutionQueue creates a real ExecutionQueue backed by an InMemoryQueueStore.
 func newTestExecutionQueue() *scriptmodule.ExecutionQueue {
 	monitor := scriptmodule.NewExecutionMonitor()
-	keyManager := scriptmodule.NewEphemeralKeyManager()
-	return scriptmodule.NewExecutionQueue(monitor, keyManager, 0, "", nil, nil, 0)
+	return scriptmodule.NewExecutionQueue(monitor, 0, nil, nil, 0)
 }
 
 // newTestSynthesisManager creates a Manager backed by an in-memory SQLite store.
@@ -499,7 +498,7 @@ func (s *failingEnqueueStore) Enqueue(entry *scriptmodule.QueueEntry) error {
 
 func newFailingQueue(failOn int) *scriptmodule.ExecutionQueue {
 	store := &failingEnqueueStore{QueueStore: scriptmodule.NewInMemoryQueueStore(), failOn: failOn}
-	return scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), scriptmodule.NewEphemeralKeyManager(), 0, "", store, nil, 0)
+	return scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), 0, store, nil, 0)
 }
 
 func rollbackDevices() []fleet.StewardResult {

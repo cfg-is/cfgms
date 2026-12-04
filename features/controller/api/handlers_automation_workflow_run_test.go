@@ -176,11 +176,11 @@ func newWorkflowRunFixture(t *testing.T) *workflowRunFixture {
 
 	monitor := script.NewExecutionMonitor()
 	f.recorded = &recordingQueueStore{QueueStore: script.NewInMemoryQueueStore()}
-	f.queue2 = script.NewExecutionQueue(monitor, nil, 0, "", f.recorded, f.repo, 0)
+	f.queue2 = script.NewExecutionQueue(monitor, 0, f.recorded, f.repo, 0)
 	t.Cleanup(f.queue2.Stop)
 	f.srv.SetRunManager(controllerrun.NewManager(f.runStore, f.queue2), f.queue2)
 
-	executor := workflownodes.NewScriptStepExecutor(f.repo, monitor, nil)
+	executor := workflownodes.NewScriptStepExecutor(f.repo, monitor)
 	executor.SetExecutionQueue(f.queue2)
 	executor.SetFleetQuery(f.srv.fleetQuery)
 	executor.SetApprover(f.srv.AutomationScriptApprover())

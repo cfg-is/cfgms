@@ -2036,10 +2036,10 @@ func newPublishedRunFixture(t *testing.T) *publishedRunFixture {
 	// The shared (durable) queue store needs the cluster PostgreSQL provider; the
 	// library, workflows and accounts here are on real storage, as in the restricted
 	// script step tests, and the queue is the real queue over its in-memory store.
-	queue := scriptmodule.NewExecutionQueue(monitor, nil, 0, "", nil, library, 0)
+	queue := scriptmodule.NewExecutionQueue(monitor, 0, nil, library, 0)
 	t.Cleanup(queue.Stop)
 
-	executor := workflownodes.NewScriptStepExecutor(library, monitor, nil)
+	executor := workflownodes.NewScriptStepExecutor(library, monitor)
 	executor.SetExecutionQueue(queue)
 	executor.SetFleetQuery(fleet.NewMemoryQuery(publishedRunFleet{}))
 

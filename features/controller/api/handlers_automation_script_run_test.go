@@ -53,7 +53,7 @@ func newScriptRunFixture(t *testing.T) *scriptRunFixture {
 	require.NoError(t, err)
 	f.approvals, err = NewContentApprovalStore(f.cs)
 	require.NoError(t, err)
-	f.queue = script.NewExecutionQueue(nil, nil, 0, "", nil, f.repo, 0)
+	f.queue = script.NewExecutionQueue(nil, 0, nil, f.repo, 0)
 	t.Cleanup(f.queue.Stop)
 
 	f.srv.SetScriptRepository(f.repo)

@@ -48,25 +48,22 @@ var ErrDuplicateExecution = errors.New("duplicate execution: identical script+de
 
 // QueueEntry is the durable record stored by a QueueStore.
 type QueueEntry struct {
-	ExecutionID       string                 `json:"execution_id"`
-	DeviceID          string                 `json:"device_id"`
-	TenantID          string                 `json:"tenant_id"`
-	ScriptRef         string                 `json:"script_ref"` // Script identifier in the repository (used for latest-version lookup)
-	Shell             ShellType              `json:"shell"`
-	Parameters        map[string]string      `json:"parameters,omitempty"`
-	Environment       map[string]string      `json:"environment,omitempty"`
-	Timeout           time.Duration          `json:"timeout"`
-	QueuedAt          time.Time              `json:"queued_at"`
-	ExpiresAt         time.Time              `json:"expires_at"`
-	DispatchedAt      *time.Time             `json:"dispatched_at,omitempty"`
-	CompletedAt       *time.Time             `json:"completed_at,omitempty"`
-	State             QueueState             `json:"state"`
-	ParamHash         string                 `json:"param_hash"` // Dedup key: ComputeParamHash(scriptRef, deviceID, parameters)
-	GenerateAPIKey    bool                   `json:"generate_api_key"`
-	APIKeyTTL         time.Duration          `json:"api_key_ttl"`
-	APIKeyPermissions []string               `json:"api_key_permissions,omitempty"`
-	ExecutionContext  ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
-	Metadata          map[string]interface{} `json:"metadata,omitempty"`
+	ExecutionID      string                 `json:"execution_id"`
+	DeviceID         string                 `json:"device_id"`
+	TenantID         string                 `json:"tenant_id"`
+	ScriptRef        string                 `json:"script_ref"` // Script identifier in the repository (used for latest-version lookup)
+	Shell            ShellType              `json:"shell"`
+	Parameters       map[string]string      `json:"parameters,omitempty"`
+	Environment      map[string]string      `json:"environment,omitempty"`
+	Timeout          time.Duration          `json:"timeout"`
+	QueuedAt         time.Time              `json:"queued_at"`
+	ExpiresAt        time.Time              `json:"expires_at"`
+	DispatchedAt     *time.Time             `json:"dispatched_at,omitempty"`
+	CompletedAt      *time.Time             `json:"completed_at,omitempty"`
+	State            QueueState             `json:"state"`
+	ParamHash        string                 `json:"param_hash"`                  // Dedup key: ComputeParamHash(scriptRef, deviceID, parameters)
+	ExecutionContext ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
+	Metadata         map[string]interface{} `json:"metadata,omitempty"`
 	// Kind is QueueKindStewardAction for a structured steward action; empty or
 	// QueueKindScript for a script execution. Action is set only for actions.
 	Kind   string             `json:"kind,omitempty"`
@@ -386,11 +383,6 @@ func (s *InMemoryQueueStore) cloneEntry(entry *QueueEntry) *QueueEntry {
 		for k, v := range entry.Environment {
 			clone.Environment[k] = v
 		}
-	}
-
-	if entry.APIKeyPermissions != nil {
-		clone.APIKeyPermissions = make([]string, len(entry.APIKeyPermissions))
-		copy(clone.APIKeyPermissions, entry.APIKeyPermissions)
 	}
 
 	if entry.Metadata != nil {

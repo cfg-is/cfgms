@@ -51,12 +51,6 @@ type ScriptStepConfig struct {
 	// CaptureOutput determines if stdout/stderr should be captured
 	CaptureOutput bool `yaml:"capture_output,omitempty" json:"capture_output,omitempty"`
 
-	// GenerateAPIKey determines if an ephemeral API key should be generated
-	GenerateAPIKey bool `yaml:"generate_api_key,omitempty" json:"generate_api_key,omitempty"`
-
-	// APIKeyTTL is the time-to-live for the ephemeral API key
-	APIKeyTTL time.Duration `yaml:"api_key_ttl,omitempty" json:"api_key_ttl,omitempty"`
-
 	// ExecutionContext controls which OS user runs the script (system or logged_in_user)
 	ExecutionContext script.ExecutionContext `yaml:"execution_context,omitempty" json:"execution_context,omitempty"`
 
@@ -105,7 +99,6 @@ type ScriptNode struct {
 	config           *ScriptStepConfig
 	repository       script.ScriptRepository
 	monitor          *script.ExecutionMonitor
-	keyManager       *script.EphemeralKeyManager
 	dnaProvider      script.DNAProvider
 	configProvider   script.ConfigProvider
 	secretStore      interfaces.SecretStore
@@ -130,7 +123,7 @@ type ScriptNode struct {
 }
 
 // NewScriptNode creates a new script execution node
-func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.ScriptRepository, monitor *script.ExecutionMonitor, keyManager *script.EphemeralKeyManager) *ScriptNode {
+func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.ScriptRepository, monitor *script.ExecutionMonitor) *ScriptNode {
 	return &ScriptNode{
 		BaseNode: workflow.BaseNode{
 			ID:   id,
@@ -140,7 +133,6 @@ func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.
 		config:     config,
 		repository: repository,
 		monitor:    monitor,
-		keyManager: keyManager,
 	}
 }
 
@@ -322,30 +314,6 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 		}, err
 	}
 
-	// Generate ephemeral API key if requested
-	var apiKey *script.EphemeralAPIKey
-	if n.config.GenerateAPIKey && n.keyManager != nil {
-		ttl := n.config.APIKeyTTL
-		if ttl == 0 {
-			ttl = 1 * time.Hour // Default TTL
-		}
-		apiKey, err = n.keyManager.GenerateKey(
-			n.config.ScriptID,
-			execution.ID,
-			n.tenantID,
-			deviceIDs[0],
-			ttl,
-			script.ScriptCallbackPermissions(),
-			0, // unlimited usage
-		)
-		if err != nil {
-			return workflow.NodeOutput{
-				Success: false,
-				Error:   fmt.Sprintf("failed to generate API key: %v", err),
-			}, err
-		}
-	}
-
 	// Execute script on each device
 	results := make(map[string]*script.ExecutionResult)
 	for _, deviceID := range deviceIDs {
@@ -356,13 +324,6 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 			Timeout:          n.config.Timeout,
 			ExecutionContext: n.config.ExecutionContext,
 			Environment:      make(map[string]string),
-		}
-
-		// Add API key to environment if generated
-		if apiKey != nil {
-			scriptConfig.Environment["CFGMS_API_KEY"] = apiKey.Key
-			scriptConfig.Environment["CFGMS_EXECUTION_ID"] = execution.ID
-			scriptConfig.Environment["CFGMS_DEVICE_ID"] = deviceID
 		}
 
 		// Execute script — use secret-aware executor when bindings are configured.
@@ -444,10 +405,6 @@ ExecutionComplete:
 		"results":      results,
 	}
 
-	if apiKey != nil {
-		outputData["api_key"] = apiKey.Key
-	}
-
 	success := finalExecution.Status == script.StatusCompleted
 	errorMsg := ""
 	if !success {
@@ -496,8 +453,6 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			Shell:            n.config.Shell,
 			Parameters:       n.config.Parameters,
 			Timeout:          n.config.Timeout,
-			GenerateAPIKey:   n.config.GenerateAPIKey,
-			APIKeyTTL:        n.config.APIKeyTTL,
 			ExecutionContext: n.config.ExecutionContext,
 			Metadata:         queueMeta,
 		}
@@ -632,7 +587,6 @@ var restrictedStepKeys = map[string]bool{
 // error. A key in neither map is refused as unsupported.
 var restrictedRefusedKeys = map[string]string{
 	"inline_script": "an inline script", "secret_bindings": "secret bindings",
-	"generate_api_key": "an ephemeral API key", "api_key_ttl": "an ephemeral API key",
 	"script": "an inline script", "content": "an inline script",
 	"script_path": "a script path", "path": "a script path", "file": "a script path",
 	"script_file": "a script path", "command": "a command", "cmd": "a command",
@@ -730,7 +684,7 @@ func (n *ScriptNode) checkRestrictedConfig() error {
 }
 
 // checkRestrictedForms refuses the forms a grant must not reach: no script id, no
-// pinned version, an inline script, secret bindings, an ephemeral API key.
+// pinned version, an inline script, secret bindings.
 func (n *ScriptNode) checkRestrictedForms() error {
 	c := n.config
 	switch {
@@ -742,8 +696,6 @@ func (n *ScriptNode) checkRestrictedForms() error {
 		return fmt.Errorf("a restricted script step does not allow an inline script")
 	case len(c.SecretBindings) > 0:
 		return fmt.Errorf("a restricted script step does not allow secret bindings")
-	case c.GenerateAPIKey || c.APIKeyTTL != 0:
-		return fmt.Errorf("a restricted script step does not allow an ephemeral API key")
 	}
 	return nil
 }
@@ -1167,8 +1119,8 @@ func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*s
 // tenant and refuses when its content hash differs, so a version edited after this
 // step queued never runs. The shell comes from the library script, never from the
 // step. The pin carries no guard: the Publication, not a grant, covers this run.
-// It refuses API access: the queue gives such a step no ephemeral API key and does
-// not run a script that requires an API scope.
+// It refuses API access: the queue does not run a script that requires an API
+// scope.
 func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.VersionedScript, meta map[string]interface{}) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
@@ -1177,8 +1129,6 @@ func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.Ver
 		Shell:            vs.Metadata.Shell,
 		Parameters:       n.config.Parameters,
 		Timeout:          n.restrictedTimeout(vs),
-		GenerateAPIKey:   n.config.GenerateAPIKey,
-		APIKeyTTL:        n.config.APIKeyTTL,
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
 	}
@@ -1221,7 +1171,6 @@ func (n *ScriptNode) SetResultWaitTimeout(d time.Duration) {
 type ScriptStepExecutor struct {
 	repository       script.ScriptRepository
 	monitor          *script.ExecutionMonitor
-	keyManager       *script.EphemeralKeyManager
 	dnaProvider      script.DNAProvider
 	configProvider   script.ConfigProvider
 	secretStore      interfaces.SecretStore
@@ -1233,11 +1182,10 @@ type ScriptStepExecutor struct {
 }
 
 // NewScriptStepExecutor creates a new script step executor
-func NewScriptStepExecutor(repository script.ScriptRepository, monitor *script.ExecutionMonitor, keyManager *script.EphemeralKeyManager) *ScriptStepExecutor {
+func NewScriptStepExecutor(repository script.ScriptRepository, monitor *script.ExecutionMonitor) *ScriptStepExecutor {
 	return &ScriptStepExecutor{
 		repository: repository,
 		monitor:    monitor,
-		keyManager: keyManager,
 	}
 }
 
@@ -1249,9 +1197,10 @@ func NewScriptStepExecutor(repository script.ScriptRepository, monitor *script.E
 // the fleet with an unscoped (all-tenant) query — the same guard the
 // set_ha_role, config_scope_move and ring_health executors use.
 func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step, execution *workflow.WorkflowExecution) (workflow.StepResult, error) {
-	// A restricted execution accepts only the literal library form; refuse the
-	// raw config before parseScriptStepConfig drops the keys it does not know.
-	if err := checkRestrictedStep(step, execution); err != nil {
+	// Refuse the raw config before parseScriptStepConfig drops the keys it does not
+	// know: the API key keys on every step, and every form but the literal library
+	// form in a restricted execution.
+	if err := checkScriptStepConfig(step, execution); err != nil {
 		return workflow.StepResult{
 			Status:    workflow.StatusFailed,
 			StartTime: time.Now(),
@@ -1285,7 +1234,7 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 	}
 
 	// Create script node
-	node := NewScriptNode(step.Name, step.Name, config, e.repository, e.monitor, e.keyManager)
+	node := NewScriptNode(step.Name, step.Name, config, e.repository, e.monitor)
 	node.SetDNAProvider(e.dnaProvider)
 	node.SetConfigProvider(e.configProvider)
 	node.SetSecretStore(e.secretStore)
@@ -1355,6 +1304,17 @@ func (e *ScriptStepExecutor) SetFleetQuery(q fleet.FleetQuery) {
 // SetExecutionQueue sets the durable execution queue propagated to created script nodes.
 func (e *ScriptStepExecutor) SetExecutionQueue(q *script.ExecutionQueue) {
 	e.executionQueue = q
+}
+
+// checkScriptStepConfig refuses a raw step config before anything is parsed,
+// started or queued: the API key fields for every kind of script step
+// (unrestricted, restricted and published, workflow.CheckScriptStepAPIKey), then
+// the forms a restricted execution does not accept.
+func checkScriptStepConfig(step workflow.Step, execution *workflow.WorkflowExecution) error {
+	if err := workflow.CheckScriptStepAPIKey(step.Config); err != nil {
+		return err
+	}
+	return checkRestrictedStep(step, execution)
 }
 
 // checkRestrictedStep validates the raw step config of a restricted execution; it
@@ -1547,22 +1507,8 @@ func parseScriptStepConfig(configMap map[string]interface{}) (*ScriptStepConfig,
 	if captureOutput, ok := configMap["capture_output"].(bool); ok {
 		config.CaptureOutput = captureOutput
 	}
-	if generateAPIKey, ok := configMap["generate_api_key"].(bool); ok {
-		config.GenerateAPIKey = generateAPIKey
-	}
 	if waitForCompletion, ok := configMap["wait_for_completion"].(bool); ok {
 		config.WaitForCompletion = waitForCompletion
-	}
-
-	// Parse API key TTL
-	if apiKeyTTL, ok := configMap["api_key_ttl"].(string); ok {
-		if duration, err := time.ParseDuration(apiKeyTTL); err == nil {
-			config.APIKeyTTL = duration
-		}
-	} else if apiKeyTTLInt, ok := configMap["api_key_ttl"].(int64); ok {
-		config.APIKeyTTL = time.Duration(apiKeyTTLInt)
-	} else if apiKeyTTLInt, ok := configMap["api_key_ttl"].(int); ok {
-		config.APIKeyTTL = time.Duration(apiKeyTTLInt)
 	}
 
 	// Parse secret_bindings slice

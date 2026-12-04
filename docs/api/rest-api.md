@@ -2649,6 +2649,8 @@ Create a new workflow definition.
 
 **Response:** `201 Created` — returns the created `VersionedWorkflow` object (same shape as the list entry above).
 
+A definition with a `script` step, at any depth, whose `config` sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` (`script step sets "<key>": a script run is never given an API key; ...`) and nothing is stored. The same keys in the config of a step of another type are not refused.
+
 #### GET /api/v1/workflows/{id}
 
 Get the latest version of a workflow by name.
@@ -2683,6 +2685,8 @@ Replace a workflow definition. Creates a new stored version; the `name` field in
 **Request Body:** Same shape as `POST /api/v1/workflows`.
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
+
+A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
 
 #### DELETE /api/v1/workflows/{id}
 
@@ -2847,7 +2851,7 @@ Validate a workflow definition without saving or running it. The body has the sa
 
 **Response:** `200 OK`
 
-An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
+An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
 
 ### Parse and Render Workflow YAML
 
@@ -3379,7 +3383,7 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
 
-Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command, secret bindings and an ephemeral API key are refused. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
+Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
 
 #### cfg commands
 

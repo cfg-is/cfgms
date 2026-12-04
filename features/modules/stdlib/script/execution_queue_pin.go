@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 )
@@ -48,8 +47,8 @@ var (
 	// ErrGuardFailed reports that the run guard no longer holds; the command is cancelled.
 	ErrGuardFailed = errors.New("execution guard failed")
 	// ErrAPIScopeNotGrantable reports an execution that refuses API access (a
-	// guarded one, or one whose pin carries no API access) and asks for an
-	// ephemeral API key or whose script requires an API scope.
+	// guarded one, or one whose pin carries no API access) whose script requires
+	// an API scope.
 	ErrAPIScopeNotGrantable = errors.New("pinned script requires an API scope")
 )
 
@@ -71,25 +70,25 @@ type executionGuard struct{ runID, grantID string }
 // WithPin pins the execution to the owner library object that was evaluated.
 // QueueExecution persists it; prepare resolves exactly that owner and version
 // and refuses when the recomputed approval hash differs. The pin carries API
-// access: unless the execution is also guarded, it may get an ephemeral API key
-// and run a script that requires an API scope.
+// access: unless the execution is also guarded, it may run a script that requires
+// an API scope.
 func (e *QueuedExecution) WithPin(ownerTenant, version, approvalHash string) *QueuedExecution {
 	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash, apiAccess: true}
 	return e
 }
 
-// WithPinNoAPIAccess is WithPin without API access: prepare refuses an ephemeral
-// API key and a script that requires an API scope with ErrAPIScopeNotGrantable, as
-// it does for a guarded execution.
+// WithPinNoAPIAccess is WithPin without API access: prepare refuses a script that
+// requires an API scope with ErrAPIScopeNotGrantable, as it does for a guarded
+// execution.
 func (e *QueuedExecution) WithPinNoAPIAccess(ownerTenant, version, approvalHash string) *QueuedExecution {
 	e.WithPin(ownerTenant, version, approvalHash)
 	e.pin.apiAccess = false
 	return e
 }
 
-// refusesAPIAccess reports whether prepare must refuse an ephemeral API key and a
-// script that requires an API scope. Only an unguarded pin that carries API
-// access, and an execution with no pin at all, are not refused.
+// refusesAPIAccess reports whether prepare must refuse a script that requires an
+// API scope. Only an unguarded pin that carries API access, and an execution with
+// no pin at all, are not refused.
 func (e *QueuedExecution) refusesAPIAccess() bool {
 	return e.guard != nil || (e.pin != nil && !e.pin.apiAccess)
 }
@@ -124,7 +123,6 @@ func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
 	c.QueuedAt, c.ExpiresAt, c.State = time.Time{}, time.Time{}, ""
 	c.Parameters = maps.Clone(e.Parameters)
 	c.Environment = maps.Clone(e.Environment)
-	c.APIKeyPermissions = slices.Clone(e.APIKeyPermissions)
 	c.Action = e.Action.clone()
 	c.Metadata = make(map[string]interface{}, len(e.Metadata))
 	for k, v := range e.Metadata {

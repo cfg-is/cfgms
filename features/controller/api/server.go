@@ -1605,7 +1605,7 @@ func (s *Server) stopAuditAndServices(ctx context.Context, errs *closeErrors) {
 	}
 
 	errs.enter("execution queue and config service")
-	// Stop the execution queue, which also stops its EphemeralKeyManager goroutine.
+	// Stop the execution queue's background maintenance goroutine.
 	if s.runExecutionQueue != nil {
 		s.runExecutionQueue.Stop()
 	}

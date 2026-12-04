@@ -340,7 +340,7 @@ func TestPublished_StepRefusals(t *testing.T) {
 			"script_id": "inventory", "script_version": "1.0.0", "devices": []interface{}{"dev-of-client-2"},
 		},
 	}
-	executor := NewScriptStepExecutor(f.repo, f.monitor, nil)
+	executor := NewScriptStepExecutor(f.repo, f.monitor)
 	executor.SetExecutionQueue(f.queue)
 	executor.SetFleetQuery(fleetOf(map[string]string{rsDevice: rsRunTenant, "dev-of-client-2": "client-2"}))
 
@@ -461,19 +461,6 @@ func (f *publishedFixture) dequeuePublished(t *testing.T, step workflow.Step) *s
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	return entries[0]
-}
-
-func TestPublished_StepWithGenerateAPIKeyIsRefusedAtPrepare(t *testing.T) {
-	f := newPublishedFixture(t)
-	step := publishedStep("collect", "inventory")
-	step.Config["generate_api_key"] = true
-	entry := f.dequeuePublished(t, step)
-	require.True(t, entry.GenerateAPIKey, "the step's generate_api_key reaches the queue entry")
-	assert.NotContains(t, entry.Metadata, script.MetaPinAPIAccess)
-
-	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
-	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
-	assert.Nil(t, prepared)
 }
 
 func TestPublished_StepOfScriptRequiringAPIScopeIsRefusedAtPrepare(t *testing.T) {

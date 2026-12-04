@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -38,39 +39,65 @@ var freeFormKeys = map[string]bool{"config": true, "variables": true, "parameter
 // definition's JSON form, so a step container added later cannot hide a
 // reference from it.
 func ContainsFilesystemWorkflowReference(w Workflow) (bool, error) {
+	tree, err := definitionTree(w)
+	if err != nil {
+		return false, err
+	}
+	return walkDefinition(tree, workflowPathIn) != "", nil
+}
+
+// workflowPathIn returns "workflow_path" when obj carries a non-empty
+// workflow_path, and "" otherwise.
+func workflowPathIn(obj map[string]interface{}) string {
+	if s, ok := obj["workflow_path"].(string); ok && s != "" {
+		return "workflow_path"
+	}
+	return ""
+}
+
+// definitionTree returns w's JSON form as generic maps and slices, the form
+// walkDefinition inspects.
+func definitionTree(w Workflow) (interface{}, error) {
 	data, err := json.Marshal(w)
 	if err != nil {
-		return false, fmt.Errorf("inspect workflow definition: %w", err)
+		return nil, fmt.Errorf("inspect workflow definition: %w", err)
 	}
 	var tree interface{}
 	if err := json.Unmarshal(data, &tree); err != nil {
-		return false, fmt.Errorf("inspect workflow definition: %w", err)
+		return nil, fmt.Errorf("inspect workflow definition: %w", err)
 	}
-	return containsWorkflowPath(tree), nil
+	return tree, nil
 }
 
-func containsWorkflowPath(node interface{}) bool {
+// walkDefinition calls visit on every object of a definition tree and returns the
+// first non-empty result, or "". Objects are visited parent first, keys in sorted
+// order and arrays in order, so the result does not depend on map iteration. It
+// does not descend into freeFormKeys values: they are author data, not definition
+// structure (visit still sees them on the object that holds them).
+func walkDefinition(node interface{}, visit func(map[string]interface{}) string) string {
 	switch v := node.(type) {
 	case map[string]interface{}:
-		for key, child := range v {
-			if key == "workflow_path" {
-				if s, ok := child.(string); ok && s != "" {
-					return true
-				}
+		if found := visit(v); found != "" {
+			return found
+		}
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			if !freeFormKeys[key] {
+				keys = append(keys, key)
 			}
-			if freeFormKeys[key] {
-				continue
-			}
-			if containsWorkflowPath(child) {
-				return true
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if found := walkDefinition(v[key], visit); found != "" {
+				return found
 			}
 		}
 	case []interface{}:
 		for _, child := range v {
-			if containsWorkflowPath(child) {
-				return true
+			if found := walkDefinition(child, visit); found != "" {
+				return found
 			}
 		}
 	}
-	return false
+	return ""
 }

@@ -88,7 +88,7 @@ func newPinFixture(t *testing.T) *pinFixture {
 // models a controller restart over the same store.
 func (f *pinFixture) queue(t *testing.T) *script.ExecutionQueue {
 	t.Helper()
-	q := script.NewExecutionQueue(nil, nil, 0, "", f.store, f.repo, 0)
+	q := script.NewExecutionQueue(nil, 0, f.store, f.repo, 0)
 	t.Cleanup(q.Stop)
 	return q
 }
@@ -311,13 +311,13 @@ func TestQueuePin_IncompletePinRejectedAtQueue(t *testing.T) {
 	require.ErrorIs(t, q.QueueExecution(pinDevice, qe), script.ErrPinMismatch)
 }
 
-func TestQueuePin_NeverMintsAnAPIKey(t *testing.T) {
+func TestQueuePin_GuardedPinRefusesAPIScope(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
 	q.SetGuardResolver(func(context.Context, string, string) error { return nil })
 	qe := pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")
-	qe.GenerateAPIKey = true
+	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
 	require.NoError(t, q.QueueExecution(pinDevice, qe))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
@@ -337,15 +337,6 @@ func (f *pinFixture) putNewer(t *testing.T, tenant, id, content string) {
 	require.NoError(t, gr.Update(v2))
 }
 
-func (f *pinFixture) keyedQueue(t *testing.T) *script.ExecutionQueue {
-	t.Helper()
-	km := script.NewEphemeralKeyManager()
-	t.Cleanup(km.Stop)
-	q := script.NewExecutionQueue(nil, km, 0, "", f.store, f.repo, 0)
-	t.Cleanup(q.Stop)
-	return q
-}
-
 func (f *pinFixture) dequeueOne(t *testing.T, q *script.ExecutionQueue) *script.QueuedExecution {
 	t.Helper()
 	got, err := q.DequeueForDevice(pinDevice)
@@ -354,18 +345,15 @@ func (f *pinFixture) dequeueOne(t *testing.T, q *script.ExecutionQueue) *script.
 	return got[0]
 }
 
-func TestQueuePin_UnguardedPinMintsAPIKey(t *testing.T) {
+func TestQueuePin_UnguardedPinDeliversPinnedVersionWithoutAPIKey(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
-	q := f.keyedQueue(t)
-	qe := pinned("e1", "msp", vs)
-	qe.GenerateAPIKey = true
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
+	q := f.queue(t)
+	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 	require.NoError(t, err)
-	assert.NotEmpty(t, prep.Environment["CFGMS_API_KEY"])
-	assert.Equal(t, prep.EphemeralKey, prep.Environment["CFGMS_API_KEY"])
+	assert.NotContains(t, prep.Environment, "CFGMS_API_KEY")
 	assert.Equal(t, "echo ok\n", prep.ScriptContent)
 	assert.Equal(t, "1.0.0", prep.ScriptVersion)
 }
@@ -390,8 +378,6 @@ func retryFixture(vs *script.VersionedScript) *script.QueuedExecution {
 	qe := pinned("e1", "msp", vs)
 	qe.Parameters = map[string]string{"p": "1"}
 	qe.Environment = map[string]string{"E": "v"}
-	qe.GenerateAPIKey = true
-	qe.APIKeyTTL = time.Minute
 	qe.ExecutionContext = script.ExecutionContextLoggedInUser
 	qe.Metadata = map[string]interface{}{"job_id": "j1"}
 	return qe
@@ -484,8 +470,6 @@ func TestRetryCopy_KeepsFieldsAndDoesNotAliasOriginal(t *testing.T) {
 	assert.Equal(t, orig.Timeout, c.Timeout)
 	assert.Equal(t, orig.Parameters, c.Parameters)
 	assert.Equal(t, orig.Environment, c.Environment)
-	assert.True(t, c.GenerateAPIKey)
-	assert.Equal(t, orig.APIKeyTTL, c.APIKeyTTL)
 	assert.Equal(t, orig.ExecutionContext, c.ExecutionContext)
 	assert.Equal(t, "j1", c.Metadata["job_id"])
 	assert.True(t, c.QueuedAt.IsZero())
@@ -506,19 +490,6 @@ func pinnedNoAPIAccess(execID, owner string, vs *script.VersionedScript) *script
 		ExecutionID: execID, ScriptID: vs.Metadata.ID, ScriptRef: vs.Metadata.ID,
 		Shell: script.ShellBash, Timeout: time.Minute,
 	}).WithPinNoAPIAccess(owner, vs.Metadata.Version.String(), script.ScriptApprovalHash(owner, vs))
-}
-
-func TestQueuePin_NoAPIAccessPinRefusesAPIKey(t *testing.T) {
-	f := newPinFixture(t)
-	vs := f.put(t, "msp", "clean", "echo ok\n")
-	q := f.keyedQueue(t)
-	qe := pinnedNoAPIAccess("e1", "msp", vs)
-	qe.GenerateAPIKey = true
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
-
-	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
-	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
-	assert.Nil(t, prep)
 }
 
 func TestQueuePin_NoAPIAccessPinRefusesAPIScope(t *testing.T) {
@@ -559,10 +530,10 @@ func TestQueuePin_NoAPIAccessPinRefusesAPIScope(t *testing.T) {
 	}
 }
 
-func TestQueuePin_NoAPIAccessPinWithoutKeyOrScopeDeliversPinnedVersion(t *testing.T) {
+func TestQueuePin_NoAPIAccessPinWithoutScopeDeliversPinnedVersion(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
-	q := f.keyedQueue(t)
+	q := f.queue(t)
 	q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) { return nil, nil })
 	require.NoError(t, q.QueueExecution(pinDevice, pinnedNoAPIAccess("e1", "msp", vs)))
 
@@ -570,17 +541,17 @@ func TestQueuePin_NoAPIAccessPinWithoutKeyOrScopeDeliversPinnedVersion(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, "echo ok\n", prep.ScriptContent)
 	assert.Equal(t, "1.0.0", prep.ScriptVersion)
-	assert.Empty(t, prep.Environment["CFGMS_API_KEY"])
+	assert.NotContains(t, prep.Environment, "CFGMS_API_KEY")
 }
 
 func TestQueuePin_NoAPIAccessPinStillRefusesAfterRestartAndRetry(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	qe := pinnedNoAPIAccess("e1", "msp", vs)
-	qe.GenerateAPIKey = true
-	require.NoError(t, f.keyedQueue(t).QueueExecution(pinDevice, qe))
+	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
+	require.NoError(t, f.queue(t).QueueExecution(pinDevice, qe))
 
-	q := f.keyedQueue(t)
+	q := f.queue(t)
 	first := f.dequeueOne(t, q)
 	assert.NotContains(t, first.Metadata, script.MetaPinAPIAccess)
 	require.NoError(t, q.AcknowledgeCompletion(first.ExecutionID, pinDevice, script.QueueStateFailed, nil))
@@ -598,18 +569,18 @@ func TestQueuePin_APIAccessSurvivesRestartAndRetry(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	qe := pinned("e1", "msp", vs)
-	qe.GenerateAPIKey = true
-	require.NoError(t, f.keyedQueue(t).QueueExecution(pinDevice, qe))
+	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
+	require.NoError(t, f.queue(t).QueueExecution(pinDevice, qe))
 
-	q := f.keyedQueue(t)
+	q := f.queue(t)
 	first := f.dequeueOne(t, q)
 	assert.Equal(t, true, first.Metadata[script.MetaPinAPIAccess])
 	require.NoError(t, q.AcknowledgeCompletion(first.ExecutionID, pinDevice, script.QueueStateFailed, nil))
 	require.NoError(t, q.QueueExecution(pinDevice, first.RetryCopy("e2")))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
-	require.NoError(t, err)
-	assert.NotEmpty(t, prep.Environment["CFGMS_API_KEY"])
+	require.NoError(t, err, "an unguarded pin with API access runs a script that requires an API scope")
+	assert.NotContains(t, prep.Environment, "CFGMS_API_KEY")
 	assert.Equal(t, "1.0.0", prep.ScriptVersion)
 }
 
@@ -633,7 +604,7 @@ func TestQueuePin_GuardedEntryStoresNoAPIAccessKey(t *testing.T) {
 
 // storedPinnedEntry writes a pinned entry straight into the store, as a controller
 // version that knew no API access key did, plus extra reserved keys.
-func (f *pinFixture) storedPinnedEntry(t *testing.T, vs *script.VersionedScript, generateKey bool, extra map[string]interface{}) {
+func (f *pinFixture) storedPinnedEntry(t *testing.T, vs *script.VersionedScript, extra map[string]interface{}) {
 	t.Helper()
 	meta := map[string]interface{}{
 		script.MetaPinOwnerTenant:  "msp",
@@ -647,29 +618,20 @@ func (f *pinFixture) storedPinnedEntry(t *testing.T, vs *script.VersionedScript,
 	require.NoError(t, f.store.Enqueue(&script.QueueEntry{
 		ExecutionID: "e1", DeviceID: pinDevice, ScriptRef: "clean", Shell: script.ShellBash,
 		QueuedAt: now, ExpiresAt: now.Add(time.Hour), State: script.QueueStateQueued,
-		GenerateAPIKey: generateKey, Metadata: meta,
+		Metadata: meta,
 	}))
 }
 
-func TestQueuePin_StoredPinWithoutAPIAccessRefusesKeyAndScope(t *testing.T) {
+func TestQueuePin_StoredPinWithoutAPIAccessRefusesScope(t *testing.T) {
 	stored := map[string]map[string]interface{}{
 		"pinned before the key existed": nil,
 		"key stored as false":           {script.MetaPinAPIAccess: false},
 		"key stored as a string":        {script.MetaPinAPIAccess: "true"},
 	}
 	for name, extra := range stored {
-		t.Run(name+"/api key", func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			f := newPinFixture(t)
-			f.storedPinnedEntry(t, f.put(t, "msp", "clean", "echo ok\n"), true, extra)
-			q := f.keyedQueue(t)
-
-			prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
-			require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
-			assert.Nil(t, prep)
-		})
-		t.Run(name+"/api scope", func(t *testing.T) {
-			f := newPinFixture(t)
-			f.storedPinnedEntry(t, f.put(t, "msp", "clean", "echo ok\n"), false, extra)
+			f.storedPinnedEntry(t, f.put(t, "msp", "clean", "echo ok\n"), extra)
 			q := f.queue(t)
 			q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
 				return []string{"steward:read-scripts"}, nil

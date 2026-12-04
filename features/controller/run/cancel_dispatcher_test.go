@@ -91,9 +91,7 @@ func (p *cancelTestCP) sentCount() int {
 func newCancelTestQueue(t *testing.T) *script.ExecutionQueue {
 	t.Helper()
 	monitor := script.NewExecutionMonitor()
-	keyManager := script.NewEphemeralKeyManager()
-	t.Cleanup(keyManager.Stop)
-	q := script.NewExecutionQueue(monitor, keyManager, time.Hour, "https://localhost:8080", nil, nil, time.Hour)
+	q := script.NewExecutionQueue(monitor, time.Hour, nil, nil, time.Hour)
 	t.Cleanup(q.Stop)
 	return q
 }
