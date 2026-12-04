@@ -36,11 +36,15 @@ jobs:
   # Windows/macOS legs, Issue #4219). What a PR cannot see is its combination
   # with whatever merged ahead of it, so the queue builds every binary against
   # the merge commit, beside Controller Integration Tests (Linux), the queue's
-  # floor. No unit group is repeated here: the api and controller-core groups
-  # this job used to rerun are the same make targets with the same flags
-  # (-race -short) as test-suite.yml's unit-tests-api / -controller-core legs,
-  # which run on every pull request (CI trim, 2026-12-04). The heavy-providers
-  # and rest groups were dropped earlier for the same reason (Issue #5972).
+  # floor. No unit group runs here. The api and controller-core groups this job
+  # used to rerun were dropped in the CI trim (2026-12-04, plan Q3, founder
+  # plan A): the PR runs them (test-suite.yml's unit-tests-api /
+  # -controller-core legs, same targets and flags) on the PR head only, so
+  # their run on the merge commit is a real, accepted loss of coverage. A test
+  # that passes on its PR and fails only in combination with what merged ahead
+  # of it is no longer caught before it lands: queue run 44442929275 caught
+  # TestWorkflowExecute_EditedVersionNeedsPublishingAgain exactly that way.
+  # The heavy-providers and rest groups were dropped earlier (Issue #5972).
   #
   # `build-gate` below `needs:` this job, so its check run does not exist
   # until it finishes. Keep that: a queue-side Build Gate with no `needs:`

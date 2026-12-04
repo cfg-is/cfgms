@@ -28,7 +28,10 @@ name: Cross-Platform Build Validation (PR)
 # F1 = A, 2026-12-02): pull requests skip a Windows leg whose package closure
 # they do not touch (scripts/windows-pr-filter.sh), so a daily full run
 # catches flakes and anything the filter misses. Neither event is a merge
-# queue event, so the invariant above holds.
+# queue event, so the invariant above holds. Neither posts a `Build Gate`
+# check either: build-gate-pr-stub runs on pull_request only. A failed
+# scheduled run shows only on the Actions run page; nothing notifies anyone of
+# it yet (follow-up, see docs/development/ci-test-tiers.md).
 #
 # Issue #4219: the PR side used to be cross-compile-check alone, with every
 # native build/test deferred to the queue — but 15 of the last 15 queue
@@ -106,7 +109,7 @@ jobs:
       contents: read
       pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.filter.outputs.code }}
       macos: ${{ steps.macos.outputs.macos }}
@@ -1444,7 +1447,11 @@ jobs:
       - macos-brew-live
       - e2e
     runs-on: ubuntu-latest
-    if: always()
+    # Pull requests only. The daily schedule and a manual dispatch run every
+    # leg on the default branch, but must not post a `Build Gate` check there:
+    # it would land on the branch head, where the test cell counts a failed
+    # required check name as not green. Their leg results are on the run page.
+    if: always() && github.event_name == 'pull_request'
     steps:
     # Only to read scripts/macos-gate-rule.sh, the acceptance rule for a
     # skipped macOS or Windows leg.

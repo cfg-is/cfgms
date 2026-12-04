@@ -1209,6 +1209,68 @@ codeql_merge_group_context_ok() {
     return 1
 }
 
+# codeql_stub_behaviour_ok <codeql-analysis.yml>: the analyze job is skipped on
+# merge_group (job-level if:), and the CodeQL summary job's script exits 0 on
+# merge_group only when analyze was skipped, and off merge_group only when it
+# succeeded. The summary script is extracted and run for each case.
+codeql_stub_behaviour_ok() {
+    local wf="$1" tmp rc ev res want
+    awk '$0 == "  analyze:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: github.event_name != 'merge_group'" || return 1
+    tmp=$(mktemp -d)
+    awk '$0 == "  codeql-summary:" { on = 1; next }
+         on && /^  [a-z0-9-]+:$/ { exit }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/summary.sh"
+    if [[ ! -s "$tmp/summary.sh" ]]; then rm -rf "$tmp"; return 1; fi
+    for row in merge_group:skipped:0 merge_group:success:1 merge_group:failure:1 merge_group:cancelled:1 \
+               pull_request:success:0 pull_request:skipped:1 pull_request:failure:1 \
+               schedule:success:0 schedule:skipped:1 push:success:0 push:cancelled:1; do
+        IFS=: read -r ev res want <<< "$row"
+        rc=0
+        EVENT_NAME="$ev" ANALYZE_RESULT="$res" bash "$tmp/summary.sh" >/dev/null 2>&1 || rc=$?
+        [[ "$rc" -ne 0 ]] && rc=1
+        if [[ "$rc" != "$want" ]]; then rm -rf "$tmp"; return 1; fi
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+test_codeql_merge_group_stub_behaviour() {
+    log_test "Testing CodeQL skips analyze on merge_group and the CodeQL gate passes there only on a skipped analyze..."
+
+    local analysis="${1:-.github/workflows/codeql-analysis.yml}"
+    if [[ ! -f "$analysis" ]]; then
+        log_fail "CodeQL stub behaviour: $analysis not found"
+        return
+    fi
+    if ! codeql_stub_behaviour_ok "$analysis"; then
+        log_fail "CodeQL stub behaviour: analyze is not skipped on merge_group, or the CodeQL gate's exit code is wrong for an event/result pair (merge_group passes only on skipped; other events only on success)"
+        return
+    fi
+
+    # Each mutation must be rejected, or the check above proves nothing.
+    local tmp_dir label
+    tmp_dir="$(mktemp -d)"
+    sed "/^    if: github.event_name != 'merge_group'\$/d" "$analysis" > "$tmp_dir/m1.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "skipped" \]; then/if true; then/' "$analysis" > "$tmp_dir/m2.yml"
+    sed 's/if \[ "${EVENT_NAME}" = "merge_group" \]; then/if [ "${EVENT_NAME}" != "pull_request" ]; then/' "$analysis" > "$tmp_dir/m3.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "success" \]; then/if [ "${ANALYZE_RESULT}" != "failure" ]; then/' "$analysis" > "$tmp_dir/m4.yml"
+    for label in "m1:analyze if: removed" "m2:merge_group branch passes any result" "m3:stub branch taken off pull_request" "m4:non-merge_group passes a skipped analyze"; do
+        local m="${label%%:*}"
+        if cmp -s "$analysis" "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour mutation (${label#*:}) changed nothing in $analysis (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if codeql_stub_behaviour_ok "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour check accepted a mutation: ${label#*:}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "CodeQL analyze is skipped on merge_group; the CodeQL gate exits 0 there only on a skipped analyze and elsewhere only on success; four mutations are rejected"
+}
+
 test_codeql_context_present_on_merge_group() {
     log_test "Testing a CodeQL job runs on merge_group (Issue #5973)..."
 
@@ -2894,6 +2956,52 @@ test_build_gate_windows_legs() {
         return
     fi
 
+    # The windows step accepts the filter's output only when it is exactly
+    # the six legs in order, each true or false; anything else runs every leg.
+    # Run the step's own script against a stand-in filter.
+    local tmp
+    tmp=$(mktemp -d)
+    awk '/- name: Detect Windows package closure changes/ { on = 1 }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/step.sh"
+    mkdir -p "$tmp/ws/scripts" "$tmp/bin"
+    printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/gh"
+    chmod +x "$tmp/bin/gh"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$FAKE_OUT"\nexit "${FAKE_RC:-0}"\n' > "$tmp/ws/scripts/windows-pr-filter.sh"
+    local six=$'win_api=false\nwin_controller=true\nwin_steward=false\nwin_cmd=false\nwin_cmd_steward=true\nwin_rest=false'
+    local every=$'win_api=true\nwin_controller=true\nwin_steward=true\nwin_cmd=true\nwin_cmd_steward=true\nwin_rest=true'
+    # step_out <filter stdout> <filter exit>: the step's GITHUB_OUTPUT.
+    step_out() {
+        : > "$tmp/out"
+        (cd "$tmp/ws" && PATH="$tmp/bin:$PATH" FAKE_OUT="$1" FAKE_RC="$2" EVENT_NAME=pull_request CODE=true CODE_DEFECT=false \
+            PR_NUMBER=1 GITHUB_REPOSITORY=acme-corp/zz GH_TOKEN=zz GITHUB_OUTPUT="$tmp/out" bash "$tmp/step.sh" >/dev/null 2>&1)
+        cat "$tmp/out"
+    }
+    local got case_label case_out case_rc case_want
+    for row in "six valid lines|${six}|0|${six}" \
+               "a seventh line|${six}"$'\nwin_extra=false'"|0|${every}" \
+               "five lines|$(head -5 <<< "$six")|0|${every}" \
+               "legs out of order|$(sed -n 2p <<< "$six"; sed -n 1p <<< "$six"; sed -n 3,6p <<< "$six")|0|${every}" \
+               "a bad value|${six/win_rest=false/win_rest=maybe}|0|${every}" \
+               "a non-zero filter exit|${six}|1|${every}"; do
+        IFS='|' read -r -d '' case_label case_out case_rc case_want <<< "$row" || true
+        case_want="${case_want%$'\n'}"
+        got=$(step_out "$case_out" "$case_rc")
+        if [[ "$got" != "$case_want" ]]; then
+            log_fail "the windows step, filter output with ${case_label}: want '$(tr '\n' ' ' <<< "$case_want")', got '$(tr '\n' ' ' <<< "$got")'"
+            rm -rf "$tmp"; return
+        fi
+    done
+    rm -rf "$tmp"
+
+    # Build Gate posts only on pull requests: a schedule or manual run on the
+    # default branch must not put a `Build Gate` check on the branch head.
+    if ! awk '$0 == "  build-gate-pr-stub:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: always() && github.event_name == 'pull_request'"; then
+        log_fail "build-gate-pr-stub is not gated on exactly: always() && github.event_name == 'pull_request' (a schedule run would post Build Gate on the default branch)"
+        return
+    fi
+
     # The daily full run on the default branch.
     if ! awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$wf" | grep -qE "^    - cron: '[^']+'"; then
         log_fail "$wf has no schedule trigger for the daily full Windows run"
@@ -2904,7 +3012,7 @@ test_build_gate_windows_legs() {
         return
     fi
 
-    log_pass "build-gate-pr-stub judges all nine Windows legs with macos-gate-rule.sh and their own win_* outputs; legs are gated per output; a daily schedule runs them all"
+    log_pass "build-gate-pr-stub judges all nine Windows legs with macos-gate-rule.sh and their own win_* outputs; legs are gated per output; the windows step accepts only six well-formed lines; a daily schedule runs every leg and posts no Build Gate"
 }
 
 # scripts/windows-pr-filter.sh against the real repository (CI trim, F1 = A):
@@ -2990,7 +3098,8 @@ test_windows_pr_filter() {
         fi
         case "$leg" in
             win_api) want_smoke="features/controller/api" ;;
-            win_controller) want_smoke="features/controller/commands" ;;
+            win_controller) want_smoke=$'features/controller/commands\nfeatures/controller/server' ;;
+            win_steward) want_smoke="features/steward/factory" ;;
             win_rest) want_smoke="pkg/secrets/providers/oskeychain" ;;
             *) want_smoke="" ;;
         esac
@@ -3015,7 +3124,7 @@ test_windows_pr_filter() {
     check_legs "non-Go file in ${api_only}" "win_api=true,win_cmd=false" "${api_only}/zz_changed.txt" || { rm -rf "$tmp"; return; }
     # Rule 4: any .go file runs the legs that hold a repository Go scanner,
     # and only those, when no closure holds the file.
-    check_legs "a .go file outside every closure" "win_api=true,win_controller=true,win_steward=false,win_cmd=false,win_cmd_steward=false,win_rest=true" zz_unmapped_dir/zz.go || { rm -rf "$tmp"; return; }
+    check_legs "a .go file outside every closure" "win_api=true,win_controller=true,win_steward=true,win_cmd=false,win_cmd_steward=false,win_rest=true" zz_unmapped_dir/zz.go || { rm -rf "$tmp"; return; }
     check_legs "a non-Go file outside every closure" "win_api=false,win_controller=false,win_rest=false" zz_unmapped_dir/zz.txt || { rm -rf "$tmp"; return; }
     # Testdata of a closure package.
     local td="" d
@@ -3029,6 +3138,28 @@ test_windows_pr_filter() {
     check_legs "the cmd/steward shard budget wrapper" "win_cmd_steward=true,win_cmd=false,win_api=false" scripts/cmd-steward-shard-budget.sh || { rm -rf "$tmp"; return; }
     check_legs "an examples/ci-runners/ config" "win_rest=true,win_cmd=false,win_api=false" examples/ci-runners/zz.yaml || { rm -rf "$tmp"; return; }
     check_legs "a stdlib module.yaml" "win_steward=true,win_cmd=false" features/modules/stdlib/zz_new_module/module.yaml || { rm -rf "$tmp"; return; }
+    # Files read through relative paths (rule 3; rule 4 found the readers).
+    check_legs "a workflow example (cmd/cfg/cmd globs them)" "win_cmd=true,win_api=false,win_rest=false" features/workflow/examples/zz-example.yaml || { rm -rf "$tmp"; return; }
+    check_legs "a workflow template (features/controller/api parses one; the templates package is in the win_rest closure)" "win_api=true,win_cmd=false,win_rest=true" features/workflow/templates/promote-hv-role.yaml || { rm -rf "$tmp"; return; }
+    check_legs "an HA test fixture (features/controller/server loads it)" "win_controller=true,win_api=false,win_rest=false" test/fixtures/ha/controller-ha.cfg || { rm -rf "$tmp"; return; }
+    check_legs "docker-compose.test.yml (controller/server and pkg/migrate/blob read it)" "win_controller=true,win_rest=true,win_api=false,win_cmd=false" docker-compose.test.yml || { rm -rf "$tmp"; return; }
+    check_legs "a docs/examples/ role config (stdlib/time reads one)" "win_rest=true,win_api=false,win_cmd=false" docs/examples/role-configs/time-sync.cfg || { rm -rf "$tmp"; return; }
+    check_legs "any .cfg under docs/ (stdlib/file walks them)" "win_rest=true,win_cmd=false" docs/zz_new_area/zz.cfg || { rm -rf "$tmp"; return; }
+    check_legs "a .md beside the docs .cfg files" "win_rest=false" docs/zz_new_area/zz.md || { rm -rf "$tmp"; return; }
+    check_legs "the controller Dockerfile (controller/config reads it)" "win_controller=true,win_api=false" cmd/controller/Dockerfile || { rm -rf "$tmp"; return; }
+    check_legs "the dna snapshot fixture (cmd/steward and dnasnapshot read it)" "win_cmd_steward=true,win_rest=true" features/steward/dna/testdata/dna_snapshot.json || { rm -rf "$tmp"; return; }
+
+    # Rule 2 embed: a file a closure package embeds from a subdirectory that is
+    # neither a package directory nor testdata/ matches only through
+    # EmbedFiles. cmd/cfg/cmd embeds templates/promote-hv-role.yaml.
+    local embed_pkg=cmd/cfg/cmd embed_rel=templates/promote-hv-role.yaml
+    if ! grep -qxF "$embed_pkg" <<< "$cmd_closure" \
+        || grep -qxF "$embed_pkg/${embed_rel%/*}" <<< "$cmd_closure" \
+        || ! GOOS=windows go list -f '{{range .EmbedFiles}}{{.}}{{"\n"}}{{end}}' "./$embed_pkg" 2>/dev/null | grep -qxF "$embed_rel"; then
+        log_fail "windows-pr-filter: the embed case's facts no longer hold ($embed_pkg in the win_cmd closure, embedding $embed_rel from a non-package directory); pick another embedded file"
+        rm -rf "$tmp"; return
+    fi
+    check_legs "a file ${embed_pkg} embeds" "win_cmd=true,win_api=false" "$embed_pkg/$embed_rel" || { rm -rf "$tmp"; return; }
 
     # Renamed files: the pre-rename name counts.
     printf 'docs/moved.md\n' > "$tmp/files.txt"
@@ -3068,9 +3199,31 @@ test_windows_pr_filter() {
     [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: missing make targets: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
     out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/does-not-exist" 2>/dev/null) || out="<filter error>"
     [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a missing module root: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # Fault injection: the go list of the legs' test files fails (the closure
+    # go list before it succeeds). The marker scan must not be dropped
+    # silently: a .go file outside every closure would then skip win_api.
+    local real_go
+    real_go=$(command -v go)
+    mkdir -p "$tmp/fakebin"
+    printf '#!/bin/bash\nfor a in "$@"; do case "$a" in *TestGoFiles*) echo "injected test-file list failure" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$real_go" > "$tmp/fakebin/go"
+    chmod +x "$tmp/fakebin/go"
+    printf 'zz_unmapped_dir/zz.go\n' > "$tmp/files.txt"
+    out=$(PATH="$tmp/fakebin:$PATH" bash "$filter" --files "$tmp/files.txt" 2>"$tmp/fault.err") || out="<filter error>"
+    if ! grep -qF "test files failed" "$tmp/fault.err"; then
+        log_fail "windows-pr-filter: the injected test-file go list failure did not fire (stderr: $(head -c 300 "$tmp/fault.err"))"
+        rm -rf "$tmp"; return
+    fi
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a failing test-file go list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A PR file name with `::` is squeezed in the log line that echoes it.
+    printf 'docs/zz::warning::x.cfg\n' > "$tmp/files.txt"
+    bash "$filter" --files "$tmp/files.txt" >/dev/null 2>"$tmp/log.err"
+    if grep -F 'runs:' "$tmp/log.err" | grep -qF '::'; then
+        log_fail "windows-pr-filter: a '::' in a changed file name reached the 'runs:' log unsanitized: $(grep -F 'runs:' "$tmp/log.err" | head -1)"
+        rm -rf "$tmp"; return
+    fi
 
     rm -rf "$tmp"
-    log_pass "windows-pr-filter.sh: per-leg closure, extras, scanner and always-trigger rules hold; every repo-reading test is classified; every defect fails closed to all six legs"
+    log_pass "windows-pr-filter.sh: per-leg closure, embed, extras, scanner and always-trigger rules hold; every repo-reading test is classified; every defect (an injected test-file go list failure included) fails closed to all six legs"
 }
 
 # scripts/macos-pr-filter.sh against the real repository (Issue #5974): the
@@ -4251,6 +4404,7 @@ DISPATCH_TABLE=(
     "test_check_dead_packages:core"
     "test_unit_tests_aggregator_no_python_gate:core"
     "test_codeql_context_present_on_merge_group:core"
+    "test_codeql_merge_group_stub_behaviour:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"

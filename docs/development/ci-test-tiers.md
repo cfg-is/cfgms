@@ -224,13 +224,17 @@ for the four `cmd/steward` shards, `win_rest`) from `scripts/windows-pr-filter.s
 `GOOS=windows go list -deps -test` of those packages, with each package's directory, `testdata/` tree and embedded files, as
 for macOS. A leg also runs on its extra paths (for example `scripts/cmd-steward-shard-budget.sh` for the `cmd/steward` shards,
 `examples/ci-runners/` for `windows-rest`) and, on any `.go` change, when it holds a `GOOS=windows` test that scans the
-repository's Go source (the smoke rule: the import graph cannot see those reads). Every test package with the addendum's
-repo-read marker is classified in the script as a scanner or as reviewed (its reads are covered by the closure or extras, a
-temporary directory, or an untracked file); an unclassified one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
+repository's Go source (the smoke rule: the import graph cannot see those reads). The marker is the addendum's repo-root names
+plus the relative-path reads a grep of every `GOOS=windows` test file found (`filepath.Join("..", ...)`, `"../../../docs/..."`,
+`os.ReadFile("../...")` and the like). Every test package with the marker is classified in the script as a scanner or as reviewed
+(its reads are covered by the closure or by a per-leg extra path, a temporary directory, or an untracked file); an unclassified
+one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
 `cross-platform-build-pr.yml`, `scripts/go-fetch-retry.sh` and the filter run every leg. The filter fails closed like the
 macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
 `scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
-filter on the default branch, to catch flakes and graph misses. `test_windows_pr_filter` and `test_build_gate_windows_legs` in
+filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
+runs on `pull_request` only), because a failed required check name on the branch head would read as not green to the test
+cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
 `scripts/test-scripts.sh` cover the filter and the wiring.
 
 **Live root-to-owner job (PR side, current state, Issue #6464).** The eight macOS legs run as the non-root runner user, so the
@@ -249,7 +253,12 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
 on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
 (api, controller-core, heavy-providers, rest) run on every code pull request in `test-suite.yml` with the same make targets and
-flags; the api and controller-core rerun here was dropped in the CI trim (2026-12-04). `build-gate` `needs:` both
+flags, but on the PR head only. The CI trim (2026-12-04, plan Q3, founder plan A) dropped the api and controller-core rerun on
+the merge commit, and that is a real loss of coverage, accepted for its cost: a test that passes on its PR and fails only in
+combination with what merged ahead of it now lands. Queue run 44442929275 caught
+`TestWorkflowExecute_EditedVersionNeedsPublishingAgain` that way. The same trim removed the three `TestE2EScenarios`
+scenarios from `Controller Integration Tests (Linux)` (`production-gates.yml`); the PR still runs every scenario, so that too
+is lost only on the merge commit. `build-gate` `needs:` both
 `native-builds` and `postgres-integration` and fails unless both results are `success`. `scripts/test-scripts.sh`
 (`test_queue_native_build_runs_only_shard_1_content`) asserts all three properties. The Linux row in the table above measures
 the former two-shard layout.

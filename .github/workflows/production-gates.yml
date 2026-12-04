@@ -542,10 +542,12 @@ jobs:
             echo "📦 Installing Go dependencies..."
             bash scripts/go-fetch-retry.sh mod download
 
-            # No TestE2EScenarios step here (CI trim, 2026-12-04): that suite is
-            # in-process (flatfile + sqlite) and uses none of these Docker
-            # services, and cross-platform-build-pr.yml runs every scenario of
-            # it on each code PR with the same -race flags.
+            # No TestE2EScenarios step here (CI trim, 2026-12-04, founder plan
+            # A): that suite is in-process (flatfile + sqlite) and uses none of
+            # these Docker services, and cross-platform-build-pr.yml runs every
+            # scenario of it on each code PR. The PR run is on the PR head, so
+            # the three scenarios no longer run on the merge commit: an
+            # accepted loss of merge-commit coverage, not a duplicate removed.
             echo ""
             echo "🧪 Running integration tests (container-to-container networking)..."
             go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")

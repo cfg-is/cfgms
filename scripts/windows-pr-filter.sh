@@ -95,20 +95,63 @@ ALWAYS_TRIGGER=(
 )
 
 # Rule 3: per-leg extra trigger paths. An entry ending in `/` matches every
-# file under that directory; any other entry matches that one file.
-#   win_controller: features/controller/config reads docs/deployment/*.cfg
-#   win_steward:    features/steward/config reads docs/deployment/steward.cfg;
-#                   features/steward/modules/install reads the stdlib module
-#                   tree, whose packages are not in its import closure
-#   win_cmd_steward: the shard time-budget wrapper the four recipes call
-#   win_rest:       github_runner reads examples/ci-runners/; the script
-#                   module reads templates/scripts/
+# file under that directory; an entry `<dir>/**<suffix>` matches every file
+# under <dir> whose name ends in <suffix>; any other entry matches that one
+# file. Each entry names the test that reads it (rule 4 found the readers).
+#   win_api:  features/controller/api reads docs/security/architecture.md,
+#             docs/operations/service-level-signals.md,
+#             docs/architecture/steward-operating-model.md and
+#             features/workflow/templates/promote-hv-role.yaml
+#   win_controller: features/controller/config reads docs/deployment/ and the
+#             controller and steward Dockerfiles; features/controller/server
+#             reads test/fixtures/ha/, docker-compose.test.yml, docs/operations/,
+#             docs/monitoring.md and docs/deployment/container/
+#   win_steward: features/steward/config reads docs/deployment/steward.cfg;
+#             features/steward/modules/install reads the stdlib module tree,
+#             whose packages are not in its import closure; features/steward/
+#             factory reads the activedirectory module.yaml and builds
+#             features/steward/modules/runtime/testdata/echo_module
+#   win_cmd:  cmd/cfg/cmd reads docs/administration/agent-onboarding.md,
+#             features/workflow/examples/*.yaml, pkg/credential/ and
+#             features/controller/api/handlers_webauthn.go
+#   win_cmd_steward: the shard time-budget wrapper the four recipes call;
+#             cmd/steward scans features/steward/client/ and pkg/controlplane/
+#             and reads features/steward/dna/testdata/
+#   win_rest: github_runner reads examples/ci-runners/; the script module
+#             reads templates/scripts/; features/modules/stdlib/file reads
+#             every docs/**.cfg and stdlib/time reads docs/examples/;
+#             features/modules reads the m365 module.yaml files;
+#             features/modules/adapter builds the runtime echo_module;
+#             pkg/migrate/blob reads docker-compose.test.yml;
+#             pkg/testing/dnasnapshot reads features/steward/dna/testdata/
 leg_extra() {
     case "$1" in
-        win_controller)  printf '%s\n' docs/deployment/ ;;
-        win_steward)     printf '%s\n' docs/deployment/ features/modules/stdlib/ ;;
-        win_cmd_steward) printf '%s\n' scripts/cmd-steward-shard-budget.sh ;;
-        win_rest)        printf '%s\n' examples/ci-runners/ templates/scripts/ ;;
+        win_api)
+            printf '%s\n' docs/security/architecture.md \
+                docs/operations/service-level-signals.md \
+                docs/architecture/steward-operating-model.md \
+                features/workflow/templates/ ;;
+        win_controller)
+            printf '%s\n' docs/deployment/ docs/operations/ docs/monitoring.md \
+                cmd/controller/Dockerfile cmd/steward/Dockerfile \
+                cmd/steward/Dockerfile.debian test/fixtures/ docker-compose.test.yml ;;
+        win_steward)
+            printf '%s\n' docs/deployment/ features/modules/stdlib/ \
+                features/modules/extended/activedirectory/module.yaml \
+                features/steward/modules/runtime/testdata/ ;;
+        win_cmd)
+            printf '%s\n' docs/administration/agent-onboarding.md \
+                features/workflow/examples/ pkg/credential/ \
+                features/controller/api/handlers_webauthn.go ;;
+        win_cmd_steward)
+            printf '%s\n' scripts/cmd-steward-shard-budget.sh \
+                features/steward/client/ pkg/controlplane/ \
+                features/steward/dna/testdata/ ;;
+        win_rest)
+            printf '%s\n' examples/ci-runners/ templates/scripts/ 'docs/**.cfg' \
+                docs/examples/ features/workflow/modules/m365/ \
+                features/steward/modules/runtime/testdata/ docker-compose.test.yml \
+                features/steward/dna/testdata/ ;;
         *) ;;
     esac
 }
@@ -125,26 +168,50 @@ leg_target() {
     esac
 }
 
-SMOKE_MARKER='repoRoot|findRepoRoot|moduleRoot|projectRoot|runtime\.Caller'
+# The addendum's names for a repository-root lookup, plus the relative-path
+# reads found by grepping every GOOS=windows test file for `..` (2026-12-04):
+#   - a filepath.Join that starts at ".." or climbs two levels in a row:
+#     filepath.Join("..", "workflow", ...), filepath.Join(wd, "..", "..", ...)
+#   - a variable set to a bare ".." / "../.." literal: root := ".."
+#   - a literal that climbs to a top-level repository entry:
+#     "../../../docs/...", "../../features/...", "../../docker-compose.test.yml"
+#   - a file or exec call whose argument climbs out of the package:
+#     os.ReadFile("../api/server.go"), parser.ParseFile("../../types/..."),
+#     exec.Command("go", "build", ..., "../../steward/..."), make -C "../../.."
+# Path-traversal test inputs ("../../etc/passwd", a "..", "../x" in a table of
+# bad names, SecureReadFile(dir, "../../../etc/passwd")) match none of these,
+# so they do not need classifying. A match that is still only a traversal
+# input (features/modules/stdlib/file: filepath.Join(base, "subdir", "..",
+# "..", "escape")) is classified below like any other.
+SMOKE_MARKER='repoRoot|findRepoRoot|moduleRoot|projectRoot|runtime\.Caller|Join\(("\.\.", *)+"|Join\([^)]*"\.\.", *"\.\.", *"|(:=|=) *"\.\.(/\.\.)*" *$|"(\.\./)+(docs|features|pkg|cmd|test|api|web|scripts|examples|templates|Makefile|docker-compose|go\.mod)|\b(ReadFile|ParseFile|ParseDir|Open|Glob|ReadDir|Stat|LoadWithPath|Command)\([^)]*"\.\./'
 
 # Rule 4 classification (module-relative package directories).
 SMOKE_GO_SCANNERS=(
-    features/controller/api               # no_isadmin_test.go greps every non-test .go file
+    features/controller/api               # no_isadmin_test.go greps every non-test .go file; six store tests parse every .go file under features/, pkg/, cmd/
     features/controller/commands          # operator_origin_test.go parses every .go file under cmd/, features/, pkg/
+    features/controller/server            # module_trust_wiring_test.go reads every .go file under features/controller/
+    features/steward/factory              # bundle_test.go walks every .go file in the repository
     pkg/secrets/providers/oskeychain      # provider_test.go scans the working tree for a token
 )
 SMOKE_REVIEWED=(
-    features/controller/config            # docs/deployment/*.cfg (rule 3)
+    features/controller/config            # docs/deployment/, the Dockerfiles (rule 3)
     features/steward/config               # docs/deployment/steward.cfg (rule 3)
     features/steward/modules/install      # features/modules/stdlib/ (rule 3)
-    features/steward/factory              # features/steward/modules/runtime/testdata (rule 2); moduleRoot is a temp dir
     features/modules/extended/github_runner   # examples/ci-runners/ (rule 3)
     features/modules/stdlib/script        # templates/scripts/ (rule 3)
+    features/modules/stdlib/file          # docs/**.cfg (rule 3); the other match is a traversal input under a temp dir
+    features/modules/stdlib/time          # docs/examples/role-configs/time-sync.cfg (rule 3)
+    features/modules                      # features/workflow/modules/m365/*/module.yaml (rule 3)
+    features/modules/adapter              # features/steward/modules/runtime/testdata/ (rule 3)
     features/workflow/modules/m365/entra_admin_unit   # .env.local, never tracked
     features/workflow/modules/m365/entra_application  # .env.local, never tracked
     features/workflow/modules/m365/entra_group        # .env.local, never tracked
     features/workflow/modules/m365/entra_user         # .env.local, never tracked
-    cmd/steward                           # moduleRoot is a temp dir
+    cmd/cfg/cmd                           # docs, workflow examples, pkg/credential/, handlers_webauthn.go (rule 3)
+    cmd/steward                           # features/steward/client/, pkg/controlplane/, dna testdata (rule 3); moduleRoot is a temp dir
+    pkg/migrate/blob                      # docker-compose.test.yml (rule 3)
+    pkg/modules/trust                     # the Makefile (rule 1): make -n -C ../../.. build-steward
+    pkg/testing/dnasnapshot               # features/steward/dna/testdata/ (rule 3)
 )
 
 files_arg=""
@@ -336,6 +403,11 @@ match_leg() {
             for (i = 1; i <= n_extra; i++) {
                 x = X[i]
                 if (x ~ /\/$/) { if (index(f, x) == 1) { print f; found = 1; exit 0 } }
+                else if ((k = index(x, "/**")) > 0) {
+                    pre = substr(x, 1, k); suf = substr(x, k + 3)
+                    if (index(f, pre) == 1 && length(f) >= length(pre) + length(suf) \
+                        && substr(f, length(f) - length(suf) + 1) == suf) { print f; found = 1; exit 0 }
+                }
                 else if (f == x) { print f; found = 1; exit 0 }
             }
             d = f
@@ -369,7 +441,9 @@ for leg in "${LEGS[@]}"; do
     status=0
     why=$(match_leg "$leg") || status=$?
     case "$status" in
-        0) verdict[$leg]=true;  echo "$leg runs: $why" >&2 ;;
+        # The matched name comes from the PR; squeeze `::` so it cannot read
+        # as a workflow command.
+        0) verdict[$leg]=true;  echo "$leg runs: $(printf '%s' "$why" | tr -s ':' | tr -d '\r')" >&2 ;;
         1) verdict[$leg]=false; echo "$leg skipped: no changed file in its closure or extras, and no scanner rule" >&2 ;;
         *) fail_closed "matching the changed files for $leg failed (exit ${status})" ;;
     esac
