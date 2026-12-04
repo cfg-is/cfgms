@@ -5,6 +5,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -522,7 +523,7 @@ func TestSQLiteBatchJobStore_WriteWaitsForWriteLock(t *testing.T) {
 	store, ok := created.(*SQLiteBatchJobStore)
 	require.True(t, ok, "CreateBatchJobStore returned %T", created)
 	ctx := context.Background()
-	ids := createPendingStepJobs(t, store, jobs)
+	ids := createPendingStepJobs(t, store, jobs, 1)
 
 	lockConn := beginImmediateOn(t, path)
 	errs := make(chan error, jobs)
@@ -575,21 +576,23 @@ func TestSQLiteBatchJobStore_WriteWaitsForWriteLock(t *testing.T) {
 	}
 }
 
-// createPendingStepJobs stores n jobs in one tenant, each with one pending step
-// at index 0, and returns their IDs in creation order.
-func createPendingStepJobs(t *testing.T, store business.BatchJobStore, n int) []string {
+// createPendingStepJobs stores n running jobs in one tenant, each with steps
+// pending steps at indexes 0..steps-1, and returns their IDs in creation order.
+func createPendingStepJobs(t *testing.T, store business.BatchJobStore, n, steps int) []string {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	ids := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("lock-job-%d", i)
+		pending := make([]business.BatchStep, 0, steps)
+		for k := 0; k < steps; k++ {
+			pending = append(pending, business.BatchStep{Index: k, StewardIDs: []string{fmt.Sprintf("s-%d", k)}, Status: business.BatchStepStatusPending})
+		}
 		require.NoError(t, store.CreateBatchJob(context.Background(), &business.BatchJob{
 			ID: id, TenantID: "tenant-lock", Selector: "all",
 			Config: business.BatchJobConfig{BatchSize: 1}, Targets: []string{"s-0"},
 			Status: business.BatchJobStatusRunning, CreatedAt: now, UpdatedAt: now,
-			Steps: []business.BatchStep{
-				{Index: 0, StewardIDs: []string{"s-0"}, Status: business.BatchStepStatusPending},
-			},
+			Steps: pending,
 		}))
 		ids = append(ids, id)
 	}
@@ -626,5 +629,219 @@ func TestSQLiteProvider_CreateBatchJobStore_InMemoryPinned(t *testing.T) {
 			require.True(t, ok, "CreateBatchJobStore returned %T", created)
 			assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
 		})
+	}
+}
+
+// TestSQLiteBatchJobStore_ConcurrentStepWritesBesideMainPool walks several
+// rolling batch jobs through their steps at once while the provider's main
+// business-store pool writes to the same file. The writes go in rounds because
+// SQLite's busy handler does not queue writers: writers in a tight loop, or a
+// periodic writer in step with its retry interval, can starve one waiter past
+// the 15 s lock wait.
+func TestSQLiteBatchJobStore_ConcurrentStepWritesBesideMainPool(t *testing.T) {
+	const (
+		jobs    = 8
+		steps   = 6
+		readers = 2
+	)
+	path := filepath.Join(t.TempDir(), "batch_beside_main.db")
+	bundle, err := (&SQLiteProvider{}).OpenBusinessStores(path)
+	require.NoError(t, err)
+	lease, ok := bundle.Lease.(*SQLiteLeaseStore)
+	require.True(t, ok, "OpenBusinessStores returned lease store %T", bundle.Lease)
+	t.Cleanup(func() { _ = lease.Close() })
+	store := newTestBatchJobStore(t, path)
+	ids := createPendingStepJobs(t, store, jobs, steps)
+
+	rec := &storeCallRecorder{}
+	mainPoolWrite := leaseRenewal(t, lease)
+	writersDone := make(chan struct{})
+	var readerGroup sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		readerGroup.Add(1)
+		go func() {
+			defer readerGroup.Done()
+			readBatchJobsUntil(store, rec, ids, steps, writersDone)
+		}()
+	}
+	start := time.Now()
+	go func() {
+		defer close(writersDone)
+		walkBatchJobsInRounds(store, rec, ids, steps, mainPoolWrite)
+	}()
+	finished := closedWithin(writersDone, time.Minute)
+	wall := time.Since(start)
+	if finished {
+		readerGroup.Wait()
+	}
+
+	rec.report(t, wall)
+	require.True(t, finished, "step writers did not finish within a minute")
+	requireWalkedJobs(t, store, ids, steps)
+}
+
+// storeCallRecorder collects every failed store call and the slowest call.
+type storeCallRecorder struct {
+	mu          sync.Mutex
+	calls       int
+	errs        []error
+	slowest     time.Duration
+	slowestCall string
+}
+
+func (r *storeCallRecorder) call(name string, fn func() error) {
+	start := time.Now()
+	err := fn()
+	took := time.Since(start)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("%s: %w", name, err))
+	}
+	if took > r.slowest {
+		r.slowest, r.slowestCall = took, name
+	}
+}
+
+func (r *storeCallRecorder) report(t *testing.T, wall time.Duration) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t.Logf("write phase wall time %s; slowest of %d store calls %s (%s)", wall, r.calls, r.slowest, r.slowestCall)
+	if len(r.errs) > 0 {
+		t.Errorf("%d of %d store calls failed; first:\n%v", len(r.errs), r.calls, errors.Join(r.errs[:min(len(r.errs), 5)]...))
+	}
+}
+
+// leaseRenewal claims a lease through lease and returns a call that renews it
+// and fails if the lease was lost.
+func leaseRenewal(t *testing.T, lease business.LeaseStore) func() error {
+	t.Helper()
+	const name, holder = "batch-beside-main", "node-1"
+	ctx := context.Background()
+	first, err := lease.AcquireOrRenew(ctx, name, holder, time.Minute)
+	require.NoError(t, err)
+	require.True(t, first.Acquired, "first lease claim")
+	return func() error {
+		state, err := lease.AcquireOrRenew(ctx, name, holder, time.Minute)
+		if err != nil {
+			return err
+		}
+		if !state.Acquired || state.Token != first.Token {
+			return fmt.Errorf("renewal acquired=%t token=%d, want token %d", state.Acquired, state.Token, first.Token)
+		}
+		return nil
+	}
+}
+
+// walkBatchJobsInRounds persists, for every job at once, each step as running
+// and then completed, and finally the job as completed, as the rolling batch
+// executor does. Every round also runs mainPoolWrite, and ends when every write
+// of the round has returned.
+func walkBatchJobsInRounds(store business.BatchJobStore, rec *storeCallRecorder, ids []string, steps int, mainPoolWrite func() error) {
+	ctx := context.Background()
+	round := func(name string, write func(id string) error) {
+		var wg sync.WaitGroup
+		wg.Add(len(ids) + 1)
+		go func() {
+			defer wg.Done()
+			rec.call("main pool write", mainPoolWrite)
+		}()
+		for _, id := range ids {
+			go func(id string) {
+				defer wg.Done()
+				rec.call(name, func() error { return write(id) })
+			}(id)
+		}
+		wg.Wait()
+	}
+	for k := 0; k < steps; k++ {
+		round("UpdateBatchStep running", func(id string) error {
+			return store.UpdateBatchStep(ctx, id, business.BatchStep{
+				Index: k, StewardIDs: []string{fmt.Sprintf("s-%d", k)}, Status: business.BatchStepStatusRunning,
+			})
+		})
+		round("UpdateBatchStep completed", func(id string) error {
+			return store.UpdateBatchStep(ctx, id, walkedStep(id, k))
+		})
+	}
+	round("UpdateBatchJobStatus", func(id string) error {
+		return store.UpdateBatchJobStatus(ctx, id, business.BatchJobStatusCompleted)
+	})
+}
+
+func walkedStep(id string, k int) business.BatchStep {
+	return business.BatchStep{
+		Index: k, StewardIDs: []string{fmt.Sprintf("s-%d", k)}, Status: business.BatchStepStatusCompleted,
+		FailedIDs: []string{fmt.Sprintf("%s-failed-%d", id, k)}, RollbackJobID: fmt.Sprintf("%s-rollback-%d", id, k),
+	}
+}
+
+// readBatchJobsUntil reads one job and both job lists until stop closes.
+func readBatchJobsUntil(store business.BatchJobStore, rec *storeCallRecorder, ids []string, steps int, stop <-chan struct{}) {
+	ctx := context.Background()
+	for i := 0; ; i++ {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		id := ids[i%len(ids)]
+		rec.call("GetBatchJob", func() error {
+			job, err := store.GetBatchJob(ctx, id)
+			return checkReadJobs([]*business.BatchJob{job}, err, 1, steps)
+		})
+		rec.call("ListBatchJobsByTenant", func() error {
+			jobs, err := store.ListBatchJobsByTenant(ctx, "tenant-lock")
+			return checkReadJobs(jobs, err, len(ids), steps)
+		})
+		rec.call("ListBatchJobs", func() error {
+			jobs, err := store.ListBatchJobs(ctx, "", 0, 0)
+			return checkReadJobs(jobs, err, len(ids), steps)
+		})
+	}
+}
+
+func checkReadJobs(jobs []*business.BatchJob, err error, want, steps int) error {
+	if err != nil {
+		return err
+	}
+	if len(jobs) != want {
+		return fmt.Errorf("read %d jobs, want %d", len(jobs), want)
+	}
+	for _, job := range jobs {
+		if job == nil {
+			return errors.New("read a nil job without an error")
+		}
+		if len(job.Steps) != steps {
+			return fmt.Errorf("job %s has %d steps, want %d", job.ID, len(job.Steps), steps)
+		}
+	}
+	return nil
+}
+
+// closedWithin reports whether done is closed within d.
+func closedWithin(done <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// requireWalkedJobs reads every job back completed with all steps completed in
+// index order.
+func requireWalkedJobs(t *testing.T, store business.BatchJobStore, ids []string, steps int) {
+	t.Helper()
+	for _, id := range ids {
+		job, err := store.GetBatchJob(context.Background(), id)
+		require.NoError(t, err)
+		assert.Equal(t, business.BatchJobStatusCompleted, job.Status, "job %s status", id)
+		require.Len(t, job.Steps, steps, "job %s steps", id)
+		for k, step := range job.Steps {
+			assert.Equal(t, walkedStep(id, k), step, "job %s step %d", id, k)
+		}
 	}
 }
