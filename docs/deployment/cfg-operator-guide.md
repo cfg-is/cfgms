@@ -142,6 +142,10 @@ use the stored session token automatically — you do not need to pass `--bundle
 to individual commands. A command that is given `--bundle`, or that runs with a
 non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that bundle
 instead of the session (see [§10](#10-one-shot-use-without-a-session)).
+An exception is `cfg credential request-signing-cert`: its request needs Strong
+assurance with a presence proof, which a stored session does not carry, so pass
+`--bundle <path>` to it (see
+[cfg credential request-signing-cert](../administration/operator-credentials.md#cfg-credential-request-signing-cert-issue-3693)).
 
 ### Custom connection name
 
