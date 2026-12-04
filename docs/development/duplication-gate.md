@@ -60,7 +60,7 @@ On success the command prints `duplication gate: pass`. Exit codes: 0 pass, 1 fi
 
 ## Merge-base and touched files
 
-`MergeBase` resolves the merge-base with `origin/$CFGMS_BASE_BRANCH`, falling back to the local `$CFGMS_BASE_BRANCH`. `CFGMS_BASE_BRANCH` is read from the environment, default `develop`; a value that is not a plain branch name exits 2, as in the complexity check. It fails closed with exit 2 on a shallow clone, as the complexity check does; CI must fetch full history. The merge-base tree is extracted with `git archive` into a temporary directory and the worktree and index are left unchanged. Touched files are the paths committed since the merge-base plus staged, unstaged and untracked changes. Rules 2 and 3 apply only to runs in touched files; rule 1 is tree-wide.
+`MergeBase` resolves the merge-base with `origin/$CFGMS_BASE_BRANCH`, falling back to the local `$CFGMS_BASE_BRANCH`. `CFGMS_BASE_BRANCH` is read from the environment, default `develop` (CI sets it to the repository's default branch); a value that is not a plain branch name exits 2, as in the complexity check. It fails closed with exit 2 on a shallow clone, as the complexity check does; CI must fetch full history. The merge-base tree is extracted with `git archive` into a temporary directory and the worktree and index are left unchanged. Touched files are the paths committed since the merge-base plus staged, unstaged and untracked changes. Rules 2 and 3 apply only to runs in touched files; rule 1 is tree-wide.
 
 ## CI and anti-gaming
 

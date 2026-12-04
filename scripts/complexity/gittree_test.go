@@ -155,6 +155,29 @@ func TestMergeBaseFollowsBaseBranchSetting(t *testing.T) {
 	})
 }
 
+// TestGitBaseCommitFollowsBaseBranchSetting checks report's base_commit reads
+// origin/<CFGMS_BASE_BRANCH>: with main set it is origin/main's SHA, and with
+// the setting unset (origin/develop absent) it is unknown.
+func TestGitBaseCommitFollowsBaseBranchSetting(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-q", "-b", "main")
+	writeFile(t, root, "a.go", "package a\n")
+	runGit(t, root, "add", "-A")
+	runGit(t, root, "commit", "-q", "-m", "base")
+	sha := runGit(t, root, "rev-parse", "HEAD")
+	runGit(t, root, "update-ref", "refs/remotes/origin/main", sha)
+
+	t.Setenv(baseBranchEnv, "main")
+	got, err := gitBaseCommit(root)
+	require.NoError(t, err)
+	assert.Equal(t, sha, got)
+
+	unsetBaseBranch(t)
+	got, err = gitBaseCommit(root)
+	require.NoError(t, err)
+	assert.Equal(t, "unknown", got)
+}
+
 // TestBaseBranchRefusesInvalidValue checks that a CFGMS_BASE_BRANCH that is
 // not a plain branch name is refused before any git command runs: PATH holds
 // no git binary, so a git call would fail with a different error.
