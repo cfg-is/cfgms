@@ -16,6 +16,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 const (
@@ -275,13 +276,26 @@ func (s *Server) validateRequestHeaders(validator *security.EnhancedValidator, r
 		}
 	}
 
-	// Validate Authorization header if present
+	s.validateAuthorizationHeaders(validator, result, r)
+}
+
+// validateAuthorizationHeaders validates the credential of an Authorization header with
+// the Bearer or DPoP scheme, and the DPoP proof header (ADR-014 Amendment 1): a compact
+// JWS, far below its bound.
+func (s *Server) validateAuthorizationHeaders(validator *security.EnhancedValidator, result *security.ValidationResult, r *http.Request) {
 	if auth := r.Header.Get("Authorization"); auth != "" {
-		if strings.HasPrefix(auth, "Bearer ") {
-			token := strings.TrimPrefix(auth, "Bearer ")
+		token, ok := hasAuthScheme(auth, dpop.AuthScheme)
+		if !ok {
+			token, ok = strings.TrimPrefix(auth, "Bearer "), strings.HasPrefix(auth, "Bearer ")
+		}
+		if ok {
 			// API keys can be various formats, just validate basic safety
 			validator.ValidateString(result, "header.Authorization", token, "charset:safe_text", "max_length:2048")
 		}
+	}
+
+	for i, value := range r.Header.Values(dpop.HeaderName) {
+		validator.ValidateString(result, fmt.Sprintf("header.DPoP[%d]", i), value, "max_length:4096", "no_control_chars")
 	}
 }
 
