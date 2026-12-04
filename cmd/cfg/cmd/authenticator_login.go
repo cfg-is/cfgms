@@ -355,15 +355,16 @@ func webLoginStepError(step string, resp *http.Response) error {
 
 // webLogout ends the session on the controller with the session CSRF token and
 // drops everything held in memory. It never returns or prints a cookie or token.
-// The logout is sent exactly once, whatever the answer: it never starts session
-// recovery, a step-up or a fallback, so it cannot end a session it was not given
-// (for example one another cfg process stored in the shared entry).
+// The logout is sent exactly once, whatever the answer: it never reads the stored
+// entry first and never starts session recovery, a step-up or a fallback, so it cannot
+// end a session it was not given (for example one another cfg process stored in the
+// shared entry).
 func (c *APIClient) webLogout() error {
 	ctx, cancel := context.WithTimeout(context.Background(), webLogoutTimeout)
 	defer cancel()
 	defer c.forgetWebSession()
 
-	resp, err := c.execRequest(ctx, http.MethodPost, webLogoutPath, nil, "application/json", false, "")
+	resp, _, err := c.sendHeld(ctx, apiRequest{method: http.MethodPost, path: webLogoutPath, contentType: "application/json"}, "")
 	if err != nil {
 		// The transport error can name the URL but never a cookie or header value.
 		return fmt.Errorf("logout request failed: %w", err)
@@ -440,8 +441,17 @@ func (c *APIClient) sessionCookie() string {
 
 // adoptWebSession makes the client hold the given web session: the session and CSRF
 // cookies go into the existing jar (goroutine-safe; the jar is never swapped while
-// requests may be in flight) and the CSRF token becomes the header token.
+// requests may be in flight) and the CSRF token becomes the header token. The session
+// cookie value counts as held from here on (heldSessionCookie). A session other than
+// the one held (other CSRF token) is taken only once no request sent under the held
+// one is on its way (sessionGate); a newer cookie value of the same session needs no
+// such wait.
 func (c *APIClient) adoptWebSession(session, csrf string) {
+	if csrf != c.webCSRF() {
+		c.sessionGate.Lock()
+		defer c.sessionGate.Unlock()
+	}
+	c.noteHeldSessionCookie(session)
 	if base, err := url.Parse(c.baseURL); err == nil && c.httpClient.Jar != nil {
 		// These cookies only seed this client's own jar, which sends them to the https
 		// controller URL; HttpOnly and SameSite are browser rules without effect in a Go
@@ -476,6 +486,15 @@ func (c *APIClient) cookieValue(name string) string {
 // one client of this process holds it. The entry lives in the OS keychain under
 // authenticatorSessionKey(name), written only through sessionStoreFn; its controller
 // URL and CA always come from the authenticator record.
+//
+// Every cfg process of the authenticator shares the entry, and the controller rotates
+// the session cookie on each request, so the value a client holds goes stale while
+// other processes work. The client therefore reads the entry before each request
+// (adoptNewerEntry) and sends the newer value another process wrote there: a
+// rotated-away value is refused with a 401 once its grace window has passed, and the
+// controller counts each such 401 as a failed authentication of the host. The
+// recovery steps after a 401 (adoptStoredEntry, loginAgain) remain for an entry that
+// changes while a request is on its way and for a session that has really ended.
 type authenticatorSession struct {
 	name          string
 	rec           *authenticatorRecord
@@ -488,11 +507,16 @@ type authenticatorSession struct {
 	client *APIClient               // the client built from the entry (reuse path)
 
 	// mu covers every change of the session the client holds and every write of the
-	// entry by this client: rotation write-back, adopting the entry, re-login.
+	// entry by this client: the read before a request, rotation write-back, adopting
+	// the entry after a 401, re-login.
 	mu sync.Mutex
 	// loggedIn records that a passkey login ran in this process for client; guarded
 	// by mu after startup.
 	loggedIn bool
+	// notStored records that client holds a session of its own that could not be
+	// stored. It ends with this command, so the client no longer takes over what other
+	// processes store in the entry. Guarded by mu.
+	notStored bool
 }
 
 // storedEntryState classifies what is stored under one authenticator's key.
@@ -502,7 +526,7 @@ const (
 	entryMissing storedEntryState = iota // nothing stored, or no keychain
 	// entryForeign is stored but not a session of this authenticator's current
 	// registration: undecodable, another kind or name, incomplete, bound to another
-	// controller or to another credential. It is never used, and deleted on load.
+	// controller or to another credential. It is never used, and loadEntry deletes it.
 	entryForeign
 	entryExpired // past its absolute expiry
 	entryUsable
@@ -612,7 +636,8 @@ func (s *authenticatorSession) record(client *APIClient, expiry time.Time) *sess
 }
 
 // entryState classifies a decoded entry. This is the one validation of a stored entry,
-// used at startup, on the recovery re-read and by disconnect.
+// used at startup, on the read before each request, on the recovery re-read and by
+// disconnect.
 func (s *authenticatorSession) entryState(entry *sessionRecord) storedEntryState {
 	switch {
 	case entry == nil:
@@ -664,10 +689,13 @@ func (s *authenticatorSession) seededConfig(entry *sessionRecord) *APIClientConf
 	return cfg
 }
 
-// reuse builds the client from entry, writing rotated cookies back to the entry and
-// recovering from a lapsed session without a human.
+// reuse builds the client from entry. The client reads the entry again before each
+// request and sends the newer value another cfg process wrote there
+// (adoptNewerEntry), writes rotated cookies back to the entry (writeBack, the only
+// writer on this path) and recovers from a session-invalid 401 without a human.
 func (s *authenticatorSession) reuse(entry *sessionRecord) (*APIClient, error) {
 	cfg := s.seededConfig(entry)
+	cfg.BeforeWebSessionRequest = s.adoptNewerEntry
 	cfg.OnSessionCookieRotated = s.writeBack
 	cfg.WebSessionRecovery = []func(code string) bool{s.adoptStoredEntry, s.loginAgain}
 	client, err := NewAPIClient(cfg)
@@ -676,6 +704,26 @@ func (s *authenticatorSession) reuse(entry *sessionRecord) (*APIClient, error) {
 	}
 	s.client = client
 	return client, nil
+}
+
+// adoptNewerEntry is the read before each request: when the entry holds a usable
+// session of this authenticator whose cookie value the client never held, the client
+// takes that session (cookie value and CSRF token) and the request carries it. A value
+// the client held before is never taken back: the entry lags the jar until writeBack
+// has run, and another process may write an older value late. The read never writes or
+// deletes the entry. An entry that cannot be read, or is missing, foreign or past its
+// absolute expiry, leaves the client as it is; the recovery after a 401 handles it.
+func (s *authenticatorSession) adoptNewerEntry() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notStored {
+		return
+	}
+	entry, err := loadSessionRecord(s.key)
+	if err != nil || s.entryState(entry) != entryUsable || s.client.heldSessionCookie(entry.Token) {
+		return
+	}
+	s.client.adoptWebSession(entry.Token, entry.CSRFToken)
 }
 
 // writeBack stores a rotated session cookie value. Only the cookie is replaced, only
@@ -715,8 +763,10 @@ func webSessionInvalidCode(code string) bool {
 	return false
 }
 
-// adoptStoredEntry is recovery step 1: another cfg process of this authenticator
-// rotated or replaced the session, so the entry holds a session this client does not.
+// adoptStoredEntry is recovery step 1, the fallback after a session-invalid 401 for
+// what the read before the request (adoptNewerEntry) could not see: another cfg
+// process of this authenticator rotated or replaced the session while the request was
+// on its way, so the entry now holds a session other than the refused one.
 func (s *authenticatorSession) adoptStoredEntry(string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -749,6 +799,7 @@ func (s *authenticatorSession) loginAgain(code string) bool {
 	s.client.adoptWebSession(held.Token, held.CSRFToken)
 	_, _ = fmt.Fprintf(webSessionWarnWriter, "session %s: %s\n", logging.SanitizeLogValue(code), outcome)
 	if storeErr != nil {
+		s.notStored = true
 		sessionNotStored(s.name, s.client, storeErr)
 	}
 	return true
