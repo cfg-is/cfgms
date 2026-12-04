@@ -141,7 +141,7 @@ Enabled in Story #801. The merge queue replaces the previous `strict_required_st
 
 **Manual rebases are still needed** for genuine content conflicts (estimated ~20% of cases). A rebase is required only when `git merge` would produce a conflict that GitHub cannot auto-resolve.
 
-**No separate post-merge build check**: the merge queue builds and tests the merge commit before it lands (`cross-platform-build.yml` `Native Build (Linux)` and the other queue checks), so the commit that reaches develop has already been built. The former `develop-sanity.yml` post-merge build and its `pipeline:incident` issue were removed in the CI trim (2026-12-04).
+**Post-merge sanity catch**: `.github/workflows/develop-sanity.yml` runs `go build ./...` on every push to develop (i.e., after every squash-merge). If the build fails it automatically opens a `pipeline:incident` issue linking to the failed run. This is a complementary catch mechanism for the residual cases not covered by pre-merge validation — it does not replace the required status checks above.
 
 ---
 

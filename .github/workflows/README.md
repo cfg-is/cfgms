@@ -193,7 +193,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `zizmor.yml` — zizmor
 
-**Triggers**: Pull Requests to main/develop, Merge Group, Manual dispatch
+**Triggers**: Pull Requests to main/develop, Merge Group, push to main/develop touching `.github/**` (keeps the code-scanning baseline), Manual dispatch
 
 **What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit. Emits the `zizmor` required context. `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
 
@@ -306,11 +306,13 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 #### `develop-sanity.yml` — Develop Branch Sanity
 
-**Triggers**: push to the default branch that changes a `go.sum`, daily schedule, Manual dispatch
+**Triggers**: push to main/develop, daily schedule, Manual dispatch
 
-**What it does**: Writes the default-branch Go module/build cache (`<os>-go-modules-<hash(go.sum)>`) for Linux, Windows and macOS, the only cache that PR and queue jobs restore. Each leg first looks the key up (`lookup-only`) and does nothing when the entry exists; the schedule re-creates an entry GitHub evicted. The post-merge `go build` job and its `pipeline:incident` issue were removed: the queue's `native-builds` builds the same merge commit first.
+**What it does**:
+- `build-sanity` (`Post-merge build check`, pushes only): runs `go build ./...` after every merge. On failure, opens a `pipeline:incident`-labeled issue with the build output. Not a PR gate. The cfgms-tooling test cell requires this check name on the commit it deploys.
+- `warm-go-cache`: writes the default-branch Go module/build cache (`<os>-go-modules-<hash(go.sum)>`) for Linux, Windows and macOS, the only cache that PR and queue jobs restore. It runs on a default-branch push that changes a `go.sum`, on the daily schedule (re-creates an entry GitHub evicted) and on manual dispatch; each leg first looks the key up (`lookup-only`) and does nothing when the entry exists.
 
-**Runtime**: seconds when the entry exists; a few minutes per OS when it warms
+**Runtime**: build check ~1 min; cache warm seconds when the entry exists, a few minutes per OS when it warms
 
 ---
 
@@ -329,7 +331,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `codeql-pack-publish.yml` | ✅ (extensions path) | ❌ | ❌ | ❌ | ✅ |
 | `dast-scan.yml` | ❌ | ❌ | ❌ | Weekly Sun | ✅ |
 | `docker-security.yml` | ✅ | ✅ | ❌ | ❌ | ✅ |
-| `zizmor.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
+| `zizmor.yml` | ✅ (`.github/**`) | ✅ | ✅ | ❌ | ✅ |
 | `scorecard.yml` | ❌ | ❌ | ❌ | Weekly Sat | ✅ |
 | `dependency-pin-check.yml` | ❌ | ✅ (path-filtered) | ❌ | Weekly Wed | ✅ |
 | `ci-image-mirror.yml` | main/develop (`.github/ci-images.yml`, workflow file); PRs via `workflow_call` | ❌ (deliberate) | ❌ | ❌ | ✅ (+ `workflow_call`) |
@@ -338,7 +340,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `cla-check.yml` | ❌ | pull_request_target | ✅ | ❌ | ❌ |
 | `label-decommission-gate.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `documentation.yml` | push main (paths) | ✅ (paths) | ❌ (deliberate) | ❌ | ✅ |
-| `develop-sanity.yml` | default branch, `go.sum` changes | ❌ | ❌ | Daily | ✅ |
+| `develop-sanity.yml` | ✅ (cache warm only on `go.sum` changes) | ❌ | ❌ | Daily (cache warm) | ✅ |
 | `frontend-ci.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
 
 ---
