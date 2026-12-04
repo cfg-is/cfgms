@@ -19,8 +19,6 @@ import (
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite" // Pure-Go SQLite driver (CGO-free)
-
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
@@ -41,20 +39,13 @@ type Store struct {
 	mu     sync.Mutex // serialises read-modify-write updates; Get/Set remain lockless
 }
 
-// NewFromDSN opens a SQLite database at dsn and returns a Store.
-// Call Initialize before any other method, and Close when done.
+// NewFromDSN opens a SQLite database at dsn through sqlitefile.Open and returns a
+// Store: every pooled connection waits for a write lock, and an in-memory dsn is
+// a single connection. Call Initialize before any other method, and Close when done.
 func NewFromDSN(dsn string, logger logging.Logger) (*Store, error) {
-	if err := sqlitefile.Prepare(dsn); err != nil {
-		return nil, fmt.Errorf("tagstore: open sqlite %s: %w", dsn, err)
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqlitefile.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("tagstore: open sqlite %s: %w", dsn, err)
-	}
-	// busy_timeout prevents SQLITE_BUSY under concurrent writers.
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("tagstore: set busy_timeout: %w", err)
 	}
 	return &Store{db: db, logger: logger}, nil
 }

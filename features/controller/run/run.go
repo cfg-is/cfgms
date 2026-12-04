@@ -228,19 +228,14 @@ func NewRunStoreSQL(db *sql.DB) *RunStoreSQL {
 	return &RunStoreSQL{db: db}
 }
 
-// NewRunStoreSQLFromDSN opens a SQLite database at dsn and returns a RunStoreSQL
-// backed by it. The caller must call Init before any other method, and Close when
-// done to release the underlying connection. Use this constructor instead of
-// opening the database directly in callers outside pkg/storage.
+// NewRunStoreSQLFromDSN opens a SQLite database at dsn through sqlitefile.Open and
+// returns a RunStoreSQL backed by it: every pooled connection waits for a write
+// lock, and an in-memory dsn is a single connection. The caller must call Init
+// before any other method, and Close when done.
 func NewRunStoreSQLFromDSN(dsn string) (*RunStoreSQL, error) {
 	db, err := sqlitefile.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("run store: open sqlite %s: %w", dsn, err)
-	}
-	// busy_timeout prevents SQLITE_BUSY errors when the main connection is writing.
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("run store: set busy_timeout: %w", err)
 	}
 	return &RunStoreSQL{db: db}, nil
 }

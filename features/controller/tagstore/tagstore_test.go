@@ -4,10 +4,13 @@ package tagstore_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -334,4 +337,76 @@ func TestStore_MultiSteward(t *testing.T) {
 	tagsB, err := store.Get(ctx, "steward-b")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"role-db"}, tagsB)
+}
+
+func TestStore_WriteWaitsForWriteLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "tags_lock.db")
+	store, err := tagstore.NewFromDSN("file:"+path, logging.NewNoopLogger())
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.Initialize(ctx))
+
+	other, err := sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	defer func() { _ = other.Close() }()
+	holder, err := other.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Close() }()
+	_, err = holder.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+	locked := true
+	defer func() {
+		if locked {
+			_, _ = holder.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	const writers = 8
+	ids := make([]string, writers)
+	errs := make([]error, writers)
+	returned := make([]time.Time, writers)
+	var started, finished sync.WaitGroup
+	started.Add(writers)
+	finished.Add(writers)
+	for i := range writers {
+		ids[i] = fmt.Sprintf("steward-lock-%d", i)
+		go func() {
+			defer finished.Done()
+			started.Done()
+			errs[i] = store.Set(ctx, ids[i], []string{"env-prod"})
+			returned[i] = time.Now()
+		}()
+	}
+	waitOrFatal(t, ctx, &started, "writers did not start within the deadline")
+	time.Sleep(200 * time.Millisecond)
+	released := time.Now()
+	_, err = holder.ExecContext(ctx, "ROLLBACK")
+	locked = err != nil
+	require.NoError(t, err)
+	waitOrFatal(t, ctx, &finished, "writers did not finish within the deadline")
+
+	for i := range writers {
+		assert.NoError(t, errs[i], "writer %d", i)
+		assert.False(t, returned[i].Before(released), "writer %d returned before the lock was released", i)
+	}
+	all, err := store.GetAll(ctx)
+	require.NoError(t, err)
+	got := make([]string, 0, len(all))
+	for id := range all {
+		got = append(got, id)
+	}
+	assert.ElementsMatch(t, ids, got)
+}
+
+func waitOrFatal(t *testing.T, ctx context.Context, wg *sync.WaitGroup, msg string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(msg)
+	}
 }

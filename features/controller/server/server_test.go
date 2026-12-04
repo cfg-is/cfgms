@@ -29,6 +29,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // testNonClusterProvider implements interfaces.StorageProvider with ClusterCapable() == false.
@@ -1299,13 +1300,17 @@ func TestInitializeTagStore_OpenFailure_ReturnsNil(t *testing.T) {
 
 // TestInitializeTagStore_InitializeFailure_ReturnsNil verifies that
 // initializeTagStore returns nil and warns when the DSN opens but schema
-// initialization fails (corrupt/non-SQLite file content).
+// initialization fails: an index already holds the table's name.
 func TestInitializeTagStore_InitializeFailure_ReturnsNil(t *testing.T) {
 	ctx := context.Background()
 	rec := &recordingLogger{}
 
-	dbPath := filepath.Join(t.TempDir(), "corrupt_tags.db")
-	require.NoError(t, os.WriteFile(dbPath, []byte("not a sqlite database, just raw bytes"), 0o600))
+	dbPath := filepath.Join(t.TempDir(), "name_taken_tags.db")
+	db, err := sqlitefile.Open(dbPath)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "CREATE TABLE holder (v TEXT); CREATE INDEX steward_tags ON holder (v)")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
 
 	cfg := &config.Config{
 		Storage: &config.StorageConfig{SQLitePath: dbPath},
