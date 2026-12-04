@@ -542,13 +542,13 @@ jobs:
             echo "📦 Installing Go dependencies..."
             bash scripts/go-fetch-retry.sh mod download
 
+            # No TestE2EScenarios step here (CI trim, 2026-12-04): that suite is
+            # in-process (flatfile + sqlite) and uses none of these Docker
+            # services, and cross-platform-build-pr.yml runs every scenario of
+            # it on each code PR with the same -race flags.
             echo ""
             echo "🧪 Running integration tests (container-to-container networking)..."
             go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")
-
-            echo ""
-            echo "🧪 Running E2E tests..."
-            go test -v -race -timeout=15m ./test/e2e/... -run "TestE2EScenarios/(TestControllerStewardIntegration|TestRBACIntegration|TestWorkflowIntegration|TestDataFlow)"
           '
 
         echo ""
@@ -560,9 +560,8 @@ jobs:
     # step's 10-minute `go test -timeout`. A test binary killed by that timeout
     # never runs TestMain's cleanup or StopCluster, so its three controllers,
     # three stewards, the S3 test store and ha-ca-init stay up on the shared cfgms-test
-    # network — and the E2E `go test` that follows in the same `sh -c` block is
-    # the command whose exit status becomes this required check. The leak, not
-    # the timeout, is what would turn the gate red.
+    # network for whatever runs after it in this job. The leak, not the
+    # timeout, is what would turn the gate red.
     #
     # The suite is currently 8 passed / 7 failed in ~21 minutes. The seven
     # failures all restart a controller and are blocked on Issue #3284 (pkg/ha
