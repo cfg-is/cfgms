@@ -280,7 +280,7 @@ The `pipeline:incident` label (color `#E11D48`) is created automatically if it d
 
 ### How this relates to pre-merge validation
 
-Pre-merge CI (the required status checks on the develop ruleset) validates that a PR's branch compiles and passes tests. The strict up-to-date policy added in Story #793 means CI must run against the rebased tip of develop, which eliminates most breakage scenarios. The post-merge sanity workflow is a complementary catch for the residual cases — for example, if two PRs are merged in rapid succession and the second one was rebased against the first's pre-merge state.
+Pre-merge CI (the required status checks on the develop ruleset) validates that a PR's branch compiles and passes tests, and the merge queue re-validates each PR combined with what is queued ahead of it. The ruleset does not require a branch to be up to date with develop (`strict_required_status_checks_policy: false`). The post-merge sanity workflow is a complementary catch for anything that still breaks the build on develop itself.
 
 ---
 

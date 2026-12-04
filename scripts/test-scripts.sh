@@ -1236,6 +1236,45 @@ codeql_stub_behaviour_ok() {
     return 0
 }
 
+# The CI trim keeps two push runs that something outside these workflows
+# reads: develop-sanity's `Post-merge build check` (the cfgms-tooling test cell
+# requires that check name on the commit it deploys) and zizmor's push run on
+# .github/** (its SARIF is the code-scanning baseline GitHub's own zizmor PR
+# check compares against).
+test_post_merge_check_and_zizmor_push_kept() {
+    log_test "Testing develop-sanity keeps the Post-merge build check on push and zizmor keeps its push trigger..."
+
+    local sanity="${1:-.github/workflows/develop-sanity.yml}" zz="${2:-.github/workflows/zizmor.yml}"
+    if [[ ! -f "$sanity" || ! -f "$zz" ]]; then
+        log_fail "$sanity or $zz not found"
+        return
+    fi
+    local on_block job
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$sanity")
+    if ! grep -qE '^  push:' <<< "$on_block" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || grep -A3 -E '^  push:' <<< "$on_block" | grep -qE '^    paths'; then
+        log_fail "$sanity does not trigger on every push to main and develop (push with branches [main, develop] and no paths filter)"
+        return
+    fi
+    job=$(awk '$0 == "  build-sanity:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$sanity")
+    if ! grep -qxF '    name: Post-merge build check' <<< "$job"; then
+        log_fail "$sanity has no build-sanity job named 'Post-merge build check'"
+        return
+    fi
+    if grep -E '^    if:' <<< "$job" | grep -qvxF "    if: github.event_name == 'push'"; then
+        log_fail "build-sanity in $sanity has a job-level if: other than github.event_name == 'push'"
+        return
+    fi
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$zz")
+    if ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    paths: \[ *'\.github/\*\*' *\]"; then
+        log_fail "$zz has no push trigger with branches [main, develop] and paths ['.github/**']"
+        return
+    fi
+    log_pass "develop-sanity runs 'Post-merge build check' on every push to main/develop; zizmor runs on pushes to main/develop that touch .github/**"
+}
+
 test_codeql_merge_group_stub_behaviour() {
     log_test "Testing CodeQL skips analyze on merge_group and the CodeQL gate passes there only on a skipped analyze..."
 
@@ -3170,6 +3209,40 @@ test_windows_pr_filter() {
         rm -rf "$tmp"; return
     fi
 
+    # The marker itself: relative-path reads match (a nested call before the
+    # path included); traversal test inputs do not.
+    local marker sample
+    marker=$(sed -n "s/^SMOKE_MARKER='\(.*\)'\$/\1/p" "$filter")
+    if [[ -z "$marker" ]]; then
+        log_fail "windows-pr-filter: SMOKE_MARKER not found in $filter"
+        rm -rf "$tmp"; return
+    fi
+    while IFS= read -r sample; do
+        if ! grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER misses a relative-path read: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	file, err := parser.ParseFile(token.NewFileSet(), "../../types/messages.go", nil, 0)
+	data, err := os.ReadFile("../api/server.go")
+	out, err := exec.Command(makePath, "-n", "-C", "../../..", "build-steward").Output()
+	m, err := LoadModuleMetadata(filepath.Join("..", "workflow", "modules", "m365", name, "module.yaml"))
+	pkgCredDir := filepath.Join(wd, "..", "..", "..", "pkg", "credential")
+	const signalDocPath = "../../../docs/operations/service-level-signals.md"
+	root := ".."
+SAMPLES
+    while IFS= read -r sample; do
+        if grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER matches a traversal test input: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	_, err := SecureReadFile(tempDir, "../../../etc/passwd")
+	for _, bad := range []string{"", "a/b", "..", "a..b", `a\b`} {
+	{"path traversal realm", "../..", "msp-a"},
+	b := filepath.Join(dir, ".", "sub", "..", "k.lock")
+SAMPLES
+
     # Fail-closed defects: every one must resolve to true for every leg.
     : > "$tmp/empty.txt"
     out=$(bash "$filter" --files "$tmp/empty.txt" 2>/dev/null) || out="<filter error>"
@@ -4405,6 +4478,7 @@ DISPATCH_TABLE=(
     "test_unit_tests_aggregator_no_python_gate:core"
     "test_codeql_context_present_on_merge_group:core"
     "test_codeql_merge_group_stub_behaviour:core"
+    "test_post_merge_check_and_zizmor_push_kept:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"

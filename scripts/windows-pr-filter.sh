@@ -177,13 +177,14 @@ leg_target() {
 #     "../../../docs/...", "../../features/...", "../../docker-compose.test.yml"
 #   - a file or exec call whose argument climbs out of the package:
 #     os.ReadFile("../api/server.go"), parser.ParseFile("../../types/..."),
-#     exec.Command("go", "build", ..., "../../steward/..."), make -C "../../.."
+#     parser.ParseFile(token.NewFileSet(), "../../x.go", nil, 0) (a nested
+#     call before the path), exec.Command("go", "build", ..., "../../steward/...")
 # Path-traversal test inputs ("../../etc/passwd", a "..", "../x" in a table of
 # bad names, SecureReadFile(dir, "../../../etc/passwd")) match none of these,
 # so they do not need classifying. A match that is still only a traversal
 # input (features/modules/stdlib/file: filepath.Join(base, "subdir", "..",
 # "..", "escape")) is classified below like any other.
-SMOKE_MARKER='repoRoot|findRepoRoot|moduleRoot|projectRoot|runtime\.Caller|Join\(("\.\.", *)+"|Join\([^)]*"\.\.", *"\.\.", *"|(:=|=) *"\.\.(/\.\.)*" *$|"(\.\./)+(docs|features|pkg|cmd|test|api|web|scripts|examples|templates|Makefile|docker-compose|go\.mod)|\b(ReadFile|ParseFile|ParseDir|Open|Glob|ReadDir|Stat|LoadWithPath|Command)\([^)]*"\.\./'
+SMOKE_MARKER='repoRoot|findRepoRoot|moduleRoot|projectRoot|runtime\.Caller|Join\(("\.\.", *)+"|Join\([^)]*"\.\.", *"\.\.", *"|(:=|=) *"\.\.(/\.\.)*" *$|"(\.\./)+(docs|features|pkg|cmd|test|api|web|scripts|examples|templates|Makefile|docker-compose|go\.mod)|\b(ReadFile|ParseFile|ParseDir|Open|Glob|ReadDir|Stat|LoadWithPath|Command)\(([^"]*"[^"]*")*[^"]*"\.\./'
 
 # Rule 4 classification (module-relative package directories).
 SMOKE_GO_SCANNERS=(
@@ -210,6 +211,7 @@ SMOKE_REVIEWED=(
     cmd/cfg/cmd                           # docs, workflow examples, pkg/credential/, handlers_webauthn.go (rule 3)
     cmd/steward                           # features/steward/client/, pkg/controlplane/, dna testdata (rule 3); moduleRoot is a temp dir
     pkg/migrate/blob                      # docker-compose.test.yml (rule 3)
+    pkg/controlplane/providers/grpc       # parses pkg/controlplane/types/messages.go, in its closure (rule 2)
     pkg/modules/trust                     # the Makefile (rule 1): make -n -C ../../.. build-steward
     pkg/testing/dnasnapshot               # features/steward/dna/testdata/ (rule 3)
 )
