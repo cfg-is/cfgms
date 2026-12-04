@@ -5,6 +5,7 @@ package business
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -762,25 +763,9 @@ func BatchJobStoreContract(t *testing.T, store BatchJobStore) {
 		assert.ErrorIs(t, err, ErrBatchJobNotFound)
 	})
 
-	t.Run("UpdateBatchJobStatus reflects in Get", func(t *testing.T) {
-		job := newContractBatchJob("ctr-job-status", "tenant-1")
-		require.NoError(t, store.CreateBatchJob(ctx, job))
-
-		require.NoError(t, store.UpdateBatchJobStatus(ctx, "ctr-job-status", BatchJobStatusRunning))
-		got, err := store.GetBatchJob(ctx, "ctr-job-status")
-		require.NoError(t, err)
-		assert.Equal(t, BatchJobStatusRunning, got.Status)
-
-		require.NoError(t, store.UpdateBatchJobStatus(ctx, "ctr-job-status", BatchJobStatusCompleted))
-		got, err = store.GetBatchJob(ctx, "ctr-job-status")
-		require.NoError(t, err)
-		assert.Equal(t, BatchJobStatusCompleted, got.Status)
-	})
-
-	t.Run("UpdateBatchJobStatus not found", func(t *testing.T) {
-		err := store.UpdateBatchJobStatus(ctx, "ctr-ghost", BatchJobStatusFailed)
-		assert.ErrorIs(t, err, ErrBatchJobNotFound)
-	})
+	for _, sub := range batchJobTransitionSubtests {
+		t.Run(sub.name, func(t *testing.T) { sub.run(ctx, t, store) })
+	}
 
 	t.Run("UpdateBatchTargets reflects in Get", func(t *testing.T) {
 		job := newContractBatchJob("ctr-job-targets", "tenant-1")
@@ -895,4 +880,442 @@ func BatchJobStoreContract(t *testing.T, store BatchJobStore) {
 	})
 
 	require.NoError(t, store.Close())
+}
+
+// batchJobTransitionSubtests are the conditional-transition and step-start cases of BatchJobStoreContract.
+// Each case is its own function so that none grows past the complexity gate's effort percentile.
+var batchJobTransitionSubtests = []struct {
+	name string
+	run  func(ctx context.Context, t *testing.T, store BatchJobStore)
+}{
+	{"transition applies from the expected status", batchJobTransitionApplies},
+	{"transition from another status is refused and changes nothing", batchJobTransitionRefusedFromOtherStatus},
+	{"transition from another pause reason is refused and changes nothing", batchJobTransitionRefusedFromOtherPauseReason},
+	{"transition of an unknown job returns ErrBatchJobNotFound", batchJobTransitionUnknownJob},
+	{"invalid state changes are refused before the job is read", batchJobTransitionInvalidStates},
+	{"invalid control actions are refused before the job is read", batchJobTransitionInvalidActions},
+	{"a cancelled job stays cancelled under later executor writes", batchJobCancelledStays},
+	{"control actions are returned by get and list, oldest first", batchJobControlActionsListed},
+	{"an operator pause is told apart from a failure pause in get and list", batchJobPauseReasonListed},
+	{"concurrent transitions of one job: one wins, the rest conflict", batchJobTransitionRace},
+	{"a step is started only for a running job with the expected control actions", batchJobStartStepApplies},
+	{"a step is not started for another status", batchJobStartStepRefusedByStatus},
+	{"a step is not started when the control action count differs", batchJobStartStepRefusedByCount},
+	{"starting a step of an unknown job or with a step that is not running is refused", batchJobStartStepNotFoundAndInvalid},
+	{"no step starts after a cancel is recorded", batchJobStartStepRace},
+}
+
+func ctrAction(action BatchJobAction, actor string) *BatchJobControlAction {
+	return &BatchJobControlAction{Action: action, Actor: actor, At: time.Now().UTC()}
+}
+
+func ctrExec(from, to BatchJobStatus) BatchJobTransition {
+	return BatchJobTransition{From: from, To: to}
+}
+
+func ctrPause(from BatchJobStatus, actor string) BatchJobTransition {
+	return BatchJobTransition{From: from, To: BatchJobStatusPaused, PauseReason: BatchJobPauseReasonOperator,
+		Action: ctrAction(BatchJobActionPause, actor)}
+}
+
+func ctrResume(actor string) BatchJobTransition {
+	return BatchJobTransition{From: BatchJobStatusPaused, FromPauseReason: BatchJobPauseReasonOperator,
+		To: BatchJobStatusRunning, Action: ctrAction(BatchJobActionResume, actor)}
+}
+
+func ctrCancel(from BatchJobStatus, actor string) BatchJobTransition {
+	return BatchJobTransition{From: from, To: BatchJobStatusCancelled, Action: ctrAction(BatchJobActionCancel, actor)}
+}
+
+func ctrFailurePause() BatchJobTransition {
+	return BatchJobTransition{From: BatchJobStatusRunning, To: BatchJobStatusPaused, PauseReason: BatchJobPauseReasonStepFailed}
+}
+
+// ctrNewJob creates a pending job and applies trs to it in order.
+func ctrNewJob(ctx context.Context, t *testing.T, store BatchJobStore, id string, trs ...BatchJobTransition) {
+	t.Helper()
+	require.NoError(t, store.CreateBatchJob(ctx, newContractBatchJob(id, "ctr-tenant-"+id)))
+	for _, tr := range trs {
+		require.NoError(t, store.TransitionBatchJobStatus(ctx, id, tr))
+	}
+}
+
+// ctrRequireState asserts the stored status, pause reason and control action count of a job.
+func ctrRequireState(ctx context.Context, t *testing.T, store BatchJobStore, id string,
+	status BatchJobStatus, reason BatchJobPauseReason, actions int) *BatchJob {
+	t.Helper()
+	got, err := store.GetBatchJob(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, status, got.Status)
+	assert.Equal(t, reason, got.PauseReason)
+	assert.Len(t, got.ControlActions, actions)
+	return got
+}
+
+func batchJobTransitionApplies(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-status"
+	ctrNewJob(ctx, t, store, id)
+	before := ctrRequireState(ctx, t, store, id, BatchJobStatusPending, "", 0)
+
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning)))
+	ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 0)
+
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrPause(BatchJobStatusRunning, "user-1")))
+	paused := ctrRequireState(ctx, t, store, id, BatchJobStatusPaused, BatchJobPauseReasonOperator, 1)
+	assert.False(t, paused.UpdatedAt.Before(before.UpdatedAt))
+
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrResume("user-1")))
+	ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 2)
+
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrFailurePause()))
+	ctrRequireState(ctx, t, store, id, BatchJobStatusPaused, BatchJobPauseReasonStepFailed, 2)
+}
+
+func batchJobTransitionRefusedFromOtherStatus(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-cas"
+	ctrNewJob(ctx, t, store, id)
+	err := store.TransitionBatchJobStatus(ctx, id, ctrPause(BatchJobStatusRunning, "user-1"))
+	require.ErrorIs(t, err, ErrBatchJobStatusConflict)
+	ctrRequireState(ctx, t, store, id, BatchJobStatusPending, "", 0)
+}
+
+func batchJobTransitionRefusedFromOtherPauseReason(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const failed, operator = "ctr-job-reason-failed", "ctr-job-reason-operator"
+	ctrNewJob(ctx, t, store, failed, ctrExec(BatchJobStatusPending, BatchJobStatusRunning), ctrFailurePause())
+	cancelFromOperator := ctrCancel(BatchJobStatusPaused, "user-1")
+	cancelFromOperator.FromPauseReason = BatchJobPauseReasonOperator
+	require.ErrorIs(t, store.TransitionBatchJobStatus(ctx, failed, cancelFromOperator), ErrBatchJobStatusConflict)
+	ctrRequireState(ctx, t, store, failed, BatchJobStatusPaused, BatchJobPauseReasonStepFailed, 0)
+
+	cancelFromFailed := ctrCancel(BatchJobStatusPaused, "user-1")
+	cancelFromFailed.FromPauseReason = BatchJobPauseReasonStepFailed
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, failed, cancelFromFailed))
+	ctrRequireState(ctx, t, store, failed, BatchJobStatusCancelled, "", 1)
+
+	ctrNewJob(ctx, t, store, operator, ctrPause(BatchJobStatusPending, "user-1"))
+	relabel := BatchJobTransition{From: BatchJobStatusPaused, FromPauseReason: BatchJobPauseReasonOperator,
+		To: BatchJobStatusPaused, PauseReason: BatchJobPauseReasonStepFailed}
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, operator, relabel))
+	require.ErrorIs(t, store.TransitionBatchJobStatus(ctx, operator, ctrResume("user-2")), ErrBatchJobStatusConflict)
+	ctrRequireState(ctx, t, store, operator, BatchJobStatusPaused, BatchJobPauseReasonStepFailed, 1)
+}
+
+func batchJobTransitionUnknownJob(ctx context.Context, t *testing.T, store BatchJobStore) {
+	err := store.TransitionBatchJobStatus(ctx, "ctr-ghost", ctrExec(BatchJobStatusPending, BatchJobStatusRunning))
+	assert.ErrorIs(t, err, ErrBatchJobNotFound)
+}
+
+// ctrRequireInvalid applies every transition in cases to an existing and to an unknown job.
+func ctrRequireInvalid(ctx context.Context, t *testing.T, store BatchJobStore, id string, cases map[string]BatchJobTransition) {
+	t.Helper()
+	ctrNewJob(ctx, t, store, id)
+	for name, tr := range cases {
+		assert.ErrorIs(t, store.TransitionBatchJobStatus(ctx, id, tr), ErrInvalidBatchJobTransition, name)
+		assert.ErrorIs(t, store.TransitionBatchJobStatus(ctx, id+"-ghost", tr), ErrInvalidBatchJobTransition, name)
+	}
+	ctrRequireState(ctx, t, store, id, BatchJobStatusPending, "", 0)
+}
+
+func batchJobTransitionInvalidStates(ctx context.Context, t *testing.T, store BatchJobStore) {
+	op, stepFailed := BatchJobPauseReasonOperator, BatchJobPauseReasonStepFailed
+	paused, running, pending := BatchJobStatusPaused, BatchJobStatusRunning, BatchJobStatusPending
+	resumeStepFailed := ctrResume("user-1")
+	resumeStepFailed.FromPauseReason = stepFailed
+	relabelFailure := BatchJobTransition{From: paused, FromPauseReason: stepFailed, To: paused, PauseReason: stepFailed}
+	repauseFailure := ctrPause(paused, "user-1")
+	repauseFailure.FromPauseReason = stepFailed
+	cancelNoFromReason := ctrCancel(paused, "user-1")
+	cancelNoFromReason.FromPauseReason = ""
+	ctrRequireInvalid(ctx, t, store, "ctr-job-invalid-states", map[string]BatchJobTransition{
+		"terminal from":                  ctrExec(BatchJobStatusCompleted, running),
+		"unknown from":                   ctrExec("", running),
+		"unknown to":                     ctrExec(pending, "done"),
+		"any to pending":                 ctrExec(running, pending),
+		"paused without reason":          ctrExec(pending, paused),
+		"reason without paused":          {From: pending, To: running, PauseReason: op},
+		"from reason while not paused":   {From: pending, FromPauseReason: op, To: running},
+		"from reason missing for paused": cancelNoFromReason,
+		"resume of a failure pause":      resumeStepFailed,
+		"failure pause relabelled":       relabelFailure,
+		"failure pause to operator":      repauseFailure,
+		"pending to failure pause":       {From: pending, To: paused, PauseReason: stepFailed},
+		"failure pause to failed":        {From: paused, FromPauseReason: stepFailed, To: BatchJobStatusFailed},
+		"failure pause to rolled back":   {From: paused, FromPauseReason: stepFailed, To: BatchJobStatusRolledBack},
+		"operator pause re-paused":       {From: paused, FromPauseReason: op, To: paused, PauseReason: op},
+	})
+}
+
+func batchJobTransitionInvalidActions(ctx context.Context, t *testing.T, store BatchJobStore) {
+	pending := BatchJobStatusPending
+	badActor := func(actor string) BatchJobTransition { return ctrCancel(pending, actor) }
+	noTime := ctrCancel(pending, "user-1")
+	noTime.Action.At = time.Time{}
+	pauseNoAction, resumeNoAction, cancelNoAction := ctrPause(pending, "u"), ctrResume("u"), ctrCancel(pending, "u")
+	pauseNoAction.Action, resumeNoAction.Action, cancelNoAction.Action = nil, nil, nil
+	executorWithAction := ctrExec(pending, BatchJobStatusRunning)
+	executorWithAction.Action = ctrAction(BatchJobActionResume, "user-1")
+	mismatch := ctrCancel(pending, "user-1")
+	mismatch.Action.Action = BatchJobActionPause
+	ctrRequireInvalid(ctx, t, store, "ctr-job-invalid-actions", map[string]BatchJobTransition{
+		"pause without action":       pauseNoAction,
+		"resume without action":      resumeNoAction,
+		"cancel without action":      cancelNoAction,
+		"executor write with action": executorWithAction,
+		"action does not match":      mismatch,
+		"actor empty":                badActor(""),
+		"actor spaces":               badActor("   "),
+		"actor 257 bytes":            badActor(strings.Repeat("a", maxBatchJobActorLen+1)),
+		"actor invalid UTF-8":        badActor("a\xffb"),
+		"actor NUL":                  badActor("a\x00b"),
+		"actor newline":              badActor("a\nb"),
+		"zero time":                  noTime,
+	})
+}
+
+// ctrCancelledExecutorWrites returns every executor write from every non-terminal
+// status and pause reason that Validate allows.
+func ctrCancelledExecutorWrites() []BatchJobTransition {
+	targets := []BatchJobTransition{
+		{To: BatchJobStatusRunning},
+		{To: BatchJobStatusCompleted},
+		{To: BatchJobStatusPaused, PauseReason: BatchJobPauseReasonStepFailed},
+		{To: BatchJobStatusFailed},
+		{To: BatchJobStatusRolledBack},
+	}
+	var allowed []BatchJobTransition
+	for _, target := range targets {
+		for _, from := range []BatchJobStatus{BatchJobStatusPending, BatchJobStatusRunning, BatchJobStatusPaused} {
+			reasons := []BatchJobPauseReason{""}
+			if from == BatchJobStatusPaused {
+				reasons = []BatchJobPauseReason{BatchJobPauseReasonOperator, BatchJobPauseReasonStepFailed}
+			}
+			for _, reason := range reasons {
+				tr := target
+				tr.From, tr.FromPauseReason = from, reason
+				if tr.Validate() == nil {
+					allowed = append(allowed, tr)
+				}
+			}
+		}
+	}
+	return allowed
+}
+
+func batchJobCancelledStays(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-cancelled"
+	ctrNewJob(ctx, t, store, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning), ctrCancel(BatchJobStatusRunning, "user-1"))
+	writes := ctrCancelledExecutorWrites()
+	require.NotEmpty(t, writes)
+	for _, write := range writes {
+		assert.ErrorIs(t, store.TransitionBatchJobStatus(ctx, id, write), ErrBatchJobStatusConflict,
+			"%s/%s -> %s", write.From, write.FromPauseReason, write.To)
+		ctrRequireState(ctx, t, store, id, BatchJobStatusCancelled, "", 1)
+	}
+	for _, write := range writes {
+		write.From, write.FromPauseReason = BatchJobStatusCancelled, ""
+		assert.ErrorIs(t, store.TransitionBatchJobStatus(ctx, id, write), ErrInvalidBatchJobTransition, "cancelled -> %s", write.To)
+	}
+	ctrRequireState(ctx, t, store, id, BatchJobStatusCancelled, "", 1)
+}
+
+func batchJobControlActionsListed(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-actions"
+	const tenant = "ctr-tenant-" + id
+	longActor := strings.Repeat("é", 100) + ` "q" \ 'x' 日本`
+	steps := []BatchJobTransition{ctrPause(BatchJobStatusPending, "user-pause"), ctrResume("user-resume"),
+		ctrCancel(BatchJobStatusRunning, longActor)}
+	steps[0].Action.At = time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	steps[1].Action.At = steps[0].Action.At.Add(90 * time.Second)
+	steps[2].Action.At = steps[1].Action.At.Add(time.Hour)
+	ctrNewJob(ctx, t, store, id, steps...)
+
+	assertActions := func(t *testing.T, got *BatchJob) {
+		t.Helper()
+		require.Len(t, got.ControlActions, len(steps))
+		for i, step := range steps {
+			assert.Equal(t, step.Action.Action, got.ControlActions[i].Action)
+			assert.Equal(t, step.Action.Actor, got.ControlActions[i].Actor)
+			assert.True(t, step.Action.At.Equal(got.ControlActions[i].At), "action %d time", i)
+		}
+		assert.Equal(t, BatchJobStatusCancelled, got.Status)
+	}
+	got, err := store.GetBatchJob(ctx, id)
+	require.NoError(t, err)
+	assertActions(t, got)
+	listed, err := store.ListBatchJobs(ctx, tenant, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assertActions(t, listed[0])
+	byTenant, err := store.ListBatchJobsByTenant(ctx, tenant)
+	require.NoError(t, err)
+	require.Len(t, byTenant, 1)
+	assertActions(t, byTenant[0])
+}
+
+func batchJobPauseReasonListed(ctx context.Context, t *testing.T, store BatchJobStore) {
+	ctrNewJob(ctx, t, store, "ctr-job-pause-op", ctrPause(BatchJobStatusPending, "user-1"))
+	ctrNewJob(ctx, t, store, "ctr-job-pause-fail", ctrExec(BatchJobStatusPending, BatchJobStatusRunning), ctrFailurePause())
+	for id, want := range map[string]BatchJobPauseReason{
+		"ctr-job-pause-op": BatchJobPauseReasonOperator, "ctr-job-pause-fail": BatchJobPauseReasonStepFailed,
+	} {
+		listed, err := store.ListBatchJobs(ctx, "ctr-tenant-"+id, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		assert.Equal(t, want, listed[0].PauseReason, id)
+		got, err := store.GetBatchJob(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.PauseReason, id)
+	}
+}
+
+// ctrWinner returns the index of the one nil error in errs and asserts every other is a status conflict.
+func ctrWinner(t *testing.T, errs []error) int {
+	t.Helper()
+	winner := -1
+	for i, err := range errs {
+		if err == nil {
+			require.Equal(t, -1, winner, "more than one transition succeeded")
+			winner = i
+			continue
+		}
+		assert.ErrorIs(t, err, ErrBatchJobStatusConflict, "racer %d", i)
+	}
+	require.NotEqual(t, -1, winner, "no transition succeeded")
+	return winner
+}
+
+func batchJobTransitionRace(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id, racers = "ctr-job-race", 16
+	ctrNewJob(ctx, t, store, id)
+
+	errs := make([]error, racers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = store.TransitionBatchJobStatus(ctx, id, ctrCancel(BatchJobStatusPending, fmt.Sprintf("racer-%02d", i)))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	winner := ctrWinner(t, errs)
+	got := ctrRequireState(ctx, t, store, id, BatchJobStatusCancelled, "", 1)
+	assert.Equal(t, fmt.Sprintf("racer-%02d", winner), got.ControlActions[0].Actor)
+}
+
+func ctrRunningStep(index int, ids ...string) BatchStep {
+	started := time.Now().UTC().Truncate(time.Millisecond)
+	return BatchStep{Index: index, StewardIDs: ids, Status: BatchStepStatusRunning, StartedAt: &started}
+}
+
+func ctrStepByIndex(job *BatchJob, index int) *BatchStep {
+	for i := range job.Steps {
+		if job.Steps[i].Index == index {
+			return &job.Steps[i]
+		}
+	}
+	return nil
+}
+
+func batchJobStartStepApplies(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-start"
+	ctrNewJob(ctx, t, store, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning))
+	first := ctrRunningStep(0, "s-1", "s-2")
+	require.NoError(t, store.StartBatchStep(ctx, id, first, 0))
+	got := ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 0)
+	stored := ctrStepByIndex(got, 0)
+	require.NotNil(t, stored)
+	assert.Equal(t, first.StewardIDs, stored.StewardIDs)
+	assert.Equal(t, BatchStepStatusRunning, stored.Status)
+	require.NotNil(t, stored.StartedAt)
+	assert.True(t, first.StartedAt.Equal(*stored.StartedAt))
+	assert.Len(t, got.Steps, 1, "a step with the same index is replaced")
+
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrPause(BatchJobStatusRunning, "user-1")))
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrResume("user-1")))
+	require.NoError(t, store.StartBatchStep(ctx, id, ctrRunningStep(1, "s-3"), 2))
+	got = ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 2)
+	require.Len(t, got.Steps, 2)
+	assert.Equal(t, []string{"s-3"}, ctrStepByIndex(got, 1).StewardIDs)
+}
+
+func batchJobStartStepRefusedByStatus(ctx context.Context, t *testing.T, store BatchJobStore) {
+	pending, running := BatchJobStatusPending, BatchJobStatusRunning
+	for name, trs := range map[string][]BatchJobTransition{
+		"pending":   nil,
+		"paused":    {ctrPause(pending, "user-1")},
+		"cancelled": {ctrCancel(pending, "user-1")},
+		"completed": {ctrExec(pending, running), ctrExec(running, BatchJobStatusCompleted)},
+	} {
+		id := "ctr-job-start-" + name
+		ctrNewJob(ctx, t, store, id, trs...)
+		before, err := store.GetBatchJob(ctx, id)
+		require.NoError(t, err)
+		err = store.StartBatchStep(ctx, id, ctrRunningStep(7, "s-9"), len(before.ControlActions))
+		assert.ErrorIs(t, err, ErrBatchJobStatusConflict, name)
+		after := ctrRequireState(ctx, t, store, id, before.Status, before.PauseReason, len(before.ControlActions))
+		assert.Equal(t, before.Steps, after.Steps, "%s: nothing is stored", name)
+	}
+}
+
+func batchJobStartStepRefusedByCount(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-start-count"
+	ctrNewJob(ctx, t, store, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning),
+		ctrPause(BatchJobStatusRunning, "user-1"), ctrResume("user-1"))
+	before := ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 2)
+	for _, count := range []int{0, 1, 3} {
+		assert.ErrorIs(t, store.StartBatchStep(ctx, id, ctrRunningStep(7, "s-9"), count), ErrBatchJobStatusConflict, "count %d", count)
+	}
+	after := ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 2)
+	assert.Equal(t, before.Steps, after.Steps)
+}
+
+func batchJobStartStepNotFoundAndInvalid(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id = "ctr-job-start-invalid"
+	assert.ErrorIs(t, store.StartBatchStep(ctx, "ctr-ghost-start", ctrRunningStep(0, "s-1"), 0), ErrBatchJobNotFound)
+
+	ctrNewJob(ctx, t, store, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning))
+	before := ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 0)
+	notRunning := ctrRunningStep(7, "s-9")
+	notRunning.Status = BatchStepStatusPending
+	assert.ErrorIs(t, store.StartBatchStep(ctx, id, notRunning, 0), ErrInvalidBatchJobTransition)
+	assert.ErrorIs(t, store.StartBatchStep(ctx, "ctr-ghost-start", notRunning, 0), ErrInvalidBatchJobTransition)
+	after := ctrRequireState(ctx, t, store, id, BatchJobStatusRunning, "", 0)
+	assert.Equal(t, before.Steps, after.Steps)
+}
+
+func batchJobStartStepRace(ctx context.Context, t *testing.T, store BatchJobStore) {
+	const id, starters = "ctr-job-start-race", 8
+	ctrNewJob(ctx, t, store, id, ctrExec(BatchJobStatusPending, BatchJobStatusRunning))
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < starters; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			// A refused start is the expected outcome once the cancel has won.
+			_ = store.StartBatchStep(ctx, id, ctrRunningStep(10+i, "s-1"), 0)
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		assert.NoError(t, store.TransitionBatchJobStatus(ctx, id, ctrCancel(BatchJobStatusRunning, "user-1")))
+	}()
+	close(start)
+	wg.Wait()
+
+	before := ctrRequireState(ctx, t, store, id, BatchJobStatusCancelled, "", 1)
+	for _, count := range []int{0, 1} {
+		assert.ErrorIs(t, store.StartBatchStep(ctx, id, ctrRunningStep(99, "s-1"), count), ErrBatchJobStatusConflict, "count %d", count)
+	}
+	after := ctrRequireState(ctx, t, store, id, BatchJobStatusCancelled, "", 1)
+	assert.Equal(t, before.Steps, after.Steps, "no step is added after the cancel")
 }

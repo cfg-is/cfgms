@@ -9,6 +9,9 @@
 --
 -- config holds the job's BatchJobConfig as JSON; targets, steward_ids and
 -- failed_ids are JSON arrays of steward IDs (an empty list is stored as []).
+-- pause_reason says who paused a paused job ('operator' or 'step_failed', empty
+-- otherwise); control_actions is the JSON array of operator control actions
+-- (action, actor, time), oldest first.
 -- A step row carries its job's tenant_id, so the same tenant policies apply to
 -- step rows as to job rows. There is no foreign key between the two tables:
 -- the store writes a job and its steps in one transaction.
@@ -36,12 +39,19 @@ CREATE TABLE IF NOT EXISTS cfgms_batch_jobs (
     config       JSONB NOT NULL,
     targets      JSONB NOT NULL DEFAULT '[]',
     status       TEXT NOT NULL,
+    pause_reason TEXT NOT NULL DEFAULT '',
+    control_actions JSONB NOT NULL DEFAULT '[]',
     created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at   TIMESTAMP WITH TIME ZONE NOT NULL,
     initiated_by TEXT NOT NULL DEFAULT '',
     CONSTRAINT cfgms_batch_jobs_tenant_created_key UNIQUE (tenant_id, created_at, id),
     CONSTRAINT cfgms_batch_jobs_created_key UNIQUE (created_at, id)
 );
+
+-- A table created before pause_reason and control_actions existed gains them
+-- here; both have defaults, so code that does not name them keeps working.
+ALTER TABLE cfgms_batch_jobs ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE cfgms_batch_jobs ADD COLUMN IF NOT EXISTS control_actions JSONB NOT NULL DEFAULT '[]';
 
 CREATE TABLE IF NOT EXISTS cfgms_batch_job_steps (
     job_id          TEXT NOT NULL,

@@ -1263,3 +1263,660 @@ func TestRollingBatchExecutor_RollbackDispatchesWhenRollbackJobIDSaveFails(t *te
 	assert.Equal(t, business.BatchStepStatusRolledBack, step0.Status)
 	assert.Equal(t, wantID, step0.RollbackJobID)
 }
+
+// ----------------------------------------------------------------------------
+// Operator control: pause, resume, cancel.
+// ----------------------------------------------------------------------------
+
+func (p *executorTestCP) setOnSend(hook func(cmd *controlplaneTypes.SignedCommand)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onSend = hook
+}
+
+func isRollbackCmd(cmd *controlplaneTypes.SignedCommand) bool {
+	_, ok := cmd.Command.Params["config_ref"]
+	return ok
+}
+
+// forwardCounts returns the number of forward (non-rollback) commands per steward ID.
+func (p *executorTestCP) forwardCounts() map[string]int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	counts := map[string]int{}
+	for _, cmd := range p.sent {
+		if !isRollbackCmd(cmd) {
+			counts[cmd.Command.StewardID]++
+		}
+	}
+	return counts
+}
+
+// onFirstForwardTo returns an onSend hook that runs action once, for the first
+// forward command to stewardID, on the executor's goroutine.
+func onFirstForwardTo(stewardID string, action func()) func(cmd *controlplaneTypes.SignedCommand) {
+	var once sync.Once
+	return func(cmd *controlplaneTypes.SignedCommand) {
+		if cmd.Command.StewardID == stewardID && !isRollbackCmd(cmd) {
+			once.Do(action)
+		}
+	}
+}
+
+func (f *executorFixture) getJob(t *testing.T, id string) *business.BatchJob {
+	t.Helper()
+	got, err := f.store.GetBatchJob(f.ctx, id)
+	require.NoError(t, err)
+	return got
+}
+
+func (f *executorFixture) createJob(t *testing.T, id string, batchSize int, baseline string) *business.BatchJob {
+	t.Helper()
+	job := newPendingJob(id, batchSize)
+	job.Targets = f.ids
+	job.Config.PreviousConfigRef = baseline
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+	return job
+}
+
+func stepIndexes(job *business.BatchJob) []int {
+	idx := make([]int, 0, len(job.Steps))
+	for _, s := range job.Steps {
+		idx = append(idx, s.Index)
+	}
+	sort.Ints(idx)
+	return idx
+}
+
+// controlHookStore is a fault-injecting decorator over the real store, not a mock.
+// afterStepSave runs after every successful UpdateBatchStep; beforeStartStep runs
+// before StartBatchStep reaches the real store; getErr, when it returns an error,
+// makes GetBatchJob fail.
+type controlHookStore struct {
+	business.BatchJobStore
+	afterStepSave   func(step business.BatchStep)
+	beforeStartStep func(step business.BatchStep)
+	getErr          func() error
+}
+
+func (s *controlHookStore) StartBatchStep(ctx context.Context, jobID string, step business.BatchStep, controlActions int) error {
+	if s.beforeStartStep != nil {
+		s.beforeStartStep(step)
+	}
+	return s.BatchJobStore.StartBatchStep(ctx, jobID, step, controlActions)
+}
+
+func (s *controlHookStore) UpdateBatchStep(ctx context.Context, jobID string, step business.BatchStep) error {
+	if err := s.BatchJobStore.UpdateBatchStep(ctx, jobID, step); err != nil {
+		return err
+	}
+	if s.afterStepSave != nil {
+		s.afterStepSave(step)
+	}
+	return nil
+}
+
+func (s *controlHookStore) GetBatchJob(ctx context.Context, id string) (*business.BatchJob, error) {
+	if s.getErr != nil {
+		if err := s.getErr(); err != nil {
+			return nil, err
+		}
+	}
+	return s.BatchJobStore.GetBatchJob(ctx, id)
+}
+
+func TestRollingBatchExecutor_CancelStopsRemainingWaves(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseline string
+		fails    bool
+	}{
+		{name: "with PreviousConfigRef", baseline: "v1"},
+		{name: "without PreviousConfigRef"},
+		{name: "wave 0 fails after the cancel, with PreviousConfigRef", baseline: "v1", fails: true},
+		{name: "wave 0 fails after the cancel, without PreviousConfigRef", fails: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+			defer f.cleanup()
+			job := f.createJob(t, "job-cancel-waves", 1, tc.baseline)
+
+			var cancelErr error
+			f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+				_, cancelErr = batchjob.Cancel(f.ctx, f.store, job.ID, "op-cancel")
+			}))
+			d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return tc.fails && id == "s-0" })
+			d.start(f.ctx)
+			defer d.stop()
+
+			require.NoError(t, f.executor.Execute(f.ctx, job))
+			require.NoError(t, cancelErr)
+
+			got := f.getJob(t, job.ID)
+			step0 := stepByIndex(t, got, 0)
+			if tc.fails {
+				assert.Equal(t, business.BatchStepStatusFailed, step0.Status)
+			} else {
+				assert.Equal(t, business.BatchStepStatusCompleted, step0.Status)
+			}
+			assert.NotNil(t, step0.CompletedAt)
+			require.Len(t, got.Steps, 1)
+			assert.Equal(t, []string{"s-0"}, f.cp.sentStewards(), "nothing reaches the stewards of waves 1 and 2")
+			assert.Equal(t, business.BatchJobStatusCancelled, got.Status)
+			assert.Equal(t, business.BatchJobStatusCancelled, job.Status)
+		})
+	}
+}
+
+func TestRollingBatchExecutor_PauseThenResume(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-pause-resume", 1, "")
+
+	var pauseErr error
+	f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+		_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	}))
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	require.NoError(t, pauseErr)
+
+	paused := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusPaused, paused.Status)
+	assert.Equal(t, business.BatchJobPauseReasonOperator, paused.PauseReason)
+	assert.Equal(t, business.BatchJobStatusPaused, job.Status)
+	assert.Equal(t, []string{"s-0"}, f.cp.sentStewards(), "no command to a later wave while paused")
+	assert.Equal(t, business.BatchStepStatusCompleted, stepByIndex(t, paused, 0).Status)
+
+	f.cp.setOnSend(nil)
+	resumed, run, err := f.executor.Resume(f.ctx, job.ID, "op-bob")
+	require.NoError(t, err)
+	require.NotNil(t, run)
+	assert.Equal(t, business.BatchJobStatusRunning, resumed.Status)
+	require.NoError(t, run(f.ctx))
+	assert.Equal(t, business.BatchJobStatusRunning, resumed.Status, "the run works on its own copy of the job")
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+	assert.Equal(t, []int{0, 1, 2}, stepIndexes(got))
+	for _, s := range got.Steps {
+		assert.Equal(t, business.BatchStepStatusCompleted, s.Status)
+	}
+	require.Len(t, got.ControlActions, 2)
+	assert.Equal(t, business.BatchJobActionPause, got.ControlActions[0].Action)
+	assert.Equal(t, "op-alice", got.ControlActions[0].Actor)
+	assert.Equal(t, business.BatchJobActionResume, got.ControlActions[1].Action)
+	assert.Equal(t, "op-bob", got.ControlActions[1].Actor)
+	assert.False(t, got.ControlActions[0].At.IsZero())
+}
+
+func TestRollingBatchExecutor_ResumeRefusedAfterFailurePause(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-resume-refused", 1, "")
+
+	d := f.driveFirstFails(t)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	got := f.getJob(t, job.ID)
+	require.Equal(t, business.BatchJobStatusPaused, got.Status)
+	require.Equal(t, business.BatchJobPauseReasonStepFailed, got.PauseReason)
+
+	resumed, run, err := f.executor.Resume(f.ctx, job.ID, "op-alice")
+	require.ErrorIs(t, err, batchjob.ErrActionNotAllowed)
+	assert.Nil(t, resumed)
+	assert.Nil(t, run)
+	got = f.getJob(t, job.ID)
+	assert.Empty(t, got.ControlActions)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, 1, f.cp.sentCount(), "no further command after a refused resume")
+
+	cancelled, err := batchjob.Cancel(f.ctx, f.store, job.ID, "op-carol")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusCancelled, cancelled.Status)
+	assert.Equal(t, business.BatchJobStatusCancelled, f.getJob(t, job.ID).Status)
+	assert.Equal(t, 1, f.cp.sentCount())
+}
+
+func TestRollingBatchExecutor_PauseWhilePendingThenResume(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-pause-pending", 1, "")
+
+	_, err := batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	require.NoError(t, err)
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	assert.Zero(t, f.cp.sentCount())
+	assert.Equal(t, business.BatchJobStatusPaused, f.getJob(t, job.ID).Status)
+	assert.Equal(t, business.BatchJobStatusPaused, job.Status)
+	assert.Empty(t, f.getJob(t, job.ID).Steps)
+
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+	_, run, err := f.executor.Resume(f.ctx, job.ID, "op-alice")
+	require.NoError(t, err)
+	require.NoError(t, run(f.ctx))
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+	assert.Equal(t, []int{0, 1, 2}, stepIndexes(got))
+}
+
+func TestRollingBatchExecutor_CancelWhilePendingSendsNothing(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1")
+	defer f.cleanup()
+	job := f.createJob(t, "job-cancel-pending", 1, "v1")
+
+	_, err := batchjob.Cancel(f.ctx, f.store, job.ID, "op-alice")
+	require.NoError(t, err)
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	assert.Zero(t, f.cp.sentCount())
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCancelled, got.Status)
+	assert.Equal(t, business.BatchJobStatusCancelled, job.Status)
+	assert.Empty(t, got.Steps)
+}
+
+func TestRollingBatchExecutor_OperatorPauseThenWaveFailsRelabelsPause(t *testing.T) {
+	for _, baseline := range []string{"", "v1"} {
+		t.Run("baseline="+baseline, func(t *testing.T) {
+			f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+			defer f.cleanup()
+			job := f.createJob(t, "job-pause-then-fail", 1, baseline)
+
+			var pauseErr error
+			f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+				_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+			}))
+			d := f.driveFirstFails(t)
+			defer d.stop()
+
+			require.NoError(t, f.executor.Execute(f.ctx, job))
+			require.NoError(t, pauseErr)
+
+			got := f.getJob(t, job.ID)
+			assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+			assert.Equal(t, business.BatchJobPauseReasonStepFailed, got.PauseReason)
+			assert.Equal(t, business.BatchJobStatusPaused, job.Status)
+			assert.Equal(t, []string{"s-0"}, f.cp.sentStewards())
+
+			_, run, err := f.executor.Resume(f.ctx, job.ID, "op-alice")
+			require.ErrorIs(t, err, batchjob.ErrActionNotAllowed)
+			assert.Nil(t, run)
+			assert.Len(t, f.getJob(t, job.ID).ControlActions, 1, "only the pause is recorded")
+		})
+	}
+}
+
+func TestRollingBatchExecutor_PauseDuringLastWaveCompletesOnResume(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1")
+	defer f.cleanup()
+	job := f.createJob(t, "job-pause-last", 1, "")
+
+	var pauseErr error
+	f.cp.setOnSend(onFirstForwardTo("s-1", func() {
+		_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	}))
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	require.NoError(t, pauseErr)
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, business.BatchJobStatusPaused, job.Status)
+	assert.Equal(t, business.BatchStepStatusCompleted, stepByIndex(t, got, 1).Status)
+
+	_, run, err := f.executor.Resume(f.ctx, job.ID, "op-alice")
+	require.NoError(t, err)
+	require.NoError(t, run(f.ctx))
+
+	got = f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+	assert.Equal(t, 2, f.cp.sentCount(), "nothing is sent after the resume")
+	assert.Equal(t, []int{0, 1}, stepIndexes(got))
+}
+
+// After wave 0 settles, a pause and a resume land before the old run's next control
+// read: the job is running again but belongs to the new run.
+func TestRollingBatchExecutor_SupersededRunStops(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-superseded", 1, "")
+
+	var once sync.Once
+	var pauseErr, resumeErr error
+	var newRun func(context.Context) error
+	store := &controlHookStore{BatchJobStore: f.store}
+	store.afterStepSave = func(step business.BatchStep) {
+		if step.Index != 0 || step.Status != business.BatchStepStatusCompleted {
+			return
+		}
+		once.Do(func() {
+			_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+			_, newRun, resumeErr = f.executor.Resume(f.ctx, job.ID, "op-alice")
+		})
+	}
+	oldRun := batchjob.NewRollingBatchExecutor(store, newTestFleetQuery(f.ids...), f.publisher, nil, logging.NewNoopLogger())
+
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, oldRun.Execute(f.ctx, job))
+	require.NoError(t, pauseErr)
+	require.NoError(t, resumeErr)
+	assert.Equal(t, []string{"s-0"}, f.cp.sentStewards(), "the superseded run sends nothing after the resume")
+	assert.Equal(t, business.BatchJobStatusRunning, f.getJob(t, job.ID).Status)
+
+	require.NotNil(t, newRun, "the control hook must have resumed the job")
+	require.NoError(t, newRun(f.ctx))
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+	assert.Equal(t, []int{0, 1, 2}, stepIndexes(got))
+}
+
+func TestRollingBatchExecutor_CancelDuringRollbackStopsCompensation(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-cancel-rollback", 1, "v1")
+
+	var once sync.Once
+	var cancelErr error
+	f.cp.setOnSend(func(cmd *controlplaneTypes.SignedCommand) {
+		if isRollbackCmd(cmd) {
+			once.Do(func() { _, cancelErr = batchjob.Cancel(f.ctx, f.store, job.ID, "op-alice") })
+		}
+	})
+	d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-2" })
+	d.start(f.ctx)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	require.NoError(t, cancelErr)
+
+	rollbackCmds := f.cp.sentWithParam("config_ref", "v1")
+	require.Len(t, rollbackCmds, 1, "no compensating command for the second completed step")
+	assert.Equal(t, "s-0", rollbackCmds[0].Command.StewardID)
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCancelled, got.Status)
+	assert.Equal(t, business.BatchJobStatusCancelled, job.Status)
+	step1 := stepByIndex(t, got, 1)
+	assert.Equal(t, business.BatchStepStatusCompleted, step1.Status)
+	assert.Empty(t, step1.RollbackJobID, "no rollback job ID for a step that got no compensating command")
+}
+
+func TestRollingBatchExecutor_ResumeRefusedWhileStepRunning(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1")
+	defer f.cleanup()
+	job := f.createJob(t, "job-resume-running", 1, "")
+
+	var pauseErr, resumeErr error
+	f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+		_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+		_, _, resumeErr = f.executor.Resume(f.ctx, job.ID, "op-alice")
+	}))
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	require.NoError(t, pauseErr)
+	require.ErrorIs(t, resumeErr, batchjob.ErrActionNotAllowed)
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Len(t, got.ControlActions, 1)
+	assert.Equal(t, []string{"s-0"}, f.cp.sentStewards())
+}
+
+func TestRollingBatchExecutor_ControlReadErrorStopsRun(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-control-read-err", 1, "")
+
+	readErr := errors.New("injected read failure")
+	var failReads atomic.Bool
+	store := &controlHookStore{BatchJobStore: f.store}
+	store.afterStepSave = func(step business.BatchStep) {
+		if step.Index == 0 && step.Status == business.BatchStepStatusCompleted {
+			failReads.Store(true)
+		}
+	}
+	store.getErr = func() error {
+		if failReads.Load() {
+			return readErr
+		}
+		return nil
+	}
+	exec := batchjob.NewRollingBatchExecutor(store, newTestFleetQuery(f.ids...), f.publisher, nil, logging.NewNoopLogger())
+
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	err := exec.Execute(f.ctx, job)
+	require.ErrorIs(t, err, readErr)
+	assert.Equal(t, []string{"s-0"}, f.cp.sentStewards(), "nothing is sent after a failed control read")
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusRunning, got.Status)
+	assert.Len(t, got.Steps, 1)
+}
+
+// Resume 1, pause, resume 2 before either run starts: only run 2 owns the job,
+// whichever run starts first.
+func TestRollingBatchExecutor_ResumeRunGenerationIsExact(t *testing.T) {
+	for _, order := range []string{"run 1 first", "run 2 first"} {
+		t.Run(order, func(t *testing.T) {
+			f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+			defer f.cleanup()
+			job := f.createJob(t, "job-two-resumes", 1, "")
+
+			var pauseErr error
+			f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+				_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+			}))
+			d := f.driveAllSucceed(t)
+			defer d.stop()
+			require.NoError(t, f.executor.Execute(f.ctx, job))
+			require.NoError(t, pauseErr)
+			f.cp.setOnSend(nil)
+
+			_, run1, err := f.executor.Resume(f.ctx, job.ID, "op-bob")
+			require.NoError(t, err)
+			_, err = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+			require.NoError(t, err)
+			_, run2, err := f.executor.Resume(f.ctx, job.ID, "op-bob")
+			require.NoError(t, err)
+
+			before := f.cp.sentCount()
+			if order == "run 1 first" {
+				require.NoError(t, run1(f.ctx))
+				assert.Equal(t, before, f.cp.sentCount(), "run 1 sends nothing")
+				require.NoError(t, run2(f.ctx))
+			} else {
+				require.NoError(t, run2(f.ctx))
+				afterRun2 := f.cp.sentCount()
+				require.NoError(t, run1(f.ctx))
+				assert.Equal(t, afterRun2, f.cp.sentCount(), "run 1 sends nothing")
+			}
+
+			got := f.getJob(t, job.ID)
+			assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+			assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+			assert.Equal(t, []int{0, 1, 2}, stepIndexes(got))
+		})
+	}
+}
+
+// A superseded run that finds no wave left must not complete the job while the
+// owning run's last wave is in flight.
+func TestRollingBatchExecutor_SupersededRunDoesNotCompleteDuringLastWave(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1")
+	defer f.cleanup()
+	job := f.createJob(t, "job-superseded-last", 1, "")
+
+	var pauseErr error
+	f.cp.setOnSend(onFirstForwardTo("s-0", func() {
+		_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	}))
+	d := newCompletionDriver(t, f.cp, f.publisher, func(id string) bool { return id == "s-1" })
+	d.start(f.ctx)
+	defer d.stop()
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	require.NoError(t, pauseErr)
+
+	_, run1, err := f.executor.Resume(f.ctx, job.ID, "op-bob")
+	require.NoError(t, err)
+	_, err = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	require.NoError(t, err)
+	_, run2, err := f.executor.Resume(f.ctx, job.ID, "op-bob")
+	require.NoError(t, err)
+
+	var run1Err error
+	var statusAfterRun1 business.BatchJobStatus
+	f.cp.setOnSend(onFirstForwardTo("s-1", func() {
+		run1Err = run1(f.ctx)
+		if cur, getErr := f.store.GetBatchJob(f.ctx, job.ID); getErr == nil {
+			statusAfterRun1 = cur.Status
+		}
+	}))
+	require.NoError(t, run2(f.ctx))
+	require.NoError(t, run1Err)
+	assert.Equal(t, business.BatchJobStatusRunning, statusAfterRun1, "run 1 leaves the job to run 2")
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, business.BatchJobPauseReasonStepFailed, got.PauseReason)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1}, f.cp.forwardCounts())
+}
+
+// beforeStartOfStep returns a beforeStartStep hook that runs action once, for the step with index.
+func beforeStartOfStep(index int, action func()) func(step business.BatchStep) {
+	var once sync.Once
+	return func(step business.BatchStep) {
+		if step.Index == index {
+			once.Do(action)
+		}
+	}
+}
+
+// The control action lands after the run's ownership read and before its wave claim.
+func TestRollingBatchExecutor_RefusedWaveClaimSendsNothing(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+		defer f.cleanup()
+		job := f.createJob(t, "job-claim-cancel", 1, "v1")
+
+		var cancelErr error
+		store := &controlHookStore{BatchJobStore: f.store}
+		store.beforeStartStep = beforeStartOfStep(1, func() {
+			_, cancelErr = batchjob.Cancel(f.ctx, f.store, job.ID, "op-alice")
+		})
+		exec := batchjob.NewRollingBatchExecutor(store, newTestFleetQuery(f.ids...), f.publisher, nil, logging.NewNoopLogger())
+		d := f.driveAllSucceed(t)
+		defer d.stop()
+
+		require.NoError(t, exec.Execute(f.ctx, job))
+		require.NoError(t, cancelErr)
+
+		assert.Equal(t, []string{"s-0"}, f.cp.sentStewards())
+		got := f.getJob(t, job.ID)
+		assert.Equal(t, business.BatchJobStatusCancelled, got.Status)
+		assert.Equal(t, business.BatchJobStatusCancelled, job.Status)
+		assert.Equal(t, []int{0}, stepIndexes(got), "the refused step is not stored")
+	})
+
+	t.Run("pause and resume", func(t *testing.T) {
+		f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+		defer f.cleanup()
+		job := f.createJob(t, "job-claim-resume", 1, "")
+
+		var pauseErr, resumeErr error
+		var newRun func(context.Context) error
+		store := &controlHookStore{BatchJobStore: f.store}
+		store.beforeStartStep = beforeStartOfStep(1, func() {
+			_, pauseErr = batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+			_, newRun, resumeErr = f.executor.Resume(f.ctx, job.ID, "op-bob")
+		})
+		oldRun := batchjob.NewRollingBatchExecutor(store, newTestFleetQuery(f.ids...), f.publisher, nil, logging.NewNoopLogger())
+		d := f.driveAllSucceed(t)
+		defer d.stop()
+
+		require.NoError(t, oldRun.Execute(f.ctx, job))
+		require.NoError(t, pauseErr)
+		require.NoError(t, resumeErr)
+		assert.Equal(t, []string{"s-0"}, f.cp.sentStewards(), "the old run sends nothing after its claim is refused")
+		assert.Equal(t, []int{0}, stepIndexes(f.getJob(t, job.ID)))
+
+		require.NotNil(t, newRun, "the control hook must have resumed the job")
+		require.NoError(t, newRun(f.ctx))
+		got := f.getJob(t, job.ID)
+		assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+		assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+		assert.Equal(t, []int{0, 1, 2}, stepIndexes(got))
+	})
+}
+
+func TestRollingBatchExecutor_ResumedRunIsSingleUse(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := f.createJob(t, "job-single-use", 1, "")
+
+	_, err := batchjob.Pause(f.ctx, f.store, job.ID, "op-alice")
+	require.NoError(t, err)
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+	_, run, err := f.executor.Resume(f.ctx, job.ID, "op-alice")
+	require.NoError(t, err)
+
+	// The second call happens while the first run's wave 1 is in flight, when a
+	// second run with the same generation would still own the job.
+	var secondErr error
+	secondCalled := false
+	f.cp.setOnSend(onFirstForwardTo("s-1", func() {
+		secondCalled = true
+		secondErr = run(f.ctx)
+	}))
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+
+	require.NoError(t, run(f.ctx))
+	require.True(t, secondCalled)
+	require.Error(t, secondErr)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+	assert.Equal(t, []int{0, 1, 2}, stepIndexes(f.getJob(t, job.ID)))
+
+	before := f.cp.sentCount()
+	require.Error(t, run(f.ctx))
+	assert.Equal(t, before, f.cp.sentCount())
+}
+
+// A stored step that is still pending did not start: its stewards are sent to, and
+// the run's indexes continue after it.
+func TestRollingBatchExecutor_PendingStepTargetsStillSent(t *testing.T) {
+	f := newExecutorFixture(t, "s-0", "s-1", "s-2")
+	defer f.cleanup()
+	job := newPendingJob("job-pending-step", 1)
+	job.Targets = f.ids
+	job.Steps = []business.BatchStep{{Index: 4, StewardIDs: []string{"s-1"}, Status: business.BatchStepStatusPending}}
+	require.NoError(t, f.store.CreateBatchJob(f.ctx, job))
+
+	d := f.driveAllSucceed(t)
+	defer d.stop()
+	require.NoError(t, f.executor.Execute(f.ctx, job))
+
+	got := f.getJob(t, job.ID)
+	assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
+	assert.Equal(t, map[string]int{"s-0": 1, "s-1": 1, "s-2": 1}, f.cp.forwardCounts())
+	assert.Equal(t, []int{4, 5, 6, 7}, stepIndexes(got))
+	for _, index := range []int{5, 6, 7} {
+		assert.Equal(t, business.BatchStepStatusCompleted, stepByIndex(t, got, index).Status)
+	}
+}

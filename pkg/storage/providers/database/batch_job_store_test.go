@@ -51,12 +51,13 @@ func batchTestJob(id, tenantID string, createdAt time.Time) *business.BatchJob {
 	started := created.Add(time.Second)
 	completed := created.Add(2 * time.Second)
 	return &business.BatchJob{
-		ID:       id,
-		TenantID: tenantID,
-		Selector: "tag:prod",
-		Config:   business.BatchJobConfig{BatchSize: 2, PreviousConfigRef: "cfg-v7"},
-		Targets:  []string{"s-1", "s-2", "s-3"},
-		Status:   business.BatchJobStatusRunning,
+		ID:             id,
+		TenantID:       tenantID,
+		Selector:       "tag:prod",
+		Config:         business.BatchJobConfig{BatchSize: 2, PreviousConfigRef: "cfg-v7"},
+		Targets:        []string{"s-1", "s-2", "s-3"},
+		Status:         business.BatchJobStatusRunning,
+		ControlActions: []business.BatchJobControlAction{},
 		Steps: []business.BatchStep{
 			{
 				Index: 0, StewardIDs: []string{"s-1", "s-2"}, Status: business.BatchStepStatusCompleted,
@@ -160,7 +161,11 @@ func TestBatchJobStore_TwoHandlesShareJobs(t *testing.T) {
 		assert.Equal(t, want, list[0], "tenant %q", tenant)
 	}
 
-	require.NoError(t, nodeB.UpdateBatchJobStatus(ctx, "batch-shared", business.BatchJobStatusPaused))
+	require.NoError(t, nodeB.TransitionBatchJobStatus(ctx, "batch-shared", business.BatchJobTransition{
+		From: business.BatchJobStatusRunning, To: business.BatchJobStatusPaused,
+		PauseReason: business.BatchJobPauseReasonOperator,
+		Action:      &business.BatchJobControlAction{Action: business.BatchJobActionPause, Actor: "user-1", At: time.Now().UTC()},
+	}))
 	failed := business.BatchStep{Index: 1, StewardIDs: []string{"s-3"}, Status: business.BatchStepStatusFailed,
 		FailedIDs: []string{"s-3"}, RollbackJobID: "rb-shared"}
 	require.NoError(t, nodeB.UpdateBatchStep(ctx, "batch-shared", failed))
@@ -396,7 +401,8 @@ func TestBatchJobStore_UpdateNotFound(t *testing.T) {
 	store, err := NewDatabaseBatchJobStore(db, getTestConfig())
 	require.NoError(t, err)
 
-	assert.ErrorIs(t, store.UpdateBatchJobStatus(ctx, "ghost", business.BatchJobStatusFailed), business.ErrBatchJobNotFound)
+	assert.ErrorIs(t, store.TransitionBatchJobStatus(ctx, "ghost",
+		business.BatchJobTransition{From: business.BatchJobStatusRunning, To: business.BatchJobStatusFailed}), business.ErrBatchJobNotFound)
 	assert.ErrorIs(t, store.UpdateBatchTargets(ctx, "ghost", nil), business.ErrBatchJobNotFound)
 	assert.ErrorIs(t, store.UpdateBatchStep(ctx, "ghost", business.BatchStep{}), business.ErrBatchJobNotFound)
 	_, err = store.GetBatchJob(ctx, "ghost")
@@ -713,4 +719,54 @@ func TestDatabaseProvider_CreateBatchJobStore_BadConfig(t *testing.T) {
 	store, err := provider.CreateBatchJobStore(map[string]interface{}{})
 	require.Error(t, err)
 	assert.Nil(t, store)
+}
+
+// TestDatabaseBatchJobStore_AddsControlColumnsToExistingTable proves a
+// cfgms_batch_jobs table created by the previous release, without pause_reason
+// and control_actions, gains both columns when the store starts, keeps its rows
+// and accepts a transition with a control action.
+func TestDatabaseBatchJobStore_AddsControlColumnsToExistingTable(t *testing.T) {
+	db := setupTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	_, err := NewDatabaseBatchJobStore(db, getTestConfig())
+	require.NoError(t, err)
+	for _, col := range []string{"pause_reason", "control_actions"} {
+		_, err := db.ExecContext(ctx, `ALTER TABLE cfgms_batch_jobs DROP COLUMN `+col)
+		require.NoError(t, err)
+	}
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO cfgms_batch_jobs (id, tenant_id, selector, config, targets, status, created_at, updated_at, initiated_by)
+		VALUES ('old-job', 'tenant-old', 'tag:prod', '{"BatchSize":2,"PreviousConfigRef":"cfg-v1"}', '["s-1"]',
+			'running', now(), now(), 'op')`)
+	require.NoError(t, err)
+
+	store, err := NewDatabaseBatchJobStore(db, getTestConfig())
+	require.NoError(t, err)
+	_, err = NewDatabaseBatchJobStore(db, getTestConfig())
+	require.NoError(t, err)
+
+	got, err := store.GetBatchJob(ctx, "old-job")
+	require.NoError(t, err)
+	assert.Empty(t, got.PauseReason)
+	assert.NotNil(t, got.ControlActions)
+	assert.Empty(t, got.ControlActions)
+	listed, err := store.ListBatchJobs(ctx, "", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "old-job", listed[0].ID)
+
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, "old-job", business.BatchJobTransition{
+		From: business.BatchJobStatusRunning, To: business.BatchJobStatusPaused,
+		PauseReason: business.BatchJobPauseReasonOperator,
+		Action:      &business.BatchJobControlAction{Action: business.BatchJobActionPause, Actor: "user-1", At: at},
+	}))
+	got, err = store.GetBatchJob(ctx, "old-job")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, business.BatchJobPauseReasonOperator, got.PauseReason)
+	require.Len(t, got.ControlActions, 1)
+	assert.Equal(t, "user-1", got.ControlActions[0].Actor)
+	assert.True(t, at.Equal(got.ControlActions[0].At))
 }

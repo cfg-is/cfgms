@@ -34,6 +34,10 @@ func newMemTestBatchJob(id, tenantID string) *business.BatchJob {
 	}
 }
 
+func TestBatchJobStore_Memory_Contract(t *testing.T) {
+	business.BatchJobStoreContract(t, memory.NewBatchJobStore())
+}
+
 func TestBatchJobStore_Memory_InitializeAndHealthCheck(t *testing.T) {
 	store := memory.NewBatchJobStore()
 	ctx := context.Background()
@@ -77,26 +81,32 @@ func TestBatchJobStore_Memory_GetNotFound(t *testing.T) {
 	assert.ErrorIs(t, err, business.ErrBatchJobNotFound)
 }
 
-func TestBatchJobStore_Memory_UpdateBatchJobStatus(t *testing.T) {
+func TestBatchJobStore_Memory_TransitionBatchJobStatus(t *testing.T) {
 	store := memory.NewBatchJobStore()
 	ctx := context.Background()
 
 	require.NoError(t, store.CreateBatchJob(ctx, newMemTestBatchJob("job-s", "tenant-1")))
 
-	require.NoError(t, store.UpdateBatchJobStatus(ctx, "job-s", business.BatchJobStatusRunning))
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, "job-s",
+		business.BatchJobTransition{From: business.BatchJobStatusPending, To: business.BatchJobStatusRunning}))
 	got, err := store.GetBatchJob(ctx, "job-s")
 	require.NoError(t, err)
 	assert.Equal(t, business.BatchJobStatusRunning, got.Status)
 
-	require.NoError(t, store.UpdateBatchJobStatus(ctx, "job-s", business.BatchJobStatusPaused))
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, "job-s", business.BatchJobTransition{
+		From: business.BatchJobStatusRunning, To: business.BatchJobStatusPaused,
+		PauseReason: business.BatchJobPauseReasonStepFailed,
+	}))
 	got, err = store.GetBatchJob(ctx, "job-s")
 	require.NoError(t, err)
 	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, business.BatchJobPauseReasonStepFailed, got.PauseReason)
 }
 
-func TestBatchJobStore_Memory_UpdateBatchJobStatusNotFound(t *testing.T) {
+func TestBatchJobStore_Memory_TransitionBatchJobStatusNotFound(t *testing.T) {
 	store := memory.NewBatchJobStore()
-	err := store.UpdateBatchJobStatus(context.Background(), "ghost", business.BatchJobStatusFailed)
+	err := store.TransitionBatchJobStatus(context.Background(), "ghost",
+		business.BatchJobTransition{From: business.BatchJobStatusRunning, To: business.BatchJobStatusFailed})
 	assert.ErrorIs(t, err, business.ErrBatchJobNotFound)
 }
 
@@ -180,7 +190,8 @@ func TestBatchJobStore_Memory_ConcurrencySafe(t *testing.T) {
 			if _, err := store.GetBatchJob(ctx, id); err != nil {
 				errs <- err
 			}
-			if err := store.UpdateBatchJobStatus(ctx, id, business.BatchJobStatusRunning); err != nil {
+			if err := store.TransitionBatchJobStatus(ctx, id,
+				business.BatchJobTransition{From: business.BatchJobStatusPending, To: business.BatchJobStatusRunning}); err != nil {
 				errs <- err
 			}
 			if _, err := store.ListBatchJobsByTenant(ctx, tenantID); err != nil {
