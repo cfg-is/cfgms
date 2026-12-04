@@ -44,6 +44,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `security_profile` | string | `"development"` | optional | Deployment security profile: `development`, `test`, or fail-closed `public-beta`. See [`ValidateExecutionSecurity`](#controller-validation) for what `public-beta` enforces. |
 | `execution` | object | `{}` | optional | Controller-issued execution security policy (`ExecutionSecurityConfig`); one key, below |
 | `execution.require_signed_adhoc` | boolean | `false` | required `true` in `public-beta` | Require operator content signatures and controller-signed command envelopes for ad-hoc execution |
+| `session_key_algorithms` | list of strings | unset (`ES384`, `ES256`) | optional | Device key algorithms a session may be bound with (ADR-014 Amendment 1). Only `ES384` and `ES256` are accepted; an unknown name or an empty list fails start-up. Removing an algorithm ends the sessions bound with it: they are refused from the next request. |
 | `listen_addr` | string | `"127.0.0.1:8080"` | optional | REST API (HTTPS) listen address |
 | `metrics_listen_addr` | string | `""` | **required** | Dedicated HTTPS listener for product metrics. Deliberately has no default: must be an explicit loopback or private IP literal plus a fixed numeric port (`ValidatePrivateListenerAddress`). Startup fails when absent. |
 | `internal_listen_addr` | string | `""` | required for `ha.mode: cluster` | Private HTTPS listener for controller-to-controller Raft traffic. Same loopback-or-private rule as `metrics_listen_addr`; never Internet-published. Ignored outside cluster mode. |
@@ -74,6 +75,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 |---|---|
 | `CFGMS_SECURITY_PROFILE` | `security_profile` (cannot downgrade a configured `public-beta`) |
 | `CFGMS_EXECUTION_REQUIRE_SIGNED_ADHOC` | `execution.require_signed_adhoc` |
+| `CFGMS_SESSION_KEY_ALGORITHMS` | `session_key_algorithms` (comma-separated) |
 | `CFGMS_LISTEN_ADDR` | `listen_addr` |
 | `CFGMS_HTTP_LISTEN_ADDR` | `listen_addr` (same field, applied later, so it wins) |
 | `CFGMS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` |
@@ -790,6 +792,7 @@ Run inside `LoadWithPath` at startup, in this order:
 | `Config.ValidateExecutionSecurity` | `security_profile` is `development`, `test`, or `public-beta`. `public-beta` additionally requires `execution.require_signed_adhoc: true`, a `transport` block, `certificate.enable_cert_management: true`, and `transport.use_cert_manager: true`. |
 | `ValidateCAPath` | The final component of `certificate.ca_path` is `ca` |
 | `Config.ValidateWebAuthn` | `rp_origins` non-empty and all `https://` when `rp_id` is set; `rp_origins` without `rp_id` is rejected; no `allow_software_authenticators.tenants` entry is empty or padded with whitespace |
+| `Config.ValidateSessionKeyAlgorithms` | `session_key_algorithms`, when set, is non-empty and names only `ES384` or `ES256` |
 | `Config.ValidateStewardBinaryDownload` | A set `steward_binary_download.max_concurrent` is at least 1. A lower value fails load (`steward_binary_download.max_concurrent must be at least 1, got <n>`) and the controller does not start. |
 
 Run later, at server start:

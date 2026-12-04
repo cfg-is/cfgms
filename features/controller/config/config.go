@@ -22,6 +22,7 @@ import (
 	loggingPkg "github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/cfgis/cfgms/pkg/session"
 )
 
 // envVarPattern matches ${VAR} patterns without defaults
@@ -579,6 +580,13 @@ type Config struct {
 
 	// Execution contains controller-issued execution security policy.
 	Execution ExecutionSecurityConfig `yaml:"execution"`
+
+	// SessionKeyAlgorithms is the allowlist of device key algorithms a session may be
+	// bound with (ADR-014 Amendment 1, A1.5): "ES384" and "ES256". Unset means both. A
+	// session bound with an algorithm that is removed from the list is refused at once.
+	// An unknown name, or an empty list, fails start-up. Environment override:
+	// CFGMS_SESSION_KEY_ALGORITHMS (comma-separated).
+	SessionKeyAlgorithms []string `yaml:"session_key_algorithms,omitempty"`
 
 	// Controller listen address
 	ListenAddr string `yaml:"listen_addr"`
@@ -1539,6 +1547,15 @@ func applyEnvSecurityOverrides(cfg *Config) error {
 		}
 		cfg.Execution.RequireSignedAdhoc = val
 	}
+
+	// A variable that is set but blank yields one empty entry, which fails validation:
+	// like an empty list in the file, it must not silently mean the default.
+	if algs, set := os.LookupEnv("CFGMS_SESSION_KEY_ALGORITHMS"); set {
+		cfg.SessionKeyAlgorithms = nil
+		for _, alg := range strings.Split(algs, ",") {
+			cfg.SessionKeyAlgorithms = append(cfg.SessionKeyAlgorithms, strings.TrimSpace(alg))
+		}
+	}
 	return nil
 }
 
@@ -1865,6 +1882,10 @@ func validateLoadedConfig(cfg *Config) error {
 		return err
 	}
 
+	if err := cfg.ValidateSessionKeyAlgorithms(); err != nil {
+		return err
+	}
+
 	if err := cfg.ValidateNotifications(); err != nil {
 		return err
 	}
@@ -1890,6 +1911,25 @@ func ValidateCAPath(caPath string) error {
 				"rename the directory or update ca_path to end in /ca)",
 			caPath, filepath.Dir(clean),
 		)
+	}
+	return nil
+}
+
+// ValidateSessionKeyAlgorithms refuses a session_key_algorithms list that is empty
+// (when set) or names an algorithm other than ES384 and ES256.
+func (c *Config) ValidateSessionKeyAlgorithms() error {
+	if c.SessionKeyAlgorithms == nil {
+		return nil
+	}
+	if len(c.SessionKeyAlgorithms) == 0 {
+		return fmt.Errorf("invalid session_key_algorithms: the list is empty; remove the setting for the default (%s, %s)",
+			session.KeyAlgorithmES384, session.KeyAlgorithmES256)
+	}
+	for _, alg := range c.SessionKeyAlgorithms {
+		if alg != session.KeyAlgorithmES256 && alg != session.KeyAlgorithmES384 {
+			return fmt.Errorf("invalid session_key_algorithms entry %q: must be %s or %s",
+				alg, session.KeyAlgorithmES384, session.KeyAlgorithmES256)
+		}
 	}
 	return nil
 }

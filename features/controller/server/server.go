@@ -2126,6 +2126,9 @@ func (w *apiWiring) wireHTTPAPIServer() error {
 	if err := w.wireM365Inventory(); err != nil {
 		return err
 	}
+	if err := w.srv.httpServer.SetSessionKeyAlgorithms(w.srv.cfg.SessionKeyAlgorithms); err != nil {
+		return err
+	}
 	w.wireDurableStores()
 	w.wireRoutingAndDelivery()
 	w.wireSigningRotation()

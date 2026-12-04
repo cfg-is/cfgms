@@ -50,26 +50,8 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A cfg-CLI session inherits its root-scope from the authenticating credential
-	// (ADR-025 Amendment 1 A1.3) rather than from a request field — a caller must not
-	// be able to choose its own scope. principal.RootScoped is read from an explicit
-	// certificate/session marker (see extractAdminPrincipal, authenticationMiddleware),
-	// never inferred from an empty TenantID.
-	var (
-		sess  *session.Session
-		token string
-		err   error
-	)
-	if principal.RootScoped {
-		sess, token, err = s.sessionManager.IssueRootScoped(r.Context(), principal.ID, req.ConnectionName, principal.TenantID)
-	} else {
-		sess, token, err = s.sessionManager.Issue(r.Context(), principal.ID, req.ConnectionName, principal.TenantID)
-	}
-	if err != nil {
-		s.logger.Error("Failed to issue session",
-			"principal_id", logging.SanitizeLogValue(principal.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create session", "SESSION_CREATE_ERROR")
+	sess, token, ok := s.issueSession(w, r, principal, req.ConnectionName)
+	if !ok {
 		return
 	}
 
@@ -88,6 +70,45 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// issueSession issues the cfg-CLI session of principal. It writes the response and
+// returns ok false when the request's proof is refused or issuance fails.
+//
+// The session inherits its root-scope from the authenticating credential (ADR-025
+// Amendment 1 A1.3) rather than from a request field: a caller must not be able to
+// choose its own scope. principal.RootScoped is read from an explicit certificate or
+// session marker (see extractAdminPrincipal, authenticationMiddleware), never inferred
+// from an empty TenantID. A request with a valid DPoP proof gets a session bound to the
+// proof's key (ADR-014 Amendment 1); one without gets an unbound session.
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, principal *Principal, connectionName string) (*session.Session, string, bool) {
+	proof, ok := s.issuanceProof(w, r, s.sessionManager)
+	if !ok {
+		return nil, "", false
+	}
+	params := session.IssueParams{
+		PrincipalID:    principal.ID,
+		ConnectionName: connectionName,
+		TenantID:       principal.TenantID,
+		RootScoped:     principal.RootScoped,
+	}
+	if proof != nil {
+		key := proof.Key()
+		params.Key = &key
+	}
+	sess, token, err := s.sessionManager.IssueWith(r.Context(), params)
+	if errors.Is(err, session.ErrKeyAlgorithmNotAllowed) || errors.Is(err, session.ErrSessionProofInvalid) {
+		s.writeProofRefusal(w)
+		return nil, "", false
+	}
+	if err != nil {
+		s.logger.Error("Failed to issue session",
+			"principal_id", logging.SanitizeLogValue(principal.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create session", "SESSION_CREATE_ERROR")
+		return nil, "", false
+	}
+	return sess, token, true
 }
 
 // sessionListItem is the allow-listed per-session payload for GET /api/v1/sessions.

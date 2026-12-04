@@ -1619,6 +1619,42 @@ Revoke a session by ID. Accepts either a valid bearer token or an admin mTLS cer
 }
 ```
 
+#### Device-bound sessions
+
+A session can be bound to a key pair that the client holds (ADR-014 Amendment 1). A bound session is accepted only together with a proof made with that key on each request, so a copy of the token or cookie alone is refused.
+
+**The proof.** A DPoP proof (RFC 9449) in the `DPoP` request header: a JWS with `typ` `dpop+jwt`, `alg` `ES256` or `ES384`, and the public key in the `jwk` header. Its claims:
+
+| Claim | Value |
+|---|---|
+| `htm` | the HTTP method of the request |
+| `htu` | the request URL: scheme, host, port and path, without query or fragment. The host must be a name of this controller: one that its public API certificate covers, or the host of `external_url`. A proof for any other host is refused, whatever the `Host` header says |
+| `iat` | when the proof was made. The controller accepts a proof that is at most 60 seconds old and at most 5 seconds ahead, by its own clock; every response carries that clock in the `Date` header |
+| `jti` | a random one-time ID. A second request with the same proof is refused, on any controller node |
+| `ath` | base64url SHA-256 of the credential the request carries: the value of an `Authorization` header with the `DPoP` or `Bearer` scheme, else the value of the `__Host-cfgms_session` cookie. Absent when the request has no such header and no session cookie; a request with an API key or another `Authorization` scheme carries none |
+
+The accepted algorithms are set by `session_key_algorithms` in the controller configuration (default `ES384` and `ES256`; see the [configuration reference](../reference/config-schema.md)).
+
+**Binding at issuance.** A request that opens a session binds it to the key of the proof it carries:
+
+| Request | Effect of a valid proof |
+|---|---|
+| `POST /api/v1/sessions` | The new session is bound to the proof's key |
+| `POST /api/v1/cli-login/lodge` | The session minted at approval is bound to the proof's key. `POST /api/v1/cli-login/{id}/collect` then returns the token only with a proof from the same key, whose `ath` covers the verifier; any other collect gets the same `404 REQUEST_NOT_FOUND` as a wrong verifier and leaves the request collectable |
+| `POST /api/v1/web/passkey/login/finish` | The new web session is bound to the proof's key |
+
+A proof on these requests that is malformed, too old, used before or made for another request is refused with `401 INVALID_DPOP_PROOF` and a `WWW-Authenticate: DPoP algs="..."` header that lists the accepted algorithms. The key and its algorithm are fixed for the life of the session.
+
+**Using a bound session.**
+
+- A bound bearer session is sent as `Authorization: DPoP <token>` with the `DPoP` header. The same token sent with the `Bearer` scheme is refused.
+- A bound web session is sent as the session cookie with the `DPoP` header.
+- The renewed token in `X-Session-Token` and a rotated session cookie stay bound to the same key. The previous token, which stays valid for the 30 second grace window, also needs a proof.
+- `POST /api/v1/web/logout` of a bound session needs a proof. Without one it answers `401 SESSION_INVALID`, as for an unknown cookie, and the session stays open.
+- A request with a bound session and no proof, a proof from another key, or a proof that fails any check gets the same `401 INVALID_SESSION_TOKEN` as an unknown token. The response does not say which check failed.
+
+A session that was opened without a proof has no key: it is used as before, and a `DPoP` header on its requests is ignored.
+
 ### Registration Token Management
 
 Registration tokens authorise steward self-registration. The token encodes the target tenant and is consumed by `POST /api/v1/register`.

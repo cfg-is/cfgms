@@ -171,6 +171,9 @@ type Server struct {
 	sessionManager                  session.Manager                          // Issue #2232: admin session token issuance/revocation
 	sessionCfg                      session.Config                           // Issue #2232: session lifecycle tunables (idle TTL, absolute cap, grace window)
 	webSessionManager               session.Manager                          // Issue #2492: second session manager for browser cookie auth (ADR-018 §1,2)
+	sessionKeyAlgs                  []string                                 // Issue #6648: device key algorithm allowlist (ADR-014 A1.5); empty = session.DefaultKeyAlgorithms; set once before the listener starts, read without a lock
+	proofClock                      func() time.Time                         // Issue #6648: clock for the age of a session proof; nil = time.Now (tests inject one)
+	publicAPILeaf                   *x509.Certificate                        // Issue #6648: the public API certificate validated at Start; a session proof is accepted only for a host it covers (or the external_url host). Set once before the listener starts
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
@@ -1410,6 +1413,7 @@ func (s *Server) validatePublicAPITLSConfig(tlsConfig *tls.Config) error {
 	if err := leaf.VerifyHostname(hostname); err != nil {
 		return fmt.Errorf("public API certificate does not match external_url hostname %q: %w", hostname, err)
 	}
+	s.publicAPILeaf = leaf
 	return nil
 }
 
@@ -2424,8 +2428,34 @@ func (s *Server) SetDurableSessionStore(store session.Store) {
 	// tokens issued by the web manager, and vice versa (Issue #3310).
 	cliCfg := s.sessionCfg
 	cliCfg.Channel = "cli"
+	cliCfg.KeyAlgorithms = s.sessionKeyAlgs
+	webCfg.KeyAlgorithms = s.sessionKeyAlgs
 	s.sessionManager = session.NewManager(cliCfg, store, time.Now)
 	s.webSessionManager = session.NewManager(webCfg, store, time.Now)
+}
+
+// SetSessionKeyAlgorithms sets the allowlist of device key algorithms (ADR-014
+// Amendment 1, A1.5): a session bound with an algorithm outside it is refused, so
+// removing an algorithm ends every session bound with it. Only
+// session.KeyAlgorithmES256 and session.KeyAlgorithmES384 are accepted; an unknown name
+// and an empty non-nil list are refused with an error. nil keeps the default
+// (session.DefaultKeyAlgorithms). It must be called before SetDurableSessionStore,
+// which hands the list to the session managers. Set once before the listener starts and
+// never changed afterwards, so the request path reads it without a lock.
+func (s *Server) SetSessionKeyAlgorithms(algs []string) error {
+	if algs != nil && len(algs) == 0 {
+		return errors.New("session key algorithms: the list must not be empty")
+	}
+	for _, alg := range algs {
+		if alg != session.KeyAlgorithmES256 && alg != session.KeyAlgorithmES384 {
+			return fmt.Errorf("session key algorithms: unknown algorithm %q (allowed: %s, %s)",
+				alg, session.KeyAlgorithmES384, session.KeyAlgorithmES256)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionKeyAlgs = append([]string(nil), algs...)
+	return nil
 }
 
 // SetMembershipStore wires the cluster MembershipStore used by the drain endpoint

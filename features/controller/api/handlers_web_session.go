@@ -88,7 +88,7 @@ func (s *Server) handleWebLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate the session.
-	sess, valErr := s.webSessionManager.Validate(r.Context(), sessionCookie.Value)
+	sess, valErr := s.webSessionManager.Validate(s.withRequestProof(r.Context(), r, sessionCookie.Value), sessionCookie.Value)
 	if valErr != nil {
 		clearWebSessionCookies(w)
 		errCode := "SESSION_INVALID"
