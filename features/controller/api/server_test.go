@@ -106,6 +106,12 @@ func setupTestServerWithoutRootTenant(t *testing.T) *Server {
 }
 
 func buildTestServer(t *testing.T, seedRoot bool) *Server {
+	return buildTestServerWithConfig(t, seedRoot, nil)
+}
+
+// buildTestServerWithConfig is buildTestServer with mutate applied to the default
+// configuration, when non-nil, before the server is built.
+func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.Config)) *Server {
 	// Isolate secrets storage per test. initializeSecretStore() defaults to a
 	// shared os.TempDir() path, which causes file-lock contention on Windows CI.
 	setTestSecretsEnv(t)
@@ -116,6 +122,9 @@ func buildTestServer(t *testing.T, seedRoot bool) *Server {
 	cfg := config.DefaultConfig()
 	cfg.ExternalURL = "https://localhost:8080"   // Required; DefaultConfig leaves this empty
 	cfg.Certificate.EnableCertManagement = false // Disable for testing
+	if mutate != nil {
+		mutate(cfg)
+	}
 
 	// Create test logger
 	logger := logging.NewNoopLogger()

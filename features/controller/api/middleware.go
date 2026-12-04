@@ -246,6 +246,11 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // Hijack implements http.Hijacker so that WebSocket upgrade handlers can take
 // over the raw TCP connection even when the ResponseWriter is wrapped by the
 // logging middleware. Without this, gorilla/websocket's Upgrade() fails because

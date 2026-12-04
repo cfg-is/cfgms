@@ -541,6 +541,35 @@ func (c *TenantAdminConfig) GetBreakGlassRequiresSecondApprover() bool {
 	return *c.BreakGlassRequiresSecondApprover
 }
 
+// DefaultStewardBinaryDownloadMaxConcurrent is the per-node cap on concurrent steward binary downloads when steward_binary_download.max_concurrent is absent.
+const DefaultStewardBinaryDownloadMaxConcurrent = 256
+
+// StewardBinaryDownloadConfig sizes the steward-authenticated binary download route.
+type StewardBinaryDownloadConfig struct {
+	// MaxConcurrent caps the downloads in flight on this controller node. It is a
+	// pointer so that an explicit 0 is refused instead of read as absent.
+	MaxConcurrent *int `yaml:"max_concurrent,omitempty"`
+}
+
+// GetMaxConcurrent returns the configured per-node cap, defaulting to DefaultStewardBinaryDownloadMaxConcurrent.
+func (c *StewardBinaryDownloadConfig) GetMaxConcurrent() int {
+	if c == nil || c.MaxConcurrent == nil {
+		return DefaultStewardBinaryDownloadMaxConcurrent
+	}
+	return *c.MaxConcurrent
+}
+
+// ValidateStewardBinaryDownload refuses a steward_binary_download.max_concurrent below 1.
+func (c *Config) ValidateStewardBinaryDownload() error {
+	if c.StewardBinaryDownload == nil || c.StewardBinaryDownload.MaxConcurrent == nil {
+		return nil
+	}
+	if n := *c.StewardBinaryDownload.MaxConcurrent; n < 1 {
+		return fmt.Errorf("steward_binary_download.max_concurrent must be at least 1, got %d", n)
+	}
+	return nil
+}
+
 // Config holds the controller configuration
 type Config struct {
 	// SecurityProfile selects deployment security invariants. Public-beta is a
@@ -629,6 +658,9 @@ type Config struct {
 
 	// TenantAdmin holds global tenant-administration policy (ADR-027 Decisions 3-4, Issue #3182).
 	TenantAdmin *TenantAdminConfig `yaml:"tenant_admin,omitempty"`
+
+	// StewardBinaryDownload sizes the steward-authenticated binary download route. Absent uses the defaults.
+	StewardBinaryDownload *StewardBinaryDownloadConfig `yaml:"steward_binary_download,omitempty"`
 
 	// Directory configures controller-run directory inventory (Issue #5561). Absent
 	// uses the defaults.
@@ -1834,6 +1866,10 @@ func validateLoadedConfig(cfg *Config) error {
 	}
 
 	if err := cfg.ValidateNotifications(); err != nil {
+		return err
+	}
+
+	if err := cfg.ValidateStewardBinaryDownload(); err != nil {
 		return err
 	}
 

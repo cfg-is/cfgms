@@ -118,6 +118,7 @@ type Server struct {
 	signerCertSerial                string                                   // Story #378: Serial of cert used for config signing
 	authDefense                     *authdefense.AuthDefenseSystem           // Story #380: Three-tier auth defense
 	publicDownloadGuard             *publicDownloadGuard                     // PB-015: successful anonymous-download rate/concurrency budgets
+	stewardBinaryDownloads          *stewardBinaryDownloadLimiter            // authenticated steward binary downloads in flight: per steward and per node
 	publicDownloadCache             *publicDownloadCache                     // PB-015: bounded/coalesced installer and steward-binary response cache
 	rollbackManager                 rollback.RollbackManager                 // Story #416: Rollback system
 	reportsHandler                  *reportapi.Handler                       // Story #416: Reports engine
@@ -435,6 +436,7 @@ func New(
 		blobStore:               blobStore,                // Issue #1702: installer artifact storage
 		publicDownloadGuard:     newPublicDownloadGuard(defaultPublicDownloadGuardConfig()),
 		publicDownloadCache:     newPublicDownloadCache(),
+		stewardBinaryDownloads:  newStewardBinaryDownloadLimiter(stewardBinaryDownloadMaxPerSteward, cfg.StewardBinaryDownload.GetMaxConcurrent()),
 		popVerifier:             defaultPoPVerifier{},    // Issue #2096: default PoP verifier; override in tests
 		sessionCfg:              session.DefaultConfig(), // Issue #2232: ADR-014 session lifecycle tunables
 		stopCleanup:             make(chan struct{}),
@@ -1053,10 +1055,20 @@ func (s *Server) setupRouter() {
 
 	// Steward binary public download — no auth required (Issue #1948).
 	// The binary's Ed25519 signature authenticates content at the steward side.
-	// Steward mTLS certs lack the admin marker required by the authenticated GET endpoint.
+	// push_steward_binary download URLs use the steward-authenticated route below; this
+	// anonymous route stays for stewards that self-fetch from it.
 	s.router.Handle(
 		"/api/v1/public/steward-binaries/{version}/{platform}/{arch}",
 		s.publicDownloadGuard.middleware(s.trustedProxies, http.HandlerFunc(s.handleGetStewardBinaryPublic)),
+	).Methods("GET")
+
+	// Steward binary download authenticated by the steward's own mTLS certificate
+	// (stewardTenantFromPeerCertificate); the public prefix only keeps it on the base
+	// router. Budgets: 1 download in flight per steward and steward_binary_download.max_concurrent
+	// per controller node, not the anonymous guard's per-IP budgets.
+	s.router.HandleFunc(
+		"/api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
+		s.handleGetStewardBinaryAuthenticated,
 	).Methods("GET")
 
 	// Steward-scoped revocation manifest — no API key/admin-cert/session auth; the

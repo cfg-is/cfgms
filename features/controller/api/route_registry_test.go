@@ -213,6 +213,7 @@ var goldenRouteTable = []string{
 	"GET /api/v1/monitoring/health",
 	"GET /api/v1/notifications/email",
 	"GET /api/v1/osquery/catalog",
+	"GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
 	"GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}",
 	"GET /api/v1/public/steward-revocation-manifest",
 	"GET /api/v1/rbac/permissions",

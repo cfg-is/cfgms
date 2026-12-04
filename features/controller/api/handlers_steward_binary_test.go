@@ -8,6 +8,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -21,12 +23,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -1610,4 +1615,597 @@ func TestHandlePublishStewardBinary_NoActor_Returns401(t *testing.T) {
 	rec := publish(scope)
 	require.Equal(t, http.StatusOK, rec.Code, "the same request from an authenticated principal succeeds: %s", rec.Body.String())
 	assert.Equal(t, http.StatusOK, doGet(server, "v0.5.12", "linux", "amd64", "test-tenant").Code)
+}
+
+// ---- Steward-authenticated download route ----
+
+const (
+	authDownloadVersion  = "v1.0.0"
+	authDownloadTenant   = "test-tenant"
+	authDownloadWaitTime = 10 * time.Second
+)
+
+// setupStewardBinaryDownloadServer builds a server with a real blob store, steward-binary
+// trust and approval stores and a real certificate manager; mutate adjusts the controller
+// configuration before the server is built.
+func setupStewardBinaryDownloadServer(t *testing.T, mutate func(*config.Config)) (*Server, stewardBinaryTestFixture) {
+	t.Helper()
+	fix := newStewardBinaryFixture(t)
+	server := buildTestServerWithConfig(t, true, mutate)
+	server.blobStore = newFSBlobStore(t)
+	server.stewardBinaryTrustStore = fix.store
+	wireTestStewardBinaryApprovalStore(t, server)
+	server.certManager = newTestCertManager(t)
+	return server, fix
+}
+
+// publishAndApprove publishes content for linux/amd64 under tenantID and approves it.
+func publishAndApprove(t *testing.T, server *Server, fix stewardBinaryTestFixture, tenantID, version string, content []byte) {
+	t.Helper()
+	rec := doPublish(server, version, "linux", "amd64", tenantID, fix.signContent(content, version, "linux", "amd64"), content)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	approveStewardBinaryBytes(t, server, tenantID, version, "linux", "amd64", content)
+}
+
+// testSteward is a registered steward with its own generated client certificate.
+type testSteward struct {
+	id      string
+	cert    *x509.Certificate
+	certPEM []byte
+	keyPEM  []byte
+	serial  string
+}
+
+// newTestSteward registers a steward in tenantID and issues its client certificate.
+func newTestSteward(t *testing.T, server *Server, id, tenantID string) testSteward {
+	t.Helper()
+	st := newUnregisteredTestSteward(t, server, id)
+	require.NoError(t, server.controllerService.RegisterSteward(id, tenantID, "", "active"))
+	return st
+}
+
+// newUnregisteredTestSteward issues a chain-valid client certificate for a steward the
+// registry does not know.
+func newUnregisteredTestSteward(t *testing.T, server *Server, id string) testSteward {
+	t.Helper()
+	issued, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+		CommonName:   id,
+		Organization: "Test CFGMS",
+		ClientID:     id,
+		ValidityDays: 365,
+	})
+	require.NoError(t, err)
+	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
+	require.NoError(t, err)
+	return testSteward{id: id, cert: x509Cert, certPEM: issued.CertificatePEM, keyPEM: issued.PrivateKeyPEM, serial: issued.SerialNumber}
+}
+
+func authDownloadPath(version, tenant string) string {
+	return "/api/v1/public/steward-binaries-authenticated/" + version + "/linux/amd64?tenant=" + url.QueryEscape(tenant)
+}
+
+// download builds an authenticated download request carrying st's certificate; a zero st
+// carries none. Every request comes from one source address.
+func (st testSteward) download(path string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "203.0.113.7:4000"
+	if st.cert != nil {
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{st.cert}}
+	}
+	return req
+}
+
+func serveRequest(server *Server, req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// gatedWriter stands in for a slow network client: it signals the first body write and
+// blocks there until released.
+type gatedWriter struct {
+	*httptest.ResponseRecorder
+	first       chan struct{}
+	release     chan struct{}
+	firstOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func (g *gatedWriter) Write(b []byte) (int, error) {
+	g.firstOnce.Do(func() {
+		close(g.first)
+		<-g.release
+	})
+	return g.ResponseRecorder.Write(b)
+}
+
+func (g *gatedWriter) open() { g.releaseOnce.Do(func() { close(g.release) }) }
+
+// heldDownload is a download served through the real router whose body write is blocked.
+type heldDownload struct {
+	t    *testing.T
+	gw   *gatedWriter
+	done chan struct{}
+}
+
+// holdDownload serves req in a goroutine and returns once the response body is being
+// written, so the download is in flight. The goroutine is released and joined at cleanup.
+func holdDownload(t *testing.T, server *Server, req *http.Request) *heldDownload {
+	t.Helper()
+	h := &heldDownload{
+		t: t,
+		gw: &gatedWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			first:            make(chan struct{}),
+			release:          make(chan struct{}),
+		},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		h.gw.open()
+		select {
+		case <-h.done:
+		case <-time.After(authDownloadWaitTime):
+			t.Error("held download did not finish after release")
+		}
+	})
+	go func() {
+		defer close(h.done)
+		server.router.ServeHTTP(h.gw, req)
+	}()
+	select {
+	case <-h.gw.first:
+	case <-h.done:
+		t.Fatalf("download ended before its body was written: status %d body %q", h.gw.Code, h.gw.Body.String())
+	case <-time.After(authDownloadWaitTime):
+		t.Fatal("timed out waiting for the download to start writing")
+	}
+	return h
+}
+
+// finish releases the held body write and waits for the handler to return.
+func (h *heldDownload) finish() *httptest.ResponseRecorder {
+	h.t.Helper()
+	h.gw.open()
+	select {
+	case <-h.done:
+	case <-time.After(authDownloadWaitTime):
+		h.t.Fatal("held download did not finish after release")
+	}
+	return h.gw.ResponseRecorder
+}
+
+func TestStewardBinaryAuthenticated_TenStewardsOneSourceIP(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("authenticated-download-binary")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+
+	held := make([]*heldDownload, 0, 10)
+	for i := 0; i < 10; i++ {
+		st := newTestSteward(t, server, fmt.Sprintf("steward-wave-%d", i), "client-1")
+		held = append(held, holdDownload(t, server, st.download(authDownloadPath(authDownloadVersion, authDownloadTenant))))
+	}
+
+	pub := serveRequest(server, httptest.NewRequest(http.MethodGet,
+		"/api/v1/public/steward-binaries/"+authDownloadVersion+"/linux/amd64?tenant="+authDownloadTenant, nil))
+	require.Equal(t, http.StatusOK, pub.Code)
+
+	for i, h := range held {
+		rec := h.finish()
+		require.Equal(t, http.StatusOK, rec.Code, "steward %d: %s", i, rec.Body.String())
+		assert.Equal(t, content, rec.Body.Bytes())
+		for _, name := range []string{"X-CFGMS-SHA256", "X-CFGMS-Signature", "X-CFGMS-Publisher", "ETag"} {
+			assert.NotEmpty(t, pub.Header().Get(name), name)
+			assert.Equal(t, pub.Header().Get(name), rec.Header().Get(name), name)
+		}
+	}
+}
+
+func TestStewardBinaryAuthenticated_RefusesUnauthenticated(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("must-not-leak-binary-bytes")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	path := authDownloadPath(authDownloadVersion, authDownloadTenant)
+
+	revoked := newTestSteward(t, server, "steward-refused-revoked", "client-1")
+	require.NoError(t, server.certManager.Revoke(revoked.serial))
+	decommissioned := newTestSteward(t, server, "steward-refused-decommissioned", "client-1")
+	require.NoError(t, server.controllerService.UpdateStewardStatus(decommissioned.id, string(business.StewardStatusDeregistered)))
+
+	cases := map[string]testSteward{
+		"no client certificate": {},
+		"revoked certificate":   revoked,
+		"unregistered steward":  newUnregisteredTestSteward(t, server, "steward-refused-unregistered"),
+		"decommissioned":        decommissioned,
+	}
+	accepted := serveRequest(server, newTestSteward(t, server, "steward-accepted", "client-1").download(path))
+	require.Equal(t, http.StatusOK, accepted.Code, "a registered steward must be served on the path the refusals use: %s", accepted.Body.String())
+	require.Equal(t, content, accepted.Body.Bytes())
+
+	for name, st := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := serveRequest(server, st.download(path))
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.False(t, bytes.Contains(rec.Body.Bytes(), content), "refusal must not carry binary bytes")
+		})
+	}
+
+	t.Run("certificate manager unavailable", func(t *testing.T) {
+		st := newTestSteward(t, server, "steward-refused-nocertmgr", "client-1")
+		certManager := server.certManager
+		t.Cleanup(func() { server.certManager = certManager })
+		server.certManager = nil
+		rec := serveRequest(server, st.download(path))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.False(t, bytes.Contains(rec.Body.Bytes(), content))
+	})
+}
+
+func TestStewardBinaryAuthenticated_PerStewardLimit(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("per-steward-limit-binary")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	path := authDownloadPath(authDownloadVersion, authDownloadTenant)
+
+	a := newTestSteward(t, server, "steward-limit-a", "client-1")
+	b := newTestSteward(t, server, "steward-limit-b", "client-1")
+
+	first := holdDownload(t, server, a.download(path))
+
+	second := serveRequest(server, a.download(path))
+	assert.Equal(t, http.StatusTooManyRequests, second.Code, second.Body.String())
+	assert.NotEmpty(t, second.Header().Get("Retry-After"))
+
+	otherSteward := holdDownload(t, server, b.download(path))
+
+	assert.Equal(t, http.StatusOK, first.finish().Code)
+	assert.Equal(t, http.StatusOK, otherSteward.finish().Code)
+
+	again := serveRequest(server, a.download(path))
+	assert.Equal(t, http.StatusOK, again.Code, again.Body.String())
+	assert.Equal(t, content, again.Body.Bytes())
+
+	server.stewardBinaryDownloads.mu.Lock()
+	defer server.stewardBinaryDownloads.mu.Unlock()
+	assert.Empty(t, server.stewardBinaryDownloads.perSteward)
+	assert.Zero(t, server.stewardBinaryDownloads.total)
+}
+
+func TestStewardBinaryAuthenticated_GlobalLimitFromConfig(t *testing.T) {
+	t.Run("configured cap", func(t *testing.T) {
+		limit := 2
+		server, fix := setupStewardBinaryDownloadServer(t, func(cfg *config.Config) {
+			cfg.StewardBinaryDownload = &config.StewardBinaryDownloadConfig{MaxConcurrent: &limit}
+		})
+		publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, []byte("global-limit-binary"))
+		path := authDownloadPath(authDownloadVersion, authDownloadTenant)
+
+		held := []*heldDownload{
+			holdDownload(t, server, newTestSteward(t, server, "steward-global-1", "client-1").download(path)),
+			holdDownload(t, server, newTestSteward(t, server, "steward-global-2", "client-1").download(path)),
+		}
+		third := newTestSteward(t, server, "steward-global-3", "client-1")
+
+		refused := serveRequest(server, third.download(path))
+		assert.Equal(t, http.StatusTooManyRequests, refused.Code, refused.Body.String())
+		assert.NotEmpty(t, refused.Header().Get("Retry-After"))
+
+		assert.Equal(t, http.StatusOK, held[0].finish().Code)
+		admitted := serveRequest(server, third.download(path))
+		assert.Equal(t, http.StatusOK, admitted.Code, admitted.Body.String())
+		assert.Equal(t, http.StatusOK, held[1].finish().Code)
+	})
+
+	t.Run("default cap", func(t *testing.T) {
+		server, fix := setupStewardBinaryDownloadServer(t, nil)
+		publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, []byte("default-cap-binary"))
+		path := authDownloadPath(authDownloadVersion, authDownloadTenant)
+
+		held := make([]*heldDownload, 0, 10)
+		for i := 0; i < 10; i++ {
+			st := newTestSteward(t, server, fmt.Sprintf("steward-default-%d", i), "client-1")
+			held = append(held, holdDownload(t, server, st.download(path)))
+		}
+		for i, h := range held {
+			assert.Equal(t, http.StatusOK, h.finish().Code, "steward %d", i)
+		}
+	})
+}
+
+func TestStewardBinaryAuthenticated_Namespaces(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	seedTenantTree(t, server)
+	st := newTestSteward(t, server, "steward-namespaces", "client-1")
+
+	defaultContent := []byte("binary-in-default-namespace")
+	parentContent := []byte("binary-in-parent-namespace")
+	publishAndApprove(t, server, fix, "default", authDownloadVersion, defaultContent)
+	publishAndApprove(t, server, fix, "msp-a", authDownloadVersion, parentContent)
+
+	for tenantID, want := range map[string][]byte{"default": defaultContent, "msp-a": parentContent} {
+		rec := serveRequest(server, st.download(authDownloadPath(authDownloadVersion, tenantID)))
+		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", tenantID, rec.Body.String())
+		assert.Equal(t, want, rec.Body.Bytes(), tenantID)
+	}
+
+	unapproved := []byte("published-but-not-approved")
+	rec := doPublish(server, "v2.0.0", "linux", "amd64", "msp-a", fix.signContent(unapproved, "v2.0.0", "linux", "amd64"), unapproved)
+	require.Equal(t, http.StatusOK, rec.Code)
+	got := serveRequest(server, st.download(authDownloadPath("v2.0.0", "msp-a")))
+	assert.Equal(t, http.StatusNotFound, got.Code, got.Body.String())
+
+	missing := serveRequest(server, st.download("/api/v1/public/steward-binaries-authenticated/"+authDownloadVersion+"/linux/amd64"))
+	assert.Equal(t, http.StatusBadRequest, missing.Code)
+	assert.Contains(t, missing.Body.String(), "MISSING_TENANT")
+}
+
+// startDownloadTLSServer serves server.router over TLS the way the controller's public
+// listener does (client certificate optional, chain-verified against the controller CA)
+// and returns it with the CA PEM clients trust.
+func startDownloadTLSServer(t *testing.T, server *Server) (*httptest.Server, []byte) {
+	t.Helper()
+	caPEM, err := server.certManager.GetCACertificate()
+	require.NoError(t, err)
+	pool, err := cert.NewCertPoolFromPEM(caPEM)
+	require.NoError(t, err)
+	serverCert, err := server.certManager.GenerateServerCertificate(&cert.ServerCertConfig{
+		CommonName:   "localhost",
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []string{"127.0.0.1"},
+		Organization: "Test CFGMS",
+		ValidityDays: 1,
+	})
+	require.NoError(t, err)
+	tlsCert, err := tls.X509KeyPair(serverCert.CertificatePEM, serverCert.PrivateKeyPEM)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(server.router)
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    pool,
+		MinVersion:   tls.VersionTLS13,
+	}
+	return srv, caPEM
+}
+
+// stewardUpgradeClient builds the client the way the steward's upgrade download does:
+// cert.CreateClientTLSConfig with TLS 1.3; a zero st presents no client certificate.
+func stewardUpgradeClient(t *testing.T, st testSteward, caPEM []byte) *http.Client {
+	t.Helper()
+	tlsCfg, err := cert.CreateClientTLSConfig(st.certPEM, st.keyPEM, caPEM, "", tls.VersionTLS13)
+	require.NoError(t, err)
+	transport := &http.Transport{TLSClientConfig: tlsCfg}
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+}
+
+func TestStewardBinaryAuthenticated_UpgradeClientTLS(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("binary-over-real-mtls")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	srv, caPEM := startDownloadTLSServer(t, server)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	target := srv.URL + authDownloadPath(authDownloadVersion, authDownloadTenant)
+
+	st := newTestSteward(t, server, "steward-real-tls", "client-1")
+	resp, err := stewardUpgradeClient(t, st, caPEM).Get(target)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, content, body)
+
+	resp, err = stewardUpgradeClient(t, testSteward{}, caPEM).Get(target)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.False(t, bytes.Contains(body, content))
+}
+
+func TestStewardBinaryAuthenticated_OutlastsServerWriteTimeout(t *testing.T) {
+	const writeTimeout = time.Second
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := make([]byte, 48*1024*1024)
+	_, err := rand.Read(content)
+	require.NoError(t, err)
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+
+	srv, caPEM := startDownloadTLSServer(t, server)
+	srv.Config.WriteTimeout = writeTimeout
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	client := stewardUpgradeClient(t, newTestSteward(t, server, "steward-slow-reader", "client-1"), caPEM)
+
+	// slowRead reads the first bytes, pauses past the server write timeout, then reads the
+	// rest; it returns what arrived and the first error.
+	slowRead := func(path string) ([]byte, error) {
+		resp, getErr := client.Get(srv.URL + path)
+		if getErr != nil {
+			return nil, getErr
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("status %d", resp.StatusCode)
+		}
+		got := make([]byte, 64*1024)
+		if n, readErr := io.ReadFull(resp.Body, got); readErr != nil {
+			return got[:n], readErr
+		}
+		time.Sleep(3 * writeTimeout)
+		rest, readErr := io.ReadAll(resp.Body)
+		return append(got, rest...), readErr
+	}
+
+	var anonBody []byte
+	var anonErr error
+	anonDone := make(chan struct{})
+	go func() {
+		defer close(anonDone)
+		anonBody, anonErr = slowRead("/api/v1/public/steward-binaries/" + authDownloadVersion + "/linux/amd64?tenant=" + authDownloadTenant)
+	}()
+
+	authBody, authErr := slowRead(authDownloadPath(authDownloadVersion, authDownloadTenant))
+	require.NoError(t, authErr, "the authenticated download must outlast the server write timeout")
+	assert.True(t, bytes.Equal(content, authBody), "authenticated body must be byte-identical")
+
+	select {
+	case <-anonDone:
+	case <-time.After(authDownloadWaitTime):
+		t.Fatal("anonymous slow read did not end")
+	}
+	assert.True(t, anonErr != nil || len(anonBody) < len(content),
+		"the anonymous route must be cut by the server write timeout, or this test proves nothing")
+}
+
+func TestStewardBinaryAuthenticated_SlotFreedAfterErrorAnswer(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("slot-release-binary")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	st := newTestSteward(t, server, "steward-error-answers", "client-1")
+
+	notFound := serveRequest(server, st.download(authDownloadPath("v9.9.9", authDownloadTenant)))
+	require.Equal(t, http.StatusNotFound, notFound.Code, notFound.Body.String())
+	badRequest := serveRequest(server, st.download("/api/v1/public/steward-binaries-authenticated/"+authDownloadVersion+"/linux/amd64"))
+	require.Equal(t, http.StatusBadRequest, badRequest.Code, badRequest.Body.String())
+
+	ok := serveRequest(server, st.download(authDownloadPath(authDownloadVersion, authDownloadTenant)))
+	require.Equal(t, http.StatusOK, ok.Code, "an error answer must free the steward's slot: %s", ok.Body.String())
+	assert.Equal(t, content, ok.Body.Bytes())
+
+	server.stewardBinaryDownloads.mu.Lock()
+	defer server.stewardBinaryDownloads.mu.Unlock()
+	assert.Empty(t, server.stewardBinaryDownloads.perSteward)
+	assert.Zero(t, server.stewardBinaryDownloads.total)
+}
+
+func TestPublicStewardBinaryRouteStaysGuarded(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	content := []byte("guarded-binary")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	anonymous := func() *http.Request {
+		return testSteward{}.download("/api/v1/public/steward-binaries/" + authDownloadVersion + "/linux/amd64?tenant=" + authDownloadTenant)
+	}
+
+	for i := 0; i < publicDownloadMaxPerSource; i++ {
+		holdDownload(t, server, anonymous())
+	}
+	refused := serveRequest(server, anonymous())
+	assert.Equal(t, http.StatusTooManyRequests, refused.Code, "the anonymous route keeps the per-source budget")
+	assert.NotEmpty(t, refused.Header().Get("Retry-After"))
+
+	st := newTestSteward(t, server, "steward-beside-guard", "client-1")
+	admitted := serveRequest(server, st.download(authDownloadPath(authDownloadVersion, authDownloadTenant)))
+	assert.Equal(t, http.StatusOK, admitted.Code, "the authenticated route does not share the anonymous budget: %s", admitted.Body.String())
+	assert.Equal(t, content, admitted.Body.Bytes())
+}
+
+// failingWriter is a client whose connection breaks after the first body write.
+type failingWriter struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (f *failingWriter) Write(b []byte) (int, error) {
+	f.writes++
+	if f.writes > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return f.ResponseRecorder.Write(b)
+}
+
+func heldDownloadRecord(server *Server, key string) *publicDownloadHeldAsset {
+	server.publicDownloadCache.mu.Lock()
+	defer server.publicDownloadCache.mu.Unlock()
+	return server.publicDownloadCache.held[key]
+}
+
+func heldDownloadCount(server *Server) int {
+	server.publicDownloadCache.mu.Lock()
+	defer server.publicDownloadCache.mu.Unlock()
+	return len(server.publicDownloadCache.held)
+}
+
+func assertDownloadLimiterIdle(t *testing.T, server *Server) {
+	t.Helper()
+	server.stewardBinaryDownloads.mu.Lock()
+	defer server.stewardBinaryDownloads.mu.Unlock()
+	assert.Empty(t, server.stewardBinaryDownloads.perSteward)
+	assert.Zero(t, server.stewardBinaryDownloads.total)
+}
+
+func TestStewardBinaryAuthenticated_HeldDownloadIsNotRebuilt(t *testing.T) {
+	const otherVersion = "v1.0.1"
+	// Equal sizes so the one-entry cache holds either binary, and neither fits beside the other.
+	content1 := bytes.Repeat([]byte("1"), 64*1024)
+	content2 := bytes.Repeat([]byte("2"), 64*1024)
+	key1 := stewardBinaryDownloadCacheKey(authDownloadTenant, authDownloadVersion, "linux", "amd64")
+
+	setup := func(t *testing.T) (*Server, stewardBinaryTestFixture) {
+		server, fix := setupStewardBinaryDownloadServer(t, nil)
+		server.publicDownloadCache.mu.Lock()
+		server.publicDownloadCache.maxEntries = 1
+		server.publicDownloadCache.maxBytes = len(content1)
+		server.publicDownloadCache.mu.Unlock()
+		publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content1)
+		publishAndApprove(t, server, fix, authDownloadTenant, otherVersion, content2)
+		return server, fix
+	}
+
+	t.Run("evicted asset still held is served again without a rebuild", func(t *testing.T) {
+		server, _ := setup(t)
+		stA := newTestSteward(t, server, "steward-held-a", "client-1")
+		stB := newTestSteward(t, server, "steward-held-b", "client-1")
+		stC := newTestSteward(t, server, "steward-held-c", "client-1")
+
+		heldA := holdDownload(t, server, stA.download(authDownloadPath(authDownloadVersion, authDownloadTenant)))
+		before := heldDownloadRecord(server, key1)
+		require.NotNil(t, before, "an in-flight download is recorded as held")
+		beforeAsset := before.asset
+
+		recB := serveRequest(server, stB.download(authDownloadPath(otherVersion, authDownloadTenant)))
+		require.Equal(t, http.StatusOK, recB.Code, recB.Body.String())
+		assert.Equal(t, content2, recB.Body.Bytes())
+		server.publicDownloadCache.mu.Lock()
+		_, stillCached := server.publicDownloadCache.entries[key1]
+		server.publicDownloadCache.mu.Unlock()
+		require.False(t, stillCached, "the second binary must have evicted the first from the map")
+
+		recC := serveRequest(server, stC.download(authDownloadPath(authDownloadVersion, authDownloadTenant)))
+		require.Equal(t, http.StatusOK, recC.Code, recC.Body.String())
+		assert.Equal(t, content1, recC.Body.Bytes())
+		after := heldDownloadRecord(server, key1)
+		require.NotNil(t, after, "A still holds the asset")
+		assert.Same(t, beforeAsset, after.asset, "C must be served the asset A holds, not a rebuilt copy")
+		assert.Equal(t, 1, after.holders, "C released its hold; A keeps its own")
+
+		recA := heldA.finish()
+		assert.Equal(t, http.StatusOK, recA.Code)
+		assert.Equal(t, content1, recA.Body.Bytes())
+		assert.Zero(t, heldDownloadCount(server), "every download finished, so nothing is held")
+		assertDownloadLimiterIdle(t, server)
+	})
+
+	t.Run("a 404 never holds", func(t *testing.T) {
+		server, _ := setup(t)
+		st := newTestSteward(t, server, "steward-held-404", "client-1")
+		rec := serveRequest(server, st.download(authDownloadPath("v9.9.9", authDownloadTenant)))
+		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.Zero(t, heldDownloadCount(server))
+		assertDownloadLimiterIdle(t, server)
+	})
+
+	t.Run("a write that fails mid-body releases the hold and the slot", func(t *testing.T) {
+		server, _ := setup(t)
+		st := newTestSteward(t, server, "steward-held-broken", "client-1")
+		fw := &failingWriter{ResponseRecorder: httptest.NewRecorder()}
+		server.router.ServeHTTP(fw, st.download(authDownloadPath(authDownloadVersion, authDownloadTenant)))
+		require.Greater(t, fw.writes, 1, "the body must be larger than one write so the failure is mid-body")
+		assert.Zero(t, heldDownloadCount(server))
+		assertDownloadLimiterIdle(t, server)
+	})
 }

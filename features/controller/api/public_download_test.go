@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -259,4 +260,297 @@ func TestPublicDownloadTrustedProxyCannotRotateSpoofedLeftmostHop(t *testing.T) 
 	assert.Equal(t, http.StatusTooManyRequests, second.Code,
 		"changing an attacker-controlled leftmost hop must not create a new source budget")
 	assert.Equal(t, "no-store", second.Header().Get("Cache-Control"))
+}
+
+// heldTestCache returns a cache that fits exactly one 8-byte entry, with a frozen
+// injected clock the test can advance.
+func heldTestCache() (*publicDownloadCache, *time.Time) {
+	clock := time.Unix(1_700_000_000, 0)
+	cache := newPublicDownloadCache()
+	cache.maxItem = 8
+	cache.maxBytes = 8
+	cache.maxEntries = 1
+	cache.ttl = time.Minute
+	cache.now = func() time.Time { return clock }
+	return cache, &clock
+}
+
+// heldTestBuilder returns a builder that counts its calls and builds a new asset each time.
+func heldTestBuilder(calls *atomic.Int32) func() (*publicDownloadAsset, error) {
+	return func() (*publicDownloadAsset, error) {
+		calls.Add(1)
+		return newPublicDownloadAsset([]byte("12345678"), "application/octet-stream", "", "no-cache"), nil
+	}
+}
+
+// evictHeldTestKey stores another key into the one-entry cache, which evicts every other key.
+func evictHeldTestKey(t *testing.T, cache *publicDownloadCache, other string) {
+	t.Helper()
+	_, err := cache.getOrBuild(context.Background(), other, func() (*publicDownloadAsset, error) {
+		return newPublicDownloadAsset([]byte("abcdefgh"), "application/octet-stream", "", "no-cache"), nil
+	})
+	require.NoError(t, err)
+}
+
+func heldTestRecord(cache *publicDownloadCache, key string) *publicDownloadHeldAsset {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.held[key]
+}
+
+func heldTestCount(cache *publicDownloadCache) int {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return len(cache.held)
+}
+
+func heldTestInEntries(cache *publicDownloadCache, key string) bool {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	_, ok := cache.entries[key]
+	return ok
+}
+
+func TestPublicDownloadCacheHeld_ReusedAfterEviction(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	a, releaseA, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	evictHeldTestKey(t, cache, "other")
+	require.False(t, heldTestInEntries(cache, "k"), "the key must be evicted from the map")
+
+	b, releaseB, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	assert.Same(t, a, b, "a request for a key whose asset is still held must reuse it")
+	assert.Equal(t, int32(1), builds.Load(), "the builder must not run again while the asset is held")
+	assert.Equal(t, 2, heldTestRecord(cache, "k").holders)
+	releaseA()
+	releaseB()
+	assert.Zero(t, heldTestCount(cache))
+}
+
+func TestPublicDownloadCacheHeld_RebuiltAfterRelease(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	a, releaseA, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	_, releaseB, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	releaseA()
+	assert.Equal(t, 1, heldTestCount(cache), "one holder is left")
+	releaseB()
+	assert.Zero(t, heldTestCount(cache), "the held record is gone after the last release")
+
+	evictHeldTestKey(t, cache, "other")
+	c, releaseC, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	defer releaseC()
+	assert.Equal(t, int32(2), builds.Load(), "a released asset is rebuilt")
+	assert.NotSame(t, a, c)
+}
+
+func TestPublicDownloadCacheHeld_NotReusedAfterInvalidate(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	x, releaseA, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	cache.invalidate("k")
+
+	y, releaseB, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	assert.NotSame(t, x, y, "an invalidated asset must not be reused")
+	assert.Equal(t, int32(2), builds.Load())
+
+	evictHeldTestKey(t, cache, "other")
+	releaseA() // the stale holder must not touch the record of the new asset
+	rec := heldTestRecord(cache, "k")
+	require.NotNil(t, rec, "A's release removed B's held record")
+	assert.Same(t, y, rec.asset)
+	assert.Equal(t, 1, rec.holders)
+
+	z, releaseC, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	assert.Same(t, y, z, "the new asset is reused while B holds it")
+	assert.Equal(t, int32(2), builds.Load())
+
+	releaseB()
+	assert.Equal(t, 1, heldTestCount(cache), "C still holds the record")
+	releaseC()
+	assert.Zero(t, heldTestCount(cache))
+}
+
+func TestPublicDownloadCacheHeld_NotReusedAfterTTL(t *testing.T) {
+	cache, clock := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	x, releaseA, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	defer releaseA()
+	evictHeldTestKey(t, cache, "other")
+
+	*clock = clock.Add(cache.ttl / 2)
+	same, releaseS, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	assert.Same(t, x, same, "reuse inside the TTL")
+	releaseS()
+	assert.Equal(t, int32(1), builds.Load())
+
+	*clock = clock.Add(cache.ttl)
+	y, releaseB, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	defer releaseB()
+	assert.NotSame(t, x, y, "an asset past the TTL must not be reused")
+	assert.Equal(t, int32(2), builds.Load())
+}
+
+func TestPublicDownloadCacheHeld_ReleaseIsIdempotent(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	x, releaseA, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	_, releaseB, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+
+	releaseA()
+	releaseA()
+	rec := heldTestRecord(cache, "k")
+	require.NotNil(t, rec, "a double release removed another holder's record")
+	assert.Equal(t, 1, rec.holders)
+
+	evictHeldTestKey(t, cache, "other")
+	c, releaseC, err := cache.getOrBuildHeld(context.Background(), "k", build)
+	require.NoError(t, err)
+	assert.Same(t, x, c)
+	assert.Equal(t, int32(1), builds.Load())
+	releaseB()
+	releaseB()
+	assert.Equal(t, 1, heldTestRecord(cache, "k").holders, "C is still a holder")
+	releaseC()
+	assert.Zero(t, heldTestCount(cache))
+}
+
+func TestPublicDownloadCacheHeld_BuilderErrorHoldsNothing(t *testing.T) {
+	cache, _ := heldTestCache()
+	asset, release, err := cache.getOrBuildHeld(context.Background(), "k", func() (*publicDownloadAsset, error) {
+		return nil, assert.AnError
+	})
+	require.ErrorIs(t, err, assert.AnError)
+	assert.Nil(t, asset)
+	assert.Nil(t, release, "the error path returns no release; callers must not call it")
+	assert.Zero(t, heldTestCount(cache))
+
+	_, _, err = cache.getOrBuildHeld(context.Background(), "k", func() (*publicDownloadAsset, error) {
+		return nil, nil
+	})
+	require.Error(t, err)
+	assert.Zero(t, heldTestCount(cache))
+}
+
+func TestPublicDownloadCacheHeld_ConcurrentCallersShareOneAsset(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	// A standing holder keeps the asset of "shared" alive for the whole test, so every
+	// caller below must reuse it (the clock is frozen, no invalidation): exactly one
+	// build, however the goroutines are scheduled.
+	standing, releaseStanding, err := cache.getOrBuildHeld(context.Background(), "shared", build)
+	require.NoError(t, err)
+
+	const callers = 32
+	const storers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, callers+storers)
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			asset, release, err := cache.getOrBuildHeld(context.Background(), "shared", build)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if asset != standing {
+				errs <- fmt.Errorf("caller got a different asset")
+			}
+			release()
+		}()
+	}
+	for i := range storers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 10 {
+				_, err := cache.getOrBuild(context.Background(), fmt.Sprintf("other-%d-%d", i, j), func() (*publicDownloadAsset, error) {
+					return newPublicDownloadAsset([]byte("abcdefgh"), "application/octet-stream", "", "no-cache"), nil
+				})
+				if err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	assert.False(t, heldTestInEntries(cache, "shared"), "the storers must have evicted the shared key")
+	assert.Equal(t, int32(1), builds.Load(), "a held asset is built once however many callers share it")
+	assert.Equal(t, 1, heldTestRecord(cache, "shared").holders, "only the standing holder is left")
+	releaseStanding()
+	assert.Zero(t, heldTestCount(cache))
+}
+
+func TestPublicDownloadCacheHeld_ConcurrentChurnLeavesNothingHeld(t *testing.T) {
+	cache, _ := heldTestCache()
+	var builds atomic.Int32
+	build := heldTestBuilder(&builds)
+
+	const callers = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, callers*2)
+	for range callers {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			asset, release, err := cache.getOrBuildHeld(context.Background(), "shared", build)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(asset.body) != "12345678" {
+				errs <- fmt.Errorf("wrong body")
+			}
+			release()
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := cache.getOrBuild(context.Background(), "other", func() (*publicDownloadAsset, error) {
+				return newPublicDownloadAsset([]byte("abcdefgh"), "application/octet-stream", "", "no-cache"), nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	// Without a standing holder a build per caller is the only guaranteed bound.
+	assert.GreaterOrEqual(t, builds.Load(), int32(1))
+	assert.LessOrEqual(t, builds.Load(), int32(callers))
+	assert.Zero(t, heldTestCount(cache), "every release ran, so nothing is held")
 }

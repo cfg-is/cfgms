@@ -1697,3 +1697,38 @@ func TestTransportConfig_ResolveAdvertisedAddress(t *testing.T) {
 		assert.Equal(t, "localhost:4433", addr)
 	})
 }
+
+func TestStewardBinaryDownloadMaxConcurrent(t *testing.T) {
+	assert.Equal(t, 256, DefaultStewardBinaryDownloadMaxConcurrent)
+	assert.Equal(t, DefaultStewardBinaryDownloadMaxConcurrent, (*StewardBinaryDownloadConfig)(nil).GetMaxConcurrent())
+
+	const head = "listen_addr: 127.0.0.1:8443\n"
+	tests := []struct {
+		name    string
+		yaml    string
+		want    int
+		wantErr bool
+	}{
+		{name: "block absent", yaml: head, want: 256},
+		{name: "block present without max_concurrent", yaml: head + "steward_binary_download:\n  other: ignored\n", want: 256},
+		{name: "block present and empty", yaml: head + "steward_binary_download: {}\n", want: 256},
+		{name: "minimum 1", yaml: head + "steward_binary_download:\n  max_concurrent: 1\n", want: 1},
+		{name: "raised to 500", yaml: head + "steward_binary_download:\n  max_concurrent: 500\n", want: 500},
+		{name: "zero refused", yaml: head + "steward_binary_download:\n  max_concurrent: 0\n", wantErr: true},
+		{name: "negative refused", yaml: head + "steward_binary_download:\n  max_concurrent: -1\n", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "controller.cfg")
+			require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0o600))
+			cfg, err := LoadWithPath(path)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "steward_binary_download.max_concurrent")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.StewardBinaryDownload.GetMaxConcurrent())
+		})
+	}
+}
