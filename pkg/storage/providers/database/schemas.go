@@ -1909,7 +1909,9 @@ func (s DatabaseSchemas) CreateSessionTokenStoreTable(ctx context.Context, db sc
 			login_credential_id BYTEA,
 			root_scoped         BOOLEAN NOT NULL DEFAULT FALSE,
 			channel             TEXT    NOT NULL DEFAULT '',
-			csrf_token_hash     TEXT    NOT NULL DEFAULT ''
+			csrf_token_hash     TEXT    NOT NULL DEFAULT '',
+			key_thumbprint      TEXT    NOT NULL DEFAULT '',
+			key_algorithm       TEXT    NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create session_token_store table: %w", err)
@@ -1942,11 +1944,32 @@ func (s DatabaseSchemas) BackfillSessionTokenStoreContinuity(ctx context.Context
 		`ALTER TABLE session_token_store ADD COLUMN IF NOT EXISTS root_scoped    BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE session_token_store ADD COLUMN IF NOT EXISTS channel        TEXT    NOT NULL DEFAULT ''`,
 		`ALTER TABLE session_token_store ADD COLUMN IF NOT EXISTS csrf_token_hash TEXT   NOT NULL DEFAULT ''`,
+		// Issue #6648: device key binding, set once at issuance; '' when the session is not bound.
+		`ALTER TABLE session_token_store ADD COLUMN IF NOT EXISTS key_thumbprint TEXT   NOT NULL DEFAULT ''`,
+		`ALTER TABLE session_token_store ADD COLUMN IF NOT EXISTS key_algorithm  TEXT   NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alters {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("failed to backfill session_token_store continuity columns: %w", err)
 		}
+	}
+	return nil
+}
+
+// CreateSessionProofIDsTable creates session_proof_ids (Issue #6648): the one-time proof
+// IDs of device key binding, each a digest with the time until which it counts as used.
+// It is not a tenant table (no tenant column, no row-level security) and it declares no
+// secondary index: the primary key serves the reservation, and the expiry purge scans
+// a table that holds only the live window of ids.
+func (s DatabaseSchemas) CreateSessionProofIDsTable(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	ddl := `
+		CREATE TABLE IF NOT EXISTS session_proof_ids (
+			proof_id   TEXT NOT NULL PRIMARY KEY,
+			expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+		);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("failed to create session_proof_ids table: %w", err)
 	}
 	return nil
 }
@@ -1989,6 +2012,7 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS steward_records;",
 		"DROP TABLE IF EXISTS sessions;",
 		"DROP TABLE IF EXISTS session_token_store;",
+		"DROP TABLE IF EXISTS session_proof_ids;",
 		"DROP TABLE IF EXISTS cfgms_alert_states;",
 		"DROP TABLE IF EXISTS cfgms_workflow_approvals;",
 		"DROP TABLE IF EXISTS cfgms_report_templates;",

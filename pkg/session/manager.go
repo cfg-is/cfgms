@@ -58,53 +58,37 @@ func NewManager(cfg Config, store Store, clockFn func() time.Time) Manager {
 // record and an opaque 43-char base64url bearer token. The controller stores only
 // SHA-256(token); the raw token is returned once and never persisted.
 func (m *manager) Issue(ctx context.Context, principalID, connectionName, tenantID string) (*Session, string, error) {
-	return m.issue(ctx, principalID, connectionName, tenantID, false, nil, nil)
+	return m.IssueWith(ctx, IssueParams{PrincipalID: principalID, ConnectionName: connectionName, TenantID: tenantID})
 }
 
 // IssueBound mints a session that records the WebAuthn credentials it derives from at
 // creation (Issue #5199). See the Manager interface doc comment.
 func (m *manager) IssueBound(ctx context.Context, principalID, connectionName, tenantID string, rootScoped bool, loginCredentialID, credentialID []byte) (*Session, string, error) {
-	return m.issue(ctx, principalID, connectionName, tenantID, rootScoped, loginCredentialID, credentialID)
+	return m.IssueWith(ctx, IssueParams{
+		PrincipalID: principalID, ConnectionName: connectionName, TenantID: tenantID,
+		RootScoped: rootScoped, LoginCredentialID: loginCredentialID, CredentialID: credentialID,
+	})
 }
 
 // IssueRootScoped mints a new session for tenantID (the deployment's root tenant)
 // marked RootScoped (ADR-025 Amendment 1 A1.3, Issue #4665). See the Manager
 // interface doc comment for the caller-verification contract.
 func (m *manager) IssueRootScoped(ctx context.Context, principalID, connectionName, tenantID string) (*Session, string, error) {
-	return m.issue(ctx, principalID, connectionName, tenantID, true, nil, nil)
+	return m.IssueWith(ctx, IssueParams{PrincipalID: principalID, ConnectionName: connectionName, TenantID: tenantID, RootScoped: true})
 }
 
-func (m *manager) issue(ctx context.Context, principalID, connectionName, tenantID string, rootScoped bool, loginCredentialID, credentialID []byte) (*Session, string, error) {
+// IssueWith mints a session from params, binding params.Key when it is set. See the
+// Manager interface doc comment.
+func (m *manager) IssueWith(ctx context.Context, params IssueParams) (*Session, string, error) {
+	if err := m.checkIssueKey(params.Key); err != nil {
+		return nil, "", err
+	}
 	token, err := GenerateToken()
 	if err != nil {
 		return nil, "", err
 	}
 	hash := HashToken(token)
-	// The set-once fields are compared with the stored row on every cache hit
-	// (mergeStored). A durable store keeps timestamps to the microsecond (a Postgres
-	// timestamptz column), so they start at that precision here; otherwise the cached
-	// copy never equals its own row and every request after issue is refused.
-	now := m.clockFn().Round(time.Microsecond)
-	sess := &Session{
-		ID:                uuid.New().String(),
-		PrincipalID:       principalID,
-		ConnectionName:    connectionName,
-		TenantID:          tenantID,
-		IssuedAt:          now,
-		LastActivity:      now,
-		AbsoluteExpiresAt: now.Add(m.cfg.AbsoluteTimeout).Round(time.Microsecond),
-		// All Manager-issued sessions are human sessions. Assurance starts at Basic;
-		// it is upgraded to Strong by a successful WebAuthn assertion (later story).
-		Assurance:  AssuranceBasic,
-		RootScoped: rootScoped,
-		Channel:    m.cfg.Channel,
-	}
-	if len(loginCredentialID) > 0 {
-		sess.LoginCredentialID = append([]byte(nil), loginCredentialID...)
-	}
-	if len(credentialID) > 0 {
-		sess.CredentialID = append([]byte(nil), credentialID...)
-	}
+	sess := m.newSession(params)
 	ms := &managedSession{
 		session:     sess,
 		currentHash: hash,
@@ -124,6 +108,40 @@ func (m *manager) issue(ctx context.Context, principalID, connectionName, tenant
 	return &out, token, nil
 }
 
+// newSession builds the record of a session issued from params. The set-once fields
+// are compared with the stored row on every cache hit (mergeStored). A durable store
+// keeps timestamps to the microsecond (a Postgres timestamptz column), so they start
+// at that precision here; otherwise the cached copy never equals its own row and
+// every request after issue is refused.
+func (m *manager) newSession(params IssueParams) *Session {
+	now := m.clockFn().Round(time.Microsecond)
+	sess := &Session{
+		ID:                uuid.New().String(),
+		PrincipalID:       params.PrincipalID,
+		ConnectionName:    params.ConnectionName,
+		TenantID:          params.TenantID,
+		IssuedAt:          now,
+		LastActivity:      now,
+		AbsoluteExpiresAt: now.Add(m.cfg.AbsoluteTimeout).Round(time.Microsecond),
+		// All Manager-issued sessions are human sessions. Assurance starts at Basic;
+		// it is upgraded to Strong by a successful WebAuthn assertion (later story).
+		Assurance:  AssuranceBasic,
+		RootScoped: params.RootScoped,
+		Channel:    m.cfg.Channel,
+	}
+	if len(params.LoginCredentialID) > 0 {
+		sess.LoginCredentialID = append([]byte(nil), params.LoginCredentialID...)
+	}
+	if len(params.CredentialID) > 0 {
+		sess.CredentialID = append([]byte(nil), params.CredentialID...)
+	}
+	if params.Key != nil {
+		sess.KeyThumbprint = params.Key.Thumbprint
+		sess.KeyAlgorithm = params.Key.Algorithm
+	}
+	return sess
+}
+
 // loadFromStore attempts to load a session from the durable store on in-memory cache miss.
 // This supports sessions that survived a controller restart or were issued by another node.
 // After loading, the session is registered in the in-memory index so subsequent calls are fast.
@@ -138,6 +156,12 @@ func (m *manager) loadFromStore(ctx context.Context, hash string) *managedSessio
 	// Reject sessions that were not issued by this manager's channel, including
 	// back-filled records with an empty channel. Never register them into memory.
 	if sess.Channel != m.cfg.Channel {
+		return nil
+	}
+	// A request without a valid proof for this session must not change this node's
+	// memory: the key check runs before the session is registered, and a refusal
+	// answers as an unknown token.
+	if m.checkKey(ctx, sess, hash) != nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -227,7 +251,8 @@ func sameImmutableFields(stored, cur *Session) bool {
 		stored.TenantID == cur.TenantID && stored.IssuedAt.Equal(cur.IssuedAt) &&
 		stored.AbsoluteExpiresAt.Equal(cur.AbsoluteExpiresAt) &&
 		bytes.Equal(stored.LoginCredentialID, cur.LoginCredentialID) &&
-		stored.RootScoped == cur.RootScoped && stored.Channel == cur.Channel
+		stored.RootScoped == cur.RootScoped && stored.Channel == cur.Channel &&
+		stored.KeyThumbprint == cur.KeyThumbprint && stored.KeyAlgorithm == cur.KeyAlgorithm
 }
 
 // updateStore writes ms's session under hash to an existing store record. When the
@@ -254,25 +279,20 @@ func (m *manager) updateStore(ctx context.Context, hash string, ms *managedSessi
 // revocation issued on another node propagates immediately.
 func (m *manager) Validate(ctx context.Context, token string) (*Session, error) {
 	hash := HashToken(token)
-	m.mu.RLock()
-	ms := m.byHash[hash]
-	m.mu.RUnlock()
-	if ms == nil {
-		ms = m.loadFromStore(ctx, hash)
-	}
+	ms := m.lookup(ctx, hash)
 	if ms == nil {
 		return nil, ErrSessionNotFound
 	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	// Channel guard, then the device key check, both before any state is read: a
+	// caller without the key gets the same answer whatever the session's state is
+	// (revoked, expired, live) and causes no side effect.
+	if err := m.guardChannelAndKey(ctx, ms.session, hash); err != nil {
+		return nil, err
+	}
 	if ms.revoked {
 		return nil, ErrSessionRevoked
-	}
-	// Channel guard: reject sessions not issued by this manager's channel, including
-	// back-filled records with an empty Channel. This defense-in-depth check covers the
-	// in-memory path; the primary rejection happens in loadFromStore (Issue #3310).
-	if ms.session.Channel != m.cfg.Channel {
-		return nil, ErrSessionChannelMismatch
 	}
 	// Cross-node revocation: verify the store still holds this token hash.
 	if err := m.verifyInStore(ctx, hash, ms); err != nil {
@@ -282,53 +302,11 @@ func (m *manager) Validate(ctx context.Context, token string) (*Session, error) 
 	if now.After(ms.session.AbsoluteExpiresAt) {
 		return nil, ErrSessionExpired
 	}
-	needsSync := false
-	if hash == ms.prevHash {
-		// Prior-token path: only grace-window check; idle TTL is on the new token.
-		if !ms.prevExpiry.IsZero() && now.After(ms.prevExpiry) {
-			return nil, ErrSessionExpired
-		}
-	} else {
-		// Current-token path: enforce idle TTL and bump LastActivity.
-		if now.After(ms.session.LastActivity.Add(m.cfg.IdleTimeout)) {
-			return nil, ErrSessionExpired
-		}
-		ms.session.LastActivity = now
-		needsSync = true
+	needsSync, err := m.touch(ms, hash, now)
+	if err != nil {
+		return nil, err
 	}
-
-	// Device-continuity check (ADR-021 Decision 3/5, Issue #2788).
-	// Only AssuranceStrong sessions have continuity state to lose; AssuranceBasic
-	// sessions are never downgraded further by this logic.
-	if ms.session.Assurance == AssuranceStrong {
-		currentIP := SourceIPFromContext(ctx)
-		downgrade := false
-
-		// Decision 5: a source-IP change is an immediate downgrade — never hard-lock.
-		// Compare against BoundIP (last proof), not session issuance IP.
-		if currentIP != "" && ms.session.BoundIP != "" && currentIP != ms.session.BoundIP {
-			downgrade = true
-		}
-
-		// Re-proof cadence: if LastProvenAt is set and the silent-proof interval has
-		// elapsed, attempt silent re-proof. Since no WebAuthn assertion is present in
-		// this Validate call (the assertion path is a later story), the "attempt"
-		// always falls back to AssuranceBasic. When CredentialID is nil, proof is
-		// structurally impossible regardless of the timer.
-		if !downgrade && m.cfg.SilentReproofInterval > 0 && !ms.session.LastProvenAt.IsZero() {
-			if now.Sub(ms.session.LastProvenAt) > m.cfg.SilentReproofInterval {
-				downgrade = true
-			}
-		}
-
-		if downgrade {
-			ms.session.Assurance = AssuranceBasic
-			ms.session.LastProvenAt = time.Time{}
-			needsSync = true
-		}
-	}
-
-	if needsSync {
+	if m.applyContinuity(ctx, ms.session, now) || needsSync {
 		// Sync to the durable store (persists LastActivity and/or downgrade). Update
 		// refuses to write when the session was revoked since the check above, so a
 		// concurrent Revoke on another node cannot be undone by this write.
@@ -338,6 +316,75 @@ func (m *manager) Validate(ctx context.Context, token string) (*Session, error) 
 	}
 	out := *ms.session
 	return &out, nil
+}
+
+// lookup finds the managed session for a token hash: the in-memory index first, then
+// the durable store (restart survival and cross-node use). It returns nil when the
+// session is unknown.
+func (m *manager) lookup(ctx context.Context, hash string) *managedSession {
+	m.mu.RLock()
+	ms := m.byHash[hash]
+	m.mu.RUnlock()
+	if ms == nil {
+		ms = m.loadFromStore(ctx, hash)
+	}
+	return ms
+}
+
+// guardChannelAndKey rejects a session not issued by this manager's channel, including
+// back-filled records with an empty Channel, and then applies the device key check.
+// The channel check is defense in depth for the in-memory path; the primary rejection
+// happens in loadFromStore (Issue #3310).
+func (m *manager) guardChannelAndKey(ctx context.Context, sess *Session, hash string) error {
+	if sess.Channel != m.cfg.Channel {
+		return ErrSessionChannelMismatch
+	}
+	return m.checkKey(ctx, sess, hash)
+}
+
+// touch applies the idle and grace checks for the presented hash and bumps
+// LastActivity on the current-token path. It reports whether the session needs a store
+// sync. The prior token only passes the grace-window check: the renewed token owns the
+// idle TTL. The caller must hold ms.mu.
+func (m *manager) touch(ms *managedSession, hash string, now time.Time) (bool, error) {
+	if hash == ms.prevHash {
+		if !ms.prevExpiry.IsZero() && now.After(ms.prevExpiry) {
+			return false, ErrSessionExpired
+		}
+		return false, nil
+	}
+	if now.After(ms.session.LastActivity.Add(m.cfg.IdleTimeout)) {
+		return false, ErrSessionExpired
+	}
+	ms.session.LastActivity = now
+	return true, nil
+}
+
+// applyContinuity runs the device-continuity check (ADR-021 Decision 3/5, Issue #2788)
+// and reports whether it downgraded sess. Only AssuranceStrong sessions have
+// continuity state to lose; AssuranceBasic sessions are never downgraded further.
+// The caller must hold the session's mutex.
+func (m *manager) applyContinuity(ctx context.Context, sess *Session, now time.Time) bool {
+	if sess.Assurance != AssuranceStrong {
+		return false
+	}
+	currentIP := SourceIPFromContext(ctx)
+	// Decision 5: a source-IP change is an immediate downgrade, never a hard lock.
+	// Compare against BoundIP (last proof), not session issuance IP.
+	downgrade := currentIP != "" && sess.BoundIP != "" && currentIP != sess.BoundIP
+	// Re-proof cadence: if LastProvenAt is set and the silent-proof interval has
+	// elapsed, attempt silent re-proof. No WebAuthn assertion is present in this
+	// call (the assertion path is a later story), so the attempt always falls back to
+	// AssuranceBasic. When CredentialID is nil, proof is structurally impossible
+	// regardless of the timer.
+	if !downgrade && m.cfg.SilentReproofInterval > 0 && !sess.LastProvenAt.IsZero() {
+		downgrade = now.Sub(sess.LastProvenAt) > m.cfg.SilentReproofInterval
+	}
+	if downgrade {
+		sess.Assurance = AssuranceBasic
+		sess.LastProvenAt = time.Time{}
+	}
+	return downgrade
 }
 
 // Renew re-issues a fresh TTL'd token for an active session (rolling token model).
@@ -351,17 +398,17 @@ func (m *manager) Validate(ctx context.Context, token string) (*Session, error) 
 // and cross-node renewal).
 func (m *manager) Renew(ctx context.Context, token string) (*Session, string, error) {
 	hash := HashToken(token)
-	m.mu.RLock()
-	ms := m.byHash[hash]
-	m.mu.RUnlock()
-	if ms == nil {
-		ms = m.loadFromStore(ctx, hash)
-	}
+	ms := m.lookup(ctx, hash)
 	if ms == nil {
 		return nil, "", ErrSessionNotFound
 	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	// The device key check runs before any state is read, so a caller without the key
+	// gets the same answer whatever the session's state is and changes nothing.
+	if err := m.checkKey(ctx, ms.session, hash); err != nil {
+		return nil, "", err
+	}
 	if ms.revoked {
 		return nil, "", ErrSessionRevoked
 	}
@@ -386,10 +433,15 @@ func (m *manager) Renew(ctx context.Context, token string) (*Session, string, er
 	if now.After(ms.session.LastActivity.Add(m.cfg.IdleTimeout)) {
 		return nil, "", ErrSessionExpired
 	}
-	// Rotate: generate a new token and commit the rotation to the shared store first.
-	// The store records the new token as current and stamps the presented one with
-	// its grace expiry in one atomic step, so the bound holds on every node and
-	// across restarts, and a revoked session is never recreated.
+	return m.rotate(ctx, ms, hash, now)
+}
+
+// rotate generates a new token for ms and commits the rotation to the shared store
+// first. The store records the new token as current and stamps the presented one with
+// its grace expiry in one atomic step, so the bound holds on every node and across
+// restarts, and a revoked session is never recreated.
+// The caller must hold ms.mu.
+func (m *manager) rotate(ctx context.Context, ms *managedSession, hash string, now time.Time) (*Session, string, error) {
 	newToken, err := GenerateToken()
 	if err != nil {
 		return nil, "", err
@@ -404,7 +456,7 @@ func (m *manager) Renew(ctx context.Context, token string) (*Session, string, er
 		return nil, "", ErrSessionRevoked
 	case errors.Is(err, ErrTokenRotated):
 		// Another node already rotated this token and it is still inside its grace
-		// slot (verified above): idempotent, no second rotation.
+		// slot (verified by the caller): idempotent, no second rotation.
 		out := *ms.session
 		return &out, "", nil
 	case err != nil:

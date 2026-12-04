@@ -310,6 +310,9 @@ func backfillSessionTokenRecords(ctx context.Context, db *sql.DB) error {
 		{"channel", `ALTER TABLE session_token_records ADD COLUMN channel         TEXT    NOT NULL DEFAULT ''`},
 		// Issue #6321: hex SHA-256 of the web session's CSRF token; '' when none is bound.
 		{"csrf_token_hash", `ALTER TABLE session_token_records ADD COLUMN csrf_token_hash TEXT    NOT NULL DEFAULT ''`},
+		// Issue #6648: device key binding, set once at issuance; '' when the session is not bound.
+		{"key_thumbprint", `ALTER TABLE session_token_records ADD COLUMN key_thumbprint TEXT    NOT NULL DEFAULT ''`},
+		{"key_algorithm", `ALTER TABLE session_token_records ADD COLUMN key_algorithm  TEXT    NOT NULL DEFAULT ''`},
 	})
 }
 
@@ -660,52 +663,50 @@ func backfillCaseColumns(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// sessionProofIDsDDL creates the one-time proof ID table for device key binding
+// (Issue #6648): proof_id is a digest and expires_at the unix-nanosecond time until which
+// it counts as used, an integer so that expiry compares numerically. It is not a tenant
+// table. There is no index: the primary key serves the reservation and the purge scans
+// only the live window.
+const sessionProofIDsDDL = `CREATE TABLE IF NOT EXISTS session_proof_ids (
+	proof_id   TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL
+)`
+
+// runSchemaBackfills brings the columns of tables created by an earlier version up to
+// date. It runs before the CREATE statements of initializeSchema, in this order.
+func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
+	backfills := []func(context.Context, *sql.DB) error{
+		backfillAuditEntries,
+		backfillStewardColumns,
+		backfillTenantCrossings,
+		backfillPushRecords,
+		backfillNodeRegistryColumns,
+		backfillSessionTokenRecords,
+		migrateRegistrationTokenClaimKey,
+		backfillRegistrationTokenID,
+		backfillTenantLifecycle,
+		backfillTenantBillingLabel,
+		backfillCfgmsPendingRegistrationColumns,
+		backfillCaseColumns,
+		backfillCommandDeliveryColumns,
+		backfillPendingRefreshCSR,
+	}
+	for _, backfill := range backfills {
+		if err := backfill(ctx, db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // initializeSchema creates all tables and tracks schema version.
 // It is safe to call multiple times (all statements use IF NOT EXISTS).
 // All DDL statements are executed inside a single transaction to reduce WAL
 // write cycles — particularly important on Windows where each individual
 // transaction requires a full file-lock round-trip via the WAL SHM mechanism.
 func initializeSchema(ctx context.Context, db *sql.DB) error {
-	if err := backfillAuditEntries(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillStewardColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillTenantCrossings(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillPushRecords(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillNodeRegistryColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillSessionTokenRecords(ctx, db); err != nil {
-		return err
-	}
-	if err := migrateRegistrationTokenClaimKey(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillRegistrationTokenID(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillTenantLifecycle(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillTenantBillingLabel(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillCfgmsPendingRegistrationColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillCaseColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillCommandDeliveryColumns(ctx, db); err != nil {
-		return err
-	}
-	if err := backfillPendingRefreshCSR(ctx, db); err != nil {
+	if err := runSchemaBackfills(ctx, db); err != nil {
 		return err
 	}
 
@@ -1279,7 +1280,9 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			login_credential_id   BLOB,
 			root_scoped           INTEGER NOT NULL DEFAULT 0,
 			channel               TEXT    NOT NULL DEFAULT '',
-			csrf_token_hash       TEXT    NOT NULL DEFAULT ''
+			csrf_token_hash       TEXT    NOT NULL DEFAULT '',
+			key_thumbprint        TEXT    NOT NULL DEFAULT '',
+			key_algorithm         TEXT    NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_session_token_records_session_id ON session_token_records(session_id)`,
 
@@ -1338,6 +1341,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			_ = tx.Rollback()
 		}
 	}()
+
+	statements = append(statements, sessionProofIDsDDL)
 
 	for _, stmt := range statements {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {

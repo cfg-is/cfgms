@@ -52,6 +52,7 @@ rbac_roles 1
 rbac_subjects 1
 refresh_nonces 1
 refresh_policies 1
+session_proof_ids 1
 session_token_store 1
 sessions 1
 steward_records 1

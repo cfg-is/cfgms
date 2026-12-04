@@ -540,7 +540,7 @@ func (p *SQLiteProvider) CreateSessionTokenStore(config map[string]interface{}) 
 	if err != nil {
 		return nil, err
 	}
-	return &SQLiteSessionTokenStore{db: db}, nil
+	return NewSessionTokenStore(db), nil
 }
 
 // CreateIPTrustStore is not yet supported by the SQLite provider.
