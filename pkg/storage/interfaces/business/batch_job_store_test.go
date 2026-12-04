@@ -4,6 +4,7 @@ package business_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -42,15 +43,42 @@ func (s *inMemBatchJobStore) CreateBatchJob(_ context.Context, job *business.Bat
 	return nil
 }
 
-func (s *inMemBatchJobStore) UpdateBatchJobStatus(_ context.Context, id string, status business.BatchJobStatus) error {
+func (s *inMemBatchJobStore) TransitionBatchJobStatus(_ context.Context, id string, t business.BatchJobTransition) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, ok := s.jobs[id]
 	if !ok {
 		return business.ErrBatchJobNotFound
 	}
-	j.Status = status
+	if j.Status != t.From || j.PauseReason != t.FromPauseReason {
+		return business.ErrBatchJobStatusConflict
+	}
+	j.Status = t.To
+	j.PauseReason = t.PauseReason
+	if t.Action != nil {
+		j.ControlActions = append(j.ControlActions, *t.Action)
+	}
 	j.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (s *inMemBatchJobStore) StartBatchStep(_ context.Context, jobID string, step business.BatchStep, controlActions int) error {
+	if step.Status != business.BatchStepStatusRunning {
+		return fmt.Errorf("%w: a started step must be running", business.ErrInvalidBatchJobTransition)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[jobID]
+	if !ok {
+		return business.ErrBatchJobNotFound
+	}
+	if j.Status != business.BatchJobStatusRunning || len(j.ControlActions) != controlActions {
+		return business.ErrBatchJobStatusConflict
+	}
+	putBatchStep(j, step)
 	return nil
 }
 
@@ -73,16 +101,20 @@ func (s *inMemBatchJobStore) UpdateBatchStep(_ context.Context, jobID string, st
 	if !ok {
 		return business.ErrBatchJobNotFound
 	}
+	putBatchStep(j, step)
+	return nil
+}
+
+// putBatchStep replaces the step with step.Index in j or appends step.
+func putBatchStep(j *business.BatchJob, step business.BatchStep) {
+	j.UpdatedAt = time.Now().UTC()
 	for i := range j.Steps {
 		if j.Steps[i].Index == step.Index {
 			j.Steps[i] = copyBatchStep(step)
-			j.UpdatedAt = time.Now().UTC()
-			return nil
+			return
 		}
 	}
 	j.Steps = append(j.Steps, copyBatchStep(step))
-	j.UpdatedAt = time.Now().UTC()
-	return nil
 }
 
 func (s *inMemBatchJobStore) GetBatchJob(_ context.Context, id string) (*business.BatchJob, error) {
@@ -136,6 +168,7 @@ var _ business.BatchJobStore = (*inMemBatchJobStore)(nil)
 func deepCopyBatchJob(j *business.BatchJob) *business.BatchJob {
 	cp := *j
 	cp.Targets = append([]string(nil), j.Targets...)
+	cp.ControlActions = append([]business.BatchJobControlAction{}, j.ControlActions...)
 	cp.Steps = make([]business.BatchStep, len(j.Steps))
 	for i, s := range j.Steps {
 		cp.Steps[i] = copyBatchStep(s)
@@ -188,6 +221,10 @@ func newTestBatchJob(id, tenantID string) *business.BatchJob {
 	}
 }
 
+func TestBatchJobStore_SharedContract(t *testing.T) {
+	business.BatchJobStoreContract(t, newInMemBatchJobStore())
+}
+
 func TestBatchJobStore_Contract(t *testing.T) {
 	store := newInMemBatchJobStore()
 	ctx := context.Background()
@@ -224,23 +261,26 @@ func TestBatchJobStore_Contract(t *testing.T) {
 		assert.ErrorIs(t, err, business.ErrBatchJobNotFound)
 	})
 
-	t.Run("UpdateBatchJobStatus reflects in Get", func(t *testing.T) {
+	t.Run("TransitionBatchJobStatus reflects in Get", func(t *testing.T) {
 		job := newTestBatchJob("job-status", "tenant-1")
 		require.NoError(t, store.CreateBatchJob(ctx, job))
 
-		require.NoError(t, store.UpdateBatchJobStatus(ctx, "job-status", business.BatchJobStatusRunning))
+		require.NoError(t, store.TransitionBatchJobStatus(ctx, "job-status",
+			business.BatchJobTransition{From: business.BatchJobStatusPending, To: business.BatchJobStatusRunning}))
 		got, err := store.GetBatchJob(ctx, "job-status")
 		require.NoError(t, err)
 		assert.Equal(t, business.BatchJobStatusRunning, got.Status)
 
-		require.NoError(t, store.UpdateBatchJobStatus(ctx, "job-status", business.BatchJobStatusCompleted))
+		require.NoError(t, store.TransitionBatchJobStatus(ctx, "job-status",
+			business.BatchJobTransition{From: business.BatchJobStatusRunning, To: business.BatchJobStatusCompleted}))
 		got, err = store.GetBatchJob(ctx, "job-status")
 		require.NoError(t, err)
 		assert.Equal(t, business.BatchJobStatusCompleted, got.Status)
 	})
 
-	t.Run("UpdateBatchJobStatus not found", func(t *testing.T) {
-		err := store.UpdateBatchJobStatus(ctx, "ghost", business.BatchJobStatusFailed)
+	t.Run("TransitionBatchJobStatus not found", func(t *testing.T) {
+		err := store.TransitionBatchJobStatus(ctx, "ghost",
+			business.BatchJobTransition{From: business.BatchJobStatusRunning, To: business.BatchJobStatusFailed})
 		assert.ErrorIs(t, err, business.ErrBatchJobNotFound)
 	})
 

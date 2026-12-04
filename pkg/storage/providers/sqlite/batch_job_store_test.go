@@ -184,12 +184,13 @@ func TestSQLiteBatchJobStore_SurvivesReopen(t *testing.T) {
 	started1 := base.Add(3 * time.Second)
 
 	want := &business.BatchJob{
-		ID:       "reopen-job-1",
-		TenantID: "tenant-reopen",
-		Selector: "tag:prod",
-		Config:   business.BatchJobConfig{BatchSize: 2, PreviousConfigRef: "cfg-v7"},
-		Targets:  []string{"s-1", "s-2", "s-3"},
-		Status:   business.BatchJobStatusRunning,
+		ID:             "reopen-job-1",
+		TenantID:       "tenant-reopen",
+		Selector:       "tag:prod",
+		Config:         business.BatchJobConfig{BatchSize: 2, PreviousConfigRef: "cfg-v7"},
+		Targets:        []string{"s-1", "s-2", "s-3"},
+		Status:         business.BatchJobStatusRunning,
+		ControlActions: []business.BatchJobControlAction{},
 		Steps: []business.BatchStep{
 			{
 				Index:         0,
@@ -766,8 +767,9 @@ func walkBatchJobsInRounds(store business.BatchJobStore, rec *storeCallRecorder,
 			return store.UpdateBatchStep(ctx, id, walkedStep(id, k))
 		})
 	}
-	round("UpdateBatchJobStatus", func(id string) error {
-		return store.UpdateBatchJobStatus(ctx, id, business.BatchJobStatusCompleted)
+	round("TransitionBatchJobStatus", func(id string) error {
+		return store.TransitionBatchJobStatus(ctx, id,
+			business.BatchJobTransition{From: business.BatchJobStatusRunning, To: business.BatchJobStatusCompleted})
 	})
 }
 
@@ -844,4 +846,80 @@ func requireWalkedJobs(t *testing.T, store business.BatchJobStore, ids []string,
 			assert.Equal(t, walkedStep(id, k), step, "job %s step %d", id, k)
 		}
 	}
+}
+
+// previousReleaseBatchTablesDDL is the batch_jobs and batch_steps DDL the
+// previous release created, before pause_reason and control_actions_json.
+var previousReleaseBatchTablesDDL = []string{`
+CREATE TABLE IF NOT EXISTS batch_jobs (
+    id              TEXT NOT NULL PRIMARY KEY,
+    tenant_id       TEXT NOT NULL,
+    selector        TEXT NOT NULL,
+    config_json     TEXT NOT NULL,
+    targets_json    TEXT NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL,
+    created_at      DATETIME NOT NULL,
+    updated_at      DATETIME NOT NULL,
+    initiated_by    TEXT
+);`, `
+CREATE TABLE IF NOT EXISTS batch_steps (
+    job_id           TEXT NOT NULL,
+    step_index       INTEGER NOT NULL,
+    status           TEXT NOT NULL,
+    steward_ids_json TEXT NOT NULL DEFAULT '[]',
+    started_at       DATETIME,
+    completed_at     DATETIME,
+    failed_ids_json  TEXT NOT NULL DEFAULT '[]',
+    rollback_job_id  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (job_id, step_index)
+);`}
+
+// TestSQLiteBatchJobStore_InitializeAddsControlColumns proves a database file
+// the previous release created gains the control columns on Initialize, keeps
+// its job and accepts a transition with a control action.
+func TestSQLiteBatchJobStore_InitializeAddsControlColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old_batch_jobs.db")
+	old, err := openDB(path)
+	require.NoError(t, err)
+	for _, ddl := range previousReleaseBatchTablesDDL {
+		_, err = old.Exec(ddl)
+		require.NoError(t, err)
+	}
+	_, err = old.Exec(`
+INSERT INTO batch_jobs (id, tenant_id, selector, config_json, targets_json, status, created_at, updated_at, initiated_by)
+VALUES ('old-job', 'tenant-old', 'tag:prod', '{"BatchSize":2,"PreviousConfigRef":"cfg-v1"}', '["s-1"]',
+        'running', '2026-12-01 10:00:00', '2026-12-01 10:00:00', 'op')`)
+	require.NoError(t, err)
+	require.NoError(t, old.Close())
+
+	store, err := NewBatchJobStoreSQLFromDSN(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+	require.NoError(t, store.Initialize(ctx))
+
+	got, err := store.GetBatchJob(ctx, "old-job")
+	require.NoError(t, err)
+	assert.Empty(t, got.PauseReason)
+	assert.NotNil(t, got.ControlActions)
+	assert.Empty(t, got.ControlActions)
+	listed, err := store.ListBatchJobs(ctx, "", 10, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "old-job", listed[0].ID)
+
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	require.NoError(t, store.TransitionBatchJobStatus(ctx, "old-job", business.BatchJobTransition{
+		From: business.BatchJobStatusRunning, To: business.BatchJobStatusPaused,
+		PauseReason: business.BatchJobPauseReasonOperator,
+		Action:      &business.BatchJobControlAction{Action: business.BatchJobActionPause, Actor: "user-1", At: at},
+	}))
+	got, err = store.GetBatchJob(ctx, "old-job")
+	require.NoError(t, err)
+	assert.Equal(t, business.BatchJobStatusPaused, got.Status)
+	assert.Equal(t, business.BatchJobPauseReasonOperator, got.PauseReason)
+	require.Len(t, got.ControlActions, 1)
+	assert.Equal(t, "user-1", got.ControlActions[0].Actor)
+	assert.True(t, at.Equal(got.ControlActions[0].At))
 }

@@ -508,6 +508,7 @@ func addColumnLockCases() []struct {
 		run   func(context.Context, schemaExecutor) error
 	}{
 		{"cases", s.CreateCaseTables},
+		{"cfgms_batch_jobs", s.CreateBatchJobTables},
 		{"cfgms_node_registry", s.CreateNodeRegistryTable},
 		{"cfgms_pending_registrations", s.CreatePendingRegistrationsTable},
 		{"cfgms_push_records", s.CreatePushRecordsTable},
