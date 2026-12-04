@@ -2,8 +2,7 @@ name: Develop Branch Sanity
 
 on:
   push:
-    branches:
-      - develop
+    branches: [ main, develop ]
 
 # Deny by default at the workflow level; each job re-grants what it needs.
 # Scorecard's Token-Permissions check scores any top-level write grant as a
@@ -98,11 +97,11 @@ jobs:
         if: steps.build.outcome == 'failure'
         run: exit 1
 
-  # Develop-scoped Go cache writer (Issue #4234). This workflow's only
-  # trigger is `push: branches: [develop]`, so every cache this job saves is
-  # scoped to refs/heads/develop — GitHub's default-branch cache scope, the
-  # only scope every PR and merge-queue run can read regardless of its own
-  # ref. This is now the SINGLE writer of each OS's `<os>-go-modules-<go.sum
+  # Default-branch Go cache writer (Issue #4234). This workflow triggers on
+  # `push` to main and develop; the job runs only on a push to the repository's
+  # default branch, so every cache it saves is in GitHub's default-branch cache
+  # scope, the only scope every PR and merge-queue run can read regardless of
+  # its own ref. This is now the SINGLE writer of each OS's `<os>-go-modules-<go.sum
   # hash>` entry; cross-platform-build-pr.yml, cross-platform-build.yml,
   # test-suite.yml and fleet-e2e.yml only ever restore it — verifiable with
   # `grep -rn 'go-modules-' .github/workflows/`, where every other hit is an
@@ -111,6 +110,7 @@ jobs:
   # develop build check, so its steps are continue-on-error.
   warm-go-cache:
     name: Warm Go cache (${{ matrix.platform }})
+    if: github.ref_name == github.event.repository.default_branch
     permissions:
       contents: read
     strategy:

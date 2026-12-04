@@ -5,7 +5,7 @@ on:
     branches: [ main, develop ]
   merge_group:
   push:
-    branches: [ develop ]
+    branches: [ main, develop ]
     paths: [ '.github/**' ]
   workflow_dispatch:
 
