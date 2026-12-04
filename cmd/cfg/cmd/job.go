@@ -101,12 +101,13 @@ type jobSubmitBody struct {
 
 // jobStatusStep is one step entry from GET /api/v1/jobs/{id}.
 type jobStatusStep struct {
-	Index       int        `json:"Index"`
-	StewardIDs  []string   `json:"StewardIDs"`
-	Status      string     `json:"Status"`
-	StartedAt   *time.Time `json:"StartedAt"`
-	CompletedAt *time.Time `json:"CompletedAt"`
-	FailedIDs   []string   `json:"FailedIDs"`
+	Index         int        `json:"Index"`
+	StewardIDs    []string   `json:"StewardIDs"`
+	Status        string     `json:"Status"`
+	StartedAt     *time.Time `json:"StartedAt"`
+	CompletedAt   *time.Time `json:"CompletedAt"`
+	FailedIDs     []string   `json:"FailedIDs"`
+	RollbackJobID string     `json:"RollbackJobID"`
 }
 
 // jobStatusBody is the job record from GET /api/v1/jobs/{id}.
@@ -210,17 +211,22 @@ func runJobStatus(_ *cobra.Command, args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tSTEWARDS\tFAILED IDS")
+	_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tSTEWARDS\tFAILED IDS\tROLLBACK JOB")
 	for _, step := range job.Steps {
 		failedStr := strings.Join(step.FailedIDs, ",")
 		if failedStr == "" {
 			failedStr = "-"
 		}
-		_, _ = fmt.Fprintf(tw, "%d\t%s\t%d\t%s\n",
+		rollbackStr := "-"
+		if step.RollbackJobID != "" {
+			rollbackStr = escapeControl(step.RollbackJobID)
+		}
+		_, _ = fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\n",
 			step.Index,
 			step.Status,
 			len(step.StewardIDs),
 			failedStr,
+			rollbackStr,
 		)
 	}
 	_ = tw.Flush()

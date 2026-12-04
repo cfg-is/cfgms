@@ -6,6 +6,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -23,7 +25,7 @@ func (e *RollingBatchExecutor) rollbackAppliedSteps(ctx context.Context, job *bu
 	current, err := e.store.GetBatchJob(ctx, job.ID)
 	if err != nil {
 		e.logger.Error("Rollback: failed to fetch job state",
-			"job_id", logging.SanitizeLogValue(job.ID), "error", err)
+			"job_id", logging.SanitizeLogValue(job.ID), "error", logging.SanitizeLogValue(err.Error()))
 		e.setRollbackJobStatus(ctx, job, business.BatchJobStatusFailed)
 		return
 	}
@@ -66,19 +68,17 @@ func completedStepsOf(steps []business.BatchStep) []business.BatchStep {
 // rollbackSteps sends the compensating dispatch for each completed step and marks
 // fully acknowledged steps rolled_back. It reports whether every step rolled back.
 // A dispatch error stops further steps; partial steward failures continue.
+// Each step gets one rollback job ID, saved before its dispatch and carried by its commands.
 func (e *RollingBatchExecutor) rollbackSteps(ctx context.Context, job *business.BatchJob, completedSteps []business.BatchStep) bool {
-	params := map[string]interface{}{
-		"config_ref": job.Config.PreviousConfigRef,
-	}
-
 	allSucceeded := true
 	for i := range completedSteps {
 		step := completedSteps[i]
+		params := e.assignRollbackJobID(ctx, job, &step)
 		failedIDs, dispatchErr := e.dispatchRollbackBatch(ctx, step.StewardIDs, params)
 		if dispatchErr != nil {
 			e.logger.Error("Rollback dispatch error",
 				"job_id", logging.SanitizeLogValue(job.ID),
-				"step", step.Index, "error", dispatchErr)
+				"step", step.Index, "error", logging.SanitizeLogValue(dispatchErr.Error()))
 			return false
 		}
 		if len(failedIDs) > 0 {
@@ -93,10 +93,25 @@ func (e *RollingBatchExecutor) rollbackSteps(ctx context.Context, job *business.
 		if persistErr := e.store.UpdateBatchStep(ctx, job.ID, step); persistErr != nil {
 			e.logger.Error("Rollback: failed to persist rolled_back step",
 				"job_id", logging.SanitizeLogValue(job.ID),
-				"step", step.Index, "error", persistErr)
+				"step", step.Index, "error", logging.SanitizeLogValue(persistErr.Error()))
 		}
 	}
 	return allSucceeded
+}
+
+// assignRollbackJobID gives step a new rollback job ID, saves it, and returns the step's
+// compensating command params. A failed save is logged and does not stop the rollback.
+func (e *RollingBatchExecutor) assignRollbackJobID(ctx context.Context, job *business.BatchJob, step *business.BatchStep) map[string]interface{} {
+	step.RollbackJobID = uuid.New().String()
+	if saveErr := e.store.UpdateBatchStep(ctx, job.ID, *step); saveErr != nil {
+		e.logger.Error("Rollback: failed to save rollback job ID before dispatch",
+			"job_id", logging.SanitizeLogValue(job.ID),
+			"step", step.Index, "error", logging.SanitizeLogValue(saveErr.Error()))
+	}
+	return map[string]interface{}{
+		"config_ref":      job.Config.PreviousConfigRef,
+		"rollback_job_id": step.RollbackJobID,
+	}
 }
 
 // setRollbackJobStatus persists the job's terminal rollback status and mirrors it
@@ -105,7 +120,7 @@ func (e *RollingBatchExecutor) setRollbackJobStatus(ctx context.Context, job *bu
 	if statusErr := e.store.UpdateBatchJobStatus(ctx, job.ID, status); statusErr != nil {
 		e.logger.Error("Rollback: failed to set job status",
 			"job_id", logging.SanitizeLogValue(job.ID),
-			"status", string(status), "error", statusErr)
+			"status", string(status), "error", logging.SanitizeLogValue(statusErr.Error()))
 	}
 	job.Status = status
 }

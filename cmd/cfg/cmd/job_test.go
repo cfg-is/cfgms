@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -176,4 +177,68 @@ func TestRunJobStatus_WithSteps(t *testing.T) {
 	jobTLSInsecure = true
 
 	require.NoError(t, runJobStatus(jobStatusCmd, []string{"job-with-steps"}))
+}
+
+func TestRunJobStatus_ShowsRollbackJobID(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v1/jobs/job-rb", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"data": map[string]interface{}{
+				"ID":       "job-rb",
+				"TenantID": "tenant-a",
+				"Selector": "all",
+				"Status":   "rolled_back",
+				"Steps": []interface{}{
+					map[string]interface{}{
+						"Index": 0, "StewardIDs": []string{"s-0"}, "Status": "rolled_back",
+						"FailedIDs": []string{}, "RollbackJobID": "rb-123",
+					},
+					map[string]interface{}{
+						"Index": 1, "StewardIDs": []string{"s-9"}, "Status": "failed",
+						"FailedIDs": []string{"s-9"}, "RollbackJobID": "",
+					},
+					map[string]interface{}{
+						"Index": 2, "StewardIDs": []string{"s-7"}, "Status": "completed",
+						"FailedIDs": []string{}, "RollbackJobID": "rb-\x1b[31mevil",
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	origURL := jobURL
+	origInsecure := jobTLSInsecure
+	t.Cleanup(func() {
+		jobURL = origURL
+		jobTLSInsecure = origInsecure
+	})
+	jobURL = ts.URL
+	jobTLSInsecure = true
+
+	out := captureStdout(t, func() {
+		require.NoError(t, runJobStatus(jobStatusCmd, []string{"job-rb"}))
+	})
+
+	var header, row0, row1 string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case strings.HasPrefix(line, "STEP"):
+			header = line
+		case len(fields) > 0 && fields[0] == "0":
+			row0 = line
+		case len(fields) > 0 && fields[0] == "1":
+			row1 = line
+		}
+	}
+	assert.Contains(t, header, "ROLLBACK JOB")
+	assert.Contains(t, row0, "rb-123")
+	require.NotEmpty(t, row1)
+	fields := strings.Fields(row1)
+	assert.Equal(t, "-", fields[len(fields)-1])
+	assert.Contains(t, out, "rb-\\x1b[31mevil")
+	assert.NotContains(t, out, "\x1b")
 }

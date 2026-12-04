@@ -7,8 +7,8 @@
  * row per steward in each wave, including which stewards failed. The job is
  * re-read while it is pending or running.
  *
- * Security A9.1: job IDs, steward IDs, selectors, status strings and error
- * text are untrusted-origin data — rendered as JSX text nodes only, never
+ * Security A9.1: job IDs, steward IDs, selectors, status strings, rollback job IDs
+ * and error text are untrusted-origin data — rendered as JSX text nodes only, never
  * dangerouslySetInnerHTML.
  */
 import { useEffect, useRef } from 'react'
@@ -94,6 +94,11 @@ export default function BatchJobPanel({ jobId, onClose }: BatchJobPanelProps) {
                   </span>
                   <span className="mono2">Started: {step.started_at || '—'}</span>
                   <span className="mono2">Completed: {step.completed_at || '—'}</span>
+                  {step.rollback_job_id !== '' && (
+                    <span className="mono2" data-testid="batch-job-step-rollback">
+                      Rollback job: {step.rollback_job_id}
+                    </span>
+                  )}
                 </div>
                 <table className="tbl" data-testid="batch-job-step-table">
                   <thead>
