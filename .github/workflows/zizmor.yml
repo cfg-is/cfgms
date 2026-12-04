@@ -1,12 +1,13 @@
 name: zizmor
 
+# pull_request audits every change before it merges. merge_group stays because
+# `zizmor` is a required context (the run takes well under a minute). There is
+# no push run (CI trim, 2026-12-04): the merged tree was audited on its PR and
+# in the queue.
 on:
   pull_request:
     branches: [ main, develop ]
   merge_group:
-  push:
-    branches: [ main, develop ]
-    paths: [ '.github/**' ]
   workflow_dispatch:
 
 permissions: {}
