@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,13 +104,13 @@ func TestNewRunStoreSQLFromDSN_HappyPath(t *testing.T) {
 	require.NotNil(t, store)
 	t.Cleanup(func() { _ = store.Close() })
 
-	// The store must be usable: Init creates the schema, and the busy_timeout
-	// PRAGMA set by NewRunStoreSQLFromDSN must persist (verify it is non-zero).
+	// The store must be usable: Init creates the schema, and the pool's
+	// connections carry the 15000 ms busy_timeout from the DSN.
 	require.NoError(t, store.Init(context.Background()), "Init must succeed on store from DSN")
 
 	var busyTimeout int
 	require.NoError(t, store.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-	assert.Equal(t, 5000, busyTimeout, "busy_timeout must be set to 5000 ms by the constructor")
+	assert.Equal(t, 15000, busyTimeout, "busy_timeout must be 15000 ms on a connection from the constructor's pool")
 
 	// And the store must accept writes via the normal API.
 	require.NoError(t, store.CreateRun(sampleRun("run-dsn-1", "tenant-dsn")))
@@ -118,28 +120,26 @@ func TestNewRunStoreSQLFromDSN_HappyPath(t *testing.T) {
 }
 
 func TestNewRunStoreSQLFromDSN_PragmaFailsOnUnreachablePath(t *testing.T) {
-	// A DSN pointing into a non-existent directory cannot be opened on disk.
-	// sql.Open succeeds (the modernc.org/sqlite driver defers connection),
-	// so the PRAGMA Exec is what surfaces the failure — exercising the
-	// second error branch of NewRunStoreSQLFromDSN.
+	// A DSN pointing into a non-existent directory cannot be opened on disk;
+	// sqlitefile.Open surfaces the failure.
 	dsn := filepath.Join(t.TempDir(), "no-such-subdir", "runs.db")
 
 	store, err := NewRunStoreSQLFromDSN(dsn)
 	require.Error(t, err, "DSN under a missing directory must surface as an error")
-	assert.Nil(t, store, "no store should be returned on PRAGMA failure")
+	assert.Nil(t, store, "no store should be returned on open failure")
 	assert.Contains(t, err.Error(), "run store:", "error must be wrapped by NewRunStoreSQLFromDSN")
 }
 
 func TestNewRunStoreSQLFromDSN_EmptyDSN(t *testing.T) {
-	// An empty DSN opens an anonymous in-memory database — the same behavior
-	// as ":memory:". The constructor must still set busy_timeout and return a
-	// usable store; this guards against accidental nil/zero-value regressions.
+	// An empty DSN opens an anonymous in-memory database, as ":memory:" does,
+	// on a pool pinned to one connection.
 	store, err := NewRunStoreSQLFromDSN("")
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	t.Cleanup(func() { _ = store.Close() })
 
 	require.NoError(t, store.Init(context.Background()))
+	assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
 }
 
 func TestRunStoreSQL_CreateRun_GetRun(t *testing.T) {
@@ -970,4 +970,100 @@ func TestRunAndJobRecord_ScriptVersionJSONFieldNames(t *testing.T) {
 		assert.NotContains(t, decode(RunRecord{}), key, "an unset field is omitted from a run")
 		assert.NotContains(t, decode(JobRecord{}), key, "an unset field is omitted from a job")
 	}
+}
+
+func newFileRunStore(t *testing.T) (*RunStoreSQL, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "runs.db")
+	store, err := NewRunStoreSQLFromDSN("file:" + path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store, path
+}
+
+func TestNewRunStoreSQLFromDSN_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	store, _ := newFileRunStore(t)
+
+	conns := make([]*sql.Conn, 0, 4)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for range 4 {
+		c, err := store.db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		var busyTimeout int
+		require.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
+		assert.Equal(t, 15000, busyTimeout, "pooled connection %d", i)
+	}
+}
+
+func TestRunStoreSQL_WriteWaitsForWriteLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	store, path := newFileRunStore(t)
+	require.NoError(t, store.Init(ctx))
+
+	other, err := sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	defer func() { _ = other.Close() }()
+	holder, err := other.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Close() }()
+	_, err = holder.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+	locked := true
+	defer func() {
+		if locked {
+			_, _ = holder.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	const writers = 8
+	ids := make([]string, writers)
+	errs := make([]error, writers)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range writers {
+		ids[i] = fmt.Sprintf("run-lock-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = store.CreateRun(sampleRun(ids[i], "tenant-lock"))
+		}()
+	}
+	go func() { wg.Wait(); close(done) }()
+
+	allWaiting := assert.Eventually(t, func() bool { return store.db.Stats().InUse == writers },
+		10*time.Second, 10*time.Millisecond, "every writer must hold a pooled connection while it waits for the lock")
+	if allWaiting {
+		time.Sleep(200 * time.Millisecond)
+		assert.Equal(t, writers, store.db.Stats().InUse, "writers must still be waiting while the lock is held")
+	}
+	_, err = holder.ExecContext(ctx, "ROLLBACK")
+	locked = err != nil
+	require.NoError(t, err)
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("writers did not finish within the deadline")
+	}
+	for i, err := range errs {
+		assert.NoError(t, err, "writer %d", i)
+	}
+
+	runs, err := store.ListRuns("", 100, 0)
+	require.NoError(t, err)
+	got := make([]string, 0, len(runs))
+	for _, r := range runs {
+		got = append(got, r.RunID)
+	}
+	assert.ElementsMatch(t, ids, got)
 }

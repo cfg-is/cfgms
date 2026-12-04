@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 
-// Package sqlitefile holds the owner-only file-mode helper shared by every
-// controller-side SQLite open site. It is stateless and is not a storage provider.
+// Package sqlitefile holds what the controller-side SQLite open sites share: the
+// owner-only file mode (Prepare) for every site and, for the sites that call
+// Open, a lock wait on every pooled connection and a single-connection pin for an
+// in-memory target. It is stateless and is not a storage provider.
 package sqlitefile
 
 import (
@@ -14,14 +16,84 @@ import (
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
-// Open pre-creates the database file owner-only (see Prepare) and opens it with
-// the "sqlite" driver. Controller-side open sites call it instead of sql.Open so
-// the owner-only step cannot be skipped.
+// lockWaitPragma matches the busy_timeout the SQLite provider's main pool uses
+// on the same database file.
+const lockWaitPragma = "_pragma=busy_timeout(15000)"
+
+// Open opens dsnOrPath with the "sqlite" driver and returns a pinged pool.
+// The database file is pre-created owner-only (see Prepare). The DSN carries a
+// 15000 ms busy_timeout, so every pooled connection waits up to that long for a
+// write lock instead of failing with SQLITE_BUSY; a PRAGMA run through the pool
+// would reach one connection only. An in-memory target (empty name, ":memory:",
+// or mode=memory) is pinned to one connection (see pinToOneConnection); for an
+// empty or ":memory:" name the caller's query is dropped. A failure to open the
+// first connection is returned here, not on first use.
 func Open(dsnOrPath string) (*sql.DB, error) {
-	if err := Prepare(dsnOrPath); err != nil {
+	dsn, inMemory := lockWaitDSN(dsnOrPath)
+	if err := Prepare(dsn); err != nil {
 		return nil, err
 	}
-	return sql.Open("sqlite", dsnOrPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if inMemory {
+		pinToOneConnection(db)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// lockWaitDSN returns dsnOrPath carrying lockWaitPragma, and whether it names
+// an in-memory database. A bare path stays bare: with a "file:" prefix SQLite
+// would decode %XX and cut the name at "#", and open another file than the one
+// Prepare created owner-only.
+func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
+	if name := fileName(dsnOrPath); name == "" || name == ":memory:" {
+		return "file::memory:?" + lockWaitPragma, true
+	}
+	sep := "?"
+	if strings.Contains(dsnOrPath, "?") {
+		sep = "&"
+	}
+	return dsnOrPath + sep + lockWaitPragma, strings.Contains(dsnOrPath, "mode=memory")
+}
+
+// pinToOneConnection pins db, a pool on an in-memory database, to a single,
+// never-expiring connection. SQLite gives every connection to an in-memory DSN
+// its own private database and frees it when that connection closes, so a
+// default pool reads an empty database from each further connection it opens.
+// With one connection the database lives for the pool's entire lifetime.
+//
+// A pinned pool has no second connection to hand out: code that holds open rows
+// and runs another statement on the same pool waits on itself forever. Close
+// the rows first.
+//
+// These are the same four calls as pinToOneConnection in
+// pkg/storage/providers/sqlite/plugin.go. This package cannot import the
+// provider: the provider imports this package, and features/controller may not
+// import a provider.
+func pinToOneConnection(db *sql.DB) {
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+}
+
+// fileName returns the database name in dsnOrPath, without a "file:" (and then
+// "//") prefix and without the query.
+func fileName(dsnOrPath string) string {
+	name := strings.TrimPrefix(dsnOrPath, "file:")
+	if name != dsnOrPath {
+		name = strings.TrimPrefix(name, "//")
+	}
+	if i := strings.IndexByte(name, '?'); i >= 0 {
+		name = name[:i]
+	}
+	return name
 }
 
 // Prepare pre-creates the database file owner-only (0600) so that SQLite, which
@@ -33,13 +105,7 @@ func Prepare(dsnOrPath string) error {
 	if strings.Contains(dsnOrPath, "mode=memory") {
 		return nil
 	}
-	path := strings.TrimPrefix(dsnOrPath, "file:")
-	if path != dsnOrPath {
-		path = strings.TrimPrefix(path, "//")
-	}
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
-	}
+	path := fileName(dsnOrPath)
 	if path == "" || path == ":memory:" {
 		return nil
 	}
