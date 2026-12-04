@@ -4,6 +4,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -467,4 +468,163 @@ func batchStepIndexes(steps []business.BatchStep) []int {
 		idx = append(idx, s.Index)
 	}
 	return idx
+}
+
+// TestSQLiteBatchJobStore_BusyTimeoutOnEveryPooledConnection takes several
+// pooled connections at once from a file-backed store and reads the lock wait
+// and journal mode on each. A pragma run by one Exec reaches only the connection
+// that ran it, so every connection the pool opens must carry both.
+func TestSQLiteBatchJobStore_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
+	store, err := NewBatchJobStoreSQLFromDSN("file:" + filepath.Join(t.TempDir(), "batch_pragmas.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+
+	for i, c := range takeBatchJobConns(t, store.db, 4) {
+		var timeout int
+		var mode string
+		if assert.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout), "connection %d", i) {
+			assert.Equal(t, 15000, timeout, "connection %d busy_timeout", i)
+		}
+		if assert.NoError(t, c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode), "connection %d", i) {
+			assert.Equal(t, "wal", mode, "connection %d journal_mode", i)
+		}
+	}
+}
+
+// takeBatchJobConns takes n connections from db, all held at the same time, and
+// closes them when the test ends.
+func takeBatchJobConns(t *testing.T, db *sql.DB, n int) []*sql.Conn {
+	t.Helper()
+	conns := make([]*sql.Conn, 0, n)
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	for len(conns) < n {
+		c, err := db.Conn(context.Background())
+		require.NoError(t, err)
+		conns = append(conns, c)
+	}
+	return conns
+}
+
+// TestSQLiteBatchJobStore_WriteWaitsForWriteLock holds the write lock from an
+// independent pool while goroutines update a step of a different job each. Every
+// update must wait for the lock and succeed once it is released, not fail at
+// once with SQLITE_BUSY.
+func TestSQLiteBatchJobStore_WriteWaitsForWriteLock(t *testing.T) {
+	const jobs = 8
+	path := filepath.Join(t.TempDir(), "batch_lock.db")
+	created := newTestBatchJobStore(t, path)
+	store, ok := created.(*SQLiteBatchJobStore)
+	require.True(t, ok, "CreateBatchJobStore returned %T", created)
+	ctx := context.Background()
+	ids := createPendingStepJobs(t, store, jobs)
+
+	lockConn := beginImmediateOn(t, path)
+	errs := make(chan error, jobs)
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			errs <- store.UpdateBatchStep(ctx, id, business.BatchStep{
+				Index: 0, StewardIDs: []string{"s-0"}, Status: business.BatchStepStatusCompleted,
+				FailedIDs: []string{fmt.Sprintf("failed-%d", i)}, RollbackJobID: "rollback-" + id,
+			})
+		}(i, id)
+	}
+
+	// A writer waiting in SQLite's busy handler holds a pooled connection, so the
+	// lock is released only once every writer is inside its write.
+	allWaiting := assert.Eventually(t, func() bool { return store.db.Stats().InUse == jobs },
+		10*time.Second, 5*time.Millisecond, "writers did not all wait for the write lock")
+	time.Sleep(200 * time.Millisecond)
+	if allWaiting {
+		assert.Equal(t, jobs, store.db.Stats().InUse, "a writer returned while the write lock was held")
+	}
+	_, err := lockConn.ExecContext(ctx, "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, lockConn.Close())
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("step updates did not finish after the write lock was released")
+	}
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+
+	for i, id := range ids {
+		job, err := store.GetBatchJob(ctx, id)
+		require.NoError(t, err)
+		require.Len(t, job.Steps, 1, "job %s steps", id)
+		assert.Equal(t, business.BatchStepStatusCompleted, job.Steps[0].Status, "job %s status", id)
+		assert.Equal(t, []string{fmt.Sprintf("failed-%d", i)}, job.Steps[0].FailedIDs, "job %s failed IDs", id)
+		assert.Equal(t, "rollback-"+id, job.Steps[0].RollbackJobID, "job %s rollback job", id)
+	}
+}
+
+// createPendingStepJobs stores n jobs in one tenant, each with one pending step
+// at index 0, and returns their IDs in creation order.
+func createPendingStepJobs(t *testing.T, store business.BatchJobStore, n int) []string {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("lock-job-%d", i)
+		require.NoError(t, store.CreateBatchJob(context.Background(), &business.BatchJob{
+			ID: id, TenantID: "tenant-lock", Selector: "all",
+			Config: business.BatchJobConfig{BatchSize: 1}, Targets: []string{"s-0"},
+			Status: business.BatchJobStatusRunning, CreatedAt: now, UpdatedAt: now,
+			Steps: []business.BatchStep{
+				{Index: 0, StewardIDs: []string{"s-0"}, Status: business.BatchStepStatusPending},
+			},
+		}))
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// beginImmediateOn opens a second pool on the database file at path and takes
+// its write lock with BEGIN IMMEDIATE on one connection, which it returns. The
+// pool and the connection are closed when the test ends.
+func beginImmediateOn(t *testing.T, path string) *sql.Conn {
+	t.Helper()
+	ctx := context.Background()
+	locker, err := sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = locker.Close() })
+	conn, err := locker.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+	return conn
+}
+
+// TestSQLiteProvider_CreateBatchJobStore_InMemoryPinned proves the store the
+// provider creates on an in-memory database is pinned to one connection, the
+// only connection that sees the database its tables were created in.
+func TestSQLiteProvider_CreateBatchJobStore_InMemoryPinned(t *testing.T) {
+	for name, cfg := range inMemoryBatchJobStoreConfigs() {
+		t.Run(name, func(t *testing.T) {
+			created, err := (&SQLiteProvider{}).CreateBatchJobStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = created.Close() })
+			store, ok := created.(*SQLiteBatchJobStore)
+			require.True(t, ok, "CreateBatchJobStore returned %T", created)
+			assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
+		})
+	}
 }

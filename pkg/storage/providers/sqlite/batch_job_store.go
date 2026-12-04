@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteBatchJobStore is the SQLite-backed implementation of business.BatchJobStore.
@@ -21,24 +20,16 @@ type SQLiteBatchJobStore struct {
 }
 
 // NewBatchJobStoreSQLFromDSN opens a SQLite database at dsn and returns a
-// SQLiteBatchJobStore backed by it. The caller must call Initialize before any
+// SQLiteBatchJobStore backed by it. It opens through openDB, so every pooled
+// connection gets the DSN pragmas (lock wait and foreign keys, and WAL for a
+// file) and an in-memory DSN is pinned to one connection. On an in-memory DSN
+// the pool has one connection, so no method may run a statement while it holds
+// open rows (see pinToOneConnection). The caller must call Initialize before any
 // other method, and Close when done to release the underlying connection.
 func NewBatchJobStoreSQLFromDSN(dsn string) (*SQLiteBatchJobStore, error) {
-	if err := sqlitefile.Prepare(dsn); err != nil {
-		return nil, fmt.Errorf("batch job store: open sqlite %s: %w", dsn, err)
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openDB(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("batch job store: open sqlite %s: %w", dsn, err)
-	}
-	// An in-memory database (tests only) lives in one connection; see pinToOneConnection.
-	if isMemoryDSN(dsn) {
-		pinToOneConnection(db)
-	}
-	// busy_timeout prevents SQLITE_BUSY errors when the main connection is writing.
-	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("batch job store: set busy_timeout: %w", err)
 	}
 	return &SQLiteBatchJobStore{db: db}, nil
 }
