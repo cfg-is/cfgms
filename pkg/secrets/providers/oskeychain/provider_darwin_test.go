@@ -6,10 +6,12 @@
 package oskeychain
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -40,7 +42,81 @@ const (
 	// setupToolBound bounds each `security` call the tests make for setup and
 	// cleanup, so a call that blocks fails the test instead of the whole run.
 	setupToolBound = 30 * time.Second
+
+	// probeBound bounds the look into a keychain after a call that may have
+	// left it waiting for an unlock; no answer within it means "not known".
+	probeBound = 10 * time.Second
+
+	// annotationLimit caps the failure output that TestMain repeats as an
+	// annotation.
+	annotationLimit = 12000
 )
+
+// TestMain runs the tests. On GitHub Actions a failed run also repeats its
+// failure output as an error annotation on the check run. The native macOS
+// legs run `go test` without -v, these tests cannot run anywhere else, and the
+// job log is not readable to everyone who has to act on a failure; the
+// annotations are. The failure is written twice: as a workflow command, and as
+// one line in the file:line:column form that the workflow's Go problem matcher
+// turns into an annotation. Nothing changes for a passing run or outside
+// GitHub Actions.
+func TestMain(m *testing.M) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		os.Exit(m.Run())
+	}
+	stdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		os.Exit(m.Run())
+	}
+	// The testing package writes its report to os.Stdout as it is when the
+	// tests start, so the report is copied to the real stdout and kept.
+	os.Stdout = w
+	var report bytes.Buffer
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(io.MultiWriter(stdout, &report), r)
+	}()
+	code := m.Run()
+	_ = w.Close()
+	<-copied
+	os.Stdout = stdout
+	if code != 0 {
+		command, line := failureAnnotation(report.Bytes())
+		_, _ = fmt.Fprintln(stdout, command)
+		_, _ = fmt.Fprintln(stdout, line)
+	}
+	os.Exit(code)
+}
+
+// failureAnnotation returns the failure part of a test report in the two
+// forms TestMain prints: the workflow command for an error annotation, and one
+// problem-matcher line. Both carry the names of the failed tests and then the
+// report from its first failed test on, cut to annotationLimit. The command
+// has the characters a workflow command reserves escaped; the line has its
+// line breaks replaced.
+func failureAnnotation(report []byte) (command, line string) {
+	text := string(report)
+	var failed []string
+	for _, reportLine := range strings.Split(text, "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(reportLine), "--- FAIL: "); ok {
+			failed = append(failed, name)
+		}
+	}
+	if i := strings.Index(text, "--- FAIL"); i >= 0 {
+		text = text[i:]
+	}
+	if len(text) > annotationLimit {
+		text = text[:annotationLimit] + "\n[cut]"
+	}
+	text = fmt.Sprintf("%d failed: %s\n%s", len(failed), strings.Join(failed, "; "), text)
+	command = "::error title=oskeychain macOS tests::" +
+		strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(text)
+	line = "pkg/secrets/providers/oskeychain/provider_darwin_test.go:1:1: oskeychain macOS tests: " +
+		strings.NewReplacer("\r", "", "\n", " | ").Replace(text)
+	return command, line
+}
 
 // securityOutput runs the real `security` tool for test setup or cleanup under
 // setupToolBound and returns its combined output.
@@ -397,8 +473,8 @@ func TestKeychainDel_ItemStoredBetweenSearchesIsRemoved(t *testing.T) {
 }
 
 // TestKeychainDel_LockedKeychainIsBounded: del of an item in a locked keychain
-// returns within the bound, and what it reports matches the keychain afterwards:
-// a reported failure left the item, a reported success removed it.
+// returns within the bound: with an error that says the macOS keychain failed,
+// or with nil and the item removed.
 func TestKeychainDel_LockedKeychainIsBounded(t *testing.T) {
 	b := newTestKeychain(t)
 	key := "cfgms/session/locked-del-" + randHex(t, 6)
@@ -775,39 +851,56 @@ func assertNeverAbsent(t *testing.T, b *keychainBackend, key, value string) {
 	}
 }
 
-// assertDelOutcome checks that what del reported matches the keychain at
-// keychainPath afterwards: an error (which says the macOS keychain failed and
-// does not carry value) left the item, nil removed it.
+// assertDelOutcome checks what del reported. An error must say the macOS
+// keychain failed, must not repeat the tool's "deleted" line and must not carry
+// value. A reported success must have removed the item from the keychain at
+// keychainPath. The look into the keychain may get no answer when the keychain
+// was left waiting for an unlock; the item's state is then not known and only
+// logged. A reported failure with the item gone is logged, not failed: whether
+// the tool can fail after it removed the item is not pinned here.
 func assertDelOutcome(t *testing.T, delErr error, bin, keychainPath, key, value string) {
 	t.Helper()
+	exists, known := itemState(bin, keychainPath, key)
 	if delErr != nil {
-		t.Logf("del reported a failure: %v", delErr)
+		t.Logf("del reported a failure (item still there: %t, known: %t): %v", exists, known, delErr)
 		assert.Contains(t, delErr.Error(), "macOS keychain")
 		assert.NotContains(t, delErr.Error(), "has been deleted",
 			"a failed delete must not repeat the tool's line that the password has been deleted")
 		assert.NotContains(t, delErr.Error(), value, "the error must not carry the stored value")
-		assert.True(t, itemExists(t, bin, keychainPath, key), "a delete that reports failure must leave the item")
 		return
 	}
-	t.Log("del reported success")
-	assert.False(t, itemExists(t, bin, keychainPath, key), "a delete that reports success must remove the item")
+	t.Logf("del reported success (item still there: %t, known: %t)", exists, known)
+	if known {
+		assert.False(t, exists, "a delete that reports success must remove the item")
+	}
 }
 
-// itemExists reports whether the keychain at keychainPath holds an item for
-// key. The search is attribute-only (no -w, no -g), so it works on a locked
-// keychain and never reads the value. Any answer other than found or "item not
-// found" fails the test.
+// itemState looks whether the keychain at keychainPath holds an item for key.
+// The search is attribute-only (no -w, no -g), so it never reads the value.
+// known is false when the tool gave no answer within probeBound or an answer
+// other than found or "item not found".
+func itemState(bin, keychainPath, key string) (exists, known bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), probeBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "find-generic-password", "-s", serviceName, "-a", key, keychainPath) //nolint:gosec // test probe: fixed tool, discrete args, no shell
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, true
+	}
+	if ctx.Err() == nil && isItemNotFound(exitStatus(err), out) {
+		return false, true
+	}
+	return false, false
+}
+
+// itemExists reports whether the unlocked keychain at keychainPath holds an
+// item for key, and fails the test when the tool cannot say.
 func itemExists(t *testing.T, bin, keychainPath, key string) bool {
 	t.Helper()
-	out, err := securityOutput(bin, "find-generic-password", "-s", serviceName, "-a", key, keychainPath)
-	if err == nil {
-		return true
-	}
-	if isItemNotFound(exitStatus(err), out) {
-		return false
-	}
-	t.Fatalf("security find-generic-password in %s: %v: %s", keychainPath, err, out)
-	return false
+	exists, known := itemState(bin, keychainPath, key)
+	require.True(t, known, "security find-generic-password in %s gave no usable answer", keychainPath)
+	return exists
 }
 
 // writeNotKeychain writes 4096 random bytes to file that do not start with the

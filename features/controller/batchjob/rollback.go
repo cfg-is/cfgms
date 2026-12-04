@@ -15,25 +15,28 @@ import (
 const rollbackTimeout = 5 * time.Minute
 
 // rollbackAppliedSteps dispatches CommandSyncConfig with PreviousConfigRef to every
-// steward in a completed step, waits for callbacks, then transitions the job status.
+// steward in a completed step, waits for callbacks, then sets the job status from
+// whatever non-terminal status it has (running, or paused by an operator meanwhile).
+// A cancelled job gets no compensating command and no status write; a cancel during
+// the rollback stops it before the next step.
 //
 // Result states:
 //   - All compensating dispatches succeed → steps marked rolled_back; job → rolled_back.
-//   - Any compensating dispatch fails     → job → failed.
-//   - No completed steps (first batch failed) → job → paused (nothing to undo).
+//   - Any compensating dispatch fails, or the rollback stopped → job → failed.
+//   - No completed steps (first batch failed) → job → paused with reason step_failed.
 func (e *RollingBatchExecutor) rollbackAppliedSteps(ctx context.Context, job *business.BatchJob) {
 	current, err := e.store.GetBatchJob(ctx, job.ID)
 	if err != nil {
 		e.logger.Error("Rollback: failed to fetch job state",
 			"job_id", logging.SanitizeLogValue(job.ID), "error", logging.SanitizeLogValue(err.Error()))
-		e.setRollbackJobStatus(ctx, job, business.BatchJobStatusFailed)
+		e.settleJob(ctx, job, business.BatchJobStatusFailed, "")
 		return
 	}
 
 	completedSteps := completedStepsOf(current.Steps)
 	if len(completedSteps) == 0 {
 		// First batch failed — no forward progress to undo; pause for operator action.
-		e.setRollbackJobStatus(ctx, job, business.BatchJobStatusPaused)
+		e.settleJob(ctx, job, business.BatchJobStatusPaused, business.BatchJobPauseReasonStepFailed)
 		e.logger.Info("Batch step failed with no prior completed steps; job paused",
 			"job_id", logging.SanitizeLogValue(job.ID))
 		return
@@ -44,13 +47,13 @@ func (e *RollingBatchExecutor) rollbackAppliedSteps(ctx context.Context, job *bu
 		"completed_step_count", len(completedSteps))
 
 	if e.rollbackSteps(ctx, job, completedSteps) {
-		e.setRollbackJobStatus(ctx, job, business.BatchJobStatusRolledBack)
+		e.settleJob(ctx, job, business.BatchJobStatusRolledBack, "")
 		e.logger.Info("Rollback completed",
 			"job_id", logging.SanitizeLogValue(job.ID))
 		return
 	}
-	e.setRollbackJobStatus(ctx, job, business.BatchJobStatusFailed)
-	e.logger.Warn("Rollback failed; job marked failed",
+	e.settleJob(ctx, job, business.BatchJobStatusFailed, "")
+	e.logger.Warn("Rollback did not complete; job marked failed unless cancelled",
 		"job_id", logging.SanitizeLogValue(job.ID))
 }
 
@@ -69,10 +72,14 @@ func completedStepsOf(steps []business.BatchStep) []business.BatchStep {
 // fully acknowledged steps rolled_back. It reports whether every step rolled back.
 // A dispatch error stops further steps; partial steward failures continue.
 // Each step gets one rollback job ID, saved before its dispatch and carried by its commands.
+// A cancelled job, or one whose state cannot be read, gets no further step.
 func (e *RollingBatchExecutor) rollbackSteps(ctx context.Context, job *business.BatchJob, completedSteps []business.BatchStep) bool {
 	allSucceeded := true
 	for i := range completedSteps {
 		step := completedSteps[i]
+		if e.rollbackStopped(ctx, job) {
+			return false
+		}
 		params := e.assignRollbackJobID(ctx, job, &step)
 		failedIDs, dispatchErr := e.dispatchRollbackBatch(ctx, step.StewardIDs, params)
 		if dispatchErr != nil {
@@ -114,15 +121,21 @@ func (e *RollingBatchExecutor) assignRollbackJobID(ctx context.Context, job *bus
 	}
 }
 
-// setRollbackJobStatus persists the job's terminal rollback status and mirrors it
-// onto job. A persistence failure is logged; the in-memory status is still set.
-func (e *RollingBatchExecutor) setRollbackJobStatus(ctx context.Context, job *business.BatchJob, status business.BatchJobStatus) {
-	if statusErr := e.store.UpdateBatchJobStatus(ctx, job.ID, status); statusErr != nil {
-		e.logger.Error("Rollback: failed to set job status",
-			"job_id", logging.SanitizeLogValue(job.ID),
-			"status", string(status), "error", logging.SanitizeLogValue(statusErr.Error()))
+// rollbackStopped reports whether the rollback must send nothing more: the job is
+// terminal (an operator cancelled it), or its state cannot be read.
+func (e *RollingBatchExecutor) rollbackStopped(ctx context.Context, job *business.BatchJob) bool {
+	current, err := e.store.GetBatchJob(ctx, job.ID)
+	if err != nil {
+		e.logger.Error("Rollback: failed to read job state; rollback stopped",
+			"job_id", logging.SanitizeLogValue(job.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return true
 	}
-	job.Status = status
+	if current.Status.Terminal() {
+		e.logger.Info("Rollback stopped: job cancelled",
+			"job_id", logging.SanitizeLogValue(job.ID))
+		return true
+	}
+	return false
 }
 
 // dispatchRollbackBatch sends CommandSyncConfig with rollback params to all stewards

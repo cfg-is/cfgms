@@ -43,7 +43,7 @@ func NewDatabaseBatchJobStore(db *sql.DB, _ map[string]interface{}) (*DatabaseBa
 	return &DatabaseBatchJobStore{db: db}, nil
 }
 
-const batchJobColumns = `id, tenant_id, selector, config, targets, status, created_at, updated_at, initiated_by`
+const batchJobColumns = `id, tenant_id, selector, config, targets, status, pause_reason, control_actions, created_at, updated_at, initiated_by`
 
 // batchStepColumns is qualified with the alias s of cfgms_batch_job_steps in the
 // step read (attachSteps).
@@ -108,11 +108,19 @@ func (s *DatabaseBatchJobStore) CreateBatchJob(ctx context.Context, job *busines
 // insertBatchJobRow inserts the job row; a duplicate ID is reported without the
 // driver's text.
 func insertBatchJobRow(ctx context.Context, tx *sql.Tx, job *business.BatchJob, config, targets string) error {
-	_, err := tx.ExecContext(ctx, `
+	actions := job.ControlActions
+	if actions == nil {
+		actions = []business.BatchJobControlAction{}
+	}
+	encodedActions, err := json.Marshal(actions)
+	if err != nil {
+		return fmt.Errorf("database: failed to encode batch job control actions: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO cfgms_batch_jobs (`+batchJobColumns+`)
-		VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9)`,
+		VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8::jsonb, $9, $10, $11)`,
 		job.ID, job.TenantID, job.Selector, config, targets, string(job.Status),
-		job.CreatedAt.UTC(), job.UpdatedAt.UTC(), job.InitiatedBy,
+		string(job.PauseReason), string(encodedActions), job.CreatedAt.UTC(), job.UpdatedAt.UTC(), job.InitiatedBy,
 	)
 	var pqErr *pq.Error
 	switch {
@@ -125,12 +133,64 @@ func insertBatchJobRow(ctx context.Context, tx *sql.Tx, job *business.BatchJob, 
 	}
 }
 
-// UpdateBatchJobStatus implements business.BatchJobStore.
-func (s *DatabaseBatchJobStore) UpdateBatchJobStatus(ctx context.Context, id string, status business.BatchJobStatus) error {
+// TransitionBatchJobStatus implements business.BatchJobStore: one UPDATE guarded
+// by the stored status and pause reason. Row-level locking makes a concurrent transition of the
+// same job re-check the status after the first commits, so only one applies.
+func (s *DatabaseBatchJobStore) TransitionBatchJobStatus(ctx context.Context, id string, t business.BatchJobTransition) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	actions := []business.BatchJobControlAction{}
+	if t.Action != nil {
+		actions = append(actions, *t.Action)
+	}
+	encoded, err := json.Marshal(actions)
+	if err != nil {
+		return fmt.Errorf("database: failed to encode batch job control action: %w", err)
+	}
 	return s.inJobTenantTx(ctx, id, func(tx *sql.Tx, _ string) error {
-		return updateBatchJobRow(ctx, tx, id,
-			`UPDATE cfgms_batch_jobs SET status = $2, updated_at = $3 WHERE id = $1`,
-			id, string(status), time.Now().UTC())
+		res, err := tx.ExecContext(ctx, `
+			UPDATE cfgms_batch_jobs
+			SET status = $2, pause_reason = $3, control_actions = control_actions || $4::jsonb, updated_at = $5
+			WHERE id = $1 AND status = $6 AND pause_reason = $7`,
+			id, string(t.To), string(t.PauseReason), string(encoded), time.Now().UTC(), string(t.From), string(t.FromPauseReason))
+		if err != nil {
+			return fmt.Errorf("database: failed to transition batch job %s: %w", id, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("database: failed to transition batch job %s: %w", id, err)
+		}
+		if n == 0 {
+			return business.ErrBatchJobStatusConflict
+		}
+		return nil
+	})
+}
+
+// StartBatchStep implements business.BatchJobStore: a guarded UPDATE of the job
+// row, whose row lock serialises it with TransitionBatchJobStatus, then the step
+// upsert, in one transaction.
+func (s *DatabaseBatchJobStore) StartBatchStep(ctx context.Context, jobID string, step business.BatchStep, controlActions int) error {
+	if step.Status != business.BatchStepStatusRunning {
+		return fmt.Errorf("%w: a started step must be running", business.ErrInvalidBatchJobTransition)
+	}
+	return s.inJobTenantTx(ctx, jobID, func(tx *sql.Tx, tenantID string) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE cfgms_batch_jobs SET updated_at = $2
+			WHERE id = $1 AND status = 'running' AND jsonb_array_length(control_actions) = $3`,
+			jobID, time.Now().UTC(), controlActions)
+		if err != nil {
+			return fmt.Errorf("database: failed to start step of batch job %s: %w", jobID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("database: failed to start step of batch job %s: %w", jobID, err)
+		}
+		if n == 0 {
+			return business.ErrBatchJobStatusConflict
+		}
+		return writeBatchStep(ctx, tx, upsertBatchStepSQL, jobID, tenantID, step)
 	})
 }
 
@@ -364,10 +424,10 @@ func (s *DatabaseBatchJobStore) attachSteps(ctx context.Context, jobs []*busines
 
 func scanBatchJob(row rowScanner) (*business.BatchJob, error) {
 	job := &business.BatchJob{}
-	var config, targets []byte
-	var status string
+	var config, targets, actions []byte
+	var status, pauseReason string
 	if err := row.Scan(&job.ID, &job.TenantID, &job.Selector, &config, &targets, &status,
-		&job.CreatedAt, &job.UpdatedAt, &job.InitiatedBy); err != nil {
+		&pauseReason, &actions, &job.CreatedAt, &job.UpdatedAt, &job.InitiatedBy); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(config, &job.Config); err != nil {
@@ -379,6 +439,11 @@ func scanBatchJob(row rowScanner) (*business.BatchJob, error) {
 	}
 	job.Targets = ids
 	job.Status = business.BatchJobStatus(status)
+	job.PauseReason = business.BatchJobPauseReason(pauseReason)
+	job.ControlActions = []business.BatchJobControlAction{}
+	if err := json.Unmarshal(actions, &job.ControlActions); err != nil {
+		return nil, fmt.Errorf("decode control actions of batch job %s: %w", job.ID, err)
+	}
 	job.CreatedAt = job.CreatedAt.UTC()
 	job.UpdatedAt = job.UpdatedAt.UTC()
 	return job, nil

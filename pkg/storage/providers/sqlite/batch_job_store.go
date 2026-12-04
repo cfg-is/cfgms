@@ -34,9 +34,10 @@ func NewBatchJobStoreSQLFromDSN(dsn string) (*SQLiteBatchJobStore, error) {
 	return &SQLiteBatchJobStore{db: db}, nil
 }
 
-// Initialize creates the batch_jobs and batch_steps tables if they do not already exist.
-// Safe to call multiple times (idempotent).
-func (s *SQLiteBatchJobStore) Initialize(_ context.Context) error {
+// Initialize creates the batch_jobs and batch_steps tables if they do not already
+// exist and adds the pause_reason and control_actions_json columns to a batch_jobs
+// table the previous release created without them. Safe to call multiple times.
+func (s *SQLiteBatchJobStore) Initialize(ctx context.Context) error {
 	const createJobs = `
 CREATE TABLE IF NOT EXISTS batch_jobs (
     id              TEXT NOT NULL PRIMARY KEY,
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
     config_json     TEXT NOT NULL,
     targets_json    TEXT NOT NULL DEFAULT '[]',
     status          TEXT NOT NULL,
+    pause_reason    TEXT NOT NULL DEFAULT '',
+    control_actions_json TEXT NOT NULL DEFAULT '[]',
     created_at      DATETIME NOT NULL,
     updated_at      DATETIME NOT NULL,
     initiated_by    TEXT
@@ -71,7 +74,10 @@ CREATE INDEX IF NOT EXISTS idx_batch_steps_job_id ON batch_steps(job_id);`
 			return fmt.Errorf("batch job store init: %w", err)
 		}
 	}
-	return nil
+	return addMissingColumns(ctx, s.db, "batch_jobs", []columnDDL{
+		{"pause_reason", `ALTER TABLE batch_jobs ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''`},
+		{"control_actions_json", `ALTER TABLE batch_jobs ADD COLUMN control_actions_json TEXT NOT NULL DEFAULT '[]'`},
+	})
 }
 
 // CreateBatchJob inserts a new batch job. Returns an error if the ID already exists.
@@ -87,6 +93,10 @@ func (s *SQLiteBatchJobStore) CreateBatchJob(_ context.Context, job *business.Ba
 	if err != nil {
 		return fmt.Errorf("batch job store create: marshal targets: %w", err)
 	}
+	actionsJSON, err := encodeControlActions(job.ControlActions)
+	if err != nil {
+		return fmt.Errorf("batch job store create: marshal control actions: %w", err)
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -96,12 +106,13 @@ func (s *SQLiteBatchJobStore) CreateBatchJob(_ context.Context, job *business.Ba
 
 	const q = `
 INSERT INTO batch_jobs
-    (id, tenant_id, selector, config_json, targets_json, status, created_at, updated_at, initiated_by)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    (id, tenant_id, selector, config_json, targets_json, status, pause_reason, control_actions_json,
+     created_at, updated_at, initiated_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = tx.Exec(q,
 		job.ID, job.TenantID, job.Selector,
 		string(configJSON), string(targetsJSON),
-		string(job.Status),
+		string(job.Status), string(job.PauseReason), actionsJSON,
 		job.CreatedAt.UTC(), job.UpdatedAt.UTC(),
 		nullableStr(job.InitiatedBy),
 	)
@@ -121,14 +132,99 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	return nil
 }
 
-// UpdateBatchJobStatus sets the top-level status and updated_at for the job.
-func (s *SQLiteBatchJobStore) UpdateBatchJobStatus(_ context.Context, id string, status business.BatchJobStatus) error {
-	const q = `UPDATE batch_jobs SET status = ?, updated_at = ? WHERE id = ?`
-	res, err := s.db.Exec(q, string(status), time.Now().UTC(), id)
-	if err != nil {
-		return fmt.Errorf("batch job store update status: %w", err)
+// encodeControlActions returns actions as a JSON array; nil is stored as [].
+func encodeControlActions(actions []business.BatchJobControlAction) (string, error) {
+	if actions == nil {
+		actions = []business.BatchJobControlAction{}
 	}
-	return requireOneRow(res, "update status", id)
+	b, err := json.Marshal(actions)
+	return string(b), err
+}
+
+// TransitionBatchJobStatus applies t in one UPDATE guarded by the stored status,
+// so concurrent transitions of one job cannot both succeed. A zero-row result
+// is told apart by a follow-up existence read.
+func (s *SQLiteBatchJobStore) TransitionBatchJobStatus(ctx context.Context, id string, t business.BatchJobTransition) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	q := `UPDATE batch_jobs SET status = ?, pause_reason = ?, updated_at = ? WHERE id = ? AND status = ? AND pause_reason = ?`
+	args := []any{string(t.To), string(t.PauseReason), time.Now().UTC(), id, string(t.From), string(t.FromPauseReason)}
+	if t.Action != nil {
+		actionJSON, err := json.Marshal(t.Action)
+		if err != nil {
+			return fmt.Errorf("batch job store transition: marshal control action: %w", err)
+		}
+		q = `UPDATE batch_jobs SET status = ?, pause_reason = ?, updated_at = ?,
+    control_actions_json = json_insert(control_actions_json, '$[#]', json(?))
+WHERE id = ? AND status = ? AND pause_reason = ?`
+		args = []any{string(t.To), string(t.PauseReason), time.Now().UTC(), string(actionJSON), id, string(t.From), string(t.FromPauseReason)}
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("batch job store transition: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("batch job store transition %q: rows affected: %w", id, err)
+	}
+	if n > 0 {
+		return nil
+	}
+	return s.missingOrConflict(ctx, s.db, id)
+}
+
+// rowQuerier is the QueryRowContext of sql.DB and sql.Tx.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// missingOrConflict explains a guarded write that changed no row: the job does
+// not exist, or its state was not the expected one. q is the transaction the
+// write ran in, if any; on an in-memory database it is the only connection.
+func (s *SQLiteBatchJobStore) missingOrConflict(ctx context.Context, q rowQuerier, id string) error {
+	var exists int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM batch_jobs WHERE id = ?`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("batch job store: check job: %w", err)
+	}
+	if exists == 0 {
+		return business.ErrBatchJobNotFound
+	}
+	return business.ErrBatchJobStatusConflict
+}
+
+// StartBatchStep stores step as a started wave in one transaction whose first
+// statement is the guarded write, so it takes the write lock before it reads
+// anything and serialises with TransitionBatchJobStatus on the same job.
+func (s *SQLiteBatchJobStore) StartBatchStep(ctx context.Context, jobID string, step business.BatchStep, controlActions int) error {
+	if step.Status != business.BatchStepStatusRunning {
+		return fmt.Errorf("%w: a started step must be running", business.ErrInvalidBatchJobTransition)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("batch job store start step: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE batch_jobs SET updated_at = ?
+WHERE id = ? AND status = 'running' AND json_array_length(control_actions_json) = ?`,
+		time.Now().UTC(), jobID, controlActions)
+	if err != nil {
+		return fmt.Errorf("batch job store start step: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("batch job store start step %q: rows affected: %w", jobID, err)
+	}
+	if n == 0 {
+		return s.missingOrConflict(ctx, tx, jobID)
+	}
+	if err := replaceStep(tx, jobID, step); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("batch job store start step: commit: %w", err)
+	}
+	return nil
 }
 
 // UpdateBatchTargets replaces the resolved target steward IDs for the job.
@@ -166,13 +262,7 @@ func (s *SQLiteBatchJobStore) UpdateBatchStep(_ context.Context, jobID string, s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(
-		`DELETE FROM batch_steps WHERE job_id = ? AND step_index = ?`,
-		jobID, step.Index,
-	); err != nil {
-		return fmt.Errorf("batch job store update step: delete old: %w", err)
-	}
-	if err := insertStep(tx, jobID, step); err != nil {
+	if err := replaceStep(tx, jobID, step); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(
@@ -191,7 +281,7 @@ func (s *SQLiteBatchJobStore) UpdateBatchStep(_ context.Context, jobID string, s
 func (s *SQLiteBatchJobStore) GetBatchJob(_ context.Context, id string) (*business.BatchJob, error) {
 	const q = `
 SELECT id, tenant_id, selector, config_json, targets_json, status,
-       created_at, updated_at, initiated_by
+       pause_reason, control_actions_json, created_at, updated_at, initiated_by
 FROM batch_jobs WHERE id = ?`
 
 	row := s.db.QueryRow(q, id)
@@ -215,7 +305,7 @@ FROM batch_jobs WHERE id = ?`
 func (s *SQLiteBatchJobStore) ListBatchJobsByTenant(_ context.Context, tenantID string) ([]*business.BatchJob, error) {
 	const q = `
 SELECT id, tenant_id, selector, config_json, targets_json, status,
-       created_at, updated_at, initiated_by
+       pause_reason, control_actions_json, created_at, updated_at, initiated_by
 FROM batch_jobs WHERE tenant_id = ?
 ORDER BY created_at ASC`
 
@@ -237,7 +327,7 @@ func (s *SQLiteBatchJobStore) ListBatchJobs(_ context.Context, tenantID string, 
 	limit, offset = batchJobPageBounds(limit, offset)
 	const selectCols = `
 SELECT id, tenant_id, selector, config_json, targets_json, status,
-       created_at, updated_at, initiated_by
+       pause_reason, control_actions_json, created_at, updated_at, initiated_by
 FROM batch_jobs`
 
 	var (
@@ -330,6 +420,7 @@ func scanJob(s scanner) (*business.BatchJob, error) {
 	var (
 		configJSON  string
 		targetsJSON string
+		actionsJSON string
 		initiatedBy sql.NullString
 		createdAt   time.Time
 		updatedAt   time.Time
@@ -339,6 +430,7 @@ func scanJob(s scanner) (*business.BatchJob, error) {
 		&job.ID, &job.TenantID, &job.Selector,
 		&configJSON, &targetsJSON,
 		(*string)(&job.Status),
+		(*string)(&job.PauseReason), &actionsJSON,
 		&createdAt, &updatedAt,
 		&initiatedBy,
 	)
@@ -359,6 +451,12 @@ func scanJob(s scanner) (*business.BatchJob, error) {
 	}
 	if job.Targets == nil {
 		job.Targets = []string{}
+	}
+	job.ControlActions = []business.BatchJobControlAction{}
+	if actionsJSON != "" {
+		if err := json.Unmarshal([]byte(actionsJSON), &job.ControlActions); err != nil {
+			return nil, fmt.Errorf("scan job: unmarshal control actions: %w", err)
+		}
 	}
 	return job, nil
 }
@@ -452,6 +550,17 @@ func utcTimePtr(v sql.NullTime) *time.Time {
 // txer is the common interface for sql.DB and sql.Tx for Exec.
 type txer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// replaceStep deletes the step with step.Index of the job and inserts step.
+func replaceStep(tx txer, jobID string, step business.BatchStep) error {
+	if _, err := tx.Exec(
+		`DELETE FROM batch_steps WHERE job_id = ? AND step_index = ?`,
+		jobID, step.Index,
+	); err != nil {
+		return fmt.Errorf("batch job store update step: delete old: %w", err)
+	}
+	return insertStep(tx, jobID, step)
 }
 
 func insertStep(tx txer, jobID string, step business.BatchStep) error {

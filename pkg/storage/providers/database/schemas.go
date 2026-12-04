@@ -1783,8 +1783,10 @@ func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schem
 
 // CreateBatchJobTables creates the cfgms_batch_jobs and cfgms_batch_job_steps
 // tables with RLS (Epic #6568): fleet rolling-batch jobs and their steps, shared
-// by every controller node. Idempotent and additive only. Migration 020
-// documents this schema. A step row carries its job's tenant_id so the standard
+// by every controller node. Idempotent and additive only: pause_reason and
+// control_actions are added to a table the previous release created without
+// them, with defaults, so the previous release keeps working on it. Migration
+// 020 documents this schema. A step row carries its job's tenant_id so the standard
 // tenant policies apply to it as they do to the job row; there is no foreign key
 // between the two tables, as between the script run tables. The steps' primary
 // key serves the per-job step read. The two listing indexes are declared as
@@ -1803,6 +1805,8 @@ func (s DatabaseSchemas) CreateBatchJobTables(ctx context.Context, db schemaExec
 			config       JSONB NOT NULL,
 			targets      JSONB NOT NULL DEFAULT '[]',
 			status       TEXT NOT NULL,
+			pause_reason TEXT NOT NULL DEFAULT '',
+			control_actions JSONB NOT NULL DEFAULT '[]',
 			created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
 			updated_at   TIMESTAMP WITH TIME ZONE NOT NULL,
 			initiated_by TEXT NOT NULL DEFAULT '',
@@ -1821,6 +1825,8 @@ func (s DatabaseSchemas) CreateBatchJobTables(ctx context.Context, db schemaExec
 			rollback_job_id TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (job_id, step_index)
 		);`,
+		`ALTER TABLE cfgms_batch_jobs ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cfgms_batch_jobs ADD COLUMN IF NOT EXISTS control_actions JSONB NOT NULL DEFAULT '[]'`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
