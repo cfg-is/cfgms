@@ -57,7 +57,7 @@ func duplicationReportCmd(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.root, "root", ".", "repository root to analyse")
 	fset.StringVar(&o.out, "out", "bin/duplication/metrics.json", "metric file to write")
 	fset.IntVar(&o.threshold, "threshold", detector.DefaultThreshold, "clone window size in tokens")
-	fset.StringVar(&o.baseCommit, "base-commit", "", "base commit SHA recorded in the file (default: git rev-parse origin/develop)")
+	fset.StringVar(&o.baseCommit, "base-commit", "", "base commit SHA recorded in the file (default: git rev-parse origin/"+baseBranchLabel()+")")
 	if err := fset.Parse(args); err != nil {
 		return exitError
 	}
@@ -71,9 +71,14 @@ func duplicationReportCmd(args []string, stdout, stderr io.Writer) int {
 
 func duplicationReport(o duplicationReportOptions, stdout, stderr *printer) int {
 	if o.baseCommit == "" {
-		o.baseCommit = gitBaseCommit(o.root)
+		base, err := gitBaseCommit(o.root)
+		if err != nil {
+			stderr.printf("complexity: %v\n", err)
+			return exitError
+		}
+		o.baseCommit = base
 		if o.baseCommit == "unknown" {
-			stderr.printf("complexity: WARN: could not resolve origin/develop; base_commit recorded as unknown\n")
+			stderr.printf("complexity: WARN: could not resolve origin/%s; base_commit recorded as unknown\n", baseBranchLabel())
 		}
 	}
 	files, prodLines, res, err := measureDuplication(os.DirFS(o.root), o.threshold)

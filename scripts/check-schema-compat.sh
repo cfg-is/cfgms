@@ -23,7 +23,7 @@
 #   Without arguments the head is the working tree this script lives in and the
 #   base is a throwaway `git worktree` of $CFGMS_SCHEMA_COMPAT_BASE_SHA (for a
 #   merge_group the workflow passes github.event.merge_group.base_sha; for
-#   workflow_dispatch the merge-base with origin/develop). The commit must be
+#   workflow_dispatch the merge-base with origin/<default branch>). The commit must be
 #   present locally, so the checkout needs fetch-depth: 0.
 #   --base-dir and --head-dir (both or neither) name two existing source trees
 #   instead; scripts/check-schema-compat_test.sh uses them.

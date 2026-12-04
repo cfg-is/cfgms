@@ -79,6 +79,10 @@ func batchJobWiringJob(id string) *business.BatchJob {
 		Config:   business.BatchJobConfig{BatchSize: 1, PreviousConfigRef: "cfg-v1"},
 		Targets:  []string{"steward-batch-a", "steward-batch-b"},
 		Status:   business.BatchJobStatusRunning,
+		ControlActions: []business.BatchJobControlAction{
+			{Action: business.BatchJobActionPause, Actor: "batch-job-wiring-key", At: now.Add(time.Second)},
+			{Action: business.BatchJobActionResume, Actor: "batch-job-wiring-key", At: now.Add(2 * time.Second)},
+		},
 		Steps: []business.BatchStep{{
 			Index:      0,
 			StewardIDs: []string{"steward-batch-a"},

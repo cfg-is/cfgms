@@ -19,7 +19,7 @@ on:
   # `pull_request_target` is intentional: this workflow needs the elevated
   # `pull-requests: write` token to post the CLA-bot comment on fork PRs.
   # The workflow NEVER checks out the PR HEAD or executes PR-supplied code;
-  # it only checks out `develop` (a base-controlled ref) and calls `gh api`
+  # it only checks out the default branch (a base-controlled ref) and calls `gh api`
   # with `github.event`-supplied fields, which are GitHub-controlled.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -59,7 +59,7 @@ jobs:
         if: github.event_name == 'pull_request_target'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: develop
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Verify CLA signature
@@ -70,6 +70,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
 
@@ -111,13 +112,13 @@ jobs:
 
           Hi @$PR_AUTHOR — thanks for the contribution! Before this PR can be merged, please sign the CFGMS Contributor License Agreement (v2.0).
 
-          **To sign:** add your name to [\`CONTRIBUTORS.md\`](https://github.com/$GH_REPO/blob/develop/CONTRIBUTORS.md) in this PR, using the format:
+          **To sign:** add your name to [\`CONTRIBUTORS.md\`](https://github.com/$GH_REPO/blob/$DEFAULT_BRANCH/CONTRIBUTORS.md) in this PR, using the format:
 
           \`\`\`
           - [Your Name] <your@email.com> (@$PR_AUTHOR) - $(date +%Y-%m-%d)
           \`\`\`
 
-          By adding your name, you confirm you have read and agree to the [CLA v2.0](https://github.com/$GH_REPO/blob/develop/docs/legal/CLA.md). See [\`CONTRIBUTING.md\`](https://github.com/$GH_REPO/blob/develop/CONTRIBUTING.md) for the full process.
+          By adding your name, you confirm you have read and agree to the [CLA v2.0](https://github.com/$GH_REPO/blob/$DEFAULT_BRANCH/docs/legal/CLA.md). See [\`CONTRIBUTING.md\`](https://github.com/$GH_REPO/blob/$DEFAULT_BRANCH/CONTRIBUTING.md) for the full process.
 
           Once your name lands in this PR, this check will pass on the next push.
           EOF

@@ -232,6 +232,7 @@ an internal PR.
 ./.claude/tooling/scripts/agent-dispatch.sh cleanup-stale
 ./.claude/tooling/scripts/agent-dispatch.sh cleanup-stale-reviews
 ./.claude/tooling/scripts/pipeline-helper.sh lock-sweep
+./.claude/tooling/scripts/po-act.sh adr-publish-sweep
 ```
 
 - `cleanup-stale` removes containers and run directories of ended runs,
@@ -252,6 +253,42 @@ an internal PR.
   the sweep. Do not run it again in this cycle; the next cycle retries.
   `LOCK_SWEEP_PARTIAL:<prs|issues>` = a page read failed and some items were
   not checked; the next cycle checks them. Carry both lines into the summary.
+- `adr-publish-sweep` publishes the ADR issues that Reeve filed with
+  `file-adr` (open, by `cfg-reeve[bot]`, the one label `internal`). For each
+  issue it runs the checks of `adr-publish.sh`, then `adr-publish.sh <N>`,
+  which opens a pull request from `adr/issue-<N>`. The founder's merge of that
+  pull request is the approval. Never review it as a story, and never enqueue
+  it (step 5, ADR copy PRs).
+  - `ADR_PUBLISHED:<N>:<url>`: `Needs a person`: "ADR #<N>: the founder reads
+    and merges <url>".
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:open:<url>`: nothing; the PR shows in step 5.
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:merged:<url>`: `Needs a person`: "Reeve
+    closes ADR issue #<N> (merged in #<pr>)".
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:closed:<url>`: `Needs a person`: "ADR #<N>:
+    PR #<pr> was closed without a merge; Reeve closes the issue or files a new one".
+  - `ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>`, or another
+    `ADR_PUBLISH_EXISTS:<N>:<what>` without a PR: `Needs a person`: "ADR #<N>:
+    the branch exists with no PR; look at it".
+  - `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` (also `no_result exit_<rc> …`):
+    `Needs a person`, with the line as printed. It repeats each cycle until
+    Reeve fixes or closes the issue.
+  - `ADR_PUBLISH_SKIPPED:<N>:labels <names>`: `Needs a person`: "Reeve issue
+    #<N> has an adr-publish block but labels <names>; an ADR issue has only
+    `internal` (file it again with `file-adr`, or remove the block)".
+  - `ADR_PUBLISH_DEFERRED:<N>:cap_3`: nothing; the next cycle takes it.
+  - `ADR_PUBLISH_ERROR:<N>:timeout <s>s`: `Needs a person`: "ADR #<N>: the
+    publish timed out; check for a branch adr/issue-<N>". The next cycle
+    reports it as EXISTS or tries again.
+  - `ADR_PUBLISH_ERROR:<N>:check_crashed <type>`: `Needs a person`, with the
+    line as printed (a tooling bug; the issue is not published).
+  - `ADR_PUBLISH_ERROR:<N>:pr_read_failed|branch_read_failed|start_failed …`,
+    `ADR_PUBLISH_SWEEP_FAILED:list_read|config …`, `ADR_PUBLISH_SWEEP_NOTE:…`,
+    or an `ERROR: CFGMS_BASE_BRANCH …` line (exit 2): under `Gates`; the next
+    cycle tries again.
+  - `ADR_PUBLISH_SWEEP_ABORTED:rate_limited` (exit 75): under `Gates`. Go on
+    with the cycle, and do not run it again in this cycle.
+  - `ADR_PUBLISH_SWEEP:none` / `ADR_PUBLISH_SWEEP:done:…`: carry the done line
+    into `Cleanup`. `published=` above 0 counts as work done.
 
 ### Step 4 — Crashed runs
 
@@ -389,8 +426,8 @@ the class: `.claude/tooling/README.md`, "Two clean reviews".
 **Approval** (any other path under `.claude/`: settings, hooks, scripts,
 JSON, YAML, a `.md` file whose frontmatter changed; ADRs, product intent,
 `docs/development/`): the review is advice, and a person lets it merge.
-**ADR copy PRs** (branch `adr/issue-<N>`, opened by the founder with
-`adr-publish.sh`): always class approval, and always a PR with no story.
+**ADR copy PRs** (branch `adr/issue-<N>`, opened with `adr-publish.sh` by
+step 3's `adr-publish-sweep` or by the founder): always class approval, and always a PR with no story.
 `review-pr` and `enqueue` refuse one that has a story, a slice, an item or
 a closing reference. `review-pr` runs the host's byte check
 (`adr-publish.sh verify`) on the reviewed head and puts its result in the
@@ -399,7 +436,8 @@ a result that is not `ADR_VERIFY:PASS` is a finding. The cycle never
 enqueues such a PR, also not after a `human-reviewed:ok` release (the
 founder reads and merges it in GitHub), never rebases it
 (`Needs a person` instead: a rebase makes a new commit that the byte check
-may refuse), and never runs `adr-publish.sh` (publish or verify) itself.
+may refuse), and runs `adr-publish.sh` only through step 3's
+`adr-publish-sweep` (never publish or verify by hand).
 **Refused** (any other path, such as code, scripts or workflows):
 no review; it needs an issue.
 
@@ -553,7 +591,8 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   - `draft_has_parent_epic` — the draft has the owner-flow marker and names
     a parent epic. `Needs a person`: remove one of the two.
   - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
-    issue is copied by `adr-publish.sh`, never built by an owner. No action;
+    issue is published by `po-act.sh adr-publish-sweep` (step 3) when Reeve
+    filed it with `file-adr`, never built by an owner. No action;
     it shows only so that nobody waits for an owner on it.
 
 Any entry, held or started, can have `file_overlap_with`: issues that its
@@ -932,8 +971,9 @@ a new run for an epic at `Blocked`.
 3. Stop (run `po-act.sh cycle-end` first) and report when:
    - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
      (`dispatch --epic` has no gate of its own for a broken `develop`);
-   - `rec[0].reason` is `adr_publish_issue`: an ADR issue is copied by
-     `adr-publish.sh`, never built by an owner;
+   - `rec[0].reason` is `adr_publish_issue`: an ADR issue is published by
+     `po-act.sh adr-publish-sweep` (step 3) when Reeve filed it with
+     `file-adr`, never built by an owner;
    - `rec[0].reason` is `degraded` or `develop_broken`, or
      `degraded_reasons` has an entry that starts with
      `FSM run index unreadable`, `run.json unreadable for FSM run` or

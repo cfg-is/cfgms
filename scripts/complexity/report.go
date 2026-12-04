@@ -43,7 +43,7 @@ func reportCmd(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.root, "root", ".", "repository root to analyse")
 	fset.StringVar(&o.manifest, "manifest", "scripts/complexity/manifest.json", "population manifest")
 	fset.StringVar(&o.out, "out", "bin/complexity/metrics.json", "metric file to write")
-	fset.StringVar(&o.baseCommit, "base-commit", "", "base commit SHA recorded in the file (default: git rev-parse origin/develop)")
+	fset.StringVar(&o.baseCommit, "base-commit", "", "base commit SHA recorded in the file (default: git rev-parse origin/"+baseBranchLabel()+")")
 	if err := fset.Parse(args); err != nil {
 		return exitError
 	}
@@ -85,12 +85,6 @@ func reportTo(o reportOptions, stdout, stderr *printer) int {
 		Violations:       []string{},
 		Segments:         map[string]metrics.Totals{},
 	}
-	if m.BaseCommit == "" {
-		m.BaseCommit = gitBaseCommit(o.root)
-		if m.BaseCommit == "unknown" {
-			stderr.printf("complexity: WARN: could not resolve origin/develop; base_commit recorded as unknown\n")
-		}
-	}
 	fail := func(err error) int {
 		stderr.printf("complexity: %v\n", err)
 		m.Status = metrics.StatusError
@@ -99,6 +93,17 @@ func reportTo(o reportOptions, stdout, stderr *printer) int {
 			stderr.printf("complexity: %v\n", werr)
 		}
 		return exitError
+	}
+	if m.BaseCommit == "" {
+		base, err := gitBaseCommit(o.root)
+		if err != nil {
+			m.BaseCommit = "unknown"
+			return fail(err)
+		}
+		m.BaseCommit = base
+		if m.BaseCommit == "unknown" {
+			stderr.printf("complexity: WARN: could not resolve origin/%s; base_commit recorded as unknown\n", baseBranchLabel())
+		}
 	}
 
 	raw, err := os.ReadFile(o.manifest)
@@ -212,20 +217,27 @@ func printSummary(w *printer, m metrics.Measurement) {
 	row("aggregate", m.Aggregate)
 }
 
-func gitBaseCommit(root string) string {
+// gitBaseCommit returns the SHA of origin/<base branch>, or "unknown" when it
+// does not resolve. An invalid CFGMS_BASE_BRANCH is an error (fail closed),
+// refused before any git command runs.
+func gitBaseCommit(root string) (string, error) {
+	base, err := BaseBranch()
+	if err != nil {
+		return "", err
+	}
 	// Make the directory absolute so it can never be parsed as a git option.
 	dir, err := filepath.Abs(root)
 	if err != nil {
-		return "unknown"
+		return "unknown", nil
 	}
-	// #nosec G204 -- fixed argv with no shell; dir is an absolute path (cannot start with '-') passed as the -C operand.
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "origin/develop")
+	// #nosec G204 -- fixed argv with no shell; dir is an absolute path (cannot start with '-') passed as the -C operand; base passed validBaseBranch (cannot start with '-').
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "origin/"+base)
 	cmd.Env = gitCleanEnv()
 	out, err := cmd.Output()
 	if err != nil {
-		return "unknown"
+		return "unknown", nil
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), nil
 }
 
 // ioReason strips the path an OS error embeds, so messages carry only the
