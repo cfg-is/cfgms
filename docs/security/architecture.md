@@ -68,8 +68,10 @@ were retired end-to-end (no migration shim; pre-production clean break):
   and the acting admin principal. Passkeys are registered separately through
   the existing WebAuthn enrollment ceremony (Issue #2782) and are never
   included in logs or error responses.
-- **Scope:** web accounts carry a tenant scope and an allow-listed permission
-  set — RBAC-equivalent to API-key principals, never implicit global admins.
+- **Scope:** a tenant-scoped web account carries a tenant scope and an
+  allow-listed permission set, and is held to that set — RBAC-equivalent to an
+  API-key principal. Root-scope accounts are described in
+  [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3).
 - **Login-assertion hardening:** the login-begin endpoint always returns a
   discoverable (usernameless) WebAuthn challenge regardless of whether the
   optional username exists or has enrolled credentials, so unknown-account,
@@ -256,7 +258,7 @@ Audit payloads carry sanitized username, tenant, outcome. Credential material
 
 ### Auth-Tier Policy
 
-The controller REST API assigns every endpoint to one of four authentication tiers. The tier determines what credential strength is required to reach the handler — independently of which permissions the caller holds.
+The controller REST API assigns every endpoint to one of three authentication tiers. The tier determines what credential strength is required to reach the handler — independently of which permissions the caller holds.
 
 **Identity assurance levels** (ADR-021, Issue #2780 — replaces the former Tier-3 / `requireTier(TierMTLSOnly)` gate):
 
