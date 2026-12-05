@@ -4,7 +4,7 @@ name: CI Image Mirror
 # ghcr.io/cfg-is/ci-mirror/<name>:<tag>, digest unchanged (Issue #4858).
 #
 # Triggers, and nothing else:
-#   push to develop  — a merge that changes the list (or this file) refreshes the mirror
+#   push to main or develop — a merge that changes the list (or this file) refreshes the mirror
 #   workflow_call    — dependency-pin-check.yml mirrors a newly found upstream digest
 #   workflow_dispatch — manual refresh
 #
@@ -13,7 +13,7 @@ name: CI Image Mirror
 
 on:
   push:
-    branches: [develop]
+    branches: [ main, develop ]
     paths:
       - '.github/ci-images.yml'
       - '.github/workflows/ci-image-mirror.yml'
@@ -39,7 +39,7 @@ permissions: {}
 # keeps at most one running and one pending run per group: a newer pending run
 # cancels the older pending one even with cancel-in-progress: false. The mirror
 # is called by docker-security.yml, agent-image-build.yml and
-# dependency-pin-check.yml (one call per changed ref each), plus push to develop,
+# dependency-pin-check.yml (one call per changed ref each), plus push to main or develop,
 # so a third queued caller can cancel a waiting mirror. Concurrent mirrors are
 # safe instead: scripts/mirror-ci-images.sh treats a destination already at the
 # expected digest as success, and still fails on an unreachable upstream or a

@@ -1,6 +1,6 @@
 # Duplication Gate
 
-`make duplication-check` measures clone-duplicated lines of the production Go population in the working tree and in a fresh materialisation of the merge-base with `develop`, applies three no-worsening rules and prints any findings. `make duplication-report` writes the same measurement as a versioned metric file without gating. `make duplication-replay` replays the rules over the last `DUPLICATION_REPLAY_N` (default 30) merged develop commits at `DUPLICATION_THRESHOLD` and prints per-PR outcomes and totals; set `DUPLICATION_BASELINE` to a ref to also print its baseline. Results are recorded in [duplication-gate-calibration.md](duplication-gate-calibration.md). The gate runs as a prerequisite of `make test-commit` and as the `duplication-gate` CI job; see [Where the gate runs](#where-the-gate-runs).
+`make duplication-check` measures clone-duplicated lines of the production Go population in the working tree and in a fresh materialisation of the merge-base with `origin/$CFGMS_BASE_BRANCH` (default `develop`), applies three no-worsening rules and prints any findings. `make duplication-report` writes the same measurement as a versioned metric file without gating. `make duplication-replay` replays the rules over the last `DUPLICATION_REPLAY_N` (default 30) merged base-branch commits at `DUPLICATION_THRESHOLD` and prints per-PR outcomes and totals; set `DUPLICATION_BASELINE` to a ref to also print its baseline. Results are recorded in [duplication-gate-calibration.md](duplication-gate-calibration.md). The gate runs as a prerequisite of `make test-commit` and as the `duplication-gate` CI job; see [Where the gate runs](#where-the-gate-runs).
 
 ## What is measured
 
@@ -60,7 +60,7 @@ On success the command prints `duplication gate: pass`. Exit codes: 0 pass, 1 fi
 
 ## Merge-base and touched files
 
-`MergeBase` resolves the merge-base with `origin/develop` (falling back to the first of its base refs that exists) and fails closed with exit 2 on a shallow clone, as the complexity check does; CI must fetch full history. The merge-base tree is extracted with `git archive` into a temporary directory and the worktree and index are left unchanged. Touched files are the paths committed since the merge-base plus staged, unstaged and untracked changes. Rules 2 and 3 apply only to runs in touched files; rule 1 is tree-wide.
+`MergeBase` resolves the merge-base with `origin/$CFGMS_BASE_BRANCH`, falling back to the local `$CFGMS_BASE_BRANCH`. `CFGMS_BASE_BRANCH` is read from the environment, default `develop` (CI sets it to the repository's default branch); a value that is not a plain branch name exits 2, as in the complexity check. It fails closed with exit 2 on a shallow clone, as the complexity check does; CI must fetch full history. The merge-base tree is extracted with `git archive` into a temporary directory and the worktree and index are left unchanged. Touched files are the paths committed since the merge-base plus staged, unstaged and untracked changes. Rules 2 and 3 apply only to runs in touched files; rule 1 is tree-wide.
 
 ## CI and anti-gaming
 
@@ -72,7 +72,7 @@ On success the command prints `duplication gate: pass`. Exit codes: 0 pass, 1 fi
 
 ### Baseline
 
-There is no ratchet file to move. Each run measures the merge-base with develop afresh and compares the working tree against it (see [Merge-base and touched files](#merge-base-and-touched-files)), so the checkout needs full history (`fetch-depth: 0`).
+There is no ratchet file to move. Each run measures the merge-base with `origin/$CFGMS_BASE_BRANCH` (default `develop`) afresh and compares the working tree against it (see [Merge-base and touched files](#merge-base-and-touched-files)), so the checkout needs full history (`fetch-depth: 0`).
 
 ### Protected paths
 

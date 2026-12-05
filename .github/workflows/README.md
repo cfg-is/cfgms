@@ -202,10 +202,10 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `scorecard.yml` — OpenSSF Scorecard
 
-**Triggers**: push to `develop`, Weekly schedule (Saturday 05:41 UTC), Manual dispatch
+**Triggers**: push to `main` or `develop` (the job runs only on a push to the default branch), Weekly schedule (Saturday 05:41 UTC), Manual dispatch
 
 **What it does**: Runs the [OpenSSF Scorecard](https://github.com/ossf/scorecard) supply-chain
-security analysis against the `develop` branch. Measures 18 checks (token permissions, branch
+security analysis against the default branch. Measures 18 checks (token permissions, branch
 protection, code review, dependency pinning, SAST, fuzzing, signed releases, and more). Publishes
 results to the OSSF public dashboard (`publish_results: true`) and uploads SARIF to the GitHub
 Security tab. Uses the default `GITHUB_TOKEN`; Branch-Protection under-reports without a
@@ -232,7 +232,7 @@ security workflow guide for the full per-check gap list).
 
 #### `ci-image-mirror.yml` — CI Image Mirror
 
-**Triggers**: Push to `develop` touching `.github/ci-images.yml` or the workflow file, `workflow_call` (from `dependency-pin-check.yml`), Manual dispatch. Deliberately no `pull_request` / `pull_request_target` of its own: the job holds `packages: write`. A pin-bump PR reaches it through `workflow_call` from the `mirror-pins` job of `docker-security.yml` and `agent-image-build.yml` (same-repository PRs only; fork bumps are mirrored by a maintainer with `gh workflow run ci-image-mirror.yml -f upstream_ref=<ref>`).
+**Triggers**: Push to `main` or `develop` touching `.github/ci-images.yml` or the workflow file, `workflow_call` (from `dependency-pin-check.yml`), Manual dispatch. Deliberately no `pull_request` / `pull_request_target` of its own: the job holds `packages: write`. A pin-bump PR reaches it through `workflow_call` from the `mirror-pins` job of `docker-security.yml` and `agent-image-build.yml` (same-repository PRs only; fork bumps are mirrored by a maintainer with `gh workflow run ci-image-mirror.yml -f upstream_ref=<ref>`).
 
 **Jobs**:
 - `mirror` — runs `scripts/mirror-ci-images.sh`, copying each image in `.github/ci-images.yml` to `ghcr.io/cfg-is/ci-mirror/<name>:<tag>` with its digest unchanged. Optional `upstream_ref` input mirrors a single new digest.
@@ -305,9 +305,9 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 #### `develop-sanity.yml` — Develop Branch Sanity
 
-**Triggers**: push to develop only
+**Triggers**: push to `main` or `develop`
 
-**What it does**: Runs `go build ./...` after every merge to develop. On failure, opens a `pipeline:incident`-labeled issue with the build output so regressions are immediately visible. Not a PR gate — fires post-merge.
+**What it does**: Runs `go build ./...` after every merge to `main` or `develop`. On failure, opens a `pipeline:incident`-labeled issue with the build output so regressions are immediately visible. Not a PR gate — fires post-merge. Its `warm-go-cache` job (the single writer of the Go module cache) runs only on a push to the default branch.
 
 **Runtime**: ~1 min
 
@@ -328,16 +328,16 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `codeql-pack-publish.yml` | ✅ (extensions path) | ❌ | ❌ | ❌ | ✅ |
 | `dast-scan.yml` | ❌ | ❌ | ❌ | Weekly Sun | ✅ |
 | `docker-security.yml` | ✅ | ✅ | ❌ | ❌ | ✅ |
-| `zizmor.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
-| `scorecard.yml` | push develop only | ❌ | ❌ | Weekly Sat | ✅ |
+| `zizmor.yml` | main/develop (`.github/**`) | ✅ | ✅ | ❌ | ✅ |
+| `scorecard.yml` | push main/develop (job runs on the default branch only) | ❌ | ❌ | Weekly Sat | ✅ |
 | `dependency-pin-check.yml` | ❌ | ✅ (path-filtered) | ❌ | Weekly Wed | ✅ |
-| `ci-image-mirror.yml` | develop only (`.github/ci-images.yml`, workflow file); PRs via `workflow_call` | ❌ (deliberate) | ❌ | ❌ | ✅ (+ `workflow_call`) |
+| `ci-image-mirror.yml` | main/develop (`.github/ci-images.yml`, workflow file); PRs via `workflow_call` | ❌ (deliberate) | ❌ | ❌ | ✅ (+ `workflow_call`) |
 | `production-gates.yml` | ✅ | ✅ | ✅ | ❌ | ✅ |
 | `license-check.yml` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `cla-check.yml` | ❌ | pull_request_target | ✅ | ❌ | ❌ |
 | `label-decommission-gate.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `documentation.yml` | push main (paths) | ✅ (paths) | ❌ (deliberate) | ❌ | ✅ |
-| `develop-sanity.yml` | push develop only | ❌ | ❌ | ❌ | ❌ |
+| `develop-sanity.yml` | push main/develop (`warm-go-cache` on the default branch only) | ❌ | ❌ | ❌ | ❌ |
 | `frontend-ci.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
 
 ---

@@ -47,7 +47,7 @@ func duplicationReplayCmd(args []string, stdout, stderr io.Writer) int {
 	fset.SetOutput(stderr)
 	var o duplicationReplayOptions
 	fset.StringVar(&o.root, "root", ".", "repository root to replay")
-	fset.IntVar(&o.n, "n", 30, "number of merged develop commits to replay")
+	fset.IntVar(&o.n, "n", 30, "number of merged "+baseBranchLabel()+" commits to replay")
 	fset.IntVar(&o.threshold, "threshold", detector.DefaultThreshold, "clone window size in tokens")
 	fset.StringVar(&o.baseline, "baseline", "", "ref to measure and print as the baseline (optional)")
 	if err := fset.Parse(args); err != nil {
@@ -62,7 +62,7 @@ func duplicationReplayCmd(args []string, stdout, stderr io.Writer) int {
 }
 
 // duplicationReplay replays all three duplication rules over the last N
-// first-parent commits of develop, each measured as parent -> commit through
+// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default develop), each measured as parent -> commit through
 // the same measureDuplication and gate.Evaluate path the check verb uses.
 func duplicationReplay(o duplicationReplayOptions, stdout, stderr *printer) int {
 	fail := func(err error) int {
@@ -219,7 +219,7 @@ func partnerRanges(cur detector.Result, f gate.Finding) string {
 }
 
 func printDuplicationReplay(w *printer, tip string, threshold int, results []duplicationReplayResult) {
-	w.printf("develop: %s\n", tip)
+	w.printf("%s: %s\n", baseBranchLabel(), tip)
 	w.printf("threshold: %d tokens\n", threshold)
 	w.printf("%-10s  %-6s  %5s  %5s  %5s  %5s  %s\n", "commit", "PR", "files", "rule1", "rule2", "rule3", "outcome")
 	fired, unmeasurable := 0, 0
