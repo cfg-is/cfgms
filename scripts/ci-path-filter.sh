@@ -461,18 +461,24 @@ compute_suite() {
     # Rule 4.
     local marker dir file pkg
     marker=$(read_smoke_marker) || fail_closed "cannot read SMOKE_MARKER from scripts/windows-pr-filter.sh"
-    : > "$base.markers.abs"
-    : > "$base.builders.abs"
+    : > "$base.tfpaths"
     while IFS=$'\t' read -r dir file; do
         [ -n "$dir" ] || continue
         [ -r "$dir/$file" ] || fail_closed "cannot read test file $dir/$file"
-        if grep -qE "$marker" "$dir/$file"; then
-            printf 'D\t%s\n' "$dir" >> "$base.markers.abs"
-        fi
-        if grep -qE "$GO_BUILD_MARKER_EXEC" "$dir/$file" && grep -qF "$GO_BUILD_MARKER_ARG" "$dir/$file"; then
-            printf 'F\t%s\n' "$dir/$file" >> "$base.builders.abs"
-        fi
+        printf '%s\0' "$dir/$file" >> "$base.tfpaths"
     done < "$base.tf"
+    # One grep per batch of files, not per file. grep exits 1 when no file
+    # in a batch matches; only 2 (an error) fails, and xargs then exits 123.
+    # shellcheck disable=SC2016 # $0 and $@ belong to the inner sh
+    local grep_l='grep -l "$@"; [ "$?" -le 1 ]'
+    xargs -0 -r sh -c "$grep_l" grep -E -e "$marker" -- < "$base.tfpaths" > "$base.marked" \
+        || fail_closed "cannot scan the $suite test files for repository reads"
+    sed 's#/[^/]*$##; s#^#D\t#' "$base.marked" > "$base.markers.abs"
+    xargs -0 -r sh -c "$grep_l" grep -E -e "$GO_BUILD_MARKER_EXEC" -- < "$base.tfpaths" > "$base.exec" \
+        || fail_closed "cannot scan the $suite test files for go build"
+    tr '\n' '\0' < "$base.exec" | xargs -0 -r sh -c "$grep_l" grep -F -e "$GO_BUILD_MARKER_ARG" -- > "$base.built" \
+        || fail_closed "cannot scan the $suite test files for go build"
+    sed 's#^#F\t#' "$base.built" > "$base.builders.abs"
     relativize "$base.markers.abs" | awk -F'\t' '{ print $2 }' | sort -u > "$base.markers" \
         || fail_closed "cannot relativize $suite marker packages"
     suite_reviewed "$suite" | sort -u > "$base.reviewed"
