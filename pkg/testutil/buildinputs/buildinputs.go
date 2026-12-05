@@ -60,7 +60,8 @@ func (k *Tracker) Track(t testing.TB) {
 // Track lists, with `go list -deps`, every non-standard-library package the
 // build of pkgs depends on (pkgs included) and reads every regular file in each
 // package directory, plus the directory listing itself, so an added, removed
-// or edited file invalidates the test cache. pkgs are package patterns as given
+// or edited file invalidates the test cache. It also reads the main module's
+// go.mod and go.sum, so a dependency change does too. pkgs are package patterns as given
 // to `go build`, resolved from the current working directory (the package
 // directory under go test). The reads are recorded only while a test runs
 // (see the package comment); prefer a Tracker. An error means the inputs could
@@ -95,6 +96,36 @@ func Track(pkgs ...string) error {
 	}
 	if dirs == 0 {
 		return fmt.Errorf("buildinputs.Track: go list %s reported no package directories", strings.Join(pkgs, " "))
+	}
+	return readModuleFiles()
+}
+
+// readModuleFiles reads the main module's go.mod and, when present, its go.sum,
+// so a dependency version change invalidates the cached result. A package
+// directory in the module cache is versioned, but go.mod also carries replace
+// directives and the go version, which change the build without changing any
+// package directory read above.
+func readModuleFiles() error {
+	var stderr bytes.Buffer
+	// #nosec G204 -- fixed go binary and fixed arguments.
+	cmd := exec.Command("go", "env", "GOMOD")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("buildinputs.Track: go env GOMOD: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	gomod := strings.TrimSpace(string(out))
+	if gomod == "" || gomod == os.DevNull {
+		return fmt.Errorf("buildinputs.Track: not inside a main module (go env GOMOD is %q)", gomod)
+	}
+	// #nosec G304 -- gomod is the main module's go.mod as reported by go env; the read only records it as a test-cache input.
+	if _, err := os.ReadFile(gomod); err != nil {
+		return fmt.Errorf("buildinputs.Track: %w", err)
+	}
+	gosum := filepath.Join(filepath.Dir(gomod), "go.sum")
+	// #nosec G304 -- go.sum beside the main module's go.mod; the read only records it as a test-cache input.
+	if _, err := os.ReadFile(gosum); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("buildinputs.Track: %w", err)
 	}
 	return nil
 }

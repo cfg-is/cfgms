@@ -526,7 +526,9 @@ test-install-cfg: build-cli
 # that helps a CPU-bound `-race` suite on a 4-vCPU GitHub-hosted runner.
 #
 # The test cache is cleared on a dev machine, but not on GitHub Actions or in
-# the validator container (CFGMS_VALIDATOR=1, exported by its entrypoint). The
+# the validator container (CFGMS_VALIDATOR=1, exported by its entrypoint;
+# check-architecture reruns its architecture gate tests with -count=1 there,
+# see that target). The
 # validator keeps a persistent GOCACHE across runs, and Go's test cache selects
 # what reruns: a cached result is reused only when the test binary (the package
 # and everything it compiles in), the flags, and the environment variables and
@@ -1416,10 +1418,13 @@ CHANGED_MODULES = $(shell \
 
 # DAILY DEVELOPMENT WORKFLOW TARGETS
 
-# Pre-commit secret scanning (BLOCKING). Scans the change: the staged index
-# (gitleaks protect --staged) and every commit since the merge base with
-# origin/$(CFGMS_BASE_BRANCH) (gitleaks over merge-base..HEAD, merge commits
-# diffed against their first parent so content introduced by a merge is seen).
+# Pre-commit secret scanning (BLOCKING). Scans the change with
+# scripts/gitleaks-scan-change.sh: the staged index and every commit since the
+# merge base with origin/$(CFGMS_BASE_BRANCH) (merge commits diffed against
+# their first parent so content introduced by a merge is seen). Both scans read
+# the stored content as text, whatever .gitattributes says (-diff, binary,
+# textconv drivers), and under CFGMS_VALIDATOR=1 the gitleaks config and
+# ignore list come from the base branch, not from the change; see the script.
 # Both scans run whatever scripts/changed-files.sh lists: a rename- or
 # deletion-only change has an empty file list but still has history to scan.
 # A changed-files.sh failure fails the target; in the validator
@@ -1437,7 +1442,6 @@ security-precommit:
 	@echo ""
 	@changed=$$(bash scripts/changed-files.sh) || { echo "❌ scripts/changed-files.sh failed - refusing to report a secret-scan pass"; exit 1; }; \
 	merge_base=$$(bash scripts/changed-files.sh --merge-base) || { echo "❌ scripts/changed-files.sh --merge-base failed - refusing to report a secret-scan pass"; exit 1; }; \
-	head_sha=$$(git rev-parse --verify --quiet HEAD 2>/dev/null || true); \
 	if [ -n "$$changed" ]; then \
 		count=$$(printf '%s\n' "$$changed" | wc -l | tr -d ' '); \
 		echo "📝 Changed files:"; \
@@ -1459,12 +1463,7 @@ security-precommit:
 		exit 1; \
 	fi; \
 	leaks=0; \
-	echo "🔍 Running gitleaks on the staged index..."; \
-	gitleaks protect --staged --redact --verbose 2>&1 || leaks=1; \
-	if [ -n "$$merge_base" ] && [ "$$merge_base" != "$$head_sha" ]; then \
-		echo "🔍 Running gitleaks on commits $$merge_base..HEAD (merge commits diffed against their first parent)..."; \
-		gitleaks git --log-opts="--diff-merges=first-parent $$merge_base..HEAD" --redact --verbose 2>&1 || leaks=1; \
-	fi; \
+	bash scripts/gitleaks-scan-change.sh "$$merge_base" || leaks=1; \
 	if [ "$$leaks" -ne 0 ]; then \
 		echo ""; \
 		echo "❌ SECRETS DETECTED IN THE CHANGE (or gitleaks could not complete)"; \
@@ -1544,7 +1543,10 @@ security-precommit:
 # The four architecture `go test` runs below are skipped when this target runs
 # as a prerequisite of test-commit (CFGMS_IN_TEST_COMMIT=1): test-commit runs
 # `make test` first, which runs the same packages, tests included. A standalone
-# `make check-architecture` still runs them.
+# `make check-architecture` still runs them, and so does the validator
+# (CFGMS_VALIDATOR=1) inside test-commit: there `make test` may answer from a
+# GOCACHE shared across attempts that candidate code can write to, so these
+# gate tests run again with -count=1, which never reads the test cache.
 .PHONY: check-architecture
 check-architecture:
 	@echo "🏗️  Checking Central Provider Compliance..."
@@ -1556,7 +1558,9 @@ check-architecture:
 	listfile=$$(mktemp) && gofiles=$$(mktemp) && featfiles=$$(mktemp) || exit 1; \
 	trap 'rm -f "$$listfile" "$$gofiles" "$$featfiles"' EXIT; \
 	bash scripts/changed-files.sh -z >"$$listfile" || { echo "  ❌ scripts/changed-files.sh failed - refusing to report a pass"; exit 1; }; \
-	{ grep -z '\.go$$' "$$listfile" | grep -zv '_test\.go$$' | grep -zv '^pkg/cert/' >"$$gofiles"; } || [ $$? -eq 1 ] || { echo "  ❌ could not filter the changed-file list"; exit 1; }; \
+	{ grep -z '\.go$$' "$$listfile" >"$$featfiles" || [ $$? -eq 1 ]; } \
+		&& { grep -zv -e '_test\.go$$' -e '^pkg/cert/' "$$featfiles" >"$$gofiles" || [ $$? -eq 1 ]; } \
+		|| { echo "  ❌ could not filter the changed-file list"; exit 1; }; \
 	unreadable=$$(xargs -0 -r bash -c 'for f; do [ -r "$$f" ] || printf "     %q\n" "$$f"; done' _ <"$$gofiles"); \
 	if [ -n "$$unreadable" ]; then \
 		if [ "$${CFGMS_VALIDATOR:-}" = "1" ]; then \
@@ -1689,7 +1693,7 @@ check-architecture:
 	@echo "📦 Checking storage provider import violations..."
 	@bash ./scripts/check-providers.sh
 	@echo ""
-	@if [ "$(CFGMS_IN_TEST_COMMIT)" = "1" ]; then \
+	@if [ "$(CFGMS_IN_TEST_COMMIT)" = "1" ] && [ "$${CFGMS_VALIDATOR:-}" != "1" ]; then \
 		echo "⏩ Architecture go tests (TestNoRawLeaderPrimitiveOutsidePkgHA, TestNewRootScope_RestrictedCaller,"; \
 		echo "   TestHandlersConsumeCallerScope, TestNoPathPrefixTenantScopeCheck, TestNoLoggingTenantForAuthorization)"; \
 		echo "   ran under make test in this test-commit run - not run again here"; \

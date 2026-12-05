@@ -32,6 +32,7 @@ func writeModule(t *testing.T) string {
 	return root
 }
 
+// The toy module has no go.sum (no requirements): a missing go.sum is not an error.
 func TestTrackReadsTheBuildClosure(t *testing.T) {
 	root := writeModule(t)
 	t.Chdir(root)
@@ -48,6 +49,23 @@ func TestTrackFailsOnAnUnreadableInput(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
 	t.Chdir(root)
 	require.Error(t, Track("./prog"))
+}
+
+// The module's go.sum is a tracked input: an unreadable one fails Track, which
+// shows Track reads it (the toy module has no requirements, so go list itself
+// does not need it).
+func TestTrackReadsTheModuleGoSum(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("mode 000 does not stop reads on Windows or for root; the unreadable-file case cannot be built")
+	}
+	root := writeModule(t)
+	gosum := filepath.Join(root, "go.sum")
+	require.NoError(t, os.WriteFile(gosum, nil, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(gosum, 0o600) })
+	t.Chdir(root)
+	err := Track("./prog")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "go.sum")
 }
 
 func TestTrackFailsWhenThePackageDoesNotExist(t *testing.T) {
