@@ -65,6 +65,22 @@ job still posts, so the gate must be the only job with that name in every workfl
 event triggers. `scripts/test-scripts.sh` (`test_ci_required_context_posters`) lists
 every poster of every required context per event and fails on any other.
 
+**No required context outside pull-request and queue events.** A develop -> main
+pull request has the develop head as its head SHA, so a check run that a scheduled,
+manual or push run leaves on the develop head (even a `skipped` one) counts toward
+main's required contexts. Every job that carries a required-context name in a
+workflow with a `schedule`, `workflow_dispatch` or `push` trigger therefore names
+itself with one fixed expression:
+
+```yaml
+name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
+```
+
+It posts `trivy-scan` on the listed events and `trivy-scan (schedule)` (and so on)
+elsewhere. `test_ci_required_context_posters` evaluates the names per event and
+fails if any required context is posted on `schedule`, `workflow_dispatch` or
+`push`.
+
 `ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label>`:
 
 - **stub event** — passes only when the real job was `skipped`. A real job that ran on
@@ -102,13 +118,18 @@ so a failed `changes` job runs them too. Suites:
   A file outside any Go package and outside the known non-code trees (`docs/`,
   `.claude/`, `web/`, `scripts/`, …) runs both. Tests that read repository files
   are found by the marker of `scripts/windows-pr-filter.sh` and must be classified
-  in the filter; an unclassified one makes every `.go` change run the suite.
+  in the filter; an unclassified one makes every `.go` change run the suite. Test
+  files that run `go build` at test time (`exec.Command` with a `"build"`
+  argument) must be classified too, with each package they build added to the
+  suite's build specs (today `./cmd/cfg` and
+  `features/steward/execution/testdata/yaml_module` for Controller Integration);
+  an unclassified one makes every `.go` change run the suite.
 
 **Daily full runs.** Each gated suite also runs unfiltered on a schedule on the
 default branch: `test-suite.yml` 04:30 UTC (`integration-tests`), `steward-compat-e2e.yml`
 05:00, `production-gates.yml` 05:30 (Controller Integration and the
 security-deployment-gate scan; HA step skipped), `cross-platform-build.yml` 06:00
-(Postgres and schema-compat against the develop commit of 24 hours earlier),
+(Postgres, and schema-compat against the develop head's first parent),
 `security-scan.yml` 06:30 (trivy and nancy) and `docker-security.yml` 07:00. Nothing
 notifies anyone of a failed scheduled run yet.
 
@@ -125,7 +146,7 @@ notifies anyone of a failed scheduled run yet.
 **Jobs**:
 - `unit-tests` — `make check-stdlib-completeness` (ADR-016 clause 6 gate) then `make test` with `CFGMS_TEST_INTEGRATION=0`; every PR; emits the `unit-tests` required context
 - `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and push to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
-- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on code PRs and in the merge queue (skipped on docs-only PRs, where `documentation.yml` posts it), the real result on other events
+- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on code PRs and in the merge queue (skipped on docs-only PRs, where `documentation.yml` posts it); on other events it reports the real result as `integration-tests (<event>)`
 - `cross-feature-tests` / `production-readiness` / `synthetic-monitoring` — workflow_dispatch `all`/`full` level only
 
 **Runtime**: unit-tests ~5 min per leg (measured 2026-09-24 from PR runs); integration-tests not yet measured after #4220.
@@ -140,7 +161,7 @@ so it can post nothing in the queue, not even a skipped run.
 **Jobs**:
 - `cross-compile-check` — `make build-cross-validate` for all targets (Linux/macOS/Windows AMD64+ARM64)
 - `changes` — classifies the PR's files. Emits `code` (not documentation-only; gates the e2e and compile legs), `macos` (Issue #5974) and one `win_*` output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`, `win_rest`)
-- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate` (the gate job runs on `pull_request` only); nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
+- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate`: the gate job is skipped there and named `Build Gate (schedule)`; nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
 - `macos-test-compile` — Linux, every code PR: `make test-macos-compile` compiles and links the macOS-shipped test binaries for `darwin/arm64` without running them, so a darwin-only test-build break fails the PR even when the macOS legs are skipped
 - `macos-providers`, `macos-steward` (`features/steward` and `cmd` without `cmd/steward`), `macos-cmd-steward-1`, `macos-cmd-steward-2`, `macos-cmd-steward-3`, `macos-cmd-steward-4` (the four name shards of `cmd/steward`, single-package `go test -v`, `-timeout=6m`), `macos-rest-1`, `macos-rest-2` — native macOS unit tests (`-race`, each `timeout-minutes: 15` with `-timeout` at most that minus 9, Issue #6033), run only when `changes.outputs.macos == 'true'`. `scripts/macos-pr-filter.sh` sets it to `false` only when it ran to completion and no changed file is in the macOS package closure (the `GOOS=darwin` dependency closure of the macOS binaries, their test-only imports except controller-only packages, their directories, `testdata/` trees and embedded files). Any defect in the file list or in `go list` resolves to `true` (fail closed: macOS does not run in the merge queue)
 - `macos-brew-live` (Issue #6464) — `macos-latest`, same `changes.outputs.macos == 'true'` trigger, `timeout-minutes: 15`. Not a unit-test leg: it proves the `package` module started as root runs `brew` as the Homebrew prefix owner (Issue #6459), which the non-root unit legs cannot. It builds the test binary as the runner user (`go test -c -tags brewlive`) and runs only that binary under `sudo` (hosted macOS runners have passwordless `sudo`; Homebrew is at its fixed path, owned by the runner user), restricted to `TestBrewLiveRunsAsPrefixOwner` so no other test runs as root. It installs, lists and removes the `hello` formula and fails if its keg is owned by root
@@ -175,7 +196,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 **Jobs**:
 - `steward-compat-e2e` (job name `steward-compat-e2e (run)`) — builds the support floor's steward from its release tag (`test/compat/steward-support.yaml`) and runs it against the controller built from the checked-out commit (`make test-e2e-compat`, Issue #6314). It does not run in the merge queue (CI trim phase 1b). It lives apart from `fleet-e2e.yml` so a dispatch run creates no `fleet-e2e-tests` check run on the PR head.
-- `steward-compat-e2e-gate` — posts the required `steward-compat-e2e` context: a passing stub in the merge queue, the real result on other events. Its PR-side stub is the `steward-compat-e2e` job in `fleet-e2e-pr-stub.yml` (`pull_request` only, never `merge_group`).
+- `steward-compat-e2e-gate` — posts the required `steward-compat-e2e` context: a passing stub in the merge queue; on other events it reports the real result as `steward-compat-e2e (<event>)`. Its PR-side stub is the `steward-compat-e2e` job in `fleet-e2e-pr-stub.yml` (`pull_request` only, never `merge_group`).
 - **Before merge**: run `gh workflow run steward-compat-e2e.yml --ref <branch>` and check the `steward-compat-e2e` job. See [Steward Compatibility Harness](../../docs/testing/steward-compat.md).
 
 **Runtime**: ~10–20 min

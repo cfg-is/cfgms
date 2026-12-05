@@ -24,7 +24,7 @@ The CFGMS security workflow integrates four complementary security scanning tool
 
 - **Purpose**: Scans filesystem for known vulnerabilities in dependencies and infrastructure
 - **Scope**: Critical/High CVEs, secrets, misconfigurations
-- **Blocking**: Yes — two enforcement points: (1) `trivy-scan` is a required PR/merge-queue context that exits 1 on findings; (2) `security-deployment-gate` in `production-gates.yml` also runs Trivy with `--exit-code 1`
+- **Blocking**: Partly. `trivy-scan` (`security-scan.yml`) and `security-deployment-gate` (`production-gates.yml`) are required contexts that run Trivy with `--exit-code 1`, but since CI trim phase 1b (2026-12-05) the scan runs in the merge queue only when the entry changes a dependency or image input (`scripts/ci-path-filter.sh`, suite `deps`); otherwise both contexts pass without a scan, and on pull requests both are stubs. The daily scheduled run on develop scans the whole tree, including secrets and misconfiguration, and a finding there does not block a merge — it is found after the fact
 - **SARIF Support**: Yes (GitHub Security tab integration; uploaded with `if: always()` so findings land in the Security tab even when the job fails)
 
 ### 2. Nancy - Go Dependency Scanning

@@ -9,6 +9,14 @@ platform/backend/integration matrix before running checks.
 
 - [ ] Required CI checks ran for real at the intended revision/merge context;
   distinguish stubbed contexts, credential-dependent skips and deferred jobs.
+- [ ] The latest scheduled (daily) runs of `integration-tests` (`test-suite.yml`),
+  `steward-compat-e2e` (`steward-compat-e2e.yml`), Postgres + schema-compat
+  (`cross-platform-build.yml`) and Controller Integration (`production-gates.yml`)
+  are green on the release SHA. In the merge queue these are stubbed or path-gated
+  (see the [workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b)),
+  so a passing required context there is not evidence they ran. If the release SHA
+  has no scheduled run yet, dispatch each workflow on it
+  (`gh workflow run <workflow> --ref <release ref>`) and check the `(run)` jobs.
 - [ ] Relevant unit, integration, architecture, frontend, lint and security checks
   passed. Use [the validation map](testing-strategy.md) and current Makefile.
 - [ ] Intended platform artifacts build and their provenance/checksums are verified.

@@ -68,7 +68,7 @@ and `scripts/test-scripts.sh` pins them per event.
 | `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
 | `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
 | `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch |
-| Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the develop commit of 24 hours earlier |
+| Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
 
 **Catch rates behind the decision** (45-day window of queue runs, pulled 2026-12-04 for the
 CI trim plan):
@@ -98,25 +98,28 @@ CI trim plan):
   later.
 - `pkg/cert`'s repository-wide architecture scanner runs in the Postgres suite but is not
   a trigger for it; the same scanner runs in the PR unit legs on every code PR.
-- The filter script and the gate rule come from the PR's own tree, as the macOS and
-  Windows filters do: a PR can weaken its own filter. The same trust applies to every
-  workflow file a PR edits, and every such PR runs both Docker suites and the zizmor
-  audit.
+- The filter script and the gate rule come from the PR's own tree (the merge-group
+  tree), as the macOS and Windows filters do, so a PR is judged by the filter it
+  ships. Today's filter lists itself, the gate scripts and every workflow as
+  always-run, but a PR can drop that rule in the same change and skip the suites.
+  The controls are review of `.github/**` and `scripts/ci-*` changes and the daily
+  runs, which use the develop tree. The same trust applies to every workflow file a
+  PR edits.
 - Nothing notifies anyone of a failed scheduled run yet (same gap as the daily Windows
   run).
 
 **Filter on real queue entries.** `scripts/ci-path-filter.sh` was run over the last 100
 first-parent develop commits (2026-11-29 to 2026-12-05; each squash commit's
 `parent..commit` diff, with the tree checked out at the commit). Suites that would have
-run: `zizmor` 7/100, `deps` 9/100, `nancy` 7/100, `controller_integration` 64/100,
-`postgres` 49/100; 35/100 ran neither Docker suite; no entry hit a fail-closed defect.
+run: `zizmor` 7/100, `deps` 9/100, `nancy` 7/100, `controller_integration` 68/100,
+`postgres` 49/100; 31/100 ran neither Docker suite; no entry hit a fail-closed defect.
 
 **Savings (estimate, not measured).** From the CI trim plan's per-run figures (78.5
 queue entries/wk) and the sample fractions above, net of the new daily runs: Postgres +
 schema-compat ~490 runner-min/wk (1,169 × 0.51 − 7 × 15.3), Controller Integration
-~250 (908 × 0.36 − 7 × 11.4), `steward-compat-e2e` ~290 (323 − 7 × 4.9),
+~210 (908 × 0.32 − 7 × 11.4), `steward-compat-e2e` ~290 (323 − 7 × 4.9),
 `integration-tests` ~215 (236 − 7 × 3.0), `trivy-scan` and `security-deployment-gate`
-~60, `zizmor` ~60 (27 queue + ~35 PR), nancy in the queue and daily costs ~3 more. Net ~1,360
+~60, `zizmor` ~60 (27 queue + ~35 PR), nancy in the queue and daily costs ~3 more. Net ~1,320
 runner-min/wk. Queue wall clock: on the ~51% of entries that skip Postgres, the long
 pole falls from the `Build Gate` chain (Postgres 15.3 min p50) to `fleet-e2e-tests`
 (12.4 min p50), about 3 minutes per such entry.
@@ -303,8 +306,8 @@ one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
 macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
 `scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
 filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
-runs on `pull_request` only), because a failed required check name on the branch head would read as not green to the test
-cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
+is skipped there and named `Build Gate (schedule)`), because a skipped required check name on the develop head would count for
+a develop -> main pull request with the same head SHA, and a failed one would read as not green to the test cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
 `scripts/test-scripts.sh` cover the filter and the wiring.
 
 **Live root-to-owner job (PR side, current state, Issue #6464).** The eight macOS legs run as the non-root runner user, so the
