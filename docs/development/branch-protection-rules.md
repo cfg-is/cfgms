@@ -88,7 +88,7 @@ commit; they are not the whole of what gated the change.
 | Status checks required | ✅ Yes | CI checks must pass |
 | Merge queue | ✅ Enabled | Serialized merge with post-rebase validation (replaces strict mode) |
 
-### Required Status Checks (11 total)
+### Required Status Checks (12 total)
 
 - `unit-tests` - Core functionality validation
 - `integration-tests` - Fast comprehensive + production-critical tests
@@ -101,6 +101,7 @@ commit; they are not the whole of what gated the change.
 - `frontend-checks` - `web/` typecheck, lint and tests
 - `CLA signature check` - Contributor licence agreement
 - `fleet-e2e-tests` - Docker fleet end-to-end suite (merge queue; PR-side stub)
+- `steward-compat-e2e` - Support-floor steward against the current controller (daily and on release refs; stub on PRs and in the queue)
 
 Read the list from the ruleset rather than trusting this page:
 
@@ -127,7 +128,7 @@ Enabled in Story #801. The merge queue replaces the previous `strict_required_st
 **How it works:**
 1. A PR marked for merge enters a serial queue
 2. GitHub creates a temporary merge-queue branch: current develop tip + the PR's changes
-3. All 11 required checks run against that combined (post-rebase) state
+3. All 12 required contexts report against that combined (post-rebase) state; some are stubs or path-gated there (see the table above)
 4. If checks pass, the PR is squash-merged into develop
 5. If checks fail, the PR is ejected from the queue and the author is notified
 
@@ -195,21 +196,24 @@ required context whose workflow never runs blocks the branch permanently.
 The context name is the job's `name:`, not its key — these were measured by
 grepping `name: <context>` across `.github/workflows/`.
 
-**Required on `develop`** (all eleven):
+**Required on `develop`** (all twelve). Since CI trim phase 1b several contexts are
+posted by a gate job that stubs on one event and path-gates on another; see
+[the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b):
 
 | Context name | Real run | Stub |
 |---|---|---|
 | `unit-tests` | `test-suite.yml` | `documentation.yml` |
-| `integration-tests` | `test-suite.yml` | `documentation.yml` |
-| `Build Gate` | `cross-platform-build.yml` | `documentation.yml` |
-| `security-deployment-gate` | `production-gates.yml` | `documentation.yml` |
-| `Controller Integration Tests (Linux)` | `production-gates.yml` | `documentation.yml` |
-| `trivy-scan` | `security-scan.yml` | `documentation.yml` |
+| `integration-tests` | `test-suite.yml` (daily, dispatch, push to main) | `test-suite.yml` gate (PR and queue); `documentation.yml` |
+| `Build Gate` | `cross-platform-build.yml` (Postgres leg path-gated in the queue) | `documentation.yml` |
+| `security-deployment-gate` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` |
+| `Controller Integration Tests (Linux)` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` |
+| `trivy-scan` | `security-scan.yml` (queue, path-gated) | `security-scan.yml` gate (PR); `documentation.yml` |
 | `CodeQL` | `codeql-analysis.yml` | `codeql-stub.yml` |
-| `zizmor` | `zizmor.yml` | none |
+| `zizmor` | `zizmor.yml` (PR, path-gated to `.github/**`) | `zizmor.yml` gate (queue) |
 | `frontend-checks` | `frontend-ci.yml` | none |
 | `CLA signature check` | `cla-check.yml` | none |
 | `fleet-e2e-tests` | `fleet-e2e.yml` (`merge_group` only) | `fleet-e2e-pr-stub.yml` (`pull_request` only) |
+| `steward-compat-e2e` | `steward-compat-e2e.yml` (daily, `release/**`, `v*` tags, dispatch) | `steward-compat-e2e.yml` gate (queue); `fleet-e2e-pr-stub.yml` (PR) |
 
 **Advisory, not required** — these fail on findings but do not block a merge:
 
