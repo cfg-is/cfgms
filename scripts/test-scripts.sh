@@ -1192,7 +1192,14 @@ codeql_merge_group_context_ok() {
             /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
             top == "on" && /^  merge_group:/ { mg = 1; next }
             top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
-            top == "jobs" && /^    name:/ { jname[job] = val($0); next }
+            top == "jobs" && /^    name:/ {
+                jname[job] = val($0)
+                # The conditional name (CI trim phase 1b) posts CodeQL only on
+                # the listed events; count it when merge_group is one of them.
+                if (jname[job] ~ /^\$\{\{ contains\(fromJSON\(\047\[[^]]*"merge_group"[^]]*\]\047\), github\.event_name\) && \047CodeQL\047 \|\| format\(\047CodeQL \(\{0\}\)\047, github\.event_name\) \}\}$/)
+                    jname[job] = "CodeQL"
+                next
+            }
             top == "jobs" && /^    if:/ { jif[job] = val($0); hasif[job] = 1; next }
             END {
                 ok = 0
