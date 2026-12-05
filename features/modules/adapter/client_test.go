@@ -29,6 +29,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	"github.com/cfgis/cfgms/pkg/modules/contract"
 	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // fakeModuleServer is a minimal, hand-written ModuleService implementation
@@ -182,6 +183,17 @@ func TestClient_Set_Success(t *testing.T) {
 // minimal ModuleService contract this test needs.
 var echoModuleBin string
 
+// echoModuleInputs reads the echo_module sources inside a running test, so go
+// test's cache keys on them (TestMain's `go build` subprocess reads are not seen).
+var echoModuleInputs = buildinputs.NewTracker("../../steward/modules/runtime/testdata/echo_module")
+
+// echoModule returns echoModuleBin after recording the helper sources.
+func echoModule(t testing.TB) string {
+	t.Helper()
+	echoModuleInputs.Track(t)
+	return echoModuleBin
+}
+
 func TestMain(m *testing.M) {
 	os.Exit(runMain(m))
 }
@@ -270,7 +282,7 @@ func (c *testConfigState) GetManagedFields() []string    { return nil }
 // runtime can resolve and re-verify the binary against the bundle's InstallRoot.
 func installEchoBundle(t *testing.T) *bundle.Bundle {
 	t.Helper()
-	content, err := os.ReadFile(echoModuleBin)
+	content, err := os.ReadFile(echoModule(t))
 	require.NoError(t, err)
 	platform := goruntime.GOOS + "-" + goruntime.GOARCH
 	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{

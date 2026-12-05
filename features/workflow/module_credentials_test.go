@@ -247,10 +247,10 @@ func TestM365Credential_RefusedWithoutTenantOrStore(t *testing.T) {
 
 // [REQUIRED TEST] Issue #4891
 func TestM365Credential_NonCFGMSPublisherGetsNoToken(t *testing.T) {
-	if integrationEchoModuleBin == "" {
+	if integrationEchoModule(t) == "" {
 		t.Skip("echo_module binary not available")
 	}
-	fx := newCredFixture(t, "m365-entra-user", "vendor-a", integrationEchoModuleBin)
+	fx := newCredFixture(t, "m365-entra-user", "vendor-a", integrationEchoModule(t))
 	fx.storeConnection(t, testCFGMSTenant)
 
 	mod, err := fx.factory.CreateTenantModuleInstance(context.Background(), "m365-entra-user", testCFGMSTenant)
@@ -266,11 +266,11 @@ func TestM365Credential_NonCFGMSPublisherGetsNoToken(t *testing.T) {
 }
 
 func TestM365Credential_CredentialedModuleReceivesMintedToken(t *testing.T) {
-	if integrationEchoModuleBin == "" {
+	if integrationEchoModule(t) == "" {
 		t.Skip("echo_module binary not available")
 	}
 	// The echo module stands in for the process: it records what the handshake carried.
-	fx := newCredFixture(t, "m365-entra-user", "cfgms", integrationEchoModuleBin)
+	fx := newCredFixture(t, "m365-entra-user", "cfgms", integrationEchoModule(t))
 	fx.storeConnection(t, testCFGMSTenant)
 
 	mod, err := fx.factory.CreateTenantModuleInstance(context.Background(), "m365-entra-user", testCFGMSTenant)
@@ -358,11 +358,11 @@ func (s *stopRecorder) CreateTenantModuleInstance(ctx context.Context, name, ten
 
 // [REQUIRED TEST] Issue #4891
 func TestExecuteTaskStep_StopsModuleProcess(t *testing.T) {
-	if integrationEchoModuleBin == "" {
+	if integrationEchoModule(t) == "" {
 		t.Skip("echo_module binary not available")
 	}
 	run := func(t *testing.T, ctx context.Context, wantErr bool) {
-		fx := newCredFixture(t, "echo", "test", integrationEchoModuleBin)
+		fx := newCredFixture(t, "echo", "test", integrationEchoModule(t))
 		rec := &stopRecorder{f: fx.factory}
 		e := NewEngine(rec, logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 		exec := &WorkflowExecution{Variables: map[string]interface{}{}}
@@ -425,10 +425,10 @@ func captureOutput(t *testing.T, fn func()) string {
 
 // [REQUIRED TEST] Issue #4891
 func TestM365Credential_SecretAndTokenNeverLogged(t *testing.T) {
-	if integrationEchoModuleBin == "" {
+	if integrationEchoModule(t) == "" {
 		t.Skip("echo_module binary not available")
 	}
-	fx := newCredFixture(t, "m365-entra-user", "cfgms", integrationEchoModuleBin)
+	fx := newCredFixture(t, "m365-entra-user", "cfgms", integrationEchoModule(t))
 	fx.storeConnection(t, testCFGMSTenant)
 
 	// A token endpoint that fails, echoing nothing secret, for the error paths.
@@ -521,13 +521,13 @@ func TestM365Credential_SignedBuildRequiresCFGMSSignature(t *testing.T) {
 	}
 
 	t.Run("one valid among invalid signatures gets a token", func(t *testing.T) {
-		if integrationEchoModuleBin == "" {
+		if integrationEchoModule(t) == "" {
 			t.Skip("echo_module binary not available")
 		}
 		sign := func(hash string) []bundle.BundleSignature {
 			return []bundle.BundleSignature{signHash(otherPriv, cfgmsPublisher, hash), signHash(priv, cfgmsPublisher, hash)}
 		}
-		fx := newCredFixtureSigned(t, "m365-entra-user", "cfgms", integrationEchoModuleBin, sign, testIdentity(pub))
+		fx := newCredFixtureSigned(t, "m365-entra-user", "cfgms", integrationEchoModule(t), sign, testIdentity(pub))
 		fx.storeConnection(t, testCFGMSTenant)
 
 		mod, err := fx.factory.CreateTenantModuleInstance(context.Background(), "m365-entra-user", testCFGMSTenant)
@@ -538,10 +538,10 @@ func TestM365Credential_SignedBuildRequiresCFGMSSignature(t *testing.T) {
 	})
 
 	t.Run("checked on every issue", func(t *testing.T) {
-		if integrationEchoModuleBin == "" {
+		if integrationEchoModule(t) == "" {
 			t.Skip("echo_module binary not available")
 		}
-		fx := newCredFixtureSigned(t, "m365-entra-user", "cfgms", integrationEchoModuleBin,
+		fx := newCredFixtureSigned(t, "m365-entra-user", "cfgms", integrationEchoModule(t),
 			signOver(priv, cfgmsPublisher), testIdentity(pub))
 		fx.storeConnection(t, testCFGMSTenant)
 		for i := 0; i < 2; i++ {

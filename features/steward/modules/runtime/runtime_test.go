@@ -27,6 +27,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	pkgtrust "github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // echoModuleBin is the path to the compiled echo_module binary. It is set by
@@ -36,6 +37,25 @@ var echoModuleBin string
 // exitModuleBin is the path to the compiled exit_module binary — a module that
 // exits immediately without listening. Set by TestMain before any tests run.
 var exitModuleBin string
+
+// moduleInputs reads the echo_module and exit_module sources inside a running
+// test, so go test's cache keys on them: the binaries are built by a `go build`
+// subprocess in TestMain, whose reads the cache does not see.
+var moduleInputs = buildinputs.NewTracker("./testdata/echo_module", "./testdata/exit_module")
+
+// echoModule returns echoModuleBin after recording the helper sources.
+func echoModule(t testing.TB) string {
+	t.Helper()
+	moduleInputs.Track(t)
+	return echoModuleBin
+}
+
+// exitModule returns exitModuleBin after recording the helper sources.
+func exitModule(t testing.TB) string {
+	t.Helper()
+	moduleInputs.Track(t)
+	return exitModuleBin
+}
 
 // shortBaseDir returns a runtimeDir for the module runtime. On Unix it is a
 // temp dir under /tmp with a predictably short path so socket paths
@@ -151,7 +171,7 @@ func makeUnsignedBundle(t *testing.T, binPath string) *bundle.Bundle {
 //   - Stop() sends Shutdown RPC and the process exits within 10 s
 func TestEchoModuleLifecycle(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)
 	require.NoError(t, err)
@@ -182,7 +202,7 @@ func TestEchoModuleLifecycle(t *testing.T) {
 // handshaked with and trusted whatever other server answered there.
 func TestStartFailsFastWhenModuleExitsBeforeListening(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeUnsignedBundle(t, exitModuleBin)
+	b := makeUnsignedBundle(t, exitModule(t))
 
 	start := time.Now()
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)
@@ -283,7 +303,7 @@ func TestStrictModeRejectsControllerApprovedUnknownPublisher(t *testing.T) {
 // signature verification.
 func TestControllerModePassesUnsignedBundle(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)
 	require.NoError(t, err)
@@ -294,7 +314,7 @@ func TestControllerModePassesUnsignedBundle(t *testing.T) {
 // handle does not error or panic.
 func TestStopIsIdempotent(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)
 	require.NoError(t, err)
@@ -327,7 +347,7 @@ func TestStrictModeAcceptsCFGMSSignedBundle(t *testing.T) {
 	cfgmsPub, cfgmsPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	b, _ := installTestBundle(t, echoModuleBin, installOpts{publisher: "cfgms", key: cfgmsPriv})
+	b, _ := installTestBundle(t, echoModule(t), installOpts{publisher: "cfgms", key: cfgmsPriv})
 
 	rt := testEnforcerRuntimeWithKey(t, cfgmsPub)
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeStrict, nil)
@@ -354,7 +374,7 @@ func installForMode(t *testing.T) (*bundle.Bundle, string, *runtime.ModuleRuntim
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	b, root := installTestBundle(t, echoModuleBin, installOpts{publisher: "cfgms", key: priv})
+	b, root := installTestBundle(t, echoModule(t), installOpts{publisher: "cfgms", key: priv})
 	return b, root, testEnforcerRuntimeWithKey(t, pub)
 }
 
@@ -426,7 +446,7 @@ func TestStartRunsPlatformOnlyInstallOfMultiPlatformBundle(t *testing.T) {
 	if platform == otherPlatform {
 		otherPlatform = "linux-amd64"
 	}
-	content, err := os.ReadFile(echoModuleBin)
+	content, err := os.ReadFile(echoModule(t))
 	require.NoError(t, err)
 	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{
 		Name:          "multi",
@@ -469,7 +489,7 @@ func TestStartRunsPlatformOnlyInstallOfMultiPlatformBundle(t *testing.T) {
 // TestStartRefusesBundleWithoutInstallRoot: a bundle not read from an
 // installation root has nothing to verify.
 func TestStartRefusesBundleWithoutInstallRoot(t *testing.T) {
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 	b.InstallRoot = ""
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
 	h, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)

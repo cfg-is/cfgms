@@ -15,6 +15,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // TestCFGMSPublisherKey_LdflagsRoundTrip verifies that the ldflags injection path
@@ -38,6 +40,9 @@ func TestCFGMSPublisherKey_LdflagsRoundTrip(t *testing.T) {
 	probePath := filepath.Join(tmpDir, probeName)
 
 	ldflags := "-X github.com/cfgis/cfgms/pkg/modules/trust.cfgmsPublisherPublicKey=" + testKeyB64
+
+	// Built in a subprocess; Track makes the test cache key on its sources.
+	require.NoError(t, buildinputs.Track("github.com/cfgis/cfgms/pkg/modules/trust/testdata/probe"))
 
 	// Build the probe binary with the test key baked in via ldflags.
 	buildOut, err := exec.Command("go", "build",
@@ -133,6 +138,9 @@ func TestAdditionalPublisherKeyMaterial_LdflagsRoundTrip(t *testing.T) {
 	probePath := filepath.Join(tmpDir, probeName)
 
 	ldflags := "-X " + additionalPublisherLdflagPath(t) + ".additionalPublisherKeyMaterial=" + publisher + "=" + testKeyB64
+	// No buildinputs.Track here: the probe's source is additionalPublisherProbeSource
+	// (compiled into this test binary) and it imports only packages this test
+	// binary already depends on, so the test cache already keys on all of it.
 	buildOut, err := exec.Command("go", "build",
 		"-overlay", overlayPath,
 		"-ldflags", ldflags,
