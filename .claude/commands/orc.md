@@ -52,9 +52,9 @@ nothing.
 **Tools.** Besides Bash, the main session uses four tools: `Monitor` (the
 watcher; it is armed again each 30 minutes), `Agent` (the cycle subagent
 and `techlead`), `Workflow` (the epic audit) and `Write` (draft bodies for
-`techlead`, and the diagnosis, change, detail and retry note files of a
-failed run, all under `.pipeline-scratch/`; and a flake note in the shared
-notes folder, [Failed runs](#failed-runs)).
+`techlead`, and the diagnosis, change, detail, retry note and flake note
+files of a failed run, all under `.pipeline-scratch/`,
+[Failed runs](#failed-runs)). Never write outside the project.
 
 ## Rules
 
@@ -90,8 +90,9 @@ notes folder, [Failed runs](#failed-runs)).
    before each next run. With a new diagnosis and a new change, you may
    retry more than once; there is no fixed limit. Give a failed run to a
    person only with a stated reason (`po-act.sh escalate`). A
-   `dispatch --epic` with no `--retry` after a FAILED run is refused
-   (`retry_flag_required`) unless the item is at `Ready` or the call has
+   `dispatch --epic` with no `--retry` while the epic's retry history is
+   open (a FAILED run or a retry run since the last person's start) is
+   refused (`retry_flag_required`) unless the item is at `Ready` or the call has
    `--person-start`. Only `/orc start` (the founder's word) uses
    `--person-start`. While the item is at `Blocked`, its slice PRs are not
    reviewed or enqueued.
@@ -130,9 +131,9 @@ notes folder, [Failed runs](#failed-runs)).
     exception: a refused retry *request* (`DISPATCH_REFUSED:epic-<N>:` with
     `<field>_too_short`, `<field>_too_long`, `<field>_too_few_words`,
     `<field>_missing`, `<field>_has_control_characters`, `<field>_file_*`,
-    `note_*`, `flake_takes_no_change` or `flake_takes_no_note`, and
-    `ESCALATE_REFUSED` with `detail_*` or `reason_unknown`) is a request
-    that is not complete. Correct it and send it again in the same cycle.
+    `note_*`, `flake_takes_no_change` or `flake_takes_no_note`;
+    `ESCALATE_REFUSED` with `detail_*` or `reason_unknown`; and
+    `FLAKE_NOTE_REFUSED` with `file_*`) is a request that is not complete. Correct it and send it again in the same cycle.
     This exception is not for `flake_retry_used`, `change_repeated`,
     `escalated`, `no_failed_run`, `other_host_newer` or
     `retry_flag_required`.
@@ -601,9 +602,10 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   item is at `Blocked` and its last owner run ended in `FAILED`. The entry
   has `last_run_id`, `failed_runs` (newest first), `retry_history`,
   `flake_retry_available`, `failure`, `retry_command` (a template with
-  `<...>` parts: never run it as it is) and, after a wait, `waited_for_fix`.
+  `<...>` parts: never run it as it is) and, after a wait, `waited_for_fix`
+  and `waited_for_fix_state`.
   Copy it into the summary under `Failed runs`, one line:
-  `#<number> last_run_id=<id> flake_retry_available=<true|false> retries=<count of retry_history>[ waited_for_fix=<M>]`.
+  `#<number> last_run_id=<id> flake_retry_available=<true|false> retries=<count of retry_history>[ waited_for_fix=<M> waited_for_fix_state=<state>]`.
   The main session handles it ([Failed runs](#failed-runs)). It takes no
   start slot until the main session dispatches it.
 - `action: start` with `kind: draft` → run
@@ -654,7 +656,8 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
     `FAILED`, and the main session recorded with `po-act.sh retry-wait`
     that it waits for fix issue `waiting_for_fix` (`fix_state`). No action:
     when the fix issue is closed, the entry comes back as
-    `failed_needs_diagnosis` with `waited_for_fix`. It takes no start slot.
+    `failed_needs_diagnosis` with `waited_for_fix` and
+    `waited_for_fix_state`. It takes no start slot.
     `fix_state` `UNKNOWN` in two cycles in sequence goes under
     `Needs a person`.
   - `other_host_newer` — the item is at `Blocked` and its last run on this
@@ -718,7 +721,7 @@ stays `Ready`, and the next cycle tries again.
 | `DISPATCH_SKIPPED:epic-<N>:run_locked` | 4 | Another supervisor holds the run. Leave it. |
 | `DISPATCH_REFUSED:epic-<N>:flake_retry_used (…)` | 3 | A `--retry flake`: the one plain retry since the last start by a person was used. Diagnose, change something, then `--retry diagnosed` ([Failed runs](#failed-runs)). |
 | `DISPATCH_REFUSED:epic-<N>:change_repeated (…)` | 3 | A `--retry diagnosed` whose change, or whose retry note, is the one of an earlier retry in the same history. A repeated change is no change. Find a new cause or a new change, or escalate. |
-| `DISPATCH_REFUSED:epic-<N>:retry_flag_required (…)` | 3 | A start with no `--retry` after a FAILED run, with the item not at `Ready`. Do not send it again: handle the failure ([Failed runs](#failed-runs)). Only `/orc start` adds `--person-start`. |
+| `DISPATCH_REFUSED:epic-<N>:retry_flag_required (…)` | 3 | A start with no `--retry` while the retry history is open (`FAILED:<run>`: the last run ended FAILED; `OPEN:<run>`: a FAILED run or a retry run since the last person's start; `UNKNOWN`: the run index could not be read), with the item not at `Ready`. Do not send it again: handle the failure ([Failed runs](#failed-runs)). Only `/orc start` adds `--person-start`. |
 | `DISPATCH_REFUSED:epic-<N>:other_host_newer (…)` | 3 | Another host holds or held the epic lease after this host's FAILED run. Its orc has the newer history. Do not retry here. |
 | `DISPATCH_REFUSED:epic-<N>:escalated (…)` | 3 | The failure was given to a person. Do not retry it; a person's start clears it. |
 | `DISPATCH_REFUSED:epic-<N>:no_failed_run (…)` | 3 | `--retry` on an epic whose last owner run on this host did not end in `FAILED`. Read the preflight again. |
@@ -806,7 +809,7 @@ the new files, commits them and pushes them. Without it the notes stay on
 this host only. The save works from one host only: until it works from
 more, run `/orc` on one host.
 
-The flake notes that the main session writes ([Failed runs](#failed-runs))
+The flake notes of `po-act.sh flake-note` ([Failed runs](#failed-runs))
 are saved the same way, by the next call.
 
 Copy the last line into the summary:
@@ -1093,7 +1096,9 @@ a new run for an epic at `Blocked`.
    with the `item_id` of `rec[0]`; leave `--item-id` out when it is null.
    Add no `--retry`: a founder's start is a person's start. It starts a new
    retry history and clears an escalation and a wait. This is the only
-   command in this file with `--person-start`.
+   command in this file with `--person-start`. An `ask` rule in
+   `.claude/settings.json` makes it ask for approval each time: the founder
+   confirms the start.
 5. Run `./.claude/tooling/scripts/po-act.sh cycle-end`.
 6. Report the output line (table in step 6).
 
@@ -1135,15 +1140,15 @@ at least 3 words; new lines become spaces. Name the files
    `flake_retry_available` is true, write the diagnosis file and run
    `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <item_id> --retry flake --diagnosis-file .pipeline-scratch/orc/retry-<N>-<last_run_id>-diagnosis.md`.
    A pass does not mean that it is fixed. Record the flake:
-   - Write a flake note with the Write tool to the shared notes folder of
-     step 8 (`$CFGMS_MEMORY_DIR`, by default `cfgms-memory` next to the
-     cfgms checkout), file
-     `areas/shared/memory/flake-<N>-<last_run_id>.md`. Start it with the
-     note header of `.claude/agents/owner.md` (`area: shared`,
-     `author: orc`, `date`, `commit: unknown`, `replaces: none`,
-     `expires: none`), then the epic, the run id, what failed and the
-     diagnosis. No secret and no text copied from the run output. The next
-     step 8 (`notes-sync`) saves it.
+   - Write the flake note with the Write tool to
+     `.pipeline-scratch/orc/retry-<N>-<last_run_id>-flake.md`: what failed
+     and the diagnosis, in your words. No secret and no text copied from
+     the run output. Then run
+     `./.claude/tooling/scripts/po-act.sh flake-note --epic <N> --run <last_run_id> --file .pipeline-scratch/orc/retry-<N>-<last_run_id>-flake.md`.
+     It copies the file into the shared notes folder of step 8, as
+     `areas/shared/memory/flake-<N>-<last_run_id>.md`, after the note
+     header of `.claude/agents/owner.md` (`author: orc`). The next step 8
+     (`notes-sync`) saves it. Never write into the notes folder yourself.
    - Put it under `Flakes` in your report to the founder (epic, run id,
      diagnosis, the note path).
    - A flaky test or an infra failure that comes again is a defect: hand a
@@ -1166,8 +1171,17 @@ at least 3 words; new lines become spaces. Name the files
      `./.claude/tooling/scripts/po-act.sh retry-wait --epic <N> --fix <M>`.
      The preflight then holds the item `waiting_for_fix` while #M is open.
      When #M is closed, the entry comes back as `failed_needs_diagnosis`
-     with `waited_for_fix: <M>`. Read the failure again, then retry with the
-     change "fix #<M> merged: <what it fixed>".
+     with `waited_for_fix: <M>` and `waited_for_fix_state`. Read the failure
+     again, then act on the state:
+     - `completed` — #M was closed as completed, and a merged PR closed it.
+       Retry with the change "fix #<M> merged: <what it fixed>".
+     - `completed_no_merged_pr`, `not_planned` or `duplicate` — no merged
+       fix closed #M. Do not name "fix #<M> merged" as the change. Diagnose
+       again (a new fix issue and a new wait, or a retry note), or escalate
+       (`out_of_scope` or `needs_decision`).
+     - `unknown` — the preflight could not read how #M was closed. Do not
+       retry on it in this cycle; the next preflight reads it again. The
+       same state in two cycles in sequence: escalate `unexplained`.
    - **The host or the image is the cause.** An image rebuild or a host
      setting is a person's (`Needs a person`, as in step 6): escalate
      `out_of_scope` with what must change (step 4). After a person fixed
@@ -1211,6 +1225,12 @@ within 30 minutes after a cycle ends reopens that cycle's cost record.
 | `RETRY_WAIT_REFUSED:epic-<N>:escalated (…)` | 3 | The failure is a person's now. No wait. |
 | `RETRY_WAIT_REFUSED:epic-<N>:no_failed_run (…)` or `:run_dir_missing` | 3 | As for `escalate`. |
 | `RETRY_WAIT_REFUSED:epic-<N>:fix_invalid (…)` or `ERROR: retry-wait …` | 2 | Correct the call: `--fix` is the number of the fix issue, not the epic. |
+| `FLAKE_NOTE:epic-<N>:<run_id>:<path>` | 0 | Saved in the notes folder. Put the path under `Flakes`. |
+| `FLAKE_NOTE_REFUSED:epic-<N>:file_outside_scratch (…)`, `:file_unreadable`, `:file_not_a_file`, `:file_too_large`, `:file_not_text`, `:file_empty`, `:file_has_control_characters` | 3 | Correct the file and send it again (rule 14): a plain UTF-8 file of at most 16 KiB below `.pipeline-scratch/orc/`, not a link. |
+| `FLAKE_NOTE_REFUSED:epic-<N>:exists (…)` | 3 | A flake note for that run is saved already. Nothing to do. |
+| `FLAKE_NOTE_REFUSED:epic-<N>:unknown_run (…)` | 3 | The run id is not an owner run of the epic on this host. Copy `last_run_id` from the entry again. |
+| `FLAKE_NOTE_REFUSED:epic-<N>:memory_dir_unusable (…)` | 3 | The notes folder is missing or has a link in it. `Needs a person`, with the line. Put the flake under `Flakes` with "no note". |
+| `FLAKE_NOTE_REFUSED:epic-<N>:invalid_run_id` or `ERROR: flake-note …` | 2 | Correct the call. |
 
 The lines of `dispatch --epic … --retry …` are in the table of step 6.
 
