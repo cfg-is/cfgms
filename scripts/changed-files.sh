@@ -6,10 +6,10 @@
 # (security-precommit and the first block of check-architecture).
 #
 # A change is the union of:
-#   * the staged files:  git diff --cached --name-only --diff-filter=ACM
+#   * the staged files:    git diff --cached --name-only --diff-filter=ACMRT
 #   * the committed range: merge-base(HEAD, origin/<base>)..HEAD, same filter
-# where <base> is CFGMS_BASE_BRANCH (default develop). origin/<base> is tried
-# first, then the local <base> branch (the order scripts/complexity uses).
+# where <base> is CFGMS_BASE_BRANCH (default develop). A rename is listed under
+# its new path; a deleted file is not listed (there is nothing left to scan).
 #
 # Both clone shapes the validator uses are covered: a slice clone has HEAD at
 # the base with the candidate tree staged (the staged half finds it); a PR
@@ -17,17 +17,28 @@
 # machine committing on a feature branch, the staged files are always listed;
 # the branch's own committed files are added when a merge base resolves.
 #
+# The list can be empty (a deletion-only change). Callers must not treat an
+# empty list as "nothing to scan" for history scans: run those on the range
+# whenever --merge-base prints a commit other than HEAD.
+#
 # Usage:
 #   scripts/changed-files.sh               print the changed paths, sorted, one per line
+#   scripts/changed-files.sh -z            the same, NUL-terminated (any file name)
 #   scripts/changed-files.sh --merge-base  print the merge base commit, or nothing
 #                                          when none resolves outside the validator
 #
-# When CFGMS_VALIDATOR=1 and no merge base resolves, the script fails (exit 2)
-# instead of printing a list: an empty list there would read as "nothing
-# changed" and every changed-file gate would pass without scanning anything.
+# The base is refs/remotes/origin/<base>. Outside the validator the local
+# refs/heads/<base> is the fallback. Under CFGMS_VALIDATOR=1 the script fails
+# (exit 2) instead of printing a list when:
+#   * origin/<base> does not exist (no local-branch fallback there),
+#   * the clone is shallow (a merge base in shallow history cannot be trusted),
+#   * no merge base resolves, or
+#   * HEAD is the merge base and nothing is staged (a clone that holds no change).
+# An empty list in those cases would read as "nothing changed" and every
+# changed-file gate would pass without scanning anything.
 #
-# Exit codes: 0 = printed; 2 = invalid CFGMS_BASE_BRANCH, no merge base under
-# the validator, a git error, or a usage error.
+# Exit codes: 0 = printed; 2 = invalid CFGMS_BASE_BRANCH, a refused validator
+# clone (above), a git error, or a usage error.
 
 set -euo pipefail
 
@@ -40,9 +51,13 @@ mode="list"
 case "${1:-}" in
     "") ;;
     --merge-base) mode="merge-base" ;;
-    *) die "unknown argument '${1}' (usage: changed-files.sh [--merge-base])" ;;
+    -z) mode="nul" ;;
+    *) die "unknown argument '${1}' (usage: changed-files.sh [-z | --merge-base])" ;;
 esac
-[[ $# -le 1 ]] || die "too many arguments (usage: changed-files.sh [--merge-base])"
+[[ $# -le 1 ]] || die "too many arguments (usage: changed-files.sh [-z | --merge-base])"
+
+validator=false
+[[ "${CFGMS_VALIDATOR:-}" == "1" ]] && validator=true
 
 # CFGMS_BASE_BRANCH must be a plain branch name. Same rule as scripts/complexity
 # validBaseBranch() and cfgms-tooling scripts/fsm/basebranch.py valid():
@@ -58,21 +73,37 @@ fi
 
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
 
+# core.quotePath=false: print non-ASCII names as they are, not octal-quoted.
+gitq() { git -c core.quotePath=false "$@"; }
+
+head_sha=$(git rev-parse --verify --quiet 'HEAD^{commit}' || true)
+
+refs=("refs/remotes/origin/${base}")
+$validator || refs+=("refs/heads/${base}")
+
 merge_base=""
-if git rev-parse --verify --quiet HEAD^{commit} >/dev/null; then
-    for ref in "origin/${base}" "${base}"; do
-        git rev-parse --verify --quiet "refs/remotes/${ref}^{commit}" >/dev/null 2>&1 ||
-            git rev-parse --verify --quiet "refs/heads/${ref}^{commit}" >/dev/null 2>&1 ||
-            continue
+no_base_reason=""
+if [[ -z "$head_sha" ]]; then
+    no_base_reason="HEAD has no commit"
+elif [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+    no_base_reason="the clone is shallow; a merge base in shallow history cannot be trusted (git fetch --unshallow)"
+else
+    for ref in "${refs[@]}"; do
+        git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null || continue
         if mb=$(git merge-base HEAD "$ref" 2>/dev/null) && [[ -n "$mb" ]]; then
             merge_base="$mb"
             break
         fi
     done
+    [[ -n "$merge_base" ]] || no_base_reason="no merge base between HEAD and ${refs[*]}"
 fi
 
-if [[ -z "$merge_base" && "${CFGMS_VALIDATOR:-}" == "1" ]]; then
-    die "no merge base between HEAD and origin/${base} (or ${base}); under CFGMS_VALIDATOR=1 an empty change list is refused (fetch the base branch with full history)"
+if $validator; then
+    [[ -n "$merge_base" ]] ||
+        die "${no_base_reason}; under CFGMS_VALIDATOR=1 an empty change list is refused (fetch origin/${base} with full history)"
+    if [[ "$merge_base" == "$head_sha" ]] && git diff --cached --quiet; then
+        die "HEAD is the merge base with origin/${base} and nothing is staged: this clone holds no change; under CFGMS_VALIDATOR=1 that is refused"
+    fi
 fi
 
 if [[ "$mode" == "merge-base" ]]; then
@@ -81,14 +112,19 @@ if [[ "$mode" == "merge-base" ]]; then
 fi
 
 if [[ -z "$merge_base" ]]; then
-    echo "changed-files.sh: no merge base with origin/${base}; listing staged files only" >&2
+    echo "changed-files.sh: ${no_base_reason}; listing staged files only" >&2
 fi
 
-staged=$(git diff --cached --name-only --diff-filter=ACM) || die "git diff --cached failed"
-committed=""
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+gitq diff --cached --name-only -z --diff-filter=ACMRT >>"$tmp" || die "git diff --cached failed"
 if [[ -n "$merge_base" ]]; then
-    committed=$(git diff --name-only --diff-filter=ACM "${merge_base}..HEAD") ||
+    gitq diff --name-only -z --diff-filter=ACMRT "${merge_base}..HEAD" >>"$tmp" ||
         die "git diff ${merge_base}..HEAD failed"
 fi
 
-printf '%s\n%s\n' "$staged" "$committed" | grep -v '^$' | LC_ALL=C sort -u || true
+if [[ "$mode" == "nul" ]]; then
+    LC_ALL=C sort -z -u "$tmp"
+else
+    LC_ALL=C sort -z -u "$tmp" | tr '\0' '\n'
+fi

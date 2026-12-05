@@ -470,6 +470,7 @@ test_executable_permissions() {
         "scripts/check-binary-artifacts_test.sh"
         "scripts/changed-files.sh"
         "scripts/changed-files_test.sh"
+        "scripts/security-precommit_test.sh"
         "scripts/go-fetch-retry.sh"
         "scripts/go-fetch-retry_test.sh"
         "scripts/check-docs-boundary.sh"
@@ -2206,16 +2207,82 @@ test_validator_gate_makefile_contract() {
     local sp ca
     sp=$(make --no-print-directory -n security-precommit 2>&1)
     ca=$(make --no-print-directory -n check-architecture 2>&1)
-    if ! grep -qF 'bash scripts/changed-files.sh' <<< "$sp" || ! grep -qF 'bash scripts/changed-files.sh' <<< "$ca"; then
-        log_fail "security-precommit and check-architecture must read the change list from scripts/changed-files.sh"
-        return
-    fi
     if grep -qF 'git diff --cached' <<< "$sp" || grep -qF 'git diff --cached' <<< "$ca"; then
         log_fail "security-precommit or check-architecture still reads git diff --cached directly (staged-only scans miss a committed head)"
         return
     fi
 
+    # security-precommit: a changed-files.sh failure fails the target.
+    if ! grep -qF 'changed=$(bash scripts/changed-files.sh) || {' <<< "$sp" \
+        || ! grep -qF 'merge_base=$(bash scripts/changed-files.sh --merge-base) || {' <<< "$sp" \
+        || ! grep -qE 'refusing to report a secret-scan pass"; exit 1; }' <<< "$sp"; then
+        log_fail "security-precommit does not fail when scripts/changed-files.sh fails"
+        return
+    fi
+    # The staged scan runs unconditionally, the range scan whenever the merge base
+    # is not HEAD; neither may sit under the changed-file list check.
+    if ! grep -qxE '[[:space:]]*gitleaks protect --staged --redact --verbose 2>&1 \|\| leaks=1; \\' <<< "$sp"; then
+        log_fail "security-precommit does not run gitleaks protect --staged as its own step"
+        return
+    fi
+    if ! grep -qF 'if [ -n "$merge_base" ] && [ "$merge_base" != "$head_sha" ]; then' <<< "$sp" \
+        || ! grep -qF 'gitleaks git --log-opts="--diff-merges=first-parent $merge_base..HEAD" --redact --verbose 2>&1 || leaks=1;' <<< "$sp"; then
+        log_fail "security-precommit does not scan merge-base..HEAD with merge commits diffed against their first parent"
+        return
+    fi
+    if grep -B2 -F 'gitleaks protect --staged' <<< "$sp" | grep -qF 'if [ -n "$changed" ]'; then
+        log_fail "security-precommit gates the gitleaks scans on a non-empty change list (a rename- or deletion-only change would skip them)"
+        return
+    fi
+    # truffleHog: skipped plainly in the validator; elsewhere a non-0, non-183
+    # exit fails.
+    if ! grep -qF 'if [ "${CFGMS_VALIDATOR:-}" = "1" ]; then' <<< "$sp" \
+        || ! grep -qF 'truffleHog: NOT RUN in the validator' <<< "$sp" \
+        || ! grep -qF 'truffleHog could not complete (exit $th_rc) - this is not a pass"; \' <<< "$sp"; then
+        log_fail "security-precommit does not skip truffleHog in the validator or treats a failed truffleHog run as a pass"
+        return
+    fi
+
+    # check-architecture: the NUL-separated list, no hidden grep errors.
+    if ! grep -qF 'bash scripts/changed-files.sh -z >"$listfile" || {' <<< "$ca" \
+        || ! grep -qF 'xargs -0 -r grep -l -- "tls\.Config{" <"$gofiles"' <<< "$ca"; then
+        log_fail "check-architecture does not read the NUL-separated change list (scripts/changed-files.sh -z, xargs -0)"
+        return
+    fi
+    if grep -E 'xargs .*grep' <<< "$ca" | grep -qF '2>/dev/null'; then
+        log_fail "check-architecture hides grep errors with 2>/dev/null"
+        return
+    fi
+
     log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
+}
+
+# Fixture suite for security-precommit — runs the real target against throwaway
+# repositories with a fake credential generated at run time: a secret added and
+# removed within the range, one added to a renamed file, one introduced only by
+# a merge commit, a staged one, a clean change, and a changed-files.sh failure.
+# Needs gitleaks: the suite reports a skip without it (exit 3), except under
+# CFGMS_VALIDATOR=1, where it fails.
+test_security_precommit() {
+    log_test "Testing security-precommit fixtures..."
+
+    local test_script="scripts/security-precommit_test.sh"
+    if [[ ! -x "$test_script" ]]; then
+        log_fail "security-precommit_test.sh: Not found or not executable"
+        return
+    fi
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    case $rc in
+        0) log_pass "security-precommit_test.sh: All fixture tests passed" ;;
+        3) log_skip "security-precommit_test.sh: gitleaks not installed - fixtures NOT run" ;;
+        *)
+            log_fail "security-precommit_test.sh: Fixture tests failed (exit $rc)"
+            sed 's/^/    /' "$out_file" >&2
+            ;;
+    esac
+    rm -f "$out_file"
 }
 
 # Fixture suite for scripts/changed-files.sh — the change list behind
@@ -4581,6 +4648,7 @@ DISPATCH_TABLE=(
     "test_check_providers:core"
     "test_check_binary_artifacts:core"
     "test_changed_files:core"
+    "test_security_precommit:core"
     "test_go_fetch_retry:core"
     "test_check_docs_boundary:core"
     "test_check_no_python_in_core:core"

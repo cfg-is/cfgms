@@ -78,7 +78,7 @@ test_staged_at_base() {
     git -C "$c" rm -q old.txt
     git -C "$c" add new.txt base.txt
     run_in "$c" CFGMS_VALIDATOR=1 --
-    expect_list "HEAD at base with staged change lists the staged A/M files, not the deletion" \
+    expect_list "HEAD at base with staged change lists the added and modified files (a deleted file has nothing to scan)" \
         "$(printf 'base.txt\nnew.txt')"
     run_in "$c" CFGMS_VALIDATOR=1 -- --merge-base
     expect_list "HEAD at base: --merge-base prints HEAD" "$(git -C "$c" rev-parse HEAD)"
@@ -170,6 +170,142 @@ test_no_merge_base_validator_fails() {
     expect_list "no merge base on a dev machine: --merge-base prints nothing" ""
 }
 
+# A rename is listed under its new path, staged or committed (a rename filter
+# that drops R would leave a rename-only change with an empty list).
+test_renames() {
+    local c; c=$(new_clone)
+    git -C "$c" mv old.txt renamed-staged.txt
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    expect_list "a staged rename is listed under its new path" "renamed-staged.txt"
+
+    c=$(new_clone)
+    git -C "$c" checkout -q -b feature
+    git -C "$c" mv old.txt renamed-committed.txt
+    git -C "$c" commit -q -m rename
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    expect_list "a committed rename is listed under its new path" "renamed-committed.txt"
+}
+
+# A deletion-only range: nothing to list, but the merge base is still printed,
+# so the history scans of the range still run.
+test_deletion_only_range() {
+    local c mb; c=$(new_clone)
+    mb=$(git -C "$c" rev-parse HEAD)
+    git -C "$c" checkout -q -b feature
+    git -C "$c" rm -q old.txt
+    git -C "$c" commit -q -m delete
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    expect_list "a deletion-only range lists no files and exits 0" ""
+    run_in "$c" CFGMS_VALIDATOR=1 -- --merge-base
+    expect_list "a deletion-only range still prints the merge base for the range scans" "$mb"
+}
+
+# -z lists any file name NUL-terminated; the default mode prints non-ASCII
+# names unquoted.
+test_unusual_names() {
+    local c; c=$(new_clone)
+    git -C "$c" checkout -q -b feature
+    mkdir -p "$c/pkg"
+    echo 1 >"$c/pkg/a b.go"
+    echo 2 >"$c/pkg/caf$(printf '\xc3\xa9').go"
+    echo 3 >"$c/pkg/new"$'\n'"line.go"
+    git -C "$c" add -A pkg
+    git -C "$c" commit -q -m names
+    local got want
+    got=$(cd "$c" && CFGMS_VALIDATOR=1 bash "$SCRIPT" -z | od -An -c | tr -s ' \n' ' ')
+    want=$(printf 'pkg/a b.go\0pkg/caf\xc3\xa9.go\0pkg/new\nline.go\0' | LC_ALL=C sort -z | od -An -c | tr -s ' \n' ' ')
+    if [[ "$got" == "$want" ]]; then
+        _pass "-z lists names with a space, non-ASCII bytes and a newline, NUL-terminated"
+    else
+        _fail "-z output: got [$got] want [$want]"
+    fi
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    if grep -qxF "pkg/caf$(printf '\xc3\xa9').go" <<<"$OUT" && grep -qxF 'pkg/a b.go' <<<"$OUT"; then
+        _pass "the line mode prints non-ASCII names unquoted"
+    else
+        _fail "the line mode quoted or dropped a name: [$OUT]"
+    fi
+}
+
+# Under the validator only origin/<base> counts; a dev machine may fall back
+# to the local branch.
+test_local_branch_fallback() {
+    local c; c=$(new_clone)
+    git -C "$c" checkout -q -b feature
+    echo f >"$c/f.txt"
+    git -C "$c" add f.txt
+    git -C "$c" commit -q -m f
+    git -C "$c" update-ref -d refs/remotes/origin/develop
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    if [[ $RC -eq 2 && -z "$OUT" ]]; then
+        _pass "under CFGMS_VALIDATOR=1 a local develop is not used in place of origin/develop"
+    else
+        _fail "validator local-branch fallback: rc=$RC out=[$OUT]"
+    fi
+    run_in "$c" --
+    expect_list "a dev machine falls back to the local develop branch" "f.txt"
+}
+
+# A shallow clone: the validator refuses it; a dev machine lists staged files.
+test_shallow_clone() {
+    local c origin shallow
+    c=$(new_clone)
+    origin=$(git -C "$c" remote get-url origin)
+    echo more >"$origin/more.txt"
+    git -C "$origin" add more.txt
+    git -C "$origin" commit -q -m more
+    shallow="$(mktemp -d "$SCRATCH/shallow.XXXXXX")"
+    git clone -q --depth 1 "file://$origin" "$shallow"
+    echo s >"$shallow/s.txt"
+    git -C "$shallow" add s.txt
+    run_in "$shallow" CFGMS_VALIDATOR=1 --
+    if [[ $RC -eq 2 && -z "$OUT" && "$ERR" == *shallow* ]]; then
+        _pass "a shallow clone is refused under CFGMS_VALIDATOR=1"
+    else
+        _fail "shallow clone under validator: rc=$RC out=[$OUT] err=[$ERR]"
+    fi
+    run_in "$shallow" --
+    expect_list "a shallow clone on a dev machine lists the staged files" "s.txt"
+}
+
+# HEAD at the merge base with nothing staged holds no change: the validator
+# refuses it instead of passing every gate on an empty list.
+test_empty_validator_clone() {
+    local c; c=$(new_clone)
+    run_in "$c" CFGMS_VALIDATOR=1 --
+    if [[ $RC -eq 2 && -z "$OUT" && "$ERR" == *"holds no change"* ]]; then
+        _pass "HEAD at the merge base with nothing staged is refused under CFGMS_VALIDATOR=1"
+    else
+        _fail "empty validator clone: rc=$RC out=[$OUT] err=[$ERR]"
+    fi
+    run_in "$c" --
+    expect_list "HEAD at the merge base with nothing staged lists nothing on a dev machine" ""
+}
+
+# check-architecture consumes the -z list: a violation in a file whose name has
+# a space or non-ASCII bytes is still found (a newline-split list lost both).
+test_check_architecture_unusual_names() {
+    local c name
+    for name in "features/x/a b.go" "features/x/caf$(printf '\xc3\xa9').go"; do
+        c=$(new_clone)
+        mkdir -p "$c/scripts" "$c/features/x"
+        cp "$REPO_ROOT/Makefile" "$c/Makefile"
+        cp "$SCRIPT" "$c/scripts/changed-files.sh"
+        git -C "$c" checkout -q -b feature
+        printf 'package x\n\nimport "crypto/tls"\n\nvar c = &tls.Config{}\n' >"$c/$name"
+        git -C "$c" add -A
+        git -C "$c" commit -q -m names
+        RC=0
+        OUT=$(CFGMS_VALIDATOR=1 make --no-print-directory -C "$c" check-architecture 2>&1) || RC=$?
+        if [[ $RC -ne 0 && "$OUT" == *"Found direct tls.Config{} creation"* && "$OUT" == *"$name"* ]]; then
+            _pass "check-architecture finds a violation in \"$name\""
+        else
+            _fail "check-architecture missed a violation in \"$name\" (rc=$RC)"
+            echo "$OUT" | head -12 | sed 's/^/    /'
+        fi
+    done
+}
+
 test_invalid_base_branch() {
     local c bad; c=$(new_clone)
     for bad in "-x" "a..b" "HEAD" "x.lock" "x." "a//b" "a b" "/a" '$(id)'; do
@@ -196,6 +332,13 @@ test_committed_head
 test_base_advanced
 test_custom_base_branch
 test_no_merge_base_validator_fails
+test_renames
+test_deletion_only_range
+test_unusual_names
+test_local_branch_fallback
+test_shallow_clone
+test_empty_validator_clone
+test_check_architecture_unusual_names
 test_invalid_base_branch
 test_not_a_repo_and_usage
 

@@ -528,18 +528,26 @@ test-install-cfg: build-cli
 # The test cache is cleared on a dev machine, but not on GitHub Actions or in
 # the validator container (CFGMS_VALIDATOR=1, exported by its entrypoint). The
 # validator keeps a persistent GOCACHE across runs, and Go's test cache selects
-# what reruns: a cached result is reused only when the package, its
-# dependencies, the flags, the environment variables and the files the test
-# read are unchanged.
+# what reruns: a cached result is reused only when the test binary (the package
+# and everything it compiles in), the flags, and the environment variables and
+# files the test process read while its tests ran are unchanged. Files read by
+# a subprocess, such as a `go build ./testdata/...` helper, are NOT seen: a test
+# that builds a helper that way must read the helper's sources from a running
+# test with pkg/testutil/buildinputs, or a change to the helper alone can pass
+# on a cached result.
+#
+# CFGMS_TEST_INTEGRATION=0 matches the CI unit legs (test-suite.yml sets it on
+# every Go group): `make test` is the no-infrastructure unit run, also when the
+# environment says CI.
 test: fix-git-bare
 	@echo "🧪 Running Tests (Smart Mode)"
 	@echo "============================="
 	@if [ "$$GITHUB_ACTIONS" != "true" ] && [ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi
 	@echo "🧪 Testing OSS Build..."
-	@$(MAKE) test-go-group-controller-core
-	@$(MAKE) test-go-group-heavy-providers
-	@$(MAKE) test-go-group-rest
-	@$(MAKE) test-framework-api-sharded
+	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-go-group-controller-core
+	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-go-group-heavy-providers
+	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-go-group-rest
+	@CFGMS_TEST_INTEGRATION=0 $(MAKE) test-framework-api-sharded
 	@echo "✅ OSS build tests complete"
 	@echo ""
 	@$(MAKE) test-scripts
@@ -1408,11 +1416,19 @@ CHANGED_MODULES = $(shell \
 
 # DAILY DEVELOPMENT WORKFLOW TARGETS
 
-# Pre-commit secret scanning (BLOCKING). Scans the change: the staged files plus
-# the commits since the merge base with origin/$(CFGMS_BASE_BRANCH), as listed by
-# scripts/changed-files.sh. On a dev machine with no merge base that is the
-# staged files only; in the validator (CFGMS_VALIDATOR=1) a missing merge base
-# fails the target instead of scanning nothing.
+# Pre-commit secret scanning (BLOCKING). Scans the change: the staged index
+# (gitleaks protect --staged) and every commit since the merge base with
+# origin/$(CFGMS_BASE_BRANCH) (gitleaks over merge-base..HEAD, merge commits
+# diffed against their first parent so content introduced by a merge is seen).
+# Both scans run whatever scripts/changed-files.sh lists: a rename- or
+# deletion-only change has an empty file list but still has history to scan.
+# A changed-files.sh failure fails the target; in the validator
+# (CFGMS_VALIDATOR=1) that includes a missing merge base.
+#
+# truffleHog only reports credentials it verifies against their provider, so
+# it is skipped in the validator, which has no route to those providers;
+# gitleaks is the gate there. Elsewhere any truffleHog exit other than 0 fails
+# the target (183 = verified secrets, anything else = the scan did not run).
 .PHONY: security-precommit
 security-precommit:
 	@echo "🔐 Running Pre-Commit Secret Scan"
@@ -1424,83 +1440,83 @@ security-precommit:
 	head_sha=$$(git rev-parse --verify --quiet HEAD 2>/dev/null || true); \
 	if [ -n "$$changed" ]; then \
 		count=$$(printf '%s\n' "$$changed" | wc -l | tr -d ' '); \
-		echo "📝 Files to scan:"; \
+		echo "📝 Changed files:"; \
 		printf '%s\n' "$$changed" | head -10; \
 		if [ "$$count" -gt 10 ]; then \
 			echo "   ... and $$(( count - 10 )) more files"; \
 		fi; \
-		echo ""; \
-		\
-		if command -v gitleaks >/dev/null 2>&1; then \
-			echo "🔍 Running gitleaks on staged files..."; \
-			leaks=0; \
-			gitleaks protect --staged --redact --verbose 2>&1 || leaks=1; \
-			if [ -n "$$merge_base" ] && [ "$$merge_base" != "$$head_sha" ]; then \
-				echo "🔍 Running gitleaks on commits $$merge_base..HEAD..."; \
-				gitleaks git --log-opts="$$merge_base..HEAD" --redact --verbose 2>&1 || leaks=1; \
-			fi; \
-			if [ "$$leaks" -eq 0 ]; then \
-				echo "✅ gitleaks: No secrets detected in the change"; \
-			else \
-				echo ""; \
-				echo "❌ SECRETS DETECTED IN THE CHANGE"; \
-				echo "================================="; \
-				echo ""; \
-				echo "🚨 COMMIT BLOCKED: Secrets found in staged files or in commits since the merge base"; \
-				echo ""; \
-				echo "🔧 Required Actions:"; \
-				echo "   1. Review the findings above"; \
-				echo "   2. Remove secrets from staged files"; \
-				echo "   3. If secrets are test/example values, add to .gitleaks.toml allowlist"; \
-				echo "   4. Unstage files: git reset HEAD <file>"; \
-				echo "   5. Edit files to remove secrets"; \
-				echo "   6. Re-stage files: git add <file>"; \
-				echo "   7. A secret in a commit since the merge base: remove it from the branch history"; \
-				echo "   8. Retry: make test-commit"; \
-				echo ""; \
-				echo "⚠️  If real secrets were exposed:"; \
-				echo "   - Rotate/revoke the exposed credentials immediately"; \
-				echo "   - Document the incident"; \
-				echo ""; \
-				exit 1; \
-			fi; \
-		else \
-			echo "⚠️  gitleaks not found - secret scanning SKIPPED"; \
-			echo ""; \
-			echo "Install gitleaks:"; \
-			echo "  go install github.com/zricethezav/gitleaks/v8@v8.30.1"; \
-			echo ""; \
-			echo "❌ COMMIT BLOCKED: gitleaks must be installed"; \
-			exit 1; \
-		fi; \
-		\
-		if command -v trufflehog >/dev/null 2>&1; then \
-			echo ""; \
-			echo "🔍 Running truffleHog verification scan..."; \
-			if trufflehog git file://. --since-commit "$${merge_base:-HEAD}" --only-verified --fail --no-update 2>/dev/null; then \
-				echo "✅ truffleHog: No verified secrets detected"; \
-			else \
-				exit_code=$$?; \
-				if [ $$exit_code -eq 183 ]; then \
-					echo ""; \
-					echo "❌ VERIFIED SECRETS DETECTED"; \
-					echo "============================="; \
-					echo ""; \
-					echo "🚨 COMMIT BLOCKED: TruffleHog found VERIFIED (active) secrets"; \
-					echo ""; \
-					echo "⚠️  These are REAL, WORKING credentials that must be rotated:"; \
-					echo "   - Remove secrets from staged files immediately"; \
-					echo "   - Rotate/revoke the credentials in the source system"; \
-					echo "   - Document the exposure"; \
-					echo ""; \
-					exit 1; \
-				else \
-					echo "✅ truffleHog: No verified secrets detected"; \
-				fi; \
-			fi; \
-		fi; \
 	else \
-		echo "ℹ️  No changed files to scan"; \
+		echo "ℹ️  No added, modified or renamed files; the staged index and the commit range are still scanned"; \
+	fi; \
+	echo ""; \
+	if ! command -v gitleaks >/dev/null 2>&1; then \
+		echo "⚠️  gitleaks not found - secret scanning cannot run"; \
+		echo ""; \
+		echo "Install gitleaks:"; \
+		echo "  go install github.com/zricethezav/gitleaks/v8@v8.30.1"; \
+		echo ""; \
+		echo "❌ COMMIT BLOCKED: gitleaks must be installed"; \
+		exit 1; \
+	fi; \
+	leaks=0; \
+	echo "🔍 Running gitleaks on the staged index..."; \
+	gitleaks protect --staged --redact --verbose 2>&1 || leaks=1; \
+	if [ -n "$$merge_base" ] && [ "$$merge_base" != "$$head_sha" ]; then \
+		echo "🔍 Running gitleaks on commits $$merge_base..HEAD (merge commits diffed against their first parent)..."; \
+		gitleaks git --log-opts="--diff-merges=first-parent $$merge_base..HEAD" --redact --verbose 2>&1 || leaks=1; \
+	fi; \
+	if [ "$$leaks" -ne 0 ]; then \
+		echo ""; \
+		echo "❌ SECRETS DETECTED IN THE CHANGE (or gitleaks could not complete)"; \
+		echo "=================================================================="; \
+		echo ""; \
+		echo "🚨 COMMIT BLOCKED: gitleaks reported secrets in the staged index or in commits since the merge base"; \
+		echo ""; \
+		echo "🔧 Required Actions:"; \
+		echo "   1. Review the findings above"; \
+		echo "   2. Remove secrets from staged files"; \
+		echo "   3. If secrets are test/example values, add to .gitleaks.toml allowlist"; \
+		echo "   4. Unstage files: git reset HEAD <file>"; \
+		echo "   5. Edit files to remove secrets"; \
+		echo "   6. Re-stage files: git add <file>"; \
+		echo "   7. A secret in a commit since the merge base: remove it from the branch history"; \
+		echo "   8. Retry: make test-commit"; \
+		echo ""; \
+		echo "⚠️  If real secrets were exposed:"; \
+		echo "   - Rotate/revoke the exposed credentials immediately"; \
+		echo "   - Document the incident"; \
+		echo ""; \
+		exit 1; \
+	fi; \
+	echo "✅ gitleaks: No secrets detected in the change"; \
+	echo ""; \
+	if [ "$${CFGMS_VALIDATOR:-}" = "1" ]; then \
+		echo "⏭️  truffleHog: NOT RUN in the validator (it reports only credentials it can verify online); gitleaks above is the secret gate here"; \
+	elif ! command -v trufflehog >/dev/null 2>&1; then \
+		echo "⏭️  truffleHog: NOT RUN (not installed); gitleaks above is the secret gate"; \
+	else \
+		echo "🔍 Running truffleHog verification scan..."; \
+		th_rc=0; \
+		trufflehog git file://. --since-commit "$${merge_base:-HEAD}" --only-verified --fail --no-update || th_rc=$$?; \
+		case "$$th_rc" in \
+			0) echo "✅ truffleHog: No verified secrets detected" ;; \
+			183) \
+				echo ""; \
+				echo "❌ VERIFIED SECRETS DETECTED"; \
+				echo "============================="; \
+				echo ""; \
+				echo "🚨 COMMIT BLOCKED: TruffleHog found VERIFIED (active) secrets"; \
+				echo ""; \
+				echo "⚠️  These are REAL, WORKING credentials that must be rotated:"; \
+				echo "   - Remove the secrets from the change (staged files or branch history)"; \
+				echo "   - Rotate/revoke the credentials in the source system"; \
+				echo "   - Document the exposure"; \
+				echo ""; \
+				exit 1 ;; \
+			*) \
+				echo "❌ truffleHog could not complete (exit $$th_rc) - this is not a pass"; \
+				exit 1 ;; \
+		esac; \
 	fi
 	@echo ""
 	@echo "✅ PRE-COMMIT SECRET SCAN PASSED"
@@ -1519,8 +1535,11 @@ security-precommit:
 # Annotate the specific declaration; do not add path exclusions to this target.
 #
 # The first block (TLS, storage, logging, notification, cache, password rules)
-# scans the changed Go files listed by scripts/changed-files.sh: the staged
-# files plus the commits since the merge base with origin/$(CFGMS_BASE_BRANCH).
+# scans the changed Go files listed by `scripts/changed-files.sh -z`: the
+# staged files plus the commits since the merge base with
+# origin/$(CFGMS_BASE_BRANCH). The list is NUL-separated end to end, so any
+# file name is checked. A listed file missing from the working tree fails the
+# target in the validator and is named and skipped elsewhere.
 #
 # The four architecture `go test` runs below are skipped when this target runs
 # as a prerequisite of test-commit (CFGMS_IN_TEST_COMMIT=1): test-commit runs
@@ -1534,25 +1553,40 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking TLS/Certificate usage outside pkg/cert..."; \
-	changed=$$(bash scripts/changed-files.sh) || { echo "  ❌ scripts/changed-files.sh failed - refusing to report a pass"; exit 1; }; \
-	files=$$(printf '%s\n' "$$changed" | grep "\.go$$" | grep -v "_test.go$$" | grep -v "^pkg/cert/" || true); \
-	if [ -n "$$files" ]; then \
-		if echo "$$files" | xargs grep -l "tls\.Config{" 2>/dev/null | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/" | grep -v "^features/steward/registration/"; then \
+	listfile=$$(mktemp) && gofiles=$$(mktemp) && featfiles=$$(mktemp) || exit 1; \
+	trap 'rm -f "$$listfile" "$$gofiles" "$$featfiles"' EXIT; \
+	bash scripts/changed-files.sh -z >"$$listfile" || { echo "  ❌ scripts/changed-files.sh failed - refusing to report a pass"; exit 1; }; \
+	{ grep -z '\.go$$' "$$listfile" | grep -zv '_test\.go$$' | grep -zv '^pkg/cert/' >"$$gofiles"; } || [ $$? -eq 1 ] || { echo "  ❌ could not filter the changed-file list"; exit 1; }; \
+	unreadable=$$(xargs -0 -r bash -c 'for f; do [ -r "$$f" ] || printf "     %q\n" "$$f"; done' _ <"$$gofiles"); \
+	if [ -n "$$unreadable" ]; then \
+		if [ "$${CFGMS_VALIDATOR:-}" = "1" ]; then \
+			echo "  ❌ changed Go files listed but not readable in the working tree:"; \
+			echo "$$unreadable"; \
+			exit 1; \
+		fi; \
+		echo "  ℹ️  changed Go files not in the working tree (deleted after the commit or unstaged) are not checked:"; \
+		echo "$$unreadable"; \
+		xargs -0 -r bash -c 'for f; do [ -r "$$f" ] && printf "%s\0" "$$f"; done; true' _ <"$$gofiles" >"$$listfile"; \
+		cp "$$listfile" "$$gofiles"; \
+	fi; \
+	{ grep -z '^features/' "$$gofiles" >"$$featfiles"; } || [ $$? -eq 1 ] || { echo "  ❌ could not filter the changed-file list"; exit 1; }; \
+	if [ -s "$$gofiles" ]; then \
+		if xargs -0 -r grep -l -- "tls\.Config{" <"$$gofiles" | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/" | grep -v "^features/steward/registration/"; then \
 			echo "  ❌ Found direct tls.Config{} creation - should use pkg/cert helpers"; \
 			echo "     Use: cert.CreateServerTLSConfig() or cert.CreateClientTLSConfig()"; \
 			violations=$$((violations + 1)); \
 		fi; \
-		if echo "$$files" | xargs grep -l "tls\.LoadX509KeyPair" 2>/dev/null | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
+		if xargs -0 -r grep -l -- "tls\.LoadX509KeyPair" <"$$gofiles" | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
 			echo "  ❌ Found tls.LoadX509KeyPair() - should use pkg/cert.LoadTLSCertificate()"; \
 			echo "     Or use higher-level cert.CreateServerTLSConfig() / cert.CreateClientTLSConfig()"; \
 			violations=$$((violations + 1)); \
 		fi; \
-		if echo "$$files" | xargs grep -l "x509\.NewCertPool" 2>/dev/null | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
+		if xargs -0 -r grep -l -- "x509\.NewCertPool" <"$$gofiles" | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
 			echo "  ❌ Found x509.NewCertPool() - should use pkg/cert TLS config helpers"; \
 			echo "     Manual cert pool creation duplicates pkg/cert functionality"; \
 			violations=$$((violations + 1)); \
 		fi; \
-		if echo "$$files" | xargs grep -l "x509\.Certificate{" 2>/dev/null | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
+		if xargs -0 -r grep -l -- "x509\.Certificate{" <"$$gofiles" | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/"; then \
 			echo "  ❌ Found direct certificate generation - should use pkg/cert.Manager"; \
 			violations=$$((violations + 1)); \
 		fi; \
@@ -1560,8 +1594,8 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking storage implementations outside pkg/storage..."; \
-	if [ -n "$$files" ]; then \
-		if echo "$$files" | xargs grep -l "sql\.Open\|git\.PlainInit" 2>/dev/null | grep -v "^pkg/storage/" | grep -v "^pkg/testutil/"; then \
+	if [ -s "$$gofiles" ]; then \
+		if xargs -0 -r grep -l -- "sql\.Open\|git\.PlainInit" <"$$gofiles" | grep -v "^pkg/storage/" | grep -v "^pkg/testutil/"; then \
 			echo "  ❌ Found storage implementation - should use pkg/storage interfaces"; \
 			echo "     See CLAUDE.md Central Provider System section"; \
 			violations=$$((violations + 1)); \
@@ -1570,8 +1604,8 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking logging implementations outside pkg/logging..."; \
-	if [ -n "$$files" ]; then \
-		if echo "$$files" | xargs grep -l "logrus\.New\|zap\.New" 2>/dev/null | grep -v "^pkg/logging/"; then \
+	if [ -s "$$gofiles" ]; then \
+		if xargs -0 -r grep -l -- "logrus\.New\|zap\.New" <"$$gofiles" | grep -v "^pkg/logging/"; then \
 			echo "  ❌ Found logger creation - should use pkg/logging interfaces"; \
 			echo "     See CLAUDE.md Central Provider System section"; \
 			violations=$$((violations + 1)); \
@@ -1580,8 +1614,8 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking notification implementations outside pkg/notifications..."; \
-	if [ -n "$$files" ]; then \
-		if echo "$$files" | xargs grep -l "smtp\.SendMail\|gomail\.\|slack\." 2>/dev/null | grep -v "^pkg/notifications/"; then \
+	if [ -s "$$gofiles" ]; then \
+		if xargs -0 -r grep -l -- "smtp\.SendMail\|gomail\.\|slack\." <"$$gofiles" | grep -v "^pkg/notifications/"; then \
 			echo "  ❌ Found notification implementation - should use pkg/notifications"; \
 			echo "     See CLAUDE.md Central Provider System section"; \
 			violations=$$((violations + 1)); \
@@ -1590,39 +1624,36 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking custom cache implementations outside pkg/cache..."; \
-	if [ -n "$$files" ]; then \
-		feature_files=$$(echo "$$files" | grep "^features/" || true); \
-		if [ -n "$$feature_files" ]; then \
-			cache_types=$$(echo "$$feature_files" | xargs grep -n "type.*Cache.*struct" 2>/dev/null | grep -v "//architecture:allow-custom-cache" || true); \
-			if [ -n "$$cache_types" ]; then \
-				echo "  ❌ Found custom Cache type in features/ - should use pkg/cache.Cache"; \
-				echo "$$cache_types" | sed 's/^/     /'; \
-				echo "     pkg/cache provides general-purpose caching with TTL and eviction"; \
-				echo "     If the type is genuinely not a pkg/cache-style in-memory TTL cache,"; \
-				echo "     annotate the declaration line with a written reason:"; \
-				echo "     //architecture:allow-custom-cache -- <reason>"; \
-				violations=$$((violations + 1)); \
-			fi; \
-			tier_types=$$(echo "$$feature_files" | xargs grep -n "type.*L1.*struct\|type.*L2.*struct" 2>/dev/null | grep -v "//architecture:allow-custom-cache" || true); \
-			if [ -n "$$tier_types" ]; then \
-				echo "  ❌ Found custom L1/L2 cache implementation - should use pkg/cache.Cache"; \
-				echo "$$tier_types" | sed 's/^/     /'; \
-				echo "     Multi-tier caching should be implemented in pkg/cache if needed"; \
-				violations=$$((violations + 1)); \
-			fi; \
-			cache_ctors=$$(echo "$$feature_files" | xargs grep -n "func.*NewCache\|func.*NewL[12]Cache" 2>/dev/null | grep -v "//architecture:allow-custom-cache" || true); \
-			if [ -n "$$cache_ctors" ]; then \
-				echo "  ❌ Found custom cache constructor - should use pkg/cache.NewCache()"; \
-				echo "$$cache_ctors" | sed 's/^/     /'; \
-				violations=$$((violations + 1)); \
-			fi; \
+	if [ -s "$$featfiles" ]; then \
+		cache_types=$$(xargs -0 -r grep -Hn -- "type.*Cache.*struct" <"$$featfiles" | grep -v "//architecture:allow-custom-cache" || true); \
+		if [ -n "$$cache_types" ]; then \
+			echo "  ❌ Found custom Cache type in features/ - should use pkg/cache.Cache"; \
+			echo "$$cache_types" | sed 's/^/     /'; \
+			echo "     pkg/cache provides general-purpose caching with TTL and eviction"; \
+			echo "     If the type is genuinely not a pkg/cache-style in-memory TTL cache,"; \
+			echo "     annotate the declaration line with a written reason:"; \
+			echo "     //architecture:allow-custom-cache -- <reason>"; \
+			violations=$$((violations + 1)); \
+		fi; \
+		tier_types=$$(xargs -0 -r grep -Hn -- "type.*L1.*struct\|type.*L2.*struct" <"$$featfiles" | grep -v "//architecture:allow-custom-cache" || true); \
+		if [ -n "$$tier_types" ]; then \
+			echo "  ❌ Found custom L1/L2 cache implementation - should use pkg/cache.Cache"; \
+			echo "$$tier_types" | sed 's/^/     /'; \
+			echo "     Multi-tier caching should be implemented in pkg/cache if needed"; \
+			violations=$$((violations + 1)); \
+		fi; \
+		cache_ctors=$$(xargs -0 -r grep -Hn -- "func.*NewCache\|func.*NewL[12]Cache" <"$$featfiles" | grep -v "//architecture:allow-custom-cache" || true); \
+		if [ -n "$$cache_ctors" ]; then \
+			echo "  ❌ Found custom cache constructor - should use pkg/cache.NewCache()"; \
+			echo "$$cache_ctors" | sed 's/^/     /'; \
+			violations=$$((violations + 1)); \
 		fi; \
 	fi; \
 	\
 	echo ""; \
 	echo "📦 Checking for hardcoded passwords (Story #372)..."; \
-	if [ -n "$$files" ]; then \
-		pw_violations=$$(echo "$$files" | xargs grep -n '"cfgms_test_password"\|"password": "cfgms"\|"password", "cfgms"\|password.*=.*"cfgms_test_password' 2>/dev/null | grep -v "check-architecture" || true); \
+	if [ -s "$$gofiles" ]; then \
+		pw_violations=$$(xargs -0 -r grep -Hn -- '"cfgms_test_password"\|"password": "cfgms"\|"password", "cfgms"\|password.*=.*"cfgms_test_password' <"$$gofiles" | grep -v "check-architecture" || true); \
 		if [ -n "$$pw_violations" ]; then \
 			echo "  ❌ Found hardcoded passwords in changed Go files:"; \
 			echo "     $$pw_violations"; \
@@ -1657,7 +1688,6 @@ check-architecture:
 	@echo ""
 	@echo "📦 Checking storage provider import violations..."
 	@bash ./scripts/check-providers.sh
-	@echo "   Safe to commit - no secrets detected in staged files"
 	@echo ""
 	@if [ "$(CFGMS_IN_TEST_COMMIT)" = "1" ]; then \
 		echo "⏩ Architecture go tests (TestNoRawLeaderPrimitiveOutsidePkgHA, TestNewRootScope_RestrictedCaller,"; \
@@ -2429,7 +2459,7 @@ lint:
 		fi; \
 	fi; \
 	echo "🔍 $$("$$LINTER" --version)"; \
-	$(if $(LINT_GOOS),echo "   GOOS=$(LINT_GOOS) GOARCH=amd64"; GOOS=$(LINT_GOOS) GOARCH=amd64 )"$$LINTER" run
+	$(if $(LINT_GOOS),echo "   GOOS=$(LINT_GOOS) GOARCH=amd64"; GOOS=$(LINT_GOOS) GOARCH=amd64 )"$$LINTER" run --timeout 15m
 
 # Windows-GOOS lint: the same golangci-lint run over the Windows build
 # configuration, as the golangci-lint (windows) CI leg runs it. Any non-zero
