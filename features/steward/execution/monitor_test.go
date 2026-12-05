@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -262,6 +264,136 @@ func TestExecuteConfiguration_PrunesRemovedResourceFromDNA(t *testing.T) {
 		stewardconfig.StewardConfig{Resources: nil})
 	_, present := e.CollectModuleDNAAttributes(context.Background())["res1.owner"]
 	assert.False(t, present, "a resource removed from config must be pruned from module DNA")
+}
+
+func TestExecuteConfiguration_ModuleDNACarriesPostSetFileContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.ToSlash(filepath.Join(dir, "managed.txt"))
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+
+	e := newMonitorExecutor(t)
+	report := e.ExecuteConfiguration(context.Background(), stewardconfig.StewardConfig{
+		Resources: []stewardconfig.ResourceConfig{{
+			Name:   "managed-file",
+			Module: "file",
+			Config: map[string]interface{}{
+				"path":              path,
+				"content":           "new",
+				"allowed_base_path": filepath.ToSlash(dir),
+			},
+		}},
+	})
+	require.Equal(t, 1, report.SuccessfulCount)
+	require.Len(t, report.ResourceResults, 1)
+	require.True(t, report.ResourceResults[0].ChangesApplied, "the apply must have called Set")
+
+	onDisk, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(onDisk))
+
+	attrs := e.CollectModuleDNAAttributes(context.Background())
+	assert.Equal(t, "new", attrs[path+".content"],
+		"module DNA collected after a change must carry the state read after Set")
+}
+
+// setTrackingModule is a real modules.Module that reports before until Set has
+// been called and after (or afterErr) from then on, and counts its calls.
+type setTrackingModule struct {
+	mu       sync.Mutex
+	before   map[string]interface{}
+	after    map[string]interface{}
+	afterErr error
+	getCalls int
+	setCalls int
+}
+
+func (m *setTrackingModule) Get(_ context.Context, _ string) (modules.ConfigState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.getCalls++
+	if m.setCalls == 0 {
+		return execution.NewConfigState(m.before), nil
+	}
+	if m.afterErr != nil {
+		return nil, m.afterErr
+	}
+	return execution.NewConfigState(m.after), nil
+}
+
+func (m *setTrackingModule) Set(_ context.Context, _ string, _ modules.ConfigState) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setCalls++
+	return nil
+}
+
+func (m *setTrackingModule) calls() (gets, sets int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.getCalls, m.setCalls
+}
+
+func TestExecuteConfiguration_ModuleDNACarriesPostSetStateWhenDriftRemains(t *testing.T) {
+	e := newMonitorExecutor(t)
+	mod := &setTrackingModule{
+		before: map[string]interface{}{"state": "absent", "owner": "n1"},
+		after:  map[string]interface{}{"state": "starting", "owner": "n2"},
+	}
+	execution.ExecutorFactory(e).RegisterModule("obs", mod)
+
+	report := e.ExecuteConfiguration(context.Background(),
+		stewardconfig.StewardConfig{Resources: singleResourceCfg("res1", "obs")})
+	require.Equal(t, 1, report.FailedCount, "remaining drift after Set must fail verification")
+	require.Len(t, report.ResourceResults, 1)
+	require.True(t, report.ResourceResults[0].ChangesApplied)
+	require.Contains(t, report.ResourceResults[0].Error, "verification failed")
+
+	attrs := e.CollectModuleDNAAttributes(context.Background())
+	assert.Equal(t, "starting", attrs["res1.state"],
+		"module DNA must carry the post-Set read even when verification found remaining drift")
+	assert.Equal(t, "n2", attrs["res1.owner"])
+	gets, sets := mod.calls()
+	assert.Equal(t, 2, gets, "caching the post-Set state must not add a module call")
+	assert.Equal(t, 1, sets)
+}
+
+func TestExecuteConfiguration_ModuleDNAKeepsPreSetStateWhenVerifyReadFails(t *testing.T) {
+	e := newMonitorExecutor(t)
+	mod := &setTrackingModule{
+		before:   map[string]interface{}{"state": "absent", "owner": "n1"},
+		afterErr: errors.New("read after set failed"),
+	}
+	execution.ExecutorFactory(e).RegisterModule("obs", mod)
+
+	report := e.ExecuteConfiguration(context.Background(),
+		stewardconfig.StewardConfig{Resources: singleResourceCfg("res1", "obs")})
+	require.Equal(t, 1, report.FailedCount)
+	require.Len(t, report.ResourceResults, 1)
+	require.True(t, report.ResourceResults[0].ChangesApplied)
+
+	attrs := e.CollectModuleDNAAttributes(context.Background())
+	assert.Equal(t, "absent", attrs["res1.state"],
+		"with no post-Set read, the pre-Set entry must stay in module DNA")
+	assert.Equal(t, "n1", attrs["res1.owner"])
+}
+
+func TestExecuteConfiguration_ModuleDNAUsesPreSetReadWhenSetNotCalled(t *testing.T) {
+	e := newMonitorExecutor(t)
+	mod := &setTrackingModule{
+		before: map[string]interface{}{"state": "present", "owner": "n1"},
+	}
+	execution.ExecutorFactory(e).RegisterModule("obs", mod)
+
+	report := e.ExecuteConfiguration(context.Background(),
+		stewardconfig.StewardConfig{Resources: singleResourceCfg("res1", "obs")})
+	require.Equal(t, 1, report.SuccessfulCount)
+
+	attrs := e.CollectModuleDNAAttributes(context.Background())
+	assert.Equal(t, "present", attrs["res1.state"])
+	assert.Equal(t, "n1", attrs["res1.owner"])
+	gets, sets := mod.calls()
+	assert.Equal(t, 1, gets, "a resource that needs no Set must be read exactly once")
+	assert.Equal(t, 0, sets)
 }
 
 // ─── helpers ────────────────────────────────────────────────────────────────

@@ -521,10 +521,12 @@ func (s *ModuleDNASnapshot) collectAll() (snaps map[string]map[string]interface{
 // module bundle authority into the shared module-DNA snapshot, keyed by
 // resourceID. Called after each successful convergence / targeted-reconcile Get
 // (executor.ExecuteResource) so a STABLE resource still contributes module DNA
-// between change-events — the steady-state source for #2520 mechanism 1. No
-// extra module call: it reuses the Get the Get→Compare→Set→Verify cycle already
-// performs. The bundleName is stored alongside the state so CollectModuleFragments
-// can resolve authority for steady-state-only resources (#3333).
+// between change-events — the steady-state source for #2520 mechanism 1 — and
+// again with the verification read after a Set, so a changed resource is not
+// published with its pre-Set state. No extra module call: it reuses the reads the
+// Get→Compare→Set→Verify cycle already performs. The bundleName is stored
+// alongside the state so CollectModuleFragments can resolve authority for
+// steady-state-only resources (#3333).
 func (e *Executor) cacheModuleDNAState(resourceID, bundleName string, state modules.ConfigState) {
 	if resourceID == "" || state == nil || e.moduleDNA == nil {
 		return

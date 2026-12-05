@@ -658,26 +658,16 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 	defer verifyCancel()
 	verifyEffectiveDl, _ := verifyCtx.Deadline()
 	verifyEffectiveBudget := verifyEffectiveDl.Sub(verifyCallStart)
-	if err := e.verifyChanges(verifyCtx, module, resourceID, desiredState); err != nil {
+	verifiedState, err := e.verifyChanges(verifyCtx, module, resourceID, desiredState)
+	// Set changed the resource, so the pre-Set entry cached above is stale: DNA
+	// collected right after this apply must carry the post-Set read, also when
+	// drift remains. A failed read leaves the pre-Set entry in place.
+	if verifiedState != nil {
+		e.cacheModuleDNAState(resourceID, bundle, verifiedState)
+	}
+	if err != nil {
 		result.ExecutionTime = time.Since(startTime)
-		if errors.Is(err, context.DeadlineExceeded) {
-			result.Status = StatusTimeout
-			result.Error = fmt.Sprintf("verifyChanges did not finish within %s", verifyEffectiveBudget)
-			e.enqueueTimeoutOutcome(correlationID, verifyEffectiveBudget, result.ExecutionTime)
-			e.logger.Warn("verifyChanges timeout",
-				"resource", resource.Name,
-				"module", resource.Module,
-				"timeout_ms", verifyEffectiveBudget.Milliseconds(),
-				"elapsed_ms", result.ExecutionTime.Milliseconds())
-			return result
-		}
-		result.Error = fmt.Sprintf("verification failed: %v", err)
-		// Outcome: post-Set verification failed.
-		e.enqueueOutcome(correlationID, "error", result.ExecutionTime)
-		if rerr := e.handleResourceError(resource, err); rerr != nil {
-			result.Error = rerr.Error()
-			return result
-		}
+		e.recordVerifyFailure(&result, resource, correlationID, verifyEffectiveBudget, err)
 		return result
 	}
 
@@ -752,13 +742,39 @@ func (e *Executor) getResourceIdentifier(resource config.ResourceConfig) string 
 	return resourceType + ":" + resource.Name
 }
 
-// verifyChanges confirms that the applied configuration matches the desired state.
+// recordVerifyFailure fills result for a failed post-Set verification: a
+// timeout when the verification read exceeded budget, otherwise a failure
+// handled by the resource-failure policy. result.ExecutionTime must be set.
+func (e *Executor) recordVerifyFailure(result *ResourceResult, resource config.ResourceConfig,
+	correlationID string, budget time.Duration, err error) {
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		result.Status = StatusTimeout
+		result.Error = fmt.Sprintf("verifyChanges did not finish within %s", budget)
+		e.enqueueTimeoutOutcome(correlationID, budget, result.ExecutionTime)
+		e.logger.Warn("verifyChanges timeout",
+			"resource", resource.Name,
+			"module", resource.Module,
+			"timeout_ms", budget.Milliseconds(),
+			"elapsed_ms", result.ExecutionTime.Milliseconds())
+		return
+	}
+	result.Error = fmt.Sprintf("verification failed: %v", err)
+	e.enqueueOutcome(correlationID, "error", result.ExecutionTime)
+	if rerr := e.handleResourceError(resource, err); rerr != nil {
+		result.Error = rerr.Error()
+	}
+}
+
+// verifyChanges confirms that the applied configuration matches the desired
+// state. It returns the state its Get read, also when drift remains, so the
+// caller can publish it as module DNA; the state is nil when the Get failed.
 func (e *Executor) verifyChanges(ctx context.Context, module modules.Module,
-	resourceID string, desiredState modules.ConfigState) error {
+	resourceID string, desiredState modules.ConfigState) (modules.ConfigState, error) {
 
 	currentState, err := module.Get(ctx, resourceID)
 	if err != nil {
-		return fmt.Errorf("failed to get state for verification: %w", err)
+		return nil, fmt.Errorf("failed to get state for verification: %w", err)
 	}
 
 	driftDetected, stateDiff := e.comparator.CompareStates(currentState, desiredState)
@@ -772,11 +788,11 @@ func (e *Executor) verifyChanges(ctx context.Context, module modules.Module,
 			"added_fields", stateDiff.GetAddedFieldNames(),
 			"removed_fields", stateDiff.GetRemovedFieldNames(),
 			"detailed_diff", stateDiff.GetDetailedDiff())
-		return fmt.Errorf("verification failed: changes not fully applied, remaining differences: %d changed, %d added, %d removed",
+		return currentState, fmt.Errorf("verification failed: changes not fully applied, remaining differences: %d changed, %d added, %d removed",
 			len(stateDiff.ChangedFields), len(stateDiff.AddedFields), len(stateDiff.RemovedFields))
 	}
 
-	return nil
+	return currentState, nil
 }
 
 // handleResourceError handles errors according to the configured error handling policy.
