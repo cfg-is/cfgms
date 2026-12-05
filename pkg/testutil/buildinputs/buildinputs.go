@@ -71,6 +71,7 @@ func Track(pkgs ...string) error {
 	}
 	args := append([]string{"list", "-deps", "-f", "{{if not .Standard}}{{.Dir}}{{end}}", "--"}, pkgs...)
 	var stderr bytes.Buffer
+	// #nosec G204 -- fixed go binary and fixed flags; the package patterns come from test code, after "--".
 	cmd := exec.Command("go", args...)
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -110,6 +111,7 @@ func readDir(dir string) error {
 		if !e.Type().IsRegular() {
 			continue
 		}
+		// #nosec G304 -- dir is a package directory reported by go list for test code; the read only records it as a test-cache input.
 		if _, err := os.ReadFile(filepath.Join(dir, e.Name())); err != nil {
 			return fmt.Errorf("buildinputs.Track: %w", err)
 		}
