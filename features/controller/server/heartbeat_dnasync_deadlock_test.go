@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
-	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/heartbeat"
 	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -84,14 +83,7 @@ func newDeadlockFixture(t *testing.T, opts deadlockFixtureOpts) *deadlockFixture
 	ctx := context.Background()
 	logger := logging.NewNoopLogger()
 
-	fleetCfg := fleetStorage.DefaultConfig()
-	fleetCfg.DataDir = t.TempDir()
-	fleetCfg.EnableDeduplication = false
-	mgr, err := fleetStorage.NewManager(fleetCfg, logger)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = mgr.Close() })
-
-	svc := service.NewControllerServiceWithStorage(logger, mgr)
+	svc := newDurableControllerService(t, logger)
 
 	if opts.offlineTimeout == 0 {
 		opts.offlineTimeout = time.Minute
@@ -119,9 +111,9 @@ func newDeadlockFixture(t *testing.T, opts deadlockFixtureOpts) *deadlockFixture
 		if opts.beforeSetExpectedHash != nil {
 			opts.beforeSetExpectedHash()
 		}
-		hash, hashErr := fleetStorage.ContentHash(dna)
+		hash, hashErr := expectedDNAHash(dna)
 		if hashErr != nil {
-			t.Errorf("content hash for %s: %v", stewardID, hashErr)
+			t.Errorf("expected DNA hash for %s: %v", stewardID, hashErr)
 			return
 		}
 		hb.SetExpectedDNAHash(stewardID, hash)
