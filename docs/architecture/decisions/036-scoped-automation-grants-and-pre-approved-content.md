@@ -1,12 +1,12 @@
 # ADR-036: Scoped Automation Grants and Pre-Approved Content
 
-**Status:** Accepted; amended 2026-11-10 (Amendment 1) and 2026-11-25 (Amendment 2)
+**Status:** Accepted; amended 2026-11-10 (Amendment 1), 2026-11-25 (Amendment 2) and 2026-12-05 (Amendment 3)
 
 **Date:** 2026-10-23
 
 **Deciders:** Founder, Architecture
 
-**Related:** ADR-021 §8 (automation terminal at `AssuranceMachine`), ADR-021 Amendment 2 and the operator-payload signing cross-reference (#3695), ADR-025 (tenant access boundary), ADR-022 (entity graph / case workflow), Epic #5300 (web admin parity), Epic [#5421](https://github.com/cfg-is/cfgms/issues/5421), Epic [#5980](https://github.com/cfg-is/cfgms/issues/5980) (Amendment 1), Epic [#6521](https://github.com/cfg-is/cfgms/issues/6521) (Amendment 2).
+**Related:** ADR-021 §8 (automation terminal at `AssuranceMachine`), ADR-021 Amendment 2 and the operator-payload signing cross-reference (#3695), ADR-025 (tenant access boundary), ADR-022 (entity graph / case workflow), Epic #5300 (web admin parity), Epic [#5421](https://github.com/cfg-is/cfgms/issues/5421), Epic [#5980](https://github.com/cfg-is/cfgms/issues/5980) (Amendment 1), Epic [#6521](https://github.com/cfg-is/cfgms/issues/6521) (Amendment 2), Epics [#6621](https://github.com/cfg-is/cfgms/issues/6621) and [#6490](https://github.com/cfg-is/cfgms/issues/6490) (Amendment 3).
 
 ---
 
@@ -53,6 +53,8 @@ An **automation grant** is a scoped machine principal, created once by an admin 
 - **Actions:** read operations and running pre-approved scripts and workflows. Nothing else. Every other action — config push, service control, terminal, and every permission with a presence requirement — stays human-only.
 - **Expiry and revocation:** a grant has no forced expiry: it lasts until it is revoked, and its creator may choose an end date ([Amendment 2](#amendment-2-2026-11-25-a-grant-has-no-forced-expiry), 2026-11-25). A grant can be revoked at once. Every run is audited under the grant's identity and the triggering event.
 
+Schedules and triggers: see [Amendment 3](#amendment-3-2026-12-05-schedules-triggers-and-the-access-their-runs-get) (2026-12-05).
+
 ### 4. Workflows published in the browser are signed by the publishing tap
 
 Publishing a workflow version from the web UI requires a presence tap. The WebAuthn assertion is made over the hash of the exact workflow version, using the same ceremony as operator-payload signing (#3695). The assertion **is** the version's signature. The controller stores it with the version and verifies it before any automated run.
@@ -67,7 +69,11 @@ Workflows synced from git follow the same three approval modes as scripts.
 
 §8's "no exception mechanism" is replaced by this ADR. Machine principals have exactly two elevation paths: automation grants (§3) and the rollout credential ([Amendment 1](#amendment-1-2026-11-10-rollout-credential-for-continuous-deployment)). Automation grants never reach a permission that requires presence.
 
-This ADR governs machine principals only. AI agents that act as operators are treated as users with their own accounts, not as machine principals; that model needs its own decision (see the roadmap entry for agent user accounts).
+[Amendment 3](#amendment-3-2026-12-05-schedules-triggers-and-the-access-their-runs-get) (2026-12-05) adds a third path: the set-up grant of a schedule or trigger.
+
+This ADR governs machine principals only. AI agents that act as operators are treated as users with their own accounts, not as machine principals.
+
+Note (2026-12-05): the rule for agent user accounts is ADR-021 [Amendment 10](021-identity-assurance-levels.md#amendment-10-2026-11-11-software-authenticators-for-dedicated-agent-accounts-epic-6075), [Amendment 11](021-identity-assurance-levels.md#amendment-11-2026-11-13-a-software-authenticator-on-a-dedicated-root-scope-agent-account-issue-6225) and [Amendment 12](021-identity-assurance-levels.md#amendment-12-2026-11-13-server-verified-tpm-attestation-for-a-root-agent-accounts-software-authenticator-issue-6227) (Epic #6075).
 
 ## Non-Goals
 
@@ -159,3 +165,56 @@ Which actions a workflow may give an agent. The "Actions" rule of §3 stands as 
 
 - An automation that a person set up keeps running until a person revokes its grant.
 - The credential of a grant with no end date stays usable until the grant is revoked. Revocation, the check on each run and the audit record of every run bound it; see [residual risk (h)](../../security/automation-grants.md#h-a-grant-has-no-maximum-age).
+
+---
+
+## Amendment 3 (2026-12-05): Schedules, triggers and the access their runs get
+
+**Status:** Accepted · **Deciders:** Founder · **Amends:** §3 and §5 · Built by epics #6621 and #6490
+
+### Context
+
+§3 lets only an automation grant act with no person present, and only for reads and pre-approved content. Schedules and triggers already start workflows and scripts with no person present. Today such a run has no principal: nothing records on whose authority it acts, and nothing checks that authority when it fires. A scheduled script also cannot call the API, because the steward must not hold standing API access (founder decision 2026-12-01).
+
+### Decision
+
+1. **A schedule or trigger runs on its owner's authority.** The person who creates it is its owner. Creating it, or changing its scope or its grant, needs a presence tap and `workflow:execute` in every tenant it names. Its scope is always inside the owner's subtree and is never taken from workflow inputs, trigger payloads or a script.
+
+2. **The set-up grant.** When the owner sets it up, the owner chooses the permissions its runs get: the set-up grant. Its runs, both the workflow steps and the API calls of the scripts it starts, act with exactly those permissions in the run's tenant, and with nothing more.
+   - The set-up grant may hold any permission that the owner holds in that tenant and that needs no presence tap.
+   - It never holds config push, service control, terminal (remote shell), or the creation of a key or a grant (API keys, automation grants, set-up grants), whatever the owner holds.
+   - A schedule or trigger with no set-up grant gives its runs no API access.
+   - The set-up grant, who set it and when are stored with the schedule or trigger and audited.
+
+3. **One check when it fires.** Each time a schedule or trigger fires, one authorization point checks, before the run starts, that the owner is still active, that the owner still holds each granted permission in the target tenant, and that the schedule or trigger is not revoked. A failed check stops that run, records why, and fails closed. There is one such point; later rules extend it and do not add a second one.
+
+4. **Pinned content.** A schedule or trigger runs a pinned, published version, never "latest" (§4). The content rules of §1 and §2 apply unchanged.
+
+5. **Script runs reach the API through the relay, with no key.** A script run started by a schedule or trigger gets no API key. It calls the API through the steward's relay, and the controller serves each call with the set-up grant's permissions for that one run. That access ends when the run reports done, when the script's timeout passes, when the send to the steward fails, and when the check of point 3 would fail. A script run that a person starts gets the same bounds: no presence permission, none of the never list of point 2, only the run's tenant, and the same end of access.
+
+6. **One run, one tenant, also across clients.** A run is locked to exactly one tenant (§3). When an MSP runs one workflow across all or chosen client tenants, the controller makes one run per client tenant. Each run is locked to its tenant, has its own outcome and audit record, and one failure does not hide the others. No run includes a tenant outside the MSP.
+
+7. **Shared workflows and manual runs.** An MSP may make a published workflow available to its client tenants. A user in a client tenant who holds `workflow:execute` may run it in their own tenant, at its pinned version, and cannot edit it; editing stays with the tenant that owns it. A person's manual run targets one tenant inside the person's subtree, chosen explicitly, and runs with the person's own permissions. A root caller still needs an ADR-025 crossing.
+
+8. **Automation grants are unchanged.** A schedule or trigger may run under a named automation grant instead of a set-up grant. The run then keeps the §3 actions of that grant: reads and pre-approved content.
+
+### Threat-model bounds
+
+- An admin account may be phished for a short time. Setting up a schedule or trigger needs a presence tap, so a stolen session without the passkey cannot create one.
+- A phished admin who can tap can set up a schedule with the admin's untapped permissions. It is bounded by the never list, audited, revocable at once, and stopped by the point-3 check when the owner loses a permission or is disabled. This risk is accepted.
+- No device holds standing API access. Access exists for one run only.
+- A permission that needs presence is never given to a run (§5).
+
+### Unchanged
+
+- §1 and §2: what content may run with no person present.
+- §3 for automation grants: reach, the per-run tenant lock and their actions.
+- §4: tap-signed publication, verified before every automated run.
+- Amendments 1 and 2.
+
+### Consequences
+
+- A scheduled or triggered workflow can do what its owner chose at set-up, within the bounds above, across the owner's clients one run per client.
+- A scheduled script can call the API for the length of one run, with no key on the device.
+- Every schedule and trigger has an owner and a recorded grant, and every fire is checked and audited.
+- Each new run of a schedule depends on its owner's account staying active. When an owner leaves, the owner's schedules stop until someone else takes them over.
