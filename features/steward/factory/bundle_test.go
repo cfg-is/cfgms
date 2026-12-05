@@ -33,6 +33,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	pkgtrust "github.com/cfgis/cfgms/pkg/modules/trust"
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // --- shared test fixtures: a real, compiled echo_module binary ---
@@ -45,6 +46,17 @@ import (
 // this story — building its existing testdata, not modifying it, is not an
 // edit. Built once in TestMain.
 var echoModuleBin string
+
+// echoModuleInputs reads the echo_module sources inside a running test, so go
+// test's cache keys on them (TestMain's `go build` subprocess reads are not seen).
+var echoModuleInputs = buildinputs.NewTracker("../modules/runtime/testdata/echo_module")
+
+// echoModule returns echoModuleBin after recording the helper sources.
+func echoModule(t testing.TB) string {
+	t.Helper()
+	echoModuleInputs.Track(t)
+	return echoModuleBin
+}
 
 func TestMain(m *testing.M) {
 	os.Exit(runBundleTestMain(m))
@@ -100,7 +112,7 @@ func installEchoBundle(t *testing.T, installRoot, name, publisher string, privKe
 	moduleRoot := filepath.Join(installRoot, name)
 	require.NoError(t, os.MkdirAll(moduleRoot, 0o755))
 
-	binBytes, err := os.ReadFile(echoModuleBin)
+	binBytes, err := os.ReadFile(echoModule(t))
 	require.NoError(t, err)
 
 	binName := "module"

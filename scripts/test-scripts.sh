@@ -468,6 +468,9 @@ test_executable_permissions() {
         "scripts/tier1-bootstrap_test.sh"
         "scripts/check-binary-artifacts.sh"
         "scripts/check-binary-artifacts_test.sh"
+        "scripts/changed-files.sh"
+        "scripts/changed-files_test.sh"
+        "scripts/security-precommit_test.sh"
         "scripts/go-fetch-retry.sh"
         "scripts/go-fetch-retry_test.sh"
         "scripts/check-docs-boundary.sh"
@@ -2108,13 +2111,13 @@ test_api_shard_chunks_respect_pattern_cap() {
     log_pass "test-framework-api-sharded: every -test.run chunk is within ${cap} bytes and covers each test exactly once"
 }
 
-# test-fast must not run features/controller/api in its bulk `go test` call: the
-# package needs ~540s under -race alone and trips the 10m hang detector under
-# load. It must go through test-framework-api-sharded, as `make test` does.
-# `make -n` prints the recipe without running tests; the sharded sub-make is
-# expanded inline, so its presence is asserted via the shard recipe text.
-test_test_fast_shards_api_package() {
-    log_test "Testing test-fast excludes features/controller/api from the bulk run and shards it..."
+# test-fast runs only the build-tagged vet. Its unit-test run was a subset of
+# `make test` (a test-commit prerequisite, which runs before test-fast in
+# test-agent-complete) and is gone; the `go vet -tags cfgms_test_endpoints`
+# line is the one thing no other target does and must stay. `make -n` prints
+# the recipe without running anything.
+test_test_fast_runs_only_tagged_vet() {
+    log_test "Testing test-fast runs the cfgms_test_endpoints vet and no go test..."
 
     local recipe rc
     recipe=$(make --no-print-directory -n test-fast 2>&1)
@@ -2125,19 +2128,257 @@ test_test_fast_shards_api_package() {
         return
     fi
 
-    if ! echo "$recipe" | grep -qF "grep -v '/features/controller/api\$'"; then
-        log_fail "test-fast bulk run does not exclude '/features/controller/api\$' via grep -v"
+    if ! echo "$recipe" | grep -qF 'go vet -tags cfgms_test_endpoints ./features/controller/api/...'; then
+        log_fail "test-fast no longer vets the cfgms_test_endpoints build-tagged sources"
         return
     fi
-    if ! echo "$recipe" | grep -qE 'CFGMS_TEST_SHORT=1 (make|\$\(MAKE\)) .*test-framework-api-sharded'; then
-        log_fail "test-fast does not invoke test-framework-api-sharded with CFGMS_TEST_SHORT=1"
+    if echo "$recipe" | grep -qE '(^|[^a-z])go test |test-framework-api-sharded'; then
+        log_fail "test-fast runs go test again (make test already runs those packages)"
         return
     fi
-    if echo "$recipe" | grep -E 'go test .*\./features/\.\.\.' >/dev/null; then
-        log_fail "test-fast still passes ./features/... to go test unsharded"
+    log_pass "test-fast runs only the build-tagged vet"
+}
+
+# The Makefile half of the validator gate (CI trim Phase 2):
+#   * test-agent-complete runs lint-windows, test-macos-compile, test-install-sh
+#     and test-e2e-nodocker, the no-Docker checks that only CI ran before;
+#   * the architecture `go test` runs are skipped inside test-commit (make test
+#     already ran them) and run in a standalone `make check-architecture`;
+#   * `make test` keeps the test cache under CFGMS_VALIDATOR=1;
+#   * security-scan no longer depends on security-staticcheck (golangci-lint
+#     runs staticcheck under make lint);
+#   * security-precommit and check-architecture read scripts/changed-files.sh.
+# All of it is read from `make -n` output or make's database, so nothing runs.
+test_validator_gate_makefile_contract() {
+    log_test "Testing the validator gate's Makefile contract..."
+
+    local prereqs t
+    prereqs=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -m1 -E '^test-agent-complete:' || true)
+    for t in test-commit test-fast test-production-critical build-cross-validate test-frontend \
+        lint-windows test-macos-compile test-install-sh test-e2e-nodocker; do
+        if ! grep -qE "[: ]${t}( |$)" <<< "$prereqs"; then
+            log_fail "test-agent-complete does not depend on ${t} (prerequisites: ${prereqs})"
+            return
+        fi
+    done
+
+    local lw ln
+    lw=$(make --no-print-directory -n lint-windows 2>&1)
+    ln=$(make --no-print-directory -n lint 2>&1)
+    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run --timeout 15m' <<< "$lw"; then
+        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64 and --timeout 15m"
         return
     fi
-    log_pass "test-fast shards features/controller/api and excludes it from the bulk run"
+    if grep -qF 'GOOS=' <<< "$ln"; then
+        log_fail "plain make lint sets GOOS; it must lint the host platform"
+        return
+    fi
+    if ! grep -qE '^[[:space:]]*"\$LINTER" run --timeout 15m$' <<< "$ln"; then
+        log_fail "make lint does not pass --timeout 15m to golangci-lint (the CI lint step does)"
+        return
+    fi
+
+    # make test runs its four Go groups with CFGMS_TEST_INTEGRATION=0, as the
+    # CI unit legs do.
+    local grp
+    for grp in test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded; do
+        if ! sed -n '/^test: fix-git-bare$/,/^$/p' Makefile | grep -qxF "	@CFGMS_TEST_INTEGRATION=0 \$(MAKE) ${grp}"; then
+            log_fail "make test does not run ${grp} with CFGMS_TEST_INTEGRATION=0"
+            return
+        fi
+    done
+
+    local e2e
+    e2e=$(make --no-print-directory -n test-e2e-nodocker 2>&1)
+    if ! grep -qF 'CI=true GITHUB_ACTIONS=true go test -v -race -timeout=20m ./test/e2e/... -run TestE2EScenarios' <<< "$e2e"; then
+        log_fail "test-e2e-nodocker does not run the full TestE2EScenarios suite with CI=true GITHUB_ACTIONS=true"
+        return
+    fi
+
+    local standalone in_commit
+    standalone=$(CFGMS_IN_TEST_COMMIT=1 make --no-print-directory -n check-architecture 2>&1)
+    if ! grep -qF 'if [ "" = "1" ]; then' <<< "$standalone" \
+        || ! grep -qF 'go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA' <<< "$standalone"; then
+        log_fail "standalone check-architecture does not run its architecture go tests (an inherited CFGMS_IN_TEST_COMMIT must not skip them)"
+        return
+    fi
+    in_commit=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -E '^test-commit: CFGMS_IN_TEST_COMMIT := 1$' || true)
+    if [[ -z "$in_commit" ]]; then
+        log_fail "test-commit does not set CFGMS_IN_TEST_COMMIT := 1 for its prerequisites"
+        return
+    fi
+
+    # Makefile source text: the recipe's $$ is make's escape for a shell $.
+    if ! grep -qF '[ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi' Makefile; then
+        log_fail "make test clears the test cache under CFGMS_VALIDATOR=1"
+        return
+    fi
+
+    if grep -E '^security-scan:' Makefile | grep -qF 'security-staticcheck'; then
+        log_fail "security-scan still depends on security-staticcheck"
+        return
+    fi
+
+    local sp ca
+    sp=$(make --no-print-directory -n security-precommit 2>&1)
+    ca=$(make --no-print-directory -n check-architecture 2>&1)
+    if grep -qF 'git diff --cached' <<< "$sp" || grep -qF 'git diff --cached' <<< "$ca"; then
+        log_fail "security-precommit or check-architecture still reads git diff --cached directly (staged-only scans miss a committed head)"
+        return
+    fi
+
+    # security-precommit: a changed-files.sh failure fails the target.
+    if ! grep -qF 'changed=$(bash scripts/changed-files.sh) || {' <<< "$sp" \
+        || ! grep -qF 'merge_base=$(bash scripts/changed-files.sh --merge-base) || {' <<< "$sp" \
+        || ! grep -qE 'refusing to report a secret-scan pass"; exit 1; }' <<< "$sp"; then
+        log_fail "security-precommit does not fail when scripts/changed-files.sh fails"
+        return
+    fi
+    # The staged scan runs unconditionally, the range scan whenever the merge base
+    # is not HEAD; neither may sit under the changed-file list check.
+    if ! grep -qxE '[[:space:]]*gitleaks protect --staged --redact --verbose 2>&1 \|\| leaks=1; \\' <<< "$sp"; then
+        log_fail "security-precommit does not run gitleaks protect --staged as its own step"
+        return
+    fi
+    if ! grep -qF 'if [ -n "$merge_base" ] && [ "$merge_base" != "$head_sha" ]; then' <<< "$sp" \
+        || ! grep -qF 'gitleaks git --log-opts="--diff-merges=first-parent $merge_base..HEAD" --redact --verbose 2>&1 || leaks=1;' <<< "$sp"; then
+        log_fail "security-precommit does not scan merge-base..HEAD with merge commits diffed against their first parent"
+        return
+    fi
+    if grep -B2 -F 'gitleaks protect --staged' <<< "$sp" | grep -qF 'if [ -n "$changed" ]'; then
+        log_fail "security-precommit gates the gitleaks scans on a non-empty change list (a rename- or deletion-only change would skip them)"
+        return
+    fi
+    # truffleHog: skipped plainly in the validator; elsewhere a non-0, non-183
+    # exit fails.
+    if ! grep -qF 'if [ "${CFGMS_VALIDATOR:-}" = "1" ]; then' <<< "$sp" \
+        || ! grep -qF 'truffleHog: NOT RUN in the validator' <<< "$sp" \
+        || ! grep -qF 'truffleHog could not complete (exit $th_rc) - this is not a pass"; \' <<< "$sp"; then
+        log_fail "security-precommit does not skip truffleHog in the validator or treats a failed truffleHog run as a pass"
+        return
+    fi
+
+    # check-architecture: the NUL-separated list, no hidden grep errors.
+    if ! grep -qF 'bash scripts/changed-files.sh -z >"$listfile" || {' <<< "$ca" \
+        || ! grep -qF 'xargs -0 -r grep -l -- "tls\.Config{" <"$gofiles"' <<< "$ca"; then
+        log_fail "check-architecture does not read the NUL-separated change list (scripts/changed-files.sh -z, xargs -0)"
+        return
+    fi
+    if grep -E 'xargs .*grep' <<< "$ca" | grep -qF '2>/dev/null'; then
+        log_fail "check-architecture hides grep errors with 2>/dev/null"
+        return
+    fi
+    # Every check reads the NUL list: each rule's grep runs through xargs -0 on
+    # the list file, and no xargs call reads a newline-split list.
+    local pat
+    for pat in 'tls\.Config{' 'tls\.LoadX509KeyPair' 'x509\.NewCertPool' 'x509\.Certificate{' \
+        'sql\.Open' 'logrus\.New' 'smtp\.SendMail' 'type.*Cache.*struct' 'type.*L1.*struct' \
+        'func.*NewCache' 'cfgms_test_password'; do
+        if ! grep -F -- "$pat" <<< "$ca" | grep -qE 'xargs -0 -r grep -(l|Hn) -- .*<"\$(gofiles|featfiles)"'; then
+            log_fail "check-architecture rule '${pat}' does not read the NUL-separated list through xargs -0"
+            return
+        fi
+    done
+    if grep -E '(^|[^0-9a-z-])xargs ' <<< "$ca" | grep -vE 'xargs -0 ' | grep -q .; then
+        log_fail "check-architecture has an xargs call without -0"
+        return
+    fi
+
+    log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
+}
+
+# Every *_test.go that runs `go build` through exec.Command must reference
+# pkg/testutil/buildinputs, or say why it does not need to with a
+# `//buildinputs:not-needed -- <reason>` comment. go test's result cache does
+# not see files a subprocess reads, so a helper built that way can change
+# without rerunning the test. Tracked files are listed by git; the check is
+# per file. CFGMS_BUILDINPUTS_GUARD_ROOT points it at another tree (its tests).
+test_go_build_in_tests_tracks_inputs() {
+    log_test "Testing every go-build-running test file tracks its build inputs..."
+
+    local guard_root="${CFGMS_BUILDINPUTS_GUARD_ROOT:-.}"
+    local files f offenders=()
+    files=$(git -C "$guard_root" ls-files -z -- '*_test.go' | xargs -0 -r grep -lE 'exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"' -- 2>/dev/null || true)
+    files=$(cd "$guard_root" && printf '%s\n' "$files" | while IFS= read -r f; do
+        [[ -n "$f" ]] && grep -qF '"build"' -- "$f" && printf '%s\n' "$f"
+    done)
+    if [[ -z "$files" ]]; then
+        log_fail "no test file runs go build through exec.Command - the guard's search is broken"
+        return
+    fi
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if ! grep -qE 'buildinputs\.(Track|NewTracker)\(|//buildinputs:not-needed -- [^ ]' -- "$guard_root/$f"; then
+            offenders+=("$f")
+        fi
+    done <<< "$files"
+    if [[ ${#offenders[@]} -gt 0 ]]; then
+        log_fail "test files run go build without buildinputs tracking or a //buildinputs:not-needed -- <reason> comment: ${offenders[*]}"
+        return
+    fi
+    log_pass "every test file that runs go build ($(wc -l <<< "$files" | tr -d ' ') files) tracks its build inputs or says why not"
+}
+
+# Fixture suite for security-precommit — runs the real target against throwaway
+# repositories with a fake credential generated at run time: a secret added and
+# removed within the range, one added to a renamed file, one introduced only by
+# a merge commit, a staged one, a clean change, and a changed-files.sh failure.
+# Needs gitleaks: the suite reports a skip without it (exit 3), except under
+# CFGMS_VALIDATOR=1, where it fails.
+test_security_precommit() {
+    log_test "Testing security-precommit fixtures..."
+
+    local test_script="scripts/security-precommit_test.sh"
+    if [[ ! -x "$test_script" ]]; then
+        log_fail "security-precommit_test.sh: Not found or not executable"
+        return
+    fi
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    case $rc in
+        0) log_pass "security-precommit_test.sh: All fixture tests passed" ;;
+        3) log_skip "security-precommit_test.sh: gitleaks not installed - fixtures NOT run" ;;
+        *)
+            log_fail "security-precommit_test.sh: Fixture tests failed (exit $rc)"
+            sed 's/^/    /' "$out_file" >&2
+            ;;
+    esac
+    rm -f "$out_file"
+}
+
+# Fixture suite for scripts/changed-files.sh — the change list behind
+# security-precommit and check-architecture's first block. Delegates to
+# scripts/changed-files_test.sh, which builds throwaway origin/clone pairs in
+# both validator clone shapes (HEAD at the base with the change staged; the
+# change committed on HEAD) and asserts the fail-closed paths.
+test_changed_files() {
+    log_test "Testing changed-files.sh..."
+
+    local script="scripts/changed-files.sh"
+    local test_script="scripts/changed-files_test.sh"
+    local f
+    for f in "$script" "$test_script"; do
+        if [[ ! -f "$f" ]]; then
+            log_fail "$(basename "$f"): Not found"
+            return
+        fi
+        if [[ ! -x "$f" ]]; then
+            log_fail "$(basename "$f"): Not executable (chmod +x needed)"
+            return
+        fi
+    done
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_pass "changed-files_test.sh: All fixture tests passed"
+    else
+        log_fail "changed-files_test.sh: Fixture tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
 }
 
 # Regression guard for the Makefile's test-go-group-controller-core /
@@ -4468,6 +4709,9 @@ DISPATCH_TABLE=(
     "test_executable_permissions:core"
     "test_check_providers:core"
     "test_check_binary_artifacts:core"
+    "test_changed_files:core"
+    "test_security_precommit:core"
+    "test_go_build_in_tests_tracks_inputs:core"
     "test_go_fetch_retry:core"
     "test_check_docs_boundary:core"
     "test_check_no_python_in_core:core"
@@ -4498,7 +4742,8 @@ DISPATCH_TABLE=(
     "test_api_shard_partition_covers_all_tests:core"
     "test_api_shard_chunks_respect_pattern_cap:core"
     "test_go_group_split_partition_covers_all_packages:core"
-    "test_test_fast_shards_api_package:core"
+    "test_test_fast_runs_only_tagged_vet:core"
+    "test_validator_gate_makefile_contract:core"
     "test_go_group_rest_propagates_early_failure:core"
     "test_all_modules_covers_module_yaml_tree:core"
     "test_api_shard_aggregation_fails_closed:core"

@@ -133,9 +133,9 @@ make test-complete  # MUST be 100% green (10-20 min)
 ```
 
 **This runs ALL CI required check tests:**
-- ✅ Unit tests (test, test-fast, test-production-critical)
+- ✅ Unit tests (test, test-production-critical) and the build-tagged vet (test-fast)
 - ✅ Linting and license headers
-- ✅ Security scanning (all 4 tools)
+- ✅ Security scanning (Trivy, Nancy, gosec; staticcheck runs inside golangci-lint)
 - ✅ Architecture compliance
 - ✅ Cross-platform compilation (Linux, macOS, Windows)
 - ✅ Docker integration tests (storage, controller)
