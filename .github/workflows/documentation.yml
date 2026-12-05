@@ -205,7 +205,69 @@ jobs:
 
   # Stub jobs for branch protection requirements on docs-only PRs
   # These provide the required check names so docs-only PRs can merge
-  # without waiting for code validation workflows that won't run
+  # without waiting for code validation workflows that won't run.
+  #
+  # A stub must post its context ONLY on a docs-only PR. This workflow also
+  # triggers on a code PR that touches a doc or a workflow file; a stub that
+  # posted there passed before the real check reported (PR #6712: this
+  # workflow's `Build Gate` passed 10.5 minutes before the real one), which lets
+  # auto-merge enqueue early and gives a develop -> main PR (no queue) a green
+  # context the real check has not earned. A skipped stub would still post, so
+  # each stub `needs: docs-only` and takes its context name only when
+  # docs-only printed nondocs=false; otherwise it is skipped and named
+  # `<context> (not a docs-only pull request)`.
+  #
+  # docs-only lists the PR's files through the API and classifies them with the
+  # base branch's scripts/ci-path-filter.sh (suite `nondocs`), so a PR cannot
+  # change the rule it is judged by. Any defect yields nondocs=true: the stubs
+  # stay silent, and on a real docs-only PR the contexts stay missing (the PR
+  # blocks visibly) rather than pass.
+  docs-only:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      nondocs: ${{ steps.classify.outputs.nondocs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: true
+
+      - name: Classify the pull request's files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -uo pipefail
+          result="nondocs=true"
+          if gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > "$RUNNER_TEMP/pr-files.txt"; then
+            listed=$(wc -l < "$RUNNER_TEMP/pr-files.txt")
+            # The files API stops at 3000 entries; a short list is a defect.
+            if [ "$listed" -gt 0 ] && [ "$listed" -eq "$CHANGED_FILES" ]; then
+              status=0
+              out=$(bash scripts/ci-path-filter.sh --files "$RUNNER_TEMP/pr-files.txt" nondocs) || status=$?
+              if [ "$status" -eq 0 ] && [ "$out" = "nondocs=false" ]; then
+                result="nondocs=false"
+              elif [ "$status" -ne 0 ] || [ "$out" != "nondocs=true" ]; then
+                echo "::warning::ci-path-filter exited ${status} with unexpected output '${out}' — not a docs-only PR"
+              fi
+            else
+              echo "::warning::the files API listed ${listed} files, the pull request has ${CHANGED_FILES} — not a docs-only PR"
+            fi
+          else
+            echo "::warning::cannot list the pull request's files — not a docs-only PR"
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
 
   # `unit-tests` no longer has a stub here (Issue #4174). test-suite.yml is no
   # longer paths-ignored for docs and owns the context unconditionally — its
@@ -221,10 +283,11 @@ jobs:
   # workflow is paths-ignored. It must NOT fire on merge_group. (Code PRs are covered
   # by the same gate job, which passes on pull_request while the scan skips.)
   security-deployment-gate:
-    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
+    name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'security-deployment-gate' || 'security-deployment-gate (not a docs-only pull request)' }}
+    needs: [docs-only]
     permissions: {}
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
     steps:
       - name: Docs-only security validation
         run: |
@@ -239,10 +302,11 @@ jobs:
   # Build Gate two minutes before the real gate finished, and PR #3490 merged on this
   # stub while Native Build (Windows) was still running.
   build-gate:
-    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'Build Gate' || format('Build Gate ({0})', github.event_name) }}
+    name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'Build Gate' || 'Build Gate (not a docs-only pull request)' }}
+    needs: [docs-only]
     permissions: {}
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
     steps:
       - name: Docs-only build validation
         run: |
@@ -250,34 +314,21 @@ jobs:
           echo "   Skipping build validation (no code changes)"
           echo "   No compilation required for documentation updates"
 
-  # test-suite.yml's integration-tests-gate job is the sole queue-side poster for this
-  # context (a passing stub there since CI trim phase 1b; the real run is daily, on
-  # dispatch and on push to main). This stub only covers docs-only PRs. Since #4174,
-  # test-suite.yml no longer has a workflow-level paths-ignore (it also owns
-  # `unit-tests`, which can't tolerate one); its gate job instead skips on a docs-only
-  # PR via that workflow's `changes` job, which keeps this stub the sole PR-side poster
-  # there. It must NOT fire on merge_group.
-  integration-tests:
-    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'integration-tests' || format('integration-tests ({0})', github.event_name) }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Docs-only integration test validation
-        run: |
-          echo "Documentation-only PR detected"
-          echo "   Skipping integration tests (no code changes)"
-          echo "   No integration test validation required for docs-only changes"
+  # `integration-tests` has no stub here: test-suite.yml has no paths filter and
+  # its integration-tests-gate job posts the context on every pull request,
+  # docs-only or not (a passing stub there), so a stub here would be a second
+  # poster.
 
   # QUEUE-REAL context (#3189): production-gates.yml's integration-tests-controller-gate
   # job is the sole queue-side poster for this context (the suite runs when the queue
   # entry touches its package closure). This stub only covers docs-only PRs, where
   # production-gates.yml is paths-ignored. It must NOT fire on merge_group.
   integration-tests-controller:
-    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
+    name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'Controller Integration Tests (Linux)' || 'Controller Integration Tests (Linux) (not a docs-only pull request)' }}
+    needs: [docs-only]
     permissions: {}
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
     steps:
       - name: Docs-only controller integration test validation
         run: |
@@ -290,10 +341,11 @@ jobs:
   # This stub only covers docs-only PRs; it must NOT fire on merge_group. (Code PRs are
   # covered by the same gate job, which passes on pull_request while the scan skips.)
   trivy-scan:
-    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
+    name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'trivy-scan' || 'trivy-scan (not a docs-only pull request)' }}
+    needs: [docs-only]
     permissions: {}
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
     steps:
       - name: Docs-only Trivy validation
         run: |
@@ -310,17 +362,16 @@ jobs:
   # would be permanently absent on a docs-only PR, which blocks the merge
   # outright once security-validation is a required check.
   #
-  # Same shape as the trivy-scan stub above: pull_request only, never
-  # merge_group — in the queue the real job in security-scan.yml is the sole
-  # poster. On a PR touching .github/workflows/*.yml both this workflow and
-  # security-scan.yml run, so both post this context; that overlap is inherent
-  # to the existing stub design and is shared by trivy-scan and Build Gate.
-  # `unit-tests` no longer has this overlap — see #4174.
+  # Same shape as the trivy-scan stub above: docs-only pull requests only,
+  # never merge_group — in the queue the real job in security-scan.yml is the
+  # sole poster. On a PR touching .github/workflows/*.yml or code beside docs,
+  # docs-only prints nondocs=true and only security-scan.yml posts.
   security-validation:
-    name: security-validation
+    name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'security-validation' || 'security-validation (not a docs-only pull request)' }}
+    needs: [docs-only]
     permissions: {}
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
     steps:
       - name: Docs-only security validation aggregate
         run: |

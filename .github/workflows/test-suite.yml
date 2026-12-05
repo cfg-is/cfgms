@@ -777,17 +777,18 @@ jobs:
   #   main push, dispatch,       passes only when the real job succeeded
   #   schedule
   #
-  # On a docs-only pull request (`changes` says code=false) this job is
-  # skipped and documentation.yml's `integration-tests` stub is the poster, as
-  # before #4174 (see the `changes` job). test_ci_required_context_posters in
-  # scripts/test-scripts.sh checks which workflows post this context.
+  # It runs on every pull request, docs-only included: it is the only PR-side
+  # poster of this context (documentation.yml has no `integration-tests` stub,
+  # so a code PR that touches docs gets no early green from there).
+  # test_ci_required_context_posters in scripts/test-scripts.sh checks which
+  # workflows post this context.
   integration-tests-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'integration-tests' || format('integration-tests ({0})', github.event_name) }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    needs: [changes, integration-tests]
-    if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    needs: [integration-tests]
+    if: always()
     steps:
       # Only to read scripts/ci-gate-rule.sh.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
