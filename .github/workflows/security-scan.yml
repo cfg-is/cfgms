@@ -146,6 +146,28 @@ jobs:
         TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
       run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
 
+    # A canary: the scan below must be able to find a secret. A token of the
+    # GitHub personal-access-token shape is generated at run time (no literal
+    # token is in the repository), written outside the checkout and scanned
+    # with the same flags. The scan must exit 1; any other result (0: the
+    # rule is suppressed or the scanner finds nothing; anything else: it did
+    # not run) fails this job, and trivy-scan-gate with it.
+    - name: Prove the secret scan finds a secret
+      run: |
+        canary="$RUNNER_TEMP/secret-canary"
+        mkdir -p "$canary"
+        printf 'token = "ghp_%s"\n' "$(openssl rand -hex 18)" > "$canary/credentials.txt"
+        : > "$RUNNER_TEMP/trivy-empty.yaml"
+        TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)
+        rc=0
+        trivy fs "$canary" --scanners secret --exit-code 1 --skip-dirs .git "${TRIVY_PINNED_CONFIG[@]}" || rc=$?
+        rm -rf "$canary"
+        if [ "$rc" -ne 1 ]; then
+          echo "::error::the secret scan did not find the generated canary token (exit ${rc}, want 1)"
+          exit 1
+        fi
+        echo "the secret scan found the generated canary token"
+
     - name: Scan for secrets
       run: |
         # Explicit configuration, so a trivy.yaml or trivy-secret.yaml that a

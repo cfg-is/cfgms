@@ -2524,6 +2524,19 @@ ci_trim_details_ok() {
         || ! grep -qF 'trivy fs . --scanners secret --exit-code 1 ' <<< "$sblock"; then
         echo "security-scan.yml: no secret-scan job running trivy --scanners secret --exit-code 1 on every event" >&2; return 1
     fi
+    # Its canary, before the scan: a token generated at run time (none is in
+    # the repository), scanned with the same flags, must make Trivy exit 1.
+    local canary
+    canary=$(awk '/^    - name: Prove the secret scan finds a secret$/ { p = 1 } /^    - name: Scan for secrets$/ { exit } p' <<< "$sblock")
+    if ! grep -qF "printf 'token = \"ghp_%s\"\\n' \"\$(openssl rand -hex 18)\" > \"\$canary/credentials.txt\"" <<< "$canary" \
+        || ! grep -qF 'trivy fs "$canary" --scanners secret --exit-code 1 --skip-dirs .git "${TRIVY_PINNED_CONFIG[@]}" || rc=$?' <<< "$canary" \
+        || ! grep -A1 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qF '::error::' \
+        || ! grep -A2 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qxF '          exit 1'; then
+        echo "security-scan.yml: secret-scan has no canary before the scan that fails unless a generated token makes the same scan exit 1" >&2; return 1
+    fi
+    if grep -qE 'ghp_[0-9A-Za-z]{36}' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: a literal GitHub token is in the workflow" >&2; return 1
+    fi
     if ! grep -E '^    needs:' <<< "$gblock" | grep -qE '[[ ,]secret-scan[],]' \
         || ! grep -qF 'SECRET_RESULT: ${{ needs.secret-scan.result }}' <<< "$gblock" \
         || ! grep -qF 'if [ "$SECRET_RESULT" != "success" ]; then' <<< "$gblock"; then
@@ -2561,6 +2574,10 @@ test_ci_trim_details() {
         "the trivy-scan gate no longer needs secret-scan|security-scan.yml|s/^    needs: \\[changes, trivy-scan, secret-scan\\]\$/    needs: [changes, trivy-scan]/"
         "secret-scan runs only on schedule|security-scan.yml|/^  secret-scan:\$/,/^    runs-on:/{s/^    runs-on: ubuntu-latest\$/    if: github.event_name == 'schedule'\n    runs-on: ubuntu-latest/}"
         "the security-deployment-gate scan reads the repository's trivy.yaml|production-gates.yml|s/--format table \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\"/--format table/"
+        "the secret-scan canary removed|security-scan.yml|/^    - name: Prove the secret scan finds a secret\$/,/^        echo \"the secret scan found the generated canary token\"\$/d"
+        "the secret-scan canary passes when the scan finds nothing|security-scan.yml|s/^        if \\[ \"\\\$rc\" -ne 1 \\]; then\$/        if [ \"\$rc\" -gt 1 ]; then/"
+        "the secret-scan canary scans without the pinned config|security-scan.yml|s/--skip-dirs .git \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\" || rc=\\\$?\$/--skip-dirs .git || rc=\$?/"
+        "the secret-scan canary token is a literal in the workflow|security-scan.yml|s/\"\\\$(openssl rand -hex 18)\"/'0123456789abcdef0123456789abcdef0123'/"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label target expr <<< "$m"
@@ -2580,7 +2597,7 @@ test_ci_trim_details() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice, every event gets a blocking secret scan, every Trivy run uses the pinned config; ${#muts[@]} mutations are rejected"
+    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice, every event gets a blocking secret scan whose canary proves it finds a generated token, every Trivy run uses the pinned config; ${#muts[@]} mutations are rejected"
 }
 
 # The closure suites' package patterns must be the workflows' own go test
