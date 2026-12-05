@@ -525,10 +525,16 @@ test-install-cfg: build-cli
 # reducing it. Separate runners are separate CPU pools, which is the only thing
 # that helps a CPU-bound `-race` suite on a 4-vCPU GitHub-hosted runner.
 #
+# The test cache is cleared on a dev machine, but not on GitHub Actions or in
+# the validator container (CFGMS_VALIDATOR=1, exported by its entrypoint). The
+# validator keeps a persistent GOCACHE across runs, and Go's test cache selects
+# what reruns: a cached result is reused only when the package, its
+# dependencies, the flags, the environment variables and the files the test
+# read are unchanged.
 test: fix-git-bare
 	@echo "🧪 Running Tests (Smart Mode)"
 	@echo "============================="
-	@if [ "$$GITHUB_ACTIONS" != "true" ]; then go clean -testcache; fi
+	@if [ "$$GITHUB_ACTIONS" != "true" ] && [ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi
 	@echo "🧪 Testing OSS Build..."
 	@$(MAKE) test-go-group-controller-core
 	@$(MAKE) test-go-group-heavy-providers
@@ -1402,32 +1408,45 @@ CHANGED_MODULES = $(shell \
 
 # DAILY DEVELOPMENT WORKFLOW TARGETS
 
-# Pre-commit secret scanning (BLOCKING - scans ONLY staged files for secrets)
+# Pre-commit secret scanning (BLOCKING). Scans the change: the staged files plus
+# the commits since the merge base with origin/$(CFGMS_BASE_BRANCH), as listed by
+# scripts/changed-files.sh. On a dev machine with no merge base that is the
+# staged files only; in the validator (CFGMS_VALIDATOR=1) a missing merge base
+# fails the target instead of scanning nothing.
 .PHONY: security-precommit
 security-precommit:
 	@echo "🔐 Running Pre-Commit Secret Scan"
 	@echo "================================="
-	@echo "Scanning staged files for secrets before commit..."
+	@echo "Scanning the change (staged files and commits since the merge base) for secrets..."
 	@echo ""
-	@# Check for staged files first
-	@if ! git diff --cached --quiet; then \
+	@changed=$$(bash scripts/changed-files.sh) || { echo "❌ scripts/changed-files.sh failed - refusing to report a secret-scan pass"; exit 1; }; \
+	merge_base=$$(bash scripts/changed-files.sh --merge-base) || { echo "❌ scripts/changed-files.sh --merge-base failed - refusing to report a secret-scan pass"; exit 1; }; \
+	head_sha=$$(git rev-parse --verify --quiet HEAD 2>/dev/null || true); \
+	if [ -n "$$changed" ]; then \
+		count=$$(printf '%s\n' "$$changed" | wc -l | tr -d ' '); \
 		echo "📝 Files to scan:"; \
-		git diff --cached --name-only | head -10; \
-		if [ $$(git diff --cached --name-only | wc -l) -gt 10 ]; then \
-			echo "   ... and $$(( $$(git diff --cached --name-only | wc -l) - 10 )) more files"; \
+		printf '%s\n' "$$changed" | head -10; \
+		if [ "$$count" -gt 10 ]; then \
+			echo "   ... and $$(( count - 10 )) more files"; \
 		fi; \
 		echo ""; \
 		\
 		if command -v gitleaks >/dev/null 2>&1; then \
 			echo "🔍 Running gitleaks on staged files..."; \
-			if gitleaks protect --staged --redact --verbose 2>&1; then \
-				echo "✅ gitleaks: No secrets detected in staged files"; \
+			leaks=0; \
+			gitleaks protect --staged --redact --verbose 2>&1 || leaks=1; \
+			if [ -n "$$merge_base" ] && [ "$$merge_base" != "$$head_sha" ]; then \
+				echo "🔍 Running gitleaks on commits $$merge_base..HEAD..."; \
+				gitleaks git --log-opts="$$merge_base..HEAD" --redact --verbose 2>&1 || leaks=1; \
+			fi; \
+			if [ "$$leaks" -eq 0 ]; then \
+				echo "✅ gitleaks: No secrets detected in the change"; \
 			else \
 				echo ""; \
-				echo "❌ SECRETS DETECTED IN STAGED FILES"; \
-				echo "===================================="; \
+				echo "❌ SECRETS DETECTED IN THE CHANGE"; \
+				echo "================================="; \
 				echo ""; \
-				echo "🚨 COMMIT BLOCKED: Secrets found in files you're trying to commit"; \
+				echo "🚨 COMMIT BLOCKED: Secrets found in staged files or in commits since the merge base"; \
 				echo ""; \
 				echo "🔧 Required Actions:"; \
 				echo "   1. Review the findings above"; \
@@ -1436,7 +1455,8 @@ security-precommit:
 				echo "   4. Unstage files: git reset HEAD <file>"; \
 				echo "   5. Edit files to remove secrets"; \
 				echo "   6. Re-stage files: git add <file>"; \
-				echo "   7. Retry: make test-commit"; \
+				echo "   7. A secret in a commit since the merge base: remove it from the branch history"; \
+				echo "   8. Retry: make test-commit"; \
 				echo ""; \
 				echo "⚠️  If real secrets were exposed:"; \
 				echo "   - Rotate/revoke the exposed credentials immediately"; \
@@ -1457,7 +1477,7 @@ security-precommit:
 		if command -v trufflehog >/dev/null 2>&1; then \
 			echo ""; \
 			echo "🔍 Running truffleHog verification scan..."; \
-			if trufflehog git file://. --since-commit HEAD --only-verified --fail --no-update 2>/dev/null; then \
+			if trufflehog git file://. --since-commit "$${merge_base:-HEAD}" --only-verified --fail --no-update 2>/dev/null; then \
 				echo "✅ truffleHog: No verified secrets detected"; \
 			else \
 				exit_code=$$?; \
@@ -1480,7 +1500,7 @@ security-precommit:
 			fi; \
 		fi; \
 	else \
-		echo "ℹ️  No staged files to scan"; \
+		echo "ℹ️  No changed files to scan"; \
 	fi
 	@echo ""
 	@echo "✅ PRE-COMMIT SECRET SCAN PASSED"
@@ -1497,6 +1517,15 @@ security-precommit:
 #
 # Same convention as //architecture:allow-raw-leader (pkg/ha/architecture_test.go).
 # Annotate the specific declaration; do not add path exclusions to this target.
+#
+# The first block (TLS, storage, logging, notification, cache, password rules)
+# scans the changed Go files listed by scripts/changed-files.sh: the staged
+# files plus the commits since the merge base with origin/$(CFGMS_BASE_BRANCH).
+#
+# The four architecture `go test` runs below are skipped when this target runs
+# as a prerequisite of test-commit (CFGMS_IN_TEST_COMMIT=1): test-commit runs
+# `make test` first, which runs the same packages, tests included. A standalone
+# `make check-architecture` still runs them.
 .PHONY: check-architecture
 check-architecture:
 	@echo "🏗️  Checking Central Provider Compliance..."
@@ -1505,7 +1534,8 @@ check-architecture:
 	\
 	echo ""; \
 	echo "📦 Checking TLS/Certificate usage outside pkg/cert..."; \
-	files=$$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null | grep "\.go$$" | grep -v "_test.go$$" | grep -v "^pkg/cert/" || true); \
+	changed=$$(bash scripts/changed-files.sh) || { echo "  ❌ scripts/changed-files.sh failed - refusing to report a pass"; exit 1; }; \
+	files=$$(printf '%s\n' "$$changed" | grep "\.go$$" | grep -v "_test.go$$" | grep -v "^pkg/cert/" || true); \
 	if [ -n "$$files" ]; then \
 		if echo "$$files" | xargs grep -l "tls\.Config{" 2>/dev/null | grep -v "^pkg/cert/" | grep -v "^pkg/controlplane/providers/" | grep -v "^pkg/dataplane/providers/" | grep -v "^test/" | grep -v "^features/steward/registration/"; then \
 			echo "  ❌ Found direct tls.Config{} creation - should use pkg/cert helpers"; \
@@ -1594,7 +1624,7 @@ check-architecture:
 	if [ -n "$$files" ]; then \
 		pw_violations=$$(echo "$$files" | xargs grep -n '"cfgms_test_password"\|"password": "cfgms"\|"password", "cfgms"\|password.*=.*"cfgms_test_password' 2>/dev/null | grep -v "check-architecture" || true); \
 		if [ -n "$$pw_violations" ]; then \
-			echo "  ❌ Found hardcoded passwords in staged Go files:"; \
+			echo "  ❌ Found hardcoded passwords in changed Go files:"; \
 			echo "     $$pw_violations"; \
 			echo "     Use pkg/testutil.GetTestDBPassword() or environment variables"; \
 			violations=$$((violations + 1)); \
@@ -1629,18 +1659,26 @@ check-architecture:
 	@bash ./scripts/check-providers.sh
 	@echo "   Safe to commit - no secrets detected in staged files"
 	@echo ""
-	@echo "📦 Checking raw Raft leader primitive usage outside pkg/ha..."
-	@go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA -count=1 -timeout 120s
-	@echo ""
-	@echo "📦 Checking ctxkeys.NewRootScope has no unauthorized callers..."
-	@go test ./pkg/ctxkeys/... -run TestNewRootScope_RestrictedCaller -count=1 -timeout 120s
-	@echo ""
-	@echo "📦 Checking wrapper-registered handlers consume caller tenant scope..."
-	@go test ./features/controller/api/... -run "TestHandlersConsumeCallerScope|TestNoPathPrefixTenantScopeCheck" -count=1 -timeout 120s
-	@echo ""
-	@echo "📦 Checking authorization decisions do not read the tenant from logging.ExtractTenantFromContext..."
-	@go test ./pkg/logging/... -run TestNoLoggingTenantForAuthorization -count=1 -timeout 120s
-	@echo ""
+	@if [ "$(CFGMS_IN_TEST_COMMIT)" = "1" ]; then \
+		echo "⏩ Architecture go tests (TestNoRawLeaderPrimitiveOutsidePkgHA, TestNewRootScope_RestrictedCaller,"; \
+		echo "   TestHandlersConsumeCallerScope, TestNoPathPrefixTenantScopeCheck, TestNoLoggingTenantForAuthorization)"; \
+		echo "   ran under make test in this test-commit run - not run again here"; \
+		echo ""; \
+	else \
+		set -e; \
+		echo "📦 Checking raw Raft leader primitive usage outside pkg/ha..."; \
+		go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA -count=1 -timeout 120s; \
+		echo ""; \
+		echo "📦 Checking ctxkeys.NewRootScope has no unauthorized callers..."; \
+		go test ./pkg/ctxkeys/... -run TestNewRootScope_RestrictedCaller -count=1 -timeout 120s; \
+		echo ""; \
+		echo "📦 Checking wrapper-registered handlers consume caller tenant scope..."; \
+		go test ./features/controller/api/... -run "TestHandlersConsumeCallerScope|TestNoPathPrefixTenantScopeCheck" -count=1 -timeout 120s; \
+		echo ""; \
+		echo "📦 Checking authorization decisions do not read the tenant from logging.ExtractTenantFromContext..."; \
+		go test ./pkg/logging/... -run TestNoLoggingTenantForAuthorization -count=1 -timeout 120s; \
+		echo ""; \
+	fi
 	@echo "📦 Checking for tracked .py files under core product paths..."
 	@bash ./scripts/check-no-python-in-core.sh
 	@echo ""
@@ -1694,6 +1732,14 @@ validate-providers:
 	echo ""
 
 # Pre-commit validation (smart tests + quality gates + SECRET SCANNING + ARCHITECTURE + LICENSE)
+#
+# CFGMS_IN_TEST_COMMIT is set for test-commit and, as a target-specific
+# variable, for every prerequisite it builds: check-architecture reads it to
+# skip the architecture `go test` runs that `make test` already ran. The global
+# empty assignment keeps an inherited environment value from skipping them in a
+# standalone `make check-architecture`.
+CFGMS_IN_TEST_COMMIT :=
+test-commit: CFGMS_IN_TEST_COMMIT := 1
 test-commit: test lint lint-log-injection check-license-headers security-precommit check-architecture check-stdlib-completeness complexity-check duplication-check security-scan
 	@echo ""
 	@echo "✅ PRE-COMMIT VALIDATION FINISHED"
@@ -1845,33 +1891,17 @@ test-module:
 	@echo "🧪 Testing module: $(MODULE)"
 	@go test -race -timeout=2m ./features/modules/$(MODULE)/...
 
-# Fast comprehensive tests for CI (Story #294 Phase 4)
+# Build-tagged vet for CI (Story #294 Phase 4)
+#
+# test-fast used to rerun the unit suite with -short -race, which `make test`
+# (a test-commit prerequisite) already runs over a superset of the same
+# packages; CFGMS_TEST_SHORT=1 only made it skip database paths. It now runs
+# only what `make test` does not: vetting the build-tagged sources.
 .PHONY: test-fast
 test-fast:
-	@echo "🚀 Running Fast Comprehensive Tests"
+	@echo "🚀 Running Fast Comprehensive Checks"
 	@echo "====================================="
-	@echo "💡 Optimized for CI/CD pipelines"
-	@echo ""
-	@echo "🧪 Running unit tests..."
-#	-timeout is a HANG DETECTOR, not a performance budget — same rule as `make test`
-#	above (Issue #2887), and this target runs the same packages under -race, so it
-#	carries the same 10m value. At 5m this was a false ceiling: features/controller/api
-#	(2833 tests) needs ~540s of real CPU under -race on its own (measured on PR #5713), because every test
-#	builds a fresh SQLite business-store schema (79 DDL statements, ~7ms plain but
-#	~164ms under the race detector's ~22x amplification of modernc.org/sqlite). Add
-#	the 4-way package parallelism `go test` uses and that crosses 300s, whereupon Go
-#	dumps stacks mid-DDL — a runnable, never-scheduled goroutine, i.e. CPU starvation,
-#	not a deadlock. Do not tighten this to track how long the suite currently takes.
-#	That package is therefore run through test-framework-api-sharded, exactly as
-#	`make test` does: one unsharded process exceeds the hang detector under load.
-#	`go list` runs on its own so its failure fails the target instead of
-#	becoming an empty package list.
-	@set -e; \
-		all=$$(go list ./pkg/... ./features/... ./api/... ./cmd/...); \
-		pkgs=$$(printf '%s\n' "$$all" | grep -v '/features/controller/api$$'); \
-		test -n "$$pkgs"; \
-		CFGMS_TEST_SHORT=1 go test -short -race -timeout=10m $$pkgs
-	@CFGMS_TEST_SHORT=1 $(MAKE) test-framework-api-sharded || exit 1
+	@echo "💡 Unit tests run under make test (test-commit); this target vets build-tagged code"
 	@echo ""
 #	Build-tagged code is invisible to every target above, so nothing catches a
 #	break in it until an e2e image build fails hours later. The test-endpoint
@@ -1880,7 +1910,7 @@ test-fast:
 	@echo "🏷️  Vetting build-tagged sources (cfgms_test_endpoints)..."
 	@go vet -tags cfgms_test_endpoints ./features/controller/api/... || exit 1
 	@echo ""
-	@echo "✅ Fast comprehensive tests complete"
+	@echo "✅ Fast comprehensive checks complete"
 
 # Load testing for production readiness (Story #294 Phase 4)
 .PHONY: test-load-testing
@@ -2135,8 +2165,16 @@ test-docker: test-integration-status
 	@echo "Use 'make test-integration-cleanup' to stop Docker services"
 	@echo "Use 'make test-with-real-storage' to run tests against Docker backends"
 
-# Unified security scanning (runs all security tools) - BLOCKING mode
-security-scan: check-binary-artifacts security-trivy security-deps security-gosec security-staticcheck
+# Unified security scanning - BLOCKING mode
+#
+# staticcheck is not a prerequisite: `make lint` runs golangci-lint, whose
+# staticcheck linter covers the SA* checks staticcheck.conf enables (SA1019
+# excluded in both). The pinned golangci-lint (GOLANGCI_LINT_VERSION v2.15.0)
+# bundles honnef.co/go/tools v0.8.2, the same commit as the standalone pin
+# 2026.2.2. Run `make security-staticcheck` for the standalone tool; when
+# GOLANGCI_LINT_VERSION changes, check its bundled honnef.co/go/tools version is
+# not older than the standalone pin.
+security-scan: check-binary-artifacts security-trivy security-deps security-gosec
 	@echo ""
 	@echo "🛡️  SECURITY SCAN COMPLETE"
 	@echo "=========================="
@@ -2148,7 +2186,7 @@ security-scan: check-binary-artifacts security-trivy security-deps security-gose
 		echo "   • Nancy dependency scan: ✅ PASSED"; \
 	fi
 	@echo "   • gosec Go security analysis: ✅ PASSED"
-	@echo "   • staticcheck advanced analysis: ✅ PASSED"
+	@echo "   • staticcheck: not run here (golangci-lint runs it under make lint)"
 	@echo ""
 	@echo "✅ ALL LOCAL SECURITY GATES PASSED"
 	@echo "   Mode: BLOCKING (findings and incomplete scans fail this target)"
@@ -2357,6 +2395,11 @@ security-remediation-report:
 GOLANGCI_LINT_VERSION ?= v2.15.0
 GO_TOOLCHAIN_VERSION := $(shell awk '$$1 == "toolchain" { print $$2 }' go.mod)
 LINT_TOOLS_BIN := $(HOME)/.cache/cfgms/tools/bin
+# LINT_GOOS, when set, is the GOOS golangci-lint analyses (GOARCH amd64): the
+# linter honours GOOS when resolving build constraints, so a Linux host lints
+# the Windows build configuration, `//go:build windows` files included. Empty
+# lints the host platform. lint-windows sets it to windows.
+LINT_GOOS ?=
 
 lint:
 	@LINTER=""; \
@@ -2386,7 +2429,14 @@ lint:
 		fi; \
 	fi; \
 	echo "🔍 $$("$$LINTER" --version)"; \
-	"$$LINTER" run
+	$(if $(LINT_GOOS),echo "   GOOS=$(LINT_GOOS) GOARCH=amd64"; GOOS=$(LINT_GOOS) GOARCH=amd64 )"$$LINTER" run
+
+# Windows-GOOS lint: the same golangci-lint run over the Windows build
+# configuration, as the golangci-lint (windows) CI leg runs it. Any non-zero
+# exit fails: 1 is findings, any other code is a run that could not complete.
+.PHONY: lint-windows
+lint-windows:
+	@$(MAKE) --no-print-directory lint LINT_GOOS=windows
 
 # Log-injection linter — catches the recurring CodeQL "Log entries created from
 # user input" class at commit time. Walks features/**/api/ by default; pass file
@@ -3015,6 +3065,15 @@ test-e2e-ci:
 # Alias: Use test-e2e-ci instead
 test-e2e-transport: test-e2e-ci
 
+# Full TestE2EScenarios suite without Docker: the framework runs in-process
+# (flatfile + SQLite), and CI=true GITHUB_ACTIONS=true selects the same suite
+# configuration as the "Run Full E2E Test Suite (no Docker)" CI step.
+.PHONY: test-e2e-nodocker
+test-e2e-nodocker:
+	@echo "🧪 Running TestE2EScenarios (in-process, no Docker)..."
+	@CI=true GITHUB_ACTIONS=true go test -v -race -timeout=20m ./test/e2e/... -run TestE2EScenarios
+	@echo "✅ TestE2EScenarios passed"
+
 test-e2e-controller:
 	@echo "🧪 Running controller E2E tests (Docker deployment)..."
 	@go test -v -race -timeout=10m ./test/integration/controller/... || exit 1
@@ -3251,25 +3310,32 @@ test-complete: test-complete-full
 # Agent container validation - everything from test-complete minus Docker targets
 # Used by headless agent containers that don't have access to Docker daemon
 # Story #435: Provides ~95% of validation coverage without Docker-in-Docker
+# It is also the validator's gate, so it adds the checks that need no Docker and
+# that only CI ran before: Windows-GOOS lint, the darwin/arm64 test-binary
+# compile, the Linux install.sh tests and the in-process TestE2EScenarios suite.
 .PHONY: test-agent-complete
-test-agent-complete: test-commit test-fast test-production-critical build-cross-validate test-frontend
+test-agent-complete: test-commit test-fast test-production-critical build-cross-validate test-frontend lint-windows test-macos-compile test-install-sh test-e2e-nodocker
 	@echo ""
 	@echo "✅ AGENT CONTAINER VALIDATION FINISHED"
 	@echo "========================================"
 	@echo "- ✅ All pre-commit checks passed (test-commit)"
-	@echo "- ✅ Fast comprehensive tests passed (test-fast)"
+	@echo "- ✅ Build-tagged vet passed (test-fast)"
 	@echo "- ✅ Production critical tests passed (test-production-critical)"
 	@echo "- ✅ Cross-platform compilation validated (build-cross-validate)"
 	@echo "- ✅ Frontend checks passed or skipped (test-frontend; web/ only)"
+	@echo "- ✅ Windows-GOOS golangci-lint passed (lint-windows)"
+	@echo "- ✅ macOS-shipped test binaries compile for darwin/arm64 (test-macos-compile)"
+	@echo "- ✅ Linux install.sh tests passed (test-install-sh)"
+	@echo "- ✅ TestE2EScenarios passed in-process (test-e2e-nodocker)"
 	@echo ""
 	@echo "⏩ Deferred to CI (requires Docker daemon):"
 	@echo "   - test-integration-docker (storage/controller Docker tests)"
-	@echo "   - test-e2e-fast (Transport + Controller E2E tests)"
+	@echo "   - Docker E2E suites (test-e2e-fast: transport + controller over the compose stack)"
 	@echo ""
 	@echo "ℹ️  Acceptable CI-only gaps:"
-	@echo "   - Native Windows/macOS builds (requires Windows/macOS runners)"
+	@echo "   - Native Windows/macOS test runs (requires Windows/macOS runners)"
 	@echo "   - Docker integration tests (requires Docker-in-Docker)"
-	@echo "   - E2E tests (requires Docker-in-Docker)"
+	@echo "   - Docker E2E tests (requires Docker-in-Docker)"
 	@echo ""
 	@echo "🎯 Agent container validated (~95% of test-complete coverage)"
 

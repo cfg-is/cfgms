@@ -468,6 +468,8 @@ test_executable_permissions() {
         "scripts/tier1-bootstrap_test.sh"
         "scripts/check-binary-artifacts.sh"
         "scripts/check-binary-artifacts_test.sh"
+        "scripts/changed-files.sh"
+        "scripts/changed-files_test.sh"
         "scripts/go-fetch-retry.sh"
         "scripts/go-fetch-retry_test.sh"
         "scripts/check-docs-boundary.sh"
@@ -2108,13 +2110,13 @@ test_api_shard_chunks_respect_pattern_cap() {
     log_pass "test-framework-api-sharded: every -test.run chunk is within ${cap} bytes and covers each test exactly once"
 }
 
-# test-fast must not run features/controller/api in its bulk `go test` call: the
-# package needs ~540s under -race alone and trips the 10m hang detector under
-# load. It must go through test-framework-api-sharded, as `make test` does.
-# `make -n` prints the recipe without running tests; the sharded sub-make is
-# expanded inline, so its presence is asserted via the shard recipe text.
-test_test_fast_shards_api_package() {
-    log_test "Testing test-fast excludes features/controller/api from the bulk run and shards it..."
+# test-fast runs only the build-tagged vet. Its unit-test run was a subset of
+# `make test` (a test-commit prerequisite, which runs before test-fast in
+# test-agent-complete) and is gone; the `go vet -tags cfgms_test_endpoints`
+# line is the one thing no other target does and must stay. `make -n` prints
+# the recipe without running anything.
+test_test_fast_runs_only_tagged_vet() {
+    log_test "Testing test-fast runs the cfgms_test_endpoints vet and no go test..."
 
     local recipe rc
     recipe=$(make --no-print-directory -n test-fast 2>&1)
@@ -2125,19 +2127,129 @@ test_test_fast_shards_api_package() {
         return
     fi
 
-    if ! echo "$recipe" | grep -qF "grep -v '/features/controller/api\$'"; then
-        log_fail "test-fast bulk run does not exclude '/features/controller/api\$' via grep -v"
+    if ! echo "$recipe" | grep -qF 'go vet -tags cfgms_test_endpoints ./features/controller/api/...'; then
+        log_fail "test-fast no longer vets the cfgms_test_endpoints build-tagged sources"
         return
     fi
-    if ! echo "$recipe" | grep -qE 'CFGMS_TEST_SHORT=1 (make|\$\(MAKE\)) .*test-framework-api-sharded'; then
-        log_fail "test-fast does not invoke test-framework-api-sharded with CFGMS_TEST_SHORT=1"
+    if echo "$recipe" | grep -qE '(^|[^a-z])go test |test-framework-api-sharded'; then
+        log_fail "test-fast runs go test again (make test already runs those packages)"
         return
     fi
-    if echo "$recipe" | grep -E 'go test .*\./features/\.\.\.' >/dev/null; then
-        log_fail "test-fast still passes ./features/... to go test unsharded"
+    log_pass "test-fast runs only the build-tagged vet"
+}
+
+# The Makefile half of the validator gate (CI trim Phase 2):
+#   * test-agent-complete runs lint-windows, test-macos-compile, test-install-sh
+#     and test-e2e-nodocker, the no-Docker checks that only CI ran before;
+#   * the architecture `go test` runs are skipped inside test-commit (make test
+#     already ran them) and run in a standalone `make check-architecture`;
+#   * `make test` keeps the test cache under CFGMS_VALIDATOR=1;
+#   * security-scan no longer depends on security-staticcheck (golangci-lint
+#     runs staticcheck under make lint);
+#   * security-precommit and check-architecture read scripts/changed-files.sh.
+# All of it is read from `make -n` output or make's database, so nothing runs.
+test_validator_gate_makefile_contract() {
+    log_test "Testing the validator gate's Makefile contract..."
+
+    local prereqs t
+    prereqs=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -m1 -E '^test-agent-complete:' || true)
+    for t in test-commit test-fast test-production-critical build-cross-validate test-frontend \
+        lint-windows test-macos-compile test-install-sh test-e2e-nodocker; do
+        if ! grep -qE "[: ]${t}( |$)" <<< "$prereqs"; then
+            log_fail "test-agent-complete does not depend on ${t} (prerequisites: ${prereqs})"
+            return
+        fi
+    done
+
+    local lw
+    lw=$(make --no-print-directory -n lint-windows 2>&1)
+    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run' <<< "$lw"; then
+        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64"
         return
     fi
-    log_pass "test-fast shards features/controller/api and excludes it from the bulk run"
+    if make --no-print-directory -n lint 2>&1 | grep -qF 'GOOS='; then
+        log_fail "plain make lint sets GOOS; it must lint the host platform"
+        return
+    fi
+
+    local e2e
+    e2e=$(make --no-print-directory -n test-e2e-nodocker 2>&1)
+    if ! grep -qF 'CI=true GITHUB_ACTIONS=true go test -v -race -timeout=20m ./test/e2e/... -run TestE2EScenarios' <<< "$e2e"; then
+        log_fail "test-e2e-nodocker does not run the full TestE2EScenarios suite with CI=true GITHUB_ACTIONS=true"
+        return
+    fi
+
+    local standalone in_commit
+    standalone=$(CFGMS_IN_TEST_COMMIT=1 make --no-print-directory -n check-architecture 2>&1)
+    if ! grep -qF 'if [ "" = "1" ]; then' <<< "$standalone" \
+        || ! grep -qF 'go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA' <<< "$standalone"; then
+        log_fail "standalone check-architecture does not run its architecture go tests (an inherited CFGMS_IN_TEST_COMMIT must not skip them)"
+        return
+    fi
+    in_commit=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -E '^test-commit: CFGMS_IN_TEST_COMMIT := 1$' || true)
+    if [[ -z "$in_commit" ]]; then
+        log_fail "test-commit does not set CFGMS_IN_TEST_COMMIT := 1 for its prerequisites"
+        return
+    fi
+
+    # Makefile source text: the recipe's $$ is make's escape for a shell $.
+    if ! grep -qF '[ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi' Makefile; then
+        log_fail "make test clears the test cache under CFGMS_VALIDATOR=1"
+        return
+    fi
+
+    if grep -E '^security-scan:' Makefile | grep -qF 'security-staticcheck'; then
+        log_fail "security-scan still depends on security-staticcheck"
+        return
+    fi
+
+    local sp ca
+    sp=$(make --no-print-directory -n security-precommit 2>&1)
+    ca=$(make --no-print-directory -n check-architecture 2>&1)
+    if ! grep -qF 'bash scripts/changed-files.sh' <<< "$sp" || ! grep -qF 'bash scripts/changed-files.sh' <<< "$ca"; then
+        log_fail "security-precommit and check-architecture must read the change list from scripts/changed-files.sh"
+        return
+    fi
+    if grep -qF 'git diff --cached' <<< "$sp" || grep -qF 'git diff --cached' <<< "$ca"; then
+        log_fail "security-precommit or check-architecture still reads git diff --cached directly (staged-only scans miss a committed head)"
+        return
+    fi
+
+    log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
+}
+
+# Fixture suite for scripts/changed-files.sh — the change list behind
+# security-precommit and check-architecture's first block. Delegates to
+# scripts/changed-files_test.sh, which builds throwaway origin/clone pairs in
+# both validator clone shapes (HEAD at the base with the change staged; the
+# change committed on HEAD) and asserts the fail-closed paths.
+test_changed_files() {
+    log_test "Testing changed-files.sh..."
+
+    local script="scripts/changed-files.sh"
+    local test_script="scripts/changed-files_test.sh"
+    local f
+    for f in "$script" "$test_script"; do
+        if [[ ! -f "$f" ]]; then
+            log_fail "$(basename "$f"): Not found"
+            return
+        fi
+        if [[ ! -x "$f" ]]; then
+            log_fail "$(basename "$f"): Not executable (chmod +x needed)"
+            return
+        fi
+    done
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_pass "changed-files_test.sh: All fixture tests passed"
+    else
+        log_fail "changed-files_test.sh: Fixture tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
 }
 
 # Regression guard for the Makefile's test-go-group-controller-core /
@@ -4468,6 +4580,7 @@ DISPATCH_TABLE=(
     "test_executable_permissions:core"
     "test_check_providers:core"
     "test_check_binary_artifacts:core"
+    "test_changed_files:core"
     "test_go_fetch_retry:core"
     "test_check_docs_boundary:core"
     "test_check_no_python_in_core:core"
@@ -4498,7 +4611,8 @@ DISPATCH_TABLE=(
     "test_api_shard_partition_covers_all_tests:core"
     "test_api_shard_chunks_respect_pattern_cap:core"
     "test_go_group_split_partition_covers_all_packages:core"
-    "test_test_fast_shards_api_package:core"
+    "test_test_fast_runs_only_tagged_vet:core"
+    "test_validator_gate_makefile_contract:core"
     "test_go_group_rest_propagates_early_failure:core"
     "test_all_modules_covers_module_yaml_tree:core"
     "test_api_shard_aggregation_fails_closed:core"
