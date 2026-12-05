@@ -504,38 +504,15 @@ func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVe
 	seq := upgradeSeq.Add(1)
 	tmpPath := filepath.Join(upgradesDir, fmt.Sprintf("upgrade-%d.bin", seq))
 
-	var (
-		recomputedSHA string
-		sizeBytes     int64
-		headers       http.Header
-		fetchURL      string
-		fetched       bool
-	)
-	for _, tenant := range tenants {
-		u := *base
-		u.Path = fmt.Sprintf("/api/v1/public/steward-binaries/%s/%s/%s", desiredVersion, platform, arch)
-		u.RawQuery = url.Values{"tenant": {tenant}}.Encode()
-		fetchURL = u.String()
-
-		sha, size, hdrs, dlErr := c.downloadBinaryForUpgrade(ctx, fetchURL, tmpPath)
-		if dlErr == nil {
-			recomputedSHA, sizeBytes, headers, fetched = sha, size, hdrs, true
-			break
-		}
-		// A 404 under this tenant just means "not published here" — try the next.
-		if errors.Is(dlErr, errUpgradeHTTPStatus) && strings.Contains(dlErr.Error(), fmt.Sprintf("%d", http.StatusNotFound)) {
-			c.logger.Info("self-fetch: binary not found under tenant, trying next",
-				"version", logging.SanitizeLogValue(desiredVersion),
-				"tenant", logging.SanitizeLogValue(tenant))
-			continue
-		}
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("self-fetch: download failed: %w", dlErr)
+	res, fetched, err := c.fetchSelfBinary(ctx, base, tenants, desiredVersion, platform, arch, tmpPath)
+	if err != nil {
+		return err
 	}
 	if !fetched {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("self-fetch: %s not found for %s/%s under any tenant", desiredVersion, platform, arch)
 	}
+	recomputedSHA, sizeBytes, headers, fetchURL := res.sha, res.size, res.headers, res.url
 
 	// The X-CFGMS-Publisher header is a hint only. Reject if it disagrees with the
 	// baked-in identity; never use it to select a verification key.
@@ -581,6 +558,65 @@ func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVe
 		return fmt.Errorf("self-fetch: %w", err)
 	}
 	return nil
+}
+
+const (
+	stewardBinaryAuthenticatedRoute = "/api/v1/public/steward-binaries-authenticated"
+	stewardBinaryPublicRoute        = "/api/v1/public/steward-binaries"
+)
+
+// selfFetchResult is a completed self-fetch download and the URL that delivered it.
+type selfFetchResult struct {
+	sha     string
+	size    int64
+	headers http.Header
+	url     string
+}
+
+// isUpgradeNotFound reports whether a download error is an HTTP 404 answer.
+func isUpgradeNotFound(err error) bool {
+	var statusErr *upgradeHTTPStatusError
+	return errors.As(err, &statusErr) && statusErr.code == http.StatusNotFound
+}
+
+// fetchSelfBinary tries the steward-authenticated route under every tenant and falls back
+// to the anonymous route only when the former answered 404 under every tenant.
+func (c *TransportClient) fetchSelfBinary(ctx context.Context, base *url.URL, tenants []string, version, platform, arch, tmpPath string) (selfFetchResult, bool, error) {
+	res, found, err := c.fetchSelfBinaryFromRoute(ctx, stewardBinaryAuthenticatedRoute, base, tenants, version, platform, arch, tmpPath)
+	if found || err != nil {
+		return res, found, err
+	}
+	// A controller of an older release has no authenticated route and answers 404 for it.
+	c.logger.Info("self-fetch: authenticated route not found under any tenant, falling back to public route",
+		"version", logging.SanitizeLogValue(version))
+	return c.fetchSelfBinaryFromRoute(ctx, stewardBinaryPublicRoute, base, tenants, version, platform, arch, tmpPath)
+}
+
+// fetchSelfBinaryFromRoute downloads from one route prefix, trying each tenant in order.
+// found is false with a nil error when every tenant answered 404; any other failure
+// removes tmpPath and is returned.
+func (c *TransportClient) fetchSelfBinaryFromRoute(ctx context.Context, route string, base *url.URL, tenants []string, version, platform, arch, tmpPath string) (selfFetchResult, bool, error) {
+	for _, tenant := range tenants {
+		u := *base
+		u.Path = fmt.Sprintf("%s/%s/%s/%s", route, version, platform, arch)
+		u.RawQuery = url.Values{"tenant": {tenant}}.Encode()
+		fetchURL := u.String()
+
+		sha, size, hdrs, dlErr := c.downloadBinaryForUpgrade(ctx, fetchURL, tmpPath)
+		if dlErr == nil {
+			return selfFetchResult{sha: sha, size: size, headers: hdrs, url: fetchURL}, true, nil
+		}
+		// A 404 under this tenant just means "not published here" — try the next.
+		if isUpgradeNotFound(dlErr) {
+			c.logger.Info("self-fetch: binary not found under tenant, trying next",
+				"version", logging.SanitizeLogValue(version),
+				"tenant", logging.SanitizeLogValue(tenant))
+			continue
+		}
+		_ = os.Remove(tmpPath)
+		return selfFetchResult{}, false, fmt.Errorf("self-fetch: download failed: %w", dlErr)
+	}
+	return selfFetchResult{}, false, nil
 }
 
 // isSupportedInstallerPlatform / isSupportedInstallerArch mirror the controller's
