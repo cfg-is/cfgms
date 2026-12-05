@@ -1,10 +1,21 @@
 name: zizmor
 
-# pull_request audits every change before it merges. merge_group stays because
-# `zizmor` is a required context (the run takes well under a minute). The push
-# run on workflow changes stays too: it uploads the branch's SARIF, which is
-# the code-scanning baseline that GitHub's own `zizmor` check on a pull request
-# compares against.
+# CI trim phase 1b (founder decision A, 2026-12-05):
+#   push          real audit on every push to main/develop that touches
+#                 .github/**. It uploads the branch's SARIF, which is the
+#                 code-scanning baseline that GitHub's own `zizmor` check on a
+#                 pull request compares against. Kept.
+#   pull_request  real audit only when the pull request changes a file under
+#                 .github/ (scripts/ci-path-filter.sh, suite `zizmor`);
+#                 otherwise the `zizmor` gate passes with the audit skipped.
+#                 zizmor audits only workflow and action files, so a pull
+#                 request that changes none has nothing new to audit.
+#   merge_group   no audit: the `zizmor` gate is a stub there. Its queue
+#                 failures in the 45-day window were all infrastructure, and
+#                 workflow files rarely interact across pull requests.
+#
+# The `zizmor` required context comes only from the `zizmor-gate` job, on
+# every event (the CodeQL gate pattern; see scripts/ci-gate-rule.sh).
 on:
   pull_request:
     branches: [ main, develop ]
@@ -17,8 +28,53 @@ on:
 permissions: {}
 
 jobs:
+  # Decide whether a pull request changes anything zizmor audits. FAILS
+  # CLOSED: anything other than a completed filter run that printed
+  # zizmor=false leaves the audit to run.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      zizmor: ${{ steps.filter.outputs.zizmor }}
+    steps:
+      # Full history without file contents: enough for `git diff --name-only`
+      # between the pull request's base and head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Detect workflow and action changes
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          status=0
+          result=$(bash scripts/ci-path-filter.sh --base "$BASE_SHA" --head "$HEAD_SHA" zizmor) || status=$?
+          if [ "$status" -ne 0 ] || { [ "$result" != "zizmor=true" ] && [ "$result" != "zizmor=false" ]; }; then
+            echo "::warning::ci-path-filter exited ${status} with unexpected output '${result}' — running the audit"
+            result="zizmor=true"
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
   zizmor:
-    name: zizmor
+    name: zizmor (audit)
+    needs: [changes]
+    # !cancelled() so a failed `changes` job runs the audit instead of
+    # skipping it (its empty output is not `false`).
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'false')
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,3 +89,30 @@ jobs:
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The `zizmor` required context (scripts/ci-gate-rule.sh):
+  #   merge_group   stub: passes only when the audit was skipped
+  #   pull_request  passes when the audit succeeded, or when it was skipped
+  #                 because `changes` succeeded and said zizmor=false
+  #   push, dispatch  passes only when the audit succeeded
+  zizmor-gate:
+    name: zizmor
+    needs: [changes, zizmor]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Only to read scripts/ci-gate-rule.sh and scripts/macos-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: zizmor gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RESULT: ${{ needs.zizmor.result }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FILTER_OUTPUT: ${{ needs.changes.outputs.zizmor }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group pull_request "$CHANGES_RESULT" "$FILTER_OUTPUT" zizmor
