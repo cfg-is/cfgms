@@ -221,6 +221,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/installer/steward-binaries/v1.0.0/linux/amd64/approve", "installer:approve:steward"},
 	// Rollout credential mint (Issue #6066): presence-gated, no machine access.
 	{"POST", "/api/v1/rollout-credentials", "rollout-credential:create"},
+	// Tenant notify channels (ADR-036 section 3): create is presence-gated, delete needs Strong and no tap.
+	{"POST", "/api/v1/automation/notify-channels", "notify-channel:create"},
+	{"DELETE", "/api/v1/automation/notify-channels/test-channel-id", "notify-channel:delete"},
 	// Software-authenticator account flag (Issue #6141): presence-gated, no machine access.
 	{"PUT", "/api/v1/accounts/test-username/software-authenticator", "account:set-software-authenticator"},
 }

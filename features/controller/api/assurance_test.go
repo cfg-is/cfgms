@@ -399,6 +399,7 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"automation-grant:create":             true, // Issue #5831: grants standing automation authority
 		"content-approval:approve":            true, // Issue #5831: approves content for automated use
 		"content-library:set-mode":            true, // Issue #5831: switches the content library mode
+		"notify-channel:create":               true, // ADR-036 section 3: a tap to register where restricted runs may notify
 		"rollout-automation:set":              true, // Issue #6065: a tap to turn unattended rollouts on or off
 		"rollout-credential:create":           true, // Issue #6066: a tap to mint the scoped rollout credential
 		"account:set-software-authenticator":  true, // Issue #6141: a tap to allow a software authenticator for an account
@@ -796,10 +797,12 @@ var automationStrongPermissions = map[string]Requirement{
 	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true},
 	"workflow:publish":         {Min: session.AssuranceStrong},
 	"content-approval:revoke":  {Min: session.AssuranceStrong},
+	"notify-channel:create":    {Min: session.AssuranceStrong, RequireUserPresence: true},
+	"notify-channel:delete":    {Min: session.AssuranceStrong},
 }
 
 var automationReadPermissions = []string{
-	"automation-grant:read", "automation-approval:read", "content-library:read",
+	"automation-grant:read", "automation-approval:read", "content-library:read", "notify-channel:read",
 }
 
 // TestAutomationPermissions_Registered is a REQUIRED test (Issue #5831): the nine automation
@@ -815,7 +818,7 @@ func TestAutomationPermissions_Registered(t *testing.T) {
 		assert.Empty(t, got.PresenceExemptRoutes, perm)
 		assert.True(t, isKnownPermission(perm), "%s must be a known permission", perm)
 	}
-	for _, perm := range []string{"automation-grant:create", "content-approval:approve", "content-library:set-mode"} {
+	for _, perm := range []string{"automation-grant:create", "content-approval:approve", "content-library:set-mode", "notify-channel:create"} {
 		got := permissionAssurance[perm]
 		assert.True(t, got.RequireUserPresence, perm)
 		assert.Equal(t, session.AssuranceStrong, got.Min, perm)

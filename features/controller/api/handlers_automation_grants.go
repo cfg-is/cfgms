@@ -86,6 +86,15 @@ func (s *Server) authorizeGrantTenant(w http.ResponseWriter, r *http.Request, pr
 // of its own and must name one. The tenant must exist and pass the tenant boundary.
 // It writes the response and returns false when the request is refused.
 func (s *Server) resolveGrantCreateTenant(w http.ResponseWriter, r *http.Request, principal *Principal, requested string) (string, bool) {
+	return s.resolveCreateTenant(w, r, principal, requested, s.authorizeGrantTenant)
+}
+
+// tenantTargetAuthorizer decides whether principal may act on a tenant, writing the
+// response when it may not (authorizeGrantTenant, authorizeTenantTargetAcrossRootSeam).
+type tenantTargetAuthorizer func(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID, notFound, notFoundCode string) bool
+
+// resolveCreateTenant is resolveGrantCreateTenant with the tenant boundary check supplied.
+func (s *Server) resolveCreateTenant(w http.ResponseWriter, r *http.Request, principal *Principal, requested string, authorize tenantTargetAuthorizer) (string, bool) {
 	tenantID := requested
 	if tenantID == "" {
 		scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
@@ -99,7 +108,7 @@ func (s *Server) resolveGrantCreateTenant(w http.ResponseWriter, r *http.Request
 			return "", false
 		}
 	}
-	if !s.authorizeGrantTenant(w, r, principal, tenantID, "Tenant not found", "TENANT_NOT_FOUND") {
+	if !authorize(w, r, principal, tenantID, "Tenant not found", "TENANT_NOT_FOUND") {
 		return "", false
 	}
 	stored, err := s.tenantManager.GetTenant(r.Context(), tenantID)
@@ -191,6 +200,31 @@ func (s *Server) decodeAutomationGrantCreate(w http.ResponseWriter, r *http.Requ
 	return req, true
 }
 
+// automationListScope returns the tenant ids a list route answers for: the caller's
+// tenant subtree, or for a root-scoped caller the one tenant it selects with ?tenant=
+// (default the root tenant) through the ADR-025 crossing. It writes the response and
+// returns false when the selected tenant is refused.
+func (s *Server) automationListScope(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	if scope.IsRoot() { //architecture:allow-root-scope -- a root caller lists the one tenant it selects, which passes the ADR-025 crossing, never every tenant
+		selected := r.URL.Query().Get("tenant")
+		if selected == "" {
+			selected = s.rootTenantID(r.Context())
+		}
+		tenantID, ok := s.selectAuthorizedTenant(w, r, selected)
+		if !ok {
+			return nil, false
+		}
+		return []string{tenantID}, true
+	}
+	callerTenant, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	var ids []string
+	for id := range s.tenantSubtreeIDs(r.Context(), callerTenant) {
+		ids = append(ids, id)
+	}
+	return ids, true
+}
+
 // handleListAutomationGrants handles GET /api/v1/automation/grants: the grants inside
 // the caller's tenant subtree. The credential is never part of a grant record, so a
 // list can not return it. A root-scoped caller lists one tenant, ?tenant= (default the
@@ -204,35 +238,29 @@ func (s *Server) handleListAutomationGrants(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var scopeIDs []string
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if scope.IsRoot() { //architecture:allow-root-scope -- a root caller lists the one tenant it selects, which passes the ADR-025 crossing, never every tenant
-		selected := r.URL.Query().Get("tenant")
-		if selected == "" {
-			selected = s.rootTenantID(r.Context())
-		}
-		tenantID, ok := s.selectAuthorizedTenant(w, r, selected)
-		if !ok {
-			return
-		}
-		scopeIDs = []string{tenantID}
-	} else {
-		callerTenant, _ := r.Context().Value(ctxkeys.TenantID).(string)
-		for id := range s.tenantSubtreeIDs(r.Context(), callerTenant) {
-			scopeIDs = append(scopeIDs, id)
-		}
-	}
+	serveAutomationList(s, w, r, "automation grants", "grants", s.automationListScope, store.List)
+}
 
-	grants, err := store.List(r.Context(), scopeIDs)
-	if err != nil {
-		s.logger.Error("Failed to list automation grants", "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list automation grants", "INTERNAL_ERROR")
+// serveAutomationList answers a list route of the automation registries: the records
+// of the tenants automationListScope names, as {key: [...], "count": N}. what names
+// the records in the log line of a failure.
+func serveAutomationList[T any](s *Server, w http.ResponseWriter, r *http.Request, what, key string,
+	scope func(http.ResponseWriter, *http.Request) ([]string, bool),
+	list func(context.Context, []string) ([]*T, error)) {
+	scopeIDs, ok := scope(w, r)
+	if !ok {
 		return
 	}
-	if grants == nil {
-		grants = []*AutomationGrant{}
+	records, err := list(r.Context(), scopeIDs)
+	if err != nil {
+		s.logger.Error("Failed to list "+what, "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list "+what, "INTERNAL_ERROR")
+		return
 	}
-	s.writeSuccessResponse(w, map[string]any{"grants": grants, "count": len(grants)})
+	if records == nil {
+		records = []*T{}
+	}
+	s.writeSuccessResponse(w, map[string]any{key: records, "count": len(records)})
 }
 
 // handleRevokeAutomationGrant handles DELETE /api/v1/automation/grants/{id}.
