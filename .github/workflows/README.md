@@ -36,9 +36,10 @@ PR that touches a doc or a workflow file, and a stub that posted there passed be
 the real check reported (PR #6712: its `Build Gate` passed 10.5 minutes early). So
 each stub `needs:` the `docs-only` job, which lists the PR's files through the API
 and classifies them with the base branch's `scripts/ci-path-filter.sh` (suite
-`nondocs`, the same documentation set the real workflows paths-ignore). A stub takes
-its context name only when that printed `nondocs=false`; otherwise it is skipped
-and named `<context> (not a docs-only pull request)`. Any defect yields
+`nondocs`, the same documentation set the real workflows paths-ignore). A stub runs
+only when that printed `nondocs=false`; otherwise it is skipped, and a job skipped
+by its `if:` posts the raw `${{ ... }}` text of its name expression (see below), never
+the context. Any defect yields
 `nondocs=true`: on a real docs-only PR the contexts then stay missing and the PR
 blocks visibly. `integration-tests` has no stub: `test-suite.yml`'s gate posts it on
 every PR. `test_ci_required_context_posters` checks one poster per context on a
@@ -49,7 +50,11 @@ for has finished.
 
 An event-gated stub is weaker than it looks: a job whose `if:` is false still posts
 a check run with conclusion `skipped`, and GitHub accepts that as satisfying a
-required check. Exclusivity is therefore enforced by **trigger**, not by `if:`:
+required check. A skipped job with a plain name posts that name. A skipped job whose
+name is an expression posts the raw `${{ ... }}` text of the expression, not the
+evaluated name (measured on PR #6774); that text never equals a context. Only a job
+that runs gets the evaluated name. Exclusivity is therefore enforced by **trigger**,
+or by a skipped job's name being an expression, never by `if:` on a plain name:
 
 - `cross-platform-build-pr.yml` — `pull_request` (plus `schedule` / `workflow_dispatch` for the daily full Windows run; neither is a queue event)
 - `cross-platform-build.yml` — `merge_group` / `workflow_dispatch` only
@@ -87,10 +92,12 @@ itself with one fixed expression:
 name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
 ```
 
-It posts `trivy-scan` on the listed events and `trivy-scan (schedule)` (and so on)
-elsewhere. `test_ci_required_context_posters` evaluates the names per event and
-fails if any required context is posted on `schedule`, `workflow_dispatch` or
-`push`.
+When the job runs it posts `trivy-scan` on the listed events and
+`trivy-scan (schedule)` (and so on) elsewhere. When its `if:` skips it, it posts the
+raw `${{ ... }}` text of the expression, which is not a context either.
+`test_ci_required_context_posters` evaluates each job's `if:` and name per event,
+fails if any required context is posted on `schedule`, `workflow_dispatch` or `push`,
+and fails if a listed pull-request or queue poster would be skipped.
 
 `ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label>`:
 
@@ -172,7 +179,7 @@ so it can post nothing in the queue, not even a skipped run.
 **Jobs**:
 - `cross-compile-check` — `make build-cross-validate` for all targets (Linux/macOS/Windows AMD64+ARM64)
 - `changes` — classifies the PR's files. Emits `code` (not documentation-only; gates the e2e and compile legs), `macos` (Issue #5974) and one `win_*` output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`, `win_rest`)
-- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate`: the gate job is skipped there and named `Build Gate (schedule)`; nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
+- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate`: the gate job is skipped there and posts the raw `${{ ... }}` text of its name expression; nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
 - `macos-test-compile` — Linux, every code PR: `make test-macos-compile` compiles and links the macOS-shipped test binaries for `darwin/arm64` without running them, so a darwin-only test-build break fails the PR even when the macOS legs are skipped
 - `macos-providers`, `macos-steward` (`features/steward` and `cmd` without `cmd/steward`), `macos-cmd-steward-1`, `macos-cmd-steward-2`, `macos-cmd-steward-3`, `macos-cmd-steward-4` (the four name shards of `cmd/steward`, single-package `go test -v`, `-timeout=6m`), `macos-rest-1`, `macos-rest-2` — native macOS unit tests (`-race`, each `timeout-minutes: 15` with `-timeout` at most that minus 9, Issue #6033), run only when `changes.outputs.macos == 'true'`. `scripts/macos-pr-filter.sh` sets it to `false` only when it ran to completion and no changed file is in the macOS package closure (the `GOOS=darwin` dependency closure of the macOS binaries, their test-only imports except controller-only packages, their directories, `testdata/` trees and embedded files). Any defect in the file list or in `go list` resolves to `true` (fail closed: macOS does not run in the merge queue)
 - `macos-brew-live` (Issue #6464) — `macos-latest`, same `changes.outputs.macos == 'true'` trigger, `timeout-minutes: 15`. Not a unit-test leg: it proves the `package` module started as root runs `brew` as the Homebrew prefix owner (Issue #6459), which the non-root unit legs cannot. It builds the test binary as the runner user (`go test -c -tags brewlive`) and runs only that binary under `sudo` (hosted macOS runners have passwordless `sudo`; Homebrew is at its fixed path, owned by the runner user), restricted to `TestBrewLiveRunsAsPrefixOwner` so no other test runs as root. It installs, lists and removes the `hello` formula and fails if its keg is owned by root
@@ -394,7 +401,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 - `validate-roadmap` — checks `docs/product/roadmap.md` format; runs on `pull_request` and `push`
 - `documentation-summary` — step summary aggregating both jobs
 - `docs-only` — PR only: lists the PR's files through the API and runs the base branch's `scripts/ci-path-filter.sh ... nondocs`; prints `nondocs=false` only for a docs-only PR (fail closed)
-- Stub jobs: `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan` and the advisory `security-validation` — each posts its context only when `docs-only` printed `nondocs=false`; on any other PR it is skipped under `<context> (not a docs-only pull request)`. `unit-tests`, `integration-tests` and `fleet-e2e-tests` are posted by their own workflows on every PR
+- Stub jobs: `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan` and the advisory `security-validation` — each runs and posts its context only when `docs-only` printed `nondocs=false`; on any other PR it is skipped and posts the raw `${{ ... }}` text of its name expression, never the context. `unit-tests`, `integration-tests` and `fleet-e2e-tests` are posted by their own workflows on every PR
 
 **Runtime**: <1 min per job
 

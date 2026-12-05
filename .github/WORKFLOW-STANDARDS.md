@@ -120,39 +120,27 @@ on:
 
 **Problem**: When docs-only PRs don't trigger code workflows, required checks never appear, blocking merge.
 
-**Solution**: Add stub jobs to `documentation.yml` that provide required check names:
+**Solution**: `documentation.yml` carries a stub job per such context. A stub must post
+only on a docs-only PR: `documentation.yml` also triggers on a code PR that touches a
+doc, and a stub that posts there passes before the real check (PR #6712). A skipped
+job still posts a check run, under its plain name if it has one, so a stub with a
+plain name and an event `if:` is not enough.
 
 ```yaml
-# Stub job that satisfies "unit-tests" requirement
-unit-tests:
-  name: unit-tests
-  runs-on: ubuntu-latest
-  if: github.event_name == 'pull_request'
-  steps:
-    - run: echo "✅ Documentation-only PR, skipping unit tests"
-
-# Stub job that satisfies "Build Gate" requirement
 build-gate:
-  name: Build Gate
+  name: ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'Build Gate' || 'Build Gate (not a docs-only pull request)' }}
+  needs: [docs-only]
   runs-on: ubuntu-latest
-  if: github.event_name == 'pull_request'
+  if: github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false'
   steps:
-    - run: echo "✅ Documentation-only PR, skipping build validation"
-
-# Stub job that satisfies "security-deployment-gate" requirement
-security-deployment-gate:
-  name: security-deployment-gate
-  runs-on: ubuntu-latest
-  if: github.event_name == 'pull_request'
-  steps:
-    - run: echo "✅ Documentation-only PR, skipping security scans"
+    - run: echo "Documentation-only PR"
 ```
 
 **Key Points**:
-- Job `name:` must match exactly with the required check name
-- Only run on `pull_request` events (not push or workflow_dispatch)
-- Instant pass (<10 seconds) allows fast docs-only PR merges
-- Code PRs trigger real validation workflows which take precedence
+- The `docs-only` job classifies the PR's files with the base branch's `scripts/ci-path-filter.sh` (suite `nondocs`) and fails closed
+- A job skipped by its `if:` posts the raw `${{ ... }}` text of its name expression, never the context (measured on PR #6774)
+- No `merge_group` trigger in `documentation.yml`
+- `test_ci_required_context_posters` in `scripts/test-scripts.sh` checks every poster; see `.github/workflows/README.md`
 
 ## Job Naming Conventions
 

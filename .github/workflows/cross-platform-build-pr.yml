@@ -29,9 +29,11 @@ name: Cross-Platform Build Validation (PR)
 # they do not touch (scripts/windows-pr-filter.sh), so a daily full run
 # catches flakes and anything the filter misses. Neither event is a merge
 # queue event, so the invariant above holds. Neither posts a `Build Gate`
-# check either: build-gate-pr-stub is skipped on them and is named
-# `Build Gate (schedule)` / `Build Gate (workflow_dispatch)` there. A skipped
-# job still posts a check run, and a skipped `Build Gate` on the develop head
+# check either: build-gate-pr-stub is skipped on them, and a job skipped by its
+# `if:` posts the raw `${{ ... }}` text of its name expression, not the
+# evaluated name (measured on PR #6774), so its check run never carries the
+# context. A skipped job still posts a check run, and under a plain name a
+# skipped `Build Gate` on the develop head
 # would count for a develop -> main pull request with the same head SHA. A failed
 # scheduled run shows only on the Actions run page; nothing notifies anyone of
 # it yet (follow-up, see docs/development/ci-test-tiers.md).

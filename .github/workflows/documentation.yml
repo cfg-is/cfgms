@@ -212,10 +212,14 @@ jobs:
   # posted there passed before the real check reported (PR #6712: this
   # workflow's `Build Gate` passed 10.5 minutes before the real one), which lets
   # auto-merge enqueue early and gives a develop -> main PR (no queue) a green
-  # context the real check has not earned. A skipped stub would still post, so
-  # each stub `needs: docs-only` and takes its context name only when
-  # docs-only printed nondocs=false; otherwise it is skipped and named
-  # `<context> (not a docs-only pull request)`.
+  # context the real check has not earned. A skipped job still posts a check
+  # run, under its plain name if it has one, so each stub `needs: docs-only`,
+  # runs only when docs-only printed nondocs=false, and has an expression for
+  # its name. A job skipped by its `if:` posts the raw `${{ ... }}` text of
+  # that expression as its check name, not the evaluated name (measured on
+  # PR #6774), and that text never equals the context. The expression's
+  # `|| '<context> (not a docs-only pull request)'` branch would apply only
+  # to a stub that runs on another PR, which its `if:` does not allow.
   #
   # docs-only lists the PR's files through the API and classifies them with the
   # base branch's scripts/ci-path-filter.sh (suite `nondocs`), so a PR cannot

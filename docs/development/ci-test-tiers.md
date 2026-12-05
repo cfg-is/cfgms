@@ -74,7 +74,9 @@ and `scripts/test-scripts.sh` pins them per event.
 context on any PR that touched a doc or a workflow file, so on a code PR the stub
 passed before the real check (PR #6712: `Build Gate` 10.5 minutes early). They now
 post only when a `docs-only` job, using the base branch's filter (suite `nondocs`),
-says every file is documentation; the `integration-tests` stub is gone because
+says every file is documentation. On any other PR a stub is skipped, and a job skipped
+by its `if:` posts the raw `${{ ... }}` text of its name expression (measured on PR
+#6774), never the context. The `integration-tests` stub is gone because
 `test-suite.yml`'s gate posts that context on every PR.
 
 **Catch rates behind the decision** (45-day window of queue runs, pulled 2026-12-04 for the
@@ -313,7 +315,8 @@ one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
 macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
 `scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
 filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
-is skipped there and named `Build Gate (schedule)`), because a skipped required check name on the develop head would count for
+is skipped there, and a job skipped by its `if:` posts the raw `${{ ... }}` text of its name expression, not the evaluated
+name, measured on PR #6774), because a skipped required check name on the develop head would count for
 a develop -> main pull request with the same head SHA, and a failed one would read as not green to the test cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
 `scripts/test-scripts.sh` cover the filter and the wiring.
 

@@ -18,9 +18,11 @@ name: Cross-Platform Build Validation
 # The `schedule` trigger is the daily full Postgres + schema-compat run on the
 # default branch (CI trim phase 1b, founder decision A, 2026-12-05): in the
 # merge queue that job runs only when scripts/ci-path-filter.sh finds a change
-# that affects it. `build-gate` is skipped on that event and is named
-# `Build Gate (schedule)` there (as on workflow_dispatch), so no run but a
-# merge-queue run posts the required `Build Gate` context: a scheduled run on the
+# that affects it. `build-gate` is skipped on that event, and a job skipped by
+# its `if:` posts the raw `${{ ... }}` text of its name expression, not the
+# evaluated name (measured on PR #6774). On workflow_dispatch it runs and is
+# named `Build Gate (workflow_dispatch)`. So no run but a merge-queue run posts
+# the required `Build Gate` context: a scheduled run on the
 # develop head must not leave a skipped `Build Gate` that a develop -> main pull
 # request (same head SHA) would count as passing.
 on:
