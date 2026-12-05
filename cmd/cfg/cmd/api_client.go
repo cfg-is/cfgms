@@ -17,9 +17,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/cert"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 // Exact warning and confirmation text — referenced by tests for wording match.
@@ -75,8 +77,15 @@ func requireTLSInsecureForSession() error {
 
 // APIClient provides HTTP client functionality for communicating with the controller API
 type APIClient struct {
-	baseURL          string
-	bearerToken      string
+	baseURL     string
+	bearerToken string
+	// sessionToken is the token of a device-bound bearer session (APIClientConfig.SessionToken).
+	sessionToken string
+	// deviceKey signs the DPoP proof of every request; swapped when the client adopts
+	// another stored session. Nil on a client that sends no proofs.
+	deviceKey atomic.Pointer[deviceKey]
+	// clock is the controller's clock minus this host's, as last learned.
+	clock            clockState
 	webSession       bool       // cookie-session mode (APIClientConfig.WebSession)
 	csrfMu           sync.Mutex // guards csrfToken: several goroutines may share one client
 	csrfToken        string     // sent as X-CSRF-Token on unsafe methods in web-session mode
@@ -117,10 +126,27 @@ func (c *APIClient) BaseURL() string { return c.baseURL }
 // APIClientConfig contains configuration for creating an API client
 type APIClientConfig struct {
 	BaseURL string
-	// BearerToken is sent as "Authorization: Bearer <token>". It carries a
-	// session token (resolveSessionOrBundleClient) — never an API key; the cfg
-	// CLI accepts only mTLS-bundle or session-token credentials (Issue #3688).
-	BearerToken   string
+	// BearerToken is sent as "Authorization: Bearer <token>". It carries a one-time
+	// credential of a sign-in flow (the verifier of a cli-login collect, an enrolment
+	// token, a credential-request collect secret) — never a session token, which goes
+	// in SessionToken, and never an API key; the cfg CLI accepts only mTLS-bundle or
+	// session credentials (Issue #3688).
+	BearerToken string
+	// SessionToken is the token of a device-bound bearer session. It is sent as
+	// "Authorization: DPoP <token>" and requires DeviceKey; NewAPIClient refuses one
+	// without the other, so no client can send a session token without a proof
+	// (ADR-014 Amendment 1). It is mutually exclusive with BearerToken and WebSession.
+	SessionToken string
+	// DeviceKey is the key the client's session is bound to, or the key a sign-in
+	// binds its new session to. When set, every request of the client carries a DPoP
+	// proof made with it. Required with SessionToken and with WebSession.
+	DeviceKey *deviceKey
+	// ClockOffset is the controller's clock minus this host's clock as last learned;
+	// proofs are made on the controller's time. OnClockOffset, when set, is called
+	// with the new value when a controller response shows it has changed by more than
+	// a second, so the caller can keep it beside the session.
+	ClockOffset   time.Duration
+	OnClockOffset func(offset time.Duration)
 	CACertPEM     []byte // CA certificate for server verification (nil to skip verification)
 	ClientCertPEM []byte // Client certificate for mTLS authentication
 	ClientKeyPEM  []byte // Client private key for mTLS authentication
@@ -230,6 +256,9 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 	if err := validateWebSessionConfig(cfg); err != nil {
 		return nil, err
 	}
+	if err := validateDeviceKeyConfig(cfg); err != nil {
+		return nil, err
+	}
 
 	tlsConfig, err := buildClientTLSConfig(cfg)
 	if err != nil {
@@ -254,6 +283,7 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 	client := &APIClient{
 		baseURL:                 cfg.BaseURL,
 		bearerToken:             cfg.BearerToken,
+		sessionToken:            cfg.SessionToken,
 		webSession:              cfg.WebSession,
 		onTokenRenewed:          cfg.OnTokenRenewed,
 		onUnauthorized:          cfg.OnUnauthorized,
@@ -262,6 +292,11 @@ func NewAPIClient(cfg *APIClientConfig) (*APIClient, error) {
 		beforeWebSessionRequest: cfg.BeforeWebSessionRequest,
 		webSessionRecovery:      cfg.WebSessionRecovery,
 		httpClient:              httpClient,
+	}
+	if cfg.DeviceKey != nil {
+		client.setDeviceKey(cfg.DeviceKey)
+		client.clock = clockState{offset: cfg.ClockOffset, notify: cfg.OnClockOffset}
+		httpClient.Transport = &dpopTransport{base: httpClient.Transport, client: client}
 	}
 	if cfg.WebSessionCookie != "" {
 		client.adoptWebSession(cfg.WebSessionCookie, cfg.WebCSRFToken)
@@ -336,6 +371,26 @@ func validateWebSessionConfig(cfg *APIClientConfig) error {
 	u, err := url.Parse(cfg.BaseURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 		return fmt.Errorf("a web session requires an https controller URL")
+	}
+	return nil
+}
+
+// validateDeviceKeyConfig refuses a configuration that could send a session without a
+// proof or with a second credential. A session token and a web session need the device
+// key; a session token excludes every other credential. A key alone (a sign-in over
+// mTLS, the verifier of a cli-login collect, a cli-login lodge) is allowed.
+func validateDeviceKeyConfig(cfg *APIClientConfig) error {
+	if cfg.WebSession && cfg.DeviceKey == nil {
+		return fmt.Errorf("a web session requires a device key: it cannot be used without a proof")
+	}
+	if cfg.SessionToken == "" {
+		return nil
+	}
+	if cfg.DeviceKey == nil {
+		return fmt.Errorf("a session token requires a device key: it cannot be sent without a proof")
+	}
+	if cfg.BearerToken != "" || cfg.WebSession || cfg.ClientCertPEM != nil || cfg.ClientKeyPEM != nil {
+		return fmt.Errorf("a session token cannot be combined with another credential: provide exactly one credential")
 	}
 	return nil
 }
@@ -964,6 +1019,9 @@ func (c *APIClient) heldSessionCookie(value string) bool {
 func (c *APIClient) setCredentialHeaders(req *http.Request, presenceToken string) {
 	if c.bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
+	if c.sessionToken != "" {
+		req.Header.Set("Authorization", dpop.AuthScheme+" "+c.sessionToken)
 	}
 	if csrf := c.webCSRF(); c.webSession && csrf != "" && unsafeMethod(req.Method) {
 		req.Header.Set("X-CSRF-Token", csrf)
@@ -1687,6 +1745,11 @@ func (c *APIClient) parseError(resp *http.Response) error {
 	if err != nil {
 		return fmt.Errorf("API error (status %d)", resp.StatusCode)
 	}
+	return withProofRefusal(resp, body, apiErrorText(resp, body))
+}
+
+// apiErrorText is the generic error of an API error response whose body is already read.
+func apiErrorText(resp *http.Response, body []byte) error {
 
 	// Try to parse as JSON error
 	var errResp struct {
@@ -1705,6 +1768,17 @@ func (c *APIClient) parseError(resp *http.Response) error {
 	// Return raw body as error message
 	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, escapeControl(string(body)))
 }
+
+// holdsBearerSession reports whether the client was built with the token of a stored
+// cfg session (SessionToken), as opposed to a one-time credential in BearerToken.
+func (c *APIClient) holdsBearerSession() bool { return c.sessionToken != "" }
+
+// setDeviceKey replaces the key the client's proofs are made with: the web-session
+// agent swaps it when the client adopts another stored session.
+func (c *APIClient) setDeviceKey(k *deviceKey) { c.deviceKey.Store(k) }
+
+// currentDeviceKey returns the key the next proof is made with, or nil.
+func (c *APIClient) currentDeviceKey() *deviceKey { return c.deviceKey.Load() }
 
 // sessionIssueRequest is the JSON body for POST /api/v1/sessions.
 type sessionIssueRequest struct {

@@ -136,19 +136,57 @@ func (u *countingUnlocker) Lock(ctx context.Context, name string) error {
 
 // ── HTTPS session test server ─────────────────────────────────────────────────
 
-// sessionStub is a minimal HTTPS server that handles /api/v1/sessions endpoints.
-// It tracks issued and revoked sessions for the test assertions.
+// stubRequest is what sessionStub saw of one request.
+type stubRequest struct {
+	method string
+	path   string
+	// scheme is the Authorization scheme ("Bearer", "DPoP") or "" without the header.
+	scheme string
+	// hasProof reports a DPoP header on the request.
+	hasProof bool
+	// thumbprint and algorithm are those of the key whose valid proof the request
+	// carried; empty when the stub did not check a proof or it was not valid.
+	thumbprint string
+	algorithm  string
+	status     int
+}
+
+// sessionStub is a minimal HTTPS server that handles /api/v1/sessions endpoints the way
+// the controller does for device-bound sessions: a session is issued only against a
+// valid DPoP proof and bound to that proof's key; every request with the session token
+// must come as "Authorization: DPoP <token>" with a valid proof of that key. It tracks
+// issued and revoked sessions and everything it saw for the test assertions.
 type sessionStub struct {
 	mu       sync.Mutex
 	sessions map[string]string // sessionID → token
 	revoked  map[string]bool   // sessionID → revoked
-	requests []string          // method+path log for assertions
+	thumbs   map[string]string // sessionID → thumbprint of the key it is bound to
+	log      []stubRequest
+	verifier *proofVerifier
+	// renewTo, when set, is the token the next live-session request is answered with in
+	// X-Session-Token (rolling renewal); the session's token becomes it at once.
+	renewTo string
 
 	// failRevoke, when true, makes DELETE /api/v1/sessions/{id} return 500
 	// without touching sessions/revoked — simulating a genuine server-side
 	// revoke failure (network blip, transient 5xx) rather than a successful
 	// revoke or an already-gone (404) session.
 	failRevoke bool
+}
+
+// newSessionStub makes an empty sessionStub.
+func newSessionStub() *sessionStub {
+	return &sessionStub{sessions: map[string]string{}, revoked: map[string]bool{}}
+}
+
+// proofs returns the stub's proof verifier (made on first use).
+func (s *sessionStub) proofs() *proofVerifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.verifier == nil {
+		s.verifier = newProofVerifier()
+	}
+	return s.verifier
 }
 
 // setFailRevoke sets failRevoke under s.mu — the ServeHTTP handler runs on the
@@ -160,66 +198,159 @@ func (s *sessionStub) setFailRevoke(v bool) {
 	s.failRevoke = v
 }
 
-func (s *sessionStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// requestLog returns a copy of everything the stub saw, oldest first.
+func (s *sessionStub) requestLog() []stubRequest {
 	s.mu.Lock()
-	s.requests = append(s.requests, r.Method+" "+r.URL.Path)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	return append([]stubRequest(nil), s.log...)
+}
+
+// requestsTo returns what the stub saw of requests with this method and path.
+func (s *sessionStub) requestsTo(method, path string) []stubRequest {
+	var out []stubRequest
+	for _, r := range s.requestLog() {
+		if r.method == method && r.path == path {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// renewNext makes the next live-session request renew the session's token to tok.
+func (s *sessionStub) renewNext(tok string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.renewTo = tok
+}
+
+// statusWriter records the status code of a response.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (s *sessionStub) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	v := s.proofs()
+	w := &statusWriter{ResponseWriter: rw, status: http.StatusOK}
+	entry := stubRequest{method: r.Method, path: r.URL.Path, hasProof: len(r.Header.Values("DPoP")) > 0}
+	if scheme, _, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok {
+		entry.scheme = scheme
+	}
+	defer func() {
+		entry.status = w.status
+		s.mu.Lock()
+		s.log = append(s.log, entry)
+		s.mu.Unlock()
+	}()
 
 	w.Header().Set("Content-Type", "application/json")
+	v.writeDate(w)
 
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
-		s.mu.Lock()
-		id := "sess-test-id"
-		tok := strings.Repeat("A", 43) // exactly 43 chars
-		s.sessions[id] = tok
-		s.mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(sessionIssueResponse{
-			SessionID:      id,
-			Token:          tok,
-			IssuedAt:       time.Now(),
-			IdleTTLSeconds: 900,
-			AbsoluteExpiry: time.Now().Add(8 * time.Hour),
-		})
+		s.issue(w, r, v, &entry)
+	case s.requireSessionProof(w, r, v, &entry):
+		s.serveSessionRequest(w, r)
+	}
+}
 
-	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/sessions/"):
-		s.mu.Lock()
-		failing := s.failRevoke
-		s.mu.Unlock()
-		if failing {
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "SIMULATED_REVOKE_FAILURE"})
-			return
-		}
-		id := strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/")
-		s.mu.Lock()
-		s.revoked[id] = true
-		delete(s.sessions, id)
-		s.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": id, "revoked": true})
+// issue answers POST /api/v1/sessions: a valid proof is required and its key is the one
+// the session is bound to.
+func (s *sessionStub) issue(w http.ResponseWriter, r *http.Request, v *proofVerifier, entry *stubRequest) {
+	thumbprint, algorithm, err := v.check(r)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", `DPoP algs="`+v.acceptedAlgorithms()+`"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "INVALID_DPOP_PROOF", "message": "invalid proof"}})
+		return
+	}
+	entry.thumbprint, entry.algorithm = thumbprint, algorithm
+	id := "sess-test-id"
+	tok := strings.Repeat("A", 43) // exactly 43 chars
+	s.mu.Lock()
+	if s.thumbs == nil {
+		s.thumbs = map[string]string{}
+	}
+	s.sessions[id] = tok
+	s.thumbs[id] = thumbprint
+	delete(s.revoked, id)
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(sessionIssueResponse{
+		SessionID:      id,
+		Token:          tok,
+		IssuedAt:       time.Now(),
+		IdleTTLSeconds: 900,
+		AbsoluteExpiry: time.Now().Add(8 * time.Hour),
+	})
+}
 
-	default:
-		// For other requests, check if the bearer token belongs to a live session.
-		authHeader := r.Header.Get("Authorization")
-		tok := strings.TrimPrefix(authHeader, "Bearer ")
-		s.mu.Lock()
-		live := false
-		for _, t := range s.sessions {
-			if t == tok {
-				live = true
-				break
-			}
+// requireSessionProof reports whether the request may go on. A request without an
+// Authorization header is a bundle (mTLS) request and goes on without a proof check. A
+// request with one must carry the token of a live session in the DPoP scheme and a
+// valid proof of the key the session is bound to; else it is answered 401 as an unknown
+// token is.
+func (s *sessionStub) requireSessionProof(w http.ResponseWriter, r *http.Request, v *proofVerifier, entry *stubRequest) bool {
+	header := r.Header.Get("Authorization")
+	if header == "" {
+		return true
+	}
+	scheme, tok, _ := strings.Cut(header, " ")
+	s.mu.Lock()
+	id := ""
+	for sid, t := range s.sessions {
+		if t == tok {
+			id = sid
 		}
-		s.mu.Unlock()
-		if !live && authHeader != "" {
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "SESSION_REVOKED"})
-			return
+	}
+	bound := s.thumbs[id]
+	renewTo := s.renewTo
+	s.mu.Unlock()
+	ok := id != "" && scheme == "DPoP"
+	if ok {
+		thumbprint, algorithm, err := v.check(r)
+		entry.thumbprint, entry.algorithm = thumbprint, algorithm
+		ok = err == nil && thumbprint == bound
+		if ok && renewTo != "" && r.Method != http.MethodDelete {
+			s.mu.Lock()
+			s.sessions[id], s.renewTo = renewTo, ""
+			s.mu.Unlock()
+			w.Header().Set("X-Session-Token", renewTo)
 		}
+	}
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "SESSION_REVOKED"})
+	}
+	return ok
+}
+
+// serveSessionRequest answers a request that passed requireSessionProof.
+func (s *sessionStub) serveSessionRequest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete || !strings.HasPrefix(r.URL.Path, "/api/v1/sessions/") {
 		// Any other live-session request → 200 OK.
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		return
 	}
+	s.mu.Lock()
+	failing := s.failRevoke
+	s.mu.Unlock()
+	if failing {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "SIMULATED_REVOKE_FAILURE"})
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/")
+	s.mu.Lock()
+	s.revoked[id] = true
+	delete(s.sessions, id)
+	s.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": id, "revoked": true})
 }
 
 // ── certificate helpers ───────────────────────────────────────────────────────
@@ -673,12 +804,16 @@ func TestDisconnect_ServerSideRevokeFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, preDisconnect)
 	tokenCopy := preDisconnect.Token
+	// A copy of the token is only as good as the key it is bound to: the check holds both.
+	keyCopy, err := sessionDeviceKey(preDisconnect)
+	require.NoError(t, err)
 
 	checkToken := func(tok string) int {
 		client, cErr := NewAPIClient(&APIClientConfig{
-			BaseURL:     srv.URL,
-			BearerToken: tok,
-			TLSInsecure: true,
+			BaseURL:      srv.URL,
+			SessionToken: tok,
+			DeviceKey:    keyCopy,
+			TLSInsecure:  true,
 		})
 		require.NoError(t, cErr)
 		resp, rErr := client.doRequestWithContentType(context.Background(), http.MethodGet, "/api/v1/status", nil, "")
@@ -867,29 +1002,6 @@ func TestSessionTokenRoundTrip(t *testing.T) {
 	assert.Nil(t, got, "deleted token must not be loadable")
 }
 
-// ── TestUpdateSessionToken ────────────────────────────────────────────────────
-
-func TestUpdateSessionToken(t *testing.T) {
-	store := newTestSessionStore()
-	overrideSessionStore(t, store)
-
-	require.NoError(t, storeSessionToken(&sessionRecord{
-		Token:          "old-token",
-		SessionID:      "up-sid",
-		ControllerURL:  "https://ctrl.local",
-		ConnectionName: "upd",
-		AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
-
-	require.NoError(t, updateSessionToken("new-token"))
-
-	got, err := loadSessionToken()
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "new-token", got.Token, "token must be updated")
-	assert.Equal(t, "up-sid", got.SessionID, "session ID must be unchanged")
-}
-
 // ── TestResolveSessionOrBundleClient_Expiry ───────────────────────────────────
 
 func TestResolveSessionOrBundleClient_ExpiredTokenFallsThrough(t *testing.T) {
@@ -1059,13 +1171,13 @@ func TestSessionTLSInsecureFallbackSkipsVerification(t *testing.T) {
 	// server is untrusted unless verification is genuinely skipped.
 	store := newTestSessionStore()
 	overrideSessionStore(t, store)
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token:          strings.Repeat("G", 43),
 		SessionID:      "insecure-fallback",
 		ControllerURL:  primary.URL,
 		ConnectionName: "insecure",
 		AbsoluteExpiry: time.Now().Add(8 * time.Hour),
-	}))
+	})
 
 	// Confirmation gate: TTY with exactly one line of input available. A second prompt
 	// would read EOF and fail the call, so this input also proves no re-prompt happens.
@@ -1082,7 +1194,10 @@ func TestSessionTLSInsecureFallbackSkipsVerification(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, client)
 
-	primaryTLS := client.httpClient.Transport.(*http.Transport).TLSClientConfig
+	// A session client signs its requests: the TLS settings are those of the transport it wraps.
+	proofTransport, ok := client.httpClient.Transport.(*dpopTransport)
+	require.True(t, ok, "a session client signs every request")
+	primaryTLS := proofTransport.base.(*http.Transport).TLSClientConfig
 	require.True(t, primaryTLS.InsecureSkipVerify,
 		"session client must skip verification under confirmed --tls-insecure")
 
