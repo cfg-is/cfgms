@@ -10,7 +10,7 @@ CFGMS uses GitHub Rulesets to protect branches in a GitFlow-style branching mode
 
 | Branch | Purpose | Required checks | Ruleset ID |
 |--------|---------|-----------------|------------|
-| `main` | Production-ready releases | 4 | 11647678 |
+| `main` | Production-ready releases | 8 | 11647678 |
 | `develop` | Integration branch | **11** | 11647684 |
 | `release/*` | Release candidates | 0 | 11647689 |
 
@@ -48,12 +48,15 @@ cleared those ten.
 | Require conversation resolution | ✅ Yes | All PR comments must be resolved |
 | Status checks required | ✅ Yes | All CI checks must pass |
 
-### Required Status Checks (4 total)
+### Required Status Checks (8 total)
 
 - `unit-tests` - Core functionality validation
 - `integration-tests` - Fast comprehensive + production-critical tests
 - `Build Gate` - Cross-platform compilation + Docker integration tests
 - `security-deployment-gate` - Security vulnerability blocking
+- `release-gate-tests`, `release-gate-production`, `release-gate-security`,
+  `release-gate-zizmor` - posted only by a pull request to main; each passes
+  only when the real jobs it needs ran on that pull request and succeeded
 
 Read the list from the ruleset rather than trusting this page:
 
@@ -62,9 +65,22 @@ gh api repos/cfg-is/cfgms/rulesets/11647678 \
   --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context'
 ```
 
+**Adding the release gates:** the four `release-gate-*` contexts are added to
+this ruleset right after the change that introduces their jobs merges to
+develop (they do not exist before it). Until then the ruleset lists the first
+four only.
+
+**Why the release gates exist:** the merge queue advances develop to the
+commit it tested, and that commit already carries the queue's passing
+`integration-tests`, `security-deployment-gate`, `unit-tests` and `Build Gate`
+check runs. A `develop → main` pull request has that commit as its head, so
+the first four contexts can show green from the queue's runs before the pull
+request's own jobs post. No merge-queue run posts a `release-gate-*` context,
+so they hold the pull request until its own real jobs finish. See
+[.github/workflows/README.md](../../.github/workflows/README.md#release-pull-requests).
+
 **Note**: `main` is reached only by a `develop → main` release PR, so the content
-has already cleared develop's eleven checks. These four re-validate the merge
-commit; they are not the whole of what gated the change.
+has already cleared develop's checks.
 
 ---
 

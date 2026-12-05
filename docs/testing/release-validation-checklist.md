@@ -17,7 +17,14 @@ platform/backend/integration matrix before running checks.
   so a passing required context there is not evidence they ran. The develop -> main
   release pull request runs the real `integration-tests`, `security-deployment-gate`,
   `trivy-scan`, Controller Integration and `zizmor` jobs and its gates require them;
-  check their `(run)`/`(scan)`/`(audit)` jobs on that pull request. `steward-compat-e2e`
+  check their `(run)`/`(scan)`/`(audit)` jobs on that pull request. main's four
+  original contexts can already be green from the merge queue's runs on the same
+  SHA, so check that the four `release-gate-*` contexts (`release-gate-tests`,
+  `release-gate-production`, `release-gate-security`, `release-gate-zizmor`) passed
+  on the pull request itself, from a run of that pull request (see
+  [Release pull requests](../../.github/workflows/README.md#release-pull-requests)).
+  A pull request retargeted from develop to main has no `release-gate-*` run until
+  the next push or a close and reopen. `steward-compat-e2e`
   and Postgres + schema-compat do not run on it: if the release SHA has no green
   scheduled run of those, dispatch each workflow on it
   (`gh workflow run <workflow> --ref <release ref>`) and check the `(run)` jobs.

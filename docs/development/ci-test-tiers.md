@@ -62,6 +62,13 @@ and `scripts/test-scripts.sh` pins them per event.
 "Pull request now" is a pull request to develop. A pull request to main (a release; main
 has no merge queue) runs the real `integration-tests`, `security-deployment-gate`,
 `trivy-scan`, Controller Integration and `zizmor` jobs, and their gates require success.
+Those gates alone do not hold it: the develop head it merges is the commit the merge
+queue tested, which already carries the queue's passing `integration-tests`,
+`security-deployment-gate`, `unit-tests` and `Build Gate` runs. Four `release-gate-*`
+contexts, posted only by a pull request to main and passing only when the real jobs
+they need succeeded on it, are therefore required on main (ruleset 11647678; added
+right after the change that introduced them merges). See
+[Release pull requests](../../.github/workflows/README.md#release-pull-requests).
 
 | Context | Merge queue now | Pull request now | Full run |
 |---|---|---|---|

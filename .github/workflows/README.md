@@ -120,6 +120,57 @@ and fails if a listed pull-request or queue poster would be skipped.
 | `Controller Integration Tests (Linux)` | `production-gates.yml` | `pull_request` | `merge_group` (`controller_integration`) |
 | `Build Gate` (Postgres leg) | `cross-platform-build.yml` | — | `merge_group` (`postgres`) |
 
+### Release pull requests
+
+The merge queue advances develop to the commit it tested, and that commit carries
+the queue's own check runs: `integration-tests` (a stub), `security-deployment-gate`
+(a stub when the entry changed no `deps` input), `unit-tests` (a stub) and the real
+`Build Gate`. A develop -> main pull request has that commit as its head, so main's
+four required contexts can show green from those runs before the pull request's own
+must-succeed gates post.
+
+Four `release-gate-*` contexts close that gap. main's ruleset (11647678) requires
+them; they are added to it right after the change that introduced them merges.
+
+| Context | Workflow | Needs (each must succeed) |
+|---|---|---|
+| `release-gate-tests` | `test-suite.yml` | `unit-tests` (aggregator), `integration-tests (run)` |
+| `release-gate-production` | `production-gates.yml` | `security-deployment-gate (scan)`, `Controller Integration Tests (Linux) (run)` |
+| `release-gate-security` | `security-scan.yml` | `trivy-scan (scan)`, `secret-scan` |
+| `release-gate-zizmor` | `zizmor.yml` | `zizmor (audit)` |
+
+Each job is named
+`${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}`,
+runs on `if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'`
+so it posts a failure when a need failed or was skipped, and checks every need's
+result in `toJSON(needs)` with `jq`. On every other event it is skipped and posts its
+raw name text, so no merge-queue, develop pull request, schedule, dispatch or push run
+posts the plain name.
+
+**Why four contexts, not one.** `needs:` cannot reach a job in another workflow. One
+context would need either copies of the real jobs in one workflow (four suites
+duplicated and drifting), turning the four workflows into reusable workflows (every
+real job's check name changes and the release pull request runs each suite twice), or
+a job that polls the check-runs API (the merge-group runs on the same SHA have the
+same job names, so it would have to tell runs apart by event and wait on them). One
+gate per workflow uses plain `needs:` and adds four names to one ruleset.
+
+**Retargeted pull requests.** `pull_request` here has no `edited` type, so a pull
+request opened against develop and retargeted to main gets no run on retargeting. Its
+`release-gate-*` contexts are missing, which blocks the merge until the next push to
+the head branch or a close and reopen starts the runs. Adding `edited` would re-run
+every suite on every title or body edit of every pull request.
+
+**A docs-only release.** `production-gates.yml` and `security-scan.yml` skip a pull
+request that changes only documentation (`paths-ignore`), so a docs-only develop ->
+main pull request gets no `release-gate-production` or `release-gate-security` and
+stays blocked (main's ruleset has no bypass actors). A release carries code, so this
+is not expected; if it happens, the release has to wait for a code change.
+
+`test_ci_required_context_posters` checks that on a pull request to main exactly these
+four jobs post these names and run, that nothing else posts them on any event, each
+job's `needs:` and `if:`, and its `jq` check against sample needs.
+
 **Path filter.** Each `changes` job runs `scripts/ci-path-filter.sh --base <base_sha>
 --head <head_sha> <suite>...` (merge group: `merge_group.base_sha`/`head_sha`; pull
 request: the PR base and head) and prints `<suite>=true|false`. Any defect — a bad
@@ -232,7 +283,8 @@ so it can post nothing in the queue, not even a skipped run.
 
 **What it does**:
 - `changes` (PR and queue) — `scripts/ci-path-filter.sh` for the `deps` and `nancy` suites
-- `secret-scan` — `trivy fs . --scanners secret --exit-code 1` on every event (no vulnerability database; seconds). `trivy-scan-gate` needs it and fails the `trivy-scan` context unless it succeeded, so a secret blocks every PR and queue entry
+- `secret-scan` — `trivy fs . --scanners secret --exit-code 1` on every event (no vulnerability database; seconds). `trivy-scan-gate` needs it and fails the `trivy-scan` context unless it succeeded, so a secret blocks every PR and queue entry. A canary step first scans a GitHub-token-shaped string generated at run time (outside the checkout, same flags); unless Trivy exits 1 on it, the job fails, so a suppressed rule or a scanner that finds nothing cannot pass silently
+- `release-gate-security` — posted only on a PR to main; passes only when `trivy-scan (scan)` and `secret-scan` succeeded on it (see [Release pull requests](#release-pull-requests))
 - Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on a PR to main, push to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub to develop, queue filter rule, success required on a PR to main)
 - Every `trivy fs` run (here and in `production-gates.yml`) passes `--config <empty file> --secret-config <missing path> --ignorefile .trivyignore`, so a `trivy.yaml` or `trivy-secret.yaml` a PR adds cannot change the scan; Trivy config and ignore files at any depth are `deps` inputs
 - gosec, staticcheck — Go static analysis on PRs
