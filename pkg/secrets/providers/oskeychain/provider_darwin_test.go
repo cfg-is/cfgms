@@ -6,13 +6,18 @@
 package oskeychain
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,11 +28,11 @@ import (
 
 const (
 	// lockedLookupBound is the bound the locked-keychain test puts on each
-	// lookup. In a session with a desktop the `security` tool answers a locked
-	// keychain with the system unlock dialog and waits for a person; a test run
-	// has nobody to answer it, so the lookup is ended at this bound. In a
-	// session without a desktop the tool fails at once and the bound is never
-	// reached. Either way the lookup has failed and must not read as "absent".
+	// lookup and delete. The `security` tool can answer a locked keychain with
+	// the system unlock dialog and then waits for a person; a test run has
+	// nobody to answer it, so the call is ended at this bound. Where the tool
+	// refuses at once the bound is never reached. Either way the call has
+	// failed and must not read as "absent".
 	lockedLookupBound = 5 * time.Second
 
 	// lockedLookupGuard is how long the test waits for a lookup to return
@@ -37,7 +42,81 @@ const (
 	// setupToolBound bounds each `security` call the tests make for setup and
 	// cleanup, so a call that blocks fails the test instead of the whole run.
 	setupToolBound = 30 * time.Second
+
+	// probeBound bounds the look into a keychain after a call that may have
+	// left it waiting for an unlock; no answer within it means "not known".
+	probeBound = 10 * time.Second
+
+	// annotationLimit caps the failure output that TestMain repeats as an
+	// annotation.
+	annotationLimit = 12000
 )
+
+// TestMain runs the tests. On GitHub Actions a failed run also repeats its
+// failure output as an error annotation on the check run. The native macOS
+// legs run `go test` without -v, these tests cannot run anywhere else, and the
+// job log is not readable to everyone who has to act on a failure; the
+// annotations are. The failure is written twice: as a workflow command, and as
+// one line in the file:line:column form that the workflow's Go problem matcher
+// turns into an annotation. Nothing changes for a passing run or outside
+// GitHub Actions.
+func TestMain(m *testing.M) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		os.Exit(m.Run())
+	}
+	stdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		os.Exit(m.Run())
+	}
+	// The testing package writes its report to os.Stdout as it is when the
+	// tests start, so the report is copied to the real stdout and kept.
+	os.Stdout = w
+	var report bytes.Buffer
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(io.MultiWriter(stdout, &report), r)
+	}()
+	code := m.Run()
+	_ = w.Close()
+	<-copied
+	os.Stdout = stdout
+	if code != 0 {
+		command, line := failureAnnotation(report.Bytes())
+		_, _ = fmt.Fprintln(stdout, command)
+		_, _ = fmt.Fprintln(stdout, line)
+	}
+	os.Exit(code)
+}
+
+// failureAnnotation returns the failure part of a test report in the two
+// forms TestMain prints: the workflow command for an error annotation, and one
+// problem-matcher line. Both carry the names of the failed tests and then the
+// report from its first failed test on, cut to annotationLimit. The command
+// has the characters a workflow command reserves escaped; the line has its
+// line breaks replaced.
+func failureAnnotation(report []byte) (command, line string) {
+	text := string(report)
+	var failed []string
+	for _, reportLine := range strings.Split(text, "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(reportLine), "--- FAIL: "); ok {
+			failed = append(failed, name)
+		}
+	}
+	if i := strings.Index(text, "--- FAIL"); i >= 0 {
+		text = text[i:]
+	}
+	if len(text) > annotationLimit {
+		text = text[:annotationLimit] + "\n[cut]"
+	}
+	text = fmt.Sprintf("%d failed: %s\n%s", len(failed), strings.Join(failed, "; "), text)
+	command = "::error title=oskeychain macOS tests::" +
+		strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(text)
+	line = "pkg/secrets/providers/oskeychain/provider_darwin_test.go:1:1: oskeychain macOS tests: " +
+		strings.NewReplacer("\r", "", "\n", " | ").Replace(text)
+	return command, line
+}
 
 // securityOutput runs the real `security` tool for test setup or cleanup under
 // setupToolBound and returns its combined output.
@@ -62,10 +141,11 @@ func runSecurity(t *testing.T, bin string, args ...string) {
 // t.TempDir() and returns a real keychainBackend pointed at it, both as the
 // keychain lookups address and as the default keychain a "not found" answer is
 // confirmed against. The keychain is removed again when the test ends. The
-// user's login keychain and default keychain are never touched. A test run that
-// is killed before its cleanup leaves the file, holding random test values
-// only, and its entry in the user's search list; `security delete-keychain
-// <path>` removes both.
+// user's login keychain, default keychain and search list are never touched:
+// `security create-keychain` with an explicit path that does not contain
+// "/login.keychain" changes neither the search list nor the default keychain. A
+// test run that is killed before its cleanup leaves the file, holding random
+// test values only; `security delete-keychain <path>` removes it.
 func newTestKeychain(t *testing.T) *keychainBackend {
 	t.Helper()
 	bin, err := exec.LookPath("security")
@@ -282,34 +362,297 @@ func TestKeychainGet_DefaultKeychainNotAbsolute(t *testing.T) {
 	}
 }
 
-// TestKeychainGet_ItemOnlyInDefaultKeychain: the search list does not hold the
-// item but the default keychain does (the default keychain is not part of the
-// search list). The default keychain is usable, so the answer of the search,
-// "not found", stands.
+// TestKeychainGet_ItemOnlyInDefaultKeychain: the default keychain holds the
+// item but the keychain the lookup searches does not (the default keychain is
+// not in the search list). What set writes would never be read back, so the
+// lookup fails with an error that names the default keychain and is not "not
+// found", from the backend and through the store, and no error carries the
+// stored value.
 func TestKeychainGet_ItemOnlyInDefaultKeychain(t *testing.T) {
 	b := newTestKeychain(t)
 	other := newTestKeychain(t)
 	key := "cfgms/session/elsewhere-" + randHex(t, 6)
-	addTestItem(t, other, key, "ELSEWHERE-"+randHex(t, 24))
+	value := "ELSEWHERE-" + randHex(t, 24)
+	addTestItem(t, other, key, value)
 	b.defaultKeychain = other.keychain
 
 	_, err := b.get(key)
-	assert.True(t, errors.Is(err, errSecretNotFound),
-		"the search list does not hold the item, got: %v", err)
+	require.Error(t, err, "an item the search list cannot see must not read as absent")
+	t.Logf("backend error for an item only in the default keychain: %v", err)
+	assert.False(t, errors.Is(err, errSecretNotFound), "the default keychain holds the item")
+	assert.Contains(t, err.Error(), "not in the keychain search list")
+	assert.Contains(t, err.Error(), other.keychain, "the error must name the default keychain")
+	assert.NotContains(t, err.Error(), value, "the error must not carry the stored value")
+
+	_, err = newStore(b).GetSecret(context.Background(), key)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound),
+		"the store must not report an item the search list cannot see as a missing secret")
+	assert.NotContains(t, err.Error(), value, "the error must not carry the stored value")
 }
 
-// TestKeychainFileExists pins which files count as "the keychain is there".
-func TestKeychainFileExists(t *testing.T) {
-	dir := t.TempDir()
-	plain := filepath.Join(dir, "a.keychain-db")
-	require.NoError(t, os.WriteFile(plain, nil, 0o600))
-	legacy := filepath.Join(dir, "b.keychain")
-	require.NoError(t, os.WriteFile(legacy+"-db", nil, 0o600))
+// TestKeychainDel_ItemOnlyInDefaultKeychain: del must not report "nothing to
+// delete" for an item the default keychain holds but the searched keychain does
+// not, and it leaves that item in place.
+func TestKeychainDel_ItemOnlyInDefaultKeychain(t *testing.T) {
+	b := newTestKeychain(t)
+	other := newTestKeychain(t)
+	key := "cfgms/session/elsewhere-del-" + randHex(t, 6)
+	value := "ELSEWHERE-" + randHex(t, 24)
+	addTestItem(t, other, key, value)
+	b.defaultKeychain = other.keychain
 
-	assert.True(t, keychainFileExists(plain))
-	assert.True(t, keychainFileExists(legacy), "x.keychain is kept in the file x.keychain-db")
-	assert.False(t, keychainFileExists(filepath.Join(dir, "c.keychain-db")))
-	assert.False(t, keychainFileExists(filepath.Join(dir, "no-such-dir", "d.keychain-db")))
+	err := b.del(key)
+	require.Error(t, err, "del must not report nothing to delete for an item the search list cannot see")
+	t.Logf("backend error for del of an item only in the default keychain: %v", err)
+	assert.Contains(t, err.Error(), "not in the keychain search list")
+
+	got, err := other.get(key)
+	require.NoError(t, err, "the item must still be in the default keychain")
+	assert.Equal(t, value, string(got))
+}
+
+// TestKeychainGet_ItemStoredBetweenSearchesIsReturned: the search does not find
+// the item, the confirmation finds it in the default keychain, and by the time
+// the search list is searched again the item is there too (stored in between).
+// An item the confirmation has seen must not read as absent: get looks once
+// more and returns the value the search list holds.
+func TestKeychainGet_ItemStoredBetweenSearchesIsReturned(t *testing.T) {
+	b := newTestKeychain(t)
+	other := newTestKeychain(t)
+	key := "cfgms/session/between-" + randHex(t, 6)
+	listValue := "LIST-" + randHex(t, 24)
+	addTestItem(t, other, key, "DEFAULT-"+randHex(t, 24))
+	b.defaultKeychain = other.keychain
+
+	// The hook runs on the goroutine of within, so it records its result for
+	// the test goroutine instead of failing the test there.
+	stored := 0
+	var storeErr error
+	b.betweenSearches = func() {
+		stored++
+		_, storeErr = securityOutput(b.bin, "add-generic-password", "-s", serviceName, "-a", key, "-w", listValue, b.keychain)
+	}
+
+	got, err := getWithin(t, b, key)
+	require.NoError(t, storeErr, "storing the item between the searches")
+	require.NoError(t, err, "an item that is in the search list when it is searched again must be returned")
+	assert.Equal(t, listValue, string(got))
+	assert.Equal(t, 1, stored, "the second lookup finds the item, so nothing is confirmed twice")
+}
+
+// TestKeychainDel_ItemStoredBetweenSearchesIsRemoved: the same sequence for
+// del. The item that is in the search list when it is searched again is
+// removed, not reported as "nothing to delete"; the default keychain's own item
+// is left alone.
+func TestKeychainDel_ItemStoredBetweenSearchesIsRemoved(t *testing.T) {
+	b := newTestKeychain(t)
+	other := newTestKeychain(t)
+	key := "cfgms/session/between-del-" + randHex(t, 6)
+	defaultValue := "DEFAULT-" + randHex(t, 24)
+	addTestItem(t, other, key, defaultValue)
+	b.defaultKeychain = other.keychain
+
+	listValue := "LIST-" + randHex(t, 24)
+	stored := 0
+	var storeErr error
+	b.betweenSearches = func() {
+		stored++
+		_, storeErr = securityOutput(b.bin, "add-generic-password", "-s", serviceName, "-a", key, "-w", listValue, b.keychain)
+	}
+
+	delErr := within(t, "del", func() error { return b.del(key) })
+	require.NoError(t, storeErr, "storing the item between the searches")
+	require.NoError(t, delErr, "del must remove the item that is in the search list when it is searched again")
+	assert.Equal(t, 1, stored)
+	assert.False(t, itemExists(t, b.bin, b.keychain, key), "the item must be gone from the searched keychain")
+
+	got, err := other.get(key)
+	require.NoError(t, err, "the default keychain's item is not what del addressed")
+	assert.Equal(t, defaultValue, string(got))
+}
+
+// TestKeychainDel_LockedKeychainIsBounded: del of an item in a locked keychain
+// returns within the bound: with an error that says the macOS keychain failed,
+// or with nil and the item removed.
+func TestKeychainDel_LockedKeychainIsBounded(t *testing.T) {
+	b := newTestKeychain(t)
+	key := "cfgms/session/locked-del-" + randHex(t, 6)
+	value := "LOCKED-" + randHex(t, 24)
+	addTestItem(t, b, key, value)
+
+	runSecurity(t, b.bin, "lock-keychain", b.keychain)
+	b.timeout = lockedLookupBound
+
+	err := within(t, "del on a locked keychain", func() error { return b.del(key) })
+	assertDelOutcome(t, err, b.bin, b.keychain, key, value)
+}
+
+// TestKeychainGet_UnopenableDefaultKeychainIsNotNotFound: the searched keychain
+// works and does not hold the key, but the default keychain file cannot be
+// opened or is not a keychain file. That is an unavailable keychain, not an
+// absent item, for get, GetSecret and del. An item the search finds is still
+// returned: the confirmation runs only for a "not found" answer.
+func TestKeychainGet_UnopenableDefaultKeychainIsNotNotFound(t *testing.T) {
+	b := newTestKeychain(t)
+	otherKey := "cfgms/session/other-" + randHex(t, 6)
+	otherValue := "OTHER-" + randHex(t, 24)
+	addTestItem(t, b, otherKey, otherValue)
+	b.timeout = lockedLookupBound
+
+	cases := []struct {
+		name  string
+		build func(t *testing.T, file string)
+		perm  bool
+	}{
+		{"not a keychain file", func(t *testing.T, file string) { writeNotKeychain(t, file) }, false},
+		{"empty file", func(t *testing.T, file string) { require.NoError(t, os.WriteFile(file, nil, 0o600)) }, false},
+		{"a directory", func(t *testing.T, file string) { require.NoError(t, os.Mkdir(file, 0o700)) }, false},
+		{"a named pipe", func(t *testing.T, file string) { require.NoError(t, syscall.Mkfifo(file, 0o600)) }, false},
+		{"a keychain file of another format version", func(t *testing.T, file string) {
+			require.NoError(t, os.WriteFile(file, []byte("kych\x00\x02\x00\x00"+randHex(t, 32)), 0o600))
+		}, false},
+		{"no read permission", func(t *testing.T, file string) {
+			require.NoError(t, os.WriteFile(file, []byte(keychainFileHeader+randHex(t, 32)), 0o600))
+			makeUnreadable(t, file)
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "broken.keychain-db")
+			tc.build(t, file)
+			b.defaultKeychain = file
+			absentKey := "cfgms/session/absent-" + randHex(t, 6)
+
+			assertUnavailable(t, b, absentKey, "macOS keychain unavailable", otherValue)
+			// The searched keychain works, so the failure comes from the file
+			// check and not from a tool that gave no answer.
+			_, err := getWithin(t, b, absentKey)
+			assert.NotErrorIs(t, err, context.DeadlineExceeded)
+			if tc.perm {
+				assert.ErrorIs(t, err, fs.ErrPermission, "the error must wrap the open error of the file")
+			}
+
+			got, err := getWithin(t, b, otherKey)
+			require.NoError(t, err, "an item the search finds must still be returned")
+			assert.Equal(t, otherValue, string(got))
+		})
+	}
+}
+
+// TestCheckKeychainFile pins which files count as a usable keychain file: a
+// regular file that opens and starts with the keychain file header, and nothing
+// else. A named pipe in the keychain's place is refused without blocking.
+func TestCheckKeychainFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(content string) func(string) error {
+		return func(file string) error { return os.WriteFile(file, []byte(content), 0o600) }
+	}
+	cases := []struct {
+		name  string
+		build func(file string) error
+		ok    bool
+	}{
+		{"header and more bytes", write(keychainFileHeader + "more"), true},
+		{"exactly the header", write(keychainFileHeader), true},
+		{"signature with another format version", write("kych\x00\x02\x00\x00more"), false},
+		{"signature only", write("kych"), false},
+		{"empty", write(""), false},
+		{"other bytes", write("bplist00rest"), false},
+		{"missing file", func(string) error { return nil }, false},
+		{"a directory", func(file string) error { return os.Mkdir(file, 0o700) }, false},
+		{"a named pipe", func(file string) error { return syscall.Mkfifo(file, 0o600) }, false},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(dir, fmt.Sprintf("case-%d.keychain-db", i))
+			require.NoError(t, tc.build(file))
+			// Under the guard: a check that blocks on the file is a failure.
+			err := within(t, "checkKeychainFile", func() error { return checkKeychainFile(file) })
+			if tc.ok {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.True(t, strings.HasPrefix(err.Error(), "cannot be opened") ||
+				strings.HasPrefix(err.Error(), "is not a keychain file"), "got %v", err)
+		})
+	}
+}
+
+// TestCheckKeychainFile_RealKeychains: a keychain the tool just created and the
+// host's own default keychain both pass checkKeychainFile, so a healthy keychain
+// is never refused.
+func TestCheckKeychainFile_RealKeychains(t *testing.T) {
+	b := newTestKeychain(t)
+	file, ok := keychainFile(b.keychain)
+	require.True(t, ok, "the keychain the tool created must be there")
+	assert.NoError(t, checkKeychainFile(file), "a keychain the tool created must pass")
+
+	host := &keychainBackend{bin: b.bin}
+	ctx, cancel := context.WithTimeout(context.Background(), setupToolBound)
+	defer cancel()
+	path, err := host.defaultKeychainPath(ctx)
+	require.NoError(t, err, "the host must have a default keychain")
+	file, ok = keychainFile(path)
+	require.True(t, ok, "the host's default keychain %q must be there", path)
+	assert.NoError(t, checkKeychainFile(file), "the host's default keychain must pass")
+}
+
+// TestKeychainFile pins which file holds the keychain named path, by the
+// tool's own rule, and when the keychain counts as missing.
+func TestKeychainFile(t *testing.T) {
+	touch := func(file string) string {
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+		return file
+	}
+	// A user's keychain directory: "x.keychain" is kept in "x.keychain-db"
+	// once that file exists.
+	userDir := filepath.Join(t.TempDir(), "Library", "Keychains")
+	plain := touch(filepath.Join(userDir, "a.keychain-db"))
+	legacy := filepath.Join(userDir, "b.keychain")
+	touch(legacy + "-db")
+	both := touch(filepath.Join(userDir, "c.keychain"))
+	touch(both + "-db")
+	old := touch(filepath.Join(userDir, "d.keychain"))
+	named := touch(filepath.Join(userDir, "i.keychain-db"))
+	touch(named + "-db")
+
+	// Anywhere else the tool opens exactly the file it was given.
+	elsewhere := t.TempDir()
+	outside := touch(filepath.Join(elsewhere, "e.keychain"))
+	touch(outside + "-db")
+	onlyDB := filepath.Join(elsewhere, "f.keychain")
+	touch(onlyDB + "-db")
+
+	cases := []struct {
+		name string
+		path string
+		want string
+		ok   bool
+	}{
+		{"the named file", plain, plain, true},
+		{"user directory: the -db file holds a keychain named without it", legacy, legacy + "-db", true},
+		{"user directory: the -db file wins when both are there", both, both + "-db", true},
+		{"user directory: no -db file, the named file", old, old, true},
+		{"user directory: a name that ends in -db gets no second -db", named, named, true},
+		{"user directory: nothing there", filepath.Join(userDir, "g.keychain"), "", false},
+		{"elsewhere: the named file, also beside a -db file", outside, outside, true},
+		{"elsewhere: a -db file alone does not hold a keychain named without it", onlyDB, "", false},
+		{"elsewhere: no such directory", filepath.Join(elsewhere, "no-such-dir", "h.keychain-db"), "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file, ok := keychainFile(tc.path)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.want, file)
+		})
+	}
+
+	assert.False(t, inUserKeychainDir("/Library/Keychains/System.keychain"), "the system keychain directory")
+	assert.False(t, inUserKeychainDir("/System/Library/Keychains/SystemRootCertificates.keychain"))
+	assert.True(t, inUserKeychainDir("/Users/op/Library/Keychains/login.keychain-db"))
 }
 
 // TestDefaultKeychainPath_FromTheTool: on a host with a default keychain the
@@ -434,4 +777,228 @@ func TestIsItemNotFound(t *testing.T) {
 			assert.Equal(t, tc.want, isItemNotFound(tc.status, []byte(tc.stderr)))
 		})
 	}
+}
+
+// getWithin runs b.get(key) under the within guard.
+func getWithin(t *testing.T, b *keychainBackend, key string) ([]byte, error) {
+	t.Helper()
+	var got []byte
+	err := within(t, "get", func() error {
+		var getErr error
+		got, getErr = b.get(key)
+		return getErr
+	})
+	return got, err
+}
+
+// assertUnavailable checks the end behaviour for a keychain that cannot be
+// used: get, GetSecret and del of key all fail under the within guard, none
+// reads as "not found", the get and del errors contain want,
+// and no get or GetSecret error carries any of values.
+func assertUnavailable(t *testing.T, b *keychainBackend, key, want string, values ...string) {
+	t.Helper()
+	_, getErr := getWithin(t, b, key)
+	require.Error(t, getErr, "get must fail")
+	t.Logf("backend error for get: %v", getErr)
+	assert.False(t, errors.Is(getErr, errSecretNotFound), "an unusable keychain is not an absent item")
+	assert.Contains(t, getErr.Error(), want)
+	for _, value := range values {
+		assert.NotContains(t, getErr.Error(), value, "the error must not carry a stored value")
+	}
+
+	err := within(t, "GetSecret", func() error {
+		_, storeErr := newStore(b).GetSecret(context.Background(), key)
+		return storeErr
+	})
+	require.Error(t, err, "GetSecret must fail")
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound),
+		"the store must not report an unusable keychain as a missing secret")
+	for _, value := range values {
+		assert.NotContains(t, err.Error(), value, "the error must not carry a stored value")
+	}
+
+	err = within(t, "del", func() error { return b.del(key) })
+	require.Error(t, err, "del must not report nothing to delete")
+	t.Logf("backend error for del: %v", err)
+	assert.Contains(t, err.Error(), want)
+}
+
+// assertDelOutcome checks what del reported. An error must say the macOS
+// keychain failed, must not repeat the tool's "deleted" line and must not carry
+// value. A reported success must have removed the item from the keychain at
+// keychainPath. The look into the keychain may get no answer when the keychain
+// was left waiting for an unlock; the item's state is then not known and only
+// logged. A reported failure with the item gone is logged, not failed: whether
+// the tool can fail after it removed the item is not pinned here.
+func assertDelOutcome(t *testing.T, delErr error, bin, keychainPath, key, value string) {
+	t.Helper()
+	exists, known := itemState(bin, keychainPath, key)
+	if delErr != nil {
+		t.Logf("del reported a failure (item still there: %t, known: %t): %v", exists, known, delErr)
+		assert.Contains(t, delErr.Error(), "macOS keychain")
+		assert.NotContains(t, delErr.Error(), "has been deleted",
+			"a failed delete must not repeat the tool's line that the password has been deleted")
+		assert.NotContains(t, delErr.Error(), value, "the error must not carry the stored value")
+		return
+	}
+	t.Logf("del reported success (item still there: %t, known: %t)", exists, known)
+	if known {
+		assert.False(t, exists, "a delete that reports success must remove the item")
+	}
+}
+
+// itemState looks whether the keychain at keychainPath holds an item for key.
+// The search is attribute-only (no -w, no -g), so it never reads the value.
+// known is false when the tool gave no answer within probeBound or an answer
+// other than found or "item not found".
+func itemState(bin, keychainPath, key string) (exists, known bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), probeBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "find-generic-password", "-s", serviceName, "-a", key, keychainPath) //nolint:gosec // test probe: fixed tool, discrete args, no shell
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, true
+	}
+	if ctx.Err() == nil && isItemNotFound(exitStatus(err), out) {
+		return false, true
+	}
+	return false, false
+}
+
+// itemExists reports whether the unlocked keychain at keychainPath holds an
+// item for key, and fails the test when the tool cannot say.
+func itemExists(t *testing.T, bin, keychainPath, key string) bool {
+	t.Helper()
+	exists, known := itemState(bin, keychainPath, key)
+	require.True(t, known, "security find-generic-password in %s gave no usable answer", keychainPath)
+	return exists
+}
+
+// writeNotKeychain writes 4096 random bytes to file that do not start with the
+// keychain file header.
+func writeNotKeychain(t *testing.T, file string) {
+	t.Helper()
+	buf := make([]byte, 4096)
+	_, err := rand.Read(buf)
+	require.NoError(t, err)
+	if buf[0] == keychainFileHeader[0] {
+		buf[0] ^= 0xff
+	}
+	require.NoError(t, os.WriteFile(file, buf, 0o600))
+}
+
+// makeUnreadable takes every permission bit off file and restores 0o600 when
+// the test ends.
+func makeUnreadable(t *testing.T, file string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a file with no permission bits, so this case cannot be built")
+	}
+	require.NoError(t, os.Chmod(file, 0))
+	t.Cleanup(func() {
+		if err := os.Chmod(file, 0o600); err != nil {
+			t.Logf("restore mode of %s: %v", file, err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Shipped configuration
+//
+// This test runs the backend exactly as platformNewBackend builds it: no
+// keychain named, so lookups and deletes use the user's keychain search list,
+// and a "not found" answer is confirmed against the default keychain the tool
+// reports. It runs against a throwaway home directory, so the real search list
+// and default keychain of the machine are never changed: the `security` tool
+// reads the user's search list and default keychain from
+// $HOME/Library/Preferences/com.apple.security.plist and takes the home
+// directory from HOME. isolateHome points HOME at a fresh temporary directory
+// and proves that the tool follows it; otherwise the test stops.
+//
+// A test that uses isolateHome is not parallel: t.Setenv forbids it.
+// ---------------------------------------------------------------------------
+
+// isolateHome points HOME at a fresh empty home directory for the rest of the
+// test and proves that the `security` tool follows it. It returns the tool and
+// the home directory.
+func isolateHome(t *testing.T) (bin, home string) {
+	t.Helper()
+	bin, err := exec.LookPath("security")
+	require.NoError(t, err, "the macOS `security` tool must be on PATH")
+
+	realOut, realErr := securityOutput(bin, "default-keychain")
+	require.NoError(t, realErr,
+		"the test needs a host with a default keychain to prove that the throwaway HOME is honoured: %s", realOut)
+	realDefault := parseDefaultKeychain(realOut)
+
+	home, err = filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	for _, dir := range []string{
+		filepath.Join(home, "Library", "Preferences"),
+		filepath.Join(home, "Library", "Keychains"),
+	} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	t.Setenv("HOME", home)
+
+	// The host has a default keychain (checked above). In the empty home the
+	// tool must either name one inside that home or run to its end and report
+	// that there is none. Anything else (the host's keychain, no answer, a tool
+	// that was ended) proves nothing, and the test stops before any call that
+	// writes a setting.
+	out, err := securityOutput(bin, "default-keychain")
+	if err == nil {
+		named := parseDefaultKeychain(out)
+		if !strings.HasPrefix(named, home+string(filepath.Separator)) || named == realDefault {
+			t.Fatalf("the security tool does not follow HOME (it names the default keychain %q with HOME=%q); "+
+				"the test refuses to change keychain settings", named, home)
+		}
+	} else if exitStatus(err) <= 0 {
+		t.Fatalf("security default-keychain gave no usable answer in the throwaway home (%v: %s); "+
+			"the test refuses to change keychain settings", err, out)
+	}
+	return bin, home
+}
+
+// shippedBackend returns the backend exactly as platformNewBackend builds it.
+func shippedBackend(t *testing.T) *keychainBackend {
+	t.Helper()
+	got, err := platformNewBackend()
+	require.NoError(t, err)
+	b, ok := got.(*keychainBackend)
+	require.True(t, ok, "platformNewBackend must return a *keychainBackend")
+	require.True(t, b.available(), "the macOS `security` tool must be on PATH")
+	require.Empty(t, b.keychain, "the shipped backend names no keychain")
+	require.Empty(t, b.defaultKeychain, "the shipped backend asks the tool for the default keychain")
+	return b
+}
+
+// TestShippedConfig_NoDefaultKeychainIsNotNotFound: with the shipped
+// configuration and a home that has no default keychain at all, a lookup is an
+// unavailable keychain, never "not found", and del does not report "nothing to
+// delete".
+func TestShippedConfig_NoDefaultKeychainIsNotNotFound(t *testing.T) {
+	isolateHome(t)
+	b := shippedBackend(t)
+	b.timeout = lockedLookupBound
+
+	key := "cfgms/session/shipped-nodefault-" + randHex(t, 6)
+	_, err := getWithin(t, b, key)
+	require.Error(t, err, "with no default keychain a lookup must fail")
+	t.Logf("backend error with no default keychain: %v", err)
+	assert.False(t, errors.Is(err, errSecretNotFound), "no default keychain is not an absent item")
+	assert.Contains(t, err.Error(), "macOS keychain")
+
+	err = within(t, "GetSecret", func() error {
+		_, storeErr := newStore(b).GetSecret(context.Background(), key)
+		return storeErr
+	})
+	require.Error(t, err, "with no default keychain GetSecret must fail")
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound),
+		"the store must not report a missing default keychain as a missing secret")
+
+	err = within(t, "del", func() error { return b.del(key) })
+	require.Error(t, err, "with no default keychain del must not report nothing to delete")
+	t.Logf("backend error for del with no default keychain: %v", err)
 }
