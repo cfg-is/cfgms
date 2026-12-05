@@ -638,7 +638,12 @@ Get details of a specific script execution.
 Retry a failed script execution.
 
 **Authentication:** Required  
-**Required permission:** `steward:execute-scripts`
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge.
 
 **Parameters:**
 
@@ -739,7 +744,14 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 Runs a library script on the stewards the `target` selector matches.
 
-**Required permission:** `steward:execute-scripts` (strong assurance)
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge. `POST /api/v1/runs/command` and
+`DELETE /api/v1/runs/{run_id}` share the permission and need a Strong session, but take
+no tap.
 
 Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
 
@@ -1250,7 +1262,12 @@ ECDSA P-256 keypair locally and submits only the public key here. The CA never s
 a private key for this credential.
 
 **Authentication:** Required (mTLS admin certificate, `AssuranceStrong`)  
-**Required permission:** `signing-credential:request`
+**Required permission:** `signing-credential:request`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="signing-credential:request"` in the challenge.
 
 **Tenant scope:** the issued credential is bound exclusively to the caller's own
 identity (`CommonName`/`ClientID` are always the authenticated principal's own, never
@@ -1416,7 +1433,12 @@ confirm that it exists).
 Update an existing role owned by the authenticated caller's tenant.
 
 **Authentication:** Required  
-**Required permission:** `rbac:update-role`
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
 
 **Parameters:**
 
@@ -2136,7 +2158,12 @@ The same report for the subtree of one tenant, with real client names and IDs.
 Invoke a justified, 30-minute break-glass elevation into a tenant. Only a root-scoped caller subject to the tenant-crossing boundary may call it (`403 NOT_ROOT_SCOPED` otherwise), and not on the root tenant (`403 ROOT_TENANT_NOT_CROSSABLE`).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-break-glass`
+**Required permission:** `tenant:crossing-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-break-glass"` in the challenge.
 
 **Request body:**
 
@@ -2164,7 +2191,12 @@ No crossing is created on any `400`.
 Approve a pending break-glass crossing. The caller must be a root-scoped principal other than the invoker. The crossing becomes `approved` and its 30-minute window restarts at approval time. The audit entry is `tenant.crossing_break_glass_approved` (critical severity).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-approve-break-glass` (Strong assurance with user presence)
+**Required permission:** `tenant:crossing-approve-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-approve-break-glass"` in the challenge.
 
 **Response (`200 OK`):** the approved crossing record, in the crossing response shape (see [Crossing response](#crossing-response)), with `approval_state: "approved"`.
 
@@ -2667,7 +2699,14 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Create a new workflow definition.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Request Body:**
 
@@ -2712,7 +2751,14 @@ Get the latest version of a workflow by name.
 
 Replace a workflow definition. Creates a new stored version; the `name` field in the body is ignored — the path `{id}` sets the workflow name.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
@@ -2728,7 +2774,14 @@ A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is ref
 
 Delete all stored versions of a workflow.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
@@ -2951,6 +3004,18 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 
 Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`server.go:717`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
+**Permission and assurance (applies to every endpoint below):** every trigger route
+needs `trigger:manage`, and from a human session a Strong session. Four routes also
+take a presence tap from a human session, a fresh `X-Presence-Token` for each request:
+`POST /api/v1/triggers`, `PUT /api/v1/triggers/{id}`,
+`POST /api/v1/triggers/{id}/enable` and `POST /api/v1/triggers/{id}/execute`. The other
+six take no tap: `GET /api/v1/triggers/health`, `GET /api/v1/triggers`,
+`GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`,
+`POST /api/v1/triggers/{id}/disable` and `GET /api/v1/triggers/{id}/executions`. A
+scoped API key that holds `trigger:manage` needs no tap and no Strong session on any
+trigger route. Create, update and manual execute also need `workflow:execute`, checked
+after the tap; a caller without it gets `403`.
+
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
 endpoints: a tenant-scoped caller's own tenant; for a root-scoped caller the
@@ -2994,7 +3059,13 @@ Health status of the trigger subsystem.
 
 Create a new trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Request Body:**
 
@@ -3072,7 +3143,13 @@ Get a trigger by ID.
 
 Update a trigger. The `{id}` path value overrides any `id` field in the body.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3105,7 +3182,13 @@ Delete a trigger.
 
 Enable a previously disabled trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3145,7 +3228,13 @@ Disable an active trigger without deleting it.
 
 Manually fire a trigger immediately, bypassing its schedule or conditions.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3391,7 +3480,14 @@ One setting for the whole cell, off by default. `GET` returns `{ "enabled": fals
 
 #### Start a rollout
 
-`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute. The start is refused, and no rollout record is created, in these cases:
+`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+**Required permission:** `installer:dispatch:steward`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="installer:dispatch:steward"` in the challenge. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` share the permission but take no tap.
+
+The start is refused, and no rollout record is created, in these cases:
 
 | Status | Code | Meaning |
 |---|---|---|
