@@ -119,6 +119,7 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
         github.ref == 'refs/heads/main' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule'
@@ -320,10 +321,11 @@ jobs:
       - name: security-deployment-gate gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.security-deployment-gate.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" security-deployment-gate
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" security-deployment-gate "$BASE_REF"
 
 
   # ============================================================================
@@ -518,6 +520,7 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.controller_integration != 'false') ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
         github.ref == 'refs/heads/main' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule'
@@ -736,7 +739,8 @@ jobs:
       - name: Controller Integration gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.integration-tests-controller.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.controller_integration }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" "Controller Integration Tests (Linux)"
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" "Controller Integration Tests (Linux)" "$BASE_REF"

@@ -687,9 +687,11 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # No `needs:`: on pull_request and merge_group this job is skipped at once,
-    # so the gate below is not held behind the unit-test legs.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+    # No `needs:`: on merge_group and a pull request to develop this job is
+    # skipped at once, so the gate below is not held behind the unit-test
+    # legs. A pull request to main (a release; main has no merge queue) runs
+    # it for real.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -799,8 +801,9 @@ jobs:
       - name: integration-tests gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.integration-tests.result }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests "$BASE_REF"
 
   # Test summary and validation
   test-summary:
@@ -823,7 +826,7 @@ jobs:
         if [[ "${{ needs.integration-tests.result }}" == "success" ]]; then
           echo "✅ **Integration Tests**: Passed" >> $GITHUB_STEP_SUMMARY
         elif [[ "${{ needs.integration-tests.result }}" == "skipped" ]]; then
-          echo "⏭️ **Integration Tests**: Not run on this event (main push, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
+          echo "⏭️ **Integration Tests**: Not run on this event (pull requests to main, main push, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
         else
           echo "❌ **Integration Tests**: Failed" >> $GITHUB_STEP_SUMMARY
         fi

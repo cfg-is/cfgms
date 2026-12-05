@@ -110,5 +110,6 @@ jobs:
       - name: steward-compat-e2e gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.steward-compat-e2e.result }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group none "" "" steward-compat-e2e
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group none "" "" steward-compat-e2e "$BASE_REF"

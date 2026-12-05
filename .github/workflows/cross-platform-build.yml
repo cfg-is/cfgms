@@ -331,7 +331,7 @@ jobs:
           echo "::error::Native Build (Linux) result '${NATIVE_RESULT}' is not acceptable"
           failed=1
         fi
-        if ! bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres; then
+        if ! bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres ""; then
           failed=1
         fi
 

@@ -10,7 +10,7 @@
 #
 # Usage:
 #   scripts/ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> \
-#                           <changes_result> <filter_output> <label>
+#                           <changes_result> <filter_output> <label> <base_ref>
 #
 #   event           github.event_name
 #   run_result      needs.<real job>.result
@@ -22,8 +22,15 @@
 #   filter_output   the filter's output for this suite (only read on a filter
 #                   event)
 #   label           for messages only
+#   base_ref        github.base_ref (the pull request's target branch; empty
+#                   on other events)
 #
 # Rule:
+#   pull request   to main: passes only when the real job succeeded, whatever
+#                  the lists say. main has no merge queue, so a develop -> main
+#                  release pull request is the last check before main; the
+#                  real job runs on it (its `if:` names
+#                  `github.base_ref == 'main'`).
 #   stub event     passes only when the real job was skipped. A real job that
 #                  ran there means its `if:` was changed: fail, so the change
 #                  is noticed.
@@ -41,8 +48,8 @@
 
 set -euo pipefail
 
-if [ "$#" -ne 7 ]; then
-    echo "usage: $0 <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label>" >&2
+if [ "$#" -ne 8 ]; then
+    echo "usage: $0 <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label> <base_ref>" >&2
     exit 2
 fi
 
@@ -53,6 +60,7 @@ filter_events="$4"
 changes_result="$5"
 filter_output="$6"
 label="$7"
+base_ref="$8"
 
 if [ -z "$event" ]; then
     echo "::error::${label}: no event name" >&2
@@ -76,6 +84,10 @@ in_list "$event" "$filter_events" && is_filter=true
 if [ "$is_stub" = true ] && [ "$is_filter" = true ]; then
     echo "::error::${label}: event '${event}' is listed as both a stub and a filter event" >&2
     exit 2
+fi
+if [ "$event" = "pull_request" ] && [ "$base_ref" = "main" ]; then
+    is_stub=false
+    is_filter=false
 fi
 
 if [ "$is_stub" = true ]; then

@@ -73,7 +73,8 @@ jobs:
       !cancelled() && (
         github.event_name == 'push' ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'false')
+        (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'false') ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main')
       )
     runs-on: ubuntu-latest
     permissions:
@@ -112,7 +113,8 @@ jobs:
       - name: zizmor gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.zizmor.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.zizmor }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group pull_request "$CHANGES_RESULT" "$FILTER_OUTPUT" zizmor
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group pull_request "$CHANGES_RESULT" "$FILTER_OUTPUT" zizmor "$BASE_REF"

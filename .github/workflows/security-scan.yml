@@ -145,6 +145,7 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
         github.ref == 'refs/heads/main' ||
         startsWith(github.ref, 'refs/tags/v') ||
         github.event_name == 'workflow_dispatch' ||
@@ -242,10 +243,11 @@ jobs:
       - name: trivy-scan gate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.trivy-scan.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan "$BASE_REF"
 
   # Go dependency scan. Since the CI trim phase 1b (founder decision A,
   # 2026-12-05) it runs on a pull request and in the merge queue only when the
@@ -475,6 +477,7 @@ jobs:
         GOSEC_RESULT: ${{ needs.gosec-scan.result }}
         STATICCHECK_RESULT: ${{ needs.staticcheck-scan.result }}
         EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
         IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
         IS_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot' }}
         CHANGES_RESULT: ${{ needs.changes.result }}
@@ -516,6 +519,7 @@ jobs:
         #                             (suite `nancy`); required on schedule
         #   trivy                     filtered on merge_group (suite `deps`);
         #                             required on main, release tags, schedule
+        #                             and a pull request to main
         #
         # workflow_dispatch runs every job; trivy is required there.
         gate_failed=0
@@ -562,7 +566,11 @@ jobs:
             filtered "nancy-scan" "$NANCY_RESULT" "$NANCY_CHANGES"
             required "gosec-scan" "$GOSEC_RESULT"
             required "staticcheck-scan" "$STATICCHECK_RESULT"
-            off_split "trivy-scan" "$TRIVY_RESULT"
+            if [ "$BASE_REF" = "main" ]; then
+              required "trivy-scan" "$TRIVY_RESULT"
+            else
+              off_split "trivy-scan" "$TRIVY_RESULT"
+            fi
             ;;
           merge_group)
             filtered "trivy-scan" "$TRIVY_RESULT" "$DEPS_CHANGES"
