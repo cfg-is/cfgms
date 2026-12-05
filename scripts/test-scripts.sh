@@ -1512,7 +1512,16 @@ job_if_expr() {
 # or empty (either: the job may post X).
 CI_PR_SCENARIO=""
 ci_eval_job_name() {
+    ci_eval_job_name_v "$@" || return 1
+    printf '%s\n' "$CI_EVAL_NAME"
+}
+
+# ci_eval_job_name_v: ci_eval_job_name into CI_EVAL_NAME, without a
+# subshell (the posters test evaluates thousands of names).
+CI_EVAL_NAME=""
+ci_eval_job_name_v() {
     local raw="$1" ev="$2" list ctx alt
+    CI_EVAL_NAME=""
     local head='${{ contains(fromJSON('"'"'['
     local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
     if [[ "$raw" == "$dhead"* ]]; then
@@ -1521,9 +1530,9 @@ ci_eval_job_name() {
             return 1
         fi
         if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" != code ]]; then
-            printf '%s\n' "$ctx"
+            CI_EVAL_NAME="$ctx"
         else
-            printf '%s (not a docs-only pull request)\n' "$ctx"
+            CI_EVAL_NAME="$ctx (not a docs-only pull request)"
         fi
         return 0
     fi
@@ -1534,11 +1543,11 @@ ci_eval_job_name() {
         if [[ "$alt" != "$ctx" || "$raw" != *" ({0})', github.event_name) }}" || "$raw" != *"]'), github.event_name) && '"* ]]; then
             return 1
         fi
-        if [[ ",$list," == *",\"$ev\","* ]]; then printf '%s\n' "$ctx"; else printf '%s (%s)\n' "$ctx" "$ev"; fi
+        if [[ ",$list," == *",\"$ev\","* ]]; then CI_EVAL_NAME="$ctx"; else CI_EVAL_NAME="$ctx ($ev)"; fi
         return 0
     fi
     [[ "$raw" == *'${{'* ]] && return 1
-    printf '%s\n' "$raw"
+    CI_EVAL_NAME="$raw"
 }
 
 # ci_job_runs <if> <event>: whether a job with that `if:` runs on <event>.
@@ -1750,21 +1759,22 @@ test_ci_gate_jobs_wiring() {
 # docs/** does not run (a docs-only PR); with `code` every pull_request
 # workflow runs (a PR changing code and docs matches every filter here).
 ci_context_posters() {
-    local ev="$1" f raw wf job cond nm mode hasdocs
+    local ev="$1" raw wf job cond nm mode hasdocs skip=0
     shift
-    for f in "$@"; do
-        mode=none; hasdocs=0
+        # One awk reads every workflow: a TRIGGER line per workflow the event
+        # triggers, then its jobs.
         while IFS=$'\t' read -r raw wf job cond; do
             if [[ "$raw" == TRIGGER ]]; then
-                mode="$wf"; hasdocs="$job"
+                mode="$wf"; hasdocs="$job"; skip=0
                 if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" == docs ]]; then
                     if [[ "$mode" == paths && "$hasdocs" != 1 ]] || [[ "$mode" == ignore && "$hasdocs" == 1 ]]; then
-                        break
+                        skip=1
                     fi
                 fi
                 continue
             fi
-            nm=$(ci_eval_job_name "$raw" "$ev") || nm="UNPARSED ${raw}"
+            [[ "$skip" == 1 ]] && continue
+            if ci_eval_job_name_v "$raw" "$ev"; then nm="$CI_EVAL_NAME"; else nm="UNPARSED ${raw}"; fi
             ci_job_runs "$cond" "$ev"
             case $? in
                 0) printf '%s|%s|%s\n' "$nm" "$wf" "$job" ;;
@@ -1776,7 +1786,16 @@ ci_context_posters() {
                 *) printf 'UNPARSED-IF %s|%s|%s|if: %s\n' "$nm" "$wf" "$job" "$cond" ;;
             esac
         done < <(
-        awk -v ev="$ev" -v wf="$(basename "$f")" '
+        awk -v ev="$ev" '
+            function flush(   i) {
+                if (hit) {
+                    print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
+                    for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] "\t" jif[order[i]]
+                }
+                hit = 0; inev = 0; mode = ""; hasdocs = 0; n = 0; top = ""; inif = 0
+                split("", order); split("", jname); split("", jif)
+            }
+            FNR == 1 { if (NR > 1) flush(); wf = FILENAME; sub(/.*\//, "", wf) }
             function val(line,    v) {
                 v = line
                 sub(/^[^:]*:[[:space:]]*/, "", v)
@@ -1801,13 +1820,8 @@ ci_context_posters() {
             }
             top == "jobs" && inif && /^      / { v = $0; sub(/^[[:space:]]+/, "", v); jif[job] = jif[job] (jif[job] == "" ? "" : " ") v; next }
             top == "jobs" && /^    [^ ]/ { inif = 0 }
-            END {
-                if (!hit) exit
-                print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
-                for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] "\t" jif[order[i]]
-            }
-        ' "$f")
-    done
+            END { flush() }
+        ' "$@")
 }
 
 # The posting jobs per required context and event. Each line is
@@ -1886,16 +1900,32 @@ docs_only_job_ok() {
 # tables above, and no workflow defines two jobs with the same required
 # context name (a same-file sibling posts `skipped` while a needs:-delayed
 # gate is still waiting).
+# ci_posters_for <dir> <event> [scenario]: ci_context_posters of every
+# workflow in <dir> into CI_POSTERS_CACHE[<event>/<scenario>], computed once
+# per ci_posters_ok call (it is the slow part).
+declare -A CI_POSTERS_CACHE=()
+ci_posters_for() {
+    local key="$2/${3:-}"
+    if [[ -z "${CI_POSTERS_CACHE[$key]+set}" ]]; then
+        CI_POSTERS_CACHE[$key]=$(CI_PR_SCENARIO="${3:-}" ci_context_posters "$2" "$1"/*.yml)
+    fi
+    CI_POSTERS="${CI_POSTERS_CACHE[$key]}"
+}
+
 ci_posters_ok() {
-    local dir="$1" contexts got want f dup
+    local dir="$1" contexts got want f dup all
+    CI_POSTERS_CACHE=()
     contexts=$(cut -d'|' -f1 <<< "$CI_POSTERS_MERGE_GROUP" | sort -u)
-    got=$(ci_context_posters merge_group "$dir"/*.yml | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - | sort)
+    ci_posters_for "$dir" merge_group
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS" | sort)
     want=$(sort <<< "$CI_POSTERS_MERGE_GROUP")
     if [[ "$got" != "$want" ]]; then
         echo "merge_group posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
         return 1
     fi
-    got=$( { ci_context_posters pull_request "$dir"/*.yml; ci_context_posters pull_request_target "$dir"/*.yml; } \
+    ci_posters_for "$dir" pull_request; all="$CI_POSTERS"
+    ci_posters_for "$dir" pull_request_target
+    got=$(printf '%s\n%s\n' "$all" "$CI_POSTERS" \
         | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - | sort -u)
     want=$(sort <<< "$CI_POSTERS_PULL_REQUEST")
     if [[ "$got" != "$want" ]]; then
@@ -1906,8 +1936,8 @@ ci_posters_ok() {
     five=$(cut -d'|' -f1 <<< "$CI_POSTERS_DOCS_ONLY_PR" | sort -u)
     for scen in docs code; do
         if [[ "$scen" == docs ]]; then table="$CI_POSTERS_DOCS_ONLY_PR"; else table="$CI_POSTERS_CODE_AND_DOCS_PR"; fi
-        got=$(CI_PR_SCENARIO="$scen" ci_context_posters pull_request "$dir"/*.yml \
-            | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$five") - | sort)
+        ci_posters_for "$dir" pull_request "$scen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$five") - <<< "$CI_POSTERS" | sort)
         want=$(sort <<< "$table")
         if [[ "$got" != "$want" ]]; then
             echo "pull_request ($scen PR) posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
@@ -1917,16 +1947,17 @@ ci_posters_ok() {
     docs_only_job_ok "$dir/documentation.yml" || return 1
     # Outside the pull-request and queue events no job may post a required
     # context at all: the develop head is also a develop -> main PR head.
-    local ev all bad
+    local ev bad
     for ev in schedule workflow_dispatch push; do
-        got=$(ci_context_posters "$ev" "$dir"/*.yml | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") -)
+        ci_posters_for "$dir" "$ev"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS")
         if [[ -n "$got" ]]; then
             echo "$ev posts required contexts: $(tr '\n' ' ' <<< "$got")" >&2
             return 1
         fi
     done
     for ev in merge_group pull_request pull_request_target schedule workflow_dispatch push; do
-        all=$(ci_context_posters "$ev" "$dir"/*.yml)
+        ci_posters_for "$dir" "$ev"; all="$CI_POSTERS"
         # An expression name other than the form above (a matrix name, say)
         # is an error only if it could produce a required context; an `if:`
         # the evaluator does not know is an error on a job named like one.
@@ -1996,15 +2027,74 @@ test_ci_required_context_posters() {
     log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), none on schedule, workflow_dispatch or push; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
 }
 
-# ci_path_filter_ok <filter> <root>: fail-closed defects, then fixture cases
-# against the real package graph (cheap checks first, so a mutation fails
-# fast). Prints the first wrong verdict on stderr.
+# ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and
+# replays its recorded stdout, stderr and exit status when `go list` is
+# called again with the same arguments, working directory and GOOS,
+# CGO_ENABLED and GOFLAGS. Every other go command runs the real go. The
+# path-filter test runs the filter some 200 times against one unchanged
+# tree; its closure `go list -deps -test` calls repeat verbatim, so the
+# recorded output is exactly what the real go prints. A mutation that
+# changes a go list call (a package spec, a tag) misses and runs the real
+# one. Use <dir> for one test run only: the tree must not change under it.
+ci_go_list_memo() {
+    local dir="$1" real
+    real=$(command -v go) || return 1
+    mkdir -p "$dir/rec" || return 1
+    cat > "$dir/go" <<EOF
+#!/usr/bin/env bash
+[ "\${1:-}" = list ] || exec "$real" "\$@"
+rec="$dir/rec/\$(printf '%s\\0' "\$PWD" "\${GOOS:-}" "\${CGO_ENABLED:-}" "\${GOFLAGS:-}" "\$@" | sha256sum | cut -c1-64)"
+if [ ! -f "\$rec.rc" ]; then
+    "$real" "\$@" > "\$rec.out.\$\$" 2> "\$rec.err.\$\$"
+    echo "\$?" > "\$rec.rc.\$\$"
+    mv "\$rec.out.\$\$" "\$rec.out" && mv "\$rec.err.\$\$" "\$rec.err" && mv "\$rec.rc.\$\$" "\$rec.rc"
+fi
+cat "\$rec.out"
+cat "\$rec.err" >&2
+exit "\$(cat "\$rec.rc")"
+EOF
+    chmod +x "$dir/go"
+}
+
+# The path filter's fixture cases, verdicts in suite order: zizmor deps
+# nancy controller_integration postgres.
+# label|verdicts|files (comma separated; all must exist in the tree)
+CI_PF_CASES=(
+    "database provider|false false false true true|pkg/storage/providers/database/alert_store.go"
+    "package outside both closures|false false false false false|OTHER_GO"
+    "a workflow|true false false true true|.github/workflows/zizmor.yml"
+    "docs only|false false false false false|docs/development/ci-test-tiers.md,README.md"
+    "go.mod|false true true true true|go.mod"
+    "the filter itself|true true true true true|scripts/ci-path-filter.sh"
+    "npm lockfile|false true false false false|web/package-lock.json"
+    "frontend source|false false false false false|web/src/main.tsx"
+    "Dockerfile|false true false true true|cmd/controller/Dockerfile"
+    "migration|false false false false true|PG_MIGRATION"
+    "controller server|false false false true true|features/controller/server/server.go"
+    "unrelated scripts and tooling|false false false false false|scripts/test-scripts.sh,.claude/agents/techlead.md"
+    "Postgres init SQL|false false false true true|PG_INIT_SQL"
+    "nancy ignore list|false false true false false|.nancy-ignore"
+    "golangci config|false false false false false|.golangci.yml"
+    "cfg binary built at test time (module_distribution_test.go)|false false false true false|cmd/cfg/main.go"
+    "package only the test-time cfg build reaches|false false false true false|pkg/credential/unlocker.go"
+    "package only the test-time cfg build reaches (migrate)|false false false true false|pkg/migrate/migrate.go"
+    "yaml_module test binary (testdata package)|false false false true false|features/steward/execution/testdata/yaml_module/main.go"
+    "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
+    "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
+)
+
+# ci_path_filter_ok <filter> <root> [only]: fail-closed defects, then fixture
+# cases against the real package graph (cheap checks first, so a mutation
+# fails fast). Prints the first wrong verdict on stderr. [only] is a comma
+# list of the checks to run: `defects` and case labels from CI_PF_CASES
+# (each mutation runs the checks that catch it).
 ci_path_filter_ok() {
-    local filter="$1" root="$2" tmp out want label
+    local filter="$1" root="$2" only="${3:-}" tmp out want label
     tmp=$(mktemp -d)
     local suites="zizmor deps nancy controller_integration postgres"
 
     # Fail closed: every defect is `true` for every suite asked for.
+    if [[ -z "$only" || ",$only," == *",defects,"* ]]; then
     local all_true='zizmor=true deps=true nancy=true controller_integration=true postgres=true '
     # shellcheck disable=SC2086
     out=$(bash "$filter" --root "$root" --files "$tmp/missing.txt" $suites 2>/dev/null | tr '\n' ' ')
@@ -2027,6 +2117,7 @@ ci_path_filter_ok() {
     printf 'newtopdir/config.yaml\n' > "$tmp/unknown.txt"
     out=$(bash "$filter" --root "$root" --files "$tmp/unknown.txt" controller_integration postgres 2>/dev/null | tr '\n' ' ')
     [[ "$out" == "controller_integration=true postgres=true " ]] || { echo "unknown path: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    fi
 
     # Facts about today's graph the cases rely on; fail loud if they stop
     # holding, so a case does not silently test nothing.
@@ -2048,34 +2139,10 @@ ci_path_filter_ok() {
         rm -rf "$tmp"; return 1
     fi
 
-    # verdicts in suite order: zizmor deps nancy controller_integration postgres
-    # label|verdicts|files (comma separated; all must exist in the tree)
-    local -a cases=(
-        "database provider|false false false true true|pkg/storage/providers/database/alert_store.go"
-        "package outside both closures|false false false false false|OTHER_GO"
-        "a workflow|true false false true true|.github/workflows/zizmor.yml"
-        "docs only|false false false false false|docs/development/ci-test-tiers.md,README.md"
-        "go.mod|false true true true true|go.mod"
-        "the filter itself|true true true true true|scripts/ci-path-filter.sh"
-        "npm lockfile|false true false false false|web/package-lock.json"
-        "frontend source|false false false false false|web/src/main.tsx"
-        "Dockerfile|false true false true true|cmd/controller/Dockerfile"
-        "migration|false false false false true|PG_MIGRATION"
-        "controller server|false false false true true|features/controller/server/server.go"
-        "unrelated scripts and tooling|false false false false false|scripts/test-scripts.sh,.claude/agents/techlead.md"
-        "Postgres init SQL|false false false true true|PG_INIT_SQL"
-        "nancy ignore list|false false true false false|.nancy-ignore"
-        "golangci config|false false false false false|.golangci.yml"
-        "cfg binary built at test time (module_distribution_test.go)|false false false true false|cmd/cfg/main.go"
-        "package only the test-time cfg build reaches|false false false true false|pkg/credential/unlocker.go"
-        "package only the test-time cfg build reaches (migrate)|false false false true false|pkg/migrate/migrate.go"
-        "yaml_module test binary (testdata package)|false false false true false|features/steward/execution/testdata/yaml_module/main.go"
-        "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
-        "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
-    )
     local row files verdicts f
-    for row in "${cases[@]}"; do
+    for row in "${CI_PF_CASES[@]}"; do
         IFS='|' read -r label verdicts files <<< "$row"
+        [[ -z "$only" || ",$only," == *",$label,"* ]] || continue
         files=${files//PG_MIGRATION/$pg_mig}
         files=${files//PG_INIT_SQL/$pg_sql}
         files=${files//OTHER_GO/$other_go}
@@ -2120,6 +2187,20 @@ test_ci_path_filter() {
         log_fail "ci-path-filter: go is not on PATH (the closure suites need go list)"
         return
     fi
+    local memo
+    memo=$(mktemp -d)
+    if ! ci_go_list_memo "$memo"; then
+        log_fail "ci-path-filter: cannot set up the go list recorder"
+        rm -rf "$memo"; return
+    fi
+    PATH="$memo:$PATH" ci_path_filter_checks "$filter"
+    rm -rf "$memo"
+}
+
+# ci_path_filter_checks <filter>: the body of test_ci_path_filter, run with
+# the go list recorder first on PATH.
+ci_path_filter_checks() {
+    local filter="$1" err
     err=$(ci_path_filter_ok "$filter" "$PWD" 2>&1 >/dev/null) || {
         log_fail "ci-path-filter: $err"
         return
@@ -2136,29 +2217,40 @@ test_ci_path_filter() {
     done
 
     # Mutations: the copy runs from a scratch scripts/ directory against the
-    # real tree (--root), so each one changes only the filter.
-    local tmp_dir label m expr
+    # real tree (--root), so each one changes only the filter. Each runs only
+    # the checks that catch it (label|checks|sed expression; checks are
+    # `defects` and CI_PF_CASES labels), so a mutation costs a few filter
+    # runs, not a full pass.
+    local tmp_dir label m expr checks c known row
     tmp_dir="$(mktemp -d)"
     local -a muts=(
-        'fail_closed prints false|s/do echo "${s}=true"; done/do echo "${s}=false"; done/'
-        'unknown paths do not run|s/echo "an unclassified path changed: $f"; return 0/continue/'
-        "workflows dropped from the shared always list|s|^    '\\.github/workflows/\\*' '\\.github/scripts/\\*'\$|    'none/*'|"
-        'Go sources in non-test closure packages ignored|s/\\.(go|s|S|/\\.(nomatch|s|S|/'
-        'repository readers unclassified|s/^            printf .%s\\n. features\/controller\/server pkg\/cert ;;$/            : ;;/'
-        'embedded files ignored (F3)|s/^            if (f in F) { print f; found = 1; exit 0 }$/            if (0) { }/'
-        'deleted files in closure packages ignored (F8)|s/^                if grep -qxF "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
-        'test-time go build packages dropped from the spec (B1)|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
-        'go build test files unclassified (rule 4b)|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
+        'fail_closed prints false|defects|s/do echo "${s}=true"; done/do echo "${s}=false"; done/'
+        'unknown paths do not run|defects|s/echo "an unclassified path changed: $f"; return 0/continue/'
+        "workflows dropped from the shared always list|a workflow|s|^    '\\.github/workflows/\\*' '\\.github/scripts/\\*'\$|    'none/*'|"
+        'Go sources in non-test closure packages ignored|database provider,controller server|s/\\.(go|s|S|/\\.(nomatch|s|S|/'
+        'repository readers unclassified|package outside both closures|s/^            printf .%s\\n. features\/controller\/server pkg\/cert ;;$/            : ;;/'
+        'embedded files ignored (F3)|embedded non-Go file outside any test package|s/^            if (f in F) { print f; found = 1; exit 0 }$/            if (0) { }/'
+        'deleted files in closure packages ignored (F8)|non-Go file deleted from a closure package|s/^                if grep -qxF "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
+        'test-time go build packages dropped from the spec (B1)|cfg binary built at test time (module_distribution_test.go),package only the test-time cfg build reaches|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
+        'go build test files unclassified (rule 4b)|package outside both closures|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
     )
     for m in "${muts[@]}"; do
-        label="${m%%|*}"; expr="${m#*|}"
+        label="${m%%|*}"; m="${m#*|}"; checks="${m%%|*}"; expr="${m#*|}"
+        # Every named check must exist, or the mutation would run nothing.
+        IFS=',' read -ra known <<< "$checks"
+        for c in "${known[@]}"; do
+            [[ "$c" == defects ]] && continue
+            for row in "${CI_PF_CASES[@]}"; do [[ "${row%%|*}" == "$c" ]] && continue 2; done
+            log_fail "ci-path-filter mutation (${label}) names no such case: ${c}"
+            rm -rf "$tmp_dir"; return
+        done
         rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts"
         sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
         if cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"; then
             log_fail "ci-path-filter mutation (${label}) changed nothing (test is vacuous)"
             rm -rf "$tmp_dir"; return
         fi
-        if ci_path_filter_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$PWD" 2>/dev/null; then
+        if ci_path_filter_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$PWD" "$checks" 2>/dev/null; then
             log_fail "ci-path-filter check accepted a mutation: ${label}"
             rm -rf "$tmp_dir"; return
         fi
