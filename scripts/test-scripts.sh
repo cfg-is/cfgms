@@ -1504,9 +1504,29 @@ job_if_expr() {
 # so a scheduled, manual or push run on the develop head posts `X (schedule)`,
 # never a skipped `X` that a develop -> main pull request (same head SHA) would
 # count. Any other `${{` in a name, or a malformed form, is an error (exit 1).
+#
+# documentation.yml's docs-only stubs use a second form,
+#   ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'X' || 'X (not a docs-only pull request)' }}
+# which posts X only on a docs-only pull request. CI_PR_SCENARIO picks the
+# pull request being modelled: `docs` (docs-only), `code` (code beside docs)
+# or empty (either: the job may post X).
+CI_PR_SCENARIO=""
 ci_eval_job_name() {
     local raw="$1" ev="$2" list ctx alt
     local head='${{ contains(fromJSON('"'"'['
+    local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
+    if [[ "$raw" == "$dhead"* ]]; then
+        ctx=${raw#"$dhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${dhead}${ctx}' || '${ctx} (not a docs-only pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" != code ]]; then
+            printf '%s\n' "$ctx"
+        else
+            printf '%s (not a docs-only pull request)\n' "$ctx"
+        fi
+        return 0
+    fi
     if [[ "$raw" == "$head"* ]]; then
         list=${raw#"$head"}; list=${list%%"]')"*}
         ctx=${raw#*"&& '"}; ctx=${ctx%%"' ||"*}
@@ -1667,11 +1687,26 @@ test_ci_gate_jobs_wiring() {
 # ignored: a filtered workflow may still post), with the job name evaluated
 # for <event> (ci_eval_job_name; an unparsed name prints UNPARSED). A job
 # whose `if:` is false still posts a `skipped` run, so every job counts.
+#
+# With CI_PR_SCENARIO=docs and <event> pull_request, a workflow whose
+# pull_request trigger has `paths:` without docs/** or `paths-ignore:` with
+# docs/** does not run (a docs-only PR); with `code` every pull_request
+# workflow runs (a PR changing code and docs matches every filter here).
 ci_context_posters() {
-    local ev="$1" f raw wf job nm
+    local ev="$1" f raw wf job nm mode hasdocs
     shift
     for f in "$@"; do
+        mode=none; hasdocs=0
         while IFS=$'\t' read -r raw wf job; do
+            if [[ "$raw" == TRIGGER ]]; then
+                mode="$wf"; hasdocs="$job"
+                if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" == docs ]]; then
+                    if [[ "$mode" == paths && "$hasdocs" != 1 ]] || [[ "$mode" == ignore && "$hasdocs" == 1 ]]; then
+                        break
+                    fi
+                fi
+                continue
+            fi
             nm=$(ci_eval_job_name "$raw" "$ev") || nm="UNPARSED ${raw}"
             printf '%s|%s|%s\n' "$nm" "$wf" "$job"
         done < <(
@@ -1685,10 +1720,19 @@ ci_context_posters() {
                 return v
             }
             /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
-            top == "on" && $0 ~ ("^  " ev ":") { hit = 1; next }
+            top == "on" && $0 ~ ("^  " ev ":") { hit = 1; inev = 1; next }
+            top == "on" && /^  [A-Za-z_]+:/ { inev = 0; next }
+            top == "on" && inev && /^    paths:/ { mode = "paths"; next }
+            top == "on" && inev && /^    paths-ignore:/ { mode = "ignore"; next }
+            top == "on" && inev && /^    [A-Za-z_-]+:/ { inlist = 0 }
+            top == "on" && inev && mode != "" && /^      - [\047"]?docs\/\*\*[\047"]?/ { hasdocs = 1; next }
             top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); order[++n] = job; jname[job] = job; next }
             top == "jobs" && /^    name:/ { jname[job] = val($0); next }
-            END { if (hit) for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] }
+            END {
+                if (!hit) exit
+                print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
+                for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i]
+            }
         ' "$f")
     done
 }
@@ -1714,9 +1758,10 @@ trivy-scan|security-scan.yml|trivy-scan-gate
 unit-tests|test-suite.yml|unit-tests
 unit-tests|unit-tests-queue-stub.yml|unit-tests-mq-stub
 zizmor|zizmor.yml|zizmor-gate'
-# pull_request (and pull_request_target): a second poster only where the two
-# workflows' path filters are complements (documentation.yml covers
-# docs-only PRs; codeql-stub.yml covers non-Go PRs).
+# pull_request (and pull_request_target): every job that may post, across
+# all pull requests. The second poster of a context is documentation.yml's
+# docs-only stub (it posts only on a docs-only PR, checked by the tables
+# below) or codeql-stub.yml (non-Go PRs).
 CI_POSTERS_PULL_REQUEST='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
 Build Gate|documentation.yml|build-gate
 CLA signature check|cla-check.yml|cla-check
@@ -1726,7 +1771,6 @@ Controller Integration Tests (Linux)|documentation.yml|integration-tests-control
 Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
 fleet-e2e-tests|fleet-e2e-pr-stub.yml|fleet-e2e-pr-stub
 frontend-checks|frontend-ci.yml|frontend-checks
-integration-tests|documentation.yml|integration-tests
 integration-tests|test-suite.yml|integration-tests-gate
 security-deployment-gate|documentation.yml|security-deployment-gate
 security-deployment-gate|production-gates.yml|security-deployment-gate-result
@@ -1735,6 +1779,38 @@ trivy-scan|documentation.yml|trivy-scan
 trivy-scan|security-scan.yml|trivy-scan-gate
 unit-tests|test-suite.yml|unit-tests
 zizmor|zizmor.yml|zizmor-gate'
+
+# The five contexts documentation.yml used to stub: exactly one poster on a
+# docs-only PR and exactly one, the real workflow's, on a PR that changes
+# code beside docs (PR #6712: the docs stub's `Build Gate` passed 10.5
+# minutes before the real one).
+CI_POSTERS_DOCS_ONLY_PR='Build Gate|documentation.yml|build-gate
+Controller Integration Tests (Linux)|documentation.yml|integration-tests-controller
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|documentation.yml|security-deployment-gate
+trivy-scan|documentation.yml|trivy-scan'
+CI_POSTERS_CODE_AND_DOCS_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+trivy-scan|security-scan.yml|trivy-scan-gate'
+
+# docs_only_job_ok <documentation.yml>: the docs-only classifier fails closed
+# (nondocs=true unless the base branch's filter printed exactly false).
+docs_only_job_ok() {
+    local block
+    block=$(wf_job_block "$1" docs-only)
+    [[ -n "$block" ]] || { echo "docs-only job not found" >&2; return 1; }
+    grep -qxF '          ref: ${{ github.event.pull_request.base.sha }}' <<< "$block" \
+        || { echo "docs-only does not check out the base branch's filter" >&2; return 1; }
+    grep -qxF '          result="nondocs=true"' <<< "$block" \
+        || { echo "docs-only does not start from nondocs=true" >&2; return 1; }
+    [[ $(grep -c 'result="nondocs=false"' <<< "$block") -eq 1 ]] \
+        && grep -qF 'if [ "$status" -eq 0 ] && [ "$out" = "nondocs=false" ]; then' <<< "$block" \
+        || { echo "docs-only sets nondocs=false other than on the filter's exact false" >&2; return 1; }
+    grep -qF '[ "$listed" -eq "$CHANGED_FILES" ]' <<< "$block" \
+        || { echo "docs-only does not check the files API listed every file" >&2; return 1; }
+}
 
 # ci_posters_ok <dir>: the posters of every required context match the
 # tables above, and no workflow defines two jobs with the same required
@@ -1756,6 +1832,19 @@ ci_posters_ok() {
         echo "pull_request posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
         return 1
     fi
+    local scen table five
+    five=$(cut -d'|' -f1 <<< "$CI_POSTERS_DOCS_ONLY_PR" | sort -u)
+    for scen in docs code; do
+        if [[ "$scen" == docs ]]; then table="$CI_POSTERS_DOCS_ONLY_PR"; else table="$CI_POSTERS_CODE_AND_DOCS_PR"; fi
+        got=$(CI_PR_SCENARIO="$scen" ci_context_posters pull_request "$dir"/*.yml \
+            | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$five") - | sort)
+        want=$(sort <<< "$table")
+        if [[ "$got" != "$want" ]]; then
+            echo "pull_request ($scen PR) posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+            return 1
+        fi
+    done
+    docs_only_job_ok "$dir/documentation.yml" || return 1
     # Outside the pull-request and queue events no job may post a required
     # context at all: the develop head is also a develop -> main PR head.
     local ev all bad
@@ -1788,7 +1877,7 @@ ci_posters_ok() {
 }
 
 test_ci_required_context_posters() {
-    log_test "Testing which workflow jobs post each required context on merge_group and pull_request, and that none does on schedule, workflow_dispatch or push (stub exclusivity)..."
+    log_test "Testing which workflow jobs post each required context on merge_group, pull_request (docs-only and code PRs) and none on schedule, workflow_dispatch or push (stub exclusivity)..."
 
     local dir=.github/workflows err
     err=$(ci_posters_ok "$dir" 2>&1 >/dev/null) || {
@@ -1802,9 +1891,14 @@ test_ci_required_context_posters() {
         "integration-tests PR stub restored beside the gate|test-suite.yml|s/^  integration-tests:\$/  integration-tests-pr-stub:\n    name: integration-tests\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests:/"
         "merge_group added to the fleet-e2e PR stub|fleet-e2e-pr-stub.yml|s/^  pull_request:\$/  merge_group:\n  pull_request:/"
         "real Controller Integration job named like the context|production-gates.yml|s/^    name: Controller Integration Tests (Linux) (run)\$/    name: Controller Integration Tests (Linux)/"
-        "merge_group added to documentation.yml and to its trivy-scan stub's events|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/;s/\[\"pull_request\"\]'), github.event_name) && 'trivy-scan'/[\"pull_request\",\"merge_group\"]'), github.event_name) \&\& 'trivy-scan'/"
+        "merge_group added to documentation.yml with its trivy-scan stub named for merge_group|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/;/^  trivy-scan:\$/,/^    name:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\",\"merge_group\"]'), github.event_name) \&\& 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}/}"
         "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
         "unit-tests aggregator names its scheduled run like the context|test-suite.yml|s/format('unit-tests ({0})', github.event_name)/'unit-tests'/"
+        "docs Build Gate stub posts on every pull request again|documentation.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'Build Gate' || format('Build Gate ({0})', github.event_name) }}/}"
+        "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
+        "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
+        "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
+        "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/"
     )
     for m in "${muts[@]}"; do
@@ -1822,7 +1916,7 @@ test_ci_required_context_posters() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "each required context has its agreed posters on merge_group (one each; unit-tests is the listed exception) and pull_request, none on schedule, workflow_dispatch or push; no workflow repeats a context; ${#muts[@]} mutations are rejected"
+    log_pass "each required context has its agreed posters on merge_group (one each; unit-tests is the listed exception) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), none on schedule, workflow_dispatch or push; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
 }
 
 # ci_path_filter_ok <filter> <root>: fail-closed defects, then fixture cases
@@ -1994,6 +2088,107 @@ test_ci_path_filter() {
     done
     rm -rf "$tmp_dir"
     log_pass "ci-path-filter.sh: fixture verdicts for five suites hold on the real graph, every defect fails closed, readers are classified; ${#muts[@]} mutations are rejected"
+}
+
+# ci_trim_details_ok <ci-path-filter.sh> <workflows dir>: the nondocs suite,
+# the NUL-separated diff (non-ASCII names match; a name holding a newline
+# fails closed), the daily schema-compat base and the nancy no-token notice.
+ci_trim_details_ok() {
+    local filter="$1" dir="$2" tmp out row want files
+    tmp=$(mktemp -d)
+    # nondocs: want|files (comma separated)
+    local -a cases=(
+        "false|docs/a.md,README.md,.claude/agents/x.md,LICENSE,.gitignore,.editorconfig"
+        "true|docs/a.md,web/README.md"
+        "true|docs/a.md,.claude/settings.json"
+        "true|docs/a.md,.github/workflows/documentation.yml"
+        "true|docs/a.md,cmd/cfg/main.go"
+        "true|README.txt"
+    )
+    for row in "${cases[@]}"; do
+        want="${row%%|*}"; files="${row#*|}"
+        tr ',' '\n' <<< "$files" > "$tmp/files.txt"
+        out=$(bash "$filter" --files "$tmp/files.txt" nondocs 2>/dev/null)
+        if [[ "$out" != "nondocs=$want" ]]; then
+            echo "nondocs for ${files}: want ${want}, got '${out}'" >&2; rm -rf "$tmp"; return 1
+        fi
+    done
+
+    # A throwaway repository: a non-ASCII docs name must be read verbatim
+    # (docs-only), and a name holding a newline must fail closed even when
+    # both halves look like docs.
+    local repo="$tmp/repo" g b1 b2
+    mkdir -p "$repo/docs"
+    g=(git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+    "${g[@]}" init -q || { rm -rf "$tmp"; return 1; }
+    echo base > "$repo/README.md"
+    "${g[@]}" add README.md && "${g[@]}" commit -q -m base || { rm -rf "$tmp"; return 1; }
+    b1=$("${g[@]}" rev-parse HEAD)
+    echo doc > "$repo/docs/$(printf 'caf\xc3\xa9').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m utf8 || { rm -rf "$tmp"; return 1; }
+    b2=$("${g[@]}" rev-parse HEAD)
+    out=$(bash "$filter" --root "$repo" --base "$b1" --head "$b2" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=false" ]]; then
+        echo "a non-ASCII docs file name was not read verbatim (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    echo doc > "$repo/docs/$(printf 'a\nb').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m newline || { rm -rf "$tmp"; return 1; }
+    out=$(bash "$filter" --root "$repo" --base "$b2" --head "$("${g[@]}" rev-parse HEAD)" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=true" ]]; then
+        echo "a file name holding a newline did not fail closed (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    rm -rf "$tmp"
+
+    # The daily schema-compat base is the develop head's first parent.
+    if ! grep -qxF '          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --first-parent --skip=1 HEAD)"' "$dir/cross-platform-build.yml" \
+        || grep -qF -- "--before=" "$dir/cross-platform-build.yml"; then
+        echo "cross-platform-build.yml: the scheduled schema-compat base is not the first parent of HEAD" >&2; return 1
+    fi
+    # A fork or bot PR's missing-token skip is announced.
+    if ! grep -qF 'echo "::notice title=nancy-scan skipped::' "$dir/security-scan.yml" \
+        || ! grep -qF '} >> "$GITHUB_STEP_SUMMARY"' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: the nancy no-token skip has no ::notice:: and step-summary line" >&2; return 1
+    fi
+    return 0
+}
+
+test_ci_trim_details() {
+    log_test "Testing the nondocs suite, the NUL-separated diff, the daily schema-compat base and the nancy no-token notice..."
+
+    local filter=scripts/ci-path-filter.sh dir=.github/workflows err
+    err=$(ci_trim_details_ok "$filter" "$dir" 2>&1 >/dev/null) || {
+        log_fail "CI trim details: $err"
+        return
+    }
+    local tmp_dir label m target expr
+    tmp_dir="$(mktemp -d)"
+    # label|file (filter or a workflow)|sed expression
+    local -a muts=(
+        "workflow files count as docs|filter|s/^        docs\\/\\*) return 0 ;;\$/        docs\\/*|.github\\/*) return 0 ;;/"
+        "the newline guard dropped (N1)|filter|s/^        if \\[ \"\$(tr -cd '\\\\n' < \"\$work\\/changed.z\" | wc -c)\" -ne 0 \\]; then\$/        if false; then/"
+        "the diff is read quoted, not NUL-separated (N1)|filter|s/git -C \"\$root\" -c core.quotePath=false diff -z --name-only/git -C \"\$root\" diff --name-only/"
+        "the daily schema-compat base goes back to a date (S3)|cross-platform-build.yml|s/git rev-list -1 --first-parent --skip=1 HEAD/git rev-list -1 --before='24 hours ago' HEAD/"
+        "the nancy no-token notice dropped (N2)|security-scan.yml|/::notice title=nancy-scan skipped::/d"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label target expr <<< "$m"
+        rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts" "$tmp_dir/s/wf"
+        cp "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"
+        cp "$dir"/*.yml "$tmp_dir/s/wf/"
+        if [[ "$target" == filter ]]; then
+            sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
+            cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        else
+            sed "$expr" "$dir/$target" > "$tmp_dir/s/wf/$target"
+            cmp -s "$dir/$target" "$tmp_dir/s/wf/$target" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        fi
+        if ci_trim_details_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$tmp_dir/s/wf" 2>/dev/null; then
+            log_fail "CI trim details check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice; ${#muts[@]} mutations are rejected"
 }
 
 # The closure suites' package patterns must be the workflows' own go test
@@ -5162,6 +5357,7 @@ DISPATCH_TABLE=(
     "test_ci_required_context_posters:core"
     "test_ci_path_filter:core"
     "test_ci_path_filter_matches_workflows:core"
+    "test_ci_trim_details:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"
