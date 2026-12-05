@@ -348,41 +348,147 @@ func pollForCollection(ctx context.Context, collectClient *APIClient, requestID 
 	}
 }
 
-func runCredentialEnrol(cmd *cobra.Command, _ []string) error {
-	out := cmd.OutOrStdout()
+// enrolParams are the resolved inputs of `cfg credential enrol`.
+type enrolParams struct {
+	token         string
+	controllerURL string
+	name          string
+	hostname      string
+	tlsInsecure   bool
+	serverName    string
+}
 
+// resolveEnrolParams validates the enrol flags and environment.
+func resolveEnrolParams() (*enrolParams, error) {
 	token := credentialEnrolToken
 	if token == "" {
 		token = os.Getenv("CFGMS_ENROLMENT_TOKEN")
 	}
 	if token == "" {
-		return fmt.Errorf("--token is required (or set CFGMS_ENROLMENT_TOKEN)")
+		return nil, fmt.Errorf("--token is required (or set CFGMS_ENROLMENT_TOKEN)")
 	}
 	controllerURL := credentialEnrolURL
 	if controllerURL == "" {
-		return fmt.Errorf("--url is required")
+		return nil, fmt.Errorf("--url is required")
 	}
 	if err := requireHTTPS(controllerURL); err != nil {
-		return err
+		return nil, err
 	}
-
 	name := credentialEnrolName
 	if name == "" {
 		name = deriveConnectionName(controllerURL)
 	}
-
 	hostname := credentialEnrolHostname
 	if hostname == "" {
 		if h, hErr := os.Hostname(); hErr == nil {
 			hostname = h
 		}
 	}
+	return &enrolParams{
+		token: token, controllerURL: controllerURL, name: name, hostname: hostname,
+		tlsInsecure: tlsInsecureRequested(credentialEnrolTLSInsecure), serverName: credentialEnrolServerName,
+	}, nil
+}
 
-	tlsInsecure := credentialEnrolTLSInsecure
-	if !tlsInsecure {
-		tlsInsecure = os.Getenv("CFGMS_TLS_INSECURE") == "true"
+// lodgeEnrolRequest lodges the credential request and tells the operator what to
+// compare with the administrator.
+func lodgeEnrolRequest(out io.Writer, p *enrolParams, csrPEM string) (*LodgeCredentialRequestResponse, error) {
+	lodgeClient, err := NewAPIClient(&APIClientConfig{
+		BaseURL:     p.controllerURL,
+		BearerToken: p.token,
+		TLSInsecure: p.tlsInsecure,
+		ServerName:  p.serverName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
-	serverName := credentialEnrolServerName
+	lodgeResp, err := lodgeClient.LodgeCredentialRequest(context.Background(), LodgeCredentialRequestBody{
+		CSRPEM:   csrPEM,
+		Hostname: p.hostname,
+		Label:    credentialEnrolLabel,
+		Platform: credentialEnrolPlatform,
+		Purpose:  credentialEnrolPurpose,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to lodge credential request: %w", err)
+	}
+	_, _ = fmt.Fprintf(out, "Credential request lodged (id: %s)\n", logging.SanitizeLogValue(lodgeResp.RequestID))
+	_, _ = fmt.Fprintf(out, "Public key fingerprint: %s\n", logging.SanitizeLogValue(lodgeResp.PublicKeyFingerprintShort))
+	_, _ = fmt.Fprintln(out, "Compare this fingerprint with the administrator before they approve the request.")
+	_, _ = fmt.Fprintf(out, "Approval endpoint (an administrator lists and approves pending requests here): %s/api/v1/credential-requests\n",
+		strings.TrimRight(p.controllerURL, "/"))
+	_, _ = fmt.Fprintf(out, "Expires: %s\n", logging.SanitizeLogValue(lodgeResp.ExpiresAt))
+	return lodgeResp, nil
+}
+
+// collectEnrolCertificate polls for the approved certificate with the collect secret,
+// which lives only in memory for the life of the process — never written to disk,
+// never logged (Issue #3720 AC).
+func collectEnrolCertificate(out io.Writer, p *enrolParams, lodgeResp *LodgeCredentialRequestResponse) (*CollectCredentialRequestResponse, error) {
+	collectClient, err := NewAPIClient(&APIClientConfig{
+		BaseURL:     p.controllerURL,
+		BearerToken: lodgeResp.CollectSecret,
+		TLSInsecure: p.tlsInsecure,
+		ServerName:  p.serverName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create API client: %w", err)
+	}
+	ctx, stopPolling := credentialEnrolSignalContextFn()
+	defer stopPolling()
+	return pollForCollection(ctx, collectClient, lodgeResp.RequestID, credentialEnrolPollInterval, out)
+}
+
+// enrolBundle assembles the bundle of a collected certificate and its YAML encoding.
+func enrolBundle(priv *ecdsa.PrivateKey, controllerURL string, certResp *CollectCredentialRequestResponse) (*certbundle.Bundle, []byte, error) {
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal private key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	b := &certbundle.Bundle{
+		CertPEM:         certResp.CertificatePEM,
+		KeyPEM:          string(keyPEM),
+		CAPEM:           certResp.CACertificatePEM,
+		ControllerURL:   controllerURL,
+		AuditSubject:    certResp.AccountID,
+		CertSerial:      certResp.SerialNumber,
+		CertFingerprint: certificateFingerprint(certResp.CertificatePEM),
+	}
+	bundleBytes, err := yaml.Marshal(b)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to encode credential: %w", err)
+	}
+	return b, bundleBytes, nil
+}
+
+// storeEnrolledCredential registers the connection, exactly as runConnectFirstTime
+// does, and stores the encrypted credential.
+func storeEnrolledCredential(credStore *CredentialStore, p *enrolParams, accountID string, bundleBytes []byte) error {
+	reg, err := newConnectionRegistry()
+	if err != nil {
+		return fmt.Errorf("failed to open connection registry: %w", err)
+	}
+	if err := reg.Register(ConnectionEntry{
+		Name:          p.name,
+		ControllerURL: p.controllerURL,
+		AdminIdentity: accountID,
+		UnlockMethod:  "machine",
+	}); err != nil {
+		return fmt.Errorf("failed to register connection: %w", err)
+	}
+	if err := credStore.Store(context.Background(), p.name, bundleBytes); err != nil {
+		return fmt.Errorf("failed to store credential: %w", err)
+	}
+	return nil
+}
+
+func runCredentialEnrol(cmd *cobra.Command, _ []string) error {
+	out := cmd.OutOrStdout()
+	p, err := resolveEnrolParams()
+	if err != nil {
+		return err
+	}
 
 	// Fail fast if the credential store can't be opened, before the single-use
 	// enrolment token or the collect secret is ever spent.
@@ -395,123 +501,39 @@ func runCredentialEnrol(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate enrolment keypair: %w", err)
 	}
-	csrPEM, err := buildEnrolCSR(priv, hostname)
+	csrPEM, err := buildEnrolCSR(priv, p.hostname)
 	if err != nil {
 		return fmt.Errorf("failed to build certificate signing request: %w", err)
 	}
-
-	lodgeClient, err := NewAPIClient(&APIClientConfig{
-		BaseURL:     controllerURL,
-		BearerToken: token,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
-	})
+	lodgeResp, err := lodgeEnrolRequest(out, p, csrPEM)
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return err
+	}
+	certResp, err := collectEnrolCertificate(out, p, lodgeResp)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Credential request approved and collected (serial: %s)\n", logging.SanitizeLogValue(certResp.SerialNumber))
+
+	b, bundleBytes, err := enrolBundle(priv, p.controllerURL, certResp)
+	if err != nil {
+		return err
+	}
+	if err := storeEnrolledCredential(credStore, p, certResp.AccountID, bundleBytes); err != nil {
+		return err
 	}
 
-	lodgeResp, err := lodgeClient.LodgeCredentialRequest(context.Background(), LodgeCredentialRequestBody{
-		CSRPEM:   csrPEM,
-		Hostname: hostname,
-		Label:    credentialEnrolLabel,
-		Platform: credentialEnrolPlatform,
-		Purpose:  credentialEnrolPurpose,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to lodge credential request: %w", err)
-	}
-
-	_, _ = fmt.Fprintf(out, "Credential request lodged (id: %s)\n", logging.SanitizeLogValue(lodgeResp.RequestID))
-	_, _ = fmt.Fprintf(out, "Public key fingerprint: %s\n", logging.SanitizeLogValue(lodgeResp.PublicKeyFingerprintShort))
-	_, _ = fmt.Fprintln(out, "Compare this fingerprint with the administrator before they approve the request.")
-	_, _ = fmt.Fprintf(out, "Approval endpoint (an administrator lists and approves pending requests here): %s/api/v1/credential-requests\n",
-		strings.TrimRight(controllerURL, "/"))
-	_, _ = fmt.Fprintf(out, "Expires: %s\n", logging.SanitizeLogValue(lodgeResp.ExpiresAt))
-
-	// The collect secret lives only in this local variable for the life of the
-	// process — never written to disk, never logged (Issue #3720 AC).
-	collectSecret := lodgeResp.CollectSecret
-
-	collectClient, err := NewAPIClient(&APIClientConfig{
-		BaseURL:     controllerURL,
-		BearerToken: collectSecret,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
-	}
-
-	ctx, stopPolling := credentialEnrolSignalContextFn()
-	defer stopPolling()
-
-	certResp, err := pollForCollection(ctx, collectClient, lodgeResp.RequestID, credentialEnrolPollInterval, out)
+	// Exchange the newly collected certificate for a session bound to a new device key
+	// so the next ordinary cfg command against this controller succeeds without a
+	// further manual step.
+	sessResp, err := (&bundleSignIn{
+		bundle: b, controller: p.controllerURL, connection: p.name, caCertPEM: certResp.CACertificatePEM,
+		tlsInsecure: p.tlsInsecure, serverName: p.serverName, errPrefix: "failed to ",
+	}).run(context.Background())
 	if err != nil {
 		return err
 	}
 
-	_, _ = fmt.Fprintf(out, "Credential request approved and collected (serial: %s)\n", logging.SanitizeLogValue(certResp.SerialNumber))
-
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return fmt.Errorf("failed to marshal private key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-
-	b := &certbundle.Bundle{
-		CertPEM:         certResp.CertificatePEM,
-		KeyPEM:          string(keyPEM),
-		CAPEM:           certResp.CACertificatePEM,
-		ControllerURL:   controllerURL,
-		AuditSubject:    certResp.AccountID,
-		CertSerial:      certResp.SerialNumber,
-		CertFingerprint: certificateFingerprint(certResp.CertificatePEM),
-	}
-	bundleBytes, err := yaml.Marshal(b)
-	if err != nil {
-		return fmt.Errorf("failed to encode credential: %w", err)
-	}
-
-	// Register non-secret connection metadata, exactly as runConnectFirstTime does.
-	reg, err := newConnectionRegistry()
-	if err != nil {
-		return fmt.Errorf("failed to open connection registry: %w", err)
-	}
-	if err := reg.Register(ConnectionEntry{
-		Name:          name,
-		ControllerURL: controllerURL,
-		AdminIdentity: certResp.AccountID,
-		UnlockMethod:  "machine",
-	}); err != nil {
-		return fmt.Errorf("failed to register connection: %w", err)
-	}
-
-	if err := credStore.Store(context.Background(), name, bundleBytes); err != nil {
-		return fmt.Errorf("failed to store credential: %w", err)
-	}
-
-	// Exchange the newly collected certificate for a session so the next ordinary cfg
-	// command against this controller succeeds without a further manual step.
-	client, err := newClientFromBundleData(b, controllerURL, tlsInsecure, serverName)
-	if err != nil {
-		return fmt.Errorf("failed to build mTLS client: %w", err)
-	}
-	sessResp, err := client.IssueSession(context.Background(), name)
-	if err != nil {
-		return fmt.Errorf("failed to issue session: %w", err)
-	}
-
-	if err := storeSessionToken(&sessionRecord{
-		Token:          sessResp.Token,
-		SessionID:      sessResp.SessionID,
-		ControllerURL:  controllerURL,
-		ConnectionName: name,
-		AbsoluteExpiry: sessResp.AbsoluteExpiry,
-		CACertPEM:      certResp.CACertificatePEM,
-	}); err != nil {
-		return fmt.Errorf("failed to store session token: %w", err)
-	}
-
-	_, _ = fmt.Fprintf(out, "Enrolled as %q (expires %s)\n", logging.SanitizeLogValue(name), sessResp.AbsoluteExpiry.Format(time.RFC3339))
+	_, _ = fmt.Fprintf(out, "Enrolled as %q (expires %s)\n", logging.SanitizeLogValue(p.name), sessResp.AbsoluteExpiry.Format(time.RFC3339))
 	return nil
 }

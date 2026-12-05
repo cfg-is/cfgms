@@ -162,17 +162,13 @@ func describeExistingCliSession(ctx context.Context, tlsInsecure bool, serverNam
 		return ""
 	}
 
-	var caCertPEM []byte
-	if rec.CACertPEM != "" {
-		caCertPEM = []byte(rec.CACertPEM)
+	// A stored session whose device key is gone is not usable: nothing is sent with it
+	// and login goes on to replace it.
+	cfg, err := boundSessionClientConfig(rec, tlsInsecure, serverName)
+	if err != nil {
+		return ""
 	}
-	client, err := NewAPIClient(&APIClientConfig{
-		BaseURL:     rec.ControllerURL,
-		BearerToken: rec.Token,
-		CACertPEM:   caCertPEM,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
-	})
+	client, err := NewAPIClient(cfg)
 	if err != nil {
 		return ""
 	}
@@ -252,26 +248,27 @@ func classifyCliLoginCtxErr(ctx context.Context) error {
 
 // ---- command ----------------------------------------------------------------------
 
-func runLogin(cmd *cobra.Command, _ []string) error {
-	out := cmd.OutOrStdout()
-	if name := selectedAuthenticator(); name != "" {
-		return runAuthenticatorLogin(out, name)
-	}
+// loginTarget is the controller and connection a `cfg login` signs in to.
+type loginTarget struct {
+	name        string
+	tlsInsecure bool
+	serverName  string
+}
 
+// resolveLoginTarget validates the login flags and resolves the connection name and
+// the TLS settings.
+func resolveLoginTarget() (*loginTarget, error) {
 	if loginURL == "" {
-		return fmt.Errorf("--url is required")
+		return nil, fmt.Errorf("--url is required")
 	}
 	if err := requireHTTPS(loginURL); err != nil {
-		return err
+		return nil, err
 	}
-
 	name := loginName
 	if name == "" {
 		name = deriveConnectionName(loginURL)
 	}
-
-	tlsInsecure := tlsInsecureRequested(loginTLSInsecure)
-	serverName := loginServerName
+	t := &loginTarget{name: name, tlsInsecure: tlsInsecureRequested(loginTLSInsecure), serverName: loginServerName}
 
 	// A session token is a replayable bearer credential (api_client.go), so every
 	// session-carrying path demands the typed confirmation before the server
@@ -281,15 +278,54 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	// minted session token in the collect response body, so an interposing party
 	// harvests a live, possibly root-scoped session rather than replaying an existing
 	// one. Gate before any client is built, including the best-effort existing-session
-	// probe below, which also carries the stored session token — CFGMS_TLS_INSECURE=true
+	// probe, which also carries the stored session token — CFGMS_TLS_INSECURE=true
 	// in the environment must never degrade this silently.
-	if tlsInsecure {
+	if t.tlsInsecure {
 		if confirmErr := requireTLSInsecureForSession(); confirmErr != nil {
-			return confirmErr
+			return nil, confirmErr
 		}
 	}
+	return t, nil
+}
 
-	if note := describeExistingCliSession(context.Background(), tlsInsecure, serverName); note != "" {
+// lodgeCliLoginBound makes the device key the new session will be bound to and lodges
+// the login request with it. A controller that has retired the key's algorithm refuses
+// the proof before anything was shown to the user, so the whole login then starts again
+// with the next algorithm. It returns the key, the lodged request and the controller
+// clock offset the lodge client learned.
+func lodgeCliLoginBound(t *loginTarget, verifier string) (*deviceKey, *LodgeCliLoginResponse, time.Duration, error) {
+	var lodged *LodgeCliLoginResponse
+	var offset time.Duration
+	key, err := withNewDeviceKey(func(key *deviceKey) error {
+		lodgeClient, err := NewAPIClient(&APIClientConfig{
+			BaseURL:     loginURL,
+			DeviceKey:   key,
+			TLSInsecure: t.tlsInsecure,
+			ServerName:  t.serverName,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to create API client: %w", err)
+		}
+		if lodged, err = lodgeClient.LodgeCliLogin(context.Background(), hashCliLoginVerifier(verifier)); err != nil {
+			return fmt.Errorf("failed to lodge login request: %w", err)
+		}
+		offset = lodgeClient.clockOffset()
+		return nil
+	})
+	return key, lodged, offset, err
+}
+
+func runLogin(cmd *cobra.Command, _ []string) error {
+	out := cmd.OutOrStdout()
+	if name := selectedAuthenticator(); name != "" {
+		return runAuthenticatorLogin(out, name)
+	}
+	t, err := resolveLoginTarget()
+	if err != nil {
+		return err
+	}
+
+	if note := describeExistingCliSession(context.Background(), t.tlsInsecure, t.serverName); note != "" {
 		_, _ = fmt.Fprint(out, note)
 	}
 
@@ -297,30 +333,22 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-
-	lodgeClient, err := NewAPIClient(&APIClientConfig{
-		BaseURL:     loginURL,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
-	})
+	key, lodged, offset, err := lodgeCliLoginBound(t, verifier)
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
-	}
-
-	lodged, err := lodgeClient.LodgeCliLogin(context.Background(), hashCliLoginVerifier(verifier))
-	if err != nil {
-		return fmt.Errorf("failed to lodge login request: %w", err)
+		return err
 	}
 
 	announceCliLogin(out, lodged)
 
 	// The verifier is presented as a bearer credential at collect time only — never in
-	// a URL, never logged (Issue #3721 AC).
+	// a URL, never logged (Issue #3721 AC). Every poll carries a proof of the same key.
 	collectClient, err := NewAPIClient(&APIClientConfig{
 		BaseURL:     loginURL,
 		BearerToken: verifier,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
+		DeviceKey:   key,
+		ClockOffset: offset,
+		TLSInsecure: t.tlsInsecure,
+		ServerName:  t.serverName,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create API client: %w", err)
@@ -336,10 +364,10 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	if err := saveCliLogin(name, result); err != nil {
+	if err := saveCliLogin(t, result, key, collectClient.clockOffset()); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(name), result.AbsoluteExpiry.Format(time.RFC3339))
+	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(t.name), result.AbsoluteExpiry.Format(time.RFC3339))
 	return nil
 }
 
@@ -358,32 +386,42 @@ func announceCliLogin(out io.Writer, lodged *LodgeCliLoginResponse) {
 	}
 }
 
-// saveCliLogin registers the connection and stores the collected session token.
-func saveCliLogin(name string, result *CollectCliLoginResult) error {
+// saveCliLogin registers the connection and stores the collected session bound to key.
+// A session that cannot be stored is revoked before the error is returned.
+func saveCliLogin(t *loginTarget, result *CollectCliLoginResult, key *deviceKey, offset time.Duration) error {
+	rec := &sessionRecord{
+		Token:          result.Token,
+		SessionID:      result.SessionID,
+		ControllerURL:  loginURL,
+		ConnectionName: t.name,
+		AbsoluteExpiry: result.AbsoluteExpiry,
+	}
 	// Register non-secret connection metadata, mirroring runConnectFirstTime — this is
 	// what makes the connection visible to `cfg connections list`. There is no bundle
 	// behind it: a later expiry means running `cfg login` again, never `cfg connect
 	// <name>`, which has nothing to unlock for this connection.
+	if err := registerLoginConnection(t); err != nil {
+		// The session exists and its key lives only in this process: end it.
+		return revokeAfterFailure(rec, key, t.tlsInsecure, t.serverName, err)
+	}
+	if err := storeIssuedSession(rec, key, offset, t.tlsInsecure, t.serverName); err != nil {
+		return fmt.Errorf("failed to store session token: %w", err)
+	}
+	return nil
+}
+
+// registerLoginConnection writes the login's connection registry entry.
+func registerLoginConnection(t *loginTarget) error {
 	reg, err := newConnectionRegistry()
 	if err != nil {
 		return fmt.Errorf("failed to open connection registry: %w", err)
 	}
 	if err := reg.Register(ConnectionEntry{
-		Name:          name,
+		Name:          t.name,
 		ControllerURL: loginURL,
 		UnlockMethod:  "browser",
 	}); err != nil {
 		return fmt.Errorf("failed to register connection: %w", err)
-	}
-
-	if err := storeSessionToken(&sessionRecord{
-		Token:          result.Token,
-		SessionID:      result.SessionID,
-		ControllerURL:  loginURL,
-		ConnectionName: name,
-		AbsoluteExpiry: result.AbsoluteExpiry,
-	}); err != nil {
-		return fmt.Errorf("failed to store session token: %w", err)
 	}
 	return nil
 }
@@ -407,7 +445,7 @@ func runAuthenticatorLogin(out io.Writer, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := storeSessionRecord(session.key, session.record(client, expiry)); err != nil {
+	if err := session.storeLogin(client, expiry); err != nil {
 		webSessionCloser(client)() // nothing refers to the session: end it now
 		return fmt.Errorf("could not store the session of authenticator %q: %s", name, logging.SanitizeLogValue(err.Error()))
 	}

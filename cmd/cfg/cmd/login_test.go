@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -108,6 +109,59 @@ type loginFlowCapture struct {
 	mu           sync.Mutex
 	lodgeBody    []byte
 	collectAuths []string
+	// verifier is the controller's proof check (made on first use): lodge and collect
+	// both require a valid DPoP proof.
+	verifier *proofVerifier
+	// lodgeProofs and collectProofs are what each lodge and collect request carried: the
+	// thumbprint and algorithm of its valid proof, or empty when it had none.
+	lodgeProofs   []loginProofSeen
+	collectProofs []loginProofSeen
+	// lodgeRefused counts lodge requests refused for their proof.
+	lodgeRefused int
+	// revokes are the session revocations the controller saw: "DELETE <path>" with the
+	// key of the valid proof they carried.
+	revokes      []string
+	revokeProofs []loginProofSeen
+}
+
+// loginProofSeen is the key a request's valid proof was made with.
+type loginProofSeen struct{ thumbprint, algorithm string }
+
+func (c *loginFlowCapture) proofs() *proofVerifier {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.verifier == nil {
+		c.verifier = newProofVerifier()
+	}
+	return c.verifier
+}
+
+// requireProof checks the proof of r as the controller does and answers 401
+// INVALID_DPOP_PROOF when it is not valid. It returns the key and whether to go on.
+func (c *loginFlowCapture) requireProof(w http.ResponseWriter, r *http.Request) (loginProofSeen, bool) {
+	v := c.proofs()
+	v.writeDate(w)
+	thumbprint, algorithm, err := v.check(r)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("WWW-Authenticate", `DPoP algs="`+v.acceptedAlgorithms()+`"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "INVALID_DPOP_PROOF", "message": "invalid proof"}})
+		return loginProofSeen{}, false
+	}
+	return loginProofSeen{thumbprint, algorithm}, true
+}
+
+func (c *loginFlowCapture) lodgeSeen() []loginProofSeen {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]loginProofSeen(nil), c.lodgeProofs...)
+}
+
+func (c *loginFlowCapture) collectSeen() []loginProofSeen {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]loginProofSeen(nil), c.collectProofs...)
 }
 
 func (c *loginFlowCapture) recordCollectAuth(auth string) int {
@@ -132,8 +186,15 @@ func newLoginFlowServer(t *testing.T, requestID, userCode string, capt *loginFlo
 	mux.HandleFunc("/api/v1/cli-login/lodge", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
+		seen, ok := capt.requireProof(w, r)
 		capt.mu.Lock()
+		if !ok {
+			capt.lodgeRefused++
+			capt.mu.Unlock()
+			return
+		}
 		capt.lodgeBody = body
+		capt.lodgeProofs = append(capt.lodgeProofs, seen)
 		capt.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -146,8 +207,27 @@ func newLoginFlowServer(t *testing.T, requestID, userCode string, capt *loginFlo
 			},
 		})
 	})
+	mux.HandleFunc("/api/v1/sessions/", func(w http.ResponseWriter, r *http.Request) {
+		seen, ok := capt.requireProof(w, r)
+		if !ok {
+			return
+		}
+		capt.mu.Lock()
+		capt.revokes = append(capt.revokes, r.Method+" "+r.URL.Path)
+		capt.revokeProofs = append(capt.revokeProofs, seen)
+		capt.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"revoked": true})
+	})
 	mux.HandleFunc("/api/v1/cli-login/"+requestID+"/collect", func(w http.ResponseWriter, r *http.Request) {
 		idx := capt.recordCollectAuth(r.Header.Get("Authorization"))
+		seen, ok := capt.requireProof(w, r)
+		if !ok {
+			return
+		}
+		capt.mu.Lock()
+		capt.collectProofs = append(capt.collectProofs, seen)
+		capt.mu.Unlock()
 		if idx >= len(collectSequence) {
 			idx = len(collectSequence) - 1
 		}
@@ -611,13 +691,13 @@ func newSessionErrorServer(t *testing.T, code string) *httptest.Server {
 func TestDescribeExistingCliSession_Revoked(t *testing.T) {
 	srv := newSessionErrorServer(t, "SESSION_REVOKED")
 	overrideSessionStore(t, newTestSessionStore())
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token:          "prior-token",
 		SessionID:      "sess-old",
 		ControllerURL:  srv.URL,
 		ConnectionName: "old",
 		AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
+	})
 
 	note := describeExistingCliSession(context.Background(), true, "")
 	assert.Contains(t, note, "revoked")
@@ -627,13 +707,13 @@ func TestDescribeExistingCliSession_Revoked(t *testing.T) {
 func TestDescribeExistingCliSession_Expired(t *testing.T) {
 	srv := newSessionErrorServer(t, "SESSION_EXPIRED")
 	overrideSessionStore(t, newTestSessionStore())
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token:          "prior-token",
 		SessionID:      "sess-old",
 		ControllerURL:  srv.URL,
 		ConnectionName: "old",
 		AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
+	})
 
 	note := describeExistingCliSession(context.Background(), true, "")
 	assert.Contains(t, note, "expired")
@@ -649,18 +729,55 @@ func TestDescribeExistingCliSession_NoStoredSession(t *testing.T) {
 func TestDescribeExistingCliSession_MessagesAreDistinct(t *testing.T) {
 	revokedSrv := newSessionErrorServer(t, "SESSION_REVOKED")
 	overrideSessionStore(t, newTestSessionStore())
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token: "t", SessionID: "s", ControllerURL: revokedSrv.URL, AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
+	})
 	revokedNote := describeExistingCliSession(context.Background(), true, "")
 
 	expiredSrv := newSessionErrorServer(t, "SESSION_EXPIRED")
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token: "t", SessionID: "s", ControllerURL: expiredSrv.URL, AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
+	})
 	expiredNote := describeExistingCliSession(context.Background(), true, "")
 
 	require.NotEmpty(t, revokedNote)
 	require.NotEmpty(t, expiredNote)
 	assert.NotEqual(t, revokedNote, expiredNote, "a revoked session and an expired one must render distinct messages")
+}
+
+// TestLogin_RegistryFailureRevokesTheCollectedSession: the session exists as soon as
+// collect returns it and its key lives only in this process, so a failure before the
+// store ends it.
+func TestLogin_RegistryFailureRevokesTheCollectedSession(t *testing.T) {
+	setLoginFlags(t)
+	store := newTestSessionStore()
+	overrideSessionStore(t, store)
+	overrideLoginBrowserOpener(t)
+	// A regular file where the config directory should be: the registry cannot be created.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+	orig := userConfigDirFn
+	userConfigDirFn = func() (string, error) { return blocker, nil }
+	t.Cleanup(func() { userConfigDirFn = orig })
+
+	capt := &loginFlowCapture{}
+	srv := newLoginFlowServer(t, "req-reg", "IIII-JJJJ", capt, []func(w http.ResponseWriter){
+		collectLoginSuccess("sess-login-reg", strings.Repeat("Q", 43)),
+	})
+	loginURL, loginName = srv.URL, "login-reg"
+
+	var err error
+	_ = captureStdoutQuiet(func() { err = runLogin(loginCmd, nil) })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to open connection registry")
+	capt.mu.Lock()
+	defer capt.mu.Unlock()
+	require.Equal(t, []string{"DELETE /api/v1/sessions/sess-login-reg"}, capt.revokes)
+	require.Len(t, capt.lodgeProofs, 1)
+	assert.Equal(t, capt.lodgeProofs[0], capt.revokeProofs[0], "the revoke carries a proof of the login's key")
+	assert.NotContains(t, store.secrets, sessionTokenKey)
+	for k := range store.secrets {
+		assert.False(t, strings.HasPrefix(k, deviceKeyItemPrefix), "no key item is left")
+	}
 }

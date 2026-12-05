@@ -1260,6 +1260,7 @@ func webSessionTestClient(t *testing.T, srv *httptest.Server) *APIClient {
 		BaseURL:    srv.URL,
 		CACertPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}),
 		WebSession: true,
+		DeviceKey:  newTestDeviceKey(t),
 	})
 	require.NoError(t, err)
 	return client

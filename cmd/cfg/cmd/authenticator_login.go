@@ -114,9 +114,12 @@ func refuseConflictingCredential(tlsInsecure bool) error {
 }
 
 // newWebSessionClient builds a web-session client for rec's controller with an empty
-// cookie jar, for a login ceremony.
-func newWebSessionClient(rec *authenticatorRecord, controllerURL, serverName string) (*APIClient, error) {
-	return NewAPIClient(webSessionClientConfig(rec, controllerURL, serverName))
+// cookie jar, for a login ceremony: every request of the ceremony carries a proof made
+// with key, and the controller binds the session to key at finish.
+func newWebSessionClient(rec *authenticatorRecord, controllerURL, serverName string, key *deviceKey) (*APIClient, error) {
+	cfg := webSessionClientConfig(rec, controllerURL, serverName)
+	cfg.DeviceKey = key
+	return NewAPIClient(cfg)
 }
 
 // webSessionClientConfig is the web-session client configuration for rec's
@@ -333,9 +336,17 @@ func webLoginBeginOptions(resp *http.Response) ([]byte, error) {
 }
 
 // webLoginStepError describes a non-200 ceremony response. The server text is
-// sanitized and bounded; no cookie or token value is ever included.
+// sanitized and bounded; no cookie or token value is ever included. A 401
+// INVALID_DPOP_PROOF answer is a *proofRefusedError naming the algorithms the
+// controller accepts, so a login can be repeated with a key of another algorithm
+// (withNewDeviceKey).
 func webLoginStepError(step string, resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebLoginErrorBytes))
+	return withProofRefusal(resp, raw, webLoginStepText(step, resp.StatusCode, raw))
+}
+
+// webLoginStepText is the error of a non-200 ceremony response whose bounded body is raw.
+func webLoginStepText(step string, status int, raw []byte) error {
 	var body struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
@@ -348,9 +359,9 @@ func webLoginStepError(step string, resp *http.Response) error {
 		}
 	}
 	if text == "" {
-		return fmt.Errorf("login failed at %s (status %d)", step, resp.StatusCode)
+		return fmt.Errorf("login failed at %s (status %d)", step, status)
 	}
-	return fmt.Errorf("login failed at %s (status %d): %s", step, resp.StatusCode, logging.SanitizeLogValue(text))
+	return fmt.Errorf("login failed at %s (status %d): %s", step, status, logging.SanitizeLogValue(text))
 }
 
 // webLogout ends the session on the controller with the session CSRF token and
@@ -439,17 +450,31 @@ func (c *APIClient) sessionCookie() string {
 	return c.cookieValue(webSessionCookieName)
 }
 
-// adoptWebSession makes the client hold the given web session: the session and CSRF
-// cookies go into the existing jar (goroutine-safe; the jar is never swapped while
-// requests may be in flight) and the CSRF token becomes the header token. The session
-// cookie value counts as held from here on (heldSessionCookie). A session other than
-// the one held (other CSRF token) is taken only once no request sent under the held
-// one is on its way (sessionGate); a newer cookie value of the same session needs no
-// such wait.
+// adoptWebSession makes the client hold a newer cookie value of the session it holds,
+// or seeds a new client with its first session; the device key stays the one the client
+// holds. Taking another stored session goes through adoptBoundWebSession with that
+// session's key.
 func (c *APIClient) adoptWebSession(session, csrf string) {
-	if csrf != c.webCSRF() {
+	c.adoptBoundWebSession(session, csrf, nil)
+}
+
+// adoptBoundWebSession makes the client hold the given web session, bound to key (nil:
+// the key the client holds). The session and CSRF cookies go into the existing jar
+// (goroutine-safe; the jar is never swapped while requests may be in flight) and the
+// CSRF token becomes the header token. The session cookie value counts as held from
+// here on (heldSessionCookie). A session other than the one held (other CSRF token or
+// other key) is taken only once no request sent under the held one is on its way
+// (sessionGate), and its key is switched in the same critical section: a proof is made
+// when a request leaves, inside the shared gate, so no request carries one session's
+// cookie with the other session's key. A newer cookie value of the same session needs no
+// such wait.
+func (c *APIClient) adoptBoundWebSession(session, csrf string, key *deviceKey) {
+	if csrf != c.webCSRF() || (key != nil && !c.holdsKey(key)) {
 		c.sessionGate.Lock()
 		defer c.sessionGate.Unlock()
+	}
+	if key != nil {
+		c.setDeviceKey(key)
 	}
 	c.noteHeldSessionCookie(session)
 	if base, err := url.Parse(c.baseURL); err == nil && c.httpClient.Jar != nil {
@@ -462,6 +487,12 @@ func (c *APIClient) adoptWebSession(session, csrf string) {
 		})
 	}
 	c.setWebCSRF(csrf)
+}
+
+// holdsKey reports whether the client's proofs are made with k.
+func (c *APIClient) holdsKey(k *deviceKey) bool {
+	current := c.currentDeviceKey()
+	return current != nil && current.thumbprint == k.thumbprint
 }
 
 // cookieValue returns the value of the named cookie the in-memory jar holds for the
@@ -517,6 +548,17 @@ type authenticatorSession struct {
 	// stored. It ends with this command, so the client no longer takes over what other
 	// processes store in the entry. Guarded by mu.
 	notStored bool
+
+	// keys holds, by thumbprint, the device key of every login this process ran and of
+	// every stored entry whose key it loaded (ADR-014 Amendment 1): a session this
+	// process holds can still be logged out after its key item was replaced. Guarded by
+	// keyMu, a leaf lock.
+	keyMu sync.Mutex
+	keys  map[string]*deviceKey
+	// entryMu serialises this process's writes of the entry. It is a leaf lock: nothing
+	// but the keychain is waited for under it. The clock-offset callback runs while a
+	// request holds the shared session gate, so it takes entryMu and no other lock.
+	entryMu sync.Mutex
 }
 
 // storedEntryState classifies what is stored under one authenticator's key.
@@ -588,15 +630,20 @@ func (s *authenticatorSession) authenticator() (*softauthn.Authenticator, error)
 // (no request at all), else a new login that is stored, or kept for this command
 // only when it cannot be stored.
 func (s *authenticatorSession) open(ctx context.Context) (*APIClient, error) {
-	if entry := s.storedEntry(); entry != nil {
+	entry, _, keyLost := s.boundEntry()
+	if entry != nil {
 		return s.reuse(entry)
+	}
+	if keyLost {
+		// The old session cannot be logged out without its key: it ends at its expiry.
+		s.noticeKeyLost("logging in again")
 	}
 	fresh, expiry, err := s.login(ctx)
 	if err != nil {
 		return nil, err
 	}
 	rec := s.record(fresh, expiry)
-	if err := storeSessionRecord(s.key, rec); err != nil {
+	if err := s.storeBound(rec); err != nil {
 		sessionNotStored(s.name, fresh, err)
 		return fresh, nil
 	}
@@ -604,27 +651,39 @@ func (s *authenticatorSession) open(ctx context.Context) (*APIClient, error) {
 	return s.reuse(rec)
 }
 
-// login runs the passkey login ceremony on a new client and returns that client,
-// holding the session, with the session's absolute expiry.
+// login runs the passkey login ceremony on a new client with a new device key and
+// returns that client, holding the session bound to that key, with the session's
+// absolute expiry. A controller that refused the proof because it no longer accepts
+// the key's algorithm gets the whole ceremony again with a key of the next algorithm.
 func (s *authenticatorSession) login(ctx context.Context) (*APIClient, time.Time, error) {
 	auth, err := s.authenticator()
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	client, err := newWebSessionClient(s.rec, s.controllerURL, s.serverName)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	expiry, err := client.webPasskeyLogin(ctx, auth)
+	var client *APIClient
+	var expiry time.Time
+	key, err := withNewDeviceKey(func(key *deviceKey) error {
+		c, err := newWebSessionClient(s.rec, s.controllerURL, s.serverName, key)
+		if err != nil {
+			return err
+		}
+		if expiry, err = c.webPasskeyLogin(ctx, auth); err != nil {
+			return err
+		}
+		client = c
+		return nil
+	})
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("authenticator %q: %w", s.name, err)
 	}
+	s.remember(key)
 	return client, expiry, nil
 }
 
-// record is the web record of the session client holds.
+// record is the web record of the session client holds: with the device key the
+// session is bound to and the clock offset the client learned.
 func (s *authenticatorSession) record(client *APIClient, expiry time.Time) *sessionRecord {
-	return &sessionRecord{
+	rec := &sessionRecord{
 		Kind:           sessionKindWeb,
 		Authenticator:  s.name,
 		Credential:     s.credential,
@@ -632,7 +691,82 @@ func (s *authenticatorSession) record(client *APIClient, expiry time.Time) *sess
 		CSRFToken:      client.webCSRF(),
 		ControllerURL:  s.controllerURL,
 		AbsoluteExpiry: expiry,
+		ClockOffsetMS:  client.clockOffset().Milliseconds(),
 	}
+	if key := client.currentDeviceKey(); key != nil {
+		rec.KeyThumbprint, rec.KeyAlgorithm = key.thumbprint, key.algorithm
+	}
+	return rec
+}
+
+// storeLogin stores the session of a new login that client holds, with its device key.
+func (s *authenticatorSession) storeLogin(client *APIClient, expiry time.Time) error {
+	return s.storeBound(s.record(client, expiry))
+}
+
+// storeBound stores rec, the record of a new session, and the key item of its device
+// key (storeBoundSession: the key item of the record it replaces is removed).
+func (s *authenticatorSession) storeBound(rec *sessionRecord) error {
+	key, err := s.keyOf(rec)
+	if err != nil {
+		return err
+	}
+	s.entryMu.Lock()
+	defer s.entryMu.Unlock()
+	return storeBoundSession(s.key, rec, key)
+}
+
+// remember keeps k as the key of the sessions bound to it, for this process.
+func (s *authenticatorSession) remember(k *deviceKey) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if s.keys == nil {
+		s.keys = map[string]*deviceKey{}
+	}
+	s.keys[k.thumbprint] = k
+}
+
+// keyOf returns the device key rec is bound to: one this process holds, else the key
+// item rec names. errDeviceKeyUnusable for a record that names no key or whose key
+// cannot be loaded.
+func (s *authenticatorSession) keyOf(rec *sessionRecord) (*deviceKey, error) {
+	s.keyMu.Lock()
+	k := s.keys[rec.KeyThumbprint]
+	s.keyMu.Unlock()
+	if k != nil && k.algorithm == rec.KeyAlgorithm {
+		return k, nil
+	}
+	k, err := sessionDeviceKey(rec)
+	if err != nil {
+		return nil, err
+	}
+	s.remember(k)
+	return k, nil
+}
+
+// noticeKeyLost prints the one line for a stored session whose device key is missing or
+// unusable on this device (ADR-014 Amendment 1, A1.8), ending with what happens next.
+func (s *authenticatorSession) noticeKeyLost(next string) {
+	_, _ = fmt.Fprintf(webSessionWarnWriter,
+		"Notice: the stored session of authenticator %q cannot be used on this device (its device key is missing or unusable); %s\n",
+		s.name, next)
+}
+
+// noteClockOffset is the client's clock-offset callback: the offset goes into the entry
+// while it holds the session the client holds (same CSRF token, constant for a
+// session's life). It runs inside a request, under the shared session gate, so it
+// takes no lock but entryMu.
+func (s *authenticatorSession) noteClockOffset(offset time.Duration) {
+	csrf := s.client.webCSRF()
+	s.entryMu.Lock()
+	defer s.entryMu.Unlock()
+	_ = updateSessionRecord(s.key, func(rec *sessionRecord) bool {
+		if rec.Kind != sessionKindWeb || rec.Authenticator != s.name || rec.CSRFToken != csrf {
+			return false
+		}
+		rec.ClockOffsetMS = offset.Milliseconds()
+		return true
+	})
 }
 
 // entryState classifies a decoded entry. This is the one validation of a stored entry,
@@ -668,24 +802,45 @@ func (s *authenticatorSession) loadEntry() (*sessionRecord, storedEntryState, er
 	}
 	if state == entryForeign {
 		_ = deleteSessionRecord(s.key) // it is never used either way
+		if entry != nil {
+			_ = deleteDeviceKey(entry.KeyThumbprint)
+		}
 		return nil, entryForeign, nil
 	}
 	return entry, state, nil
 }
 
-// storedEntry returns the stored entry when it is usable, else nil.
+// storedEntry returns the stored entry when it is usable and its device key can be
+// loaded, else nil.
 func (s *authenticatorSession) storedEntry() *sessionRecord {
-	entry, state, _ := s.loadEntry()
-	if state != entryUsable {
-		return nil
-	}
+	entry, _, _ := s.boundEntry()
 	return entry
 }
 
-// seededConfig is the client configuration that holds the stored session entry.
+// boundEntry returns the stored entry when it is usable, with its device key. keyLost
+// reports a usable entry whose key is missing or cannot be used on this device (also
+// an entry written before sessions were bound): it is never used (A1.8).
+func (s *authenticatorSession) boundEntry() (entry *sessionRecord, key *deviceKey, keyLost bool) {
+	entry, state, _ := s.loadEntry()
+	if state != entryUsable {
+		return nil, nil, false
+	}
+	key, err := s.keyOf(entry)
+	if err != nil {
+		return nil, nil, true
+	}
+	return entry, key, false
+}
+
+// seededConfig is the client configuration that holds the stored session entry, bound
+// to its device key and starting from its clock offset. For an entry whose key cannot be
+// loaded DeviceKey stays nil, and NewAPIClient refuses the configuration: nothing is
+// ever sent with that session's cookie.
 func (s *authenticatorSession) seededConfig(entry *sessionRecord) *APIClientConfig {
 	cfg := webSessionClientConfig(s.rec, s.controllerURL, s.serverName)
 	cfg.WebSessionCookie, cfg.WebCSRFToken = entry.Token, entry.CSRFToken
+	cfg.DeviceKey, _ = s.keyOf(entry)
+	cfg.ClockOffset = time.Duration(entry.ClockOffsetMS) * time.Millisecond
 	return cfg
 }
 
@@ -698,6 +853,7 @@ func (s *authenticatorSession) reuse(entry *sessionRecord) (*APIClient, error) {
 	cfg.BeforeWebSessionRequest = s.adoptNewerEntry
 	cfg.OnSessionCookieRotated = s.writeBack
 	cfg.WebSessionRecovery = []func(code string) bool{s.adoptStoredEntry, s.loginAgain}
+	cfg.OnClockOffset = s.noteClockOffset
 	client, err := NewAPIClient(cfg)
 	if err != nil {
 		return nil, err
@@ -708,7 +864,8 @@ func (s *authenticatorSession) reuse(entry *sessionRecord) (*APIClient, error) {
 
 // adoptNewerEntry is the read before each request: when the entry holds a usable
 // session of this authenticator whose cookie value the client never held, the client
-// takes that session (cookie value and CSRF token) and the request carries it. A value
+// takes that session (cookie value, CSRF token and device key) and the request carries
+// it. An entry whose device key cannot be loaded is never taken. A value
 // the client held before is never taken back: the entry lags the jar until writeBack
 // has run, and another process may write an older value late. The read never writes or
 // deletes the entry. An entry that cannot be read, or is missing, foreign or past its
@@ -723,7 +880,11 @@ func (s *authenticatorSession) adoptNewerEntry() {
 	if err != nil || s.entryState(entry) != entryUsable || s.client.heldSessionCookie(entry.Token) {
 		return
 	}
-	s.client.adoptWebSession(entry.Token, entry.CSRFToken)
+	key, err := s.keyOf(entry)
+	if err != nil {
+		return
+	}
+	s.client.adoptBoundWebSession(entry.Token, entry.CSRFToken, key)
 }
 
 // writeBack stores a rotated session cookie value. Only the cookie is replaced, only
@@ -739,6 +900,8 @@ func (s *authenticatorSession) writeBack(newValue string) error {
 		return nil
 	}
 	csrf := s.client.webCSRF()
+	s.entryMu.Lock()
+	defer s.entryMu.Unlock()
 	return updateSessionRecord(s.key, func(rec *sessionRecord) bool {
 		if rec.Kind != sessionKindWeb || rec.Authenticator != s.name || rec.CSRFToken != csrf {
 			return false
@@ -770,11 +933,11 @@ func webSessionInvalidCode(code string) bool {
 func (s *authenticatorSession) adoptStoredEntry(string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry := s.storedEntry()
+	entry, key, _ := s.boundEntry()
 	if entry == nil || entry.Token == s.client.recoveringFrom() {
 		return false
 	}
-	s.client.adoptWebSession(entry.Token, entry.CSRFToken)
+	s.client.adoptBoundWebSession(entry.Token, entry.CSRFToken, key)
 	return true
 }
 
@@ -796,7 +959,10 @@ func (s *authenticatorSession) loginAgain(code string) bool {
 		return false
 	}
 	held, outcome, storeErr := s.replaceStoredSession(s.record(fresh, expiry), refused)
-	s.client.adoptWebSession(held.Token, held.CSRFToken)
+	// The key of held is one this process holds: the new login's, or the one loaded
+	// with the entry another process stored.
+	heldKey, _ := s.keyOf(held)
+	s.client.adoptBoundWebSession(held.Token, held.CSRFToken, heldKey)
 	_, _ = fmt.Fprintf(webSessionWarnWriter, "session %s: %s\n", logging.SanitizeLogValue(code), outcome)
 	if storeErr != nil {
 		s.notStored = true
@@ -825,7 +991,7 @@ func (s *authenticatorSession) replaceStoredSession(created *sessionRecord, refu
 		s.endReplaced(previous)
 	}
 	loggedIn := fmt.Sprintf("logged in again with authenticator %q", s.name)
-	if err := storeSessionRecord(s.key, created); err != nil {
+	if err := s.storeBound(created); err != nil {
 		return created, loggedIn, err
 	}
 	if stored := s.storedEntry(); stored != nil && stored.CSRFToken != created.CSRFToken {
@@ -836,9 +1002,11 @@ func (s *authenticatorSession) replaceStoredSession(created *sessionRecord, refu
 }
 
 // yieldTo ends created, this process's new session, in favour of stored, the session
-// another cfg process put into the entry.
+// another cfg process put into the entry, and removes created's key item when this
+// process had stored it.
 func (s *authenticatorSession) yieldTo(stored, created *sessionRecord) (held *sessionRecord, outcome string) {
 	s.endReplaced(created)
+	_ = deleteUnnamedKeyItem(created, stored)
 	return stored, fmt.Sprintf("another cfg process logged in again with authenticator %q, its stored session is used", s.name)
 }
 
@@ -857,6 +1025,11 @@ func (s *authenticatorSession) logout(entry *sessionRecord) error {
 // logout is sent once more with the newer value. Any other 401 or failure keeps the
 // entry so the command can be run again.
 func (s *authenticatorSession) end(entry *sessionRecord) error {
+	if _, err := s.keyOf(entry); err != nil {
+		// No logout without a proof from the session's key: nothing is sent.
+		s.noticeKeyLost("it is removed here, and the session on the controller ends at its expiry")
+		return s.deleteIfStillHolds(entry)
+	}
 	judged := entry
 	err := s.logout(entry)
 	if isLogoutUnauthorized(err) {
@@ -877,12 +1050,28 @@ func (s *authenticatorSession) end(entry *sessionRecord) error {
 
 // deleteIfStillHolds deletes the entry only while it still holds the session ended
 // (same CSRF token, constant for a session's life). An entry that meanwhile holds
-// another session (a running command logged in again) is left alone.
+// another session (a running command logged in again) is left alone. The key item of
+// the ended session is removed either way, unless the entry names it.
 func (s *authenticatorSession) deleteIfStillHolds(ended *sessionRecord) error {
-	if current, err := loadSessionRecord(s.key); err == nil && current != nil && current.CSRFToken != ended.CSRFToken {
+	s.entryMu.Lock()
+	defer s.entryMu.Unlock()
+	current, err := loadSessionRecord(s.key)
+	if err != nil || current == nil || current.CSRFToken == ended.CSRFToken {
+		if err := deleteSessionRecord(s.key); err != nil {
+			return err
+		}
+		current = nil
+	}
+	return deleteUnnamedKeyItem(ended, current)
+}
+
+// deleteUnnamedKeyItem removes the key item of ended unless current, the record the
+// entry holds now (nil: none), names the same key.
+func deleteUnnamedKeyItem(ended, current *sessionRecord) error {
+	if current != nil && current.KeyThumbprint == ended.KeyThumbprint {
 		return nil
 	}
-	return deleteSessionRecord(s.key)
+	return deleteDeviceKey(ended.KeyThumbprint)
 }
 
 // endReplaced ends, best effort, a session the entry no longer holds, or is about to

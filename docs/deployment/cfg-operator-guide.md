@@ -128,9 +128,10 @@ What this does:
 3. Encrypts the bundle credential and stores it in the OS-native secret store
    (Windows Credential Manager, macOS Keychain, Linux Secret Service or
    kernel keyring). The bundle is never written to a plain file after this step.
-4. Authenticates with the controller using mTLS and opens a short-lived session.
-5. Stores the resulting session token in the OS-native secret store — not on
-   disk in any file.
+4. Makes a new key pair, the session's device key, authenticates with the
+   controller using mTLS and opens a short-lived session bound to that key.
+5. Stores the resulting session token and the device key in the OS-native secret
+   store — not on disk in any file.
 
 **Successful output:**
 ```
@@ -138,8 +139,8 @@ Connected as "controller.acme-corp.example" (expires 2026-06-29T16:00:00Z)
 ```
 
 The session is now active. All subsequent `cfg` subcommands in this shell will
-use the stored session token automatically — you do not need to pass `--bundle`
-to individual commands. A command that is given `--bundle`, or that runs with a
+use the stored session and its device key automatically — you do not need to pass
+`--bundle` to individual commands. A command that is given `--bundle`, or that runs with a
 non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that bundle
 instead of the session (see [§10](#10-one-shot-use-without-a-session)).
 An exception is `cfg credential request-signing-cert`: its request needs Strong
@@ -166,6 +167,55 @@ here.
 | Linux    | `$XDG_CONFIG_HOME/cfgms/connections.json` (default: `~/.config/cfgms/connections.json`) |
 | macOS    | `~/Library/Application Support/cfgms/connections.json` |
 | Windows  | `%APPDATA%\cfgms\connections.json` |
+
+### The session is bound to this device
+
+At every sign-in — `cfg connect`, `cfg credential enrol`, `cfg login` and each
+login that `cfg --authenticator <name>` performs — `cfg` makes a new key pair, the
+session's device key, and the controller binds the new session to it. Every
+request that uses the session carries a proof signed with that key. A copy of the
+session token (or of an authenticator's session cookie) taken to another machine
+is refused there with the same answer as an invalid session.
+
+The key is an ECDSA P-384 key; `cfg` uses P-256 when the controller no longer
+accepts P-384. It is kept in the same OS-native secret store as the session
+record, as its own item named `cfgms/session-key/<thumbprint>`, and is never
+written to a file. The person's session record is `cfgms/active-session`; an
+authenticator's is `cfgms/authenticator-session/<name>`. All `cfg` processes of
+the same user on the device use the stored session and that one key.
+
+**Lost key.** When the key of the stored session is missing or cannot be used —
+the secret store was wiped, the item was removed, or the session was stored by a
+`cfg` version from before sessions were bound — `cfg` does not use the session. It
+sends nothing with the session's token, does not fall back to an admin bundle by
+itself, and fails with:
+
+```
+the stored session for <connection name> cannot be used on this device: its device key is missing or unusable. Sign in again with "cfg connect", "cfg login" or "cfg credential enrol".
+```
+
+A session cannot be moved to a new key; sign in again. A command given `--bundle`,
+or run with `CFGMS_ADMIN_BUNDLE`, still uses that bundle.
+
+**No OS secret store.** On a host with no OS secret store, `cfg connect`,
+`cfg credential enrol` and `cfg login` fail at the step that stores the session
+(the error contains `session token: OS secret store unavailable`). The session
+they opened is revoked on the controller before the command returns. If that
+revoke fails, the error says so and the session ends at its expiry; its key
+existed only in the memory of that command, so the session cannot be used.
+
+**Clock.** `cfg` dates its proofs by the controller's clock, which it reads from
+the controller's responses, and keeps the difference beside the session. A wrong
+workstation clock does not break `cfg`; the first command of a session then costs
+one extra request. There is nothing to configure.
+
+**Controller name.** The controller accepts a session's proofs only when `cfg`
+reaches it under a name the controller answers to: a name its public API
+certificate covers, or the host of its `external_url`. An operator who reaches the
+controller under another name or address — for example by IP address with
+`--tls-insecure`, when that address is not in the certificate — cannot open or use
+a session there. Use a name the certificate covers. A bundle named with `--bundle`
+is not affected.
 
 ## 3. Browser Login (`cfg login`) — the Ordinary Way
 
@@ -220,7 +270,8 @@ From here on this connection behaves exactly like one that ran
 `cfg connect --bundle` — see "Reconnecting", "Checking the Active Session",
 and the rest of this guide — except that there is no bundle to later
 reconnect from with `cfg connect <name>`; run `cfg login` again for a fresh
-session against the same controller.
+session against the same controller. The session is bound to a new device key, as
+described in [The session is bound to this device](#the-session-is-bound-to-this-device).
 
 If a login is denied in the browser, times out before a decision arrives, or
 you interrupt the waiting command with Ctrl-C, the command exits with a
@@ -232,8 +283,8 @@ as the headless alternative.
 An automated agent logs in with its software authenticator instead of a browser:
 `cfg login --authenticator <name>` (or `CFGMS_AUTHENTICATOR=<name> cfg login`). It
 needs no `--url`, opens no browser and creates no `cfg connections` entry; the session
-is stored in the OS keychain in its own entry for that authenticator and a person's
-session is not touched. See
+is stored in the OS keychain in its own entry for that authenticator, with its own
+device key, and a person's session is not touched. See
 [Running commands with `--authenticator`](../administration/operator-credentials.md#running-commands-with---authenticator).
 
 ## 4. Headless Enrolment (No Browser, No Bundle)
@@ -294,7 +345,7 @@ admin-capable.
 
 Once approved, the waiting `cfg credential enrol` command collects the signed
 certificate on its next poll, registers the connection, exchanges the
-certificate for a session, and finishes:
+certificate for a session bound to a new device key, and finishes:
 
 ```
 Enrolled as "controller.acme-corp.example" (expires 2026-06-29T17:00:00Z)
@@ -404,7 +455,10 @@ Select number:
 
 On reconnect `cfg` decrypts the stored bundle using the machine-bound key
 (no interactive passphrase), authenticates with the controller over mTLS,
-and stores the new session token. The bundle itself is never re-imported.
+makes a new device key, and stores the new session token and that key. The bundle
+itself is never re-imported. If the stored session cannot be used because its device
+key is lost, `cfg connect <name>` replaces it (see
+[The session is bound to this device](#the-session-is-bound-to-this-device)).
 
 ## 7. Checking the Active Session
 
@@ -456,7 +510,7 @@ cfg disconnect
 What this does:
 
 1. Revokes the active session on the controller (`DELETE /api/v1/sessions/{id}`).
-2. Removes the session token from the OS-native secret store.
+2. Removes the session token and its device key from the OS-native secret store.
 3. Locks the stored credential (no-op for machine-bound unlock; the encrypted
    bundle remains in the secret store for the next `cfg connect`).
 
@@ -475,20 +529,31 @@ No active session.
 After disconnecting, any `cfg` subcommand that requires authentication will
 return an error until you run `cfg connect` again.
 
+When the device key of the session is lost, the revoke cannot be made: it needs a
+proof from that key. `cfg disconnect` then removes the local session record and key
+item, sends nothing to the controller, and prints:
+
+```
+Disconnected from "<connection name>" locally: its device key is missing or unusable, so the session cannot be revoked from this device and ends on the controller at its expiry (<expiry>) unless an administrator revokes it.
+```
+
 To end an authenticator's session, run `cfg disconnect --authenticator <name>`. It
 ends the session on the controller, removes that authenticator's keychain entry and
 prints `Disconnected authenticator "<name>".` When the controller cannot be reached
 or does not confirm that the session ended, the entry is kept and the command fails,
 so it can be run again. `cfg disconnect` with no authenticator selected (neither
 `--authenticator` nor `CFGMS_AUTHENTICATOR`) never touches an authenticator's
-session. See
+session. When the device key of the authenticator's session is lost, the command
+removes the local entry, sends nothing, and prints a notice that ends with `it is
+removed here, and the session on the controller ends at its expiry`. See
 [Running commands with `--authenticator`](../administration/operator-credentials.md#running-commands-with---authenticator).
 
 ## 10. One-Shot Use Without a Session
 
 The session model is the default for interactive operator use. For scripted or
 CI-style automation where storing a session is undesirable, every `cfg`
-subcommand accepts a one-shot `--bundle` flag that bypasses the session entirely:
+subcommand accepts a one-shot `--bundle` flag that bypasses the session entirely.
+No session is opened and no device key is made:
 
 ```bash
 # Provide the bundle file directly on each invocation

@@ -212,6 +212,8 @@ type enrolCapture struct {
 	lodgeBody       []byte
 	lodgedPublicKey *ecdsa.PublicKey
 	collectAuths    []string
+	// sessions is the controller's session endpoints (device-bound sessions).
+	sessions *sessionStub
 }
 
 func (c *enrolCapture) recordCollectAuth(auth string) int {
@@ -276,17 +278,14 @@ func newEnrolFlowServer(t *testing.T, requestID, collectSecretValue string, capt
 		}
 		collectSequence[idx](w)
 	})
-	mux.HandleFunc("/api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(sessionIssueResponse{
-			SessionID:      "sess-enrol-1",
-			Token:          strings.Repeat("Z", 43),
-			IssuedAt:       time.Now(),
-			IdleTTLSeconds: 900,
-			AbsoluteExpiry: time.Now().Add(8 * time.Hour),
-		})
-	})
+	capt.mu.Lock()
+	if capt.sessions == nil {
+		capt.sessions = newSessionStub()
+	}
+	sessions := capt.sessions
+	capt.mu.Unlock()
+	mux.Handle("/api/v1/sessions", sessions)
+	mux.Handle("/api/v1/sessions/", sessions)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
@@ -515,7 +514,7 @@ func TestCredentialEnrol_HappyPath(t *testing.T) {
 	rec, err := loadSessionToken()
 	require.NoError(t, err)
 	require.NotNil(t, rec, "a working session must be left behind so the next ordinary cfg command succeeds")
-	assert.Equal(t, "sess-enrol-1", rec.SessionID)
+	assert.Equal(t, "sess-test-id", rec.SessionID)
 	assert.Equal(t, srv.URL, rec.ControllerURL)
 	assert.Equal(t, "test-headless", rec.ConnectionName)
 }

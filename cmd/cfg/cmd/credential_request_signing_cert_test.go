@@ -521,13 +521,13 @@ func TestCredentialRequestSigningCertCmd_SessionStepUpNamesBundle(t *testing.T) 
 	require.Equal(t, env.configDir, configDir)
 	setSigningCertOutputFlags(t, "", "", false)
 
-	require.NoError(t, storeSessionToken(&sessionRecord{
+	bindTestSession(t, &sessionRecord{
 		Token:          "session-token-xyz",
 		SessionID:      "sess",
 		ControllerURL:  srv.URL,
 		ConnectionName: "conn-a",
 		AbsoluteExpiry: time.Now().Add(time.Hour),
-	}))
+	})
 
 	flowCalls := 0
 	isTerminalFn = func() bool { return false }
@@ -544,7 +544,7 @@ func TestCredentialRequestSigningCertCmd_SessionStepUpNamesBundle(t *testing.T) 
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []string{"POST /api/v1/signing-credential/request"}, requests)
-	assert.Equal(t, []string{"Bearer session-token-xyz"}, authHeaders)
+	assert.Equal(t, []string{"DPoP session-token-xyz"}, authHeaders)
 	assert.Equal(t, 0, flowCalls)
 
 	store, err := newCredentialStore()

@@ -266,7 +266,8 @@ On success the command collects the signed certificate, then finishes the same w
 `cfg connect --bundle` does on first import: it registers the connection in the local
 registry, stores the certificate and private key through the encrypted credential store
 (never cleartext), builds an mTLS client from them, exchanges the certificate for a
-session via `POST /api/v1/sessions`, and stores that session token in the OS keychain.
+session via `POST /api/v1/sessions` bound to a new device key, and stores that session
+token and the key in the OS keychain.
 The next ordinary `cfg` command against this controller works without any further step.
 
 The collect secret the lodge call returns is held only in a local variable for the life
@@ -350,7 +351,8 @@ leave a session on disk:
 
 On success the command registers the connection in the local registry (`unlock_method:
 browser` — there is no bundle to later reconnect from; run `cfg login` again for a fresh
-session) and stores the session token in the OS keychain, exactly as `cfg connect` does.
+session) and stores the session token and its new device key in the OS keychain,
+exactly as `cfg connect` does.
 The next ordinary `cfg` command against this controller works without any further step.
 
 If a previous session for this controller is already stored, `cfg login` checks it before
@@ -376,6 +378,23 @@ This is informational only; the fresh browser login proceeds either way.
 | `--poll-interval` | 3s | Interval between collect polls |
 | `--wait-timeout` | 5m | Maximum time to wait for browser approval |
 | `--no-browser` | false | Never attempt to open a browser automatically; only print the URL |
+
+### The device key of a session
+
+Every sign-in (`cfg connect`, `cfg credential enrol`, `cfg login`, and each login
+that `cfg --authenticator <name>` performs) makes a new key pair, and the controller
+binds the new session to it. Every request that uses the session carries a proof
+signed with that key. The key is stored in the OS keychain as its own item,
+`cfgms/session-key/<thumbprint>`, beside the session record, and is never written to
+a file. When the key of the stored session is missing or unusable, `cfg` does not use
+the session and fails with a message that tells the operator to sign in again;
+`cfg disconnect` then removes the local entry and cannot revoke the session on the
+controller. This key belongs to the session and is made at each sign-in. It is not
+the key of a software authenticator (see
+[Where the key lives](#where-the-key-lives)), which is made once by
+`cfg authenticator create`. The
+[operator guide](../deployment/cfg-operator-guide.md#the-session-is-bound-to-this-device)
+has the messages, the clock and the controller names for which a session works.
 
 ### cfg credential revoke-by-token / cancel-request / list-orphaned / revoke-orphaned (Issue #3725)
 
@@ -1253,7 +1272,7 @@ TPM and register that one instead.
   The record's `--label`, if any, is stored on the credential.
 - **`cfg webauthn register --username <user> --authenticator <name>`** registers the
   authenticator on an existing account through the admin register routes. It still
-  needs the admin bundle (mTLS certificate); a Bearer session alone fails with the
+  needs the admin bundle (mTLS certificate); a session alone fails with the
   mTLS requirement error (ADR-021 §7). `--label` is passed through to the
   controller. Without `--authenticator` the command keeps refusing and points at
   browser enrollment.
@@ -1271,6 +1290,10 @@ keeps the record and fails; with `--force` it deletes the record anyway, leaves
 the key, and warns.
 
 #### Where the key lives
+
+This section is about the authenticator's own key, made once by `create`. The device
+key of a session, made at each sign-in, is a different key kept in its own keychain
+item; see [The device key of a session](#the-device-key-of-a-session).
 
 **Windows (default, `platform`).** `create` makes the P-256 key in a CNG key
 storage provider as a persisted, sign-only, per-user key (not a machine key) with
@@ -1399,8 +1422,10 @@ of the key itself):
   delete the authenticator and create it again there.
 - The stored web session of an authenticator (see
   [Running commands with `--authenticator`](#running-commands-with---authenticator))
-  is a replayable credential for its lifetime. It is kept only in the OS keychain
-  and is readable by code running as the same user, like a person's stored session.
+  is bound to a device key, and the controller accepts it only with a proof signed by
+  that key, so a copy taken to another machine is refused there. The session and its
+  key are kept only in the OS keychain and are readable by code running as the same
+  user, like a person's stored session.
 - The software authenticator's user-verified flag only shows that the holder can
   use the key; it does not verify a person.
 
@@ -1426,6 +1451,11 @@ over `https` to the controller the authenticator is bound to. It is stored in th
 OS keychain in its own entry for each authenticator, `cfgms/authenticator-session/<name>`.
 A person's session (`cfgms/active-session`) is not touched, no browser opens and no
 `cfg connections` entry is created.
+
+Each login makes a new device key for the session (see
+[The device key of a session](#the-device-key-of-a-session)), and every request of the
+session carries a proof signed with it. The key is a separate keychain item,
+`cfgms/session-key/<thumbprint>`; it is not the authenticator's own key.
 
 - **`cfg login --authenticator <name>`** (or `CFGMS_AUTHENTICATOR=<name> cfg login`)
   logs in and stores the session. `--url` is not needed: the authenticator's
@@ -1470,6 +1500,12 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
   there does not log that session out and does not overwrite it: it logs its own
   new session out and uses the stored one. stderr then shows
   `session SESSION_REVOKED: another cfg process logged in again with authenticator "agent-1", its stored session is used`.
+- **Lost device key.** When the key of the stored session is missing or unusable
+  (the keychain was wiped, the item was removed, or the entry was stored by a `cfg`
+  version from before sessions were bound), `cfg` does not use the session and sends
+  nothing with it. It logs in again by itself and prints
+  `Notice: the stored session of authenticator "agent-1" cannot be used on this device (its device key is missing or unusable); logging in again`.
+  The old session ends on the controller at its expiry.
 - **Limits.** The limits are the controller's web-session limits: 60 minutes idle
   and 12 hours absolute.
 - **`cfg disconnect --authenticator <name>`** ends the session on the controller
@@ -1483,7 +1519,9 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
   stored session it prints `No active session.` and exits 0. `cfg disconnect` with
   no authenticator selected (neither `--authenticator` nor `CFGMS_AUTHENTICATOR`)
   never touches an authenticator's session, and `cfg disconnect --authenticator`
-  never touches a person's.
+  never touches a person's. When the key of the stored session is lost, the command
+  removes the local entry, sends nothing, and prints
+  `Notice: the stored session of authenticator "agent-1" cannot be used on this device (its device key is missing or unusable); it is removed here, and the session on the controller ends at its expiry`.
 - **One registration, one session.** A stored session belongs to the registration it
   was created with: the authenticator's credential and the account it is enrolled
   for, on the controller it is bound to. After the same name is enrolled for another
@@ -1509,7 +1547,8 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
   `Notice: the OS keychain is unavailable, so the session of authenticator "agent-1" is not stored and ends with this command`,
   or, for a failed write,
   `Notice: could not store the session of authenticator "agent-1" (<reason>); it ends with this command`.
-  A session is never written to a file. A failed logout prints a warning that names
+  The session's device key is held in memory too, and ends with the command. A session
+  is never written to a file. A failed logout prints a warning that names
   no cookie or token value and does not change the command's result; the session
   then ends when it expires.
 - **Exactly one credential.** `--authenticator` cannot be combined with `--bundle`

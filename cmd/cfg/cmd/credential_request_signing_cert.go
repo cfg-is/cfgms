@@ -132,7 +132,7 @@ func getCredentialAPIClient() (*APIClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if client.bearerToken != "" {
+	if client.holdsBearerSession() {
 		client.onStepUpRequired = signingCertSessionStepUp(client.onStepUpRequired)
 	}
 	return client, nil
