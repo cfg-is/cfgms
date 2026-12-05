@@ -471,6 +471,7 @@ test_executable_permissions() {
         "scripts/changed-files.sh"
         "scripts/changed-files_test.sh"
         "scripts/security-precommit_test.sh"
+        "scripts/gitleaks-scan-change.sh"
         "scripts/go-fetch-retry.sh"
         "scripts/go-fetch-retry_test.sh"
         "scripts/check-docs-boundary.sh"
@@ -2143,7 +2144,8 @@ test_test_fast_runs_only_tagged_vet() {
 #   * test-agent-complete runs lint-windows, test-macos-compile, test-install-sh
 #     and test-e2e-nodocker, the no-Docker checks that only CI ran before;
 #   * the architecture `go test` runs are skipped inside test-commit (make test
-#     already ran them) and run in a standalone `make check-architecture`;
+#     already ran them) except under CFGMS_VALIDATOR=1, and run in a standalone
+#     `make check-architecture`; all of them use -count=1;
 #   * `make test` keeps the test cache under CFGMS_VALIDATOR=1;
 #   * security-scan no longer depends on security-staticcheck (golangci-lint
 #     runs staticcheck under make lint);
@@ -2197,9 +2199,20 @@ test_validator_gate_makefile_contract() {
 
     local standalone in_commit
     standalone=$(CFGMS_IN_TEST_COMMIT=1 make --no-print-directory -n check-architecture 2>&1)
-    if ! grep -qF 'if [ "" = "1" ]; then' <<< "$standalone" \
+    if ! grep -qF 'if [ "" = "1" ] && [ "${CFGMS_VALIDATOR:-}" != "1" ]; then' <<< "$standalone" \
         || ! grep -qF 'go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA' <<< "$standalone"; then
         log_fail "standalone check-architecture does not run its architecture go tests (an inherited CFGMS_IN_TEST_COMMIT must not skip them)"
+        return
+    fi
+    # Inside test-commit the skip must not apply in the validator, whose test
+    # cache candidate code can write to; every architecture go test is -count=1.
+    in_commit=$(make --no-print-directory -n check-architecture CFGMS_IN_TEST_COMMIT=1 2>&1)
+    if ! grep -qF 'if [ "1" = "1" ] && [ "${CFGMS_VALIDATOR:-}" != "1" ]; then' <<< "$in_commit"; then
+        log_fail "check-architecture skips its architecture go tests inside test-commit under CFGMS_VALIDATOR=1"
+        return
+    fi
+    if grep -E '^[[:space:]]*go test ' <<< "$in_commit" | grep -vqF -- '-count=1'; then
+        log_fail "an architecture go test in check-architecture runs without -count=1 (it could answer from the test cache)"
         return
     fi
     in_commit=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -E '^test-commit: CFGMS_IN_TEST_COMMIT := 1$' || true)
@@ -2234,19 +2247,21 @@ test_validator_gate_makefile_contract() {
         log_fail "security-precommit does not fail when scripts/changed-files.sh fails"
         return
     fi
-    # The staged scan runs unconditionally, the range scan whenever the merge base
-    # is not HEAD; neither may sit under the changed-file list check.
-    if ! grep -qxE '[[:space:]]*gitleaks protect --staged --redact --verbose 2>&1 \|\| leaks=1; \\' <<< "$sp"; then
-        log_fail "security-precommit does not run gitleaks protect --staged as its own step"
+    # The gitleaks scans (staged index and merge-base..HEAD) run through
+    # scripts/gitleaks-scan-change.sh as their own step, never under the
+    # changed-file list check; scripts/security-precommit_test.sh exercises them.
+    if ! grep -qxE '[[:space:]]*bash scripts/gitleaks-scan-change.sh "\$merge_base" \|\| leaks=1; \\' <<< "$sp"; then
+        log_fail "security-precommit does not run scripts/gitleaks-scan-change.sh on the merge base as its own step"
         return
     fi
-    if ! grep -qF 'if [ -n "$merge_base" ] && [ "$merge_base" != "$head_sha" ]; then' <<< "$sp" \
-        || ! grep -qF 'gitleaks git --log-opts="--diff-merges=first-parent $merge_base..HEAD" --redact --verbose 2>&1 || leaks=1;' <<< "$sp"; then
-        log_fail "security-precommit does not scan merge-base..HEAD with merge commits diffed against their first parent"
-        return
-    fi
-    if grep -B2 -F 'gitleaks protect --staged' <<< "$sp" | grep -qF 'if [ -n "$changed" ]'; then
+    if grep -B2 -F 'scripts/gitleaks-scan-change.sh' <<< "$sp" | grep -qF 'if [ -n "$changed" ]'; then
         log_fail "security-precommit gates the gitleaks scans on a non-empty change list (a rename- or deletion-only change would skip them)"
+        return
+    fi
+    # Both scans read stored content as text, whatever .gitattributes says.
+    if ! grep -qxF 'LOG_OPTS="--text --no-textconv --no-ext-diff --diff-merges=first-parent"' scripts/gitleaks-scan-change.sh \
+        || grep -qE '^[^#]*gitleaks protect' scripts/gitleaks-scan-change.sh; then
+        log_fail "scripts/gitleaks-scan-change.sh does not scan with --text --no-textconv --no-ext-diff (or still uses gitleaks protect)"
         return
     fi
     # truffleHog: skipped plainly in the validator; elsewhere a non-0, non-183
@@ -2266,6 +2281,12 @@ test_validator_gate_makefile_contract() {
     fi
     if grep -E 'xargs .*grep' <<< "$ca" | grep -qF '2>/dev/null'; then
         log_fail "check-architecture hides grep errors with 2>/dev/null"
+        return
+    fi
+    # A grep pipeline's status is its last stage's: an error in an earlier grep
+    # would read as "no Go files". Each filter stage is its own checked command.
+    if grep -qE 'grep -z[v]? [^|]*\| *grep -z' <<< "$ca"; then
+        log_fail "check-architecture filters the change list through a grep pipeline (an earlier stage's error is lost)"
         return
     fi
     # Every check reads the NUL list: each rule's grep runs through xargs -0 on
@@ -2288,17 +2309,17 @@ test_validator_gate_makefile_contract() {
 }
 
 # Every *_test.go that runs `go build` through exec.Command must reference
-# pkg/testutil/buildinputs, or say why it does not need to with a
-# `//buildinputs:not-needed -- <reason>` comment. go test's result cache does
-# not see files a subprocess reads, so a helper built that way can change
-# without rerunning the test. Tracked files are listed by git; the check is
-# per file. CFGMS_BUILDINPUTS_GUARD_ROOT points it at another tree (its tests).
+# pkg/testutil/buildinputs, or say at each `go` call site why it does not need
+# to with a `//buildinputs:not-needed -- <reason>` comment on or directly above
+# the call. go test's result cache does not see files a subprocess reads, so a
+# helper built that way can change without rerunning the test. Tracked files
+# are listed by git. CFGMS_BUILDINPUTS_GUARD_ROOT points it at another tree.
 test_go_build_in_tests_tracks_inputs() {
     log_test "Testing every go-build-running test file tracks its build inputs..."
 
     local guard_root="${CFGMS_BUILDINPUTS_GUARD_ROOT:-.}"
     local files f offenders=()
-    files=$(git -C "$guard_root" ls-files -z -- '*_test.go' | xargs -0 -r grep -lE 'exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"' -- 2>/dev/null || true)
+    files=$(cd "$guard_root" && git ls-files -z -- '*_test.go' | xargs -0 -r grep -lE 'exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"' -- 2>/dev/null || true)
     files=$(cd "$guard_root" && printf '%s\n' "$files" | while IFS= read -r f; do
         [[ -n "$f" ]] && grep -qF '"build"' -- "$f" && printf '%s\n' "$f"
     done)
@@ -2306,14 +2327,28 @@ test_go_build_in_tests_tracks_inputs() {
         log_fail "no test file runs go build through exec.Command - the guard's search is broken"
         return
     fi
+    # A file that tracks its inputs passes as a whole. Otherwise the exemption
+    # is per call site: every exec.Command(…"go"…) line in the file needs a
+    # `//buildinputs:not-needed -- <reason>` comment on that line or the line
+    # directly above it, so one exempted call does not exempt another.
+    local unmarked
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
-        if ! grep -qE 'buildinputs\.(Track|NewTracker)\(|//buildinputs:not-needed -- [^ ]' -- "$guard_root/$f"; then
-            offenders+=("$f")
+        if grep -qE 'buildinputs\.(Track|NewTracker)\(' -- "$guard_root/$f"; then
+            continue
+        fi
+        unmarked=$(awk '
+            /exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"/ {
+                if ($0 !~ /\/\/buildinputs:not-needed -- [^ ]/ && prev !~ /\/\/buildinputs:not-needed -- [^ ]/) print FNR
+            }
+            { prev = $0 }
+        ' "$guard_root/$f")
+        if [[ -n "$unmarked" ]]; then
+            offenders+=("${f}:$(paste -sd, <<< "$unmarked")")
         fi
     done <<< "$files"
     if [[ ${#offenders[@]} -gt 0 ]]; then
-        log_fail "test files run go build without buildinputs tracking or a //buildinputs:not-needed -- <reason> comment: ${offenders[*]}"
+        log_fail "go build call sites in test files without buildinputs tracking or a //buildinputs:not-needed -- <reason> comment on or above the call: ${offenders[*]}"
         return
     fi
     log_pass "every test file that runs go build ($(wc -l <<< "$files" | tr -d ' ') files) tracks its build inputs or says why not"
@@ -2322,7 +2357,9 @@ test_go_build_in_tests_tracks_inputs() {
 # Fixture suite for security-precommit — runs the real target against throwaway
 # repositories with a fake credential generated at run time: a secret added and
 # removed within the range, one added to a renamed file, one introduced only by
-# a merge commit, a staged one, a clean change, and a changed-files.sh failure.
+# a merge commit, a staged one, a clean change, a changed-files.sh failure,
+# secrets git would not diff as text (-diff, NUL bytes, textconv), and a change
+# that configures its own gate under CFGMS_VALIDATOR=1.
 # Needs gitleaks: the suite reports a skip without it (exit 3), except under
 # CFGMS_VALIDATOR=1, where it fails.
 test_security_precommit() {

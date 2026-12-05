@@ -6,9 +6,15 @@
 # against throwaway git repositories and asserts what reaches gitleaks.
 #
 # Each fixture is an origin with a develop branch that carries this
-# repository's Makefile, scripts/changed-files.sh and .gitleaks.toml, plus a
-# clone in which a change is made. The target runs with CFGMS_VALIDATOR=1, the
-# validator's setting (truffleHog is skipped there, so nothing leaves the host).
+# repository's Makefile, scripts/changed-files.sh, scripts/gitleaks-scan-change.sh
+# and .gitleaks.toml, plus a clone in which a change is made. The target runs
+# with CFGMS_VALIDATOR=1, the validator's setting (truffleHog is skipped there,
+# so nothing leaves the host).
+#
+# Beyond plain secrets, the fixtures cover content git would not diff as text
+# (a -diff attribute, a NUL-prefixed file, a textconv driver; staged and
+# committed) and a change that tries to configure its own gate (.gitleaks.toml
+# allowlist, .gitleaksignore, gitleaks:allow, no base config).
 #
 # The fake credential is generated at run time from /dev/urandom in the
 # scratch repositories; no token-shaped string is stored in this file.
@@ -54,7 +60,8 @@ fake_token() {
 }
 
 # new_clone prints a clone of a fresh origin whose develop carries the target's
-# inputs; the clone is on branch feature at origin/develop.
+# inputs; the clone is on branch feature at origin/develop. With the argument
+# "no-config" the origin's develop has no .gitleaks.toml.
 new_clone() {
     local origin clone
     origin="$(mktemp -d "$SCRATCH/origin.XXXXXX")"
@@ -62,7 +69,10 @@ new_clone() {
     mkdir -p "$origin/scripts" "$origin/config"
     cp "$REPO_ROOT/Makefile" "$origin/Makefile"
     cp "$REPO_ROOT/scripts/changed-files.sh" "$origin/scripts/changed-files.sh"
-    cp "$REPO_ROOT/.gitleaks.toml" "$origin/.gitleaks.toml"
+    cp "$REPO_ROOT/scripts/gitleaks-scan-change.sh" "$origin/scripts/gitleaks-scan-change.sh"
+    if [[ "${1:-}" != "no-config" ]]; then
+        cp "$REPO_ROOT/.gitleaks.toml" "$origin/.gitleaks.toml"
+    fi
     echo "name=app" >"$origin/config/app.env"
     git -C "$origin" add -A
     git -C "$origin" commit -q -m base
@@ -75,13 +85,16 @@ new_clone() {
 commit_all() { git -C "$1" add -A && git -C "$1" commit -q -m "$2"; }
 
 # run_target DIR: runs make security-precommit as the validator; sets RC and OUT.
+# NUL bytes (gitleaks echoes a finding's line, redacted) are dropped from OUT.
 run_target() {
     RC=0
-    OUT=$(CFGMS_VALIDATOR=1 make --no-print-directory -C "$1" security-precommit 2>&1) || RC=$?
+    CFGMS_VALIDATOR=1 make --no-print-directory -C "$1" security-precommit >"$SCRATCH/out" 2>&1 || RC=$?
+    OUT=$(tr -d '\0' <"$SCRATCH/out")
 }
 
+# Blocked because gitleaks reported a finding, not because a scan errored.
 expect_blocked() {
-    if [[ $RC -ne 0 && "$OUT" == *"SECRETS DETECTED"* ]]; then
+    if [[ $RC -ne 0 && "$OUT" == *"SECRETS DETECTED"* && "$OUT" == *"leaks found:"* ]]; then
         _pass "$1"
     else
         _fail "$1 (rc=$RC)"
@@ -167,12 +180,163 @@ test_changed_files_failure_fails() {
     fi
 }
 
+# --- Content git would not show as text -------------------------------------
+# gitleaks reads `git log -p`, and git obeys the change's own .gitattributes.
+# A path marked -diff, or a file holding a NUL byte, would be diffed as
+# "Binary files differ" with no content; a textconv driver would rewrite it.
+
+# write_secret DIR KIND: KIND "diff-attr" marks *.env -diff and writes the
+# secret to config/leak.env; "nul" writes it after three NUL bytes to
+# config/leak.dat; "textconv" maps *.env to a textconv driver that prints
+# nothing and writes the secret to config/leak.env.
+write_secret() {
+    local c="$1"
+    case "$2" in
+        diff-attr)
+            echo '*.env -diff' >"$c/.gitattributes"
+            printf 'token=%s\n' "$(fake_token)" >"$c/config/leak.env"
+            ;;
+        nul)
+            printf '\0\0\0token=%s\n' "$(fake_token)" >"$c/config/leak.dat"
+            ;;
+        textconv)
+            echo '*.env diff=hide' >"$c/.gitattributes"
+            git -C "$c" config diff.hide.textconv true
+            printf 'token=%s\n' "$(fake_token)" >"$c/config/leak.env"
+            ;;
+    esac
+}
+
+# run_dev_scan DIR: runs the scan script as a developer's pre-commit does (no
+# CFGMS_VALIDATOR; gitleaks reads the working tree, where git applies the
+# change's .gitattributes). The script is called directly, so truffleHog never
+# runs. Sets RC and OUT.
+run_dev_scan() {
+    local mb
+    RC=0
+    mb=$(git -C "$1" merge-base HEAD refs/remotes/origin/develop)
+    (cd "$1" && env -u CFGMS_VALIDATOR bash scripts/gitleaks-scan-change.sh "$mb") >"$SCRATCH/out" 2>&1 || RC=$?
+    OUT=$(tr -d '\0' <"$SCRATCH/out")
+}
+
+expect_dev_found() {
+    if [[ $RC -eq 1 && "$OUT" == *"leaks found:"* ]]; then
+        _pass "$1 (developer pre-commit)"
+    else
+        _fail "$1 (developer pre-commit, rc=$RC)"
+        echo "$OUT" | tail -15 | sed 's/^/    /'
+    fi
+}
+
+# Each hidden-content case runs both as the validator (make, CFGMS_VALIDATOR=1)
+# and as a developer's pre-commit.
+test_hidden_staged() {
+    local c; c=$(new_clone)
+    write_secret "$c" "$1"
+    git -C "$c" add -A
+    run_target "$c"
+    expect_blocked "$2"
+    run_dev_scan "$c"
+    expect_dev_found "$2"
+}
+
+test_hidden_committed() {
+    local c; c=$(new_clone)
+    write_secret "$c" "$1"
+    commit_all "$c" hidden
+    run_target "$c"
+    expect_blocked "$2"
+    run_dev_scan "$c"
+    expect_dev_found "$2"
+}
+
+# --- The change does not configure its own gate (validator) -----------------
+
+# The change adds its own path to the global allowlist in .gitleaks.toml.
+test_candidate_allowlist_ignored() {
+    local c; c=$(new_clone)
+    sed -i "s|^paths = \[\$|paths = [ '''config/.*''',|" "$c/.gitleaks.toml"
+    if ! grep -qF "paths = [ '''config/.*'''," "$c/.gitleaks.toml"; then
+        _fail "fixture setup: the .gitleaks.toml allowlist edit did not apply"
+        return
+    fi
+    printf 'token=%s\n' "$(fake_token)" >"$c/config/leak.env"
+    commit_all "$c" allowlist
+    run_target "$c"
+    expect_blocked "a change that allowlists its own secret in .gitleaks.toml is still blocked in the validator"
+}
+
+# The change ignores its own finding through .gitleaksignore.
+test_candidate_gitleaksignore_ignored() {
+    local c; c=$(new_clone)
+    printf 'token=%s\n' "$(fake_token)" >"$c/config/leak.env"
+    commit_all "$c" secret
+    printf '%s:config/leak.env:github-pat:1\n' "$(git -C "$c" rev-parse HEAD)" >"$c/.gitleaksignore"
+    commit_all "$c" ignore
+    run_target "$c"
+    expect_blocked "a change that lists its own finding in .gitleaksignore is still blocked in the validator"
+}
+
+# The change marks its secret with an inline gitleaks:allow comment.
+test_inline_allow_ignored() {
+    local c; c=$(new_clone)
+    printf 'token=%s # gitleaks:allow\n' "$(fake_token)" >"$c/config/leak.env"
+    commit_all "$c" allow
+    run_target "$c"
+    expect_blocked "a secret with an inline gitleaks:allow comment is still blocked in the validator"
+}
+
+# No .gitleaks.toml on the base branch: the validator fails closed rather than
+# reading the change's copy or gitleaks' defaults.
+test_missing_base_config_fails() {
+    local c; c=$(new_clone no-config)
+    cp "$REPO_ROOT/.gitleaks.toml" "$c/.gitleaks.toml"
+    commit_all "$c" config
+    run_target "$c"
+    if [[ $RC -ne 0 && "$OUT" == *"could not read .gitleaks.toml from refs/remotes/origin/develop"* ]]; then
+        _pass "a base branch without .gitleaks.toml fails the validator scan"
+    else
+        _fail "missing base .gitleaks.toml: rc=$RC"
+        echo "$OUT" | tail -15 | sed 's/^/    /'
+    fi
+}
+
+# The base config's path allowlists still apply in both scans: a secret in an
+# allowlisted test fixture path is not reported.
+test_allowlisted_path_passes() {
+    local c; c=$(new_clone)
+    mkdir -p "$c/features/demo"
+    printf 'package demo\n\nconst tok = "%s"\n' "$(fake_token)" >"$c/features/demo/fixture_test.go"
+    commit_all "$c" fixture
+    mkdir -p "$c/features/staged"
+    printf 'package staged\n\nconst tok = "%s"\n' "$(fake_token)" >"$c/features/staged/fixture_test.go"
+    git -C "$c" add -A
+    run_target "$c"
+    if [[ $RC -eq 0 && "$OUT" == *"PRE-COMMIT SECRET SCAN PASSED"* ]]; then
+        _pass "the base config's path allowlist applies to the staged and committed scans"
+    else
+        _fail "allowlisted path: rc=$RC"
+        echo "$OUT" | tail -15 | sed 's/^/    /'
+    fi
+}
+
 test_clean_change_passes
 test_secret_added_then_removed
 test_secret_with_rename
 test_secret_in_merge_commit
 test_staged_secret
 test_changed_files_failure_fails
+test_hidden_staged diff-attr "a staged secret in a path marked -diff is found"
+test_hidden_committed diff-attr "a committed secret in a path marked -diff is found"
+test_hidden_staged nul "a staged secret in a NUL-prefixed binary file is found"
+test_hidden_committed nul "a committed secret in a NUL-prefixed binary file is found"
+test_hidden_staged textconv "a staged secret behind a textconv diff driver is found"
+test_hidden_committed textconv "a committed secret behind a textconv diff driver is found"
+test_candidate_allowlist_ignored
+test_candidate_gitleaksignore_ignored
+test_inline_allow_ignored
+test_missing_base_config_fails
+test_allowlisted_path_passes
 
 echo ""
 echo "security-precommit_test.sh: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"

@@ -63,8 +63,6 @@ var (
 // on every single build; the same binary reused across runs pays it once.
 // os.TempDir() (not a per-test t.TempDir()) is required for that reuse to
 // actually happen across separate `go test` invocations on the same machine.
-//
-//buildinputs:not-needed -- the source is windowsMockTrampolineSource, a constant compiled into this test binary
 func buildMockTrampoline(t *testing.T) string {
 	t.Helper()
 	mockTrampolineOnce.Do(func() {
@@ -74,6 +72,7 @@ func buildMockTrampoline(t *testing.T) string {
 			mockTrampolineErr = writeErr
 			return
 		}
+		//buildinputs:not-needed -- the source is windowsMockTrampolineSource, a constant compiled into this test binary
 		cmd := exec.Command("go", "build", "-o", mockTrampolinePath, srcPath)
 		if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
 			mockTrampolineErr = fmt.Errorf("build mock trampoline: %v: %s", buildErr, out)
