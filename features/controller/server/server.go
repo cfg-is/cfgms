@@ -90,6 +90,7 @@ import (
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc" // Register gRPC data plane provider; exported for ServerOptions
 	directoryif "github.com/cfgis/cfgms/pkg/directory/interfaces"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	eginterfaces "github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	egdatabase "github.com/cfgis/cfgms/pkg/entitygraph/providers/database"
 	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
@@ -5505,9 +5506,10 @@ func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfac
 	return rejectionRecorder
 }
 
-// wireDNAHashMismatchTrigger makes a heartbeat carrying an unexpected DNA hash
-// trigger a full sync (Issue #2524). Guard on both non-nil: transport can be
-// disabled at runtime, so commandPublisher may be nil in degraded configurations.
+// wireDNAHashMismatchTrigger makes a heartbeat carrying an unexpected DNA
+// aggregate root trigger a full sync (Issue #2524). Guard on both non-nil:
+// transport can be disabled at runtime, so commandPublisher may be nil in
+// degraded configurations.
 func wireDNAHashMismatchTrigger(logger logging.Logger, heartbeatService *heartbeat.Service, commandPublisher *commands.Publisher) {
 	if heartbeatService == nil || commandPublisher == nil {
 		return
@@ -5515,27 +5517,41 @@ func wireDNAHashMismatchTrigger(logger logging.Logger, heartbeatService *heartbe
 	heartbeatService.SetOnDNAHashMismatch(func(stewardID string) {
 		if _, err := commandPublisher.TriggerDNASync(context.Background(), stewardID); err != nil {
 			logger.Warn("Failed to trigger DNA sync after hash mismatch",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", err)
+				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	})
 	logger.Info("DNA hash mismatch detection wired (Issue #2524)")
 }
 
+// expectedDNAHash returns the value a steward's heartbeat must carry in
+// Heartbeat.DNAAggregateRoot for the controller to treat its DNA as current.
+//
+// For DNA with fragments it is the aggregate root of those fragments, the same
+// definition the steward applies to its host fragments. A full sync delivers
+// fragments only, with no manifest and no claimed root, so the root is derived
+// here from the canonical bytes that were received.
+//
+// DNA without fragments has no root to compare. It gets the storage content
+// hash, which no heartbeat root equals: the first heartbeat that carries a
+// root then requests the full sync the controller is missing.
+func expectedDNAHash(dna *common.DNA) (string, error) {
+	if fragments := dna.GetFragments(); len(fragments) > 0 {
+		return sdna.FragmentsAggregateRoot(fragments)
+	}
+	return dnaStorage.ContentHash(dna)
+}
+
 // wirePostDNASyncExpectedHash makes each successful full sync update the
 // expected hash in the heartbeat service, suppressing repeated mismatch
 // triggers once the steward's DNA is in sync (Issue #2524).
-// Issue #3329: uses the aggregate-root-first dnaStorage.ContentHash in
-// place of the retired stewarddna.ComputeHash(dna.Attributes) — the
-// mismatch-detection wiring depends on expectedDNAHash actually
-// being set, or it can never fire (see dna_handler.go HandleHeartbeatRoot).
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
 	}
 	controllerService.SetPostDNASyncHook(func(stewardID string, dna *common.DNA) {
-		hash, hashErr := dnaStorage.ContentHash(dna)
+		hash, hashErr := expectedDNAHash(dna)
 		if hashErr != nil {
-			logger.Warn("Failed to compute DNA content hash for expected-hash wiring",
+			logger.Warn("Failed to compute expected DNA hash after full sync",
 				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(hashErr.Error()))
 			return
 		}
@@ -5559,9 +5575,9 @@ func warmExpectedDNAHashes(logger logging.Logger, controllerService *service.Con
 		if steward.DNA == nil {
 			continue
 		}
-		hash, hashErr := dnaStorage.ContentHash(steward.DNA)
+		hash, hashErr := expectedDNAHash(steward.DNA)
 		if hashErr != nil {
-			logger.Warn("Failed to compute DNA content hash while warming expected hashes",
+			logger.Warn("Failed to compute expected DNA hash while warming expected hashes",
 				"steward_id", logging.SanitizeLogValue(steward.ID), "error", logging.SanitizeLogValue(hashErr.Error()))
 			continue
 		}
