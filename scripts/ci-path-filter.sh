@@ -339,6 +339,10 @@ root=$(cd "$root" && pwd) || fail_closed "cannot enter root"
 
 work=$(mktemp -d) || fail_closed "cannot create a temporary directory"
 trap 'rm -rf "$work"' EXIT
+# Nothing below reads standard input; a command that tried (a grep handed a
+# path that parsed as an option, say) gets end-of-file, never the caller's
+# input or a loop's list.
+exec < /dev/null
 
 # ---- the change list ------------------------------------------------------
 if [ "$mode" = "filter" ]; then
@@ -384,15 +388,15 @@ match_glob() {
 # in <list-file>; exit 1 when none does.
 first_match() {
     local f p
-    while IFS= read -r f; do
-        while IFS= read -r p; do
+    while IFS= read -r f <&3; do
+        while IFS= read -r p <&4; do
             [ -n "$p" ] || continue
             if match_glob "$f" "$p"; then
                 printf '%s' "$f"
                 return 0
             fi
-        done < "$1"
-    done < "$work/changed.txt"
+        done 4< "$1"
+    done 3< "$work/changed.txt"
     return 1
 }
 
@@ -485,7 +489,7 @@ compute_suite() {
     : > "$base.scanners"
     while IFS= read -r pkg; do
         [ -n "$pkg" ] || continue
-        if ! grep -qxF "$pkg" "$base.reviewed"; then
+        if ! grep -qxF -- "$pkg" "$base.reviewed"; then
             echo "::warning::ci-path-filter: $pkg ($suite) has a test that reads repository files and is not classified in suite_reviewed — any .go change runs $suite" >&2
             printf '%s\n' "$pkg" >> "$base.scanners"
         fi
@@ -496,7 +500,7 @@ compute_suite() {
     suite_builders_reviewed "$suite" | sort -u > "$base.builders.reviewed"
     while IFS= read -r file; do
         [ -n "$file" ] || continue
-        if ! grep -qxF "$file" "$base.builders.reviewed"; then
+        if ! grep -qxF -- "$file" "$base.builders.reviewed"; then
             echo "::warning::ci-path-filter: $file ($suite) runs go build and is not classified in suite_builders_reviewed — any .go change runs $suite" >&2
             printf '%s\n' "$file" >> "$base.scanners"
         fi
@@ -570,18 +574,21 @@ match_closure() {
     # Rule 5: every remaining file must be known not to matter.
     ensure_go_dirs || return 2
     local f d known pfx rf
-    while IFS= read -r f; do
+    # Changed paths come from the pull request: read them on fd 3 so nothing
+    # in the body can consume the list, and pass them after `--` so a path
+    # starting with `-` is never an option.
+    while IFS= read -r f <&3; do
         known=false
         d="$f"
         while [[ "$d" == */* ]]; do
             d="${d%/*}"
-            if grep -qxF "$d" "$work/godirs"; then
-                if grep -qxF "$d" "$base.testpkgs"; then
+            if grep -qxF -- "$d" "$work/godirs"; then
+                if grep -qxF -- "$d" "$base.testpkgs"; then
                     echo "a file under test package $d changed: $f"; return 0
                 fi
                 # A deleted file is not in the head tree's embed lists, so
                 # rule 3 cannot see it leave an embedded directory.
-                if grep -qxF "$d" "$base.dirs" && [ ! -e "$root/$f" ]; then
+                if grep -qxF -- "$d" "$base.dirs" && [ ! -e "$root/$f" ]; then
                     echo "a file under closure package $d was deleted: $f"; return 0
                 fi
                 known=true
@@ -602,7 +609,7 @@ match_closure() {
         if [ "$known" = false ]; then
             echo "an unclassified path changed: $f"; return 0
         fi
-    done < "$work/changed.txt"
+    done 3< "$work/changed.txt"
     return 1
 }
 
@@ -615,11 +622,11 @@ for s in "${suites[@]}"; do
         why=$(match_closure "$s") || status=$?
     elif [ "$s" = nondocs ]; then
         status=1
-        while IFS= read -r f; do
+        while IFS= read -r f <&3; do
             if ! is_docs_file "$f"; then
                 status=0; why="a file outside the documentation set changed: $f"; break
             fi
-        done < "$work/changed.txt"
+        done 3< "$work/changed.txt"
     else
         suite_patterns "$s" > "$work/$s.patterns" || fail_closed "no patterns for $s"
         why=$(first_match "$work/$s.patterns") || status=$?
