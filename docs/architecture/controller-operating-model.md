@@ -1883,7 +1883,12 @@ A job is `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` or
 ```
 cfg job submit --selector <expr> [--batch-size <n>]   # default batch-size 10
 cfg job status <job-id>
+cfg job pause <job-id>
+cfg job resume <job-id>
+cfg job cancel <job-id> [--yes]                        # asks for confirmation unless --yes
 ```
+
+`cfg job pause`, `resume` and `cancel` call the route of the same name and print the job's new status. `cfg job status` shows the pause reason of a paused job and the job's control actions (action, actor, time). The web "Batch jobs" table offers the same three actions on each row: Pause for a running job, Resume for a job an operator paused, Cancel (after a confirmation) for a pending, running or paused job.
 
 The executor runs asynchronously — the HTTP response returns immediately with the job ID. Callers poll `GET /api/v1/jobs/{id}` for progress.
 

@@ -11,6 +11,7 @@
  *   GET  /api/v1/runs/{run_id}/jobs             → useRunJobs (polls while run is non-terminal)
  *   GET  /api/v1/jobs                           → useJobList
  *   GET  /api/v1/jobs/{id}                      → useBatchJob (polls while pending or running)
+ *   POST /api/v1/jobs/{id}/pause|resume|cancel  → controlBatchJob
  *   DELETE /api/v1/runs/{run_id}                → cancelRun
  *
  * Security A9.1: script names, params, run/job output, and status strings are
@@ -119,6 +120,14 @@ export interface BatchJob {
   updated_at: string
   initiated_by: string
   steps: BatchStep[]
+  pause_reason: string
+  control_actions: BatchControlAction[]
+}
+
+export interface BatchControlAction {
+  action: string
+  actor: string
+  at: string
 }
 
 export interface BatchStep {
@@ -287,6 +296,16 @@ function parseBatchStep(value: unknown): BatchStep | null {
   }
 }
 
+function parseControlActions(value: unknown): BatchControlAction[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (typeof item !== 'object' || item === null) return []
+    const r = item as Record<string, unknown>
+    const action = str(r.Action)
+    return action ? [{ action, actor: str(r.Actor), at: str(r.At) }] : []
+  })
+}
+
 export function parseBatchJob(value: unknown): BatchJob | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
@@ -307,6 +326,8 @@ export function parseBatchJob(value: unknown): BatchJob | null {
           return parsed ? [parsed] : []
         })
       : [],
+    pause_reason: str(r.PauseReason),
+    control_actions: parseControlActions(r.ControlActions),
   }
 }
 
@@ -570,12 +591,16 @@ export interface UseJobListResult {
   loading: boolean
   error: string | null
   retry: () => void
+  /** Re-reads the list and keeps the rows on screen until the answer arrives. */
+  refresh: () => void
 }
 
 export function useJobList(): UseJobListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<BatchJob[]> | null>(null)
+  const [refreshes, setRefreshes] = useState(0)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
+  const refresh = useCallback(() => setRefreshes((n) => n + 1), [])
   const key = `jobs:${attempt}`
 
   useEffect(() => {
@@ -602,7 +627,7 @@ export function useJobList(): UseJobListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, attempt, refreshes])
 
   const current = outcome?.key === key ? outcome : null
   return {
@@ -610,6 +635,7 @@ export function useJobList(): UseJobListResult {
     loading: current === null,
     error: current?.error ?? null,
     retry,
+    refresh,
   }
 }
 
@@ -621,6 +647,8 @@ export interface UseBatchJobResult {
   job: BatchJob | null
   loading: boolean
   error: string | null
+  /** Re-reads the job now; a paused or finished job is otherwise not polled. */
+  refresh: () => void
 }
 
 interface BatchJobState {
@@ -631,6 +659,8 @@ interface BatchJobState {
 
 export function useBatchJob(jobId: string | null): UseBatchJobResult {
   const [state, setState] = useState<BatchJobState | null>(null)
+  const [refreshes, setRefreshes] = useState(0)
+  const refresh = useCallback(() => setRefreshes((n) => n + 1), [])
 
   useEffect(() => {
     if (!jobId) return
@@ -674,7 +704,7 @@ export function useBatchJob(jobId: string | null): UseBatchJobResult {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [jobId])
+  }, [jobId, refreshes])
 
   // Matched to the job ID, so one job's answer is never returned for another.
   const current = state !== null && state.jobId === jobId ? state : null
@@ -682,6 +712,7 @@ export function useBatchJob(jobId: string | null): UseBatchJobResult {
     job: current?.data ?? null,
     loading: jobId !== null && current === null,
     error: current?.error ?? null,
+    refresh,
   }
 }
 
@@ -732,4 +763,18 @@ export async function cancelRun(runId: string): Promise<void> {
   })
   if (response.ok) return
   throw new Error((await serverErrorMessage(response)) || `Cancel failed — ${response.status}`)
+}
+
+export type BatchJobAction = 'pause' | 'resume' | 'cancel'
+
+/**
+ * POST /api/v1/jobs/{id}/pause|resume|cancel. A non-ok response throws the
+ * server's message verbatim (a 409 means the job's state no longer allows the
+ * action).
+ */
+export async function controlBatchJob(jobId: string, action: BatchJobAction): Promise<void> {
+  const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/${action}`
+  const response = await apiFetch(path, { method: 'POST' })
+  if (response.ok) return
+  throw new Error((await serverErrorMessage(response)) || `POST ${path} — ${response.status}`)
 }

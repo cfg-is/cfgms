@@ -8,6 +8,8 @@
  * renders RunDetail, which reads GET /api/v1/runs/{run_id} and
  * GET /api/v1/runs/{run_id}/jobs and can cancel the run.
  * Opening a batch job renders BatchJobPanel, which reads GET /api/v1/jobs/{id}.
+ * Each batch job row can be paused, resumed or cancelled (BatchJobControls);
+ * the list, and the open job, are re-read after every action.
  *
  * Security A9.1: run IDs, script refs, job IDs, selectors, and status strings
  * are untrusted-origin data — rendered as JSX text nodes only, never
@@ -17,6 +19,7 @@ import { useRef, useState } from 'react'
 import { useRunList, useJobList } from './useScripts.ts'
 import RunDetail from './RunDetail.tsx'
 import BatchJobPanel from './BatchJobPanel.tsx'
+import BatchJobControls, { pauseReasonText } from './BatchJobControls.tsx'
 import ErrorCard from '../shell/ErrorCard.tsx'
 
 export function statusTone(status: string): string {
@@ -50,9 +53,20 @@ export default function RunsView() {
     loading: jobsLoading,
     error: jobsError,
     retry: retryJobs,
+    refresh: refreshJobs,
   } = useJobList()
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const jobOpenerRef = useRef<HTMLButtonElement | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [panelRefresh, setPanelRefresh] = useState(0)
+
+  // A failed action usually means the row was stale (the job moved on), so
+  // the list is re-read on failure as well.
+  function handleJobAction(jobId: string, error: string | null) {
+    setActionError(error)
+    refreshJobs()
+    if (jobId === selectedJobId) setPanelRefresh((n) => n + 1)
+  }
 
   return (
     <div data-testid="runs-view">
@@ -176,6 +190,7 @@ export default function RunsView() {
               <th>Status</th>
               <th>Targets</th>
               <th>Created</th>
+              <th>Actions</th>
               <th className="c-spacer" aria-hidden="true" />
             </tr>
           </thead>
@@ -205,12 +220,21 @@ export default function RunsView() {
                     <span className="dot" />
                     {j.status}
                   </span>
+                  {pauseReasonText(j) !== '' && (
+                    <span className="mono2" data-testid="job-pause-reason">
+                      {' '}
+                      {pauseReasonText(j)}
+                    </span>
+                  )}
                 </td>
                 <td>
                   <span className="mono2">{j.targets.length}</span>
                 </td>
                 <td>
                   <span className="mono2">{j.created_at}</span>
+                </td>
+                <td>
+                  <BatchJobControls job={j} onDone={handleJobAction} />
                 </td>
                 <td className="c-spacer" />
               </tr>
@@ -219,10 +243,17 @@ export default function RunsView() {
         </table>
       )}
 
+      {actionError !== null && (
+        <div className="cfg-validation-err" role="alert" data-testid="job-action-error">
+          {actionError}
+        </div>
+      )}
+
       {selectedJobId !== null && (
         <BatchJobPanel
           key={selectedJobId}
           jobId={selectedJobId}
+          refreshKey={panelRefresh}
           onClose={() => {
             setSelectedJobId(null)
             jobOpenerRef.current?.focus()
