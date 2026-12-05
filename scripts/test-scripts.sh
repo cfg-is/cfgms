@@ -2009,9 +2009,16 @@ docs_only_job_ok() {
         && grep -qF "tr '\\t' '\\n' < \"\$RUNNER_TEMP/pr-files.tsv\" > \"\$RUNNER_TEMP/pr-files.txt\"" <<< "$block" \
         || { echo "docs-only does not classify a renamed file's old name" >&2; return 1; }
     grep -qxF '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}' <<< "$block" \
-        && grep -qF "live_head=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" <<< "$block" \
-        && grep -qF 'if [ "$live_head" != "$HEAD_SHA" ]; then' <<< "$block" \
+        && grep -qF 'if [ "$head_before" != "$HEAD_SHA" ] || [ "$head_after" != "$HEAD_SHA" ]; then' <<< "$block" \
         || { echo "docs-only does not fail closed when the pull request head moved" >&2; return 1; }
+    # The head is read before the files are listed and again after.
+    local order
+    order=$(awk -v h="head_before=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" \
+                -v a="head_after=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" '
+        index($0, h) { print "before" } index($0, "gh api --paginate \"repos/${REPO}/pulls/${PR_NUMBER}/files\"") { print "files" }
+        index($0, a) { print "after" }' <<< "$block" | tr '\n' ' ')
+    [[ "$order" == "before files after " ]] \
+        || { echo "docs-only does not read the pull request head before and after listing its files (got: ${order})" >&2; return 1; }
     # The jq program itself, run over a files-API page holding a rename from
     # code into docs/: the old name reaches the filter, which says nondocs.
     local jqprog tmp out
@@ -2185,7 +2192,8 @@ test_ci_required_context_posters() {
         "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
         "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
         "docs-only classifier ignores a renamed file's old name|documentation.yml|s/ | \\[.filename, (.previous_filename \\/\\/ empty)\\] | @tsv'/ | [.filename] | @tsv'/"
-        "docs-only classifier does not compare the live head|documentation.yml|s/^            if \\[ \"\\\$live_head\" != \"\\\$HEAD_SHA\" \\]; then\$/            if false; then/"
+        "docs-only classifier does not compare the head read after the listing|documentation.yml|s/ || \\[ \"\\\$head_after\" != \"\\\$HEAD_SHA\" \\]; then\$/; then/"
+        "docs-only classifier reads the head only after the listing|documentation.yml|s/^          if head_before=\\\$(gh api \"repos\\/\\\${REPO}\\/pulls\\/\\\${PR_NUMBER}\" --jq '.head.sha') \\\\\$/          if true \\\\/"
         "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
         "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
