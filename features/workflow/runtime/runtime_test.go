@@ -20,6 +20,8 @@ import (
 	featuremodules "github.com/cfgis/cfgms/features/modules"
 	"github.com/cfgis/cfgms/features/workflow/runtime"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // echoModuleBin is the path to the compiled echo_module binary. It is set by
@@ -29,6 +31,25 @@ var echoModuleBin string
 // exitModuleBin is the path to the compiled exit_module binary — a module that
 // exits immediately without listening. Set by TestMain before any tests run.
 var exitModuleBin string
+
+// moduleInputs reads the echo_module and exit_module sources inside a running
+// test, so go test's cache keys on them: the binaries are built by a `go build`
+// subprocess in TestMain, whose reads the cache does not see.
+var moduleInputs = buildinputs.NewTracker("./testdata/echo_module", "./testdata/exit_module")
+
+// echoModule returns echoModuleBin after recording the helper sources.
+func echoModule(t testing.TB) string {
+	t.Helper()
+	moduleInputs.Track(t)
+	return echoModuleBin
+}
+
+// exitModule returns exitModuleBin after recording the helper sources.
+func exitModule(t testing.TB) string {
+	t.Helper()
+	moduleInputs.Track(t)
+	return exitModuleBin
+}
 
 // binaryDir holds the temp dir for the compiled echo_module binary; cleaned up
 // after all tests complete.
@@ -112,7 +133,7 @@ func makeWorkflowBundle(binPath string) *bundle.Bundle {
 //   - Stop() sends Shutdown RPC and the process exits within 10 s
 func TestEchoModuleLifecycle(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeWorkflowBundle(echoModuleBin)
+	b := makeWorkflowBundle(echoModule(t))
 
 	handle, err := rt.Start(b, "", "")
 	require.NoError(t, err)
@@ -134,7 +155,7 @@ func TestEchoModuleLifecycle(t *testing.T) {
 // features/modules.Module and that Get/Set delegate to the gRPC client correctly.
 func TestEchoModuleLifecycle_ModuleInterface(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeWorkflowBundle(echoModuleBin)
+	b := makeWorkflowBundle(echoModule(t))
 
 	handle, err := rt.Start(b, "", "")
 	require.NoError(t, err)
@@ -180,7 +201,7 @@ func TestEchoModuleLifecycle_ModuleInterface(t *testing.T) {
 // handshaked with and trusted whatever other server answered there.
 func TestStartFailsFastWhenModuleExitsBeforeListening(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeWorkflowBundle(exitModuleBin)
+	b := makeWorkflowBundle(exitModule(t))
 
 	start := time.Now()
 	handle, err := rt.Start(b, "", "")
@@ -244,7 +265,7 @@ func TestStartReturnsErrWrongModuleKindForNilManifest(t *testing.T) {
 // handle does not error or panic.
 func TestStopIsIdempotent(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeWorkflowBundle(echoModuleBin)
+	b := makeWorkflowBundle(echoModule(t))
 
 	handle, err := rt.Start(b, "", "")
 	require.NoError(t, err)
@@ -256,7 +277,7 @@ func TestStopIsIdempotent(t *testing.T) {
 // [REQUIRED TEST] Issue #4891: Start sends the handshake tenant and token.
 func TestStart_SendsHandshakeTenantAndToken(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	handle, err := rt.Start(makeWorkflowBundle(echoModuleBin), "client-1", "opaque-credential")
+	handle, err := rt.Start(makeWorkflowBundle(echoModule(t)), "client-1", "opaque-credential")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Stop() })
 

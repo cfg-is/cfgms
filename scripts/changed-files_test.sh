@@ -282,28 +282,78 @@ test_empty_validator_clone() {
     expect_list "HEAD at the merge base with nothing staged lists nothing on a dev machine" ""
 }
 
-# check-architecture consumes the -z list: a violation in a file whose name has
-# a space or non-ASCII bytes is still found (a newline-split list lost both).
+# check-architecture consumes the -z list end to end. One commit holds a
+# violation of every first-block rule, each in a file whose name has a space, a
+# newline, non-ASCII bytes, a leading dash or a double quote; every rule must
+# fire and name its file.
+arch_fixture() {
+    local c; c=$(new_clone)
+    mkdir -p "$c/scripts" "$c/features/x"
+    cp "$REPO_ROOT/Makefile" "$c/Makefile"
+    cp "$SCRIPT" "$c/scripts/changed-files.sh"
+    printf 'module example.invalid/x\n\ngo 1.22\n' >"$c/go.mod"
+    git -C "$c" add -A
+    git -C "$c" commit -q -m "fixture base"
+    git -C "$c" update-ref refs/remotes/origin/develop HEAD
+    git -C "$c" checkout -q -b feature
+    printf 'package x\n\nimport "crypto/tls"\n\nvar c = tls.Config{}\n' >"$c/features/x/a b.go"
+    printf 'package x\n\nimport "crypto/tls"\n\nvar k, _ = tls.LoadX509KeyPair("", "")\n' >"$c/features/x/c"$'\n'"d.go"
+    printf 'package x\n\nimport "crypto/x509"\n\nvar p = x509.NewCertPool()\n' >"$c/features/x/caf$(printf '\xc3\xa9').go"
+    printf 'package x\n\nimport "database/sql"\n\nvar d, _ = sql.Open("", "")\n' >"$c/features/x/-rf.go"
+    printf 'package x\n\nvar l = logrus.New()\n' >"$c/features/x/q\"uote.go"
+    printf 'package x\n\nvar e = smtp.SendMail\n' >"$c/features/x/t	ab.go"
+    printf 'package x\n\ntype MyCache struct{}\n' >"$c/features/x/c ache.go"
+    printf 'package x\n\nvar pw = "cfgms_test_password"\n' >"$c/features/x/p w.go"
+    git -C "$c" add -A
+    git -C "$c" commit -q -m names
+    printf '%s' "$c"
+}
+
 test_check_architecture_unusual_names() {
-    local c name
-    for name in "features/x/a b.go" "features/x/caf$(printf '\xc3\xa9').go"; do
-        c=$(new_clone)
-        mkdir -p "$c/scripts" "$c/features/x"
-        cp "$REPO_ROOT/Makefile" "$c/Makefile"
-        cp "$SCRIPT" "$c/scripts/changed-files.sh"
-        git -C "$c" checkout -q -b feature
-        printf 'package x\n\nimport "crypto/tls"\n\nvar c = &tls.Config{}\n' >"$c/$name"
-        git -C "$c" add -A
-        git -C "$c" commit -q -m names
-        RC=0
-        OUT=$(CFGMS_VALIDATOR=1 make --no-print-directory -C "$c" check-architecture 2>&1) || RC=$?
-        if [[ $RC -ne 0 && "$OUT" == *"Found direct tls.Config{} creation"* && "$OUT" == *"$name"* ]]; then
-            _pass "check-architecture finds a violation in \"$name\""
-        else
-            _fail "check-architecture missed a violation in \"$name\" (rc=$RC)"
-            echo "$OUT" | head -12 | sed 's/^/    /'
+    local c; c=$(arch_fixture)
+    RC=0
+    OUT=$(CFGMS_VALIDATOR=1 make --no-print-directory -C "$c" check-architecture 2>&1) || RC=$?
+    local want ok=true
+    for want in "Found direct tls.Config{} creation" "Found tls.LoadX509KeyPair()" \
+        "Found x509.NewCertPool()" "Found storage implementation" "Found logger creation" \
+        "Found notification implementation" "Found custom Cache type" "Found hardcoded passwords" \
+        "features/x/a b.go" "d.go" "features/x/caf$(printf '\xc3\xa9').go" "features/x/-rf.go" \
+        "features/x/q\"uote.go" "features/x/t	ab.go" "features/x/c ache.go" "features/x/p w.go" \
+        "Found 8 central provider violation(s)"; do
+        if [[ "$OUT" != *"$want"* ]]; then
+            _fail "check-architecture over unusual names: missing [$want]"
+            ok=false
         fi
     done
+    if [[ $RC -eq 0 ]]; then
+        _fail "check-architecture over unusual names exited 0"
+        ok=false
+    fi
+    $ok && _pass "check-architecture fires every first-block rule on files with a space, newline, tab, non-ASCII, leading dash and quote in the name"
+    $ok || echo "$OUT" | sed -n '/Checking TLS/,/central provider violation/p' | head -40 | sed 's/^/    /'
+}
+
+# A listed Go file missing from the working tree: the validator fails; a dev
+# machine names it, skips it and still checks the rest.
+test_check_architecture_unreadable_file() {
+    local c; c=$(arch_fixture)
+    rm -f -- "$c/features/x/a b.go"
+    RC=0
+    OUT=$(CFGMS_VALIDATOR=1 make --no-print-directory -C "$c" check-architecture 2>&1) || RC=$?
+    if [[ $RC -ne 0 && "$OUT" == *"changed Go files listed but not readable in the working tree"* && "$OUT" == *"a\ b.go"* ]]; then
+        _pass "a listed Go file missing from the working tree fails check-architecture under CFGMS_VALIDATOR=1"
+    else
+        _fail "validator unreadable file: rc=$RC"
+        echo "$OUT" | sed -n '/Checking TLS/,/Checking storage/p' | head -12 | sed 's/^/    /'
+    fi
+    RC=0
+    OUT=$(make --no-print-directory -C "$c" check-architecture 2>&1) || RC=$?
+    if [[ $RC -ne 0 && "$OUT" == *"are not checked"* && "$OUT" == *"a\ b.go"* && "$OUT" == *"Found storage implementation"* && "$OUT" != *"Found direct tls.Config{} creation"* ]]; then
+        _pass "on a dev machine a missing file is named and skipped and the other files are still checked"
+    else
+        _fail "dev-machine unreadable file: rc=$RC"
+        echo "$OUT" | sed -n '/Checking TLS/,/Checking storage/p' | head -12 | sed 's/^/    /'
+    fi
 }
 
 test_invalid_base_branch() {
@@ -339,6 +389,7 @@ test_local_branch_fallback
 test_shallow_clone
 test_empty_validator_clone
 test_check_architecture_unusual_names
+test_check_architecture_unreadable_file
 test_invalid_base_branch
 test_not_a_repo_and_usage
 

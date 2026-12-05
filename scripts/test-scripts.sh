@@ -2162,16 +2162,31 @@ test_validator_gate_makefile_contract() {
         fi
     done
 
-    local lw
+    local lw ln
     lw=$(make --no-print-directory -n lint-windows 2>&1)
-    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run' <<< "$lw"; then
-        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64"
+    ln=$(make --no-print-directory -n lint 2>&1)
+    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run --timeout 15m' <<< "$lw"; then
+        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64 and --timeout 15m"
         return
     fi
-    if make --no-print-directory -n lint 2>&1 | grep -qF 'GOOS='; then
+    if grep -qF 'GOOS=' <<< "$ln"; then
         log_fail "plain make lint sets GOOS; it must lint the host platform"
         return
     fi
+    if ! grep -qE '^[[:space:]]*"\$LINTER" run --timeout 15m$' <<< "$ln"; then
+        log_fail "make lint does not pass --timeout 15m to golangci-lint (the CI lint step does)"
+        return
+    fi
+
+    # make test runs its four Go groups with CFGMS_TEST_INTEGRATION=0, as the
+    # CI unit legs do.
+    local grp
+    for grp in test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded; do
+        if ! sed -n '/^test: fix-git-bare$/,/^$/p' Makefile | grep -qxF "	@CFGMS_TEST_INTEGRATION=0 \$(MAKE) ${grp}"; then
+            log_fail "make test does not run ${grp} with CFGMS_TEST_INTEGRATION=0"
+            return
+        fi
+    done
 
     local e2e
     e2e=$(make --no-print-directory -n test-e2e-nodocker 2>&1)
@@ -2253,8 +2268,55 @@ test_validator_gate_makefile_contract() {
         log_fail "check-architecture hides grep errors with 2>/dev/null"
         return
     fi
+    # Every check reads the NUL list: each rule's grep runs through xargs -0 on
+    # the list file, and no xargs call reads a newline-split list.
+    local pat
+    for pat in 'tls\.Config{' 'tls\.LoadX509KeyPair' 'x509\.NewCertPool' 'x509\.Certificate{' \
+        'sql\.Open' 'logrus\.New' 'smtp\.SendMail' 'type.*Cache.*struct' 'type.*L1.*struct' \
+        'func.*NewCache' 'cfgms_test_password'; do
+        if ! grep -F -- "$pat" <<< "$ca" | grep -qE 'xargs -0 -r grep -(l|Hn) -- .*<"\$(gofiles|featfiles)"'; then
+            log_fail "check-architecture rule '${pat}' does not read the NUL-separated list through xargs -0"
+            return
+        fi
+    done
+    if grep -E '(^|[^0-9a-z-])xargs ' <<< "$ca" | grep -vE 'xargs -0 ' | grep -q .; then
+        log_fail "check-architecture has an xargs call without -0"
+        return
+    fi
 
     log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
+}
+
+# Every *_test.go that runs `go build` through exec.Command must reference
+# pkg/testutil/buildinputs, or say why it does not need to with a
+# `//buildinputs:not-needed -- <reason>` comment. go test's result cache does
+# not see files a subprocess reads, so a helper built that way can change
+# without rerunning the test. Tracked files are listed by git; the check is
+# per file. CFGMS_BUILDINPUTS_GUARD_ROOT points it at another tree (its tests).
+test_go_build_in_tests_tracks_inputs() {
+    log_test "Testing every go-build-running test file tracks its build inputs..."
+
+    local guard_root="${CFGMS_BUILDINPUTS_GUARD_ROOT:-.}"
+    local files f offenders=()
+    files=$(git -C "$guard_root" ls-files -z -- '*_test.go' | xargs -0 -r grep -lE 'exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"' -- 2>/dev/null || true)
+    files=$(cd "$guard_root" && printf '%s\n' "$files" | while IFS= read -r f; do
+        [[ -n "$f" ]] && grep -qF '"build"' -- "$f" && printf '%s\n' "$f"
+    done)
+    if [[ -z "$files" ]]; then
+        log_fail "no test file runs go build through exec.Command - the guard's search is broken"
+        return
+    fi
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if ! grep -qE 'buildinputs\.(Track|NewTracker)\(|//buildinputs:not-needed -- [^ ]' -- "$guard_root/$f"; then
+            offenders+=("$f")
+        fi
+    done <<< "$files"
+    if [[ ${#offenders[@]} -gt 0 ]]; then
+        log_fail "test files run go build without buildinputs tracking or a //buildinputs:not-needed -- <reason> comment: ${offenders[*]}"
+        return
+    fi
+    log_pass "every test file that runs go build ($(wc -l <<< "$files" | tr -d ' ') files) tracks its build inputs or says why not"
 }
 
 # Fixture suite for security-precommit — runs the real target against throwaway
@@ -4649,6 +4711,7 @@ DISPATCH_TABLE=(
     "test_check_binary_artifacts:core"
     "test_changed_files:core"
     "test_security_precommit:core"
+    "test_go_build_in_tests_tracks_inputs:core"
     "test_go_fetch_retry:core"
     "test_check_docs_boundary:core"
     "test_check_no_python_in_core:core"

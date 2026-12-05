@@ -167,6 +167,8 @@ func TestBakedRootSourceReadsNothingExternal(t *testing.T) {
 // buildStewardForStatus builds the steward binary with the given ldflags into
 // its own temporary directory. It is safe to call from one goroutine per
 // build: it returns the error so the caller reports it from the test goroutine.
+//
+//buildinputs:not-needed -- it builds this test's own package (.), which the test binary already compiles, so the test cache keys on every input
 func buildStewardForStatus(dir, ldflags string) (string, error) {
 	name := "steward-under-test"
 	if runtime.GOOS == "windows" {
