@@ -1491,6 +1491,34 @@ job_if_expr() {
          on { exit }'
 }
 
+# ci_eval_job_name <raw name> <event>: the check-run name a job posts on
+# <event>. A required-context job outside the PR/queue events is named
+#   ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'X' || format('X ({0})', github.event_name) }}
+# so a scheduled, manual or push run on the develop head posts `X (schedule)`,
+# never a skipped `X` that a develop -> main pull request (same head SHA) would
+# count. Any other `${{` in a name, or a malformed form, is an error (exit 1).
+ci_eval_job_name() {
+    local raw="$1" ev="$2" list ctx alt
+    local head='${{ contains(fromJSON('"'"'['
+    if [[ "$raw" == "$head"* ]]; then
+        list=${raw#"$head"}; list=${list%%"]')"*}
+        ctx=${raw#*"&& '"}; ctx=${ctx%%"' ||"*}
+        alt=${raw#*"|| format('"}; alt=${alt%%" ({0})', github.event_name) }}"}
+        if [[ "$alt" != "$ctx" || "$raw" != *" ({0})', github.event_name) }}" || "$raw" != *"]'), github.event_name) && '"* ]]; then
+            return 1
+        fi
+        if [[ ",$list," == *",\"$ev\","* ]]; then printf '%s\n' "$ctx"; else printf '%s (%s)\n' "$ctx" "$ev"; fi
+        return 0
+    fi
+    [[ "$raw" == *'${{'* ]] && return 1
+    printf '%s\n' "$raw"
+}
+
+# job_raw_name: the `name:` value of a job block on stdin (the job id if none).
+job_raw_name() {
+    awk 'NR == 1 && !/^    / { next } /^    name:/ { v = $0; sub(/^    name:[[:space:]]*/, "", v); print v; exit }'
+}
+
 # ci_gate_wiring_ok <dir>: every path-gated or stubbed required context in the
 # workflows under <dir> is posted by its gate job, wired to its real job with
 # the agreed stub and filter events. Prints the first problem on stderr.
@@ -1513,12 +1541,22 @@ ci_gate_wiring_ok() {
         if [[ -z "$block" || -z "$rblock" ]]; then
             echo "$wf: job $gate or $real not found" >&2; return 1
         fi
-        if ! grep -qxF "    name: $ctx" <<< "$block"; then
-            echo "$wf: $gate is not named '$ctx'" >&2; return 1
-        fi
-        if grep -qxF "    name: $ctx" <<< "$rblock"; then
-            echo "$wf: the real job $real still carries the context name '$ctx'" >&2; return 1
-        fi
+        local graw rraw nm
+        graw=$(job_raw_name <<< "$block")
+        rraw=$(job_raw_name <<< "$rblock")
+        for ev in ${stub//,/ } ${filt//,/ }; do
+            [[ "$ev" == none ]] && continue
+            nm=$(ci_eval_job_name "$graw" "$ev") || { echo "$wf: $gate has an unparsed name: $graw" >&2; return 1; }
+            if [[ "$nm" != "$ctx" ]]; then
+                echo "$wf: $gate is not named '$ctx' on $ev (got '$nm')" >&2; return 1
+            fi
+        done
+        for ev in pull_request merge_group schedule workflow_dispatch push; do
+            nm=$(ci_eval_job_name "$rraw" "$ev") || { echo "$wf: $real has an unparsed name: $rraw" >&2; return 1; }
+            if [[ "$nm" == "$ctx" ]]; then
+                echo "$wf: the real job $real carries the context name '$ctx' on $ev" >&2; return 1
+            fi
+        done
         if ! grep -qE "^    if: always\(\)( |\$)" <<< "$block"; then
             echo "$wf: $gate has no 'if: always()...' (a skipped real job would skip the gate)" >&2; return 1
         fi
@@ -1617,14 +1655,19 @@ test_ci_gate_jobs_wiring() {
     log_pass "six gates and the queue Build Gate's Postgres leg are wired to their real jobs with the agreed events; ${#muts[@]} mutations are rejected"
 }
 
-# ci_context_posters <event> <workflow>...: "<context>|<workflow>|<job id>"
+# ci_context_posters <event> <workflow>...: "<check name>|<workflow>|<job id>"
 # for every job in a workflow whose `on:` lists <event> (paths filters are
-# ignored: a filtered workflow may still post). A job whose `if:` is false
-# still posts a `skipped` run, so every job counts.
+# ignored: a filtered workflow may still post), with the job name evaluated
+# for <event> (ci_eval_job_name; an unparsed name prints UNPARSED). A job
+# whose `if:` is false still posts a `skipped` run, so every job counts.
 ci_context_posters() {
-    local ev="$1" f
+    local ev="$1" f raw wf job nm
     shift
     for f in "$@"; do
+        while IFS=$'\t' read -r raw wf job; do
+            nm=$(ci_eval_job_name "$raw" "$ev") || nm="UNPARSED ${raw}"
+            printf '%s|%s|%s\n' "$nm" "$wf" "$job"
+        done < <(
         awk -v ev="$ev" -v wf="$(basename "$f")" '
             function val(line,    v) {
                 v = line
@@ -1638,8 +1681,8 @@ ci_context_posters() {
             top == "on" && $0 ~ ("^  " ev ":") { hit = 1; next }
             top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); order[++n] = job; jname[job] = job; next }
             top == "jobs" && /^    name:/ { jname[job] = val($0); next }
-            END { if (hit) for (i = 1; i <= n; i++) print jname[order[i]] "|" wf "|" order[i] }
-        ' "$f"
+            END { if (hit) for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] }
+        ' "$f")
     done
 }
 
@@ -1706,11 +1749,31 @@ ci_posters_ok() {
         echo "pull_request posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
         return 1
     fi
-    for f in "$dir"/*.yml; do
-        dup=$(awk '/^jobs:/ { j = 1; next } j && /^    name:/ { v = $0; sub(/^    name:[[:space:]]*/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v }' "$f" \
-            | grep -xF -f <(echo "$contexts") | sort | uniq -d)
+    # Outside the pull-request and queue events no job may post a required
+    # context at all: the develop head is also a develop -> main PR head.
+    local ev all bad
+    for ev in schedule workflow_dispatch push; do
+        got=$(ci_context_posters "$ev" "$dir"/*.yml | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") -)
+        if [[ -n "$got" ]]; then
+            echo "$ev posts required contexts: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    for ev in merge_group pull_request pull_request_target schedule workflow_dispatch push; do
+        all=$(ci_context_posters "$ev" "$dir"/*.yml)
+        # An expression name other than the form above (a matrix name, say)
+        # is an error only if it could produce a required context.
+        bad=$(grep '^UNPARSED' <<< "$all" | grep -F -f <(echo "$contexts") || true)
+        if [[ -n "$bad" ]]; then
+            echo "$ev: a job name that may post a required context could not be evaluated: $(head -1 <<< "$bad")" >&2
+            return 1
+        fi
+        # No workflow has two jobs posting the same required context on one
+        # event (a same-file sibling posts `skipped` while a needs:-delayed
+        # gate is still waiting).
+        dup=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c) { print $1 "|" $2 }' <(echo "$contexts") - <<< "$all" | sort | uniq -d)
         if [[ -n "$dup" ]]; then
-            echo "$(basename "$f") defines more than one job named: $(tr '\n' ' ' <<< "$dup")" >&2
+            echo "$ev: a workflow has more than one job posting: $(tr '\n' ' ' <<< "$dup")" >&2
             return 1
         fi
     done
@@ -1718,7 +1781,7 @@ ci_posters_ok() {
 }
 
 test_ci_required_context_posters() {
-    log_test "Testing which workflow jobs post each required context on merge_group and pull_request (stub exclusivity)..."
+    log_test "Testing which workflow jobs post each required context on merge_group and pull_request, and that none does on schedule, workflow_dispatch or push (stub exclusivity)..."
 
     local dir=.github/workflows err
     err=$(ci_posters_ok "$dir" 2>&1 >/dev/null) || {
@@ -1732,7 +1795,10 @@ test_ci_required_context_posters() {
         "integration-tests PR stub restored beside the gate|test-suite.yml|s/^  integration-tests:\$/  integration-tests-pr-stub:\n    name: integration-tests\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests:/"
         "merge_group added to the fleet-e2e PR stub|fleet-e2e-pr-stub.yml|s/^  pull_request:\$/  merge_group:\n  pull_request:/"
         "real Controller Integration job named like the context|production-gates.yml|s/^    name: Controller Integration Tests (Linux) (run)\$/    name: Controller Integration Tests (Linux)/"
-        "merge_group added to documentation.yml|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/"
+        "merge_group added to documentation.yml and to its trivy-scan stub's events|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/;s/\[\"pull_request\"\]'), github.event_name) && 'trivy-scan'/[\"pull_request\",\"merge_group\"]'), github.event_name) \&\& 'trivy-scan'/"
+        "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
+        "unit-tests aggregator names its scheduled run like the context|test-suite.yml|s/format('unit-tests ({0})', github.event_name)/'unit-tests'/"
+        "schedule added to the event list of the PR Build Gate|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label src expr <<< "$m"
@@ -1749,7 +1815,7 @@ test_ci_required_context_posters() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "each required context has its agreed posters on merge_group (one each; unit-tests is the listed exception) and pull_request; no workflow repeats a context name; ${#muts[@]} mutations are rejected"
+    log_pass "each required context has its agreed posters on merge_group (one each; unit-tests is the listed exception) and pull_request, none on schedule, workflow_dispatch or push; no workflow repeats a context; ${#muts[@]} mutations are rejected"
 }
 
 # ci_path_filter_ok <filter> <root>: fail-closed defects, then fixture cases
@@ -1793,7 +1859,7 @@ ci_path_filter_ok() {
     cic=$(bash "$filter" --root "$root" --print-closure controller_integration 2>/dev/null)
     other_go=""
     # A Go file in a package outside both closures.
-    for dir in features/modules/stdlib/time features/workflow/modules/m365/entra_user pkg/migrate/blob features/steward/modules/install; do
+    for dir in cmd/cert-manager features/modules/conformance features/workflow/modules/m365/intune_policy features/modules/stdlib/time features/workflow/modules/m365/entra_user; do
         if ! grep -qxF "$dir" <<< "$pgc" && ! grep -qxF "$dir" <<< "$cic"; then
             other_go=$(cd "$root" && ls "$dir"/*.go 2>/dev/null | grep -v '_test\.go$' | head -1)
             [[ -n "$other_go" ]] && break
@@ -1822,6 +1888,12 @@ ci_path_filter_ok() {
         "Postgres init SQL|false false false true true|PG_INIT_SQL"
         "nancy ignore list|false false true false false|.nancy-ignore"
         "golangci config|false false false false false|.golangci.yml"
+        "cfg binary built at test time (module_distribution_test.go)|false false false true false|cmd/cfg/main.go"
+        "package only the test-time cfg build reaches|false false false true false|pkg/credential/unlocker.go"
+        "package only the test-time cfg build reaches (migrate)|false false false true false|pkg/migrate/migrate.go"
+        "yaml_module test binary (testdata package)|false false false true false|features/steward/execution/testdata/yaml_module/main.go"
+        "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
+        "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
     )
     local row files verdicts f
     for row in "${cases[@]}"; do
@@ -1829,13 +1901,23 @@ ci_path_filter_ok() {
         files=${files//PG_MIGRATION/$pg_mig}
         files=${files//PG_INIT_SQL/$pg_sql}
         files=${files//OTHER_GO/$other_go}
-        tr ',' '\n' <<< "$files" > "$tmp/files.txt"
+        # A leading `!` marks a file the case treats as deleted: it must not
+        # exist in the tree.
+        tr ',' '\n' <<< "$files" > "$tmp/files.raw"
+        : > "$tmp/files.txt"
         while IFS= read -r f; do
-            if [[ ! -e "$root/$f" ]]; then
+            if [[ "$f" == '!'* ]]; then
+                f="${f#!}"
+                if [[ -e "$root/$f" ]]; then
+                    echo "case '${label}': fixture file $f must not exist" >&2
+                    rm -rf "$tmp"; return 1
+                fi
+            elif [[ ! -e "$root/$f" ]]; then
                 echo "case '${label}': fixture file $f does not exist" >&2
                 rm -rf "$tmp"; return 1
             fi
-        done < "$tmp/files.txt"
+            printf '%s\n' "$f" >> "$tmp/files.txt"
+        done < "$tmp/files.raw"
         # shellcheck disable=SC2086
         out=$(bash "$filter" --root "$root" --files "$tmp/files.txt" $suites 2>/dev/null | sed 's/^[a-z_]*=//' | tr '\n' ' ')
         want="$verdicts "
@@ -1885,6 +1967,10 @@ test_ci_path_filter() {
         "workflows dropped from the shared always list|s|^    '\\.github/workflows/\\*' '\\.github/scripts/\\*'\$|    'none/*'|"
         'Go sources in non-test closure packages ignored|s/\\.(go|s|S|/\\.(nomatch|s|S|/'
         'repository readers unclassified|s/^            printf .%s\\n. features\/controller\/server pkg\/cert ;;$/            : ;;/'
+        'embedded files ignored (F3)|s/^            if (f in F) { print f; found = 1; exit 0 }$/            if (0) { }/'
+        'deleted files in closure packages ignored (F8)|s/^                if grep -qxF "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
+        'test-time go build packages dropped from the spec (B1)|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
+        'go build test files unclassified (rule 4b)|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
     )
     for m in "${muts[@]}"; do
         label="${m%%|*}"; expr="${m#*|}"
