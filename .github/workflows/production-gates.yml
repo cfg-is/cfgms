@@ -307,10 +307,12 @@ jobs:
   # The `security-deployment-gate` required context (the CodeQL gate pattern,
   # scripts/ci-gate-rule.sh). It replaces the former PR-time stub, so it is the
   # only job named `security-deployment-gate` in this file:
-  #   pull_request  stub: passes only when the scan was skipped
+  #   pull_request  stub: passes only when the scan was skipped (a pull
+  #                 request to develop)
   #   merge_group   passes when the scan succeeded, or when it was skipped
   #                 because `changes` succeeded and said deps=false
-  #   main, dispatch, schedule  passes only when the scan succeeded
+  #   pull request to main, main, dispatch, schedule
+  #                 passes only when the scan succeeded
   security-deployment-gate-result:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
     needs: [changes, security-deployment-gate]
@@ -724,11 +726,13 @@ jobs:
   # The `Controller Integration Tests (Linux)` required context (the CodeQL
   # gate pattern, scripts/ci-gate-rule.sh). It replaces the former PR-time
   # stub, so it is the only job with that name in this file:
-  #   pull_request  stub: passes only when the suite was skipped
+  #   pull_request  stub: passes only when the suite was skipped (a pull
+  #                 request to develop)
   #   merge_group   passes when the suite succeeded, or when it was skipped
   #                 because `changes` succeeded and said
   #                 controller_integration=false
-  #   main, dispatch, schedule  passes only when the suite succeeded
+  #   pull request to main, main, dispatch, schedule
+  #                 passes only when the suite succeeded
   integration-tests-controller-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
     needs: [changes, integration-tests-controller]

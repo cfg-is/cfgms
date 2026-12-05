@@ -59,22 +59,27 @@ the gate jobs described in
 [the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b),
 and `scripts/test-scripts.sh` pins them per event.
 
+"Pull request now" is a pull request to develop. A pull request to main (a release; main
+has no merge queue) runs the real `integration-tests`, `security-deployment-gate`,
+`trivy-scan`, Controller Integration and `zizmor` jobs, and their gates require success.
+
 | Context | Merge queue now | Pull request now | Full run |
 |---|---|---|---|
-| `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, push to main |
+| `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, push to main, pull request to main |
 | `steward-compat-e2e` | passing stub | stub (`fleet-e2e-pr-stub.yml`) | daily 05:00 UTC, `release/**` and `v*` pushes, dispatch |
-| `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main/develop touching `.github/**` |
-| `trivy-scan`, `security-deployment-gate` | scan only when a dependency or image input changed (`deps`) | stub | daily 06:30 / 05:30 UTC, push to main, `v*` tags, dispatch |
+| `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main/develop touching `.github/**`, pull request to main |
+| `trivy-scan`, `security-deployment-gate` | scan only when a dependency, image or Trivy config input changed (`deps`); `trivy-scan` also needs `secret-scan`, which runs on every event | stub (`trivy-scan` still needs `secret-scan`) | daily 06:30 / 05:30 UTC, push to main, `v*` tags, dispatch, pull request to main |
 | `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
 | `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
-| `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch |
+| `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch, pull request to main |
 | Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
 
 **Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their
 context on any PR that touched a doc or a workflow file, so on a code PR the stub
 passed before the real check (PR #6712: `Build Gate` 10.5 minutes early). They now
 post only when a `docs-only` job, using the base branch's filter (suite `nondocs`),
-says every file is documentation. On any other PR a stub is skipped, and a job skipped
+says every file is documentation (a renamed file's old name counts, and a head that
+moved while the files were listed is not docs-only). On any other PR a stub is skipped, and a job skipped
 by its `if:` posts the raw `${{ ... }}` text of its name expression (measured on PR
 #6774), never the context. The `integration-tests` stub is gone because
 `test-suite.yml`'s gate posts that context on every PR.
@@ -96,9 +101,10 @@ CI trim plan):
 
 **Accepted coverage loss.**
 
-- trivy's `secret` and `misconfig` scanners no longer run on every queue entry. A secret
-  added in a PR that touches no dependency or image input is found by the daily run on
-  develop, after it has merged; no other CI job scans the full tree for secrets.
+- trivy's `misconfig` scanner no longer runs on every queue entry; a misconfiguration
+  added in a PR that touches no dependency or image input is found by the daily run. The
+  `secret` scanner still reads every pull request and queue entry: `secret-scan` in
+  `security-scan.yml` runs on every event, and the `trivy-scan` gate fails without it.
 - A regression that only `integration-tests` or `steward-compat-e2e` would catch lands, and
   is found by the next daily run (up to 24 hours later).
 - Controller Integration and Postgres: a change outside the closure that still breaks the

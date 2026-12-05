@@ -21,7 +21,8 @@ on:
   # Daily full scan of the default branch (CI trim phase 1b, founder decision
   # A, 2026-12-05): trivy-scan and nancy-scan run in the merge queue only when
   # a dependency or image input changed (scripts/ci-path-filter.sh), so this
-  # run picks up newly published CVEs and the secret scan of every file.
+  # run picks up newly published CVEs and the misconfiguration scan of every
+  # file (secret-scan runs on every event).
   schedule:
     - cron: '30 6 * * *'
   workflow_dispatch:

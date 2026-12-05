@@ -14,8 +14,12 @@ platform/backend/integration matrix before running checks.
   (`cross-platform-build.yml`) and Controller Integration (`production-gates.yml`)
   are green on the release SHA. In the merge queue these are stubbed or path-gated
   (see the [workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b)),
-  so a passing required context there is not evidence they ran. If the release SHA
-  has no scheduled run yet, dispatch each workflow on it
+  so a passing required context there is not evidence they ran. The develop -> main
+  release pull request runs the real `integration-tests`, `security-deployment-gate`,
+  `trivy-scan`, Controller Integration and `zizmor` jobs and its gates require them;
+  check their `(run)`/`(scan)`/`(audit)` jobs on that pull request. `steward-compat-e2e`
+  and Postgres + schema-compat do not run on it: if the release SHA has no green
+  scheduled run of those, dispatch each workflow on it
   (`gh workflow run <workflow> --ref <release ref>`) and check the `(run)` jobs.
 - [ ] Relevant unit, integration, architecture, frontend, lint and security checks
   passed. Use [the validation map](testing-strategy.md) and current Makefile.

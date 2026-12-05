@@ -99,8 +99,11 @@ raw `${{ ... }}` text of the expression, which is not a context either.
 fails if any required context is posted on `schedule`, `workflow_dispatch` or `push`,
 and fails if a listed pull-request or queue poster would be skipped.
 
-`ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label>`:
+`ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label> <base_ref>`:
 
+- **pull request to main** (`base_ref` is `main`) — passes only on `success`, whatever
+  the lists say. main has no merge queue, so a develop -> main release pull request runs
+  each real job (its `if:` names `github.base_ref == 'main'`) and must pass it.
 - **stub event** — passes only when the real job was `skipped`. A real job that ran on
   a stub event is a wiring defect, so `success` there fails too.
 - **filter event** — `scripts/macos-gate-rule.sh`: `success` passes; `skipped` passes
@@ -163,8 +166,8 @@ notifies anyone of a failed scheduled run yet.
 
 **Jobs**:
 - `unit-tests` — `make check-stdlib-completeness` (ADR-016 clause 6 gate) then `make test` with `CFGMS_TEST_INTEGRATION=0`; every PR; emits the `unit-tests` required context
-- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and push to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
-- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR (docs-only included; it is the only PR-side poster) and in the merge queue; on other events it reports the real result as `integration-tests (<event>)`
+- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch`, push to main and pull requests to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
+- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR to develop (docs-only included; it is the only PR-side poster) and in the merge queue; on a PR to main it requires the real job's success; on other events it reports the real result as `integration-tests (<event>)`
 - `cross-feature-tests` / `production-readiness` / `synthetic-monitoring` — workflow_dispatch `all`/`full` level only
 
 **Runtime**: unit-tests ~5 min per leg (measured 2026-09-24 from PR runs); integration-tests not yet measured after #4220.
@@ -229,7 +232,9 @@ so it can post nothing in the queue, not even a skipped run.
 
 **What it does**:
 - `changes` (PR and queue) — `scripts/ci-path-filter.sh` for the `deps` and `nancy` suites
-- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on push to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub, queue filter rule)
+- `secret-scan` — `trivy fs . --scanners secret --exit-code 1` on every event (no vulnerability database; seconds). `trivy-scan-gate` needs it and fails the `trivy-scan` context unless it succeeded, so a secret blocks every PR and queue entry
+- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on a PR to main, push to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub to develop, queue filter rule, success required on a PR to main)
+- Every `trivy fs` run (here and in `production-gates.yml`) passes `--config <empty file> --secret-config <missing path> --ignorefile .trivyignore`, so a `trivy.yaml` or `trivy-secret.yaml` a PR adds cannot change the scan; Trivy config and ignore files at any depth are `deps` inputs
 - gosec, staticcheck — Go static analysis on PRs
 - nancy — Go dependency vulnerability checking on PRs and in the queue when `nancy` is not `false`, and on the daily schedule. With no `GUIDE_TOKEN` on a fork or bot PR it reports `skipped-no-token` (an explicit skip that passes); the queue has the secret and scans
 - Uploads SARIF to GitHub Security tab
@@ -297,7 +302,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 **Triggers**: Pull Requests to main/develop, Merge Group, push to main/develop touching `.github/**` (keeps the code-scanning baseline), Manual dispatch
 
-**What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit (job name `zizmor (audit)`). On a PR it runs only when `scripts/ci-path-filter.sh` reports `zizmor=true` (`.github/**` or the filter and gate scripts changed); push and dispatch always run it; the merge queue never does. `zizmor-gate` posts the `zizmor` required context (queue stub, PR filter rule). `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
+**What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit (job name `zizmor (audit)`). On a PR it runs only when `scripts/ci-path-filter.sh` reports `zizmor=true` (`.github/**` or the filter and gate scripts changed); push, dispatch and a PR to main always run it; the merge queue never does. `zizmor-gate` posts the `zizmor` required context (queue stub, PR filter rule). `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
 
 **Runtime**: <1 min (measured 2026-07-13: ~20 s)
 
@@ -354,8 +359,8 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 **What it does**:
 - `changes` (queue) — `scripts/ci-path-filter.sh` for `controller_integration` and `deps`
-- `security-deployment-gate (scan)` — `trivy fs` on the tree; in the queue only when `deps` is not `false`. `security-deployment-gate-result` posts the `security-deployment-gate` context (PR stub, queue filter rule)
-- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on push to main, the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub, queue filter rule)
+- `security-deployment-gate (scan)` — `trivy fs` on the tree; in the queue only when `deps` is not `false`; always on a PR to main. `security-deployment-gate-result` posts the `security-deployment-gate` context (PR stub to develop, queue filter rule, success required on a PR to main)
+- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on a PR to main, push to main, the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub to develop, queue filter rule, success required on a PR to main)
 - Production readiness verification (push to main)
 
 ---

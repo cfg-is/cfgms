@@ -774,9 +774,10 @@ jobs:
   # required check (CLAUDE.md "Stub exclusivity").
   #
   # scripts/ci-gate-rule.sh decides:
-  #   pull_request, merge_group  stub: passes only when the real job above was
-  #                              skipped (it never runs on these events)
-  #   main push, dispatch,       passes only when the real job succeeded
+  #   pull_request (to develop), stub: passes only when the real job above was
+  #   merge_group                skipped (it never runs on these events)
+  #   pull request to main,      passes only when the real job succeeded
+  #   main push, dispatch,
   #   schedule
   #
   # It runs on every pull request, docs-only included: it is the only PR-side

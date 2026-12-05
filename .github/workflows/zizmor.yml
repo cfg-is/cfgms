@@ -95,7 +95,8 @@ jobs:
   #   merge_group   stub: passes only when the audit was skipped
   #   pull_request  passes when the audit succeeded, or when it was skipped
   #                 because `changes` succeeded and said zizmor=false
-  #   push, dispatch  passes only when the audit succeeded
+  #   push, dispatch, a pull request to main
+  #                 passes only when the audit succeeded
   zizmor-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'zizmor' || format('zizmor ({0})', github.event_name) }}
     needs: [changes, zizmor]
