@@ -483,7 +483,8 @@ func (h *Handler) verifySafely(verifier signature.Verifier, data []byte, sig *si
 //     before any signing bytes are computed; it is not a signature failure.
 //  1. Signature is verified against the signing payload version the command names
 //     (CommandSigningBytesVersion) when a verifier is configured. A stamped v1 command
-//     (Term > 0) is always refused before verification (Issue #5285).
+//     (Term > 0) is always refused before verification (Issue #5285). The operator-proof
+//     params are then set to their wire strings (restoreOperatorProofParams).
 //  2. signed.Command.StewardID must match this handler's steward identity.
 //  3. signed.Command.Timestamp must be within the configured replay window.
 //  4. signed.Command.ID must not already be present in the replay cache (dedup).
@@ -522,24 +523,9 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 	if err := h.verifyCommandSignature(signed); err != nil {
 		return err
 	}
+	restoreOperatorProofParams(signed)
 
-	// 2. StewardID match.
-	if cmd.StewardID != h.stewardID {
-		return ErrWrongSteward
-	}
-
-	// 3. Timestamp freshness.
-	if time.Since(cmd.Timestamp) > h.replayWindow {
-		return ErrCommandStale
-	}
-
-	// 4. Replay deduplication.
-	if !h.replayCache.Add(cmd.ID) {
-		return ErrCommandDuplicate
-	}
-
-	// 5. Params size bound.
-	if err := h.checkParamsSize(cmd); err != nil {
+	if err := h.admitCommand(cmd); err != nil {
 		return err
 	}
 
@@ -553,6 +539,21 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 	}
 
 	return h.dispatch(ctx, cmd)
+}
+
+// admitCommand applies steps 2 to 5 of HandleCommand, in that order: steward ID,
+// timestamp freshness, replay deduplication and the params size bound.
+func (h *Handler) admitCommand(cmd *cpTypes.Command) error {
+	if cmd.StewardID != h.stewardID {
+		return ErrWrongSteward
+	}
+	if time.Since(cmd.Timestamp) > h.replayWindow {
+		return ErrCommandStale
+	}
+	if !h.replayCache.Add(cmd.ID) {
+		return ErrCommandDuplicate
+	}
+	return h.checkParamsSize(cmd)
 }
 
 // verifyCommandSignature authenticates signed against the configured verifier. It is

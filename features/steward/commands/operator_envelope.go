@@ -118,6 +118,37 @@ func readOperatorProof(cmd *cpTypes.Command) (*operatorProof, error) {
 	return p, nil
 }
 
+// operatorProofParamKeys are the params the envelope readers take as strings.
+var operatorProofParamKeys = [...]string{
+	"webauthn_authenticator_data", "webauthn_client_data_json", "webauthn_signature",
+	"webauthn_credential_id", "webauthn_manifest",
+	"signature_algorithm", "signature_value", "signature_public_key",
+	"nonce", "expires_at",
+}
+
+// restoreOperatorProofParams sets each operator-proof param in signed.Command.Params
+// to the string the controller sent. The transport decode replaces a param value that
+// parses as JSON with the decoded value, so the signed manifest arrives as a map and a
+// digits-only nonce as a number, and the string readers would see neither.
+// signed.RawParams holds the undecoded strings and is the form the outer command
+// signature is computed over; both call sites run this after that check. A command
+// built in process has no RawParams and is left unchanged.
+func restoreOperatorProofParams(signed *cpTypes.SignedCommand) {
+	if signed.RawParams == nil {
+		return
+	}
+	for _, key := range operatorProofParamKeys {
+		raw, sent := signed.RawParams[key]
+		if !sent {
+			continue
+		}
+		if signed.Command.Params == nil {
+			signed.Command.Params = make(map[string]interface{}, len(operatorProofParamKeys))
+		}
+		signed.Command.Params[key] = raw
+	}
+}
+
 // envelope rebuilds the signed envelope from content, shell and the command's
 // targets, nonce, expires_at and execution_context params.
 func (p *operatorProof) envelope(cmd *cpTypes.Command, content []byte, shell string) (operatorpayload.Envelope, error) {
