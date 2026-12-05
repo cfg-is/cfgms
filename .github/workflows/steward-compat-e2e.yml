@@ -1,12 +1,27 @@
 name: Steward Compat E2E
 
 on:
-  # merge_group is the authoritative gate. workflow_dispatch lets a harness
-  # change be proven on a PR branch before merge:
+  # The suite runs daily on the default branch, on release tags and release
+  # branches, and on workflow_dispatch; NOT in the merge queue (CI trim phase
+  # 1b, founder decision A, 2026-12-05). In 45 days of queue runs it caught
+  # nothing: its 13 failures were all bring-up on 2026-11-18, the day it was
+  # added. What this gives up: a change that breaks the N-1 floor steward is
+  # caught on develop the next day (or on the release tag), not before it
+  # merges.
+  #
+  # merge_group stays as a trigger only so the `steward-compat-e2e` gate below
+  # posts the required context there (a stub: it passes only when the real
+  # job was skipped). The PR side is fleet-e2e-pr-stub.yml's stub, unchanged.
+  # workflow_dispatch lets a harness change be proven on a PR branch:
   #   gh workflow run steward-compat-e2e.yml --ref <branch>
   # This job lives apart from fleet-e2e.yml so a dispatch run creates no
   # `fleet-e2e-tests` check run (of any conclusion) on the PR head.
   merge_group:
+  push:
+    tags: [ 'v*' ]
+    branches: [ 'release/**' ]
+  schedule:
+    - cron: '0 5 * * *'
   workflow_dispatch:
 
 env:
@@ -19,10 +34,11 @@ jobs:
   # release tag (test/compat/steward-support.yaml) and runs it against the
   # controller built from this merge commit, proving a shared command verifies and
   # executes. Lives in its own workflow, independent of fleet-e2e-tests, so
-  # neither gates or delays the other. Advisory until the main session makes the
-  # context required after a green merge-queue history. Linux only.
+  # neither gates or delays the other. Linux only. The required context comes
+  # from the `steward-compat-e2e-gate` job below.
   steward-compat-e2e:
-    name: steward-compat-e2e
+    name: steward-compat-e2e (run)
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -70,3 +86,29 @@ jobs:
         env:
           COMPOSE_BAKE: "1"
         run: make test-e2e-compat
+
+  # The `steward-compat-e2e` required context on every event of this workflow
+  # (the CodeQL gate pattern). On merge_group it is a stub that passes only
+  # when the real job above was skipped; on every other event it passes only
+  # when the real job succeeded (scripts/ci-gate-rule.sh). It is the only job
+  # named `steward-compat-e2e` in any workflow that triggers on merge_group
+  # (test_ci_required_context_posters in scripts/test-scripts.sh).
+  steward-compat-e2e-gate:
+    name: steward-compat-e2e
+    needs: [steward-compat-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Only to read scripts/ci-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: steward-compat-e2e gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RESULT: ${{ needs.steward-compat-e2e.result }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group none "" "" steward-compat-e2e
