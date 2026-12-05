@@ -30,6 +30,14 @@
 #                           (production-gates.yml)
 #   postgres                Postgres Integration Tests (Linux) + the N / N-1
 #                           schema-compat check (cross-platform-build.yml)
+#   nondocs                 documentation.yml's docs-only stubs: true when any
+#                           changed file is outside the documentation set that
+#                           cross-platform-build-pr.yml, security-scan.yml and
+#                           production-gates.yml paths-ignore (docs/**, root
+#                           *.md, .claude/**/*.md, LICENSE, .gitignore,
+#                           .editorconfig). A stub posts its context only on
+#                           `nondocs=false`; any defect prints true, so the
+#                           stub stays silent and the real workflow decides.
 #
 # Warnings go to stderr as `::warning::` workflow commands; each verdict's
 # reason goes to stderr too.
@@ -85,7 +93,22 @@
 
 set -uo pipefail
 
-ALL_SUITES=(zizmor deps nancy controller_integration postgres)
+ALL_SUITES=(zizmor deps nancy controller_integration postgres nondocs)
+
+# The documentation set: a pull request whose every file is in it gets no
+# cross-platform-build-pr.yml, security-scan.yml or production-gates.yml run
+# (their pull_request paths-ignore lists), so documentation.yml stubs those
+# contexts. Keep this in step with those three lists.
+is_docs_file() {
+    local f="$1"
+    case "$f" in
+        docs/*) return 0 ;;
+        LICENSE|.gitignore|.editorconfig) return 0 ;;
+    esac
+    [[ "$f" != */* && "$f" == *.md ]] && return 0
+    [[ "$f" == .claude/* && "$f" == *.md ]] && return 0
+    return 1
+}
 
 # Pattern suites.
 suite_patterns() {
@@ -304,7 +327,7 @@ else
         fail_closed "no suite named"
     fi
     for s in "${suites[@]}"; do
-        if ! suite_patterns "$s" >/dev/null 2>&1 && ! is_closure_suite "$s"; then
+        if ! suite_patterns "$s" >/dev/null 2>&1 && ! is_closure_suite "$s" && [ "$s" != nondocs ]; then
             fail_closed "unknown suite '$s' (valid: ${ALL_SUITES[*]})"
         fi
     done
@@ -584,6 +607,13 @@ for s in "${suites[@]}"; do
     if is_closure_suite "$s"; then
         compute_suite "$s"
         why=$(match_closure "$s") || status=$?
+    elif [ "$s" = nondocs ]; then
+        status=1
+        while IFS= read -r f; do
+            if ! is_docs_file "$f"; then
+                status=0; why="a file outside the documentation set changed: $f"; break
+            fi
+        done < "$work/changed.txt"
     else
         suite_patterns "$s" > "$work/$s.patterns" || fail_closed "no patterns for $s"
         why=$(first_match "$work/$s.patterns") || status=$?
