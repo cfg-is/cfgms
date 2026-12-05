@@ -806,6 +806,38 @@ jobs:
           RUN_RESULT: ${{ needs.integration-tests.result }}
         run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests "$BASE_REF"
 
+  # release-gate-tests: posted only by a pull request to main (a release). The merge queue
+  # advances develop to the commit it tested, and that commit already carries
+  # the queue's passing integration-tests, security-deployment-gate, unit-tests
+  # and Build Gate runs, so a develop -> main pull request at that SHA shows
+  # main's four required contexts green before its own jobs post. This context
+  # comes from no merge_group run: it passes only when every job it needs ran
+  # on this pull request and succeeded. Main's ruleset requires it.
+  #
+  # One context per workflow, not one overall: `needs:` cannot reach a job in
+  # another workflow (see .github/workflows/README.md "Release pull requests").
+  # `if: always()` so it posts, as a failure, when a needed job failed or was
+  # skipped. On every other event it is skipped, and a job skipped by its
+  # `if:` posts its raw name text, never the plain name. A pull request
+  # retargeted from develop to main gets no run of it (pull_request has no
+  # `edited` type here): the context stays missing and blocks until the next
+  # push to the head branch, or a close and reopen.
+  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
+  release-gate-tests:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-tests' || 'release-gate-tests (not a release pull request)' }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [unit-tests, integration-tests]
+    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
+    steps:
+      - name: Every needed job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null
+
   # Test summary and validation
   test-summary:
     permissions: {}

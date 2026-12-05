@@ -1523,6 +1523,10 @@ job_if_expr() {
 # which posts X only on a docs-only pull request. CI_PR_SCENARIO picks the
 # pull request being modelled: `docs` (docs-only), `code` (code beside docs)
 # or empty (either: the job may post X).
+#
+# The release gates use a third form,
+#   ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}
+# which posts X only on a pull request to main (CI_PR_BASE).
 CI_PR_SCENARIO=""
 ci_eval_job_name() {
     ci_eval_job_name_v "$@" || return 1
@@ -1537,6 +1541,19 @@ ci_eval_job_name_v() {
     CI_EVAL_NAME=""
     local head='${{ contains(fromJSON('"'"'['
     local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
+    local rhead="\${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '"
+    if [[ "$raw" == "$rhead"* ]]; then
+        ctx=${raw#"$rhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${rhead}${ctx}' || '${ctx} (not a release pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == main ]]; then
+            CI_EVAL_NAME="$ctx"
+        else
+            CI_EVAL_NAME="$ctx (not a release pull request)"
+        fi
+        return 0
+    fi
     if [[ "$raw" == "$dhead"* ]]; then
         ctx=${raw#"$dhead"}; ctx=${ctx%%"' || '"*}
         if [[ "$raw" != "${dhead}${ctx}' || '${ctx} (not a docs-only pull request)' }}" ]]; then
@@ -1924,9 +1941,54 @@ security-deployment-gate|production-gates.yml|security-deployment-gate-result
 unit-tests|test-suite.yml|unit-tests'
 CI_MAIN_PR_REAL_JOBS='production-gates.yml|integration-tests-controller
 production-gates.yml|security-deployment-gate
+security-scan.yml|secret-scan
 security-scan.yml|trivy-scan
 test-suite.yml|integration-tests
 zizmor.yml|zizmor'
+
+# The release gates (main's ruleset requires each). The merge queue's runs on
+# the develop head make main's four contexts green on a develop -> main pull
+# request before its own jobs post, so each of these is posted only by a pull
+# request to main, from one job that needs the real jobs listed and passes
+# only when every one succeeded. No other event or pull request posts the
+# plain name. One per workflow: `needs:` cannot cross workflows.
+# context|workflow|job|needs (in order)
+CI_RELEASE_GATES='release-gate-production|production-gates.yml|release-gate-production|security-deployment-gate,integration-tests-controller
+release-gate-security|security-scan.yml|release-gate-security|trivy-scan,secret-scan
+release-gate-tests|test-suite.yml|release-gate-tests|unit-tests,integration-tests
+release-gate-zizmor|zizmor.yml|release-gate-zizmor|zizmor'
+
+# release_gate_jobs_ok <dir>: each release gate needs exactly its listed jobs,
+# runs whatever they returned (`if: always() && ...`) and its step passes only
+# when every needed job succeeded (its jq program, run here on sample needs).
+release_gate_jobs_ok() {
+    local dir="$1" ctx wf job needs block prog rc sample want
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "release gates: jq is not on PATH (their check is run with it)" >&2; return 1
+    fi
+    while IFS='|' read -r ctx wf job needs; do
+        block=$(wf_job_block "$dir/$wf" "$job")
+        [[ -n "$block" ]] || { echo "$wf: release gate $job not found" >&2; return 1; }
+        grep -qxF "    needs: [${needs//,/, }]" <<< "$block" \
+            || { echo "$wf: $job does not need exactly [${needs//,/, }]" >&2; return 1; }
+        grep -qxF "    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'" <<< "$block" \
+            || { echo "$wf: $job does not run with always() on a pull request to main only" >&2; return 1; }
+        grep -qxF '          NEEDS_JSON: ${{ toJSON(needs) }}' <<< "$block" \
+            || { echo "$wf: $job does not read every need's result" >&2; return 1; }
+        prog=$(sed -n 's/^          jq -e '"'"'\(.*\)'"'"' <<< "$NEEDS_JSON" > \/dev\/null$/\1/p' <<< "$block")
+        [[ -n "$prog" && $(grep -c '^          jq -e ' <<< "$block") -eq 1 ]] \
+            || { echo "$wf: $job has no single jq -e check of the needs" >&2; return 1; }
+        for sample in 'pass|{"a":{"result":"success"},"b":{"result":"success"}}' \
+                      'fail|{"a":{"result":"success"},"b":{"result":"skipped"}}' \
+                      'fail|{"a":{"result":"failure"}}' 'fail|{"a":{"result":"cancelled"}}' 'fail|{}'; do
+            want=${sample%%|*}
+            rc=0; jq -e "$prog" <<< "${sample#*|}" > /dev/null 2>&1 || rc=$?
+            if [[ "$want" == pass && "$rc" -ne 0 ]] || [[ "$want" == fail && "$rc" -eq 0 ]]; then
+                echo "$wf: $job's check gives exit $rc on needs ${sample#*|} (want $want)" >&2; return 1
+            fi
+        done
+    done <<< "$CI_RELEASE_GATES"
+}
 
 # docs_only_job_ok <documentation.yml>: the docs-only classifier fails closed
 # (nondocs=true unless the base branch's filter printed exactly false).
@@ -2036,10 +2098,32 @@ ci_posters_ok() {
             return 1
         fi
     done <<< "$CI_MAIN_PR_REAL_JOBS"
+    # The release gates: on a pull request to main exactly the listed jobs
+    # post them, and run; on every other event and pull request none does.
+    local relctx
+    relctx=$(cut -d'|' -f1 <<< "$CI_RELEASE_GATES" | sort -u)
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS" | sort)
+    want=$(cut -d'|' -f1-3 <<< "$CI_RELEASE_GATES" | sort)
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request to main: release-gate posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    local key rev rscen
+    for key in merge_group/ pull_request/ pull_request/docs pull_request/code pull_request_target/; do
+        rev=${key%%/*}; rscen=${key#*/}
+        ci_posters_for "$dir" "$rev" "$rscen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS")
+        if [[ -n "$got" ]]; then
+            echo "$rev${rscen:+ ($rscen PR)}, not a pull request to main, posts a release gate: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    release_gate_jobs_ok "$dir" || return 1
     docs_only_job_ok "$dir/documentation.yml" || return 1
     # Outside the pull-request and queue events no job may post a required
     # context at all: the develop head is also a develop -> main PR head.
     local ev bad
+    contexts=$(printf '%s\n%s\n' "$contexts" "$relctx")
     for ev in schedule workflow_dispatch push; do
         ci_posters_for "$dir" "$ev"
         got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS")
@@ -2105,6 +2189,13 @@ test_ci_required_context_posters() {
         "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
         "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
+        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|s/^    needs: \[unit-tests, integration-tests\]\$/    needs: [unit-tests]/"
+        "release-gate-security no longer needs secret-scan|security-scan.yml|s/^    needs: \[trivy-scan, secret-scan\]\$/    needs: [trivy-scan]/"
+        "release-gate-zizmor named plainly (posts the plain name, skipped, on every other event)|zizmor.yml|/^  release-gate-zizmor:\$/,/^    name:/{s/^    name: .*/    name: release-gate-zizmor/}"
+        "release-gate-production without always() (skipped, not failed, when a needed job fails)|production-gates.yml|s/^    if: always() \&\& github.event_name == 'pull_request' \&\& github.base_ref == 'main'\$/    if: github.event_name == 'pull_request' \&\& github.base_ref == 'main'/"
+        "release-gate-security passes a skipped need|security-scan.yml|s/all(.\[\]; .result == \"success\")/all(.[]; .result != \"failure\")/"
+        "release-gate-tests posted on every pull request|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'release-gate-tests' || format('release-gate-tests ({0})', github.event_name) }}/;s/^    if: .*/    if: always() \&\& github.event_name == 'pull_request'/}"
+        "release-gate-zizmor job removed|zizmor.yml|/^  release-gate-zizmor:\$/,\$d"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label src expr <<< "$m"
@@ -2121,7 +2212,7 @@ test_ci_required_context_posters() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's four contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
+    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's four contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
 }
 
 # ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and
