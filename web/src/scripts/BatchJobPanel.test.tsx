@@ -69,14 +69,22 @@ function respond(data: unknown, status = 200) {
   )
 }
 
-function renderPanel(onClose?: () => void) {
-  return render(
+function jobReads(): number {
+  return fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/v1/jobs/bjob-1')).length
+}
+
+function panelTree(onClose?: () => void, refreshKey?: number) {
+  return (
     <MemoryRouter>
       <AuthProvider>
-        <BatchJobPanel jobId="bjob-1" onClose={onClose} />
+        <BatchJobPanel jobId="bjob-1" onClose={onClose} refreshKey={refreshKey} />
       </AuthProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   )
+}
+
+function renderPanel(onClose?: () => void, refreshKey?: number) {
+  return render(panelTree(onClose, refreshKey))
 }
 
 describe('BatchJobPanel', () => {
@@ -110,6 +118,58 @@ describe('BatchJobPanel', () => {
       .filter((c) => c.textContent === 'yes')
     expect(yes).toHaveLength(1)
     expect(yes[0]!.closest('tr')).toBe(rows[3]!)
+  })
+
+  it('shows who paused a job and the control actions, oldest first', async () => {
+    respond(
+      makeBatchJob({
+        Status: 'paused',
+        PauseReason: 'operator',
+        ControlActions: [
+          { Action: 'pause', Actor: 'admin', At: '2026-01-01T00:02:00Z' },
+          { Action: 'resume', Actor: 'ops-2', At: '2026-01-01T00:03:00Z' },
+          { Action: 'pause', Actor: 'ops-3', At: '2026-01-01T00:04:00Z' },
+        ],
+      }),
+    )
+    renderPanel()
+    expect(await screen.findByTestId('batch-job-pause-reason')).toHaveTextContent('paused by operator')
+    const rows = screen.getAllByTestId('batch-job-control-action')
+    expect(rows).toHaveLength(3)
+    expect(rows[0]).toHaveTextContent('pause')
+    expect(rows[0]).toHaveTextContent('admin')
+    expect(rows[0]).toHaveTextContent('2026-01-01T00:02:00Z')
+    expect(rows[1]).toHaveTextContent('resume')
+    expect(rows[1]).toHaveTextContent('ops-2')
+    expect(rows[2]).toHaveTextContent('ops-3')
+  })
+
+  it('names a failed wave as the pause reason', async () => {
+    respond(makeBatchJob({ Status: 'paused', PauseReason: 'step_failed', ControlActions: null }))
+    renderPanel()
+    expect(await screen.findByTestId('batch-job-pause-reason')).toHaveTextContent('paused: wave failed')
+    expect(screen.queryByTestId('batch-job-control-action')).toBeNull()
+  })
+
+  it('shows no reason and no control actions for a job without them', async () => {
+    respond(makeBatchJob({ Status: 'running', PauseReason: '', ControlActions: null }))
+    renderPanel()
+    await screen.findByTestId('batch-job-status')
+    expect(screen.queryByTestId('batch-job-pause-reason')).toBeNull()
+    expect(screen.queryByTestId('batch-job-control-action')).toBeNull()
+    expect(screen.queryByRole('button', { name: /pause|resume|cancel/i })).toBeNull()
+  })
+
+  it('re-reads the job when the refresh key changes', async () => {
+    respond(makeBatchJob({ Status: 'paused', PauseReason: 'operator' }))
+    const view = renderPanel(undefined, 0)
+    expect(await screen.findByTestId('batch-job-status')).toHaveTextContent('paused')
+    expect(jobReads()).toBe(1)
+
+    respond(makeBatchJob({ Status: 'running', PauseReason: '' }))
+    view.rerender(panelTree(undefined, 1))
+    await waitFor(() => expect(screen.getByTestId('batch-job-status')).toHaveTextContent('running'))
+    expect(jobReads()).toBe(2)
   })
 
   it('shows loading before the job arrives', () => {

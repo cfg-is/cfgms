@@ -56,6 +56,9 @@ function makeBatchJob(overrides: Partial<Record<string, unknown>> = {}) {
     CreatedAt: '2026-01-01T00:00:00Z',
     UpdatedAt: '2026-01-01T00:01:00Z',
     InitiatedBy: 'admin',
+    Config: { BatchSize: 2, PreviousConfigRef: '' },
+    PauseReason: '',
+    ControlActions: null,
     Steps: [
       {
         Index: 0,
@@ -437,5 +440,269 @@ describe('RunsView — run detail', () => {
     await waitFor(() =>
       expect(screen.getByTestId('run-status')).toHaveTextContent('Run ID: run-b'),
     )
+  })
+})
+
+// ── Batch job controls ────────────────────────────────────────────────────────
+
+const JOB_CONTROL_ERROR_SHAPE = (code: string, message: string) => ({
+  error: { code, message },
+  timestamp: '2026-01-01T00:00:00Z',
+})
+
+interface JobStub {
+  jobs: object[]
+  posts: string[]
+  listReads: () => number
+}
+
+// Serves GET /api/v1/jobs from `stub.jobs`; a POST runs `onPost`, which may
+// replace stub.jobs and returns the response.
+function stubJobs(
+  jobs: object[],
+  onPost: (path: string, stub: JobStub) => Response | Promise<Response> = () =>
+    jsonResponse({ data: {} }),
+): JobStub {
+  const stub: JobStub = {
+    jobs,
+    posts: [],
+    listReads: () =>
+      fetchMock.mock.calls.filter(
+        ([input, init]) => String(input).endsWith('/api/v1/jobs') && (init?.method ?? 'GET') === 'GET',
+      ).length,
+  }
+  fetchMock.mockImplementation((input, init) => {
+    const url = String(input)
+    if ((init?.method ?? 'GET') === 'POST') {
+      stub.posts.push(new URL(url, 'http://x').pathname)
+      return Promise.resolve(onPost(url, stub))
+    }
+    if (url.endsWith('/api/v1/jobs')) return Promise.resolve(jsonResponse({ data: stub.jobs }))
+    if (url.includes('/api/v1/runs')) return Promise.resolve(jsonResponse({ data: [] }))
+    return Promise.resolve(jsonResponse({ data: [] }))
+  })
+  return stub
+}
+
+function rowOf(id: string): HTMLElement {
+  const row = screen.getAllByTestId('job-row').find((r) => within(r).queryByText(id) !== null)
+  if (!row) throw new Error(`no row for ${id}`)
+  return row
+}
+
+const CONTROLS = ['job-pause', 'job-resume', 'job-cancel'] as const
+
+function controlsOf(row: HTMLElement): string[] {
+  return CONTROLS.filter((id) => within(row).queryByTestId(id) !== null)
+}
+
+describe('RunsView — batch job controls', () => {
+  it('shows each row only the controls its state allows', async () => {
+    stubJobs([
+      makeBatchJob({ ID: 'j-running', Status: 'running' }),
+      makeBatchJob({ ID: 'j-op-paused', Status: 'paused', PauseReason: 'operator' }),
+      makeBatchJob({ ID: 'j-fail-paused', Status: 'paused', PauseReason: 'step_failed' }),
+      makeBatchJob({ ID: 'j-pending', Status: 'pending', Steps: null }),
+      makeBatchJob({ ID: 'j-completed', Status: 'completed' }),
+      makeBatchJob({ ID: 'j-failed', Status: 'failed' }),
+      makeBatchJob({ ID: 'j-rolled', Status: 'rolled_back' }),
+      makeBatchJob({ ID: 'j-cancelled', Status: 'cancelled' }),
+    ])
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+
+    expect(controlsOf(rowOf('j-running'))).toEqual(['job-pause', 'job-cancel'])
+    expect(controlsOf(rowOf('j-op-paused'))).toEqual(['job-resume', 'job-cancel'])
+    expect(controlsOf(rowOf('j-fail-paused'))).toEqual(['job-cancel'])
+    expect(controlsOf(rowOf('j-pending'))).toEqual(['job-cancel'])
+    for (const id of ['j-completed', 'j-failed', 'j-rolled', 'j-cancelled']) {
+      expect(controlsOf(rowOf(id))).toEqual([])
+    }
+  })
+
+  it('gives each control an accessible name with the action and the job ID', async () => {
+    stubJobs([makeBatchJob({ ID: 'j-running', Status: 'running' })])
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    const row = rowOf('j-running')
+    expect(within(row).getByRole('button', { name: 'Pause job j-running' })).toBe(
+      within(row).getByTestId('job-pause'),
+    )
+    expect(within(row).getByRole('button', { name: 'Cancel job j-running' })).toBe(
+      within(row).getByTestId('job-cancel'),
+    )
+  })
+
+  it('says why a paused job is paused, next to its status', async () => {
+    stubJobs([
+      makeBatchJob({ ID: 'j-op', Status: 'paused', PauseReason: 'operator' }),
+      makeBatchJob({ ID: 'j-fail', Status: 'paused', PauseReason: 'step_failed' }),
+      makeBatchJob({ ID: 'j-run', Status: 'running' }),
+    ])
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    expect(within(rowOf('j-op')).getByTestId('job-pause-reason')).toHaveTextContent('paused by operator')
+    expect(within(rowOf('j-fail')).getByTestId('job-pause-reason')).toHaveTextContent('paused: wave failed')
+    expect(within(rowOf('j-run')).queryByTestId('job-pause-reason')).toBeNull()
+  })
+
+  it('pauses a running job, refreshes the list and shows the new status', async () => {
+    const stub = stubJobs(
+      [
+        makeBatchJob({ ID: 'j-a', Status: 'running' }),
+        makeBatchJob({ ID: 'j-b', Status: 'running' }),
+      ],
+      (_url, s) => {
+        s.jobs = [
+          makeBatchJob({ ID: 'j-a', Status: 'paused', PauseReason: 'operator' }),
+          makeBatchJob({ ID: 'j-b', Status: 'running' }),
+        ]
+        return jsonResponse({ data: s.jobs[0] })
+      },
+    )
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    const readsBefore = stub.listReads()
+
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+
+    await waitFor(() => expect(within(rowOf('j-a')).getByTestId('job-resume')).toBeInTheDocument())
+    expect(stub.posts).toEqual(['/api/v1/jobs/j-a/pause'])
+    expect(stub.listReads()).toBe(readsBefore + 1)
+    expect(within(rowOf('j-a')).getByText('paused')).toBeInTheDocument()
+    expect(controlsOf(rowOf('j-b'))).toEqual(['job-pause', 'job-cancel'])
+  })
+
+  it('resumes an operator-paused job and refreshes the list', async () => {
+    const other = makeBatchJob({ ID: 'j-a', Status: 'paused', PauseReason: 'operator' })
+    const stub = stubJobs(
+      [other, makeBatchJob({ ID: 'j-b', Status: 'paused', PauseReason: 'operator' })],
+      (_url, s) => {
+        s.jobs = [other, makeBatchJob({ ID: 'j-b', Status: 'running' })]
+        return jsonResponse({ data: s.jobs[1] })
+      },
+    )
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    const readsBefore = stub.listReads()
+
+    fireEvent.click(within(rowOf('j-b')).getByTestId('job-resume'))
+
+    await waitFor(() => expect(within(rowOf('j-b')).getByTestId('job-pause')).toBeInTheDocument())
+    expect(stub.posts).toEqual(['/api/v1/jobs/j-b/resume'])
+    expect(stub.listReads()).toBe(readsBefore + 1)
+    expect(controlsOf(rowOf('j-a'))).toEqual(['job-resume', 'job-cancel'])
+  })
+
+  it('sends no cancel until the confirmation is accepted', async () => {
+    const other = makeBatchJob({ ID: 'j-a', Status: 'running' })
+    const stub = stubJobs([other, makeBatchJob({ ID: 'j-b', Status: 'running' })], (_url, s) => {
+      s.jobs = [other, makeBatchJob({ ID: 'j-b', Status: 'cancelled' })]
+      return jsonResponse({ data: s.jobs[1] })
+    })
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+
+    fireEvent.click(within(rowOf('j-b')).getByTestId('job-cancel'))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent('j-b')
+    expect(dialog).toHaveTextContent(/cannot be resumed/i)
+    expect(dialog).toHaveTextContent(/already received the change keep it/i)
+    expect(dialog).toHaveTextContent(/command already sent runs to its end/i)
+    expect(stub.posts).toEqual([])
+
+    fireEvent.click(screen.getByTestId('job-cancel-dismiss-btn'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(stub.posts).toEqual([])
+
+    fireEvent.click(within(rowOf('j-b')).getByTestId('job-cancel'))
+    const readsBefore = stub.listReads()
+    fireEvent.click(screen.getByTestId('job-cancel-confirm-btn'))
+
+    await waitFor(() => expect(controlsOf(rowOf('j-b'))).toEqual([]))
+    expect(stub.posts).toEqual(['/api/v1/jobs/j-b/cancel'])
+    expect(stub.listReads()).toBe(readsBefore + 1)
+    expect(controlsOf(rowOf('j-a'))).toEqual(['job-pause', 'job-cancel'])
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('shows the server message of a 409 in an alert and refreshes the list', async () => {
+    const stub = stubJobs([makeBatchJob({ ID: 'j-a', Status: 'running' })], (_url, s) => {
+      s.jobs = [makeBatchJob({ ID: 'j-a', Status: 'completed' })]
+      return jsonResponse(
+        JOB_CONTROL_ERROR_SHAPE('JOB_STATE_CONFLICT', 'job j-a is completed and cannot be paused'),
+        409,
+      )
+    })
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    const readsBefore = stub.listReads()
+
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('job j-a is completed and cannot be paused')
+    await waitFor(() => expect(controlsOf(rowOf('j-a'))).toEqual([]))
+    expect(stub.listReads()).toBe(readsBefore + 1)
+  })
+
+  it('falls back to the request line and status when the error has no message', async () => {
+    stubJobs([makeBatchJob({ ID: 'j-a', Status: 'running' })], () => new Response('', { status: 503 }))
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('POST /api/v1/jobs/j-a/pause — 503')
+  })
+
+  it("disables the row's buttons while its request is pending, and no other row's", async () => {
+    let release: (r: Response) => void = () => {}
+    const stub = stubJobs(
+      [
+        makeBatchJob({ ID: 'j-a', Status: 'running' }),
+        makeBatchJob({ ID: 'j-b', Status: 'running' }),
+      ],
+      () => new Promise<Response>((resolve) => (release = resolve)) as unknown as Response,
+    )
+    renderRunsView()
+    await screen.findByTestId('jobs-table')
+
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+    await waitFor(() => expect(within(rowOf('j-a')).getByTestId('job-pause')).toBeDisabled())
+    expect(within(rowOf('j-a')).getByTestId('job-cancel')).toBeDisabled()
+    expect(within(rowOf('j-b')).getByTestId('job-pause')).toBeEnabled()
+
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+    expect(stub.posts).toEqual(['/api/v1/jobs/j-a/pause'])
+
+    release(jsonResponse({ data: {} }))
+    await waitFor(() => expect(within(rowOf('j-a')).getByTestId('job-pause')).toBeEnabled())
+  })
+
+  it('re-reads the open job after an action on it', async () => {
+    let status = 'running'
+    let reason = ''
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input)
+      if ((init?.method ?? 'GET') === 'POST') {
+        status = 'paused'
+        reason = 'operator'
+        return Promise.resolve(jsonResponse({ data: {} }))
+      }
+      const job = makeBatchJob({ ID: 'j-a', Status: status, PauseReason: reason })
+      if (url.endsWith('/api/v1/jobs/j-a')) return Promise.resolve(jsonResponse({ data: job }))
+      if (url.endsWith('/api/v1/jobs')) return Promise.resolve(jsonResponse({ data: [job] }))
+      return Promise.resolve(jsonResponse({ data: [] }))
+    })
+    renderRunsView()
+    fireEvent.click(await screen.findByTestId('job-open-btn'))
+    const panel = await screen.findByTestId('batch-job-panel')
+    await waitFor(() => expect(within(panel).getByTestId('batch-job-status')).toHaveTextContent('running'))
+
+    fireEvent.click(within(rowOf('j-a')).getByTestId('job-pause'))
+
+    await waitFor(() =>
+      expect(within(panel).getByTestId('batch-job-status')).toHaveTextContent('paused'),
+    )
+    expect(within(panel).getByTestId('batch-job-pause-reason')).toHaveTextContent('paused by operator')
   })
 })
