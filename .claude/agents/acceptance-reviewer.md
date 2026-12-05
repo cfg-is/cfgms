@@ -166,6 +166,13 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
   than `0` from `/opt/cfgms-trusted/.claude/tooling/scripts/pr-review-helper.sh pr-checks <NUM>`) → verdict is
   WAIT, stop here. Name the missing contexts. A missing context is **not** a pass.
 
+- **The `validator` commit status** (posted by the host's PR validator) counts
+  only when the ruleset above lists `validator`. While it is not in the
+  ruleset, the validator is advice during a trial: a `pending`, `failure` or
+  `error` validator status is not a failing or pending check, not a reason to
+  WAIT, and not a finding. Judge CI only on the ruleset's contexts and their
+  real runs.
+
 - ALL PASSING → continue to Phase 2.1
 - ANY FAILING → verdict is FAIL, stop here. Report which checks failed.
 - ANY PENDING → verdict is WAIT, stop here. Report which checks are pending. **Do NOT post the structured review comment** (the one containing `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading) — those markers signal a *completed* review and would cause the preflight to treat this PR as permanently reviewed once CI goes green, skipping re-spawn of the acceptance reviewer. Instead, either omit the comment entirely and report pending checks via your completion message, or post a plain comment using a heading like `## CI Status — Checks Pending` that does not contain `<!-- cfgms-acceptance-review -->` or the `## Acceptance Review` heading.
