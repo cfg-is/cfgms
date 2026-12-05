@@ -510,6 +510,38 @@ delete a lease that another host took.
 | `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_develop_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
 | no `REBASE_` line, exit not 0 | — | `Needs a person`: "rebase-pr.sh failed for PR #<PR>", with its last line. |
 
+**PR validator.** The host runs the firewalled validator on internal PR
+heads and posts the `validator` commit status (`.claude/tooling/README.md`,
+"PR validator"). While the validator gate is off, the status is advice
+only: no step reads it for review, enqueue, rerun or ci_stuck. The gate is
+the host file `~/.config/cfgms/validator-gate`; only the founder turns it
+on. Read the recommendations after the PR actions above:
+
+```bash
+./.claude/tooling/scripts/po-act.sh state '.validator_recommendations // []'
+```
+
+| `action` | Do |
+|---|---|
+| `validate_head` | `./.claude/tooling/scripts/agent-dispatch.sh validate-pr <pr> --head <head>` (the entry's `command`). Run each one; the PR limit and the capacity gate defer the rest. |
+| `validate_develop` | `./.claude/tooling/scripts/agent-dispatch.sh validate-develop --sha <sha>` (the entry's `command`). |
+
+| Output | Exit | Do |
+|---|---|---|
+| `VALIDATE_DISPATCHED:…`, also with `(already_running)` | 0 | Nothing. The status arrives on the head. |
+| `VALIDATE_CACHED:…`, also with `(published_by_fsm)` | 0 | Nothing. |
+| `VALIDATE_DEFERRED:resources\|lease_held\|lease_error\|github_unreadable\|busy\|fetch_failed\|image_stale` | 0 | Nothing; the next cycle tries again. `image_stale` clears after the next agent launch rebuilds the image. |
+| `VALIDATE_REFUSED:head_moved` or `:draft` | 3 | Nothing. A new head brings a new recommendation. |
+| `VALIDATE_REFUSED:external_unreleased` | 3 | Nothing. A person must release that head first (rule 8). |
+| `VALIDATE_REFUSED:base_not_<base>`, `:pr_state_<S>` or `:bad_<…>` | 3 | `Needs a person`, with the line. |
+| `VALIDATE_ERROR:<reason>` | 1 | `Needs a person`, with the line. |
+
+A degraded line `validator deferred image_stale for PR #N …` goes under
+`Gates`. When the gate is live, `po-act.sh enqueue` also needs
+`validator=success` on the bound head: `ENQUEUE_REFUSED:<pr>:validator_pending`
+or `:validator_none` = wait for the next cycle; `:validator_failure` or
+`:validator_error` = treat it as a red check.
+
 ### Step 6 — Start owners
 
 ```bash
@@ -890,7 +922,8 @@ starts a subagent.
 | `checks_red pr=<N>` | 5. For a slice the preflight says `skip` in most cases: the supervisor wakes the owner. For another PR, a red check is repair: a story PR goes under `Needs a person` as a legacy story item, a PR with no story under `Needs a person` (its `skip` says so). A reviewed PASS gets one rerun first. |
 | `queue_removed pr=<N> reason=<reason>` | 5. For a slice the preflight recommends a new enqueue after the first removal of a head with a PASS, and not after the second; the supervisor then wakes the owner. For another PR with a PASS: a new enqueue after one removal; after two removals since its last review or commit, repair: `investigate_queue_failures` for a story PR (not in this command), a `skip` that needs a person for a PR with no story. |
 | `board_up status=Ready count=<n> prev=<n>` | 6 |
-| `container_exited name=<c>` | 3, 5 |
+| `container_exited name=<c>` | 3, 5. For `cfg-validate-pr-<N>` or `cfg-validate-develop`: the validator ended; step 5 reads the preflight again. |
+| `pr_head pr=<N> head=<sha>` | 5. A new head was pushed; step 5 gives `validate_head` when the preflight says so. |
 | `container_exited name=<c> run=<id> state=<STATE>` | 3, 6, 7, 8. `<STATE>` is `REPORT`, `NO_OP`, `REFUSED`, `FAILED`, `ABANDONED` or `gone`. For `run=epic-<N>-…` with `state=REPORT`: the main session also runs the [epic audit](#epic-audit) for `<N>`. |
 | `container_stalled name=<c> age_min=<m> run=<id> reason=heartbeat` | 4, 6. A crashed run is resumed when the preflight says so; a hung run goes under `Needs a person`. |
 | `container_stalled name=<c> age_min=<m>` | 3 |
