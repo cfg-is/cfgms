@@ -74,10 +74,11 @@ When the founder says "I want…", "we need…", "let's add…":
      not.
    - **Constraints** — platform, dependencies, licensing boundary, hard gates
      the work will touch.
-   - **Protected paths** — the protected files the owner may change
-     (`go.mod`, `Makefile`, `.github/**`, …). Leave it out when there are
-     none: the supervisor then refuses every change to a protected path, and
-     the owner cannot widen the list.
+   - **Protected paths** — the protected files the owner may change, each
+     an exact file path in backticks (`Makefile`,
+     `.github/workflows/test-suite.yml`, …): no glob, no directory. Leave it
+     out when there are none: the supervisor then refuses every change to a
+     protected path, and the owner cannot widen the list.
    - **Founder notes** — the founder's exact words, kept verbatim.
    - **Area** — the primary area (from `cfgms-canon/areas.yaml`) and any other
      areas the work will touch.
@@ -111,12 +112,33 @@ When the founder says "I want…", "we need…", "let's add…":
    flow) for you and the founder. When the founder says its body may be
    public, start `techlead` with `<kind> --item <ITEM_ID> --release-private`.
    Pass that flag only on the founder's yes, never on your own judgement.
+   A private draft whose body has `<!-- owner-flow -->` and is at `Ready`
+   goes to an owner (`po-act.sh dispatch --draft`), which makes it a public
+   issue at the start. The marker goes in when the draft is filed, only on
+   the founder's direction; no helper adds it to an existing draft. Never
+   put it in a body that has `<!-- private-security-draft -->`: the owner
+   flow holds such a draft.
    An owner's follow-up can carry a note that the run asked for protected
    paths; techlead then rejects it as a question for the founder. When the
    founder approves those paths, start `techlead` with
    `<kind> --item <ITEM_ID> --protected-approved` (kind `fix` or `feature`).
    It lists exactly the paths of the note under `## Protected Paths`. Pass
-   that flag only on the founder's yes.
+   that flag only on the founder's yes. A fix with that section is filed
+   with `pipeline-helper.sh file-fix-protected` (plain `file-fix` refuses
+   it).
+8. **Protected paths need the founder's approval on the host.** An owner
+   run honours a `## Protected Paths` section (in an epic or a fix) only
+   when the host holds an approval record whose hash matches the section.
+   Records you write stay in your container. So, for every issue with that
+   section, right after it is filed (techlead may already have set it to
+   `Ready`) and again after any change to the section, tell the founder to
+   run on the host:
+   `./.claude/tooling/scripts/pipeline-helper.sh protected-status <N>`,
+   check the paths it prints, then
+   `./.claude/tooling/scripts/pipeline-helper.sh approve-protected <N> <sha256>`
+   with the full `PROTECTED_HASH` it printed. You never run
+   `approve-protected`. Without the record the run starts, the section
+   unlocks nothing, and orc reports `protected_paths_unapproved`.
 
 ```markdown
 ## Goal
@@ -127,7 +149,7 @@ When the founder says "I want…", "we need…", "let's add…":
 ## Non-Goals
 ## Constraints
 ## Protected Paths
-- <path>
+- `<exact/file/path>`
 ## Area
 primary: <area>
 also: <area>, <area>
@@ -139,6 +161,85 @@ are read by other parts of the pipeline. Do not rename them.
 
 Every decision the founder makes during this conversation is also a canon
 entry (Job 2).
+
+### ADR publish
+
+An ADR (architecture decision record, under `docs/architecture/decisions/`)
+is a cfgms file, and you do not write cfgms files. When the founder approves
+an ADR's text with you, you put that text in a cfgms issue, and the `/orc`
+cycle copies it to the repo with a host script. No agent writes or changes the
+text. The rules are in `.claude/tooling/README.md`, "ADR publish"; read them
+before you file.
+
+1. **Get the exact text approved.** The founder approves the whole text, word
+   for word. Its first line is `# ADR-NNN: <title>`.
+2. **Write the body** with the Write tool to
+   `.pipeline-scratch/<slug>.md`. The body holds exactly one block in this
+   format, each marker on a line of its own, with no space before or after it
+   and LF line ends:
+
+   ```text
+   <!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" -->
+   # ADR-NNN: <title>
+
+   <the approved text, word for word>
+   <!-- adr-publish end -->
+   ```
+
+   To change an ADR that exists, end the start line in ` replace`:
+   `<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" replace -->`.
+   Other text may go before or after the block; only the block is copied.
+   Check these rules before you file:
+   - The path is `docs/architecture/decisions/` + three digits + `-` +
+     lowercase words of `a-z` and `0-9` joined by single `-` + `.md`, at most
+     120 characters.
+   - The NNN is free: no file on `origin/develop` has that number (for
+     `replace`, the file must exist). The first line of the text uses the
+     same NNN.
+   - The title holds no closing keyword followed by an issue reference
+     (`close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`,
+     `resolves`, `resolved`, any case).
+   - The text holds no control character other than tab and LF, no CR, and
+     no format or invisible character (bidirectional controls, zero-width
+     characters, a byte order mark, line or paragraph separators, private
+     use characters).
+   - No other line of the body contains `<!-- adr-publish`.
+3. **File the issue with your own GitHub App token**, so that the author is
+   `cfg-reeve`:
+   `./.claude/tooling/scripts/pipeline-helper.sh file-adr "<title>" .pipeline-scratch/<slug>.md`.
+   Run it yourself; do not hand an ADR body to `techlead`, which can change
+   the body. In your container `gh` uses your App token. `file-adr` checks
+   the block with `adr_publish.py` before it files anything (exactly one
+   block, the path, the heading, the characters, no closing keyword in the
+   ADR title or the issue title), sends the body byte for byte, labels the
+   issue `internal` only (no `story`, no `bug`, no project board item, so
+   no drain or owner start picks it up), locks it, and reads it back with
+   the same checks `adr-publish.sh` runs. It prints
+   `CREATED_ADR_ISSUE:<n>:<url>` and `ADR_CHECKED:#<n>:<path>:<sha256>`.
+   Its body checks also refuse known credential shapes and a body file
+   outside `.pipeline-scratch/`. If `file-adr` refuses an approved ADR text,
+   do not change the approved text to get past it: take the refusal to the
+   founder, who decides on a text change. If it reports an error after the
+   issue exists, tell the founder the issue number; do not file a second
+   issue for the same ADR.
+4. **Only you edit the body.** One body edit by any other account makes the
+   issue refused. To change the text, edit the body yourself (with
+   `pipeline-helper.sh edit-body`) or file a new issue. A person never edits
+   it.
+5. **Hand off to the orc cycle.** You do not run `adr-publish.sh`, and you do
+   not ask the founder to run it. The next `/orc` cycle on the host publishes
+   the issue (`po-act.sh adr-publish-sweep`). It takes only an issue that you
+   filed with `file-adr`, with the one label `internal`. It copies the text
+   byte for byte and opens a pull request from branch `adr/issue-<N>`. Tell
+   the founder the issue number, and that the pull request comes in the next
+   cycle. The founder reads and merges it; that merge is the approval. If the
+   cycle reports `ADR_PUBLISH_REFUSED:<N>:<reason>`, fix the cause: edit the
+   body yourself, or file a new issue and close this one. Do not change the
+   approved text without the founder. Never add a label to the issue: a
+   second label takes it out of the sweep.
+6. **Close the issue after the merge.** The pull request says `Refs #N`, not
+   `Fixes #N`, so the merge does not close it. Close it when the pull request
+   is merged.
 
 ## Job 2 — Keep canon
 

@@ -343,6 +343,30 @@ func (h *WorkflowHandler) refuseFilesystemWorkflowReference(w http.ResponseWrite
 	return true
 }
 
+// refuseScriptAPIKey writes a 400 and returns false when a script step of wf, at
+// any depth, sets generate_api_key or api_key_ttl: a script run is never given an
+// API key, so such a definition is not stored.
+func (h *WorkflowHandler) refuseScriptAPIKey(w http.ResponseWriter, wf *workflow.Workflow) bool {
+	key, err := workflow.ScriptAPIKeyFieldInDefinition(*wf)
+	if err != nil {
+		h.logger.Error("Failed to inspect workflow definition", "error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusBadRequest, "invalid workflow definition")
+		return false
+	}
+	if key != "" {
+		h.sendError(w, http.StatusBadRequest, workflow.ScriptAPIKeyRefusal(key).Error())
+		return false
+	}
+	return true
+}
+
+// refuseUnsupportedDefinition writes a 400 and returns false when wf holds content
+// a stored definition may not carry: a filesystem workflow reference, or a script
+// step that sets an API key field. Create and update call it before storing.
+func (h *WorkflowHandler) refuseUnsupportedDefinition(w http.ResponseWriter, wf *workflow.Workflow) bool {
+	return h.refuseFilesystemWorkflowReference(w, wf) && h.refuseScriptAPIKey(w, wf)
+}
+
 // workflowLastExecution is the most recent run of a workflow in the list summary.
 type workflowLastExecution struct {
 	ID        string                   `json:"id"`
@@ -518,7 +542,7 @@ func (h *WorkflowHandler) handleCreateWorkflow(w http.ResponseWriter, r *http.Re
 		},
 		SemanticVersion: *semver,
 	}
-	if !h.refuseFilesystemWorkflowReference(w, &vw.Workflow) {
+	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
 		return
 	}
 
@@ -551,7 +575,7 @@ func (h *WorkflowHandler) handleValidateWorkflow(w http.ResponseWriter, r *http.
 		return
 	}
 
-	issues := workflow.NewParser().ValidateWorkflowDetailed(workflow.Workflow{
+	wf := workflow.Workflow{
 		Name:           req.Name,
 		Description:    req.Description,
 		Version:        req.Version,
@@ -561,7 +585,8 @@ func (h *WorkflowHandler) handleValidateWorkflow(w http.ResponseWriter, r *http.
 		Timeout:        req.Timeout,
 		OnFailure:      req.OnFailure,
 		ErrorWorkflows: req.ErrorWorkflows,
-	})
+	}
+	issues := append(workflow.NewParser().ValidateWorkflowDetailed(wf), workflow.ScriptAPIKeyIssues(wf)...)
 	if req.Version != "" {
 		if _, err := workflow.ParseSemanticVersion(req.Version); err != nil {
 			issues = append(issues, workflow.ValidationIssue{Path: "version", Message: "invalid version format"})
@@ -612,7 +637,7 @@ func (h *WorkflowHandler) handleParseWorkflowYAML(w http.ResponseWriter, r *http
 		return
 	}
 
-	issues := parser.ValidateWorkflowDetailed(wf)
+	issues := append(parser.ValidateWorkflowDetailed(wf), workflow.ScriptAPIKeyIssues(wf)...)
 	if issues == nil {
 		issues = []workflow.ValidationIssue{}
 	}
@@ -735,7 +760,7 @@ func (h *WorkflowHandler) handleUpdateWorkflow(w http.ResponseWriter, r *http.Re
 		},
 		SemanticVersion: *semver,
 	}
-	if !h.refuseFilesystemWorkflowReference(w, &vw.Workflow) {
+	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
 		return
 	}
 

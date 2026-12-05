@@ -23,7 +23,7 @@
 #   Without arguments the head is the working tree this script lives in and the
 #   base is a throwaway `git worktree` of $CFGMS_SCHEMA_COMPAT_BASE_SHA (for a
 #   merge_group the workflow passes github.event.merge_group.base_sha; for
-#   workflow_dispatch the merge-base with origin/develop). The commit must be
+#   workflow_dispatch the merge-base with origin/<default branch>). The commit must be
 #   present locally, so the checkout needs fetch-depth: 0.
 #   --base-dir and --head-dir (both or neither) name two existing source trees
 #   instead; scripts/check-schema-compat_test.sh uses them.
@@ -49,7 +49,11 @@
 # and recreated, after checking the test role owns it.
 #
 # Output: one line per direction (PASS, FAIL or NOT RUN), then the failing test
-# names. A run that proves nothing is NOT RUN, never PASS: a missing tool, an
+# names. Under each name come the last 20 lines of that test's own output (the
+# assertion message and the database error). When go test failed without naming
+# a test, the last 20 lines of all its output are printed instead.
+#
+# A run that proves nothing is NOT RUN, never PASS: a missing tool, an
 # unreachable database, a base or head revision without the compat harness, an
 # apply step that skipped, or a suite in which no store test passed or some test
 # skipped because the database was unavailable.
@@ -67,6 +71,8 @@ set -euo pipefail
 readonly PKG_REL="pkg/storage/providers/database"
 readonly RC_FAIL=1
 readonly RC_NOT_RUN=2
+# How many trailing output lines a failure report prints.
+readonly OUTPUT_TAIL=20
 
 # Everything below runs in the foreground; this script uses no background jobs.
 WORK=""
@@ -233,6 +239,13 @@ test_events() {
     jq -Rr "fromjson? | $2" "$1"
 }
 
+# test_output <json-file> <test-name>: the output lines of one test. The name
+# reaches jq as a variable, never as filter text.
+test_output() {
+    jq -Rr --arg name "$2" \
+        'fromjson? | select(.Action == "output" and .Test == $name) | .Output | rtrimstr("\n")' "$1"
+}
+
 # run_apply <tree> <out>: run the tree's apply test, which creates every store.
 run_apply() {
     local tree="$1" out="$2" rc=0
@@ -262,18 +275,22 @@ run_suite() {
     return "$rc"
 }
 
-# report_failures <label> <json-file>: name the failing tests, or the tail of the
-# output when go test failed without naming one (a build error, timeout, panic).
+# report_failures <label> <json-file>: name the failing tests, each with the tail
+# of its own output, or the tail of all output when go test failed without naming
+# one (a build error, timeout, panic).
 report_failures() {
-    local label="$1" file="$2" names
+    local label="$1" file="$2" names name
     names="$(test_events "$file" 'select(.Action == "fail" and (.Test // "") != "") | .Test' | LC_ALL=C sort -u)"
     if [[ -n "$names" ]]; then
         echo "  failing tests (${label}):"
-        printf '%s\n' "$names" | sed 's/^/    /'
+        while IFS= read -r name; do
+            printf '    %s\n' "$name"
+            test_output "$file" "$name" | tail -n "$OUTPUT_TAIL" | sed 's/^/        /'
+        done <<<"$names"
     else
         echo "  go test failed without naming a test (${label}); last lines of its output:"
         { test_events "$file" 'select(.Action == "output") | .Output | rtrimstr("\n")'; cat "$file.stderr"; } |
-            tail -n 20 | sed 's/^/    /'
+            tail -n "$OUTPUT_TAIL" | sed 's/^/    /'
     fi
 }
 

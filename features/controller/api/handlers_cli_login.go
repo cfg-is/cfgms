@@ -45,6 +45,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -144,6 +145,13 @@ type pendingCliLoginRequest struct {
 	// collected request has its session revoked and its record deleted by the expiry
 	// sweep, and a collected one has this field cleared before the terminal transition
 	// is persisted (claimCliLoginRequestForCollection).
+	// KeyThumbprint and KeyAlgorithm are the device key the cfg process presented when it
+	// lodged the request (ADR-014 Amendment 1, A1.3): public identifiers, empty for a
+	// request lodged without a proof. The session approve mints is bound to that key and
+	// collect requires a proof from it. The approver's browser never holds the key.
+	KeyThumbprint string
+	KeyAlgorithm  string
+
 	SessionID             string
 	SessionToken          string
 	SessionAbsoluteExpiry time.Time
@@ -234,6 +242,10 @@ func buildCliLoginRequestSecretRequest(req *pendingCliLoginRequest) *secretsif.S
 		meta["denied_at"] = req.DeniedAt.UTC().Format(time.RFC3339)
 		meta["denied_by"] = req.DeniedBy
 	}
+	if req.KeyThumbprint != "" {
+		meta["key_thumbprint"] = req.KeyThumbprint
+		meta["key_algorithm"] = req.KeyAlgorithm
+	}
 	if req.SessionID != "" {
 		meta["session_id"] = req.SessionID
 	}
@@ -261,6 +273,25 @@ func buildCliLoginRequestSecretRequest(req *pendingCliLoginRequest) *secretsif.S
 	}
 }
 
+// metaTime reads an RFC 3339 timestamp from record metadata: the zero time when the key
+// is absent or does not parse.
+func metaTime(meta map[string]string, key string) time.Time {
+	t, err := time.Parse(time.RFC3339, meta[key])
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// metaTimePtr is metaTime for an optional timestamp: nil when absent or unparsable.
+func metaTimePtr(meta map[string]string, key string) *time.Time {
+	t := metaTime(meta, key)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
 // cliLoginRequestFromMetadata reconstructs a pendingCliLoginRequest from a stored record.
 func cliLoginRequestFromMetadata(m *secretsif.SecretMetadata) *pendingCliLoginRequest {
 	req := &pendingCliLoginRequest{
@@ -273,36 +304,16 @@ func cliLoginRequestFromMetadata(m *secretsif.SecretMetadata) *pendingCliLoginRe
 		SessionID:    m.Metadata["session_id"],
 		SessionToken: m.Metadata["session_token"],
 		Version:      m.Version,
-	}
-	if ts := m.Metadata["created_at"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.CreatedAt = t
-		}
-	}
-	if ts := m.Metadata["expires_at"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.ExpiresAt = t
-		}
-	}
-	if ts := m.Metadata["approved_at"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.ApprovedAt = &t
-		}
-	}
-	if ts := m.Metadata["denied_at"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.DeniedAt = &t
-		}
-	}
-	if ts := m.Metadata["session_absolute_expiry"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.SessionAbsoluteExpiry = t
-		}
-	}
-	if ts := m.Metadata["collected_at"]; ts != "" {
-		if t, err := time.Parse(time.RFC3339, ts); err == nil {
-			req.CollectedAt = &t
-		}
+
+		KeyThumbprint: m.Metadata["key_thumbprint"],
+		KeyAlgorithm:  m.Metadata["key_algorithm"],
+
+		CreatedAt:             metaTime(m.Metadata, "created_at"),
+		ExpiresAt:             metaTime(m.Metadata, "expires_at"),
+		ApprovedAt:            metaTimePtr(m.Metadata, "approved_at"),
+		DeniedAt:              metaTimePtr(m.Metadata, "denied_at"),
+		SessionAbsoluteExpiry: metaTime(m.Metadata, "session_absolute_expiry"),
+		CollectedAt:           metaTimePtr(m.Metadata, "collected_at"),
 	}
 	return req
 }
@@ -408,6 +419,11 @@ func (s *Server) handleLodgeCliLoginRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	key, ok := s.cliLoginLodgeKey(w, r)
+	if !ok {
+		return
+	}
+
 	userCode, err := generateCliLoginUserCode()
 	if err != nil {
 		s.logger.Error("Failed to generate cli-login user code", "error", logging.SanitizeLogValue(err.Error()))
@@ -424,6 +440,9 @@ func (s *Server) handleLodgeCliLoginRequest(w http.ResponseWriter, r *http.Reque
 		CreatedAt:    now,
 		ExpiresAt:    now.Add(cliLoginRequestTTL),
 	}
+	if key != nil {
+		pending.KeyThumbprint, pending.KeyAlgorithm = key.Thumbprint, key.Algorithm
+	}
 	if err := s.persistCliLoginRequest(r.Context(), pending); err != nil {
 		s.logger.Error("Failed to persist lodged cli-login request", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to lodge login request", "STORE_ERROR")
@@ -439,6 +458,28 @@ func (s *Server) handleLodgeCliLoginRequest(w http.ResponseWriter, r *http.Reque
 		UserCode:  pending.UserCode,
 		ExpiresAt: pending.ExpiresAt.UTC().Format(time.RFC3339),
 	})
+}
+
+// cliLoginLodgeKey reads the device key the cfg process presents when it lodges a login
+// request (ADR-014 Amendment 1, A1.3): the key of a valid DPoP proof, spent here. It
+// returns nil, true for a lodge with no proof. A proof that is invalid or was used
+// before is refused with the 401 already written; so is a proof when this controller
+// has no session manager to bind the key in (503: a keyed request must never be
+// collectable without its key).
+func (s *Server) cliLoginLodgeKey(w http.ResponseWriter, r *http.Request) (*session.KeyBinding, bool) {
+	if s.sessionManager == nil {
+		if len(r.Header.Values(dpop.HeaderName)) > 0 {
+			s.writeErrorResponse(w, http.StatusServiceUnavailable, "Session management not available", "SESSION_UNAVAILABLE")
+			return nil, false
+		}
+		return nil, true
+	}
+	proof, ok := s.issuanceProof(w, r, s.sessionManager)
+	if !ok || proof == nil {
+		return nil, ok
+	}
+	key := proof.Key()
+	return &key, true
 }
 
 // GetCliLoginResponse is returned by GET /api/v1/cli-login/{id}. UserCode is the same
@@ -587,18 +628,7 @@ func (s *Server) handleApproveCliLoginRequest(w http.ResponseWriter, r *http.Req
 
 	now := time.Now().UTC()
 	if body.Deny {
-		reqRecord.Status = cliLoginRequestStatusDenied
-		reqRecord.DeniedAt = &now
-		reqRecord.DeniedBy = principal.ID
-		if err := s.persistCliLoginRequest(r.Context(), reqRecord); err != nil {
-			s.logger.Error("Failed to persist cli-login denial", "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to deny login request", "STORE_ERROR")
-			return
-		}
-		s.logger.Info("Cli-login request denied", "request_id", logging.SanitizeLogValue(reqRecord.ID))
-		s.emitCliLoginAudit(r.Context(), "cli_login.denied", principal.ID, business.AuditUserTypeHuman,
-			reqRecord.ID, business.AuditResultSuccess, business.AuditSeverityMedium, nil)
-		s.writeResponse(w, http.StatusOK, ApproveCliLoginResponse{RequestID: reqRecord.ID, Status: reqRecord.Status})
+		s.denyCliLoginRequest(w, r, principal, reqRecord, now)
 		return
 	}
 
@@ -613,28 +643,11 @@ func (s *Server) handleApproveCliLoginRequest(w http.ResponseWriter, r *http.Req
 	// (Issue #5199), so revoking either passkey ends it. Approval from anything but a
 	// passkey web session (admin certificate, API key) is refused: there is no
 	// credential to bind, and an unbound session would outlive a passkey revocation.
-	ref, hasRef := r.Context().Value(authSessionContextKey).(authSessionRef)
-	if !hasRef || ref.manager == nil {
-		s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
+	approver, ok := s.cliLoginApprover(w, r)
+	if !ok {
 		return
 	}
-	approver, getErr := ref.manager.GetByID(r.Context(), ref.id)
-	if getErr != nil {
-		if errors.Is(getErr, session.ErrSessionNotFound) || errors.Is(getErr, session.ErrSessionRevoked) || errors.Is(getErr, session.ErrSessionExpired) {
-			s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
-			return
-		}
-		s.logger.Error("Failed to read approving session for cli-login approval",
-			"error", logging.SanitizeLogValue(getErr.Error()))
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE")
-		return
-	}
-	if approver == nil || len(approver.LoginCredentialID) == 0 {
-		s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
-		return
-	}
-	sess, token, err := s.sessionManager.IssueBound(r.Context(), principal.ID, cliLoginConnectionName,
-		principal.TenantID, principal.RootScoped, approver.LoginCredentialID, approver.CredentialID)
+	sess, token, err := s.issueCliLoginSession(r.Context(), principal, approver, reqRecord)
 	if err != nil {
 		s.logger.Error("Failed to issue session for cli-login approval",
 			"principal_id", logging.SanitizeLogValue(principal.ID),
@@ -669,6 +682,111 @@ func (s *Server) handleApproveCliLoginRequest(w http.ResponseWriter, r *http.Req
 		reqRecord.ID, business.AuditResultSuccess, business.AuditSeverityHigh, nil)
 
 	s.writeResponse(w, http.StatusOK, ApproveCliLoginResponse{RequestID: reqRecord.ID, Status: reqRecord.Status})
+}
+
+// denyCliLoginRequest records the approver's denial of a pending request and answers.
+func (s *Server) denyCliLoginRequest(w http.ResponseWriter, r *http.Request, principal *Principal, reqRecord *pendingCliLoginRequest, now time.Time) {
+	reqRecord.Status = cliLoginRequestStatusDenied
+	reqRecord.DeniedAt = &now
+	reqRecord.DeniedBy = principal.ID
+	if err := s.persistCliLoginRequest(r.Context(), reqRecord); err != nil {
+		s.logger.Error("Failed to persist cli-login denial", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to deny login request", "STORE_ERROR")
+		return
+	}
+	s.logger.Info("Cli-login request denied", "request_id", logging.SanitizeLogValue(reqRecord.ID))
+	s.emitCliLoginAudit(r.Context(), "cli_login.denied", principal.ID, business.AuditUserTypeHuman,
+		reqRecord.ID, business.AuditResultSuccess, business.AuditSeverityMedium, nil)
+	s.writeResponse(w, http.StatusOK, ApproveCliLoginResponse{RequestID: reqRecord.ID, Status: reqRecord.Status})
+}
+
+// cliLoginApprover returns the passkey web session that approves a login request, or
+// writes the refusal and returns false.
+func (s *Server) cliLoginApprover(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
+	ref, hasRef := r.Context().Value(authSessionContextKey).(authSessionRef)
+	if !hasRef || ref.manager == nil {
+		s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
+		return nil, false
+	}
+	approver, getErr := ref.manager.GetByID(r.Context(), ref.id)
+	if getErr != nil {
+		if errors.Is(getErr, session.ErrSessionNotFound) || errors.Is(getErr, session.ErrSessionRevoked) || errors.Is(getErr, session.ErrSessionExpired) {
+			s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
+			return nil, false
+		}
+		s.logger.Error("Failed to read approving session for cli-login approval",
+			"error", logging.SanitizeLogValue(getErr.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	if approver == nil || len(approver.LoginCredentialID) == 0 {
+		s.writeErrorResponse(w, http.StatusForbidden, "Login approval requires a passkey web session", "PASSKEY_SESSION_REQUIRED")
+		return nil, false
+	}
+	return approver, true
+}
+
+// issueCliLoginSession mints the session an approval creates. It is bound to the
+// approver's passkeys (Issue #5199) and, when the request was lodged with a device key,
+// to that key (ADR-014 Amendment 1, A1.3).
+func (s *Server) issueCliLoginSession(ctx context.Context, principal *Principal, approver *session.Session, reqRecord *pendingCliLoginRequest) (*session.Session, string, error) {
+	params := session.IssueParams{
+		PrincipalID:       principal.ID,
+		ConnectionName:    cliLoginConnectionName,
+		TenantID:          principal.TenantID,
+		RootScoped:        principal.RootScoped,
+		LoginCredentialID: approver.LoginCredentialID,
+		CredentialID:      approver.CredentialID,
+	}
+	if reqRecord.KeyThumbprint != "" {
+		params.Key = &session.KeyBinding{Thumbprint: reqRecord.KeyThumbprint, Algorithm: reqRecord.KeyAlgorithm}
+	}
+	return s.sessionManager.IssueWith(ctx, params)
+}
+
+// collectorProven reports whether the collect request proves it comes from the cfg
+// process that lodged reqRecord: it holds the verifier and, for a request lodged with a
+// device key, presents a valid proof made with that key, spent here. Callers answer a
+// false the same way whichever check failed.
+func (s *Server) collectorProven(r *http.Request, reqRecord *pendingCliLoginRequest, rawVerifier string) bool {
+	if !verifierMatches(rawVerifier, reqRecord.VerifierHash) {
+		return false
+	}
+	if reqRecord.KeyThumbprint == "" {
+		return true
+	}
+	if s.sessionManager == nil {
+		return false
+	}
+	proof, err := s.requestProof(r, rawVerifier)
+	if err != nil || proof == nil {
+		return false
+	}
+	key := proof.Key()
+	thumbOK := subtle.ConstantTimeCompare([]byte(key.Thumbprint), []byte(reqRecord.KeyThumbprint)) == 1
+	algOK := subtle.ConstantTimeCompare([]byte(key.Algorithm), []byte(reqRecord.KeyAlgorithm)) == 1
+	if !thumbOK || !algOK {
+		return false
+	}
+	return s.sessionManager.ConsumeProof(r.Context(), proof) == nil
+}
+
+// writeCollectNotReady answers a collect poll whose request cannot be handed out yet or
+// any more. It returns false, having written nothing, for an approved request.
+func (s *Server) writeCollectNotReady(w http.ResponseWriter, reqRecord *pendingCliLoginRequest) bool {
+	switch {
+	case reqRecord.Status == cliLoginRequestStatusCollected:
+		w.WriteHeader(http.StatusGone)
+	case time.Now().UTC().After(reqRecord.ExpiresAt):
+		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: "expired"})
+	case reqRecord.Status == cliLoginRequestStatusApproved:
+		return false
+	case reqRecord.Status == cliLoginRequestStatusPending:
+		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: "pending"})
+	default:
+		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: reqRecord.Status})
+	}
+	return true
 }
 
 // CollectCliLoginResponse is returned on every poll. Token and SessionID are set only
@@ -759,30 +877,12 @@ func (s *Server) handleCollectCliLoginRequest(w http.ResponseWriter, r *http.Req
 	// A wrong verifier and an unknown ID are indistinguishable: this endpoint never
 	// confirms a request ID exists to a caller who cannot prove they hold its
 	// verifier (Issue #3721 [REQUIRED TEST]).
-	if reqRecord == nil || !verifierMatches(rawVerifier, reqRecord.VerifierHash) {
+	if reqRecord == nil || !s.collectorProven(r, reqRecord, rawVerifier) {
 		s.writeErrorResponse(w, http.StatusNotFound, "Login request not found", "REQUEST_NOT_FOUND")
 		return
 	}
 
-	if reqRecord.Status == cliLoginRequestStatusCollected {
-		w.WriteHeader(http.StatusGone)
-		return
-	}
-	if time.Now().UTC().After(reqRecord.ExpiresAt) {
-		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: "expired"})
-		return
-	}
-	switch reqRecord.Status {
-	case cliLoginRequestStatusPending:
-		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: "pending"})
-		return
-	case cliLoginRequestStatusDenied:
-		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: "denied"})
-		return
-	case cliLoginRequestStatusApproved:
-		// Fall through to the claim branch below.
-	default:
-		s.writeSuccessResponse(w, CollectCliLoginResponse{Status: reqRecord.Status})
+	if s.writeCollectNotReady(w, reqRecord) {
 		return
 	}
 

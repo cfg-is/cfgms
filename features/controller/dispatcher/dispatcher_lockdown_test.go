@@ -20,6 +20,7 @@ import (
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // lockedSet is the lockdown predicate for the dispatcher tests.
@@ -81,6 +82,8 @@ type lockdownHarness struct {
 	pred  *lockedSet
 	audit *gateAudit
 	logs  *logging.CapturingLogger
+
+	library *script.TenantScriptRepository
 }
 
 // newLockdownHarness wires a dispatcher whose control plane is gated. withPrecheck
@@ -92,11 +95,9 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 	store := run.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(context.Background()))
 
-	keys := script.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	repo := newTestScriptRepo()
-	repo.addScript("lib-script", "echo library")
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, repo, time.Hour)
+	library, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	require.NoError(t, err)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, nil, library, time.Hour)
 	t.Cleanup(q.Stop)
 
 	pred := &lockedSet{locked: map[string]bool{}}
@@ -121,8 +122,30 @@ func newLockdownHarness(t *testing.T, withPrecheck bool) *lockdownHarness {
 	t.Cleanup(d.Stop)
 
 	return &lockdownHarness{
-		actionHarness: &actionHarness{cp: inner, q: q, keys: keys, store: store, manager: manager, d: d},
-		pred:          pred, audit: audit, logs: logs,
+		actionHarness: &actionHarness{cp: inner, q: q, store: store, manager: manager, d: d},
+		pred:          pred, audit: audit, logs: logs, library: library,
+	}
+}
+
+// libraryPin stores a library script for tenant and returns the pin an operator run
+// of its stored version carries.
+func (h *lockdownHarness) libraryPin(t *testing.T, tenant, id string) run.ScriptRunPin {
+	t.Helper()
+	tenantLib, err := h.library.ForTenant(tenant)
+	require.NoError(t, err)
+	require.NoError(t, tenantLib.Create(&script.VersionedScript{
+		Metadata: &script.ScriptMetadata{
+			ID: id, Name: id, Version: &script.Version{Major: 1},
+			Shell: script.ShellBash, Platform: []string{"linux"},
+		},
+		Content:   "echo library\n",
+		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+	}))
+	vs, err := tenantLib.Get(id, "1.0.0")
+	require.NoError(t, err)
+	return run.ScriptRunPin{
+		OwnerTenant: tenant, Version: vs.Metadata.Version.String(),
+		ApprovalHash: script.ScriptApprovalHash(tenant, vs), ContentHash: vs.Hash,
 	}
 }
 
@@ -146,10 +169,41 @@ func (h *lockdownHarness) trackedJob(t *testing.T, device, execID string, meta m
 
 func inlineExec() *script.QueuedExecution {
 	return &script.QueuedExecution{
-		Shell: script.ShellBash, Timeout: time.Minute, GenerateAPIKey: true,
+		Shell: script.ShellBash, Timeout: time.Minute,
 		Environment: map[string]string{"A": "b"},
 		Metadata:    map[string]interface{}{"inline_script_content": "echo hi", "secret_bindings": `[{"param":"p","secret":"vault/x"}]`},
 	}
+}
+
+// unpreparableExec is inlineExec pinned to a library version that does not exist:
+// PrepareExecutionForDevice on it fails, so a dispatcher that prepared it before
+// the lockdown check would stop at the prepare error instead of reaching the
+// lockdown outcome the test asserts.
+func unpreparableExec() *script.QueuedExecution {
+	qe := inlineExec()
+	qe.ScriptRef = "not-in-library"
+	return qe.WithPin("tenant-a", "9.9.9", "unresolvable-approval-hash")
+}
+
+// execForPrecheck returns unpreparableExec when the dispatcher holds the lockdown
+// predicate, so the test proves the check runs before the payload is prepared;
+// without the predicate the gate refuses at send time, after prepare, by design.
+func execForPrecheck(precheck bool) *script.QueuedExecution {
+	if precheck {
+		return unpreparableExec()
+	}
+	return inlineExec()
+}
+
+// The premise of execForPrecheck: on the harness's real queue and library, an
+// unpreparableExec entry fails PrepareExecutionForDevice.
+func TestDispatcher_Lockdown_UnpreparableExecFailsPrepare(t *testing.T) {
+	h := newLockdownHarness(t, true)
+	h.trackedJob(t, "any", "exec-unprep", nil, unpreparableExec())
+	entries := h.q.PeekForDevice("any")
+	require.Len(t, entries, 1)
+	_, err := h.q.PrepareExecutionForDevice(context.Background(), "any", "tenant-a", entries[0])
+	require.Error(t, err)
 }
 
 // An operator-created run reaches a locked steward with an audit event naming the
@@ -166,8 +220,7 @@ func TestDispatcher_Lockdown_OperatorScriptDeliveredWithoutResolvedSecrets(t *te
 		sent := h.cp.lastSent()
 		assert.Equal(t, controlplaneTypes.CommandExecuteScript, sent.Command.Type)
 		if precheck { // the production wiring: the dispatcher holds the predicate
-			assert.NotContains(t, sent.Command.Params, "environment", "no credential or resolved value is minted for a locked steward")
-			assert.Zero(t, h.keys.GetKeyCount(), "no ephemeral API key is minted for a locked steward")
+			assert.NotContains(t, sent.Command.Params, "environment", "no resolved value goes to a locked steward")
 		}
 		assert.Equal(t, []string{"alice|locked-1|execute_script"}, h.audit.allowed)
 	}
@@ -180,26 +233,25 @@ func TestDispatcher_Lockdown_NormalStewardStillGetsPreparedEnvironment(t *testin
 	h.trackedJob(t, "normal-1", "exec-n", map[string]interface{}{script.MetaOperatorPrincipal: "alice"}, inlineExec())
 	h.d.dispatchForDevice(context.Background(), "normal-1")
 	require.Equal(t, 1, h.cp.sentCount())
-	assert.Contains(t, h.cp.lastSent().Command.Params, "environment")
-	assert.Equal(t, 1, h.keys.GetKeyCount())
+	assert.Equal(t, map[string]string{"A": "b"}, h.cp.lastSent().Command.Params["environment"],
+		"the prepared environment is the execution's own, with no API key")
 	assert.Empty(t, h.audit.allowed, "only commands to a locked steward are audited as operator-allowed")
 }
 
 // A workflow or scheduled execution carries no principal: refused, nothing prepared,
 // the job records "refused" (not failed-by-steward), and the entry is not re-queued.
+// With the predicate the entry cannot be prepared (unpreparableExec), so the
+// recorded refusal proves the refusal came before any prepare.
 func TestDispatcher_Lockdown_AutomatedExecutionRefusedAndRecorded(t *testing.T) {
 	for _, precheck := range []bool{true, false} {
 		h := newLockdownHarness(t, precheck)
 		h.pred.lock("locked-1")
-		job := h.trackedJob(t, "locked-1", "exec-auto", nil, inlineExec())
+		job := h.trackedJob(t, "locked-1", "exec-auto", nil, execForPrecheck(precheck))
 		require.Empty(t, job.ResultCode)
 
 		h.d.dispatchForDevice(context.Background(), "locked-1")
 
 		assert.Zero(t, h.cp.sentCount(), "precheck=%v", precheck)
-		if precheck {
-			assert.Zero(t, h.keys.GetKeyCount(), "nothing is prepared for a refused execution")
-		}
 		got := h.onlyJob(t, "run-exec-auto")
 		assert.Equal(t, run.ResultCodeRefused, got.ResultCode)
 		assert.True(t, got.Status.IsTerminal())
@@ -210,6 +262,8 @@ func TestDispatcher_Lockdown_AutomatedExecutionRefusedAndRecorded(t *testing.T) 
 
 // An unreadable lockdown status is not a lockdown: nothing is sent, the job is not
 // refused or ended, the device slot is free and the entry stays queued for re-queue.
+// With the predicate the entry cannot be prepared (unpreparableExec), so the logged
+// "status unavailable" proves the status was read before any prepare.
 func TestDispatcher_Lockdown_LookupErrorLeavesScriptForRequeue(t *testing.T) {
 	origins := map[string]map[string]interface{}{
 		"operator":  {script.MetaOperatorPrincipal: "alice"},
@@ -220,14 +274,11 @@ func TestDispatcher_Lockdown_LookupErrorLeavesScriptForRequeue(t *testing.T) {
 			t.Run(fmt.Sprintf("precheck=%v/%s", precheck, origin), func(t *testing.T) {
 				h := newLockdownHarness(t, precheck)
 				h.pred.err = errors.New("store unavailable")
-				h.trackedJob(t, "any", "exec-err", meta, inlineExec())
+				h.trackedJob(t, "any", "exec-err", meta, execForPrecheck(precheck))
 
 				h.d.dispatchForDevice(context.Background(), "any")
 
 				assert.Zero(t, h.cp.sentCount())
-				if precheck {
-					assert.Zero(t, h.keys.GetKeyCount(), "nothing is prepared when the status is unavailable")
-				}
 				got := h.onlyJob(t, "run-exec-err")
 				assert.NotEqual(t, run.ResultCodeRefused, got.ResultCode)
 				assert.False(t, got.Status.IsTerminal())
@@ -292,14 +343,15 @@ func TestSynthesis_LibraryScriptRun_OriginStampOnlyForOperatorCall(t *testing.T)
 	h.pred.lock("locked-lib")
 	h.pred.lock("locked-sched")
 	devices := func(id string) []fleet.StewardResult { return []fleet.StewardResult{{ID: id, TenantID: "tenant-a"}} }
+	pin := h.libraryPin(t, "tenant-a", "lib-script")
 
 	// Operator API call: createdBy is the authenticated principal.
 	_, err := run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-lib"),
-		"tenant-a", "alice", fleet.Filter{}, "lib-script", "", script.ShellBash, nil, nil, nil, nil)
+		"tenant-a", "alice", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
 	require.NoError(t, err)
 	// Scheduled run: no operator principal.
 	_, err = run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-sched"),
-		"tenant-a", "", fleet.Filter{}, "lib-script", "", script.ShellBash, nil, nil, nil, nil)
+		"tenant-a", "", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
 	require.NoError(t, err)
 
 	h.d.dispatchForDevice(context.Background(), "locked-lib")

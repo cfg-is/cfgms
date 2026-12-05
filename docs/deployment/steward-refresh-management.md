@@ -147,5 +147,10 @@ environment variables):
 |-------------------|----------------------|-------------------------------------------|
 | `--url`       | `CFGMS_API_URL`      | Controller REST API URL                   |
 | `--bundle`        | `CFGMS_ADMIN_BUNDLE` | Path to admin mTLS bundle                 |
-| `--tls-ca-cert`   | `CFGMS_TLS_CA_CERT`  | Path to CA certificate for TLS            |
 | `--tls-insecure`  | `CFGMS_TLS_INSECURE` | Skip TLS verification (development only)  |
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.

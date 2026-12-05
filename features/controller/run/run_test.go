@@ -5,9 +5,12 @@ package run
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,13 +104,13 @@ func TestNewRunStoreSQLFromDSN_HappyPath(t *testing.T) {
 	require.NotNil(t, store)
 	t.Cleanup(func() { _ = store.Close() })
 
-	// The store must be usable: Init creates the schema, and the busy_timeout
-	// PRAGMA set by NewRunStoreSQLFromDSN must persist (verify it is non-zero).
+	// The store must be usable: Init creates the schema, and the pool's
+	// connections carry the 15000 ms busy_timeout from the DSN.
 	require.NoError(t, store.Init(context.Background()), "Init must succeed on store from DSN")
 
 	var busyTimeout int
 	require.NoError(t, store.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-	assert.Equal(t, 5000, busyTimeout, "busy_timeout must be set to 5000 ms by the constructor")
+	assert.Equal(t, 15000, busyTimeout, "busy_timeout must be 15000 ms on a connection from the constructor's pool")
 
 	// And the store must accept writes via the normal API.
 	require.NoError(t, store.CreateRun(sampleRun("run-dsn-1", "tenant-dsn")))
@@ -117,28 +120,26 @@ func TestNewRunStoreSQLFromDSN_HappyPath(t *testing.T) {
 }
 
 func TestNewRunStoreSQLFromDSN_PragmaFailsOnUnreachablePath(t *testing.T) {
-	// A DSN pointing into a non-existent directory cannot be opened on disk.
-	// sql.Open succeeds (the modernc.org/sqlite driver defers connection),
-	// so the PRAGMA Exec is what surfaces the failure — exercising the
-	// second error branch of NewRunStoreSQLFromDSN.
+	// A DSN pointing into a non-existent directory cannot be opened on disk;
+	// sqlitefile.Open surfaces the failure.
 	dsn := filepath.Join(t.TempDir(), "no-such-subdir", "runs.db")
 
 	store, err := NewRunStoreSQLFromDSN(dsn)
 	require.Error(t, err, "DSN under a missing directory must surface as an error")
-	assert.Nil(t, store, "no store should be returned on PRAGMA failure")
+	assert.Nil(t, store, "no store should be returned on open failure")
 	assert.Contains(t, err.Error(), "run store:", "error must be wrapped by NewRunStoreSQLFromDSN")
 }
 
 func TestNewRunStoreSQLFromDSN_EmptyDSN(t *testing.T) {
-	// An empty DSN opens an anonymous in-memory database — the same behavior
-	// as ":memory:". The constructor must still set busy_timeout and return a
-	// usable store; this guards against accidental nil/zero-value regressions.
+	// An empty DSN opens an anonymous in-memory database, as ":memory:" does,
+	// on a pool pinned to one connection.
 	store, err := NewRunStoreSQLFromDSN("")
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	t.Cleanup(func() { _ = store.Close() })
 
 	require.NoError(t, store.Init(context.Background()))
+	assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
 }
 
 func TestRunStoreSQL_CreateRun_GetRun(t *testing.T) {
@@ -775,9 +776,7 @@ func (f *failingCancelStore) Cancel(deviceID, executionID string) error {
 func newQueueManager(t *testing.T, qs scriptmodule.QueueStore) (*Manager, *RunStoreSQL, *scriptmodule.ExecutionQueue) {
 	t.Helper()
 	store := newTestRunStore(t)
-	keys := scriptmodule.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", qs, nil, 0)
+	queue := scriptmodule.NewExecutionQueue(scriptmodule.NewExecutionMonitor(), time.Hour, qs, nil, 0)
 	t.Cleanup(queue.Stop)
 	return NewManager(store, queue), store, queue
 }
@@ -861,4 +860,208 @@ func TestManager_CancelRun_QueueEntryAlreadyAbsent(t *testing.T) {
 	got, err := store.GetRun("run-absent")
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusCancelled, got.Status)
+}
+
+func TestRunStoreSQL_MigratesScriptVersionColumns(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "runs.db"))
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Exec(`CREATE TABLE script_runs (
+    run_id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, created_by TEXT, created_at DATETIME NOT NULL,
+    status TEXT NOT NULL, filter_json TEXT, script_ref TEXT, inline_content TEXT, shell TEXT,
+    job_count INTEGER DEFAULT 0, completed_jobs INTEGER DEFAULT 0, failed_jobs INTEGER DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'script', action_json TEXT);`)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE script_run_jobs (
+    job_id TEXT NOT NULL PRIMARY KEY, run_id TEXT NOT NULL, device_id TEXT NOT NULL, execution_id TEXT,
+    status TEXT NOT NULL, created_at DATETIME NOT NULL, completed_at DATETIME, output TEXT, stderr TEXT,
+    exit_code INTEGER, result_code TEXT, dispatched_at DATETIME);`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO script_runs (run_id, tenant_id, created_at, status) VALUES ('old-run', 't', ?, 'completed')`, time.Now().UTC())
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO script_run_jobs (job_id, run_id, device_id, status, created_at) VALUES ('old-job', 'old-run', 'dev', 'completed', ?)`, time.Now().UTC())
+	require.NoError(t, err)
+
+	store := NewRunStoreSQL(db)
+	require.NoError(t, store.Init(context.Background()))
+
+	runCols, err := store.tableColumns("script_runs")
+	require.NoError(t, err)
+	for _, c := range []string{"script_version", "script_hash", "script_version_requested"} {
+		assert.True(t, runCols[c], "script_runs has %s", c)
+	}
+	jobCols, err := store.tableColumns("script_run_jobs")
+	require.NoError(t, err)
+	for _, c := range []string{"script_version", "script_hash"} {
+		assert.True(t, jobCols[c], "script_run_jobs has %s", c)
+	}
+	assert.False(t, jobCols["script_version_requested"])
+
+	old, err := store.GetRun("old-run")
+	require.NoError(t, err)
+	assert.Empty(t, old.ScriptVersion)
+	assert.Empty(t, old.ScriptHash)
+	assert.Empty(t, old.ScriptVersionRequested)
+	oldJobs, err := store.ListRunJobs("old-run")
+	require.NoError(t, err)
+	require.Len(t, oldJobs, 1)
+	assert.Empty(t, oldJobs[0].ScriptVersion)
+	assert.Empty(t, oldJobs[0].ScriptHash)
+
+	run := sampleRun("new-run", "t")
+	run.ScriptVersion, run.ScriptHash, run.ScriptVersionRequested = "1.2.0", "sha256:abc", "1.x"
+	require.NoError(t, store.CreateRun(run))
+	job := sampleJob("new-job", "new-run", "dev-2")
+	job.ScriptVersion, job.ScriptHash = "1.2.0", "sha256:abc"
+	require.NoError(t, store.CreateJob(job))
+
+	got, err := store.GetRun("new-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", got.ScriptVersion)
+	assert.Equal(t, "sha256:abc", got.ScriptHash)
+	assert.Equal(t, "1.x", got.ScriptVersionRequested)
+	listed, err := store.ListRuns("t", 10, 0)
+	require.NoError(t, err)
+	var listedNew *RunRecord
+	for _, r := range listed {
+		if r.RunID == "new-run" {
+			listedNew = r
+		}
+	}
+	require.NotNil(t, listedNew)
+	assert.Equal(t, "1.2.0", listedNew.ScriptVersion)
+	assert.Equal(t, "sha256:abc", listedNew.ScriptHash)
+	assert.Equal(t, "1.x", listedNew.ScriptVersionRequested)
+	jobs, err := store.ListRunJobs("new-run")
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "1.2.0", jobs[0].ScriptVersion)
+	assert.Equal(t, "sha256:abc", jobs[0].ScriptHash)
+
+	require.NoError(t, store.Init(context.Background()), "a second Init is a no-op")
+	again, err := store.GetRun("new-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1.2.0", again.ScriptVersion)
+}
+
+func TestRunAndJobRecord_ScriptVersionJSONFieldNames(t *testing.T) {
+	decode := func(v interface{}) map[string]interface{} {
+		raw, err := json.Marshal(v)
+		require.NoError(t, err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	run := decode(RunRecord{ScriptVersion: "1.2.0", ScriptHash: "sha256:abc", ScriptVersionRequested: "1.x"})
+	assert.Equal(t, "1.2.0", run["script_version"])
+	assert.Equal(t, "sha256:abc", run["script_hash"])
+	assert.Equal(t, "1.x", run["script_version_requested"])
+
+	job := decode(JobRecord{ScriptVersion: "1.2.0", ScriptHash: "sha256:abc"})
+	assert.Equal(t, "1.2.0", job["script_version"])
+	assert.Equal(t, "sha256:abc", job["script_hash"])
+
+	for _, key := range []string{"script_version", "script_hash", "script_version_requested"} {
+		assert.NotContains(t, decode(RunRecord{}), key, "an unset field is omitted from a run")
+		assert.NotContains(t, decode(JobRecord{}), key, "an unset field is omitted from a job")
+	}
+}
+
+func newFileRunStore(t *testing.T) (*RunStoreSQL, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "runs.db")
+	store, err := NewRunStoreSQLFromDSN("file:" + path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store, path
+}
+
+func TestNewRunStoreSQLFromDSN_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	store, _ := newFileRunStore(t)
+
+	conns := make([]*sql.Conn, 0, 4)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for range 4 {
+		c, err := store.db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		var busyTimeout int
+		require.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
+		assert.Equal(t, 15000, busyTimeout, "pooled connection %d", i)
+	}
+}
+
+func TestRunStoreSQL_WriteWaitsForWriteLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	store, path := newFileRunStore(t)
+	require.NoError(t, store.Init(ctx))
+
+	other, err := sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	defer func() { _ = other.Close() }()
+	holder, err := other.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Close() }()
+	_, err = holder.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+	locked := true
+	defer func() {
+		if locked {
+			_, _ = holder.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	const writers = 8
+	ids := make([]string, writers)
+	errs := make([]error, writers)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range writers {
+		ids[i] = fmt.Sprintf("run-lock-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = store.CreateRun(sampleRun(ids[i], "tenant-lock"))
+		}()
+	}
+	go func() { wg.Wait(); close(done) }()
+
+	allWaiting := assert.Eventually(t, func() bool { return store.db.Stats().InUse == writers },
+		10*time.Second, 10*time.Millisecond, "every writer must hold a pooled connection while it waits for the lock")
+	if allWaiting {
+		time.Sleep(200 * time.Millisecond)
+		assert.Equal(t, writers, store.db.Stats().InUse, "writers must still be waiting while the lock is held")
+	}
+	_, err = holder.ExecContext(ctx, "ROLLBACK")
+	locked = err != nil
+	require.NoError(t, err)
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("writers did not finish within the deadline")
+	}
+	for i, err := range errs {
+		assert.NoError(t, err, "writer %d", i)
+	}
+
+	runs, err := store.ListRuns("", 100, 0)
+	require.NoError(t, err)
+	got := make([]string, 0, len(runs))
+	for _, r := range runs {
+		got = append(got, r.RunID)
+	}
+	assert.ElementsMatch(t, ids, got)
 }

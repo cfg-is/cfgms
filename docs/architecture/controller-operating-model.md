@@ -1487,7 +1487,7 @@ Commands are fire-and-forget with completion tracking — the controller publish
 
 A caller that needs the result publishes the command with a completion callback and a timeout (`PublishCommandWithCallback`, `PublishCommandWithSignerAndCallback` in `features/controller/commands`); rolling batch jobs, steward upgrades and the signing-certificate migration do. The command stays pending until one of two things happens, and at most one of the two callbacks runs, once:
 
-- the steward reports `command_completed` or `command_failed`: the completion callback runs with that event;
+- the target steward reports `command_completed` or `command_failed`: the completion callback runs with that event. Only an event whose transport-authenticated steward identity equals the command's target resolves the command; an event from any other steward, or without a steward identity, is ignored and logged as a warning, and the timeout stays armed;
 - the timeout elapses first: the timeout callback runs, and a completion that arrives afterwards is not delivered.
 
 `command_received` is the steward's acknowledgement that it accepted the command and started work. The controller logs it; it does not resolve the pending command, and the timeout stays armed until a terminal event arrives. A steward that acknowledges a command and then goes silent is therefore reported to the caller as timed out.
@@ -1502,7 +1502,10 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 **Saved (library) scripts (Issue #5422).** A saved script is a signed entry in the tenant's script library, and a library run works end to end:
 
 - **Stored per tenant.** The script library is a `TenantScriptRepository` (`features/modules/stdlib/script`) that returns one repository per tenant, so a script stored for tenant A is never found when resolving for tenant B. Controller startup gives it to the execution queue and to the API server, which also gets the privilege store. `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and `PUT /api/v1/scripts/{id}/privilege` act on the caller's tenant library.
-- **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue resolves the content and the stored signature from the run's tenant library, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
+- **The version is fixed when the run is queued.** A library run (`POST /api/v1/runs/script`, or a script run under an automation grant) and a queued workflow script step that names a `script_id` read the library once, when they are queued: the version they name, or the latest version at that moment when they name none. An unknown script or version refuses the request with nothing created. Every queued execution is pinned to that version and to its approval hash (`QueuedExecution.WithPin`, or `WithPinNoAPIAccess` for the script step of a published workflow version). Every delivery sends exactly that version. When the stored version differs from the one that was read (its recomputed approval hash no longer matches), preparation fails with `ErrPinMismatch`; when it can no longer be read at all, preparation fails with the read error. In both cases nothing is sent to the steward. A version published after the run was queued never reaches a device of that run, and the retry of an idempotent run keeps the pin of the execution it retries. An entry queued by a controller version that did not pin carries no pin and resolves its version when it is prepared.
+- **The run records the pinned version.** The run record keeps `script_version`, `script_hash` (the library's content hash of that version) and `script_version_requested` (the version the caller of `POST /api/v1/runs/script` named; empty when it named none, and on a run under an automation grant). Each job record keeps `script_version` and `script_hash`. A delivery for a job sends the pinned version or nothing, so for a job that ran these are what its steward received. `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` return them.
+- **API scope; no API key.** A script run is never issued an API key, and the prepared execution's environment carries no `CFGMS_API_KEY`. A workflow definition with a script step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused when it is saved (create and update answer `400`), and such a step is refused when it runs, before anything is queued. Both use one rule, `ErrScriptAPIKeyRemoved` in `features/workflow`, and its message names the steward relay (`CFGMS_API_SOCKET`). A library run a person starts may run a script that requires an API scope: the scope set for the script travels with the queue entry to the dispatcher, and the pin does not prevent it. The queue gives API access only to an unguarded pin that was queued with it (`QueuedExecution.WithPin`). An execution started under an automation grant (`WithGuard`), the script step of a published workflow version (`WithPinNoAPIAccess`) and every entry pinned by an earlier controller version are refused with `ErrAPIScopeNotGrantable` when their script requires an API scope.
+- **Identity and signature travel with the run.** When the dispatcher prepares a library run (`ScriptRef` set), the queue reads the pinned version's content and stored signature from the library of the tenant the pin names, and `dispatcher.BuildScriptCommandParams` adds `script_id`, `signature_algorithm`, `signature_value` and `signature_public_key` to the `execute_script` command. The steward verifies the signature over the script content and shell against its `TrustedKeys` and refuses the run on a missing, untrusted or mismatched signature. An inline run carries none of these four params.
 - **No tenant, no run.** A library run resolves its tenant from the dispatch argument, else from `Metadata["tenant_id"]` (set by run synthesis and by the workflow script step from its authenticated tenant). With neither, the run fails with an error. A REST call whose principal has no tenant is refused with `400 TENANT_REQUIRED`. Neither path falls back to a global or root library.
 
 #### Steward Actions in the Execution Queue
@@ -1573,7 +1576,7 @@ of which node that is:
   than the staleness window is not trusted and is treated as absent.
 - **Internal controller-to-controller delivery RPC**
   (`pkg/controlplane/internaldelivery`, `cfgms.clusterdelivery.DeliveryService`) —
-  the one inter-node RPC this deployment shape has. mTLS-secured on a
+  the one inter-node RPC service this deployment shape has. mTLS-secured on a
   dedicated internal listener (`InternalDeliveryListenAddr`), sharing the same
   mTLS trust material as the internal admin listener but its own port —
   gRPC needs to own its listener's connections directly, so it cannot share
@@ -1581,7 +1584,14 @@ of which node that is:
   deliver locally; B returns a normal `DeliverCommandResponse` with
   `not_connected = true` if the steward is not connected there at that instant —
   never a gRPC error — since "not here right now" is an expected outcome the
-  caller falls back on, not a failure.
+  caller falls back on, not a failure. The same service carries
+  `ReportCommandEvent`: a node that receives a steward's command-completed or
+  command-failed event for a command it did not deliver (the steward reconnected
+  to it after another node delivered the command) reports the event to its
+  peers, so the node that delivered the command records the completion in the
+  [command signals](../operations/service-level-signals.md#limits). The call
+  feeds only that recording; it delivers nothing and is not passed on by the
+  node that receives it.
 
 `pkg/controlplane/internaldelivery.ClusterAwareSender` wraps the node-local
 `ControlPlaneProvider` (the grpc/memory `SendCommand`/`FanOutCommand`
@@ -1823,11 +1833,13 @@ steward:
 
 1. The controller pushes a new steward binary to the endpoint via the `push_steward_binary` data-plane command. The steward downloads, verifies, and stages the binary under `{Root}/versions/{version}/{binaryName}`, then invokes the launcher's `swap` sub-command. On success, the staged version and path are recorded internally (`lastStagedVersion` / `lastStagedBinaryPath`).
 2. On every cfg-convergence cycle (`TriggerConvergence`), the steward reads `desired_version` from its last received cfg. If it differs from the running version, the steward re-invokes the launcher swap against the already-staged binary without downloading again.
-3. **Self-fetch when nothing is staged (Issue #2833).** If the desired binary is not already staged, the steward pulls it from the controller itself — no push required. It requests `GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=...` over mTLS against the controller's HTTPS base (`CFGMS_CONTROLLER_HTTPS_URL`), then verifies, stages, and swaps through the same pipeline as the pushed path. This makes declaring a `desired_version` sufficient on its own to converge a steward.
+3. **Self-fetch when nothing is staged (Issue #2833).** If the desired binary is not already staged, the steward pulls it from the controller itself — no push required. It requests `GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=...` over mTLS against the controller's HTTPS base (`CFGMS_CONTROLLER_HTTPS_URL`), then verifies, stages, and swaps through the same pipeline as the pushed path. This makes declaring a `desired_version` sufficient on its own to converge a steward.
+   - **Route and authentication:** the route authenticates the steward by its own mTLS certificate (chain-valid, not revoked, a registered steward, not in a terminal status) and is the same route a pushed `download_url` names. Its budgets are 1 download in flight per steward and `steward_binary_download.max_concurrent` per controller node; over either the controller answers 429 with `Retry-After`. See [Fleet Upgrades](../deployment/fleet-upgrades.md).
+   - **Fallback to the anonymous route:** when the authenticated route answers 404 under every tenant, the steward runs the same tenant order once more against the anonymous `GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=...`. A controller of an older release has no authenticated route and answers 404 for it, so a newer steward still converges against it. Any other answer from the authenticated route (403, 429, 5xx, a network error) ends the attempt without a fallback.
    - **Tenant resolution:** the steward requests its own tenant namespace first, then falls back to `default` — so a fleet-wide binary published under `default` reaches every steward, while a tenant may override for just its own devices. The steward only ever requests tenants it is registered under.
    - **Independent publisher verification:** the steward verifies the Ed25519 publisher signature against the **build-time-baked** `CFGMSPublisherIdentity`, over the version-bound `contentHash|version|platform|arch` composite (Issue #2834). The version/platform/arch fed to the check come only from the steward's own requested `desired_version` and detected `runtime.GOOS`/`GOARCH`, and the content hash is recomputed locally — never taken from a controller-supplied header. The `X-CFGMS-Publisher` response header is a hint only and can never select a verification key. This means a compromised controller cannot make a steward run an unsigned, altered, or rolled-back binary.
    - **Host-pinned + https-only:** the constructed URL's host is pinned to the controller transport host and the scheme must be https, so no cross-host fetch is possible.
-   - **Degrade safe:** any failure (unset HTTPS base, network, sha/signature/version-binding mismatch, both tenants 404) leaves the steward on its current version to retry next cycle; it never swaps an unverified binary.
+   - **Degrade safe:** any failure (unset HTTPS base, network, sha/signature/version-binding mismatch, both tenants 404 on both routes) leaves the steward on its current version to retry next cycle; it never swaps an unverified binary.
 4. If `allow_downgrade` is `false` (the default) and `desired_version` is older than the running version, the swap is blocked. Set `allow_downgrade: true` to permit explicit rollbacks.
 
 **Downgrade guard:**
@@ -1850,15 +1862,21 @@ Rolling-batch jobs are the primary orchestration primitive. A batch job:
 
 1. Resolves a fleet selector to a list of steward IDs.
 2. Partitions the list into waves of `batch_size` stewards.
-3. Dispatches a `ConfigSyncBatch` command to each wave via the `RollingBatchExecutor`.
-4. Tracks per-step status in `BatchJobStore` (pending → running → completed/failed).
+3. Dispatches a `sync_config` command to each steward of a wave via the `RollingBatchExecutor`, one wave after the other.
+4. Tracks per-step status in `BatchJobStore` (pending → running → completed/failed; a completed step that is rolled back ends `rolled_back`).
+
+A job is `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` or `cancelled`. The last four are final. A job is `paused` either because an operator paused it (`PauseReason` `operator`) or because a wave failed in a job with no `previous_config_ref` (`step_failed`).
 
 **REST API:**
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
+| `GET`  | `/api/v1/jobs` | `jobs:write` | List the caller's jobs |
 | `POST` | `/api/v1/jobs` | `jobs:write` | Submit a rolling-batch job; returns 202 Accepted with job ID |
 | `GET`  | `/api/v1/jobs/{id}` | `jobs:write` | Poll job status and step table |
+| `POST` | `/api/v1/jobs/{id}/pause` | `jobs:write` | Stop the job from starting further waves |
+| `POST` | `/api/v1/jobs/{id}/resume` | `jobs:write` | Continue an operator-paused job |
+| `POST` | `/api/v1/jobs/{id}/cancel` | `jobs:write` | End a pending, running or paused job |
 
 **CLI:**
 
@@ -1868,6 +1886,29 @@ cfg job status <job-id>
 ```
 
 The executor runs asynchronously — the HTTP response returns immediately with the job ID. Callers poll `GET /api/v1/jobs/{id}` for progress.
+
+**Pause, resume and cancel:** pause stops a pending or running job from starting further waves, resume continues a job an operator paused, and cancel ends a pending, running or paused job. A job in a state that does not allow the action answers `409 JOB_STATE_CONFLICT`: a job paused with `step_failed` can only be cancelled, a job with a wave still running cannot be resumed, and a final job accepts no action.
+
+Pause and cancel stop new sends only. A command a steward has already received runs to its end, and a wave in flight settles and its result is kept. After a cancel no forward and no rollback command is sent, and a cancelled job cannot be resumed. A resume sends only to the targets no wave has started for and completes the job when none is left. Because a resume makes the controller send, it re-checks, as a submit does, that the caller may write to the tenant of every steward the job targets, and refuses when a target is no longer in the fleet. The routes need `jobs:write`, with no assurance or presence requirement, so a cancel is as reachable as a submit. Each action is recorded on the job with the acting principal and the time, and each successful one writes one audit event.
+
+The executor reads the job's control state from the store before every wave, so an action accepted by any node that shares the store reaches the node that runs the job. A resume starts a new run on the node that accepted it.
+
+**Rollback:** a job submitted with `previous_config_ref` has a baseline to return to. When a wave fails in such a job, the controller sends compensating `sync_config` commands, with the baseline as the `config_ref` param, to the stewards of every step that had completed. The failed wave itself is not rolled back.
+
+The controller gives each completed step one rollback job ID and saves it on the step before it sends that step's compensating commands. Each of those commands carries the ID as the `rollback_job_id` param. If the save fails, the controller logs the error and still sends the commands. A step whose stewards all acknowledge ends `rolled_back`; a step with a steward that did not acknowledge stays `completed` and the job ends `failed`. The step keeps its rollback job ID in both cases.
+
+`GET /api/v1/jobs/{id}` returns the ID as the step's `RollbackJobID` (empty for a step that was not rolled back). `cfg job status` shows it in a `ROLLBACK JOB` column, and the web batch job panel shows it on the wave.
+
+**Storage:** a batch job, its targets and its steps are stored by the configured storage provider, through the provider's `BatchJobStoreCreator`:
+
+| Deployment | Store | Visibility |
+|------------|-------|------------|
+| Controller cluster | Shared database provider (`cfgms_batch_jobs`, `cfgms_batch_job_steps`, tenant row-level security) | Every node reads the same jobs: `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` answer the same on any node, whichever node accepted the job |
+| Single node | SQLite provider (`batch_jobs`, `batch_steps` in the controller's SQLite file) | That node |
+
+Jobs survive a controller restart. The controller keeps no batch job in memory only: when the storage provider supplies no batch job store, every job route (`POST /api/v1/jobs`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{id}` and the pause, resume and cancel routes) answers `503 SERVICE_UNAVAILABLE`.
+
+When the controller has no command publisher (no transport configuration or no certificate manager), the batch job store is still wired but no executor is built. `POST /api/v1/jobs` and `POST /api/v1/jobs/{id}/resume` answer `503 SERVICE_UNAVAILABLE` without storing a job or changing one. `GET /api/v1/jobs`, `GET /api/v1/jobs/{id}`, pause and cancel need only the store and work as usual.
 
 ### Orchestration Model
 
@@ -2187,7 +2228,7 @@ Three authentication mechanisms, used for different purposes.
 - Generated on `--init` and written to a platform-default path; the issued certificate is bound to an administrator account in the same operation (see [mTLS Admin Certificate Principal Resolution](#mtls-admin-certificate-principal-resolution)):
   - Linux/macOS: `/etc/cfgms/admin.bundle.yaml`
   - Windows: `%ProgramData%\cfgms\admin.bundle.yaml`
-- The `cfg` CLI auto-discovers via: `--bundle <path>` flag → `CFGMS_ADMIN_BUNDLE` env → `~/.config/cfgms/admin.bundle.yaml` → system path
+- The `cfg` CLI bundle lookup takes the bundle named by `--bundle <path>` flag, else by the `CFGMS_ADMIN_BUNDLE` env, as its only candidate and fails when that file is missing. With no bundle named it auto-discovers via: `~/.config/cfgms/admin.bundle.yaml` → system path
 - `cfgms-controller bootstrap-admin` manages bundles. It runs on the controller host, reads the controller config and the CA directly, and opens the same secret store the controller service uses (`CFGMS_SECRETS_KEY_FILE`, and `CFGMS_SECRETS_REPO_PATH` where set, must be in its environment):
   - Issue named bundles per operator (`bootstrap-admin --name <op> --output <path>`); `<op>` is also the administrator account username (3–64 characters)
   - Regenerate the system bundle (`bootstrap-admin --regenerate`); the new certificate is bound to the existing `cfgms-admin` account, and the old certificate stays valid until it is revoked
@@ -2277,7 +2318,7 @@ For the operator-facing CLI workflow (first connect, reconnect, session status, 
 
 Content (a library script or a workflow version) needs a per-action human tap to run unless it is pre-approved. An **automation grant** is the one machine principal that may run pre-approved content with no human present. Every route a grant can reach is listed in the [REST API guide](../api/rest-api.md#automation-grants-and-approvals).
 
-**Wiring status.** The grant store, the script-step approver that restricted workflow runs use and the tenant notify channel resolver are implemented in `features/controller/api` and `features/workflow` but are not installed by the controller composition root (`features/controller/server/server.go`). Until they are, grant routes answer `503`, a request that carries a grant credential is refused with `401`, and a script step or notify step of a grant-started workflow refuses to run. The approval store, library modes, approvals and workflow publication are installed.
+**Wiring status.** The controller composition root (`features/controller/server/server.go`) installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver that restricted workflow runs use. The tenant notify channel resolver is not installed, so a notify step of a grant-started workflow refuses to run.
 
 #### Principal type
 
@@ -2345,7 +2386,7 @@ Automated workflow runs refuse sub-workflow steps in v1, together with `composit
 
 A restricted run is bounded: 500 steps (nested steps, loop-body steps and retries counted), 250 loop iterations in total, 10 parallel branches at once and 15 minutes of wall time. The run guard (run open, grant neither revoked nor expired) is checked before every step, so a revocation or an end reaches a running workflow at its next step. A step already dispatched to a steward is not recalled.
 
-The script step of a restricted run is the library-script step only: it needs `script_id` and an explicit `script_version`, takes literal parameters for parameters the script declares, and refuses an inline script, a path, a command, secret bindings and an ephemeral API key. Each script step is judged again by the script evaluator under its own owner tenant's mode and records; approving a workflow does not approve the scripts its steps name.
+The script step of a restricted run is the library-script step only: it needs `script_id` and an explicit `script_version`, takes literal parameters for parameters the script declares, and refuses an inline script, a path, a command and secret bindings. Like every script step, it is refused when its `config` sets `generate_api_key` or `api_key_ttl`: a script run is never given an API key. Each script step is judged again by the script evaluator under its own owner tenant's mode and records; approving a workflow does not approve the scripts its steps name.
 
 #### Workflow publication
 

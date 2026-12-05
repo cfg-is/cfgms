@@ -200,7 +200,7 @@ func (s *Server) pushStewardBinaryParams(version, platform, arch, blobTenantID s
 	if baseURL == "" {
 		baseURL = "https://localhost:9080"
 	}
-	downloadURL := fmt.Sprintf("%s/api/v1/public/steward-binaries/%s/%s/%s?tenant=%s",
+	downloadURL := fmt.Sprintf("%s/api/v1/public/steward-binaries-authenticated/%s/%s/%s?tenant=%s",
 		baseURL, version, platform, arch, url.QueryEscape(blobTenantID))
 	return map[string]interface{}{
 		"version":      version,

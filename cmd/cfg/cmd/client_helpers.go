@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/cert/bundle"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/security"
 )
 
@@ -103,11 +105,37 @@ func newClientFromBundle(bundleFilePath, apiURL string, tlsInsecure bool, server
 	return client, err
 }
 
-// resolveBundleClient walks the admin bundle lookup chain and returns an mTLS-capable
-// APIClient if a bundle file is found. Returns (nil, nil) when bundle discovery is skipped
-// (--no-bundle flag, CFGMS_ADMIN_BUNDLE="" explicitly set) or no bundle file exists.
+// refuseBundleOptOutConflict refuses --bundle given together with a bundle opt-out
+// (--no-bundle, or CFGMS_ADMIN_BUNDLE set to an empty value). The operator named a
+// bundle and asked for no bundle at once, so neither input is followed: the error names
+// both. It is the first step of every bundle lookup (resolveBundleClient,
+// resolveRenewalBundlePath), before any bundle file is looked at. The messages leave
+// the path out.
+func refuseBundleOptOutConflict() error {
+	if bundlePath == "" {
+		return nil
+	}
+	if noBundle {
+		return errors.New("--bundle cannot be combined with --no-bundle: provide exactly one")
+	}
+	if bundleEnvVal, bundleEnvSet := os.LookupEnv("CFGMS_ADMIN_BUNDLE"); bundleEnvSet && bundleEnvVal == "" {
+		return errors.New("--bundle cannot be combined with an empty CFGMS_ADMIN_BUNDLE, which opts out of bundles: unset CFGMS_ADMIN_BUNDLE or drop --bundle")
+	}
+	return nil
+}
+
+// resolveBundleClient returns an mTLS-capable APIClient for the admin bundle chosen by
+// findBundlePath. --bundle together with an opt-out (--no-bundle, or CFGMS_ADMIN_BUNDLE=""
+// explicitly set) is refused with an error that names both inputs, before any file is
+// looked at (refuseBundleOptOutConflict). Returns (nil, nil) when bundle discovery is
+// skipped by an opt-out given without --bundle, or no bundle is named and none exists at
+// the default paths; a named bundle that is missing is an error.
 // tlsInsecure and serverName are threaded through to newClientFromBundle.
 func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*APIClient, error) {
+	if err := refuseBundleOptOutConflict(); err != nil {
+		return nil, err
+	}
+
 	// --no-bundle flag explicitly opts out of bundle discovery
 	if noBundle {
 		return nil, nil
@@ -135,13 +163,19 @@ func resolveBundleClient(apiURL string, tlsInsecure bool, serverName string) (*A
 // then falls through to resolveBundleClient.
 //
 // When an authenticator is selected (--authenticator or CFGMS_AUTHENTICATOR) it is
-// the only credential: the passkey login ceremony runs first and the resulting web
-// session (held in memory, never stored) is used for the command. The session is
-// ended on the controller when the command finishes (see closeWebSessions).
-// Combining it with --bundle or --no-bundle is refused.
+// the only credential: its web session stored in the OS keychain is reused, and the
+// passkey login ceremony runs when there is none or it has lapsed (see
+// resolveAuthenticatorClient). Combining it with --bundle or --no-bundle is refused.
+// A web record under the person's key is never used here.
+//
+// --bundle together with --no-bundle or an empty CFGMS_ADMIN_BUNDLE is refused by
+// resolveBundleClient with an error that names both inputs: --bundle bypasses the
+// session below, so the stored session is not read and no request is sent.
 //
 // Falls through to bundle auth unconditionally when:
-//   - bundlePath is set (--bundle flag)
+//   - a bundle is named: bundlePath is set (--bundle flag) or CFGMS_ADMIN_BUNDLE is
+//     non-empty; a named bundle that is missing is then an error, not a reason to
+//     use the session
 //   - noBundle is set (--no-bundle flag)
 //   - apiURL is non-empty (explicit --url flag or CFGMS_API_URL env var)
 //   - no session token is stored
@@ -162,15 +196,28 @@ func resolveSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	}
 
 	// Explicit one-shot overrides bypass the session entirely.
-	if bundlePath != "" || noBundle || apiURL != "" {
+	namedBundle, _ := namedBundlePath(os.Getenv("CFGMS_ADMIN_BUNDLE"))
+	if namedBundle != "" || noBundle || apiURL != "" {
 		return resolveBundleClient(apiURL, tlsInsecure, serverName)
 	}
 
 	rec, err := loadSessionToken()
-	if err != nil || rec == nil || time.Now().After(rec.AbsoluteExpiry) {
+	if err != nil || !personSessionUsable(rec) {
 		return resolveBundleClient(apiURL, tlsInsecure, serverName)
 	}
 	return newSessionTokenClient(rec, tlsInsecure, serverName)
+}
+
+// personSessionUsable reports whether rec (from loadSessionToken, which only returns a
+// person's bearer record) has not passed its absolute expiry.
+func personSessionUsable(rec *sessionRecord) bool {
+	return rec != nil && !time.Now().After(rec.AbsoluteExpiry)
+}
+
+// tlsInsecureRequested reports a TLS-skip request from a command's --tls-insecure flag
+// or CFGMS_TLS_INSECURE=true.
+func tlsInsecureRequested(flag bool) bool {
+	return flag || os.Getenv("CFGMS_TLS_INSECURE") == "true"
 }
 
 // newSessionTokenClient builds the bearer-session client for the stored session rec.
@@ -215,22 +262,27 @@ func newSessionTokenClient(rec *sessionRecord, tlsInsecure bool, serverName stri
 	return client, err
 }
 
-// resolveAuthenticatorClient logs in with the named authenticator and queues the
-// logout that ends its session when the command finishes (see closeWebSessions).
+// resolveAuthenticatorClient returns the client of the named authenticator's web
+// session. The credential refusals and the registered record come first, before any
+// network call or keychain read; then the stored session is reused when it is usable,
+// else a login runs and its session is stored. When it cannot be stored the session is
+// kept for this command only and ended when the command finishes (see
+// sessionNotStored).
 func resolveAuthenticatorClient(name, apiURL string, tlsInsecure bool, serverName string) (*APIClient, error) {
-	client, closeFn, err := loginWithAuthenticator(context.Background(), name, apiURL, tlsInsecure, serverName)
+	ctx := context.Background()
+	// Callers pass their own flag value (some a constant false): the environment's
+	// TLS-skip request is refused here too.
+	session, err := openAuthenticatorSession(ctx, name, apiURL, tlsInsecureRequested(tlsInsecure), serverName)
 	if err != nil {
 		return nil, err
 	}
-	registerWebSessionCloser(closeFn)
-
+	client, err := session.open(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// The session answers presence challenges itself with the same authenticator, so
 	// a guarded request never needs a browser or a human.
-	rec, err := loadRegisteredAuthenticator(context.Background(), name)
-	if err != nil {
-		return nil, err
-	}
-	auth, err := rec.authenticator()
+	auth, err := session.authenticator()
 	if err != nil {
 		return nil, err
 	}
@@ -263,34 +315,61 @@ func requireSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	return client, nil
 }
 
-// findBundlePath walks the bundle lookup chain and returns the first path that exists.
-// Returns ("", nil) when no bundle file is found at any candidate path.
-// Returns ("", err) when a non-NotExist error occurs (e.g., permission denied).
+// findBundlePath returns the admin bundle file to use. A bundle the operator named
+// (--bundle, then CFGMS_ADMIN_BUNDLE) is the only candidate: when it is missing the
+// lookup fails and never continues to another bundle. The default paths are used only
+// when no bundle is named; ("", nil) means none exists there.
 func findBundlePath(bundleEnvVal string) (string, error) {
+	if named, source := namedBundlePath(bundleEnvVal); named != "" {
+		return statNamedBundle(named, source)
+	}
+	return findDefaultBundlePath()
+}
+
+// namedBundlePath returns the bundle the operator named and where it was named.
+// An empty CFGMS_ADMIN_BUNDLE is an opt-out handled by the callers.
+func namedBundlePath(bundleEnvVal string) (path, source string) {
+	if bundlePath != "" {
+		return bundlePath, "--bundle"
+	}
+	if bundleEnvVal != "" {
+		return bundleEnvVal, "CFGMS_ADMIN_BUNDLE"
+	}
+	return "", ""
+}
+
+// statNamedBundle confirms the named bundle exists. The path comes from the operator's
+// flag or environment and may hold control characters, so it is sanitized in the error,
+// including the OS error text, which repeats the path.
+func statNamedBundle(path, source string) (string, error) {
+	// #nosec G703 -- the path is the operator's explicit CLI/env choice for this local
+	// administrative CLI; it does not serve remote input.
+	_, statErr := os.Stat(path)
+	if statErr == nil {
+		return path, nil
+	}
+	if os.IsNotExist(statErr) {
+		return "", fmt.Errorf("admin bundle named by %s not found: %s", source, logging.SanitizeLogValue(path))
+	}
+	return "", fmt.Errorf("cannot access admin bundle named by %s: %s", source, logging.SanitizeLogValue(statErr.Error()))
+}
+
+// findDefaultBundlePath returns the first existing bundle among the user config path and
+// the system path, or ("", nil) when neither exists.
+func findDefaultBundlePath() (string, error) {
 	var candidates []string
 
-	// 1. --bundle flag (highest priority)
-	if bundlePath != "" {
-		candidates = append(candidates, bundlePath)
-	}
-
-	// 2. CFGMS_ADMIN_BUNDLE env var (non-empty; empty was handled by caller)
-	if bundleEnvVal != "" {
-		candidates = append(candidates, bundleEnvVal)
-	}
-
-	// 3. User config dir: ~/.config/cfgms/admin.bundle.yaml (or OS equivalent)
+	// User config dir: ~/.config/cfgms/admin.bundle.yaml (or OS equivalent)
 	if configDir, err := userConfigDirFn(); err == nil {
 		candidates = append(candidates, filepath.Join(configDir, "cfgms", "admin.bundle.yaml"))
 	}
 
-	// 4. System path: /etc/cfgms/admin.bundle.yaml (Linux/macOS) or %ProgramData%\cfgms\... (Windows)
-	systemPath := systemBundlePathFn()
-	candidates = append(candidates, systemPath)
+	// System path: /etc/cfgms/admin.bundle.yaml (Linux/macOS) or %ProgramData%\cfgms\... (Windows)
+	candidates = append(candidates, systemBundlePathFn())
 
 	for i, p := range candidates {
-		// #nosec G703 -- candidates are explicit operator CLI/env choices or
-		// platform-owned configuration paths used by this local administrative CLI.
+		// #nosec G703 -- candidates are the invoking user's config dir and the system
+		// config path of this local administrative CLI.
 		if _, statErr := os.Stat(p); statErr == nil {
 			// The system path sits in a location other local users may be able
 			// to write; refuse a bundle that is not owned and guarded by admins

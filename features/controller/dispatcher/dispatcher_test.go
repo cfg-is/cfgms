@@ -24,6 +24,7 @@ import (
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 
 	_ "modernc.org/sqlite"
@@ -304,9 +305,7 @@ func (r *testScriptRepo) addScript(id, content string) {
 func newTestQueue(t *testing.T, repo script.ScriptRepository) *script.ExecutionQueue {
 	t.Helper()
 	monitor := script.NewExecutionMonitor()
-	keyManager := script.NewEphemeralKeyManager()
-	t.Cleanup(keyManager.Stop)
-	q := script.NewExecutionQueue(monitor, keyManager, time.Hour, "https://localhost:8080", nil, repo, time.Hour)
+	q := script.NewExecutionQueue(monitor, time.Hour, nil, repo, time.Hour)
 	t.Cleanup(q.Stop)
 	return q
 }
@@ -959,6 +958,68 @@ func TestDispatcher_IdempotentScript_RequeuesOnFirstFailure(t *testing.T) {
 		"re-queued execution must carry the original run ID")
 	assert.Equal(t, "job-idem-1", retryExecs[0].Metadata["job_id"],
 		"re-queued execution must carry the original job ID")
+}
+
+func pinnedLibraryScript(version *script.Version, content string) *script.VersionedScript {
+	return &script.VersionedScript{
+		Metadata: &script.ScriptMetadata{
+			ID: "pinned-idem", Name: "pinned-idem", Version: version,
+			Shell: script.ShellBash, Platform: []string{"linux"},
+		},
+		Content:   content,
+		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+	}
+}
+
+// TestDispatcher_IdempotentPinnedScript_RetryKeepsPin verifies that the retry of
+// a pinned idempotent execution is accepted by the queue and still delivers the
+// pinned version after a higher version is published.
+func TestDispatcher_IdempotentPinnedScript_RetryKeepsPin(t *testing.T) {
+	sm := pkgtesting.SetupTestStorage(t)
+	library, err := script.NewTenantScriptRepository(sm.GetConfigStore())
+	require.NoError(t, err)
+	tenantLib, err := library.ForTenant("msp")
+	require.NoError(t, err)
+	v1 := pinnedLibraryScript(&script.Version{Major: 1}, "echo v1\n")
+	require.NoError(t, tenantLib.Create(v1))
+	stored, err := tenantLib.Get("pinned-idem", "1.0.0")
+	require.NoError(t, err)
+
+	cp := &testControlPlane{}
+	q := newTestQueue(t, library)
+	d := newTestDispatcher(t, q, cp)
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(d.Stop)
+
+	qe := idempotentTrackedExec("exec-pin-1", "pinned-idem", "run-pin-1", "job-pin-1")
+	qe.Metadata["tenant_id"] = "msp"
+	qe.WithPin("msp", "1.0.0", script.ScriptApprovalHash("msp", stored))
+	require.NoError(t, q.QueueExecution("device-1", qe))
+	original := q.PeekForDevice("device-1")
+	require.Len(t, original, 1)
+
+	d.OnHeartbeat("device-1")
+	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", "exec-pin-1", 1))
+
+	var retry []*script.QueuedExecution
+	require.Eventually(t, func() bool {
+		retry = q.PeekForDevice("device-1")
+		return len(retry) == 1 && retry[0].ExecutionID != "exec-pin-1"
+	}, 2*time.Second, 10*time.Millisecond, "pinned idempotent failure must re-queue a retry")
+	assert.Equal(t, 1, retry[0].Metadata["retry_count"])
+	for _, k := range []string{script.MetaPinOwnerTenant, script.MetaPinVersion, script.MetaPinApprovalHash} {
+		assert.NotEmpty(t, original[0].Metadata[k], k)
+		assert.Equal(t, original[0].Metadata[k], retry[0].Metadata[k], k)
+	}
+
+	v2 := pinnedLibraryScript(&script.Version{Major: 2}, "echo v2\n")
+	require.NoError(t, tenantLib.Update(v2))
+
+	prep, err := q.PrepareExecutionForDevice(context.Background(), "device-1", "msp", retry[0])
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0", prep.ScriptVersion)
+	assert.Equal(t, "echo v1\n", prep.ScriptContent)
 }
 
 // TestDispatcher_IdempotentScript_SecondFailureSetsJobFailed verifies that when
@@ -1784,7 +1845,6 @@ func (a *recordingActionAudit) recorded() []ExpiredActionJob {
 type actionHarness struct {
 	cp      *testControlPlane
 	q       *script.ExecutionQueue
-	keys    *script.EphemeralKeyManager
 	store   *run.RunStoreSQL
 	manager *run.Manager
 	d       *Dispatcher
@@ -1802,9 +1862,7 @@ func newActionHarness(t *testing.T, opts ...func(*Config)) *actionHarness {
 	store := run.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(context.Background()))
 
-	keys := script.NewEphemeralKeyManager()
-	t.Cleanup(keys.Stop)
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), keys, time.Hour, "https://localhost:8080", nil, nil, time.Hour)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, nil, nil, time.Hour)
 	t.Cleanup(q.Stop)
 
 	cp := &testControlPlane{}
@@ -1829,7 +1887,7 @@ func newActionHarness(t *testing.T, opts ...func(*Config)) *actionHarness {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	return &actionHarness{cp: cp, q: q, keys: keys, store: store, manager: manager, d: d, audit: audit}
+	return &actionHarness{cp: cp, q: q, store: store, manager: manager, d: d, audit: audit}
 }
 
 var (
@@ -1903,7 +1961,7 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 			const device = "steward-act-1"
 			runID, job := h.enqueueAction(t, device, "service.restart", proof)
 
-			// Prepare would generate an ephemeral key for this entry; it must not run.
+			// An action entry is never prepared as a script; the stored entry is the action.
 			var stored *script.QueuedExecution
 			for _, qe := range h.q.PeekForDevice(device) {
 				stored = qe
@@ -1951,7 +2009,6 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 				assert.NotContains(t, p, "webauthn_signature")
 			}
 
-			assert.Zero(t, h.keys.GetKeyCount(), "no script was prepared, so no ephemeral key exists")
 			got := h.onlyJob(t, runID)
 			assert.Equal(t, run.JobStatusDispatched, got.Status)
 			require.NotNil(t, got.DispatchedAt)
@@ -1961,22 +2018,28 @@ func TestDispatcher_StewardAction_SendsSignedStewardActionWithEnvelopeIntact(t *
 }
 
 func TestDispatcher_StewardAction_PrepareExecutionIsNeverCalled(t *testing.T) {
-	// A script dispatch with GenerateAPIKey creates an ephemeral key in
-	// PrepareExecutionForDevice; the same flag on an action entry must not.
+	// The action entry carries a pin, and the harness queue has no script library:
+	// PrepareExecutionForDevice on this entry fails with ErrPinMismatch (checked
+	// first, on the same real queue). The action is still sent, so the dispatcher
+	// never prepared it.
 	h := newActionHarness(t)
 	const device = "steward-noprepare"
-	require.NoError(t, h.q.QueueExecution(device, &script.QueuedExecution{
+	entry := (&script.QueuedExecution{
 		ExecutionID: "exec-noprepare", Kind: script.QueueKindStewardAction,
-		Action:         &script.StewardActionSpec{Verb: "service.start", TargetKind: "service", TargetName: "x"},
-		GenerateAPIKey: true,
+		Action: &script.StewardActionSpec{Verb: "service.start", TargetKind: "service", TargetName: "x"},
 		Metadata: map[string]interface{}{
 			"signature_algorithm": "a", "signature_value": "v", "signature_public_key": "k",
 		},
-	}))
+	}).WithPin("tenant-a", "1.0.0", "unresolvable-approval-hash")
+	require.NoError(t, h.q.QueueExecution(device, entry))
+	stored := h.q.PeekForDevice(device)
+	require.Len(t, stored, 1)
+	_, prepErr := h.q.PrepareExecutionForDevice(context.Background(), device, "tenant-a", stored[0])
+	require.ErrorIs(t, prepErr, script.ErrPinMismatch, "a prepare call on this entry fails")
+
 	h.d.dispatchForDevice(context.Background(), device)
-	require.Equal(t, 1, h.cp.sentCount())
+	require.Equal(t, 1, h.cp.sentCount(), "the action is sent: it was not prepared")
 	assert.Equal(t, controlplaneTypes.CommandStewardAction, h.cp.lastSent().Command.Type)
-	assert.Zero(t, h.keys.GetKeyCount())
 }
 
 func TestDispatcher_StewardAction_WithoutProofIsNeverSentAndJobFails(t *testing.T) {

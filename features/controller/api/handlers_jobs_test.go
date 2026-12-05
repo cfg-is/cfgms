@@ -90,6 +90,14 @@ func getJobWithTenant(server *Server, jobID, tenantID string) *httptest.Response
 	return getJobAs(server, p, jobID)
 }
 
+// setRealJobExecutor gives server a real RollingBatchExecutor over store, whose
+// publisher reports every command completed, so handleCreateJob accepts jobs.
+// The executor runs in the background after the 202: a test must not assert on
+// fields it mutates (status, steps, UpdatedAt) without waiting for them.
+func setRealJobExecutor(server *Server, store business.BatchJobStore) {
+	server.batchJobExecutor = batchjob.NewRollingBatchExecutor(store, &wholeFleetQuery{}, &recordingJobPublisher{}, nil, logging.NewNoopLogger())
+}
+
 // ── handleCreateJob: service-unavailable guard ────────────────────────────────
 
 func TestHandleCreateJob_NilStore_Returns503(t *testing.T) {
@@ -101,6 +109,27 @@ func TestHandleCreateJob_NilStore_Returns503(t *testing.T) {
 	var resp ErrorResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+}
+
+// TestHandleCreateJob_NoExecutor_Returns503AndStoresNothing: a server with a
+// batch job store but no executor (the controller has no command publisher)
+// refuses a valid job with 503 SERVICE_UNAVAILABLE and stores nothing.
+func TestHandleCreateJob_NoExecutor_Returns503AndStoresNothing(t *testing.T) {
+	server := setupTestServer(t)
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	// batchJobExecutor is nil by default.
+
+	rec := postCreateJobAs(server, adminPrincipal(), `{"selector":"all","batch_size":3}`)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "body: %s", rec.Body.String())
+
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+
+	jobs, err := store.ListBatchJobs(context.Background(), "", 100, 0)
+	require.NoError(t, err)
+	assert.Empty(t, jobs, "no job may be stored without an executor")
 }
 
 // ── handleCreateJob: auth guard ───────────────────────────────────────────────
@@ -180,7 +209,7 @@ func TestHandleCreateJob_AllSelector_Returns202AndPersists(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
-	// No executor wired — goroutine skipped; job creation is still testable.
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all","batch_size":3}`)
 	require.Equal(t, http.StatusAccepted, rec.Code, "expected 202 Accepted")
@@ -194,13 +223,15 @@ func TestHandleCreateJob_AllSelector_Returns202AndPersists(t *testing.T) {
 	jobID, ok := dataMap["job_id"].(string)
 	require.True(t, ok, "response must contain a non-empty job_id")
 	assert.NotEmpty(t, jobID)
+	// The response is built from the job as persisted, before the executor starts.
+	assert.Equal(t, string(business.BatchJobStatusPending), dataMap["status"])
 
-	// Verify the persisted record.
+	// Verify the persisted record. Its status is not asserted: the executor
+	// moves it on in the background.
 	job, err := store.GetBatchJob(context.Background(), jobID)
 	require.NoError(t, err, "GetBatchJob must find the persisted record")
 	assert.Equal(t, 3, job.Config.BatchSize, "Config.BatchSize must equal the requested batch_size")
 	assert.Equal(t, "all", job.Selector)
-	assert.Equal(t, string(business.BatchJobStatusPending), string(job.Status))
 }
 
 // TestHandleCreateJob_PreviousConfigRef_Passthrough verifies that previous_config_ref
@@ -209,6 +240,7 @@ func TestHandleCreateJob_PreviousConfigRef_Passthrough(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all","batch_size":1,"previous_config_ref":"v1"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -232,6 +264,7 @@ func TestHandleCreateJob_DefaultBatchSize(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJob(server, `{"selector":"all"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -252,6 +285,7 @@ func TestHandleCreateJob_TenantScoped(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	rec := postCreateJobWithTenant(server, `{"selector":"all","batch_size":5}`, "tenant-x")
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -294,6 +328,7 @@ func TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	// Real tenant tree: msp-a > {client-1, client-2}.
 	seedTenantTree(t, server)
@@ -323,6 +358,7 @@ func TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 
 // recordingJobPublisher is a real batchjob.CommandPublisher that records the
 // stewards it is asked to dispatch to and reports each command as completed.
+// It stands in for the command publisher because a handler test has no transport.
 type recordingJobPublisher struct {
 	mu   sync.Mutex
 	sent []string
@@ -747,6 +783,10 @@ func (e *errBatchJobExecutor) Execute(_ context.Context, _ *business.BatchJob) e
 	return e.err
 }
 
+func (e *errBatchJobExecutor) Resume(context.Context, string, string) (*business.BatchJob, func(context.Context) error, error) {
+	return nil, nil, errors.New("errBatchJobExecutor does not resume")
+}
+
 // TestHandleCreateJob_ExecutorError_LogValueSanitized is the required AC test for
 // the CodeQL go/log-injection fix at handlers_jobs.go:146.
 //
@@ -893,6 +933,7 @@ func TestHandleListJobs_CrossTenantIsolation(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	// Create a job under tenant-a.
 	recA := postCreateJobAs(server, tenantPrincipal("tenant-a"), `{"selector":"all","batch_size":1}`)
@@ -960,6 +1001,7 @@ func TestHandleListJobs_PaginationOffsetLimit(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 	p := tenantPrincipal("tenant-pg")
 
 	// Create 3 jobs.
@@ -1017,6 +1059,7 @@ func TestHandleCreateJob_RecordsInitiatedBy(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 
 	principal := tenantPrincipal("")
 	principal.Assurance = session.AssuranceBasic
@@ -1035,7 +1078,8 @@ func TestHandleCreateJob_RecordsInitiatedBy(t *testing.T) {
 
 func TestHandleCreateJob_AuditsCreationOnlyWhenAccepted(t *testing.T) {
 	server := setupTestServer(t)
-	server.batchJobStore = newTestBatchJobStoreForAPI()
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
 	auditMgr, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "controller")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
@@ -1054,6 +1098,12 @@ func TestHandleCreateJob_AuditsCreationOnlyWhenAccepted(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rejected.Code)
 	assert.Empty(t, query(), "a rejected request must record no event")
 
+	// No executor yet: a valid request is refused, not accepted, so it records no event.
+	refused := postCreateJobAs(server, principal, `{"selector":"all"}`)
+	require.Equal(t, http.StatusServiceUnavailable, refused.Code)
+	assert.Empty(t, query(), "a request refused for want of an executor must record no event")
+
+	setRealJobExecutor(server, store)
 	rec := postCreateJobAs(server, principal, `{"selector":"all"}`)
 	require.Equal(t, http.StatusAccepted, rec.Code)
 	var apiResp APIResponse
@@ -1086,6 +1136,7 @@ func TestHandleCreateJob_NoActor_Returns401(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
 	server.batchJobStore = store
+	setRealJobExecutor(server, store)
 	scope := tenantPrincipal("tenant-a")
 
 	create := func(actor *Principal) *httptest.ResponseRecorder {
@@ -1115,4 +1166,732 @@ func TestHandleCreateJob_NoActor_Returns401(t *testing.T) {
 	events := auditEntriesByAction(t, server, "batch_job.created")
 	require.Len(t, events, 1)
 	assert.Equal(t, scope.ID, events[0].UserID)
+}
+
+// ── pause, resume and cancel ──────────────────────────────────────────────────
+
+var jobControlActions = []jobControlAction{jobActionPause, jobActionResume, jobActionCancel}
+
+// jobControlEnv is a server with a durable-provider-backed job store, a real
+// executor over a recording publisher and an audit manager.
+type jobControlEnv struct {
+	server *Server
+	store  business.BatchJobStore
+	pub    *recordingJobPublisher
+	// ids are three stewards registered in the server's fleet under tenant-a; every seeded job targets them.
+	ids []string
+}
+
+func newJobControlEnv(t *testing.T) *jobControlEnv {
+	t.Helper()
+	return newJobControlEnvWithLogger(t, nil)
+}
+
+// newJobControlEnvWithLogger builds the env with logger as the server's logger when non-nil.
+func newJobControlEnvWithLogger(t *testing.T, logger logging.Logger) *jobControlEnv {
+	t.Helper()
+	server := setupTestServer(t)
+	if logger != nil {
+		server = setupTestServerWithLogger(t, logger)
+	}
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	ids := make([]string, 3)
+	for i, name := range []string{"job-ctl-a", "job-ctl-b", "job-ctl-c"} {
+		ids[i] = registerActiveSteward(t, server.controllerService, name, "tenant-a")
+	}
+	pub := &recordingJobPublisher{}
+	server.batchJobExecutor = batchjob.NewRollingBatchExecutor(store,
+		&wholeFleetQuery{ids: ids}, pub, nil, logging.NewNoopLogger())
+	if server.auditManager == nil {
+		auditMgr, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "controller")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
+		server.auditManager = auditMgr
+	}
+	return &jobControlEnv{server: server, store: store, pub: pub, ids: ids}
+}
+
+// seed writes a job with the given state through the store. Its targets are env.ids.
+func (e *jobControlEnv) seed(t *testing.T, id, tenantID string, status business.BatchJobStatus, mutate func(*business.BatchJob)) {
+	t.Helper()
+	now := time.Now().UTC()
+	job := &business.BatchJob{
+		ID: id, TenantID: tenantID, Selector: "all",
+		Config:  business.BatchJobConfig{BatchSize: 1},
+		Targets: e.ids,
+		Status:  status, CreatedAt: now, UpdatedAt: now, InitiatedBy: "seed",
+	}
+	if status == business.BatchJobStatusPaused {
+		job.PauseReason = business.BatchJobPauseReasonOperator
+	}
+	if mutate != nil {
+		mutate(job)
+	}
+	require.NoError(t, e.store.CreateBatchJob(context.Background(), job))
+}
+
+func (e *jobControlEnv) stored(t *testing.T, id string) *business.BatchJob {
+	t.Helper()
+	job, err := e.store.GetBatchJob(context.Background(), id)
+	require.NoError(t, err)
+	return job
+}
+
+// act sends the action to the handler as principal.
+func (e *jobControlEnv) act(principal *Principal, action jobControlAction, jobID string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+jobID+"/"+action.name, nil)
+	req = mux.SetURLVars(req, map[string]string{"id": jobID})
+	req = withPrincipal(req, principal)
+	rec := httptest.NewRecorder()
+	e.server.jobControlHandler(action)(rec, req)
+	return rec
+}
+
+// actViaRouter sends the action through the real router with an API key.
+func (e *jobControlEnv) actViaRouter(key string, action jobControlAction, jobID string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+jobID+"/"+action.name, nil)
+	req.Header.Set("X-API-Key", key)
+	rec := httptest.NewRecorder()
+	e.server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *jobControlEnv) auditCount(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, a := range jobControlActions {
+		n += len(auditEntriesByAction(t, e.server, a.auditAction))
+	}
+	return n
+}
+
+// seedFor seeds a job in a state that allows the action: paused for a resume, running otherwise.
+func (e *jobControlEnv) seedFor(t *testing.T, action jobControlAction, id, tenantID string) {
+	t.Helper()
+	e.seed(t, id, tenantID, businessStartStatus(action), nil)
+}
+
+func errorFields(t *testing.T, rec *httptest.ResponseRecorder) (int, string, string) {
+	t.Helper()
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
+	return rec.Code, resp.Error.Code, resp.Error.Message
+}
+
+func jobData(t *testing.T, rec *httptest.ResponseRecorder) map[string]interface{} {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp APIResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	data, ok := resp.Data.(map[string]interface{})
+	require.True(t, ok, rec.Body.String())
+	return data
+}
+
+func TestJobControl_PermissionJobsWriteRequired(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			denied := NewEphemeralTestKey(t, env.server, []string{"steward:list"}, "tenant-a", 5*time.Minute)
+			allowed := NewEphemeralTestKey(t, env.server, []string{"jobs:write"}, "tenant-a", 5*time.Minute)
+			env.seedFor(t, action, "job-perm", "tenant-a")
+			before := env.stored(t, "job-perm")
+
+			rec := env.actViaRouter(denied, action, "job-perm")
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			_, deniedCode, _ := errorFields(t, rec)
+			assert.Equal(t, "INSUFFICIENT_PERMISSIONS", deniedCode)
+			assert.Equal(t, before, env.stored(t, "job-perm"), "job unchanged")
+			assert.Zero(t, env.auditCount(t))
+
+			rec = env.actViaRouter(allowed, action, "job-perm")
+			require.Equal(t, http.StatusOK, rec.Code, "the same request with jobs:write succeeds: %s", rec.Body.String())
+			assert.Equal(t, 1, env.auditCount(t))
+		})
+	}
+}
+
+func TestJobControl_OtherTenantAnswersAsUnknownID(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seedFor(t, action, "job-b", "tenant-b")
+			env.seedFor(t, action, "job-empty-tenant", "")
+			caller := tenantPrincipal("tenant-a")
+
+			status, code, msg := errorFields(t, env.act(caller, action, "no-such-job"))
+			require.Equal(t, http.StatusNotFound, status)
+			for _, id := range []string{"job-b", "job-empty-tenant"} {
+				before := env.stored(t, id)
+				s2, c2, m2 := errorFields(t, env.act(caller, action, id))
+				assert.Equal(t, status, s2, id)
+				assert.Equal(t, code, c2, id)
+				assert.Equal(t, msg, m2, id)
+				assert.Equal(t, before, env.stored(t, id), "job unchanged")
+			}
+			assert.Zero(t, env.auditCount(t))
+		})
+	}
+}
+
+func TestJobControl_GlobalAdminControlsTenantlessJob(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seedFor(t, action, "job-global", "")
+			rec := env.act(adminPrincipal(), action, "job-global")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			entries := auditEntriesByAction(t, env.server, action.auditAction)
+			require.Len(t, entries, 1)
+			assert.Equal(t, audit.SystemTenantID, entries[0].TenantID)
+		})
+	}
+}
+
+func TestJobControl_StateConflict(t *testing.T) {
+	terminal := []business.BatchJobStatus{
+		business.BatchJobStatusCompleted, business.BatchJobStatusFailed,
+		business.BatchJobStatusRolledBack, business.BatchJobStatusCancelled,
+	}
+	type conflict struct {
+		name   string
+		action jobControlAction
+		status business.BatchJobStatus
+		mutate func(*business.BatchJob)
+	}
+	var cases []conflict
+	pausedOp := func(j *business.BatchJob) { j.PauseReason = business.BatchJobPauseReasonOperator }
+	for _, st := range terminal {
+		cases = append(cases,
+			conflict{"pause on " + string(st), jobActionPause, st, nil},
+			conflict{"resume on " + string(st), jobActionResume, st, nil},
+			conflict{"cancel on " + string(st), jobActionCancel, st, nil})
+	}
+	cases = append(cases,
+		conflict{"pause on paused", jobActionPause, business.BatchJobStatusPaused, pausedOp},
+		conflict{"resume on running", jobActionResume, business.BatchJobStatusRunning, nil},
+		conflict{"resume on step_failed pause", jobActionResume, business.BatchJobStatusPaused, func(j *business.BatchJob) {
+			j.PauseReason = business.BatchJobPauseReasonStepFailed
+			j.Steps = []business.BatchStep{{Index: 0, StewardIDs: j.Targets[:1], Status: business.BatchStepStatusFailed, FailedIDs: j.Targets[:1]}}
+		}},
+		conflict{"resume on operator pause with a running step", jobActionResume, business.BatchJobStatusPaused, func(j *business.BatchJob) {
+			j.Steps = []business.BatchStep{{Index: 0, StewardIDs: j.Targets[:1], Status: business.BatchStepStatusRunning}}
+		}},
+	)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seed(t, "job-conflict", "tenant-a", tc.status, tc.mutate)
+			before := env.stored(t, "job-conflict")
+			rec := env.act(tenantPrincipal("tenant-a"), tc.action, "job-conflict")
+			status, code, msg := errorFields(t, rec)
+			assert.Equal(t, http.StatusConflict, status)
+			assert.Equal(t, "JOB_STATE_CONFLICT", code)
+			assert.Equal(t, tc.action.conflictMsg, msg)
+			assert.Contains(t, msg, tc.action.name)
+			assert.Equal(t, before, env.stored(t, "job-conflict"), "job unchanged")
+			assert.Zero(t, env.auditCount(t))
+		})
+	}
+}
+
+func TestJobControl_SuccessAuditsAndShowsOnGet(t *testing.T) {
+	want := map[string]struct {
+		status business.BatchJobStatus
+		reason string
+	}{
+		"pause":  {business.BatchJobStatusPaused, "operator"},
+		"resume": {business.BatchJobStatusRunning, ""},
+		"cancel": {business.BatchJobStatusCancelled, ""},
+	}
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seed(t, "job-ok", "tenant-a", businessStartStatus(action), func(j *business.BatchJob) {
+				// a completed step for every target: a resume has nothing left to send
+				j.Steps = []business.BatchStep{
+					{Index: 0, StewardIDs: j.Targets, Status: business.BatchStepStatusCompleted, FailedIDs: []string{}},
+				}
+			})
+			caller := tenantPrincipal("tenant-a")
+			from := time.Now().UTC().Add(-time.Second)
+			rec := env.act(caller, action, "job-ok")
+			until := time.Now().UTC().Add(time.Second)
+			data := jobData(t, rec)
+			assert.Equal(t, string(want[action.name].status), data["Status"])
+
+			entries := auditEntriesByAction(t, env.server, action.auditAction)
+			require.Len(t, entries, 1, "exactly one audit event")
+			assert.Equal(t, 1, env.auditCount(t))
+			e := entries[0]
+			assert.Equal(t, caller.ID, e.UserID)
+			assert.Equal(t, "batch_job", e.ResourceType)
+			assert.Equal(t, "job-ok", e.ResourceID)
+			assert.Equal(t, business.AuditEventConfiguration, e.EventType)
+			assert.Equal(t, business.AuditResultSuccess, e.Result)
+			assert.Equal(t, business.AuditSeverityHigh, e.Severity)
+			assert.Equal(t, "tenant-a", e.TenantID)
+			assert.Equal(t, "job-ok", e.Details["job_id"])
+			assert.Equal(t, caller.ID, e.Details["actor"])
+			assert.Equal(t, string(want[action.name].status), e.Details["status"])
+
+			if action.name == jobActionResume.name {
+				require.Eventually(t, func() bool {
+					return env.stored(t, "job-ok").Status == business.BatchJobStatusCompleted
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			got := jobData(t, getJobAs(env.server, caller, "job-ok"))
+			if action.name != jobActionResume.name {
+				assert.Equal(t, string(want[action.name].status), got["Status"])
+				assert.Equal(t, want[action.name].reason, got["PauseReason"])
+			}
+			actions, ok := got["ControlActions"].([]interface{})
+			require.True(t, ok, "wire key ControlActions: %v", got)
+			require.Len(t, actions, 1)
+			a := actions[0].(map[string]interface{})
+			assert.Equal(t, action.name, a["Action"])
+			assert.Equal(t, caller.ID, a["Actor"])
+			at, perr := time.Parse(time.RFC3339Nano, a["At"].(string))
+			require.NoError(t, perr)
+			assert.False(t, at.Before(from) || at.After(until), "At %v outside [%v, %v]", at, from, until)
+		})
+	}
+}
+
+func businessStartStatus(action jobControlAction) business.BatchJobStatus {
+	if action.name == jobActionResume.name {
+		return business.BatchJobStatusPaused
+	}
+	return business.BatchJobStatusRunning
+}
+
+func TestJobControl_NoActor_Returns401(t *testing.T) {
+	for _, action := range jobControlActions {
+		for _, tc := range noActorCases("tenant-a") {
+			t.Run(action.name+"/"+tc.name, func(t *testing.T) {
+				env := newJobControlEnv(t)
+				env.seedFor(t, action, "job-noactor", "tenant-a")
+				before := env.stored(t, "job-noactor")
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/job-noactor/"+action.name, nil)
+				req = mux.SetURLVars(req, map[string]string{"id": "job-noactor"})
+				rec := httptest.NewRecorder()
+				env.server.jobControlHandler(action)(rec, withActorInScopeOf(req, tenantPrincipal("tenant-a"), tc.principal))
+				assertAuthenticationRequired(t, rec)
+				assert.Equal(t, before, env.stored(t, "job-noactor"))
+				assert.Zero(t, env.auditCount(t))
+			})
+		}
+	}
+}
+
+func TestJobControl_NilStore_Returns503(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.server.batchJobStore = nil
+			status, code, msg := errorFields(t, env.act(adminPrincipal(), action, "any"))
+			assert.Equal(t, http.StatusServiceUnavailable, status)
+			assert.Equal(t, "SERVICE_UNAVAILABLE", code)
+			assert.Equal(t, "Batch job service not available", msg)
+		})
+	}
+}
+
+func TestJobControl_NoExecutor(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.server.batchJobExecutor = nil
+	caller := tenantPrincipal("tenant-a")
+
+	env.seed(t, "job-noexec-resume", "tenant-a", business.BatchJobStatusPaused, nil)
+	status, code, _ := errorFields(t, env.act(caller, jobActionResume, "job-noexec-resume"))
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Equal(t, "SERVICE_UNAVAILABLE", code)
+	job := env.stored(t, "job-noexec-resume")
+	assert.Equal(t, business.BatchJobStatusPaused, job.Status)
+	assert.Empty(t, job.ControlActions)
+	assert.Zero(t, env.auditCount(t))
+
+	env.seed(t, "job-noexec-pause", "tenant-a", business.BatchJobStatusRunning, nil)
+	assert.Equal(t, http.StatusOK, env.act(caller, jobActionPause, "job-noexec-pause").Code)
+	env.seed(t, "job-noexec-cancel", "tenant-a", business.BatchJobStatusRunning, nil)
+	assert.Equal(t, http.StatusOK, env.act(caller, jobActionCancel, "job-noexec-cancel").Code)
+}
+
+func TestJobControl_ResumeEndToEnd_SendsOnlyToUnstartedTargets(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-resume-e2e", "tenant-a", business.BatchJobStatusPaused, func(j *business.BatchJob) {
+		j.Steps = []business.BatchStep{{Index: 0, StewardIDs: j.Targets[:1], Status: business.BatchStepStatusCompleted, FailedIDs: []string{}}}
+	})
+	rec := env.act(tenantPrincipal("tenant-a"), jobActionResume, "job-resume-e2e")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Eventually(t, func() bool {
+		return env.stored(t, "job-resume-e2e").Status == business.BatchJobStatusCompleted
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.ElementsMatch(t, env.ids[1:], env.pub.stewards())
+}
+
+// heldJobPublisher is a test stand-in for the command publisher: it records what the real executor
+// sends and holds each wave, which a real publisher cannot do here (a handler test has no transport).
+// It records each steward it is asked to send to and holds the wave
+// until the test releases it.
+type heldJobPublisher struct {
+	mu      sync.Mutex
+	sent    []string
+	started chan string
+	release chan struct{}
+}
+
+func (p *heldJobPublisher) PublishCommandWithCallback(
+	_ context.Context, stewardID string, _ controlplaneTypes.CommandType,
+	_ map[string]interface{}, _ time.Duration,
+	onComplete func(event *controlplaneTypes.Event), _ func(),
+) (string, error) {
+	p.mu.Lock()
+	p.sent = append(p.sent, stewardID)
+	p.mu.Unlock()
+	p.started <- stewardID
+	<-p.release
+	onComplete(&controlplaneTypes.Event{Type: controlplaneTypes.EventCommandCompleted, StewardID: stewardID})
+	return "cmd-" + stewardID, nil
+}
+
+func (p *heldJobPublisher) stewards() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.sent...)
+}
+
+func TestJobControl_CancelMidWave_SendsNothingMore(t *testing.T) {
+	env := newJobControlEnv(t)
+	pub := &heldJobPublisher{started: make(chan string, 8), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(pub.release) }) }
+	t.Cleanup(release)
+	exec := batchjob.NewRollingBatchExecutor(env.store,
+		&wholeFleetQuery{ids: env.ids}, pub, nil, logging.NewNoopLogger())
+	env.server.batchJobExecutor = exec
+	env.seed(t, "job-mid-wave", "tenant-a", business.BatchJobStatusPending, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- exec.Execute(context.Background(), env.stored(t, "job-mid-wave")) }()
+	select {
+	case first := <-pub.started:
+		require.Equal(t, env.ids[0], first)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first wave did not start")
+	}
+
+	rec := env.act(tenantPrincipal("tenant-a"), jobActionCancel, "job-mid-wave")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "cancelled", jobData(t, rec)["Status"])
+
+	release()
+	select {
+	case execErr := <-done:
+		require.NoError(t, execErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the executor did not return after the wave was released")
+	}
+	assert.Equal(t, env.ids[:1], pub.stewards(), "no further steward receives a command")
+	assert.Equal(t, business.BatchJobStatusCancelled, env.stored(t, "job-mid-wave").Status)
+}
+
+func TestJobControl_PauseThenCancel_ListsBothInOrder(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-two", "tenant-a", business.BatchJobStatusRunning, nil)
+	caller := tenantPrincipal("tenant-a")
+	require.Equal(t, http.StatusOK, env.act(caller, jobActionPause, "job-two").Code)
+	require.Equal(t, http.StatusOK, env.act(caller, jobActionCancel, "job-two").Code)
+
+	got := jobData(t, getJobAs(env.server, caller, "job-two"))
+	assert.Equal(t, "cancelled", got["Status"])
+	actions, ok := got["ControlActions"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, actions, 2)
+	assert.Equal(t, "pause", actions[0].(map[string]interface{})["Action"])
+	assert.Equal(t, "cancel", actions[1].(map[string]interface{})["Action"])
+}
+
+func TestJobControl_RootCallerNeedsCrossingForClientTenantJob(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			seedTenantTree(t, env.server)
+			env.seedFor(t, action, "job-client", "client-1")
+			before := env.stored(t, "job-client")
+			root := &Principal{ID: "root-op", Assurance: session.AssuranceStrong, GlobalScope: true, RootScoped: true}
+
+			rec := env.act(root, action, "job-client")
+			require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Header().Get("WWW-Authenticate"), `required="tenant-crossing"`)
+			assert.Equal(t, before, env.stored(t, "job-client"))
+			assert.Zero(t, env.auditCount(t))
+		})
+	}
+}
+
+func TestJobControl_ConcurrentCancels_OneWins(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-race", "tenant-a", business.BatchJobStatusRunning, nil)
+	caller := tenantPrincipal("tenant-a")
+
+	const n = 8
+	codes := make(chan int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- env.act(caller, jobActionCancel, "job-race").Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	ok, conflict := 0, 0
+	for c := range codes {
+		switch c {
+		case http.StatusOK:
+			ok++
+		case http.StatusConflict:
+			conflict++
+		default:
+			t.Errorf("unexpected status %d", c)
+		}
+	}
+	assert.Equal(t, 1, ok)
+	assert.Equal(t, n-1, conflict)
+	assert.Len(t, auditEntriesByAction(t, env.server, "batch_job.cancelled"), 1)
+	assert.Len(t, env.stored(t, "job-race").ControlActions, 1)
+}
+
+// staleStatusJobStore reads every job with the status it was created with: the
+// stored job has moved on, so each compare-and-set of a control action conflicts.
+type staleStatusJobStore struct {
+	business.BatchJobStore
+	stale business.BatchJobStatus
+}
+
+func (s *staleStatusJobStore) GetBatchJob(ctx context.Context, id string) (*business.BatchJob, error) {
+	job, err := s.BatchJobStore.GetBatchJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	job.Status = s.stale
+	job.PauseReason = ""
+	return job, nil
+}
+
+func TestJobControl_LostRace_Returns409WithRetryMessage(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-moved", "tenant-a", business.BatchJobStatusPaused, nil)
+	env.server.batchJobStore = &staleStatusJobStore{BatchJobStore: env.store, stale: business.BatchJobStatusRunning}
+
+	rec := env.act(tenantPrincipal("tenant-a"), jobActionCancel, "job-moved")
+
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, "JOB_STATE_CONFLICT", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, "send the request again")
+	assert.NotEqual(t, jobActionCancel.conflictMsg, resp.Error.Message)
+	stored := env.stored(t, "job-moved")
+	assert.Equal(t, business.BatchJobStatusPaused, stored.Status)
+	assert.Empty(t, stored.ControlActions)
+	assert.Empty(t, auditEntriesByAction(t, env.server, "batch_job.cancelled"))
+}
+
+// faultJobStore is a fault-injecting wrapper over the real job store for the 500 and
+// vanishing-job paths: it fails or hides reads and writes on demand and delegates the rest.
+type faultJobStore struct {
+	business.BatchJobStore
+	mu            sync.Mutex
+	getErr        error // every GetBatchJob fails with it when set
+	vanishAfter   int   // when > 0, GetBatchJob calls after this many succeed return ErrBatchJobNotFound
+	gets          int
+	transitionErr error // every TransitionBatchJobStatus fails with it when set
+}
+
+func (s *faultJobStore) GetBatchJob(ctx context.Context, id string) (*business.BatchJob, error) {
+	s.mu.Lock()
+	s.gets++
+	n := s.gets
+	getErr, vanish := s.getErr, s.vanishAfter
+	s.mu.Unlock()
+	if getErr != nil {
+		return nil, getErr
+	}
+	if vanish > 0 && n > vanish {
+		return nil, business.ErrBatchJobNotFound
+	}
+	return s.BatchJobStore.GetBatchJob(ctx, id)
+}
+
+func (s *faultJobStore) TransitionBatchJobStatus(ctx context.Context, id string, t business.BatchJobTransition) error {
+	if s.transitionErr != nil {
+		return s.transitionErr
+	}
+	return s.BatchJobStore.TransitionBatchJobStatus(ctx, id, t)
+}
+
+func TestJobControl_StoreFailures_Return500WithFixedMessage(t *testing.T) {
+	const injected = "db down\nINJECTED-LINE"
+	cases := []struct {
+		name    string
+		fault   *faultJobStore
+		message string
+	}{
+		{"read fails", &faultJobStore{getErr: errors.New(injected)}, "Failed to retrieve job"},
+		{"write fails", &faultJobStore{transitionErr: errors.New(injected)}, "Failed to apply job action"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := &errorCapturingLogger{}
+			env := newJobControlEnvWithLogger(t, logger)
+			env.seed(t, "job-500", "tenant-a", business.BatchJobStatusRunning, nil)
+			before := env.stored(t, "job-500")
+			tc.fault.BatchJobStore = env.store
+			env.server.batchJobStore = tc.fault
+
+			rec := env.act(tenantPrincipal("tenant-a"), jobActionPause, "job-500")
+			status, code, msg := errorFields(t, rec)
+			assert.Equal(t, http.StatusInternalServerError, status)
+			assert.Equal(t, "INTERNAL_ERROR", code)
+			assert.Equal(t, tc.message, msg)
+			assert.NotContains(t, rec.Body.String(), "db down")
+			assert.Equal(t, before, env.stored(t, "job-500"), "nothing written")
+			assert.Zero(t, env.auditCount(t))
+
+			logged, ok := logger.kvValue("error").(string)
+			require.True(t, ok, "the failure is logged with an error value")
+			assert.Contains(t, logged, "db down")
+			assert.NotContains(t, logged, "\n")
+			assert.NotContains(t, logged, "\r")
+		})
+	}
+}
+
+func TestJobControl_JobVanishesBetweenReads_Returns404(t *testing.T) {
+	for _, action := range jobControlActions {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seedFor(t, action, "job-vanish", "tenant-a")
+			env.server.batchJobStore = &faultJobStore{BatchJobStore: env.store, vanishAfter: 1}
+			env.server.batchJobExecutor = batchjob.NewRollingBatchExecutor(env.server.batchJobStore,
+				&wholeFleetQuery{ids: env.ids}, env.pub, nil, logging.NewNoopLogger())
+			status, code, msg := errorFields(t, env.act(tenantPrincipal("tenant-a"), action, "job-vanish"))
+			assert.Equal(t, http.StatusNotFound, status)
+			assert.Equal(t, "NOT_FOUND", code)
+			assert.Equal(t, "Job not found", msg)
+			assert.Zero(t, env.auditCount(t))
+		})
+	}
+}
+
+func TestJobControl_CancelOfFailurePauseSucceeds(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-failed-pause", "tenant-a", business.BatchJobStatusPaused, func(j *business.BatchJob) {
+		j.PauseReason = business.BatchJobPauseReasonStepFailed
+		j.Steps = []business.BatchStep{{Index: 0, StewardIDs: j.Targets[:1], Status: business.BatchStepStatusFailed, FailedIDs: j.Targets[:1]}}
+	})
+	rec := env.act(tenantPrincipal("tenant-a"), jobActionCancel, "job-failed-pause")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "cancelled", jobData(t, rec)["Status"])
+	assert.Len(t, auditEntriesByAction(t, env.server, "batch_job.cancelled"), 1)
+}
+
+func TestJobControl_PauseAndCancelOfPendingJobSucceed(t *testing.T) {
+	for _, action := range []jobControlAction{jobActionPause, jobActionCancel} {
+		t.Run(action.name, func(t *testing.T) {
+			env := newJobControlEnv(t)
+			env.seed(t, "job-pending", "tenant-a", business.BatchJobStatusPending, nil)
+			rec := env.act(tenantPrincipal("tenant-a"), action, "job-pending")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Len(t, auditEntriesByAction(t, env.server, action.auditAction), 1)
+		})
+	}
+}
+
+// rootOperator is a root caller subject to the tenant-crossing boundary.
+func rootOperator() *Principal {
+	return &Principal{ID: "root-op", Assurance: session.AssuranceStrong, GlobalScope: true, RootScoped: true}
+}
+
+// seedClientJob seeds an operator-paused job that carries no tenant, as a root caller's
+// job does, whose only target is a steward of tenant client-1.
+func (e *jobControlEnv) seedClientJob(t *testing.T, id string) string {
+	t.Helper()
+	seedTenantTree(t, e.server)
+	steward := registerActiveSteward(t, e.server.controllerService, "job-ctl-client-"+id, "client-1")
+	e.seed(t, id, "", business.BatchJobStatusPaused, func(j *business.BatchJob) { j.Targets = []string{steward} })
+	return steward
+}
+
+func TestJobControl_ResumeReauthorizesTargets_RootCallerNeedsCrossing(t *testing.T) {
+	env := newJobControlEnv(t)
+	wireCrossingStore(t, env.server)
+	steward := env.seedClientJob(t, "job-root-client")
+	before := env.stored(t, "job-root-client")
+
+	rec := env.act(rootOperator(), jobActionResume, "job-root-client")
+	assertCrossingChallenge(t, rec, "msp-a")
+	assert.Equal(t, before, env.stored(t, "job-root-client"), "still paused, no control action")
+	assert.Zero(t, env.auditCount(t))
+	require.Never(t, func() bool { return len(env.pub.stewards()) > 0 }, 300*time.Millisecond, 20*time.Millisecond,
+		"no command may be sent without a crossing")
+
+	t.Run("pause and cancel need no crossing", func(t *testing.T) {
+		env.seed(t, "job-root-running", "", business.BatchJobStatusRunning, func(j *business.BatchJob) { j.Targets = []string{steward} })
+		assert.Equal(t, http.StatusOK, env.act(rootOperator(), jobActionPause, "job-root-running").Code)
+		assert.Equal(t, http.StatusOK, env.act(rootOperator(), jobActionCancel, "job-root-client").Code)
+	})
+
+	t.Run("with a crossing the resume sends", func(t *testing.T) {
+		env.seed(t, "job-root-client-2", "", business.BatchJobStatusPaused, func(j *business.BatchJob) { j.Targets = []string{steward} })
+		grantCrossing(t, env.server, "root-op", "client-1")
+		rec := env.act(rootOperator(), jobActionResume, "job-root-client-2")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Eventually(t, func() bool { return env.stored(t, "job-root-client-2").Status == business.BatchJobStatusCompleted },
+			5*time.Second, 10*time.Millisecond)
+		assert.Equal(t, []string{steward}, env.pub.stewards())
+	})
+}
+
+func TestJobControl_ResumeRefusesTargetMissingFromFleet(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.seed(t, "job-ghost", "tenant-a", business.BatchJobStatusPaused, func(j *business.BatchJob) {
+		j.Targets = append(append([]string{}, j.Targets...), "not-in-the-fleet")
+	})
+	before := env.stored(t, "job-ghost")
+	status, code, _ := errorFields(t, env.act(tenantPrincipal("tenant-a"), jobActionResume, "job-ghost"))
+	assert.Equal(t, http.StatusNotFound, status)
+	assert.Equal(t, "STEWARD_NOT_FOUND", code)
+	assert.Equal(t, before, env.stored(t, "job-ghost"))
+	assert.Zero(t, env.auditCount(t))
+	assert.Empty(t, env.pub.stewards())
+}
+
+func TestJobControl_ResumeRefusesTargetOutsideCallerSubtree(t *testing.T) {
+	env := newJobControlEnv(t)
+	foreign := registerActiveSteward(t, env.server.controllerService, "job-ctl-foreign", "tenant-b")
+	env.seed(t, "job-foreign", "tenant-a", business.BatchJobStatusPaused, func(j *business.BatchJob) { j.Targets = []string{foreign} })
+	before := env.stored(t, "job-foreign")
+	status, code, _ := errorFields(t, env.act(tenantPrincipal("tenant-a"), jobActionResume, "job-foreign"))
+	assert.Equal(t, http.StatusNotFound, status)
+	assert.Equal(t, "STEWARD_NOT_FOUND", code)
+	assert.Equal(t, before, env.stored(t, "job-foreign"))
+	assert.Zero(t, env.auditCount(t))
+	assert.Empty(t, env.pub.stewards())
+}
+
+func TestJobControl_ResumeWithoutFleetQuery_Returns503(t *testing.T) {
+	env := newJobControlEnv(t)
+	env.server.fleetQuery = nil
+	env.seed(t, "job-nofleet", "tenant-a", business.BatchJobStatusPaused, nil)
+	status, code, msg := errorFields(t, env.act(tenantPrincipal("tenant-a"), jobActionResume, "job-nofleet"))
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Equal(t, "SERVICE_UNAVAILABLE", code)
+	assert.Equal(t, "Fleet query not available", msg)
+	assert.Empty(t, env.stored(t, "job-nofleet").ControlActions)
 }

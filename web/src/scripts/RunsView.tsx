@@ -4,16 +4,22 @@
 /*
  * Run/job history view (Issue #2988).
  * Consumes GET /api/v1/runs (script-library-backed runs) and GET /api/v1/jobs
- * (batch jobs) from the list endpoints added in Issue #2987.
+ * (batch jobs) from the list endpoints added in Issue #2987. Opening a run
+ * renders RunDetail, which reads GET /api/v1/runs/{run_id} and
+ * GET /api/v1/runs/{run_id}/jobs and can cancel the run.
+ * Opening a batch job renders BatchJobPanel, which reads GET /api/v1/jobs/{id}.
  *
  * Security A9.1: run IDs, script refs, job IDs, selectors, and status strings
  * are untrusted-origin data — rendered as JSX text nodes only, never
  * dangerouslySetInnerHTML.
  */
+import { useRef, useState } from 'react'
 import { useRunList, useJobList } from './useScripts.ts'
+import RunDetail from './RunDetail.tsx'
+import BatchJobPanel from './BatchJobPanel.tsx'
 import ErrorCard from '../shell/ErrorCard.tsx'
 
-function statusTone(status: string): string {
+export function statusTone(status: string): string {
   switch (status) {
     case 'completed':
     case 'rolled_back':
@@ -31,6 +37,8 @@ function statusTone(status: string): string {
 }
 
 export default function RunsView() {
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const openerRef = useRef<HTMLButtonElement | null>(null)
   const {
     runs,
     loading: runsLoading,
@@ -43,6 +51,8 @@ export default function RunsView() {
     error: jobsError,
     retry: retryJobs,
   } = useJobList()
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const jobOpenerRef = useRef<HTMLButtonElement | null>(null)
 
   return (
     <div data-testid="runs-view">
@@ -85,7 +95,18 @@ export default function RunsView() {
             {runs.map((r) => (
               <tr key={r.run_id} data-testid="run-row">
                 <td>
-                  <span className="mono2">{r.run_id}</span>
+                  <button
+                    type="button"
+                    className={selectedRunId === r.run_id ? 'cfg-btn mono2' : 'cfg-btn-secondary mono2'}
+                    data-testid="run-open-btn"
+                    aria-expanded={selectedRunId === r.run_id}
+                    onClick={(event) => {
+                      openerRef.current = event.currentTarget
+                      setSelectedRunId(r.run_id)
+                    }}
+                  >
+                    {r.run_id}
+                  </button>
                 </td>
                 <td>
                   <span className="nm">{r.script_ref || '—'}</span>
@@ -110,6 +131,17 @@ export default function RunsView() {
             ))}
           </tbody>
         </table>
+      )}
+
+      {selectedRunId !== null && (
+        <RunDetail
+          key={selectedRunId}
+          runId={selectedRunId}
+          onClose={() => {
+            setSelectedRunId(null)
+            openerRef.current?.focus()
+          }}
+        />
       )}
 
       <h3>Batch jobs</h3>
@@ -151,7 +183,19 @@ export default function RunsView() {
             {jobs.map((j) => (
               <tr key={j.id} data-testid="job-row">
                 <td>
-                  <span className="mono2">{j.id}</span>
+                  <button
+                    type="button"
+                    className={selectedJobId === j.id ? 'cfg-btn mono2' : 'cfg-btn-secondary mono2'}
+                    data-testid="job-open-btn"
+                    aria-expanded={selectedJobId === j.id}
+                    aria-controls={selectedJobId === j.id ? 'batch-job-panel' : undefined}
+                    onClick={(event) => {
+                      jobOpenerRef.current = event.currentTarget
+                      setSelectedJobId(j.id)
+                    }}
+                  >
+                    {j.id}
+                  </button>
                 </td>
                 <td>
                   <span className="nm">{j.selector || '—'}</span>
@@ -173,6 +217,17 @@ export default function RunsView() {
             ))}
           </tbody>
         </table>
+      )}
+
+      {selectedJobId !== null && (
+        <BatchJobPanel
+          key={selectedJobId}
+          jobId={selectedJobId}
+          onClose={() => {
+            setSelectedJobId(null)
+            jobOpenerRef.current?.focus()
+          }}
+        />
       )}
     </div>
   )

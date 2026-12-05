@@ -63,9 +63,9 @@ step in CI today:
 
 | Step not run in the skill | CI cover today |
 |---|---|
-| `make security-deps` (Nancy over `go.mod`) | weekly: `dependency-pin-check.yml` job `dependency-cve-scan` (Wednesday 09:00 UTC); also on every PR and merge-queue run: `security-scan.yml` job `nancy-scan` |
-| `trivy fs` (whole tree) | on every PR and merge-queue run that changes code: `security-scan.yml` job `trivy-scan`, `production-gates.yml` job `security-deployment-gate`; no weekly run |
-| `docker build` + `trivy image` (shipped image) | `docker-security.yml`, only on PRs that change `cmd/**/Dockerfile*`, `go.mod` or `go.sum`; no weekly run |
+| `make security-deps` (Nancy over `go.mod`) | daily: `security-scan.yml` job `nancy-scan` (06:30 UTC); weekly: `dependency-pin-check.yml` job `dependency-cve-scan` (Wednesday 09:00 UTC); on PRs and merge-queue runs only when `go.mod`, `go.sum`, `.nancy-ignore` or the Makefile changed |
+| `trivy fs` (whole tree) | daily: `security-scan.yml` job `trivy-scan` (06:30 UTC) and `production-gates.yml` job `security-deployment-gate` (05:30 UTC); in the merge queue only when a dependency or image input changed; not on PRs |
+| `docker build` + `trivy image` (shipped image) | daily: `docker-security.yml` (07:00 UTC); on PRs only when `cmd/**/Dockerfile*`, `.dockerignore`, `go.mod`, `go.sum` or the CI image list changes |
 | `docker buildx imagetools inspect` (base-image digests) | weekly: `dependency-pin-check.yml` job `mirror-new-digests` |
 | `govulncheck` | no CI cover |
 | `npm ci` / `npm outdated` (web staleness) | no CI cover |
@@ -93,6 +93,8 @@ Run the discovery script to build the pin inventory:
 ```
 
 Output is JSON conforming to `references/inventory-schema.md` (load that file lazily if you need to interpret a field). Each pin entry has: `name`, `kind` (`lockstep` | `tool`), `current` version, `release_source` (URL or `gh:<org>/<repo>`), and `locations[]` of every file:line where the pin appears.
+
+A `docker` pin that has `same_tag_other_digests` shares its image tag with another pin at a different digest; the script also prints a `same image tag, different digest` warning on stderr. Report it as drift (see `references/inventory-schema.md`, "Notes on the discover script's output").
 
 If `$ARGUMENTS` names a specific pin, filter the inventory to that pin only. Halt with a clear error if the named pin isn't in the inventory — **unless** it looks like a Go module path (contains `/` and a dot in its first segment, e.g. `go.opentelemetry.io/otel`), in which case follow "Dependency CVEs" below instead.
 

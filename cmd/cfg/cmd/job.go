@@ -21,7 +21,6 @@ import (
 
 var (
 	jobURL         string
-	jobTLSCACert   string
 	jobTLSInsecure bool
 	jobServerName  string
 
@@ -65,7 +64,6 @@ Examples:
 
 func init() {
 	jobSubmitCmd.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	jobSubmitCmd.Flags().StringVar(&jobTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	jobSubmitCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	jobSubmitCmd.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
 	jobSubmitCmd.Flags().StringVar(&jobSelector, "selector", "", "Fleet selector expression (required)")
@@ -73,7 +71,6 @@ func init() {
 	_ = jobSubmitCmd.MarkFlagRequired("selector")
 
 	jobStatusCmd.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	jobStatusCmd.Flags().StringVar(&jobTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	jobStatusCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	jobStatusCmd.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
 
@@ -104,12 +101,13 @@ type jobSubmitBody struct {
 
 // jobStatusStep is one step entry from GET /api/v1/jobs/{id}.
 type jobStatusStep struct {
-	Index       int        `json:"Index"`
-	StewardIDs  []string   `json:"StewardIDs"`
-	Status      string     `json:"Status"`
-	StartedAt   *time.Time `json:"StartedAt"`
-	CompletedAt *time.Time `json:"CompletedAt"`
-	FailedIDs   []string   `json:"FailedIDs"`
+	Index         int        `json:"Index"`
+	StewardIDs    []string   `json:"StewardIDs"`
+	Status        string     `json:"Status"`
+	StartedAt     *time.Time `json:"StartedAt"`
+	CompletedAt   *time.Time `json:"CompletedAt"`
+	FailedIDs     []string   `json:"FailedIDs"`
+	RollbackJobID string     `json:"RollbackJobID"`
 }
 
 // jobStatusBody is the job record from GET /api/v1/jobs/{id}.
@@ -213,17 +211,22 @@ func runJobStatus(_ *cobra.Command, args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tSTEWARDS\tFAILED IDS")
+	_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tSTEWARDS\tFAILED IDS\tROLLBACK JOB")
 	for _, step := range job.Steps {
 		failedStr := strings.Join(step.FailedIDs, ",")
 		if failedStr == "" {
 			failedStr = "-"
 		}
-		_, _ = fmt.Fprintf(tw, "%d\t%s\t%d\t%s\n",
+		rollbackStr := "-"
+		if step.RollbackJobID != "" {
+			rollbackStr = escapeControl(step.RollbackJobID)
+		}
+		_, _ = fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\n",
 			step.Index,
 			step.Status,
 			len(step.StewardIDs),
 			failedStr,
+			rollbackStr,
 		)
 	}
 	_ = tw.Flush()

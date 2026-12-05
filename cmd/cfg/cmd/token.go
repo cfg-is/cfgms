@@ -22,7 +22,6 @@ var (
 
 	// API connection flags
 	tokenAPIURL      string
-	tokenTLSCACert   string
 	tokenTLSInsecure bool
 	tokenServerName  string
 )
@@ -46,7 +45,6 @@ requires an admin mTLS bundle or an active session (cfg connect). The controller
 URL can be provided via flags or environment variables:
   - CFGMS_API_URL: Controller REST API URL (default: http://localhost:9080)
   - CFGMS_ADMIN_BUNDLE: Path to the admin mTLS bundle
-  - CFGMS_TLS_CA_CERT: Path to CA certificate for TLS verification
   - CFGMS_TLS_INSECURE: Skip TLS verification (development only)
 
 Examples:
@@ -178,7 +176,6 @@ Examples:
 func init() {
 	// Global token command flags (for API connection)
 	tokenCmd.PersistentFlags().StringVar(&tokenAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
-	tokenCmd.PersistentFlags().StringVar(&tokenTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
 	tokenCmd.PersistentFlags().BoolVar(&tokenTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	tokenCmd.PersistentFlags().StringVar(&tokenServerName, "server-name", "", "Override TLS server name for certificate verification")
 

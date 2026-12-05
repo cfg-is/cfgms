@@ -638,7 +638,12 @@ Get details of a specific script execution.
 Retry a failed script execution.
 
 **Authentication:** Required  
-**Required permission:** `steward:execute-scripts`
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge.
 
 **Parameters:**
 
@@ -739,9 +744,18 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 Runs a library script on the stewards the `target` selector matches.
 
-**Required permission:** `steward:execute-scripts` (strong assurance)
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
 
-Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means latest), `shell` (optional shell override) and `params` (script parameters).
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge. `POST /api/v1/runs/command` and
+`DELETE /api/v1/runs/{run_id}` share the permission and need a Strong session, but take
+no tap.
+
+Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
+
+The controller reads the script once, from the caller's tenant library, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
 
 `shell`, when present, must be one of `bash`, `sh`, `powershell`, `pwsh` or `cmd`. Any other value is rejected with `400` and error code `UNSUPPORTED_SHELL` before a run is created. The message lists the allowed shells and never echoes control characters from the submitted value.
 
@@ -749,6 +763,158 @@ Body fields: `target` (fleet selector), `script_id` (required), `script_version`
 |--------|------|---------|
 | 400 | `MISSING_SCRIPT_ID` | `script_id` is empty |
 | 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
+| 400 | `TENANT_REQUIRED` | The caller has no tenant, so there is no tenant library to read the script from |
+| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, is not in the caller's tenant library; no run is created |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller |
+
+#### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
+
+A run of a library script carries the version it was pinned to. The run record returns:
+
+- `script_version`: the library version the run is pinned to.
+- `script_hash`: the library's content hash of that version.
+- `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named. It is absent when the caller named none and the latest version at that time was pinned, and on a run started under an automation grant.
+
+Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
+
+### Batch Jobs
+
+A batch job sends a `sync_config` command to a set of stewards, wave by wave: the selector is resolved once, when the job is submitted, to the steward IDs the job targets, and those targets are split into waves of `batch_size` stewards. The next wave starts when every steward of the current wave has completed and the job is still running. All six job routes require `jobs:write`, and none has an assurance or user-presence requirement, so a cancel is as reachable as a submit. Every response is wrapped as described under [Response Format](#response-format).
+
+The job record is serialised with the Go field names as keys:
+
+```json
+{
+  "data": {
+    "ID": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11",
+    "TenantID": "acme-corp",
+    "Selector": "tag:web",
+    "Config": { "BatchSize": 2, "PreviousConfigRef": "cfg-v1" },
+    "Targets": ["steward-a", "steward-b", "steward-c"],
+    "Status": "paused",
+    "PauseReason": "operator",
+    "ControlActions": [
+      { "Action": "pause", "Actor": "operator-1", "At": "2025-01-12T10:31:00Z" }
+    ],
+    "Steps": [
+      {
+        "Index": 0,
+        "StewardIDs": ["steward-a", "steward-b"],
+        "Status": "completed",
+        "StartedAt": "2025-01-12T10:30:01Z",
+        "CompletedAt": "2025-01-12T10:30:40Z",
+        "FailedIDs": [],
+        "RollbackJobID": ""
+      }
+    ],
+    "CreatedAt": "2025-01-12T10:30:00Z",
+    "UpdatedAt": "2025-01-12T10:31:00Z",
+    "InitiatedBy": "operator-1"
+  },
+  "timestamp": "2025-01-12T10:31:00Z"
+}
+```
+
+`Status` is one of `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` and `cancelled`; the last four are final. `PauseReason` is set while the job is `paused` and empty otherwise: `operator` for a job an operator paused, `step_failed` for a job the controller paused after a wave failed in a job that has no `previous_config_ref`. `ControlActions` lists the pause, resume and cancel actions on the job, oldest first, each with the action, the ID of the principal that took it and the time.
+
+A job carries the tenant of the caller that submitted it. A job a root caller submitted carries no tenant, whatever tenant its selector names. A caller outside the job's tenant subtree gets the same `404 NOT_FOUND` as for an ID that does not exist, on every route that takes an ID; a job that carries no tenant can be read, paused and cancelled by a root caller only. A root caller subject to the tenant-crossing boundary gets the crossing challenge described under [Tenant Scope](#tenant-scope) for a job that carries a client tenant. A resume makes the controller send, so it additionally needs the caller to be allowed, at the time of the resume, to write to the tenant of every steward the job targets (for a root caller subject to the boundary, a crossing for each client tenant among them). Otherwise it answers the crossing challenge or `404 STEWARD_NOT_FOUND`, also when a target is no longer in the fleet.
+
+#### GET /api/v1/jobs
+
+Lists the caller's batch jobs.
+
+**Required permission:** `jobs:write`
+
+Query parameters: `limit` (default 50, clamped to 1-500) and `offset` (default 0; a negative or non-numeric value is ignored). A `tenant_id` parameter is ignored: a tenant-scoped caller lists its own tenant's jobs and a root caller lists across tenants, subject to the crossing boundary above. The response is `200` with an array of job records, `[]` when there are none.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 403 | `FORBIDDEN` | The request carries no tenant scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs
+
+Submits a batch job and starts it.
+
+**Required permission:** `jobs:write`
+
+Body fields: `selector` (required; a fleet selector such as `all`, `tag:web` or `os:linux`, with an optional leading tenant path), `batch_size` (optional; a value of 0 or less means 10) and `previous_config_ref` (optional; the config version to return to). When a wave fails in a job that has a `previous_config_ref`, the controller sends the baseline to the stewards of every completed wave and the job ends `rolled_back` or `failed`. In a job without one, the job is paused with `PauseReason` `step_failed`.
+
+The response is `202` with the ID the job is polled under:
+
+```json
+{
+  "data": { "job_id": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11", "status": "pending", "target_count": 3 },
+  "timestamp": "2025-01-12T10:30:00Z"
+}
+```
+
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 400 | `INVALID_JSON` | The body is not valid JSON |
+| 400 | `MISSING_SELECTOR` | `selector` is empty |
+| 400 | `INVALID_SELECTOR` | The selector does not parse |
+| 403 | `CROSS_TENANT` | The selector names a tenant outside the caller's subtree |
+| 404 | `STEWARD_NOT_FOUND` | A matched steward has no tenant or its tenant is outside the caller's scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store, or no command publisher to run jobs with; nothing is stored |
+
+#### GET /api/v1/jobs/{id}
+
+Returns one job record, with `200`.
+
+**Required permission:** `jobs:write`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs/{id}/pause, POST /api/v1/jobs/{id}/resume and POST /api/v1/jobs/{id}/cancel
+
+Pause stops the job from starting further waves. Resume continues a job an operator paused. Cancel ends a job for good.
+
+**Required permission:** `jobs:write`
+
+The requests take no body. Each answers `200` with the job record as the action left it, carrying the new `Status`, the `PauseReason` and the action appended to `ControlActions`. Each successful action writes one audit event (`batch_job.paused`, `batch_job.resumed` or `batch_job.cancelled`, severity high) with the job ID, the acting principal's ID and the job's status after the action. A refused request writes none.
+
+Which states allow each action:
+
+| Action | Allowed when the job is | Result |
+|--------|-------------------------|--------|
+| pause | `pending` or `running` | `paused`, `PauseReason` `operator` |
+| resume | `paused` with `PauseReason` `operator`, and no wave of the job still `running` or failed | `running` |
+| cancel | `pending`, `running` or `paused` (any `PauseReason`) | `cancelled` |
+
+A job in any other state answers `409 JOB_STATE_CONFLICT`, and nothing changes. In particular: a final job cannot be paused, resumed or cancelled; a job paused with `step_failed` can only be cancelled; a job paused while a wave is in flight cannot be resumed until that wave has settled; a cancelled job cannot be resumed.
+
+What an action does:
+
+- Pause and cancel stop new sends only. A command a steward has already received runs to its end. A wave in flight settles and its result is kept on its step.
+- After a cancel no forward command and no rollback command is sent.
+- A resume sends only to the targets that no wave has started for, as new waves after the existing ones, and completes the job when none is left. It starts a new run of the job.
+- A job paused before its first wave starts sends nothing until it is resumed.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `tenant_crossing_required` (challenge) | A root caller subject to the tenant-crossing boundary needs a crossing for the job's tenant or, for a resume, for the tenant of a target; see [Tenant Scope](#tenant-scope) |
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 404 | `STEWARD_NOT_FOUND` | Resume only: a target is no longer in the fleet, has no tenant, or is in a tenant the caller may not write to |
+| 409 | `JOB_STATE_CONFLICT` | The job's current state does not allow the action, or the job changed state while the action was applied (send the request again) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store. For a resume, also no command publisher to run the job with, or no fleet query; the job is left unchanged |
 
 ### Fleet Query
 
@@ -1235,7 +1401,12 @@ ECDSA P-256 keypair locally and submits only the public key here. The CA never s
 a private key for this credential.
 
 **Authentication:** Required (mTLS admin certificate, `AssuranceStrong`)  
-**Required permission:** `signing-credential:request`
+**Required permission:** `signing-credential:request`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="signing-credential:request"` in the challenge.
 
 **Tenant scope:** the issued credential is bound exclusively to the caller's own
 identity (`CommonName`/`ClientID` are always the authenticated principal's own, never
@@ -1360,7 +1531,15 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Create a new role in the authenticated caller's tenant.
 
 **Authentication:** Required  
-**Required permission:** `rbac:create-role`
+**Required permission:** `rbac:create-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:create-role"` in the challenge. The root agent account does not hold
+`rbac:create-role`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
 when present it must equal the session tenant, otherwise the request is rejected with
@@ -1393,7 +1572,12 @@ confirm that it exists).
 Update an existing role owned by the authenticated caller's tenant.
 
 **Authentication:** Required  
-**Required permission:** `rbac:update-role`
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
 
 **Parameters:**
 
@@ -1446,7 +1630,15 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Create a new API key.
 
 **Authentication:** Required  
-**Required permission:** `api-key:create`
+**Required permission:** `api-key:create`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="api-key:create"` in the challenge. The root agent account does not hold
+`api-key:create`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** the created key's `tenant_id` (explicit, or the caller's own
 tenant when omitted) must equal or descend from the caller's own tenant subtree —
@@ -1490,6 +1682,29 @@ callers may delete any key.
 **Parameters:**
 
 - `id` (path): API key ID
+
+#### cfg commands
+
+`cfg api-key` drives the same routes as the console page. Common flags: `--url`, `--tls-insecure`, `--server-name`; `--output json` prints JSON.
+
+| Command | Route | Required permission |
+|---|---|---|
+| `cfg api-key list` | `GET /api/v1/api-keys` | `api-key:list` |
+| `cfg api-key get <id>` | `GET /api/v1/api-keys/{id}` | `api-key:read` |
+| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>]` | `POST /api/v1/api-keys` | `api-key:create` |
+| `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
+
+**Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` no agent account completes it: a tenant-scoped agent account cannot give presence (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)), and the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
+
+**Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
+
+`list` and `get` never show the key. `--expires` takes a duration such as `720h` or an RFC 3339 time in the future; without it the key has no expiry. A refusal from the controller is reported as its HTTP status and error code, for example `403 PERMISSION_ESCALATION` or `404 KEY_NOT_FOUND`.
+
+```bash
+cfg api-key create --name example-report --permission steward:read --expires 720h
+cfg api-key list
+cfg api-key revoke key-1
+```
 
 ### Session Management
 
@@ -1564,6 +1779,42 @@ Revoke a session by ID. Accepts either a valid bearer token or an admin mTLS cer
   "revoked": true
 }
 ```
+
+#### Device-bound sessions
+
+A session can be bound to a key pair that the client holds (ADR-014 Amendment 1). A bound session is accepted only together with a proof made with that key on each request, so a copy of the token or cookie alone is refused.
+
+**The proof.** A DPoP proof (RFC 9449) in the `DPoP` request header: a JWS with `typ` `dpop+jwt`, `alg` `ES256` or `ES384`, and the public key in the `jwk` header. Its claims:
+
+| Claim | Value |
+|---|---|
+| `htm` | the HTTP method of the request |
+| `htu` | the request URL: scheme, host, port and path, without query or fragment. The host must be a name of this controller: one that its public API certificate covers, or the host of `external_url`. A proof for any other host is refused, whatever the `Host` header says |
+| `iat` | when the proof was made. The controller accepts a proof that is at most 60 seconds old and at most 5 seconds ahead, by its own clock; every response carries that clock in the `Date` header |
+| `jti` | a random one-time ID. A second request with the same proof is refused, on any controller node |
+| `ath` | base64url SHA-256 of the credential the request carries: the value of an `Authorization` header with the `DPoP` or `Bearer` scheme, else the value of the `__Host-cfgms_session` cookie. Absent when the request has no such header and no session cookie; a request with an API key or another `Authorization` scheme carries none |
+
+The accepted algorithms are set by `session_key_algorithms` in the controller configuration (default `ES384` and `ES256`; see the [configuration reference](../reference/config-schema.md)).
+
+**Binding at issuance.** A request that opens a session binds it to the key of the proof it carries:
+
+| Request | Effect of a valid proof |
+|---|---|
+| `POST /api/v1/sessions` | The new session is bound to the proof's key |
+| `POST /api/v1/cli-login/lodge` | The session minted at approval is bound to the proof's key. `POST /api/v1/cli-login/{id}/collect` then returns the token only with a proof from the same key, whose `ath` covers the verifier; any other collect gets the same `404 REQUEST_NOT_FOUND` as a wrong verifier and leaves the request collectable |
+| `POST /api/v1/web/passkey/login/finish` | The new web session is bound to the proof's key |
+
+A proof on these requests that is malformed, too old, used before or made for another request is refused with `401 INVALID_DPOP_PROOF` and a `WWW-Authenticate: DPoP algs="..."` header that lists the accepted algorithms. The key and its algorithm are fixed for the life of the session.
+
+**Using a bound session.**
+
+- A bound bearer session is sent as `Authorization: DPoP <token>` with the `DPoP` header. The same token sent with the `Bearer` scheme is refused.
+- A bound web session is sent as the session cookie with the `DPoP` header.
+- The renewed token in `X-Session-Token` and a rotated session cookie stay bound to the same key. The previous token, which stays valid for the 30 second grace window, also needs a proof.
+- `POST /api/v1/web/logout` of a bound session needs a proof. Without one it answers `401 SESSION_INVALID`, as for an unknown cookie, and the session stays open.
+- A request with a bound session and no proof, a proof from another key, or a proof that fails any check gets the same `401 INVALID_SESSION_TOKEN` as an unknown token. The response does not say which check failed.
+
+A session that was opened without a proof has no key: it is used as before, and a `DPoP` header on its requests is ignored.
 
 ### Registration Token Management
 
@@ -2046,7 +2297,12 @@ The same report for the subtree of one tenant, with real client names and IDs.
 Invoke a justified, 30-minute break-glass elevation into a tenant. Only a root-scoped caller subject to the tenant-crossing boundary may call it (`403 NOT_ROOT_SCOPED` otherwise), and not on the root tenant (`403 ROOT_TENANT_NOT_CROSSABLE`).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-break-glass`
+**Required permission:** `tenant:crossing-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-break-glass"` in the challenge.
 
 **Request body:**
 
@@ -2074,7 +2330,12 @@ No crossing is created on any `400`.
 Approve a pending break-glass crossing. The caller must be a root-scoped principal other than the invoker. The crossing becomes `approved` and its 30-minute window restarts at approval time. The audit entry is `tenant.crossing_break_glass_approved` (critical severity).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-approve-break-glass` (Strong assurance with user presence)
+**Required permission:** `tenant:crossing-approve-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-approve-break-glass"` in the challenge.
 
 **Response (`200 OK`):** the approved crossing record, in the crossing response shape (see [Crossing response](#crossing-response)), with `approval_state: "approved"`.
 
@@ -2577,7 +2838,14 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Create a new workflow definition.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Request Body:**
 
@@ -2594,6 +2862,8 @@ Create a new workflow definition.
 ```
 
 **Response:** `201 Created` — returns the created `VersionedWorkflow` object (same shape as the list entry above).
+
+A definition with a `script` step, at any depth, whose `config` sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` (`script step sets "<key>": a script run is never given an API key; ...`) and nothing is stored. The same keys in the config of a step of another type are not refused.
 
 #### GET /api/v1/workflows/{id}
 
@@ -2620,7 +2890,14 @@ Get the latest version of a workflow by name.
 
 Replace a workflow definition. Creates a new stored version; the `name` field in the body is ignored — the path `{id}` sets the workflow name.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
@@ -2630,11 +2907,20 @@ Replace a workflow definition. Creates a new stored version; the `name` field in
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
 
+A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is refused with `400 Bad Request` as on create, and the stored workflow is unchanged.
+
 #### DELETE /api/v1/workflows/{id}
 
 Delete all stored versions of a workflow.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
@@ -2793,7 +3079,7 @@ Validate a workflow definition without saving or running it. The body has the sa
 
 **Response:** `200 OK`
 
-An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
+An approval step nested inside a parallel, loop, try, switch or conditional block is reported at its own path with "approval steps must be top-level". A `script` step that sets `generate_api_key` or `api_key_ttl`, which create and update refuse, is reported at path `steps` with the same message. A valid definition returns `{"valid": true, "issues": []}`. A body that is not valid JSON returns `400 Bad Request`.
 
 ### Parse and Render Workflow YAML
 
@@ -2857,6 +3143,18 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 
 Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`server.go:717`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
+**Permission and assurance (applies to every endpoint below):** every trigger route
+needs `trigger:manage`, and from a human session a Strong session. Four routes also
+take a presence tap from a human session, a fresh `X-Presence-Token` for each request:
+`POST /api/v1/triggers`, `PUT /api/v1/triggers/{id}`,
+`POST /api/v1/triggers/{id}/enable` and `POST /api/v1/triggers/{id}/execute`. The other
+six take no tap: `GET /api/v1/triggers/health`, `GET /api/v1/triggers`,
+`GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`,
+`POST /api/v1/triggers/{id}/disable` and `GET /api/v1/triggers/{id}/executions`. A
+scoped API key that holds `trigger:manage` needs no tap and no Strong session on any
+trigger route. Create, update and manual execute also need `workflow:execute`, checked
+after the tap; a caller without it gets `403`.
+
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
 endpoints: a tenant-scoped caller's own tenant; for a root-scoped caller the
@@ -2900,7 +3198,13 @@ Health status of the trigger subsystem.
 
 Create a new trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Request Body:**
 
@@ -2978,7 +3282,13 @@ Get a trigger by ID.
 
 Update a trigger. The `{id}` path value overrides any `id` field in the body.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3011,7 +3321,13 @@ Delete a trigger.
 
 Enable a previously disabled trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3051,7 +3367,13 @@ Disable an active trigger without deleting it.
 
 Manually fire a trigger immediately, bypassing its schedule or conditions.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3297,7 +3619,14 @@ One setting for the whole cell, off by default. `GET` returns `{ "enabled": fals
 
 #### Start a rollout
 
-`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute. The start is refused, and no rollout record is created, in these cases:
+`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+**Required permission:** `installer:dispatch:steward`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="installer:dispatch:steward"` in the challenge. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` share the permission but take no tap.
+
+The start is refused, and no rollout record is created, in these cases:
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -3325,7 +3654,7 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
 
-Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command, secret bindings and an ephemeral API key are refused. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
+Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
 
 #### cfg commands
 
@@ -4051,7 +4380,8 @@ and the controller URL — everything needed for a full mTLS handshake.
 
 ### Bundle file location
 
-The `cfg` CLI walks the following lookup chain in order and uses the first bundle it finds:
+When `cfg` authenticates with an admin bundle, it looks for the bundle file in the
+following order:
 
 | Priority | Source |
 |----------|--------|
@@ -4059,6 +4389,11 @@ The `cfg` CLI walks the following lookup chain in order and uses the first bundl
 | 2 | `CFGMS_ADMIN_BUNDLE` environment variable (non-empty) |
 | 3 | `$XDG_CONFIG_HOME/cfgms/admin.bundle.yaml` (Linux/macOS: `~/.config/cfgms/admin.bundle.yaml`) |
 | 4 (lowest) | `/etc/cfgms/admin.bundle.yaml` (Linux/macOS) · `%ProgramData%\cfgms\admin.bundle.yaml` (Windows) |
+
+In this lookup a bundle named by `--bundle` or `CFGMS_ADMIN_BUNDLE` is the only
+candidate. When that file does not exist, the lookup fails with an error that names
+the path, and no other location is tried. The default locations (priorities 3 and 4)
+are searched only when no bundle is named; the first one that exists is used.
 
 ### Bundle YAML schema
 
@@ -4086,15 +4421,67 @@ cert_fingerprint: "sha256:..."
 
 ### Opting out of bundle discovery
 
-To force API key auth and skip bundle auto-discovery entirely:
+Two settings stop `cfg` from reading an admin bundle file: the `--no-bundle` flag and
+an empty `CFGMS_ADMIN_BUNDLE`. Neither one selects another kind of credential. Most
+`cfg` commands authenticate with an admin bundle, with the stored session from
+`cfg connect` / `cfg login`, or with a selected authenticator (`--authenticator` or
+`CFGMS_AUTHENTICATOR`), and with nothing else; this subsection describes those
+commands.
+
+**`--no-bundle`** skips the bundle lookup and the stored session, which leaves the
+command without a credential. Most commands, `cfg token list` among them, then fail
+with the `no credential found` error:
 
 ```bash
-# Explicit flag
+# Fails with "no credential found": no bundle is looked up and the stored session is not used
 cfg --no-bundle token list
+```
 
-# Set env var to empty string (explicit opt-out; unset env var still triggers lookup)
+**`CFGMS_ADMIN_BUNDLE=""`** (set to an empty value) reads no bundle file. What the
+command uses instead depends on how it is called:
+
+- Called without `--url` and `CFGMS_API_URL`, it uses the stored session from
+  `cfg connect` / `cfg login` when a usable one is stored (one that has not passed
+  its absolute expiry). When none is, it is left without a credential, as with
+  `--no-bundle`.
+- Called with `--url` or `CFGMS_API_URL`, it does not use the stored session, so it
+  is left without a credential.
+
+```bash
+# Runs on the stored session; fails with "no credential found" when no usable session is stored
 CFGMS_ADMIN_BUNDLE="" cfg token list
 ```
+
+**`--bundle` together with an opt-out** is refused by the bundle lookup.
+`--bundle <path>` names a bundle and the opt-out asks for none, so `cfg` follows
+neither: given `--bundle` together with `--no-bundle`, or together with an empty
+`CFGMS_ADMIN_BUNDLE`, the lookup fails, as its first step, with an error that names
+both inputs. Most commands, `cfg token list` among them, then fail with that error:
+the named file is not looked at, the command does not authenticate with the stored
+session in its place, and it sends no request.
+
+```bash
+# Refused. The error ends with
+# "--bundle cannot be combined with --no-bundle: provide exactly one"
+cfg --bundle /etc/cfgms/admin.bundle.yaml --no-bundle token list
+
+# Refused. The error ends with
+# "--bundle cannot be combined with an empty CFGMS_ADMIN_BUNDLE, which opts out of bundles: unset CFGMS_ADMIN_BUNDLE or drop --bundle"
+CFGMS_ADMIN_BUNDLE="" cfg --bundle /etc/cfgms/admin.bundle.yaml token list
+```
+
+An unset `CFGMS_ADMIN_BUNDLE` is not an opt-out: the normal lookup described in
+[Bundle file location](#bundle-file-location) runs.
+
+A selected authenticator is used in place of the stored session and the bundle.
+`--bundle` or `--no-bundle` together with it is refused with an error.
+
+The `cfg webauthn` commands and `cfg credential renew` accept an admin bundle only,
+so they fail under either opt-out.
+
+[One-Shot Use Without a Session](../deployment/cfg-operator-guide.md#10-one-shot-use-without-a-session)
+in the operator guide describes how a named bundle, the empty variable and the stored
+session relate.
 
 ### Workstation security guidance
 
@@ -4180,7 +4567,7 @@ Each web account has exactly one of:
 |-------|---------|
 | `root_scope: true` | Account sees all tenants' data (subtree-inclusive from root). `tenant_id` is empty. |
 | `tenant_id: "root/msp-a"` | Account sees only the `root/msp-a` subtree. `root_scope` is false. |
-| neither | Account defaults to `"default"` tenant on creation. |
+| neither | Account belongs to the caller's own tenant on creation. A caller with no tenant is refused with `403 NO_TENANT_SCOPE`. |
 
 `root_scope` and `tenant_id` are mutually exclusive — supplying both returns `400 INVALID_SCOPE`. An empty `tenant_id` alone **never** grants root scope; `root_scope: true` must be set explicitly (defense-in-depth).
 
@@ -4196,15 +4583,34 @@ a new link.
 
 **Authentication:** Required  
 **Required permission:** `account:create`  
-**Assurance:** Strong session (passkey or elevated mTLS) required
+**Assurance:** Strong session (passkey or elevated mTLS) and a presence tap: a fresh
+`X-Presence-Token` for each request
 
-**Tenant scope:** both the account being replaced (on reset) and the requested
-destination scope must be within the caller's own tenant subtree — a tenant-scoped
-caller receives `403 FORBIDDEN` targeting a username outside its subtree, or
-requesting `root_scope: true` (root scope is inside no tenant-scoped caller's
-subtree). An account created with neither `root_scope` nor `tenant_id` belongs to the
-caller's own tenant. Root callers may create or reset any account, subject to the
-tenant-crossing boundary (see [Tenant Scope](#tenant-scope)).
+**Presence:** without a presence token the controller answers `401` with a
+`CFGMS-StepUp` challenge (`presence="required"`, `permission="account:create"`). The
+token comes from `POST /api/v1/webauthn/presence/begin` and `.../finish`, which need
+`webauthn:assert-presence`. No account can be granted that permission. Two kinds of
+account hold it, and only they complete this request:
+
+- a root-scope account with a passkey;
+- the [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts),
+  which may only create a new tenant-scoped account. A reset, an existing username or
+  `root_scope: true` is refused with `403 ROOT_AGENT_LIMITED`.
+
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`; `error.details.permission_id` is
+`webauthn:assert-presence`. It gets no token, so it does not complete this request,
+whatever permissions it holds. An API key is below Strong assurance and is refused on
+this route with `403 INSUFFICIENT_PERMISSIONS`.
+
+**Tenant scope:** checked after the presence step, so it applies to the two callers
+above. Both the account being replaced (on reset) and the requested destination scope
+must be within the caller's tenant subtree, otherwise `403 FORBIDDEN`. A root-scope
+caller's subtree is every tenant, subject to the tenant-crossing boundary: an account
+in a client tenant needs an active crossing into that tenant, and without one the
+controller answers `401` with the tenant-crossing challenge (see
+[Tenant Scope](#tenant-scope)). An account created with neither `root_scope` nor
+`tenant_id` belongs to the caller's own tenant.
 
 **Permission ceiling:** the caller must itself hold every permission in the account's
 *resulting* permission set, or the request is refused with `403 PERMISSION_ESCALATION`.
@@ -4351,12 +4757,21 @@ disabled state, and credentials.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
 
-**Tenant scope:** an account owned by another tenant returns `404 ACCOUNT_NOT_FOUND`
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge. The root agent account does not hold
+`account:update`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
+
+**Tenant scope:** checked after the presence step. An account owned by another tenant
+returns `404 ACCOUNT_NOT_FOUND`
 (not `403`) — the same response as an unknown username, so this endpoint cannot be
 used to probe for account existence across tenants. Root/unscoped callers may update
-any account. A caller may also only grant a `permissions` entry it itself holds —
+any account, subject to the tenant-crossing boundary (see
+[Tenant Scope](#tenant-scope)). A caller may also only grant a `permissions` entry it itself holds —
 independent of the tenant check.
 
 **Request body:**
@@ -4406,7 +4821,14 @@ The Accounts page lists an account's certificate bindings and binds, revokes and
 
 **Authentication:** Required  
 **Required permission:** `cert-binding:bind`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="cert-binding:bind"` in the challenge. The root agent account does not hold
+`cert-binding:bind`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** the target account must be within the caller's own tenant
 subtree, checked after confirming the account exists — an unknown username
@@ -4531,7 +4953,14 @@ Atomically bind a new certificate and revoke the old one as a single resumable o
 
 **Authentication:** Required  
 **Required permission:** `cert-binding:rotate`  
-**Assurance:** Strong session required
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="cert-binding:rotate"` in the challenge. The root agent account does not hold
+`cert-binding:rotate`, so only a root-scope account with a passkey completes this request.
+A tenant-scoped account, a person or an agent, is refused on the presence routes with
+`403 INSUFFICIENT_PERMISSIONS`, and an API key on this route.
 
 **Tenant scope:** same rule as bind above — an unknown username returns
 `404 ACCOUNT_NOT_FOUND`; an existing but out-of-subtree account returns

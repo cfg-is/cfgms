@@ -26,7 +26,7 @@ func init() {
 // build, bypass mode skips signature verification.
 func TestBypassModePassesUnsignedBundle(t *testing.T) {
 	rt := runtime.NewModuleRuntime(shortBaseDir(t))
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeBypass, nil)
 	require.NoError(t, err)
@@ -40,7 +40,7 @@ func TestBypassModeIgnoresUnresolvableAdditionalPublishers(t *testing.T) {
 	require.NoError(t, err)
 
 	rt := testEnforcerRuntimeWithKnownPublishers(t, cfgmsPub, nil)
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeBypass, []string{"vendor-missing"})
 	require.NoError(t, err, "bypass must not resolve additional_publishers")

@@ -8,13 +8,18 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,15 +36,61 @@ type selfFetchServerConfig struct {
 	sha256Override string // X-CFGMS-SHA256 override; empty = real digest of content
 	publisher      string // X-CFGMS-Publisher; empty = "cfgms"
 	okTenants      map[string]bool
+	// routeOKTenants, when it has an entry for a route prefix, replaces okTenants for that route.
+	routeOKTenants map[string]map[string]bool
+	// routeStatus forces a status code for every request on a route prefix.
+	routeStatus map[string]int
+}
+
+// selfFetchRequest is one request the fake controller saw.
+type selfFetchRequest struct {
+	path   string
+	tenant string
+}
+
+// selfFetchRecorder records requests from the handler goroutine.
+type selfFetchRecorder struct {
+	mu   sync.Mutex
+	reqs []selfFetchRequest
+}
+
+func (r *selfFetchRecorder) add(req selfFetchRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reqs = append(r.reqs, req)
+}
+
+func (r *selfFetchRecorder) seen() []selfFetchRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]selfFetchRequest(nil), r.reqs...)
 }
 
 // newSelfFetchServer returns an HTTPS test server serving the steward-binary public GET
 // with the signature/publisher/sha headers, honoring per-tenant 200/404 for fallback tests.
 func newSelfFetchServer(t *testing.T, cfg selfFetchServerConfig) *httptest.Server {
 	t.Helper()
-	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv, _ := newRecordingSelfFetchServer(t, cfg)
+	return srv
+}
+
+// newRecordingSelfFetchServer is newSelfFetchServer plus a record of the requests seen.
+func newRecordingSelfFetchServer(t *testing.T, cfg selfFetchServerConfig) (*httptest.Server, *selfFetchRecorder) {
+	t.Helper()
+	rec := &selfFetchRecorder{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tenant := r.URL.Query().Get("tenant")
-		if cfg.okTenants != nil && !cfg.okTenants[tenant] {
+		rec.add(selfFetchRequest{path: r.URL.Path, tenant: tenant})
+		route := path.Dir(path.Dir(path.Dir(r.URL.Path)))
+		if code, ok := cfg.routeStatus[route]; ok {
+			w.WriteHeader(code)
+			return
+		}
+		okTenants := cfg.okTenants
+		if rt, ok := cfg.routeOKTenants[route]; ok {
+			okTenants = rt
+		}
+		if okTenants != nil && !okTenants[tenant] {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -58,6 +109,7 @@ func newSelfFetchServer(t *testing.T, cfg selfFetchServerConfig) *httptest.Serve
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(cfg.content)
 	}))
+	return srv, rec
 }
 
 // selfFetchClient wires a TransportClient for self-fetch tests: injectable HTTPS client,
@@ -272,4 +324,177 @@ func TestSelfFetch_NotConfigured(t *testing.T) {
 	// controllerHTTPSBaseURL deliberately left empty.
 	err := c.selfFetchDesiredVersion(context.Background(), "v99.0.0")
 	require.ErrorIs(t, err, errSelfFetchNotConfigured)
+}
+
+// selfFetchRoutePaths returns the exact request path of each route for desired on the host.
+func selfFetchRoutePaths(desired string) (authenticated, public string) {
+	suffix := fmt.Sprintf("/%s/%s/%s", desired, runtime.GOOS, runtime.GOARCH)
+	return stewardBinaryAuthenticatedRoute + suffix, stewardBinaryPublicRoute + suffix
+}
+
+func countSelfFetchPath(reqs []selfFetchRequest, p string) int {
+	n := 0
+	for _, r := range reqs {
+		if r.path == p {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSelfFetch_UsesAuthenticatedRoute: the steward asks the steward-authenticated route
+// first, and a controller serving only that route never sees the anonymous one.
+func TestSelfFetch_UsesAuthenticatedRoute(t *testing.T) {
+	const desired = "v99.0.0"
+	content := []byte("authenticated-route steward binary")
+	ts, sign := testPublisher(t, "cfgms")
+	sig := sign(computeSHA256(content), desired)
+	authPath, publicPath := selfFetchRoutePaths(desired)
+
+	srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+		content: content, signature: sig,
+		routeOKTenants: map[string]map[string]bool{
+			stewardBinaryAuthenticatedRoute: {"test-tenant": true},
+			stewardBinaryPublicRoute:        {},
+		},
+	})
+	defer srv.Close()
+
+	c, swapped := selfFetchClient(t, srv, ts)
+	require.NoError(t, c.selfFetchDesiredVersion(context.Background(), desired))
+	assert.True(t, *swapped, "launcher swap must fire on a successful self-fetch")
+
+	reqs := rec.seen()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, authPath, reqs[0].path)
+	assert.Equal(t, "test-tenant", reqs[0].tenant)
+	assert.Zero(t, countSelfFetchPath(reqs, publicPath), "the anonymous route must not be requested")
+}
+
+// TestSelfFetch_FallsBackToPublicRouteOn404: the anonymous route is used only when the
+// authenticated route answered 404 under every tenant.
+func TestSelfFetch_FallsBackToPublicRouteOn404(t *testing.T) {
+	const desired = "v99.0.0"
+	content := []byte("fallback steward binary")
+	ts, sign := testPublisher(t, "cfgms")
+	sig := sign(computeSHA256(content), desired)
+	authPath, publicPath := selfFetchRoutePaths(desired)
+
+	t.Run("old controller: authenticated route 404 under every tenant", func(t *testing.T) {
+		srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+			content: content, signature: sig,
+			routeStatus:    map[string]int{stewardBinaryAuthenticatedRoute: http.StatusNotFound},
+			routeOKTenants: map[string]map[string]bool{stewardBinaryPublicRoute: {"test-tenant": true}},
+		})
+		defer srv.Close()
+		c, swapped := selfFetchClient(t, srv, ts)
+
+		require.NoError(t, c.selfFetchDesiredVersion(context.Background(), desired))
+		assert.True(t, *swapped)
+
+		want := []selfFetchRequest{
+			{authPath, "test-tenant"}, {authPath, "default"}, {publicPath, "test-tenant"},
+		}
+		assert.Equal(t, want, rec.seen())
+	})
+
+	for name, status := range map[string]int{
+		"authenticated route 500 does not fall back": http.StatusInternalServerError,
+		"authenticated route 403 does not fall back": http.StatusForbidden,
+		"authenticated route 429 does not fall back": http.StatusTooManyRequests,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+				content: content, signature: sig,
+				routeStatus: map[string]int{stewardBinaryAuthenticatedRoute: status},
+			})
+			defer srv.Close()
+			c, swapped := selfFetchClient(t, srv, ts)
+
+			err := c.selfFetchDesiredVersion(context.Background(), desired)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "self-fetch: download failed")
+			assert.False(t, *swapped)
+			assert.Equal(t, []selfFetchRequest{{authPath, "test-tenant"}}, rec.seen(),
+				"the attempt ends at the first answer that is not 404: no next tenant, no anonymous route")
+		})
+	}
+
+	t.Run("a tampered binary delivered by the fallback is refused", func(t *testing.T) {
+		tampered := append([]byte{}, content...)
+		tampered[0] ^= 0xff
+		srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+			content: tampered, signature: sig,
+			routeStatus:    map[string]int{stewardBinaryAuthenticatedRoute: http.StatusNotFound},
+			routeOKTenants: map[string]map[string]bool{stewardBinaryPublicRoute: {"test-tenant": true}},
+		})
+		defer srv.Close()
+		c, swapped := selfFetchClient(t, srv, ts)
+
+		require.Error(t, c.selfFetchDesiredVersion(context.Background(), desired))
+		assert.False(t, *swapped, "bytes the signature does not cover must not be swapped in")
+		assert.Equal(t, 1, countSelfFetchPath(rec.seen(), publicPath))
+	})
+
+	t.Run("authenticated route 404 under own tenant, 200 under default", func(t *testing.T) {
+		srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+			content: content, signature: sig,
+			routeOKTenants: map[string]map[string]bool{
+				stewardBinaryAuthenticatedRoute: {"default": true},
+				stewardBinaryPublicRoute:        {},
+			},
+		})
+		defer srv.Close()
+		c, swapped := selfFetchClient(t, srv, ts)
+
+		require.NoError(t, c.selfFetchDesiredVersion(context.Background(), desired))
+		assert.True(t, *swapped)
+		assert.Equal(t, []selfFetchRequest{{authPath, "test-tenant"}, {authPath, "default"}}, rec.seen())
+	})
+
+	t.Run("both routes 404 under every tenant", func(t *testing.T) {
+		srv, rec := newRecordingSelfFetchServer(t, selfFetchServerConfig{
+			content: content, signature: sig,
+			okTenants: map[string]bool{},
+		})
+		defer srv.Close()
+		c, swapped := selfFetchClient(t, srv, ts)
+
+		err := c.selfFetchDesiredVersion(context.Background(), desired)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		assert.True(t, strings.Contains(err.Error(), "under any tenant"))
+		assert.False(t, *swapped)
+		assert.Len(t, rec.seen(), 4)
+
+		c.mu.RLock()
+		certStoreDir := c.certStoreDir
+		c.mu.RUnlock()
+		leftovers, globErr := filepath.Glob(filepath.Join(certStoreDir, "upgrades", "*"))
+		require.NoError(t, globErr)
+		assert.Empty(t, leftovers, "temp file must be removed")
+	})
+}
+
+func TestSelfFetch_No429Retry(t *testing.T) {
+	ts, _ := testPublisher(t, "cfgms")
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c, swapped := selfFetchClient(t, srv, ts)
+	c.mu.Lock()
+	c.tenantID = "default"
+	c.pushDownloadJitter = func() time.Duration { return 0 }
+	c.mu.Unlock()
+
+	err := c.selfFetchDesiredVersion(context.Background(), "v99.0.0")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errUpgradeHTTPStatus), "error must wrap errUpgradeHTTPStatus: %v", err)
+	assert.Equal(t, int32(1), hits.Load(), "self-fetch must not retry a 429")
+	assert.False(t, *swapped, "nothing may be swapped")
 }

@@ -44,6 +44,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `security_profile` | string | `"development"` | optional | Deployment security profile: `development`, `test`, or fail-closed `public-beta`. See [`ValidateExecutionSecurity`](#controller-validation) for what `public-beta` enforces. |
 | `execution` | object | `{}` | optional | Controller-issued execution security policy (`ExecutionSecurityConfig`); one key, below |
 | `execution.require_signed_adhoc` | boolean | `false` | required `true` in `public-beta` | Require operator content signatures and controller-signed command envelopes for ad-hoc execution |
+| `session_key_algorithms` | list of strings | unset (`ES384`, `ES256`) | optional | Device key algorithms a session may be bound with (ADR-014 Amendment 1). Only `ES384` and `ES256` are accepted; an unknown name or an empty list fails start-up. Removing an algorithm ends the sessions bound with it: they are refused from the next request. |
 | `listen_addr` | string | `"127.0.0.1:8080"` | optional | REST API (HTTPS) listen address |
 | `metrics_listen_addr` | string | `""` | **required** | Dedicated HTTPS listener for product metrics. Deliberately has no default: must be an explicit loopback or private IP literal plus a fixed numeric port (`ValidatePrivateListenerAddress`). Startup fails when absent. |
 | `internal_listen_addr` | string | `""` | required for `ha.mode: cluster` | Private HTTPS listener for controller-to-controller Raft traffic. Same loopback-or-private rule as `metrics_listen_addr`; never Internet-published. Ignored outside cluster mode. |
@@ -63,6 +64,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `ha` | object | see [`ha`](#ha) | optional | Deployment mode selection |
 | `deployment_rings` | object | see [`deployment_rings`](#deployment_rings) | optional | Ordered deployment ring set for fleet version management. Absent applies the built-in four-ring set. |
 | `tenant_admin` | object | see [`tenant_admin`](#tenant_admin) | optional | Global tenant-administration policy (ADR-027) |
+| `steward_binary_download` | object | see [`steward_binary_download`](#steward_binary_download) | optional | Sizing of the steward-authenticated binary download route. Absent applies the defaults. |
 | `webauthn` | object | see [`webauthn`](#webauthn) | optional | Browser passkey relying party. Absent leaves the passkey endpoints answering 503. |
 | `notifications` | object | see [`notifications`](#notifications) | optional | Outbound notification delivery. Absent leaves email delivery disabled. |
 | `realm_id` | string | `""` | required for `ha.mode: cluster` in production | Deployment-wide realm qualifier naming this cell (ADR-032 Decision 3). Must be a single DNS label (lowercase alphanumeric and hyphens, no leading/trailing hyphen, at most 63 chars). A malformed value refuses to start on any deployment shape; a `CFGMS_TELEMETRY_ENVIRONMENT=production` controller with `ha.mode: cluster` also refuses to start when unset (`tenant.EnforceRealmGuard`). |
@@ -73,6 +75,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 |---|---|
 | `CFGMS_SECURITY_PROFILE` | `security_profile` (cannot downgrade a configured `public-beta`) |
 | `CFGMS_EXECUTION_REQUIRE_SIGNED_ADHOC` | `execution.require_signed_adhoc` |
+| `CFGMS_SESSION_KEY_ALGORITHMS` | `session_key_algorithms` (comma-separated) |
 | `CFGMS_LISTEN_ADDR` | `listen_addr` |
 | `CFGMS_HTTP_LISTEN_ADDR` | `listen_addr` (same field, applied later, so it wins) |
 | `CFGMS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` |
@@ -85,7 +88,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `CFGMS_AUDIT_SINK` | `audit.sink` (lower-cased) |
 
 `internal_listen_addr`, `internal_delivery_listen_addr`, `admin_bundle_path`, `blob_storage`,
-`deployment_rings`, `tenant_admin`, `webauthn`, `notifications` and `realm_id` have no environment override.
+`deployment_rings`, `tenant_admin`, `steward_binary_download`, `webauthn`, `notifications` and `realm_id` have no environment override.
 
 > **`cert_path` resolution (Issue #3197).** A relative `cert_path` read *from a config
 > file* is anchored to that file's directory as the file is loaded, which is what makes it
@@ -428,6 +431,18 @@ startup otherwise.
 | `delete_hold_period` | duration | `"720h"` (30 days, `GetDeleteHoldPeriod`) | optional | Minimum time between a tenant deletion request and its approval |
 | `delete_requires_dual_control` | boolean | `true` (`GetDeleteRequiresDualControl`) | optional | Whether the operator who requested a tenant deletion may also approve it (`true` means they may not) |
 | `break_glass_requires_second_approver` | boolean | `false` (`GetBreakGlassRequiresSecondApprover`) | optional | Whether a tenant-crossing break-glass invocation is created `pending` until a different root-scoped principal approves it (read at startup). See the [tenant support access guide](../operations/tenant-support-access.md#second-approver) |
+
+---
+
+### `steward_binary_download`
+
+`features/controller/config/config.go` `StewardBinaryDownloadConfig`. Validated at load by
+`Config.ValidateStewardBinaryDownload`. The block is read from the config file only
+(there is no environment override for `steward_binary_download.max_concurrent`).
+
+| YAML field | Type | Default | Req | Description |
+|---|---|---|---|---|
+| `max_concurrent` | integer | `256` (`GetMaxConcurrent`, `DefaultStewardBinaryDownloadMaxConcurrent`) | optional | Maximum number of steward binary downloads in flight on this controller node on the steward-authenticated route `GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}`. Per node: each node reads its own `controller.cfg` and counts only its own downloads. At least 1; a lower value fails config load. A download over the cap is answered `429` with a `Retry-After` header. See [Fleet Upgrades](../deployment/fleet-upgrades.md#sizing-steward_binary_downloadmax_concurrent) for sizing. |
 
 ---
 
@@ -777,6 +792,8 @@ Run inside `LoadWithPath` at startup, in this order:
 | `Config.ValidateExecutionSecurity` | `security_profile` is `development`, `test`, or `public-beta`. `public-beta` additionally requires `execution.require_signed_adhoc: true`, a `transport` block, `certificate.enable_cert_management: true`, and `transport.use_cert_manager: true`. |
 | `ValidateCAPath` | The final component of `certificate.ca_path` is `ca` |
 | `Config.ValidateWebAuthn` | `rp_origins` non-empty and all `https://` when `rp_id` is set; `rp_origins` without `rp_id` is rejected; no `allow_software_authenticators.tenants` entry is empty or padded with whitespace |
+| `Config.ValidateSessionKeyAlgorithms` | `session_key_algorithms`, when set, is non-empty and names only `ES384` or `ES256` |
+| `Config.ValidateStewardBinaryDownload` | A set `steward_binary_download.max_concurrent` is at least 1. A lower value fails load (`steward_binary_download.max_concurrent must be at least 1, got <n>`) and the controller does not start. |
 
 Run later, at server start:
 

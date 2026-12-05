@@ -37,6 +37,7 @@ func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
 		InlineContent: r.InlineContent, Shell: string(r.Shell),
 		JobCount: r.JobCount, CompletedJobs: r.CompletedJobs, FailedJobs: r.FailedJobs,
 		Kind: r.Kind, ActionJSON: r.ActionJSON,
+		ScriptVersion: r.ScriptVersion, ScriptHash: r.ScriptHash, ScriptVersionRequested: r.ScriptVersionRequested,
 	}, nil
 }
 
@@ -47,6 +48,7 @@ func fromBusinessRun(b *business.ScriptRun) *RunRecord {
 		Shell: scriptmodule.ShellType(b.Shell), JobCount: b.JobCount,
 		CompletedJobs: b.CompletedJobs, FailedJobs: b.FailedJobs,
 		Kind: b.Kind, ActionJSON: b.ActionJSON,
+		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash, ScriptVersionRequested: b.ScriptVersionRequested,
 	}
 	if len(b.FilterJSON) > 0 {
 		_ = json.Unmarshal(b.FilterJSON, &r.Filter)
@@ -60,6 +62,7 @@ func fromBusinessJob(b *business.ScriptRunJob) *JobRecord {
 		Status: JobStatus(b.Status), CreatedAt: b.CreatedAt, CompletedAt: b.CompletedAt,
 		Output: b.Output, Stderr: b.Stderr, ExitCode: b.ExitCode,
 		ResultCode: b.ResultCode, DispatchedAt: b.DispatchedAt,
+		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash,
 	}
 }
 
@@ -69,6 +72,7 @@ func toBusinessJob(j *JobRecord) *business.ScriptRunJob {
 		Status: string(j.Status), CreatedAt: j.CreatedAt, CompletedAt: j.CompletedAt,
 		Output: j.Output, Stderr: j.Stderr, ExitCode: j.ExitCode,
 		ResultCode: j.ResultCode, DispatchedAt: j.DispatchedAt,
+		ScriptVersion: j.ScriptVersion, ScriptHash: j.ScriptHash,
 	}
 }
 

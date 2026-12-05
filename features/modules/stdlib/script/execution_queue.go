@@ -38,16 +38,14 @@ func (e *JobAlreadyTerminalError) Is(target error) bool { return target == ErrJo
 // are automatically re-queued for retry on next steward reconnect.
 type ExecutionQueue struct {
 	store           QueueStore
-	scriptRepo      ScriptRepository // optional; used for latest-version content resolution
+	scriptRepo      ScriptRepository // optional; the library a pinned or unpinned execution is resolved from
 	monitor         *ExecutionMonitor
-	keyManager      *EphemeralKeyManager
 	tracker         ExecutionTracker // optional; writes durable audit records on terminal state
 	guardMu         sync.RWMutex
 	guardResolver   GuardResolver        // optional; a guarded command is cancelled when none is registered
-	scopeLookup     PrivilegeScopeLookup // optional; current RequiredAPIScope for a pinned script
+	scopeLookup     PrivilegeScopeLookup // optional; current RequiredAPIScope, read for an execution that refuses API access
 	maxAge          time.Duration        // Maximum time to keep queued executions
 	dispatchTimeout time.Duration        // Maximum time a dispatched execution may wait before re-queue
-	controllerURL   string               // Controller external URL for script callbacks
 	stopCh          chan struct{}
 	stopOnce        sync.Once
 }
@@ -57,25 +55,23 @@ type ExecutionQueue struct {
 func (q *ExecutionQueue) ScriptRepository() ScriptRepository { return q.scriptRepo }
 
 // QueuedExecution represents a script execution waiting for a device to come online.
-// ScriptRef identifies the script in the repository; actual content is resolved
-// at dispatch time via ScriptRepository.Get(ScriptRef, "").
+// ScriptRef identifies the script in the repository. A library execution is bound
+// to one version by WithPin when it is queued; prepare delivers that version or
+// fails with ErrPinMismatch.
 type QueuedExecution struct {
-	ExecutionID       string                 `json:"execution_id"`
-	ScriptID          string                 `json:"script_id"`
-	ScriptVersion     string                 `json:"script_version"` // empty = resolve latest at dispatch
-	ScriptRef         string                 `json:"script_ref"`     // script identifier in the repository
-	Shell             ShellType              `json:"shell"`
-	Parameters        map[string]string      `json:"parameters"`
-	Environment       map[string]string      `json:"environment"`
-	Timeout           time.Duration          `json:"timeout"`
-	QueuedAt          time.Time              `json:"queued_at"`
-	ExpiresAt         time.Time              `json:"expires_at"`
-	State             QueueState             `json:"state"`
-	GenerateAPIKey    bool                   `json:"generate_api_key"`
-	APIKeyTTL         time.Duration          `json:"api_key_ttl"`
-	APIKeyPermissions []string               `json:"api_key_permissions"`
-	ExecutionContext  ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
-	Metadata          map[string]interface{} `json:"metadata"`
+	ExecutionID      string                 `json:"execution_id"`
+	ScriptID         string                 `json:"script_id"`
+	ScriptVersion    string                 `json:"script_version"` // not stored by the queue: WithPin fixes the version, an entry without a pin resolves the latest at prepare
+	ScriptRef        string                 `json:"script_ref"`     // script identifier in the repository
+	Shell            ShellType              `json:"shell"`
+	Parameters       map[string]string      `json:"parameters"`
+	Environment      map[string]string      `json:"environment"`
+	Timeout          time.Duration          `json:"timeout"`
+	QueuedAt         time.Time              `json:"queued_at"`
+	ExpiresAt        time.Time              `json:"expires_at"`
+	State            QueueState             `json:"state"`
+	ExecutionContext ExecutionContext       `json:"execution_context,omitempty"` // run-as context (system or logged_in_user)
+	Metadata         map[string]interface{} `json:"metadata"`
 	// Kind is QueueKindStewardAction for a structured steward action (Action is
 	// then set); empty or QueueKindScript for a script execution.
 	Kind   string             `json:"kind,omitempty"`
@@ -100,12 +96,9 @@ const MetaOperatorPrincipal = "operator_principal"
 // If scriptRepo is nil, PrepareExecutionForDevice will leave ScriptContent empty.
 // If maxAge is 0, defaults to 24 hours.
 // If dispatchTimeout is 0, defaults to 1 hour.
-// If controllerURL is empty, defaults to "https://localhost:8080".
 func NewExecutionQueue(
 	monitor *ExecutionMonitor,
-	keyManager *EphemeralKeyManager,
 	maxAge time.Duration,
-	controllerURL string,
 	store QueueStore,
 	scriptRepo ScriptRepository,
 	dispatchTimeout time.Duration,
@@ -116,9 +109,6 @@ func NewExecutionQueue(
 	if dispatchTimeout == 0 {
 		dispatchTimeout = 1 * time.Hour
 	}
-	if controllerURL == "" {
-		controllerURL = "https://localhost:8080"
-	}
 	if store == nil {
 		store = NewInMemoryQueueStore()
 	}
@@ -127,10 +117,8 @@ func NewExecutionQueue(
 		store:           store,
 		scriptRepo:      scriptRepo,
 		monitor:         monitor,
-		keyManager:      keyManager,
 		maxAge:          maxAge,
 		dispatchTimeout: dispatchTimeout,
-		controllerURL:   controllerURL,
 		stopCh:          make(chan struct{}),
 	}
 
@@ -162,24 +150,21 @@ func (q *ExecutionQueue) QueueExecution(deviceID string, execution *QueuedExecut
 	}
 
 	entry := &QueueEntry{
-		ExecutionID:       execution.ExecutionID,
-		DeviceID:          deviceID,
-		ScriptRef:         scriptRef,
-		Shell:             execution.Shell,
-		Parameters:        execution.Parameters,
-		Environment:       execution.Environment,
-		Timeout:           execution.Timeout,
-		QueuedAt:          execution.QueuedAt,
-		ExpiresAt:         execution.ExpiresAt,
-		State:             QueueStateQueued,
-		ParamHash:         ComputeParamHash(scriptRef, deviceID, execution.Parameters, execution.Kind, execution.Action),
-		GenerateAPIKey:    execution.GenerateAPIKey,
-		APIKeyTTL:         execution.APIKeyTTL,
-		APIKeyPermissions: execution.APIKeyPermissions,
-		ExecutionContext:  execution.ExecutionContext,
-		Metadata:          metadata,
-		Kind:              execution.Kind,
-		Action:            execution.Action,
+		ExecutionID:      execution.ExecutionID,
+		DeviceID:         deviceID,
+		ScriptRef:        scriptRef,
+		Shell:            execution.Shell,
+		Parameters:       execution.Parameters,
+		Environment:      execution.Environment,
+		Timeout:          execution.Timeout,
+		QueuedAt:         execution.QueuedAt,
+		ExpiresAt:        execution.ExpiresAt,
+		State:            QueueStateQueued,
+		ParamHash:        ComputeParamHash(scriptRef, deviceID, execution.Parameters, execution.Kind, execution.Action),
+		ExecutionContext: execution.ExecutionContext,
+		Metadata:         metadata,
+		Kind:             execution.Kind,
+		Action:           execution.Action,
 	}
 
 	if err := q.store.Enqueue(entry); err != nil {
@@ -356,10 +341,11 @@ func buildQueueTrackingRecord(entry *QueueEntry, state QueueState, result *Execu
 }
 
 // PrepareExecutionForDevice prepares an execution for immediate delivery to a device.
-// It generates ephemeral API keys just-in-time and resolves the latest script content
-// from the script repository. When the repository is a TenantScriptResolver the
-// library is resolved for tenantID (or Metadata["tenant_id"]) and a missing tenant
-// fails closed.
+// It resolves the script content from the script repository: the pinned version, or
+// the latest for an entry without a pin. The prepared environment carries only the
+// execution's own variables; a script run is never given an API key. When the
+// repository is a TenantScriptResolver an unpinned entry is resolved for tenantID
+// (or Metadata["tenant_id"]) and a missing tenant fails closed.
 func (q *ExecutionQueue) PrepareExecutionForDevice(ctx context.Context, deviceID, tenantID string, execution *QueuedExecution) (*PreparedExecution, error) {
 	// Second guard evaluation: the last check before the bytes go to the steward.
 	if err := q.checkGuard(ctx, execution); err != nil {
@@ -390,10 +376,6 @@ func (q *ExecutionQueue) PrepareExecutionForDevice(ctx context.Context, deviceID
 
 	for k, v := range execution.Environment {
 		prepared.Environment[k] = v
-	}
-
-	if err := q.attachEphemeralKey(prepared, deviceID, tenantID, execution); err != nil {
-		return nil, err
 	}
 
 	return prepared, nil
@@ -462,53 +444,6 @@ func setPreparedContent(prepared *PreparedExecution, script *VersionedScript, ex
 	}
 }
 
-// attachEphemeralKey generates the ephemeral API key just-in-time when the
-// execution requests one and a key manager is wired.
-func (q *ExecutionQueue) attachEphemeralKey(prepared *PreparedExecution, deviceID, tenantID string, execution *QueuedExecution) error {
-	if !execution.GenerateAPIKey {
-		return nil
-	}
-	if execution.pin != nil || execution.guard != nil {
-		return ErrAPIScopeNotGrantable
-	}
-	if q.keyManager == nil {
-		return nil
-	}
-
-	ttl := execution.APIKeyTTL
-	if ttl == 0 {
-		ttl = 1 * time.Hour
-	}
-
-	permissions := execution.APIKeyPermissions
-	if len(permissions) == 0 {
-		permissions = ScriptCallbackPermissions()
-	}
-
-	apiKey, err := q.keyManager.GenerateKey(
-		execution.ScriptID,
-		execution.ExecutionID,
-		tenantID,
-		deviceID,
-		ttl,
-		permissions,
-		0, // unlimited usage
-	)
-	if err != nil {
-		return fmt.Errorf("failed to generate ephemeral API key: %w", err)
-	}
-
-	prepared.Environment["CFGMS_API_KEY"] = apiKey.Key
-	prepared.Environment["CFGMS_EXECUTION_ID"] = execution.ExecutionID
-	prepared.Environment["CFGMS_DEVICE_ID"] = deviceID
-	prepared.Environment["CFGMS_TENANT_ID"] = tenantID
-	prepared.Environment["CFGMS_CONTROLLER_URL"] = q.controllerURL
-
-	prepared.EphemeralKey = apiKey.Key
-	prepared.KeyExpiresAt = apiKey.ExpiresAt
-	return nil
-}
-
 // PreparedExecution represents a script execution ready for immediate delivery.
 type PreparedExecution struct {
 	ExecutionID   string            `json:"execution_id"`
@@ -518,8 +453,6 @@ type PreparedExecution struct {
 	Shell         ShellType         `json:"shell"`
 	Timeout       time.Duration     `json:"timeout"`
 	Environment   map[string]string `json:"environment"`
-	EphemeralKey  string            `json:"ephemeral_key,omitempty"`
-	KeyExpiresAt  time.Time         `json:"key_expires_at,omitempty"`
 	PreparedAt    time.Time         `json:"prepared_at"`
 
 	// Library identity and stored signature, set for a library run only. The
@@ -605,49 +538,29 @@ func (q *ExecutionQueue) performMaintenance() {
 func (q *ExecutionQueue) Stop() {
 	q.stopOnce.Do(func() {
 		close(q.stopCh)
-		if q.keyManager != nil {
-			q.keyManager.Stop()
-		}
 	})
 }
 
 // entryToQueued converts a QueueEntry to a QueuedExecution for API compatibility.
 func entryToQueued(entry *QueueEntry) *QueuedExecution {
 	exec := &QueuedExecution{
-		ExecutionID:       entry.ExecutionID,
-		ScriptID:          entry.ScriptRef, // ScriptRef doubles as ScriptID
-		ScriptRef:         entry.ScriptRef,
-		Shell:             entry.Shell,
-		Timeout:           entry.Timeout,
-		QueuedAt:          entry.QueuedAt,
-		ExpiresAt:         entry.ExpiresAt,
-		State:             entry.State,
-		GenerateAPIKey:    entry.GenerateAPIKey,
-		APIKeyTTL:         entry.APIKeyTTL,
-		APIKeyPermissions: entry.APIKeyPermissions,
-		ExecutionContext:  entry.ExecutionContext,
-		Kind:              entry.Kind,
+		ExecutionID:      entry.ExecutionID,
+		ScriptID:         entry.ScriptRef, // ScriptRef doubles as ScriptID
+		ScriptRef:        entry.ScriptRef,
+		Shell:            entry.Shell,
+		Timeout:          entry.Timeout,
+		QueuedAt:         entry.QueuedAt,
+		ExpiresAt:        entry.ExpiresAt,
+		State:            entry.State,
+		ExecutionContext: entry.ExecutionContext,
+		Kind:             entry.Kind,
 	}
 
-	if entry.Action != nil {
-		action := *entry.Action
-		if entry.Action.Parameters != nil {
-			action.Parameters = make(map[string]string, len(entry.Action.Parameters))
-			for k, v := range entry.Action.Parameters {
-				action.Parameters[k] = v
-			}
-		}
-		exec.Action = &action
-	}
+	exec.Action = entry.Action.clone()
 
 	// maps.Clone keeps a nil map nil and copies a non-nil one.
 	exec.Parameters = maps.Clone(entry.Parameters)
 	exec.Environment = maps.Clone(entry.Environment)
-
-	if entry.APIKeyPermissions != nil {
-		exec.APIKeyPermissions = make([]string, len(entry.APIKeyPermissions))
-		copy(exec.APIKeyPermissions, entry.APIKeyPermissions)
-	}
 
 	if entry.Metadata != nil {
 		exec.Metadata = make(map[string]interface{}, len(entry.Metadata))

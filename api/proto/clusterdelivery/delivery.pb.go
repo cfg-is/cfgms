@@ -25,6 +25,56 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// CommandEventType is the terminal outcome a steward reported for a command.
+type CommandEventType int32
+
+const (
+	CommandEventType_COMMAND_EVENT_TYPE_UNSPECIFIED CommandEventType = 0
+	CommandEventType_COMMAND_EVENT_TYPE_COMPLETED   CommandEventType = 1
+	CommandEventType_COMMAND_EVENT_TYPE_FAILED      CommandEventType = 2
+)
+
+// Enum value maps for CommandEventType.
+var (
+	CommandEventType_name = map[int32]string{
+		0: "COMMAND_EVENT_TYPE_UNSPECIFIED",
+		1: "COMMAND_EVENT_TYPE_COMPLETED",
+		2: "COMMAND_EVENT_TYPE_FAILED",
+	}
+	CommandEventType_value = map[string]int32{
+		"COMMAND_EVENT_TYPE_UNSPECIFIED": 0,
+		"COMMAND_EVENT_TYPE_COMPLETED":   1,
+		"COMMAND_EVENT_TYPE_FAILED":      2,
+	}
+)
+
+func (x CommandEventType) Enum() *CommandEventType {
+	p := new(CommandEventType)
+	*p = x
+	return p
+}
+
+func (x CommandEventType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CommandEventType) Descriptor() protoreflect.EnumDescriptor {
+	return file_clusterdelivery_delivery_proto_enumTypes[0].Descriptor()
+}
+
+func (CommandEventType) Type() protoreflect.EnumType {
+	return &file_clusterdelivery_delivery_proto_enumTypes[0]
+}
+
+func (x CommandEventType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CommandEventType.Descriptor instead.
+func (CommandEventType) EnumDescriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{0}
+}
+
 // DeliverCommandRequest carries the target steward and the full signed
 // command envelope, wire-encoded exactly as pkg/controlplane/providers/grpc
 // encodes it for direct steward delivery (see convert.go's
@@ -172,6 +222,159 @@ func (x *DeliverCommandResponse) GetMessage() string {
 	return ""
 }
 
+// CommandEventReport identifies one command and how it ended.
+type CommandEventReport struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StewardId     string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
+	CommandId     string                 `protobuf:"bytes,2,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
+	EventType     CommandEventType       `protobuf:"varint,3,opt,name=event_type,json=eventType,proto3,enum=cfgms.clusterdelivery.CommandEventType" json:"event_type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommandEventReport) Reset() {
+	*x = CommandEventReport{}
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommandEventReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommandEventReport) ProtoMessage() {}
+
+func (x *CommandEventReport) ProtoReflect() protoreflect.Message {
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommandEventReport.ProtoReflect.Descriptor instead.
+func (*CommandEventReport) Descriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *CommandEventReport) GetStewardId() string {
+	if x != nil {
+		return x.StewardId
+	}
+	return ""
+}
+
+func (x *CommandEventReport) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
+	}
+	return ""
+}
+
+func (x *CommandEventReport) GetEventType() CommandEventType {
+	if x != nil {
+		return x.EventType
+	}
+	return CommandEventType_COMMAND_EVENT_TYPE_UNSPECIFIED
+}
+
+// ReportCommandEventsRequest carries the events in the order they were queued.
+type ReportCommandEventsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Events        []*CommandEventReport  `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportCommandEventsRequest) Reset() {
+	*x = ReportCommandEventsRequest{}
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportCommandEventsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportCommandEventsRequest) ProtoMessage() {}
+
+func (x *ReportCommandEventsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportCommandEventsRequest.ProtoReflect.Descriptor instead.
+func (*ReportCommandEventsRequest) Descriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ReportCommandEventsRequest) GetEvents() []*CommandEventReport {
+	if x != nil {
+		return x.Events
+	}
+	return nil
+}
+
+// ReportCommandEventsResponse reports which events the receiving node tracked.
+type ReportCommandEventsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// resolved has one entry per request event, in order: true when the receiving
+	// node was tracking that command and the event ended it.
+	Resolved      []bool `protobuf:"varint,1,rep,packed,name=resolved,proto3" json:"resolved,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReportCommandEventsResponse) Reset() {
+	*x = ReportCommandEventsResponse{}
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReportCommandEventsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReportCommandEventsResponse) ProtoMessage() {}
+
+func (x *ReportCommandEventsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReportCommandEventsResponse.ProtoReflect.Descriptor instead.
+func (*ReportCommandEventsResponse) Descriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ReportCommandEventsResponse) GetResolved() []bool {
+	if x != nil {
+		return x.Resolved
+	}
+	return nil
+}
+
 var File_clusterdelivery_delivery_proto protoreflect.FileDescriptor
 
 const file_clusterdelivery_delivery_proto_rawDesc = "" +
@@ -186,9 +389,25 @@ const file_clusterdelivery_delivery_proto_rawDesc = "" +
 	"\x16DeliverCommandResponse\x12\x1c\n" +
 	"\tdelivered\x18\x01 \x01(\bR\tdelivered\x12#\n" +
 	"\rnot_connected\x18\x02 \x01(\bR\fnotConnected\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage2\x80\x01\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x9a\x01\n" +
+	"\x12CommandEventReport\x12\x1d\n" +
+	"\n" +
+	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\x02 \x01(\tR\tcommandId\x12F\n" +
+	"\n" +
+	"event_type\x18\x03 \x01(\x0e2'.cfgms.clusterdelivery.CommandEventTypeR\teventType\"_\n" +
+	"\x1aReportCommandEventsRequest\x12A\n" +
+	"\x06events\x18\x01 \x03(\v2).cfgms.clusterdelivery.CommandEventReportR\x06events\"9\n" +
+	"\x1bReportCommandEventsResponse\x12\x1a\n" +
+	"\bresolved\x18\x01 \x03(\bR\bresolved*w\n" +
+	"\x10CommandEventType\x12\"\n" +
+	"\x1eCOMMAND_EVENT_TYPE_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cCOMMAND_EVENT_TYPE_COMPLETED\x10\x01\x12\x1d\n" +
+	"\x19COMMAND_EVENT_TYPE_FAILED\x10\x022\xfe\x01\n" +
 	"\x0fDeliveryService\x12m\n" +
-	"\x0eDeliverCommand\x12,.cfgms.clusterdelivery.DeliverCommandRequest\x1a-.cfgms.clusterdelivery.DeliverCommandResponseB2Z0github.com/cfgis/cfgms/api/proto/clusterdeliveryb\x06proto3"
+	"\x0eDeliverCommand\x12,.cfgms.clusterdelivery.DeliverCommandRequest\x1a-.cfgms.clusterdelivery.DeliverCommandResponse\x12|\n" +
+	"\x13ReportCommandEvents\x121.cfgms.clusterdelivery.ReportCommandEventsRequest\x1a2.cfgms.clusterdelivery.ReportCommandEventsResponseB2Z0github.com/cfgis/cfgms/api/proto/clusterdeliveryb\x06proto3"
 
 var (
 	file_clusterdelivery_delivery_proto_rawDescOnce sync.Once
@@ -202,21 +421,30 @@ func file_clusterdelivery_delivery_proto_rawDescGZIP() []byte {
 	return file_clusterdelivery_delivery_proto_rawDescData
 }
 
-var file_clusterdelivery_delivery_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_clusterdelivery_delivery_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_clusterdelivery_delivery_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_clusterdelivery_delivery_proto_goTypes = []any{
-	(*DeliverCommandRequest)(nil),  // 0: cfgms.clusterdelivery.DeliverCommandRequest
-	(*DeliverCommandResponse)(nil), // 1: cfgms.clusterdelivery.DeliverCommandResponse
-	(*transport.Command)(nil),      // 2: cfgms.transport.Command
+	(CommandEventType)(0),               // 0: cfgms.clusterdelivery.CommandEventType
+	(*DeliverCommandRequest)(nil),       // 1: cfgms.clusterdelivery.DeliverCommandRequest
+	(*DeliverCommandResponse)(nil),      // 2: cfgms.clusterdelivery.DeliverCommandResponse
+	(*CommandEventReport)(nil),          // 3: cfgms.clusterdelivery.CommandEventReport
+	(*ReportCommandEventsRequest)(nil),  // 4: cfgms.clusterdelivery.ReportCommandEventsRequest
+	(*ReportCommandEventsResponse)(nil), // 5: cfgms.clusterdelivery.ReportCommandEventsResponse
+	(*transport.Command)(nil),           // 6: cfgms.transport.Command
 }
 var file_clusterdelivery_delivery_proto_depIdxs = []int32{
-	2, // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
-	0, // 1: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
-	1, // 2: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	6, // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
+	0, // 1: cfgms.clusterdelivery.CommandEventReport.event_type:type_name -> cfgms.clusterdelivery.CommandEventType
+	3, // 2: cfgms.clusterdelivery.ReportCommandEventsRequest.events:type_name -> cfgms.clusterdelivery.CommandEventReport
+	1, // 3: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
+	4, // 4: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:input_type -> cfgms.clusterdelivery.ReportCommandEventsRequest
+	2, // 5: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
+	5, // 6: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:output_type -> cfgms.clusterdelivery.ReportCommandEventsResponse
+	5, // [5:7] is the sub-list for method output_type
+	3, // [3:5] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_clusterdelivery_delivery_proto_init() }
@@ -229,13 +457,14 @@ func file_clusterdelivery_delivery_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_clusterdelivery_delivery_proto_rawDesc), len(file_clusterdelivery_delivery_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   2,
+			NumEnums:      1,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_clusterdelivery_delivery_proto_goTypes,
 		DependencyIndexes: file_clusterdelivery_delivery_proto_depIdxs,
+		EnumInfos:         file_clusterdelivery_delivery_proto_enumTypes,
 		MessageInfos:      file_clusterdelivery_delivery_proto_msgTypes,
 	}.Build()
 	File_clusterdelivery_delivery_proto = out.File

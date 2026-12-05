@@ -19,6 +19,10 @@ var afterValidateHook func()
 // leaf open so a test can swap the leaf itself at the moment an attack would.
 var beforeLeafOpenHook func()
 
+// beforeLeafRecheckHook, when set by a test, runs after the opened leaf was
+// inspected and before its name is looked up again.
+var beforeLeafRecheckHook func()
+
 // beforeTruncateHook, when set by a test, runs in an exact-mode write after the
 // mode was narrowed and before the old content is truncated.
 var beforeTruncateHook func()
@@ -30,9 +34,9 @@ const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 // writeFileInRoot writes data to validatedPath, creating missing parent
 // directories, with every path component resolved relative to an os.Root opened
 // on basePath. A directory swapped for a link after validation cannot redirect
-// the write outside the base, and a leaf that is a link is refused. When
-// exactMode is set the file ends with exactly perm, whatever the umask and
-// whether or not it existed.
+// the write outside the base, and a leaf that is a link, or a file with more than
+// one hard link, is refused. When exactMode is set the file ends with exactly
+// perm, whatever the umask and whether or not it existed.
 func writeFileInRoot(basePath, userPath, validatedPath string, data []byte, perm os.FileMode, exactMode bool) error {
 	if afterValidateHook != nil {
 		afterValidateHook()
@@ -132,18 +136,19 @@ func writeOpenedLeaf(root *os.Root, rel string, before os.FileInfo, data []byte,
 }
 
 // fillVerifiedLeaf verifies the handle f opened at rel and replaces its content
-// with data, setting the mode to perm first when exactMode requires a change.
+// with data, setting the mode to perm first when exactMode requires a change. A
+// file with more than one hard link is refused before anything is changed.
 func fillVerifiedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo, data []byte, perm os.FileMode, exactMode bool) error {
 	opened, err := verifyOpenedLeaf(root, rel, f, before)
 	if err != nil {
 		return err
 	}
+	if multiplyLinked(opened) {
+		return ErrHardLinkedLeaf
+	}
 	current := opened.Mode() & modeBits
 	if !exactMode || current == perm.Perm() {
 		return truncateAndWrite(f, data)
-	}
-	if multiplyLinked(opened) {
-		return ErrHardLinkedLeaf
 	}
 	// Narrow, truncate, widen, write: for every open from here on, old content is
 	// never readable under bits it did not have and new content never under bits
@@ -174,7 +179,8 @@ func truncateAndWrite(f *os.File, data []byte) error {
 
 // verifyOpenedLeaf checks that f, opened at rel inside root, is a regular file and
 // is the file currently linked at rel and, when before is non-nil, the file that
-// was there before the open. It returns the handle's info.
+// was there before the open, and that rel is its only name. It returns the
+// handle's info.
 func verifyOpenedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo) (os.FileInfo, error) {
 	opened, err := f.Stat()
 	if err != nil {
@@ -186,12 +192,22 @@ func verifyOpenedLeaf(root *os.Root, rel string, f *os.File, before os.FileInfo)
 	if before != nil && !os.SameFile(before, opened) {
 		return nil, ErrSymlinkInPath
 	}
+	if beforeLeafRecheckHook != nil {
+		beforeLeafRecheckHook()
+	}
 	now, err := root.Lstat(rel)
 	if err != nil {
 		return nil, err
 	}
 	if now.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !os.SameFile(now, opened) {
 		return nil, ErrSymlinkInPath
+	}
+	// One Lstat reads the name and the link count together, so a single link here
+	// proves rel was the file's only name at that moment. The count on the handle
+	// cannot: a second name may be removed before f.Stat and put back before this
+	// Lstat.
+	if multiplyLinked(now) {
+		return nil, ErrHardLinkedLeaf
 	}
 	return opened, nil
 }

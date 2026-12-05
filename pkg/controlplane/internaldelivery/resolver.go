@@ -16,3 +16,12 @@ type NodeResolver interface {
 	// cluster member, or its delivery address cannot be determined.
 	ResolveDeliveryAddr(nodeID string) (addr string, ok bool)
 }
+
+// PeerLister is an optional capability of a NodeResolver: it lists the cluster's
+// controller nodes. ClusterAwareSender relays a command event only through a
+// resolver that has it.
+type PeerLister interface {
+	// PeerDeliveryAddrs returns the internal delivery address of every cluster node whose address is known, keyed by
+	// node ID. The local node may be included; the caller skips it.
+	PeerDeliveryAddrs() map[string]string
+}

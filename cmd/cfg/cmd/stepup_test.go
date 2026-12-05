@@ -757,7 +757,8 @@ func TestStepUp_TenantCrossing_WithoutBreakGlassEndpoint(t *testing.T) {
 // --- Software authenticator: presence challenges answered by direct begin/finish (Issue #6146) ---
 
 const (
-	guardedPresencePath       = "/api/v1/modules/approvals/test-address/approve"
+	guardedPresencePrefix     = "/api/v1/modules/" // every path under it is a presence-guarded route
+	guardedPresencePath       = guardedPresencePrefix + "approvals/test-address/approve"
 	guardedPresencePermission = "module:approve"
 	guardedPresenceChallenge  = `CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="module:approve"`
 )
@@ -791,6 +792,16 @@ type presenceController struct {
 	guarded    []string // X-Presence-Token of each guarded request ("" for the first try)
 	guardedOK  int
 	beginRPID  string // when set, the begin response names this rpId
+	// rejectTokenPlain makes the guarded route answer a request carrying a presence
+	// token with an ordinary 401 (no CFGMS-StepUp).
+	rejectTokenPlain bool
+}
+
+// setRejectTokenPlain sets rejectTokenPlain under the lock the handler reads it with.
+func (pc *presenceController) setRejectTokenPlain(v bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	pc.rejectTokenPlain = v
 }
 
 type presenceCeremony struct {
@@ -813,7 +824,7 @@ func newPresenceController(t *testing.T) *presenceController {
 			pc.begin(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/webauthn/presence/finish":
 			pc.finish(w, r)
-		case strings.HasPrefix(r.URL.Path, "/api/v1/modules/"):
+		case strings.HasPrefix(r.URL.Path, guardedPresencePrefix):
 			pc.guard(w, r)
 		default:
 			inner.ServeHTTP(w, r)
@@ -823,13 +834,17 @@ func newPresenceController(t *testing.T) *presenceController {
 }
 
 // session authenticates r as the logged-in web session with its CSRF token, as the
-// controller's session middleware does for an unsafe request.
+// controller's session middleware does for an unsafe request. A request to a guarded
+// route first runs the server's one-shot command hooks (webLoginServer.beforeCommand).
 func (pc *presenceController) session(w http.ResponseWriter, r *http.Request) (string, bool) {
 	pc.f.mu.Lock()
 	defer pc.f.mu.Unlock()
+	if strings.HasPrefix(r.URL.Path, guardedPresencePrefix) {
+		pc.f.runCommandHooks()
+	}
 	session, ok := pc.f.session(r)
 	if !ok {
-		pc.f.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		pc.f.sessionUnauthorized(w, r)
 		return "", false
 	}
 	if !pc.f.csrfOK(r, session) {
@@ -925,7 +940,13 @@ func (pc *presenceController) guard(w http.ResponseWriter, r *http.Request) {
 	pc.guarded = append(pc.guarded, token)
 	rec, live := pc.tokens[token]
 	delete(pc.tokens, token)
+	rejectPlain := pc.rejectTokenPlain
 	pc.mu.Unlock()
+
+	if token != "" && rejectPlain {
+		pc.f.fail(w, http.StatusUnauthorized, "Session expired or invalid")
+		return
+	}
 
 	if token == "" {
 		w.Header().Set("WWW-Authenticate", guardedPresenceChallenge)

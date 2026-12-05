@@ -19,7 +19,7 @@ was removed (Issue #3688), the only — CLI path to a signing credential: there 
 `--api-key` alternative.
 
 ```bash
-cfg credential request-signing-cert
+cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
 
 cfg credential request-signing-cert \
   --cert-out ~/.config/cfgms/signing-cert.pem
@@ -43,8 +43,9 @@ for mTLS session authentication.
 (`ACCOUNT_BINDING_REQUIRED`) for a principal with no account — the bootstrap mTLS admin
 or a CLI session with no bound account — and such a principal cannot sign an operator
 payload. When a command is submitted, the controller requires that the certificate's
-account is the account of the authenticated session (a credential issued through a CLI
-session works from a web session of the same account), and that the account is enabled
+account is the account of the authenticated caller (the credential is bound to the
+account of the bundle that requested it, and works from `cfg` with a bundle of that
+account or from a web session of that same account), and that the account is enabled
 and still holds `operator-payload:sign`; disabling the account or removing the grant takes
 effect on the next request, not at certificate expiry. The steward independently accepts
 the signature only when the controller's signed signer roster lists the certificate under
@@ -62,7 +63,10 @@ connect` registered) and the certificate is written to
 `signing-cert.<name>.pem` (a `<name>` of the form `signing-key.<x>` uses
 `signing-cert.<x>.pem`, matching the derived form). `--cert-out` and
 `CFGMS_SIGNING_CERT` override only the certificate path. The command prints the
-selector to use.
+selector to use. With a session stored and no `--signing-credential`, a request made
+with `--bundle` still stores the key as `signing-key.<connection>` of that session.
+The credential signs only for the bundle's account, not for the session's when the
+two differ, so use a bundle bound to the session's account.
 
 **Consumers (Issue #3696):** `cfg steward run-command`, `cfg steward exec` and the
 signed steward actions (`cfg steward service`, `cfg steward process`) sign the
@@ -102,13 +106,21 @@ signing certificate lacks the payload-signing marker
 independently when the command is delivered (`verifyOperatorCert`).
 
 The endpoint is gated by the `signing-credential:request` permission at
-`AssuranceStrong` plus a fresh user-presence proof, so this command requires an
-authenticated admin mTLS bundle or session (see [Connection
-Management](../deployment/cfg-operator-guide.md#2-first-connect-bootstrap-bundle--one-time-only)). CLI-driven presence assertion is not
-currently supported (see [Step-Up Authentication](../security/architecture.md#auth-tier-policy)),
-so this command fails fast with an actionable error when the controller demands a
-presence gesture — complete the presence-gated action from the controller web UI
-instead.
+`AssuranceStrong` plus a fresh user-presence proof. Run this command with
+`--bundle <path>`: the admin mTLS bundle (see [Connection
+Management](../deployment/cfg-operator-guide.md#2-first-connect-bootstrap-bundle--one-time-only))
+carries Strong assurance. A stored `cfg login` or `cfg connect` session is Basic: the
+controller refuses the request from it with a step-up challenge, and `cfg` ends with
+an error that names `--bundle`. When the controller asks for presence, `cfg` answers
+through the presence
+relay: it prints a code and a confirmation URL, opens the URL in a browser when it
+runs on a terminal, and waits. Once the same account has confirmed with its passkey
+in the web console, `cfg` repeats the request with the presence token. With no
+terminal, with `--no-browser` or with `CFGMS_NO_BROWSER` set, it prints the URL and
+waits without opening a browser; it stops with a timeout error after five minutes.
+The confirming account needs `webauthn:assert-presence`, which a root-scope account
+holds and a tenant-scoped account cannot (see
+[Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
 the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name),
@@ -816,6 +828,15 @@ removed once the new one is confirmed bound; a failure earlier in that sequence
 (before the new certificate is bound) leaves the old, still-valid certificate as the
 working credential rather than none.
 
+**The bundle path must be the bundle file itself.** The renewed bundle is written by
+replacing the file at the bundle path, and a path that is a symbolic link (on Windows
+also another reparse point, such as a directory junction) is not written to. When a
+renewal would be attempted and the bundle path is such an entry, `cfg credential renew`
+stops before it contacts the controller: nothing is sent, the current certificate stays
+valid, and the entry and the file it points to are unchanged. Put the bundle file
+itself at that path, or name a regular bundle file with `--bundle` or
+`CFGMS_ADMIN_BUNDLE`.
+
 **The renewal window.** The controller refuses renewal outside a 30-day window
 before expiry, for an already-expired certificate, and for a revoked serial — a
 certificate with most of its life left has no reason to renew early. `--unattended`
@@ -929,6 +950,27 @@ cfg account create --username alice --tenant-id acme-corp
 | `--permission` | — | Permission to grant (repeatable) |
 | `--json` | false | Output as JSON (includes the enrollment link) |
 | `--url` | env/bundle | Override controller URL |
+
+The endpoint is gated by the `account:create` permission at `AssuranceStrong` plus a
+fresh proof of presence for each request. Only a root-scope identity can give that
+proof: a root-scope operator with a passkey, or the
+[root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts). The
+presence routes need `webauthn:assert-presence`, which no tenant-scoped account can
+hold, so a tenant-scoped account is refused at the presence step even when it holds
+`account:create`: the controller answers `403 INSUFFICIENT_PERMISSIONS`, and the error
+details name `webauthn:assert-presence` as the missing permission (`permission_id`).
+[Presence-protected actions](#presence-protected-actions) describes the presence
+steps and this refusal for a session opened with `--authenticator`.
+
+Both identities are root-scope, so creating an account in a client tenant
+(`--tenant-id`) also needs an active
+[tenant crossing](tenant-management.md#tenant-crossings) into that tenant. A
+root-scope operator starts one with `cfg tenant break-glass`; that crossing admits
+only the operator who started it. The root agent account cannot start a crossing: it
+creates an account in a client tenant only while a grant given by the tenant's MSP
+administrator (`cfg tenant grant`) is active. See
+[Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
+for both identities and an example.
 
 ### cfg account list
 
@@ -1355,6 +1397,10 @@ of the key itself):
 - A record decrypts only for the same user on the same machine; copy it elsewhere
   and `list` fails with the credential store's different-user-or-machine error;
   delete the authenticator and create it again there.
+- The stored web session of an authenticator (see
+  [Running commands with `--authenticator`](#running-commands-with---authenticator))
+  is a replayable credential for its lifetime. It is kept only in the OS keychain
+  and is readable by code running as the same user, like a person's stored session.
 - The software authenticator's user-verified flag only shows that the holder can
   use the key; it does not verify a person.
 
@@ -1362,25 +1408,110 @@ of the key itself):
 
 With `--authenticator <name>` (or `CFGMS_AUTHENTICATOR=<name>`), every `cfg`
 command that uses a session or admin bundle (everything except `cfg webauthn ...`,
-which only ever uses the admin bundle) first logs in with that authenticator and
-uses the resulting web session for the command:
+which only ever uses the admin bundle) uses the web session of that authenticator
+for the command:
 
 ```
+cfg login --authenticator agent-1
 cfg --authenticator agent-1 token list
 CFGMS_AUTHENTICATOR=agent-1 cfg token list
+cfg disconnect --authenticator agent-1
 ```
 
 The login is the controller's usernameless passkey login: `cfg` fetches the
 pre-session CSRF token, begins the login, signs the challenge with the
-authenticator's key, and finishes. The controller's session cookie and CSRF token
-are held in memory only and sent over `https` to the controller the authenticator
-is bound to. When the command ends, whether it succeeded or failed, `cfg` calls
-`POST /api/v1/web/logout`, which revokes the session on the controller.
+authenticator's key, and finishes. The session is an ordinary web session (cookie
+and CSRF token) with the same permissions as any other web session, and it is sent
+over `https` to the controller the authenticator is bound to. It is stored in the
+OS keychain in its own entry for each authenticator, `cfgms/authenticator-session/<name>`.
+A person's session (`cfgms/active-session`) is not touched, no browser opens and no
+`cfg connections` entry is created.
 
-- **One session per command.** Nothing is cached: no session is written to disk,
-  the OS keychain or the `cfg connect` session store, and the next command logs in
-  again. A failed logout prints a warning that names no cookie or token value and
-  does not change the command's result; the session then ends when it expires.
+- **`cfg login --authenticator <name>`** (or `CFGMS_AUTHENTICATOR=<name> cfg login`)
+  logs in and stores the session. `--url` is not needed: the authenticator's
+  controller URL is used, and a given `--url` must equal it. It prints
+  `Logged in with authenticator "agent-1" (expires 2026-12-01T02:15:00Z)`. When a
+  session of that authenticator was already stored, the new session replaces it and
+  the replaced one is ended on the controller. On a host where no OS keychain is
+  available it fails before any network call.
+- **Reuse.** `cfg --authenticator <name> <command>` uses the stored session: no
+  login at the start and no logout at the end. When there is no stored session yet,
+  the command logs in and stores one, so running `cfg login --authenticator` first
+  is optional.
+- **Cookie rotation.** The controller rotates the session cookie as the session is
+  used. `cfg` writes the new value back to the keychain entry after each response
+  that rotates it. When several `cfg` processes use one authenticator they share the
+  entry. Before each request `cfg` reads the entry and, when another `cfg` process
+  wrote a value there that this process has not held yet, sends that value, so
+  parallel processes of one authenticator do not send a value another process
+  already rotated away. When the entry changes while a request is on its way and the
+  controller answers with a `401` that says the session is not valid, `cfg` reads
+  the entry once more and repeats the request with the value it now holds; it logs
+  in again only if that does not help.
+- **Automatic login again.** When the stored session is missing or past its absolute
+  expiry, `cfg` logs in with the same authenticator and stores the new session. A
+  stored session that the controller refuses is replaced only when the `401` says
+  that the session itself is not valid, which is a `401` with one of these error
+  codes: `SESSION_EXPIRED`, `SESSION_REVOKED` (also answered when the account or
+  the credential is disabled), `INVALID_SESSION_TOKEN` or `AUTHENTICATION_REQUIRED`.
+  `cfg` then logs in again with the same authenticator, logs the replaced session
+  out on the controller, stores the new session and repeats the request once. No
+  person is involved. stderr names the code:
+  `session SESSION_REVOKED: logged in again with authenticator "agent-1"`. A replaced
+  session that had already ended is logged out silently; when its logout fails for
+  another reason, stderr shows a warning. A `401` with any other code, or with no
+  code, is about the request and not about the session: `cfg` reports it as the
+  command's error, does not log in again and leaves the stored session as it is.
+  If the controller still answers `401` after the fresh login, the command fails;
+  it does not log in a second time.
+- **Two logins at the same time.** When two `cfg` processes of one authenticator
+  log in again at the same moment, each reads the keychain entry before it stores
+  its new session and once more after. A process that finds the other's new session
+  there does not log that session out and does not overwrite it: it logs its own
+  new session out and uses the stored one. stderr then shows
+  `session SESSION_REVOKED: another cfg process logged in again with authenticator "agent-1", its stored session is used`.
+- **Limits.** The limits are the controller's web-session limits: 60 minutes idle
+  and 12 hours absolute.
+- **`cfg disconnect --authenticator <name>`** ends the session on the controller
+  (`POST /api/v1/web/logout`) and removes the keychain entry. It prints
+  `Disconnected authenticator "agent-1".` The entry is removed only when the session
+  is known to be gone: the controller ended it now, the controller reports it as
+  expired or revoked, or the entry is past the session's absolute expiry. When the
+  controller cannot be reached, or does not confirm that the session ended, the
+  entry is kept and the command fails, so it can be run again; the error says so,
+  and `cfg login --authenticator <name>` replaces the session in that case. With no
+  stored session it prints `No active session.` and exits 0. `cfg disconnect` with
+  no authenticator selected (neither `--authenticator` nor `CFGMS_AUTHENTICATOR`)
+  never touches an authenticator's session, and `cfg disconnect --authenticator`
+  never touches a person's.
+- **One registration, one session.** A stored session belongs to the registration it
+  was created with: the authenticator's credential and the account it is enrolled
+  for, on the controller it is bound to. After the same name is enrolled for another
+  account, or deleted and created again, the stored session is not used; the next
+  command removes it and logs in. `cfg disconnect --authenticator <name>` removes
+  such an entry too and prints
+  `Removed a stored session entry of authenticator "agent-1" that it cannot use; nothing was ended on the controller.`
+- **`cfg authenticator delete <name>`** also removes that authenticator's stored
+  session entry from the keychain. It does not contact the controller; run
+  `cfg disconnect --authenticator <name>` first to end the session there. When the
+  entry cannot be removed, the command prints a warning and still succeeds.
+- **Where the session is stored.** On macOS and Windows the session lives in the OS
+  keychain. On Linux it lives in the Secret Service when a session bus exposes one,
+  and otherwise in the kernel session keyring. The kernel session keyring is emptied
+  at logout and at reboot, after which the next command logs in again. This concerns
+  the session entry only; the authenticator key is kept as described in
+  [Where the key lives](#where-the-key-lives).
+- **No OS keychain.** On a host where no OS keychain is available (for example a
+  minimal Linux container with neither a Secret Service nor a usable kernel session
+  keyring), or when a keychain write fails, the command logs in,
+  holds the session in memory only and calls `POST /api/v1/web/logout` when the
+  command ends, whether it succeeded or failed. It prints one line on stderr:
+  `Notice: the OS keychain is unavailable, so the session of authenticator "agent-1" is not stored and ends with this command`,
+  or, for a failed write,
+  `Notice: could not store the session of authenticator "agent-1" (<reason>); it ends with this command`.
+  A session is never written to a file. A failed logout prints a warning that names
+  no cookie or token value and does not change the command's result; the session
+  then ends when it expires.
 - **Exactly one credential.** `--authenticator` cannot be combined with `--bundle`
   or `--no-bundle`; the command fails before any network call with an error that
   says to provide exactly one credential. `--authenticator` takes the place of the
@@ -1404,7 +1535,25 @@ To sign `cfg steward exec` with the authenticator's passkey instead of the X.509
 Some actions require a fresh proof of presence for each request (the controller
 answers `401` with a `CFGMS-StepUp` challenge that names the permission and sets
 `presence="required"`). In a session opened with `--authenticator`, `cfg` answers
-that challenge itself, with no browser and no person involved:
+that challenge itself, with no browser and no person involved, when the account can
+give presence. That is the root agent account only:
+
+- **Root agent account.** The two presence routes below need
+  `webauthn:assert-presence`, which the
+  [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts)
+  holds. Its session completes the steps below for the presence-protected actions on
+  its permission list, such as `account:create` and `module:approve`.
+- **Tenant-scoped agent account.** No tenant-scoped account can hold
+  `webauthn:assert-presence`, whatever permissions it was given. The controller
+  refuses step 1 with `403 INSUFFICIENT_PERMISSIONS`, and the error details name
+  `webauthn:assert-presence` as the missing permission (`permission_id`). No token is
+  issued, the guarded request is not repeated and the command fails with that error.
+  `cfg account create` and `cfg module approve` end this way for a tenant-scoped
+  agent; see
+  [Account creation and module approval need a root-scope identity](agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity)
+  for who can make those requests.
+
+The steps:
 
 1. It begins a presence ceremony with `POST /api/v1/webauthn/presence/begin`,
    naming the exact request it is about to repeat: method, path (with its query),

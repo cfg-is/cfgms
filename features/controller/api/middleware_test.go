@@ -2202,7 +2202,7 @@ func mintPresenceTokenFor(t *testing.T, s *Server, principalID string, req *http
 	t.Helper()
 	bodyHash, err := hashRequestBodyForPresenceBinding(req)
 	require.NoError(t, err)
-	return mintBoundPresenceToken(t, s, principalID, req.Method, canonicalRequestTarget(req.URL.Path, req.URL.RawQuery), bodyHash, permissionID)
+	return mintBoundPresenceToken(t, s, principalID, req.Method, canonicalRequestTarget(req.URL.EscapedPath(), req.URL.RawQuery), bodyHash, permissionID)
 }
 
 // storePresenceTokenForTest stores rec the way the server under test keeps presence
@@ -4740,8 +4740,10 @@ func TestRequirePermission_UserPresence_ActionBinding_QueryString(t *testing.T) 
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			bound, ok := canonicalizeBindingTarget(tc.bound)
+			require.True(t, ok)
 			token := mintBoundPresenceToken(t, server, "test-admin", http.MethodPost,
-				canonicalizeBindingTarget(tc.bound), emptyBodyHashHex, "test:presence-required")
+				bound, emptyBodyHashHex, "test:presence-required")
 			req := requestWithTLSCert(http.MethodPost, tc.used, adminCert)
 			req.Header.Set(presenceTokenHeader, token)
 			rec := httptest.NewRecorder()

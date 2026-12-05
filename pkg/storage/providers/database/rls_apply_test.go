@@ -80,6 +80,20 @@ func rlsApplyTables() []rlsApplyTable {
 					'\x00'::bytea, now(), now())`,
 		},
 		{
+			name: tableBatchJobs, create: s.CreateBatchJobTables, policies: standardTenantPolicies,
+			idColumn: "id",
+			insert: `INSERT INTO cfgms_batch_jobs (id, tenant_id, selector, config, status, created_at, updated_at)
+				VALUES ($1, $2, 'rls6096', '{}'::jsonb, 'pending', now(), now())`,
+		},
+		{
+			// The primary key is (job_id, step_index); every row this INSERT writes
+			// has step_index 0, so job_id alone identifies it.
+			name: tableBatchJobSteps, create: s.CreateBatchJobTables, policies: standardTenantPolicies,
+			idColumn: "job_id",
+			insert: `INSERT INTO cfgms_batch_job_steps (job_id, tenant_id, step_index, status)
+				VALUES ($1, $2, 0, 'pending')`,
+		},
+		{
 			name: tableSessionTokenStore, create: s.CreateSessionTokenStoreTable, policies: standardTenantPolicies,
 			idColumn: "token_hash",
 			insert: `INSERT INTO session_token_store (token_hash, session_id, principal_id, connection_name, tenant_id,
@@ -97,6 +111,30 @@ func rlsApplyCreateAll(t *testing.T, db *sql.DB) []rlsApplyTable {
 		require.NoError(t, tbl.create(context.Background(), db), "creating %s", tbl.name)
 	}
 	return tables
+}
+
+// rlsTablesWithoutPreviousRevision names the tenant tables first created after
+// the inline RLS statements were replaced by applyTenantRLS (Issue #6096). No
+// earlier revision ever created their policies, so there is no previous state to
+// replay and rlsLegacyInlineStatements has no entry for them; the tests that
+// converge a previous revision's database skip exactly these tables.
+// TestApplyTenantRLS_EveryTableHasPreviousRevisionOrIsNew keeps the two lists
+// disjoint and complete.
+var rlsTablesWithoutPreviousRevision = map[string]bool{
+	tableBatchJobs:     true,
+	tableBatchJobSteps: true,
+}
+
+// rlsApplyTablesWithPreviousRevision is rlsApplyTables without the tables in
+// rlsTablesWithoutPreviousRevision.
+func rlsApplyTablesWithPreviousRevision() []rlsApplyTable {
+	var out []rlsApplyTable
+	for _, tbl := range rlsApplyTables() {
+		if !rlsTablesWithoutPreviousRevision[tbl.name] {
+			out = append(out, tbl)
+		}
+	}
+	return out
 }
 
 // rlsLegacyInlineStatements is a frozen copy of the RLS statements the previous
@@ -389,6 +427,26 @@ func TestApplyTenantRLS_PolicySetsAreValid(t *testing.T) {
 			names = append(names, p.Name+":"+p.Command)
 		}
 		assert.Equal(t, []string{"rls_read:SELECT", "rls_write:INSERT", "rls_update:UPDATE", "rls_delete:DELETE"}, names, tbl.name)
+	}
+}
+
+// TestApplyTenantRLS_EveryTableHasPreviousRevisionOrIsNew requires every tenant
+// table to have either a frozen previous-revision statement set or an entry in
+// rlsTablesWithoutPreviousRevision, never both, so no table drops out of the
+// convergence tests by omission.
+func TestApplyTenantRLS_EveryTableHasPreviousRevisionOrIsNew(t *testing.T) {
+	known := map[string]bool{}
+	for _, tbl := range rlsApplyTables() {
+		known[tbl.name] = true
+		_, frozen := rlsLegacyInlineStatements[tbl.name]
+		assert.NotEqual(t, frozen, rlsTablesWithoutPreviousRevision[tbl.name],
+			"%s must have exactly one of a frozen previous-revision statement set or an rlsTablesWithoutPreviousRevision entry", tbl.name)
+	}
+	for name := range rlsTablesWithoutPreviousRevision {
+		assert.True(t, known[name], "%s is listed as new but is not in rlsApplyTables", name)
+	}
+	for name := range rlsLegacyInlineStatements {
+		assert.True(t, known[name], "%s has frozen statements but is not in rlsApplyTables", name)
 	}
 }
 
@@ -824,7 +882,7 @@ func TestApplyTenantRLS_LegacyPoliciesConvergeAtomically(t *testing.T) {
 	rlsApplyCreateAll(t, db)
 	rlsApplyRestoreOnCleanup(t, db)
 
-	for _, tbl := range rlsApplyTables() {
+	for _, tbl := range rlsApplyTablesWithPreviousRevision() {
 		t.Run(tbl.name, func(t *testing.T) {
 			rlsApplyLegacyState(t, db, tbl)
 			legacyDefs := rlsSnapshotPolicies(t, db, tbl.name)
@@ -1030,7 +1088,7 @@ func TestApplyTenantRLS_PolicyDefinitionsUnchanged(t *testing.T) {
 	rlsApplyCreateAll(t, db)
 	rlsApplyRestoreOnCleanup(t, db)
 
-	for _, tbl := range rlsApplyTables() {
+	for _, tbl := range rlsApplyTablesWithPreviousRevision() {
 		t.Run(tbl.name, func(t *testing.T) {
 			// The previous revision's statements, run by themselves, drop the legacy
 			// policy and re-create the four current ones.

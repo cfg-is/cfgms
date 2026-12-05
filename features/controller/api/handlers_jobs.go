@@ -25,6 +25,7 @@ import (
 // test components inject a controlled executor without depending on the concrete type.
 type jobExecutor interface {
 	Execute(ctx context.Context, job *business.BatchJob) error
+	Resume(ctx context.Context, jobID, actor string) (*business.BatchJob, func(context.Context) error, error)
 }
 
 // createJobRequest is the JSON body for POST /api/v1/jobs.
@@ -46,6 +47,12 @@ type createJobResponse struct {
 // Accepts a fleet selector and batch size, resolves the selector to a steward
 // set, persists an initial BatchJob record, starts the rolling-batch executor
 // asynchronously, and returns 202 Accepted with the job ID and target count.
+//
+// It answers 503 SERVICE_UNAVAILABLE when no batch job store is set, and also
+// when no executor is set (the controller has no command publisher). The
+// no-executor check runs after authentication, body, selector and tenant
+// checks and before the job is built, so a refused request stores no job and
+// emits no batch_job.created audit event.
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	if s.batchJobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Batch job service not available", "SERVICE_UNAVAILABLE")
@@ -85,6 +92,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 
 	targetIDs, ok := s.resolveJobTargets(w, r, req.Selector, safeSelector, tenantID)
 	if !ok {
+		return
+	}
+
+	if s.batchJobExecutor == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Batch job service not available", "SERVICE_UNAVAILABLE")
 		return
 	}
 
@@ -138,7 +150,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Start the executor asynchronously — the HTTP response returns immediately.
-	s.startBatchJobExecution(job, jobID)
+	executor := s.batchJobExecutor
+	s.startBatchJobRun(jobID, func(ctx context.Context) error { return executor.Execute(ctx, job) })
 
 	s.writeResponse(w, http.StatusAccepted, resp)
 }
@@ -195,18 +208,14 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 	return targetIDs, true
 }
 
-// startBatchJobExecution runs the executor for job asynchronously; the HTTP
-// response does not wait for it. jobID is passed separately so the log call
-// references a local that CodeQL does not taint via job.Selector.
-func (s *Server) startBatchJobExecution(job *business.BatchJob, jobID string) {
-	if s.batchJobExecutor == nil {
-		return
-	}
-	executor := s.batchJobExecutor
+// startBatchJobRun runs one executor run asynchronously; the HTTP response does
+// not wait for it. jobID is passed separately so the log call references a
+// local that CodeQL does not taint via job.Selector.
+func (s *Server) startBatchJobRun(jobID string, run func(context.Context) error) {
 	// #nosec G118 -- the persisted batch job intentionally outlives the HTTP
 	// request and the executor applies its own batch/concurrency lifecycle.
 	go func() {
-		if execErr := executor.Execute(context.Background(), job); execErr != nil {
+		if execErr := run(context.Background()); execErr != nil {
 			// execErr may embed job.Selector (user-tainted) via executor error messages.
 			// Sanitize with the sequential-reassignment form that CodeQL's ReplaceSanitizer
 			// recognises; logging.SanitizeLogValue alone is not recognised at call sites.
@@ -214,7 +223,7 @@ func (s *Server) startBatchJobExecution(job *business.BatchJob, jobID string) {
 			safeExecErr = strings.ReplaceAll(safeExecErr, "\n", "_")
 			safeExecErr = strings.ReplaceAll(safeExecErr, "\r", "_")
 			s.logger.Error("Batch job execution failed",
-				"job_id", jobID, "error", safeExecErr)
+				"job_id", logging.SanitizeLogValue(jobID), "error", safeExecErr)
 		}
 	}()
 }
@@ -298,6 +307,23 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	s.writeSuccessResponse(w, jobs)
 }
 
+// readJobOrRefuse reads the job. It writes 404 NOT_FOUND for an unknown ID, or a
+// logged 500 INTERNAL_ERROR, and returns false.
+func (s *Server) readJobOrRefuse(w http.ResponseWriter, r *http.Request, jobID string) (*business.BatchJob, bool) {
+	job, err := s.batchJobStore.GetBatchJob(r.Context(), jobID)
+	if err == nil {
+		return job, true
+	}
+	if errors.Is(err, business.ErrBatchJobNotFound) {
+		s.writeErrorResponse(w, http.StatusNotFound, "Job not found", "NOT_FOUND")
+		return nil, false
+	}
+	s.logger.Error("Failed to retrieve batch job",
+		"job_id", logging.SanitizeLogValue(jobID), "error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to retrieve job", "INTERNAL_ERROR")
+	return nil, false
+}
+
 // handleGetJob handles GET /api/v1/jobs/{id}.
 //
 // Returns the full BatchJob JSON for the caller's tenant. Returns 404, with the
@@ -319,15 +345,8 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	jobID := vars["id"]
 
-	job, err := s.batchJobStore.GetBatchJob(r.Context(), jobID)
-	if err != nil {
-		if errors.Is(err, business.ErrBatchJobNotFound) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Job not found", "NOT_FOUND")
-			return
-		}
-		s.logger.Error("Failed to retrieve batch job",
-			"job_id", logging.SanitizeLogValue(jobID), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to retrieve job", "INTERNAL_ERROR")
+	job, ok := s.readJobOrRefuse(w, r, jobID)
+	if !ok {
 		return
 	}
 

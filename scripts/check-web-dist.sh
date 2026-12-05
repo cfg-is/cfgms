@@ -47,7 +47,7 @@ fail() {
         echo "    git checkout -- $PLACEHOLDER_FILE"
     else
         echo "To restore the placeholder:"
-        echo "    git checkout origin/develop -- $PLACEHOLDER_FILE"
+        echo "    git checkout origin/${CFGMS_BASE_BRANCH:-develop} -- $PLACEHOLDER_FILE"
         echo "    git rm --cached <any other tracked file under web/dist/>"
     fi
     exit 1

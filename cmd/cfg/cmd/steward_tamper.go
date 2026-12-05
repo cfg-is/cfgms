@@ -440,10 +440,7 @@ func init() {
 // addTamperFlags adds the connection flags (and --reason) to a tamper verb and
 // attaches it to the tamper command.
 func addTamperFlags(c *cobra.Command) {
-	c.Flags().StringVar(&stewardURL, "url", "", "Controller API URL")
-	c.Flags().StringVar(&stewardTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
-	c.Flags().BoolVar(&stewardTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
-	c.Flags().StringVar(&stewardServerName, "server-name", "", "Override TLS server name for certificate verification")
+	addStewardConnFlags(stewardTLSInsecureUsage, c)
 	c.Flags().StringVar(&stewardTamperReason, "reason", "", "Reason stored in the audit event")
 	stewardTamperCmd.AddCommand(c)
 }

@@ -23,13 +23,13 @@ const fenceRetryWriteTimeout = 10 * time.Second
 // is ignored, and DeliveryDetail is always written from these constants rather
 // than from the wire string.
 const (
-	RejectionTermFenced      = "term_fenced"
-	RejectionUnauthenticated = "unauthenticated"
-	RejectionWrongSteward    = "wrong_steward"
-	RejectionStaleTimestamp  = "stale_timestamp"
-	RejectionDuplicateID     = "duplicate_id"
-	RejectionParamsTooLarge  = "params_too_large"
-	RejectionInvalidCommand  = "invalid_command"
+	RejectionTermFenced      = controlplaneTypes.RejectionTermFenced
+	RejectionUnauthenticated = controlplaneTypes.RejectionUnauthenticated
+	RejectionWrongSteward    = controlplaneTypes.RejectionWrongSteward
+	RejectionStaleTimestamp  = controlplaneTypes.RejectionStaleTimestamp
+	RejectionDuplicateID     = controlplaneTypes.RejectionDuplicateID
+	RejectionParamsTooLarge  = controlplaneTypes.RejectionParamsTooLarge
+	RejectionInvalidCommand  = controlplaneTypes.RejectionInvalidCommand
 )
 
 // knownRejectionReasons maps each accepted wire reason to the controller's own
@@ -303,8 +303,5 @@ func retryableOf(resp *controlplaneTypes.Response) bool {
 // rejectionReasonOf reads the reason code from Details["reason"], falling back
 // to Message, which carries the same code by contract.
 func rejectionReasonOf(resp *controlplaneTypes.Response) string {
-	if s, ok := resp.Details["reason"].(string); ok && s != "" {
-		return s
-	}
-	return resp.Message
+	return resp.RejectionReason()
 }

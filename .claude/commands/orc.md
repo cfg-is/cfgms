@@ -77,7 +77,9 @@ and `Workflow` (the epic audit).
    item to `In Progress` as its last gate, before the owner starts. If that
    write fails, the run defers (`board_write_failed`) and starts no owner.
    The run sets the item to `Blocked` when it ends in `FAILED`, except after
-   `lease_lost`. A `Blocked` write that fails is only logged. This command
+   `lease_lost`. The next cycle starts one automatic run for a `Blocked`
+   item (step 6, reason `retry`); a second `FAILED` goes to a person.
+   A `Blocked` write that fails is only logged. This command
    writes the item in two cases only, both after the epic audit: `Done` and
    `Blocked`. Never set `Fix` on an epic.
 6. **Never decompose an epic.** There are no stories. Never run
@@ -190,9 +192,15 @@ Then read the gates:
 
 - **`dispatch_blocked == true`** (`develop` does not build, or the
   architecture check fails; `failing_checks` names the checks): the
-  preflight holds every owner start (`develop_broken`). Put the failing
-  checks under `Needs a person`. Do not invent a fix. The other steps still
-  run.
+  preflight holds every owner start except one: the fix issue for the
+  broken `develop`, an issue whose title starts with `[broken-develop]`.
+  Read `./.claude/tooling/scripts/po-act.sh state '.develop_broken_fix'`.
+  `reason: one_fix`: step 6 starts that issue (its entry has
+  `develop_fix: true`). `no_fix`: put the failing checks under
+  `Needs a person`, with "no `[broken-develop]` fix issue".
+  `several_fixes` or `marker_unclear`: no owner starts; put `fixes` and
+  `unclear` under `Needs a person`, so a person leaves exactly one issue
+  with the prefix. Do not invent a fix. The other steps still run.
 - **`degraded_reasons` is not empty**: the preflight could not read a part
   of the state. Copy every reason into `Gates`. A list can then be empty
   because it was not read, not because there is no work. When the preflight
@@ -224,6 +232,7 @@ an internal PR.
 ./.claude/tooling/scripts/agent-dispatch.sh cleanup-stale
 ./.claude/tooling/scripts/agent-dispatch.sh cleanup-stale-reviews
 ./.claude/tooling/scripts/pipeline-helper.sh lock-sweep
+./.claude/tooling/scripts/po-act.sh adr-publish-sweep
 ```
 
 - `cleanup-stale` removes containers and run directories of ended runs,
@@ -240,6 +249,46 @@ an internal PR.
   and `LOCK_SWEEP_DONE:<count>`. `LOCK_SKIPPED_PR:#<n> (…)` = a PR with a
   slice branch name (`feature/epic-<N>-slice-<n>`) whose author is not
   internal (a fork, or no push permission); list it under `Needs a person`.
+  `LOCK_SWEEP_ABORTED:rate_limited` (exit 75) = GitHub's rate limit stopped
+  the sweep. Do not run it again in this cycle; the next cycle retries.
+  `LOCK_SWEEP_PARTIAL:<prs|issues>` = a page read failed and some items were
+  not checked; the next cycle checks them. Carry both lines into the summary.
+- `adr-publish-sweep` publishes the ADR issues that Reeve filed with
+  `file-adr` (open, by `cfg-reeve[bot]`, the one label `internal`). For each
+  issue it runs the checks of `adr-publish.sh`, then `adr-publish.sh <N>`,
+  which opens a pull request from `adr/issue-<N>`. The founder's merge of that
+  pull request is the approval. Never review it as a story, and never enqueue
+  it (step 5, ADR copy PRs).
+  - `ADR_PUBLISHED:<N>:<url>`: `Needs a person`: "ADR #<N>: the founder reads
+    and merges <url>".
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:open:<url>`: nothing; the PR shows in step 5.
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:merged:<url>`: `Needs a person`: "Reeve
+    closes ADR issue #<N> (merged in #<pr>)".
+  - `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:closed:<url>`: `Needs a person`: "ADR #<N>:
+    PR #<pr> was closed without a merge; Reeve closes the issue or files a new one".
+  - `ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>`, or another
+    `ADR_PUBLISH_EXISTS:<N>:<what>` without a PR: `Needs a person`: "ADR #<N>:
+    the branch exists with no PR; look at it".
+  - `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` (also `no_result exit_<rc> …`):
+    `Needs a person`, with the line as printed. It repeats each cycle until
+    Reeve fixes or closes the issue.
+  - `ADR_PUBLISH_SKIPPED:<N>:labels <names>`: `Needs a person`: "Reeve issue
+    #<N> has an adr-publish block but labels <names>; an ADR issue has only
+    `internal` (file it again with `file-adr`, or remove the block)".
+  - `ADR_PUBLISH_DEFERRED:<N>:cap_3`: nothing; the next cycle takes it.
+  - `ADR_PUBLISH_ERROR:<N>:timeout <s>s`: `Needs a person`: "ADR #<N>: the
+    publish timed out; check for a branch adr/issue-<N>". The next cycle
+    reports it as EXISTS or tries again.
+  - `ADR_PUBLISH_ERROR:<N>:check_crashed <type>`: `Needs a person`, with the
+    line as printed (a tooling bug; the issue is not published).
+  - `ADR_PUBLISH_ERROR:<N>:pr_read_failed|branch_read_failed|start_failed …`,
+    `ADR_PUBLISH_SWEEP_FAILED:list_read|config …`, `ADR_PUBLISH_SWEEP_NOTE:…`,
+    or an `ERROR: CFGMS_BASE_BRANCH …` line (exit 2): under `Gates`; the next
+    cycle tries again.
+  - `ADR_PUBLISH_SWEEP_ABORTED:rate_limited` (exit 75): under `Gates`. Go on
+    with the cycle, and do not run it again in this cycle.
+  - `ADR_PUBLISH_SWEEP:none` / `ADR_PUBLISH_SWEEP:done:…`: carry the done line
+    into `Cleanup`. `published=` above 0 counts as work done.
 
 ### Step 4 — Crashed runs
 
@@ -306,6 +355,8 @@ For a slice PR the preflight gives only the actions below.
 | `REVIEW_REFUSED:<PR>:no_story_files_unknown`, `:closing_refs_unknown` or `:tooling_pointer_unknown` (each with `: <hint>`) | 3 | GitHub did not answer. The next cycle tries again. |
 | `REVIEW_REFUSED:<PR>:no_story_product_code (<path>): <hint>` | 3 | A PR with no story changes a path that only a story PR may change. `Needs a person`: "PR #<PR> changes <path>; it needs an issue (Fixes #N)". |
 | `REVIEW_REFUSED:<PR>:no_story_draft`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main` or `:tooling_pointer_not_forward` (each with `: <hint>`) | 3 | `Needs a person`, with the line. The hint says what must change (mark it ready; no symlink and no other gitlink; merge the tooling change first; a pointer moves forward only). This repeats each cycle until a person acts. |
+| `REVIEW_REFUSED:<PR>:head_already_reviewed (claude_dir: …)` | 3 | Class claude_dir: two clean reviews of this head are recorded, or one FAILED. Start no third review. The preflight gives the enqueue, or a `skip` that needs a new commit. |
+| `REVIEW_REFUSED:<PR>:review_records_unknown` or `:review_records_unwritable` | 3 | Class claude_dir: the host's review record folder cannot be trusted or written. `Needs a person`, with the line. |
 | `REVIEW_REFUSED:<PR>:<reason>` (some add `: <hint>`) | 3 | Act on the hint, or leave it for the next cycle (`resources` = the host is full). |
 | `IMAGE_STALE:…` then a rebuild | — | `review-pr` rebuilds a stale agent image by itself. This can take longer than the Bash time limit. If the call ends at the limit: `Needs a person` (`/agent-setup rebuild`); do not call `review-pr` again in this cycle. |
 | `IMAGE_REBUILD_FAILED:<lock>` | 11 | `Needs a person`. |
@@ -317,6 +368,8 @@ For a slice PR the preflight gives only the actions below.
 | `AUTOMERGE_METHOD_FIXED:<PR>:<old>->SQUASH` or `PATCHED_FIXES:<PR> (…)` | — | Extra line before the result (not for a slice). Auto-merge was armed with another method and is now SQUASH, or the body got `Fixes #<story>`. |
 | `ENQUEUE_REFUSED:…:head_moved_since_review` | 3 | A new commit came after the review (for a slice: the owner pushed a new round). Nothing changed. The next cycle reviews it. |
 | `ENQUEUE_REFUSED:<PR>:no_story_needs_human_release (<path>): …` | 3 | A PR with no story, class approval, that no person released. Nothing changed. `Needs a person`, with the two ways the line names. |
+| `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)` | 3 | Class claude_dir: the host records fewer than two clean reviews of this head, or a FAIL. Nothing changed. The preflight gives the next `spawn_acceptance_reviewer`, or a `skip` that needs a new commit. |
+| `ENQUEUE_REFUSED:<PR>:claude_dir_review_records_unknown (at <sha7>)` | 3 | Class claude_dir: the host's review records cannot be trusted. Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:<PR>:no_story_files_unknown` or `:tooling_pointer_unknown` | 3 | GitHub did not answer. The next cycle tries again. |
 | `ENQUEUE_REFUSED:<PR>:no_story_product_code (<path>)`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main`, `:tooling_pointer_not_forward` or `:no_story_pr_needs_reviewed_head (…)` | 3 | Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:…:slice_pr_not_queued` or `:no_story_pr_not_queued` | 3 | The merge call left the PR armed and not queued, and `enqueue` disarmed it. **If the line says that the disarm failed, run `po-act.sh dequeue <PR>` now.** |
@@ -362,10 +415,30 @@ reviewed, enqueued, dequeued, re-ran or rebased in this cycle.
 A PR with no story gets an agent review, and its class (from the paths it
 changes) decides who lets it merge. **Auto** (only `docs/` outside ADRs,
 product intent and `docs/development/`): a PASS of its head enqueues it.
-**Approval** (the `.claude/tooling` pointer, anything else under `.claude/`,
-ADRs, product intent, `docs/development/`): the review is advice, and a
-person lets it merge. So a tools pointer PR reaches `Needs a person` after
-its PASS. **Refused** (any other path, such as code, scripts or workflows):
+**Claude_dir** (the `.claude/tooling` pointer, and `.md` files under
+`.claude/` outside any `hooks/` folder whose frontmatter block is the same
+at the base and the head): it merges with no person after two independent
+clean reviews of its head, counted from the host's review records (a PASS
+comment on the PR does not count). The preflight gives
+`spawn_acceptance_reviewer` until two review runs of that head passed, then
+`enqueue_merge`. A FAIL of that head stops it until a new commit. Rules for
+the class: `.claude/tooling/README.md`, "Two clean reviews".
+**Approval** (any other path under `.claude/`: settings, hooks, scripts,
+JSON, YAML, a `.md` file whose frontmatter changed; ADRs, product intent,
+`docs/development/`): the review is advice, and a person lets it merge.
+**ADR copy PRs** (branch `adr/issue-<N>`, opened with `adr-publish.sh` by
+step 3's `adr-publish-sweep` or by the founder): always class approval, and always a PR with no story.
+`review-pr` and `enqueue` refuse one that has a story, a slice, an item or
+a closing reference. `review-pr` runs the host's byte check
+(`adr-publish.sh verify`) on the reviewed head and puts its result in the
+review prompt; the verdict carries it under an `ADR copy check:` line, and
+a result that is not `ADR_VERIFY:PASS` is a finding. The cycle never
+enqueues such a PR, also not after a `human-reviewed:ok` release (the
+founder reads and merges it in GitHub), never rebases it
+(`Needs a person` instead: a rebase makes a new commit that the byte check
+may refuse), and runs `adr-publish.sh` only through step 3's
+`adr-publish-sweep` (never publish or verify by hand).
+**Refused** (any other path, such as code, scripts or workflows):
 no review; it needs an issue.
 
 | `action` | Do |
@@ -457,10 +530,21 @@ names Windows or macOS gets no owner: an owner container is Linux.
 person acts. This is a known gap. An older issue at `Ready` with such an
 environment shows in no list here.
 
+`kind` can also be `draft`: a private draft (ADR-015 `--defer`) at `Ready`
+whose body has `<!-- owner-flow -->`. Its `number` is null; use its
+`item_id`.
+
 - `action: start` → run
   `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
   with the entry's `number` and `item_id`. The entry's `command` field has
   no path; do not run it as written.
+  When `reason` is `retry`, add `--auto-retry` as the last argument:
+  `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id> --auto-retry`.
+  This is the one automatic run after a failed run.
+- `action: start` with `kind: draft` → run
+  `./.claude/tooling/scripts/po-act.sh dispatch --draft <item_id>`. This
+  makes the draft a locked public issue at the start, then starts its owner
+  as `dispatch --epic`.
   **Exception:** do not start an epic whose `number` is also in
   `.epics_audit_due` (read it with the filter of step 7). List it under
   `Needs a person`: "the item is at Ready, but the last run ended in REPORT
@@ -496,6 +580,20 @@ environment shows in no list here.
     only when the previous cycle's summary showed the same entry with the
     same `dependency_detail`.
   - `develop_broken`, `degraded` — the gates of step 1.
+  - `retry_exhausted` — the item is at `Blocked`. The run and its one
+    automatic run both ended in `FAILED` (`failed_runs`). `Needs a person`.
+  - `develop_broken_fix_unclear` — `develop` is broken and the fix issue is
+    not clear (`develop_fix_detail`). `Needs a person`.
+  - `private_security_draft` — the draft has
+    `<!-- private-security-draft -->`. The owner flow never publishes it.
+    `Needs a person`: the founder releases it (techlead) or builds it in an
+    interactive session.
+  - `draft_has_parent_epic` — the draft has the owner-flow marker and names
+    a parent epic. `Needs a person`: remove one of the two.
+  - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
+    issue is published by `po-act.sh adr-publish-sweep` (step 3) when Reeve
+    filed it with `file-adr`, never built by an owner. No action;
+    it shows only so that nobody waits for an owner on it.
 
 Any entry, held or started, can have `file_overlap_with`: issues that its
 `## Dependencies` mark `file-conflict`. A `file-conflict` dependency never
@@ -537,6 +635,17 @@ stays `Ready`, and the next cycle tries again.
 | `LAUNCH_FAILED:epic-<N>:…` | not 0 | The run ended before the owner started. `Needs a person`, with the line. |
 | `FSM_INTERRUPTED:epic-<N>:<run> (…)` | 75 | Step 4 resumes it in the next cycle. |
 
+| Output of `dispatch --draft` | Exit | Meaning |
+|---|---|---|
+| `MATERIALIZED_AT_START:<item>:#<N>` then the lines of `dispatch --epic` for `<N>` | as `dispatch --epic` | The draft is now issue `#N`; read the rest as for `dispatch --epic`. |
+| `DRAFT_ALREADY_MATERIALIZED:<item>:#<N>` then the lines of `dispatch --epic` | as `dispatch --epic` | An earlier start converted the item; no second issue. |
+| `DISPATCH_DEFERRED:draft-<item>:resources (…)` | 0 | The host has too few free places. Nothing was converted. The next cycle tries again. |
+| `DISPATCH_SKIPPED:draft-<item>:…` (`lease_held`, `lease_error`, `run_in_flight`, `run_resumable`) | 0 | As for `dispatch --epic`. Nothing was converted. |
+| `DISPATCH_REFUSED:draft-<item>:dependency_open …`, `:dependency_unknown …`, `:dependency_cycle …` | 3 | The draft waits for a dependency. Nothing was converted. The next cycle tries again. |
+| `DISPATCH_REFUSED:draft-<item>:story_work_in_flight (…)` or `:draft_changed` | 3 | Nothing was converted. The next cycle tries again. |
+| `DISPATCH_REFUSED:draft-<item>:<other>` (`not_ready`, `not_owner_flow`, `private_security_draft`, `draft_has_parent_epic`, `requires_env_<env>`, `item_unreadable`, `story_lease_unknown`, `no_canon_or_memory_dir`, `image_stale`, …) | 3 | Do not start. `Needs a person`, with the line. Nothing was converted. |
+| `DISPATCH_REFUSED:draft-<item>:materialize_failed` | 1 | The conversion failed. `Needs a person`, with the line. If the line names an issue number, that issue exists without its labels: add `internal` and `story`. |
+
 A run that waits for a pull request has no time limit. That is normal.
 
 **Runs and epics that nobody works on:**
@@ -546,14 +655,32 @@ A run that waits for a pull request has no time limit. That is normal.
 ```
 
 Each entry is `{number, run_id, run_status, run_state, why}`: a run that is
-hung or abandoned, a run that ended in `FAILED`, a run that was refused and
+hung or abandoned, a run that ended in `FAILED` after its automatic run, or
+whose item is not at `Blocked`, a run that was refused and
 will not be tried again, three deferrals in sequence for the same reason,
 or an epic at `In Progress` with no run. Take no action. List each one under `Needs a person` with its
 `why`.
 
+**Items held as ADR publish issues:**
+
+```bash
+./.claude/tooling/scripts/po-act.sh state '[.adr_publish_held[]?]'
+```
+
+Each entry is `{number, item_id, title, status, reason}`: an item that no
+owner start, story dispatch or Draft drain takes. `adr_publish_issue`: the
+body has a line that starts with an `<!-- adr-publish` marker; a person
+publishes it with `adr-publish.sh <number>`, or removes the marker if the
+item is not an ADR issue. `adr_publish_unknown`: the preflight could not read
+a Draft body, so the Draft drain did not get it. Take no action. List each
+one under `Needs a person` with its number (or `item_id` for a private
+draft), `status` and `reason`.
+
 A run that ended in `FAILED` tries to set its epic to `Blocked` (not after
-`lease_lost`). When the item is at `Blocked`, the open slice PRs of that epic
-are not reviewed and not enqueued. A person ends that state: set the
+`lease_lost`). This command then starts one automatic run (reason `retry`).
+When the item is at `Blocked`, the open slice PRs of that epic are not
+reviewed and not enqueued. After the second failure, a person ends that
+state: set the
 item to `Ready` for a new owner run (or `/orc start <N>`), or merge or close
 the slice PRs by hand.
 
@@ -662,8 +789,11 @@ audit.
 of the run):
 
 ```bash
-gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body | contains("cfgms-owner-epic-audit run=<run_id>"))] | length)}'
+gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, audited: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select([(.body // "") | scan("cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)") | .[0]] | any(. == "<run_id>"))] | length)}'
 ```
+
+The read compares the whole run id of each marker, as the preflight does: a
+marker for `epic-7-ab` does not count for the run `epic-7-a`.
 
 Skip the epic when `state` is `CLOSED` or `audited` is not 0. The list has
 no memory of a finished audit; that comment is the memory.
@@ -764,6 +894,7 @@ starts a subagent.
 | `container_exited name=<c> run=<id> state=<STATE>` | 3, 6, 7, 8. `<STATE>` is `REPORT`, `NO_OP`, `REFUSED`, `FAILED`, `ABANDONED` or `gone`. For `run=epic-<N>-…` with `state=REPORT`: the main session also runs the [epic audit](#epic-audit) for `<N>`. |
 | `container_stalled name=<c> age_min=<m> run=<id> reason=heartbeat` | 4, 6. A crashed run is resumed when the preflight says so; a hung run goes under `Needs a person`. |
 | `container_stalled name=<c> age_min=<m>` | 3 |
+| `protected_paths_unapproved name=<c> run=<id>` | Start no subagent. The run's issue has a `## Protected Paths` section with no matching host approval record, so the section unlocks nothing. `Needs a person`: "the founder runs `pipeline-helper.sh protected-status <N>`, checks the paths, then `pipeline-helper.sh approve-protected <N> <sha256>` on the host". Never run `approve-protected` yourself. |
 | `board_up status=Fix\|Failed count=<n> prev=<n>` | Start no subagent and record nothing. These are states of the story flow. |
 | `stop reason=drained cycles=<n>` | Start no subagent. Tell the founder that the watcher stopped and that `/orc` starts it again. Do **not** arm the watcher again by yourself. |
 
@@ -832,20 +963,29 @@ a new run for an epic at `Blocked`.
    run `po-act.sh cycle-end` and stop.
 2. Run
    `./.claude/tooling/scripts/po-act.sh state '{dispatch_blocked, degraded_reasons, rec: [.owner_start_recommendations[]? | select(.number == <N>)]}'`
+   For a private draft, `/orc start <ITEM_ID>` (a `PVTI_…` id): read
+   `rec: [.owner_start_recommendations[]? | select(.item_id == "<ITEM_ID>")]`,
+   apply the same stop rules, then run
+   `./.claude/tooling/scripts/po-act.sh dispatch --draft <ITEM_ID>` in
+   step 4. `dispatch --draft` refuses an item that is not at `Ready`.
 3. Stop (run `po-act.sh cycle-end` first) and report when:
-   - `dispatch_blocked` is true (`dispatch --epic` has no gate of its own
-     for a broken `develop`);
+   - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
+     (`dispatch --epic` has no gate of its own for a broken `develop`);
+   - `rec[0].reason` is `adr_publish_issue`: an ADR issue is published by
+     `po-act.sh adr-publish-sweep` (step 3) when Reeve filed it with
+     `file-adr`, never built by an owner;
    - `rec[0].reason` is `degraded` or `develop_broken`, or
      `degraded_reasons` has an entry that starts with
      `FSM run index unreadable`, `run.json unreadable for FSM run` or
      `lease-list unavailable`;
    - `rec` is empty: `<N>` is not an open epic without sub-issues, or an
      owner holds it now.
-4. In all other cases (the reason is `ready`, `not_ready`,
-   `no_project_item`, `owner_limit`, `owner_limit_invalid` or `resources`):
-   the founder's word decides. Run
+4. In all other cases (the reason is `ready`, `retry`, `retry_exhausted`,
+   `not_ready`, `no_project_item`, `owner_limit`, `owner_limit_invalid` or
+   `resources`): the founder's word decides. Run
    `./.claude/tooling/scripts/po-act.sh dispatch --epic <N> --item-id <item_id>`
    with the `item_id` of `rec[0]`; leave `--item-id` out when it is null.
+   For `retry`, add `--auto-retry`.
 5. Run `./.claude/tooling/scripts/po-act.sh cycle-end`.
 6. Report the output line (table in step 6).
 
@@ -931,9 +1071,13 @@ be public, and keeps every other item private.
   model, a private draft (`--defer`) meant "this body may not be public",
   and it still does (ADR-015): the security-review session, or an
   interactive session on the founder's direction, files one; `techlead`
-  never does. No owner builds an issueless draft today: it is built when the
-  founder releases it or in an interactive session. This is a known gap,
-  tracked as a tooling issue.
+  never does. One kind is not listed here: a draft at `Ready` whose body has
+  `<!-- owner-flow -->` goes to an owner in step 6 (`dispatch --draft`),
+  which makes it a public issue at the start. The marker goes in when the
+  draft is filed (`create-story --defer`), by a session that files it on the
+  founder's direction; `techlead` never adds it, and no helper adds it to an
+  existing draft. The owner flow never publishes a draft with
+  `<!-- private-security-draft -->`.
   List each one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record
@@ -1041,7 +1185,7 @@ so only a comment from a trusted author counts as the marker.
    `COLLABORATOR` only):
 
    ```bash
-   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{latest_check: ([.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""), last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // "")}'
+   gh issue view --repo cfg-is/cfgms <PIN_ISSUE> --json comments --jq '{latest_check: ([.comments[] | select(.author.login=="github-actions") | select((.body // "")|test("Weekly Pin Check")) | .createdAt] | last // ""), last_processed: ([.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select((.body // "")|test("po-pin-refresh")) | .createdAt] | last // "")}'
    ```
 
    Go on only when `latest_check` is not empty and is later than
@@ -1097,7 +1241,8 @@ enqueue, dequeue, rerun, rebase) on a story PR. Anything more is listed under
 `Needs a person`, one line per item; no command here repairs it.
 
 A PR with no story has no fix cycle either. When it needs a repair, or a
-person's release (class approval), it goes under `Needs a person`.
+person's release (class approval), it goes under `Needs a person`. A
+claude_dir PR needs no person when its two reviews of the head pass.
 
 Founder intent becomes an epic through Reeve (`.claude/agents/reeve.md`),
 not through this command.

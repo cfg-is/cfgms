@@ -42,7 +42,6 @@ var workflowExecutionIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 var (
 	workflowURL         string
-	workflowTLSCACert   string
 	workflowTLSInsecure bool
 	workflowServerName  string
 
@@ -160,40 +159,21 @@ Examples:
 }
 
 func init() {
-	workflowRunCmd.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
-	workflowRunCmd.Flags().StringVar(&workflowTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	workflowRunCmd.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	workflowRunCmd.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
-	_ = workflowRunCmd.MarkFlagRequired("url")
+	// Every verb takes the same connection flags and needs --url.
+	for _, c := range []*cobra.Command{workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd} {
+		c.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
+		c.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
+		c.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
+		_ = c.MarkFlagRequired("url")
+	}
 
-	workflowListCmd.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
-	workflowListCmd.Flags().StringVar(&workflowTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	workflowListCmd.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	workflowListCmd.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
-	_ = workflowListCmd.MarkFlagRequired("url")
-
-	workflowStatusCmd.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
-	workflowStatusCmd.Flags().StringVar(&workflowTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	workflowStatusCmd.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	workflowStatusCmd.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
 	workflowStatusCmd.Flags().StringVar(&workflowStatusWorkflow, "workflow", "", "Workflow name (required)")
-	_ = workflowStatusCmd.MarkFlagRequired("url")
 	_ = workflowStatusCmd.MarkFlagRequired("workflow")
 
-	workflowCancelCmd.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
-	workflowCancelCmd.Flags().StringVar(&workflowTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	workflowCancelCmd.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	workflowCancelCmd.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
 	workflowCancelCmd.Flags().StringVar(&workflowCancelWorkflow, "workflow", "", "Workflow name (required)")
-	_ = workflowCancelCmd.MarkFlagRequired("url")
 	_ = workflowCancelCmd.MarkFlagRequired("workflow")
 
-	workflowPromoteHVRoleCmd.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
-	workflowPromoteHVRoleCmd.Flags().StringVar(&workflowTLSCACert, "tls-ca-cert", "", "Path to CA certificate for TLS verification (env: CFGMS_TLS_CA_CERT)")
-	workflowPromoteHVRoleCmd.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
-	workflowPromoteHVRoleCmd.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
 	workflowPromoteHVRoleCmd.Flags().StringVar(&workflowPromoteHVRoleCluster, "cluster", "", "Cluster name (required only to disambiguate a multi-cluster host)")
-	_ = workflowPromoteHVRoleCmd.MarkFlagRequired("url")
 
 	workflowCmd.AddCommand(workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd)
 }

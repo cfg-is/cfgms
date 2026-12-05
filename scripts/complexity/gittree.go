@@ -13,14 +13,80 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
 // errShallow is returned when merge-base cannot be trusted.
 var errShallow = errors.New("history too shallow to compute merge-base; fetch full history (actions/checkout fetch-depth: 0 or git fetch --unshallow)")
 
-// baseRefs are tried in order as the branch a change is measured against.
-var baseRefs = []string{"origin/develop", "develop"}
+// baseBranchEnv names the setting that selects the branch a change is
+// measured against. It is the same name cfgms-tooling sets in the validator
+// container (scripts/fsm/basebranch.py).
+const baseBranchEnv = "CFGMS_BASE_BRANCH"
+
+// defaultBaseBranch is the base branch when CFGMS_BASE_BRANCH is unset or empty.
+const defaultBaseBranch = "develop"
+
+// errInvalidBaseBranch is returned when CFGMS_BASE_BRANCH is not a plain
+// branch name. Callers report it and exit 2 (fail closed).
+var errInvalidBaseBranch = errors.New("is not a plain branch name (letters, digits, . _ - and /)")
+
+// baseBranchName is the rule of cfgms-tooling scripts/fsm/basebranch.py
+// valid(): components of [A-Za-z0-9][A-Za-z0-9._-]* joined by single "/".
+var baseBranchName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+// validBaseBranch reports whether v is accepted by the basebranch.py rule:
+// the name pattern, at most 100 characters, no "..", not ending in ".lock"
+// or ".", not HEAD. An accepted value can never start with "-".
+func validBaseBranch(v string) bool {
+	return len(v) >= 1 && len(v) <= 100 && baseBranchName.MatchString(v) &&
+		!strings.Contains(v, "..") && !strings.HasSuffix(v, ".lock") &&
+		!strings.HasSuffix(v, ".") && v != "HEAD"
+}
+
+// BaseBranch returns the branch a change is measured against:
+// CFGMS_BASE_BRANCH from the environment, else develop. It is read on each
+// call. A value that is not a plain branch name is refused with an error.
+func BaseBranch() (string, error) {
+	v := os.Getenv(baseBranchEnv)
+	if v == "" {
+		v = defaultBaseBranch
+	}
+	if !validBaseBranch(v) {
+		return "", fmt.Errorf("%s %q %w", baseBranchEnv, v, errInvalidBaseBranch)
+	}
+	return v, nil
+}
+
+// baseBranchLabel names the base branch in help and warning texts: the
+// resolved value, or the setting's name when the value is refused.
+func baseBranchLabel() string {
+	if b, err := BaseBranch(); err == nil {
+		return b
+	}
+	return "$" + baseBranchEnv
+}
+
+// baseRefs returns the refs tried in order as the branch a change is
+// measured against: origin/<base>, then <base>.
+func baseRefs() ([]string, error) {
+	b, err := BaseBranch()
+	if err != nil {
+		return nil, err
+	}
+	return []string{"origin/" + b, b}, nil
+}
+
+// resolveBaseRef returns the first of refs that names a commit in dir.
+func resolveBaseRef(dir string, refs []string) (string, error) {
+	for _, r := range refs {
+		if _, err := git(dir, "rev-parse", "--verify", "--quiet", r+"^{commit}"); err == nil {
+			return r, nil
+		}
+	}
+	return "", fmt.Errorf("neither %s resolves; fetch the base branch", strings.Join(refs, " nor "))
+}
 
 // maxTreeFileBytes bounds one materialised file, as a guard on archive input.
 const maxTreeFileBytes = 64 << 20
@@ -66,9 +132,14 @@ func git(dir string, args ...string) ([]byte, error) {
 }
 
 // MergeBase resolves the merge-base of HEAD and the first of baseRefs that
-// exists. It fails closed: a shallow repository, an unresolvable ref or a
-// failing merge-base is an error, never "nothing touched".
+// exists. It fails closed: an invalid CFGMS_BASE_BRANCH (refused before any
+// git command runs), a shallow repository, an unresolvable ref or a failing
+// merge-base is an error, never "nothing touched".
 func MergeBase(dir string) (string, error) {
+	refs, err := baseRefs()
+	if err != nil {
+		return "", err
+	}
 	out, err := git(dir, "rev-parse", "--is-shallow-repository")
 	if err != nil {
 		return "", err
@@ -76,15 +147,9 @@ func MergeBase(dir string) (string, error) {
 	if strings.TrimSpace(string(out)) == "true" {
 		return "", errShallow
 	}
-	ref := ""
-	for _, r := range baseRefs {
-		if _, err := git(dir, "rev-parse", "--verify", "--quiet", r+"^{commit}"); err == nil {
-			ref = r
-			break
-		}
-	}
-	if ref == "" {
-		return "", fmt.Errorf("neither %s resolves; fetch the base branch", strings.Join(baseRefs, " nor "))
+	ref, err := resolveBaseRef(dir, refs)
+	if err != nil {
+		return "", err
 	}
 	out, err = git(dir, "merge-base", "HEAD", ref)
 	if err != nil {

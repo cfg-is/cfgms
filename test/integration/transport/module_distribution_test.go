@@ -56,6 +56,8 @@ import (
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/transport/tenantqueue"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // Module distribution, publish to execute (Issue #4990, epic #4654).
@@ -107,6 +109,9 @@ func buildDistTools(t *testing.T) distTools {
 		moduleBin: filepath.Join(dir, exeName("yaml_module")),
 		otherBin:  filepath.Join(dir, "other-platform-binary"),
 	}
+	// Built in a subprocess; Track makes the test cache key on their sources.
+	require.NoError(t, buildinputs.Track("github.com/cfgis/cfgms/cmd/cfg",
+		"github.com/cfgis/cfgms/features/steward/execution/testdata/yaml_module"))
 	for out, pkg := range map[string]string{
 		tools.cfgBin:    "github.com/cfgis/cfgms/cmd/cfg",
 		tools.moduleBin: "github.com/cfgis/cfgms/features/steward/execution/testdata/yaml_module",

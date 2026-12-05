@@ -25,7 +25,6 @@ import (
 func saveStewardUpgradeGlobals(t *testing.T) {
 	t.Helper()
 	origURL := stewardURL
-	origTLSCACert := stewardTLSCACert
 	origInsecure := stewardTLSInsecure
 	origVersion := stewardUpgradeVersion
 	origPlatform := stewardUpgradePlatform
@@ -43,7 +42,6 @@ func saveStewardUpgradeGlobals(t *testing.T) {
 	origJSONOutput := stewardUpgradeJSONOutput
 	t.Cleanup(func() {
 		stewardURL = origURL
-		stewardTLSCACert = origTLSCACert
 		stewardTLSInsecure = origInsecure
 		stewardUpgradeVersion = origVersion
 		stewardUpgradePlatform = origPlatform
@@ -666,7 +664,7 @@ func TestStewardUpgradeCommandsRegistered(t *testing.T) {
 }
 
 func TestStewardUpgradeFlagsRegistered(t *testing.T) {
-	for _, flag := range []string{"url", "tls-ca-cert", "version", "platform", "arch", "wait", "wait-timeout", "json"} {
+	for _, flag := range []string{"url", "version", "platform", "arch", "wait", "wait-timeout", "json"} {
 		assert.NotNil(t, stewardUpgradeCmd.Flags().Lookup(flag), "upgrade must have --%s flag", flag)
 	}
 	// --tls-insecure must NOT be registered on the upgrade command
@@ -674,14 +672,14 @@ func TestStewardUpgradeFlagsRegistered(t *testing.T) {
 }
 
 func TestStewardUpgradeStatusFlagsRegistered(t *testing.T) {
-	for _, flag := range []string{"url", "tls-ca-cert", "upgrade-id"} {
+	for _, flag := range []string{"url", "upgrade-id"} {
 		assert.NotNil(t, stewardUpgradeStatusCmd.Flags().Lookup(flag), "upgrade status must have --%s flag", flag)
 	}
 	assert.Nil(t, stewardUpgradeStatusCmd.Flags().Lookup("tls-insecure"), "upgrade status must NOT have --tls-insecure flag")
 }
 
 func TestStewardUpgradeRollbackFlagsRegistered(t *testing.T) {
-	for _, flag := range []string{"url", "tls-ca-cert", "upgrade-id", "to-version"} {
+	for _, flag := range []string{"url", "upgrade-id", "to-version"} {
 		assert.NotNil(t, stewardUpgradeRollbackCmd.Flags().Lookup(flag), "upgrade rollback must have --%s flag", flag)
 	}
 	assert.Nil(t, stewardUpgradeRollbackCmd.Flags().Lookup("tls-insecure"), "upgrade rollback must NOT have --tls-insecure flag")

@@ -253,8 +253,14 @@ the displayed action (permission, method, path, body digest) match your terminal
 complete the security-key prompt. The command then continues. API-key and other machine
 principals cannot approve.
 
-All `cfg module` commands accept `--url` (or `CFGMS_API_URL`), `--tls-ca-cert` and
-`--server-name`; do not use `--tls-insecure` against a production controller.
+All `cfg module` commands accept `--url` (or `CFGMS_API_URL`) and `--server-name`; do not
+use `--tls-insecure` against a production controller.
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.
 
 ## 5. How stewards get modules
 

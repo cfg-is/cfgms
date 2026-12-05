@@ -14,8 +14,21 @@ name: Cross-Platform Build Validation
 # evidence.
 #
 # DO NOT add a `pull_request` trigger to this file.
+#
+# The `schedule` trigger is the daily full Postgres + schema-compat run on the
+# default branch (CI trim phase 1b, founder decision A, 2026-12-05): in the
+# merge queue that job runs only when scripts/ci-path-filter.sh finds a change
+# that affects it. `build-gate` is skipped on that event, and a job skipped by
+# its `if:` posts the raw `${{ ... }}` text of its name expression, not the
+# evaluated name (measured on PR #6774). On workflow_dispatch it runs and is
+# named `Build Gate (workflow_dispatch)`. So no run but a merge-queue run posts
+# the required `Build Gate` context: a scheduled run on the
+# develop head must not leave a skipped `Build Gate` that a develop -> main pull
+# request (same head SHA) would count as passing.
 on:
   merge_group:
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 # Never cancel an in-flight merge_group run (#2595).
@@ -29,23 +42,78 @@ env:
 permissions: {}
 
 jobs:
-  # One Linux build and unit pass on the MERGE COMMIT, in one job.
+  # Merge-queue path filter for the Postgres job (CI trim phase 1b). merge_group
+  # has no `paths:` filter, so this job diffs merge_group.base_sha...head_sha
+  # (the union of every pull request in the group) with
+  # scripts/ci-path-filter.sh, suite `postgres`: the Go package closure of the
+  # Postgres-backed tests (with and without -tags=integration), the storage
+  # and migration paths, any .sql file, the compose volumes and the
+  # schema-compat scripts. FAILS CLOSED: anything other than a completed
+  # filter run that printed postgres=false leaves the job to run; so does a
+  # failed `changes` job.
+  changes:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      postgres: ${{ steps.filter.outputs.postgres }}
+    steps:
+      # Full history without file contents: enough for `git diff --name-only`
+      # between the group's base and head; the head tree is checked out for
+      # `go list`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Download dependencies
+        run: bash scripts/go-fetch-retry.sh mod download
+
+      - name: Detect Postgres-affecting changes
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -uo pipefail
+          status=0
+          result=$(bash scripts/ci-path-filter.sh --base "$BASE_SHA" --head "$HEAD_SHA" postgres) || status=$?
+          if [ "$status" -ne 0 ] || { [ "$result" != "postgres=true" ] && [ "$result" != "postgres=false" ]; }; then
+            echo "::warning::ci-path-filter exited ${status} with unexpected output '${result}' — running the Postgres job"
+            result="postgres=true"
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
+  # One Linux build of every binary on the MERGE COMMIT.
   #
   # The PR side already runs every unit package natively on Linux, Windows and
   # macOS (test-suite.yml's unit-tests-* legs, cross-platform-build-pr.yml's
   # Windows/macOS legs, Issue #4219). What a PR cannot see is its combination
   # with whatever merged ahead of it, so the queue builds every binary against
-  # the merge commit and re-runs the api and controller-core groups there, beside
-  # Controller Integration Tests (Linux), the queue's floor. The heavy-providers
-  # and rest groups are not repeated here: they run on every pull request
-  # (test-suite.yml's unit-tests-heavy-providers and unit-tests-rest legs), and
-  # a 14-day review of queue failures that needed an agent fix found none caught
-  # by the second shard that used to rerun them (Issue #5972). Windows and macOS
-  # are not repeated here either.
+  # the merge commit, beside Controller Integration Tests (Linux), the queue's
+  # floor. No unit group runs here. The api and controller-core groups this job
+  # used to rerun were dropped in the CI trim (2026-12-04, plan Q3, founder
+  # plan A): the PR runs them (test-suite.yml's unit-tests-api /
+  # -controller-core legs, same targets and flags) on the PR head only, so
+  # their run on the merge commit is a real, accepted loss of coverage. A test
+  # that passes on its PR and fails only in combination with what merged ahead
+  # of it is no longer caught before it lands: queue run 44442929275 caught
+  # TestWorkflowExecute_EditedVersionNeedsPublishingAgain exactly that way.
+  # The heavy-providers and rest groups were dropped earlier (Issue #5972).
   #
   # `build-gate` below `needs:` this job, so its check run does not exist
   # until it finishes. Keep that: a queue-side Build Gate with no `needs:`
-  # barrier would report before the tests it stands for.
+  # barrier would report before the build it stands for.
   native-builds:
     name: Native Build (Linux)
     permissions:
@@ -83,15 +151,8 @@ jobs:
     - name: Download dependencies
       run: bash scripts/go-fetch-retry.sh mod download
 
-    # The same make targets, and so the same packages and flags (-race -short),
-    # as test-suite.yml's unit-tests-api / -controller-core legs.
-    - name: Build all binaries and run api + controller-core groups
-      env:
-        CFGMS_TEST_INTEGRATION: "0"  # no Docker here; Controller Integration Tests (Linux) covers it
-      run: |
-        make build
-        make test-framework-api-sharded
-        make test-go-group-controller-core
+    - name: Build all binaries
+      run: make build
 
   # The Postgres-backed suites no PR job can run (Issue #4220), in parallel
   # with the native build so the queue's wall time stays at its floor (Controller
@@ -121,18 +182,49 @@ jobs:
   # timeout-minutes is the sum of the step limits: the original 30 for the
   # steps above, 35 for the compat check (two suite runs capped at 15 minutes
   # each, plus both apply steps and builds) and 20 for its self-test.
+  #
+  # Path-gated in the merge queue since the CI trim phase 1b (`changes` above):
+  # in 45 days it made 2 unique real catches, both on database or storage
+  # changes, which the filter still runs it for. It runs in full on
+  # workflow_dispatch and the daily schedule. What this gives up: a change
+  # outside the filter's closure that breaks a Postgres-backed test is caught
+  # on develop the next day.
   postgres-integration:
     name: Postgres Integration Tests (Linux)
+    needs: [changes]
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 85
-    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+    # !cancelled() so a failed `changes` job runs the suite (its empty output
+    # is not `false`).
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'merge_group' && needs.changes.outputs.postgres != 'false') ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'schedule'
+      )
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
         fetch-depth: 0
+
+    # The Postgres data volume and the Go build cache share the runner's root
+    # disk. It filled up late in this job, Postgres could not extend a file,
+    # and the schema-compat self-test failed on sound code (Issue #6758). The
+    # trees removed here are the runner image's .NET, Android, Haskell and
+    # CodeQL toolchains, which no step of this job calls.
+    - name: Free disk space
+      run: |
+        df -h /
+        sudo rm -rf \
+          /usr/share/dotnet \
+          /usr/local/lib/android \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /opt/hostedtoolcache/CodeQL
+        df -h /
 
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -161,26 +253,48 @@ jobs:
       env:
         CFGMS_TEST_INTEGRATION: "1"
       run: |
+        df -h /
         set -a
         source .env.test
         set +a
         go test -race -timeout=10m ./pkg/testing/storage/... ./features/controller/server/...
         go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...
 
+    # The schema-compat steps below build without -race, so from here on the
+    # race build objects of the step above only take up disk (Issue #6758).
+    - name: Free the race build cache
+      run: |
+        df -h /
+        go clean -cache
+        df -h /
+
     # The base is the merge group's base commit; a manual dispatch uses the
-    # merge-base with develop. The script resets the database itself.
+    # merge-base with the repository's default branch. The daily run uses the
+    # first parent of the default-branch head (the last merge, as the queue
+    # saw it). The script resets the database itself.
     - name: Check schema compatibility (N / N-1)
       timeout-minutes: 35
       env:
         MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        EVENT_NAME: ${{ github.event_name }}
       run: |
+        df -h /
         set -a
         source .env.test
         set +a
         if [[ -n "$MERGE_GROUP_BASE_SHA" ]]; then
           CFGMS_SCHEMA_COMPAT_BASE_SHA="$MERGE_GROUP_BASE_SHA"
+        elif [[ "$EVENT_NAME" == "schedule" ]]; then
+          # The develop head's first parent: the tree the last merge landed on,
+          # the same base the merge queue used for that entry.
+          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --first-parent --skip=1 HEAD)"
+          if [[ -z "$CFGMS_SCHEMA_COMPAT_BASE_SHA" ]]; then
+            echo "::error::schema-compat: the develop head has no first parent"
+            exit 1
+          fi
         else
-          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git merge-base origin/develop HEAD)"
+          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)"
         fi
         export CFGMS_SCHEMA_COMPAT_BASE_SHA
         scripts/check-schema-compat.sh
@@ -188,6 +302,7 @@ jobs:
     - name: Test the schema compatibility check
       timeout-minutes: 20
       run: |
+        df -h /
         set -a
         source .env.test
         set +a
@@ -195,22 +310,41 @@ jobs:
 
     - name: Cleanup Docker services
       if: always()
-      run: make test-integration-cleanup
+      run: |
+        df -h /
+        make test-integration-cleanup
 
   # QUEUE-REAL (#2595): the authoritative Build Gate on the merge commit. It
   # `needs:` the Linux native build and the Postgres job above, so its check run
   # does not exist until they finish (Issue #4220 AC4).
+  #
+  # The Postgres leg may be skipped in the merge queue only when `changes`
+  # succeeded and the filter said postgres=false: scripts/ci-gate-rule.sh
+  # (filter event merge_group) applies scripts/macos-gate-rule.sh, the rule the
+  # PR-side Build Gate uses for a skipped macOS or Windows leg. On
+  # workflow_dispatch it must have succeeded. The native build must always
+  # have succeeded.
   build-gate:
-    name: Build Gate
-    permissions: {}
-    needs: [native-builds, postgres-integration]
+    name: ${{ contains(fromJSON('["merge_group"]'), github.event_name) && 'Build Gate' || format('Build Gate ({0})', github.event_name) }}
+    permissions:
+      contents: read
+    needs: [changes, native-builds, postgres-integration]
     runs-on: ubuntu-latest
     if: always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
     steps:
+    # Only to read scripts/ci-gate-rule.sh and scripts/macos-gate-rule.sh.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        sparse-checkout: scripts
+
     - name: Check Build Results
       env:
+        EVENT_NAME: ${{ github.event_name }}
         NATIVE_RESULT: ${{ needs.native-builds.result }}
         POSTGRES_RESULT: ${{ needs.postgres-integration.result }}
+        CHANGES_RESULT: ${{ needs.changes.result }}
+        POSTGRES_CHANGES: ${{ needs.changes.outputs.postgres }}
       run: |
         echo "## Build Gate Results" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -218,9 +352,19 @@ jobs:
         echo "|-----|--------|" >> "$GITHUB_STEP_SUMMARY"
         echo "| Native Build (Linux) | $NATIVE_RESULT |" >> "$GITHUB_STEP_SUMMARY"
         echo "| Postgres Integration Tests (Linux) | $POSTGRES_RESULT |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Change detection (\`changes\`) | ${CHANGES_RESULT:-<unset>} (postgres=${POSTGRES_CHANGES:-<unset>}) |" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
 
-        if [[ "$NATIVE_RESULT" == "success" && "$POSTGRES_RESULT" == "success" ]]; then
+        failed=0
+        if [[ "$NATIVE_RESULT" != "success" ]]; then
+          echo "::error::Native Build (Linux) result '${NATIVE_RESULT}' is not acceptable"
+          failed=1
+        fi
+        if ! bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres ""; then
+          failed=1
+        fi
+
+        if [[ "$failed" -eq 0 ]]; then
           echo "### BUILD GATE PASSED" >> "$GITHUB_STEP_SUMMARY"
         else
           echo "### BUILD GATE FAILED" >> "$GITHUB_STEP_SUMMARY"

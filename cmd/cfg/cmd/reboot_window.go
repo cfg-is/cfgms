@@ -33,7 +33,6 @@ type rebootWindowPutRequest struct {
 
 var (
 	rebootWindowURL          string
-	rebootWindowTLSCACert    string
 	rebootWindowTLSInsecure  bool
 	rebootWindowServerName   string
 	rebootWindowTenantID     string
@@ -97,7 +96,6 @@ Examples:
 func init() {
 	for _, cmd := range []*cobra.Command{rebootWindowSetCmd, rebootWindowShowCmd} {
 		cmd.Flags().StringVar(&rebootWindowURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-		cmd.Flags().StringVar(&rebootWindowTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 		cmd.Flags().BoolVar(&rebootWindowTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		cmd.Flags().StringVar(&rebootWindowServerName, "server-name", "", "Override TLS server name for certificate verification")
 		cmd.Flags().StringVar(&rebootWindowTenantID, "tenant", "", "Target tenant ID")

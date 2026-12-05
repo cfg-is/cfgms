@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 var (
@@ -54,7 +55,17 @@ var disconnectCmd = &cobra.Command{
 	Long: `Revoke the active controller session (DELETE /api/v1/sessions/{id}) and remove
 the session token from the OS-native secret store.
 
-If no active session is found, exits 0 with a notice.`,
+With a software authenticator selected (--authenticator or CFGMS_AUTHENTICATOR) the
+authenticator's stored web session is ended instead (POST /api/v1/web/logout) and its
+entry cfgms/authenticator-session/<name> is removed; a person's session is not touched,
+and without --authenticator no authenticator's session is touched. If the controller
+refuses the logout the entry is kept, so the command can be retried.
+
+If no active session is found, exits 0 with a notice.
+
+Examples:
+  cfg disconnect
+  cfg disconnect --authenticator agent-1`,
 	RunE: runDisconnect,
 }
 
@@ -325,6 +336,9 @@ func runConnectReconnect(ctx context.Context, args []string) error {
 }
 
 func runDisconnect(cmd *cobra.Command, args []string) error {
+	if name := selectedAuthenticator(); name != "" {
+		return runAuthenticatorDisconnect(name)
+	}
 	ctx := context.Background()
 
 	rec, err := loadSessionToken()
@@ -336,19 +350,11 @@ func runDisconnect(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	tlsInsecure := disconnectTLSInsecure
-	if !tlsInsecure {
-		tlsInsecure = os.Getenv("CFGMS_TLS_INSECURE") == "true"
+	tlsInsecure, err := disconnectTLSInsecureConfirmed()
+	if err != nil {
+		return err
 	}
 	serverName := disconnectServerName
-
-	// Session token is a replayable bearer credential: require explicit confirmation
-	// before allowing the server certificate to go unverified.
-	if tlsInsecure {
-		if confirmErr := requireTLSInsecureForSession(); confirmErr != nil {
-			return confirmErr
-		}
-	}
 
 	// Authenticate the revoke request with the stored session token (Bearer).
 	// Use the stored CA cert so the TLS verification matches the original connect.
@@ -387,20 +393,69 @@ func runDisconnect(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("delete session token: %w", err)
 	}
 
-	// Lock credential (no-op for machine-bound unlocker).
-	if rec.ConnectionName != "" {
-		if credStore, err := newCredentialStore(); err == nil {
-			_ = credStore.Lock(ctx, rec.ConnectionName)
-		}
-	}
-
-	// Update last-used in registry (non-fatal).
-	if rec.ConnectionName != "" {
-		if reg, err := newConnectionRegistry(); err == nil {
-			_ = reg.UpdateLastUsed(rec.ConnectionName, time.Now())
-		}
-	}
+	releaseConnection(ctx, rec.ConnectionName)
 
 	fmt.Printf("Disconnected from %q.\n", rec.ConnectionName)
+	return nil
+}
+
+// disconnectTLSInsecureConfirmed resolves the disconnect TLS-skip request. A session
+// token is a replayable bearer credential: skipping server verification requires
+// explicit confirmation.
+func disconnectTLSInsecureConfirmed() (bool, error) {
+	tlsInsecure := tlsInsecureRequested(disconnectTLSInsecure)
+	if tlsInsecure {
+		if confirmErr := requireTLSInsecureForSession(); confirmErr != nil {
+			return false, confirmErr
+		}
+	}
+	return tlsInsecure, nil
+}
+
+// releaseConnection locks the named connection's credential (no-op for the
+// machine-bound unlocker) and updates its last-used time; both are non-fatal.
+func releaseConnection(ctx context.Context, connectionName string) {
+	if connectionName == "" {
+		return
+	}
+	if credStore, err := newCredentialStore(); err == nil {
+		_ = credStore.Lock(ctx, connectionName)
+	}
+	if reg, err := newConnectionRegistry(); err == nil {
+		_ = reg.UpdateLastUsed(connectionName, time.Now())
+	}
+}
+
+// runAuthenticatorDisconnect is `cfg disconnect --authenticator <name>`: end the
+// authenticator's stored web session on the controller and remove its entry. It never
+// touches the person's session.
+func runAuthenticatorDisconnect(name string) error {
+	session, err := openAuthenticatorSession(context.Background(), name, "",
+		tlsInsecureRequested(disconnectTLSInsecure), disconnectServerName)
+	if err != nil {
+		return err
+	}
+	entry, state, err := session.loadEntry()
+	if err != nil {
+		return fmt.Errorf("read the stored session of authenticator %q: %s", name, logging.SanitizeLogValue(err.Error()))
+	}
+	switch state {
+	case entryMissing:
+		fmt.Println("No active session.")
+		return nil
+	case entryForeign:
+		// Deleted by loadEntry without a request: its URL and CA are not trusted.
+		fmt.Printf("Removed a stored session entry of authenticator %q that it cannot use; nothing was ended on the controller.\n", name)
+		return nil
+	case entryExpired:
+		// Past its absolute expiry the session cannot be live: no request needed.
+		err = deleteSessionRecord(session.key)
+	default:
+		err = session.end(entry)
+	}
+	if err != nil {
+		return fmt.Errorf("end the session of authenticator %q: %w", name, err)
+	}
+	fmt.Printf("Disconnected authenticator %q.\n", name)
 	return nil
 }

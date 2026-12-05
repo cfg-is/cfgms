@@ -13,6 +13,8 @@ import "transport/control.proto";
 // Raft's own transport. It lets a controller node that does not hold a
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
+// It also carries a steward's terminal command event from the node the steward
+// reported to back to the node that delivered the command.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -32,6 +34,14 @@ service DeliveryService {
   // the command, which remains async and is tracked separately via the
   // durable outbox (Issue #3757).
   rpc DeliverCommand(DeliverCommandRequest) returns (DeliverCommandResponse);
+
+  // ReportCommandEvents hands the receiving node steward terminal command
+  // events that arrived on the calling node, for commands the calling node did
+  // not deliver. A steward can reconnect to another node before it reports, so
+  // the node that delivered the command would otherwise never see the event.
+  // It only feeds the receiving node's command tracking: it never causes a
+  // delivery and is never relayed onward.
+  rpc ReportCommandEvents(ReportCommandEventsRequest) returns (ReportCommandEventsResponse);
 }
 
 // DeliverCommandRequest carries the target steward and the full signed
@@ -68,4 +78,30 @@ message DeliverCommandResponse {
   // message carries a human-readable detail for logging/diagnostics only;
   // callers must not branch on its contents.
   string message = 3;
+}
+
+// CommandEventType is the terminal outcome a steward reported for a command.
+enum CommandEventType {
+  COMMAND_EVENT_TYPE_UNSPECIFIED = 0;
+  COMMAND_EVENT_TYPE_COMPLETED = 1;
+  COMMAND_EVENT_TYPE_FAILED = 2;
+}
+
+// CommandEventReport identifies one command and how it ended.
+message CommandEventReport {
+  string steward_id = 1;
+  string command_id = 2;
+  CommandEventType event_type = 3;
+}
+
+// ReportCommandEventsRequest carries the events in the order they were queued.
+message ReportCommandEventsRequest {
+  repeated CommandEventReport events = 1;
+}
+
+// ReportCommandEventsResponse reports which events the receiving node tracked.
+message ReportCommandEventsResponse {
+  // resolved has one entry per request event, in order: true when the receiving
+  // node was tracking that command and the event ended it.
+  repeated bool resolved = 1;
 }

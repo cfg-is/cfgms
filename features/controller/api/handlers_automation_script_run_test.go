@@ -53,7 +53,7 @@ func newScriptRunFixture(t *testing.T) *scriptRunFixture {
 	require.NoError(t, err)
 	f.approvals, err = NewContentApprovalStore(f.cs)
 	require.NoError(t, err)
-	f.queue = script.NewExecutionQueue(nil, nil, 0, "", nil, f.repo, 0)
+	f.queue = script.NewExecutionQueue(nil, 0, nil, f.repo, 0)
 	t.Cleanup(f.queue.Stop)
 
 	f.srv.SetScriptRepository(f.repo)
@@ -230,6 +230,33 @@ func TestAutomationScriptRun_InheritedApprovedScriptRuns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, requestedBody, prepared.ScriptContent, "the steward receives exactly the approved content")
 	assert.Equal(t, "1.0.0", prepared.ScriptVersion)
+}
+
+// A grant script run's result run and jobs record the approved version and its content hash.
+func TestAutomationScriptRun_RecordsVersionAndHash(t *testing.T) {
+	f := newScriptRunFixture(t)
+	f.setMode(t, runMSP, ApprovalModeApprove)
+	vs := f.publish(t, runMSP, "s1", requestedBody, nil)
+	f.approve(t, runMSP, vs)
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+
+	rec := f.post(runID, f.runBody("s1", map[string]any{"params": map[string]any{"mode": "a"}}))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	resultRunID := dataOf[AutomationScriptRunResponse](t, rec).RunID
+
+	got := f.get(f.runPath(runID, "/results/"+resultRunID), f.cred)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	run := dataOf[map[string]any](t, got)
+	assert.Equal(t, "1.0.0", run["script_version"])
+	assert.Equal(t, vs.Hash, run["script_hash"])
+	assert.Empty(t, run["script_version_requested"])
+
+	jobs := f.get(f.runPath(runID, "/results/"+resultRunID+"/jobs"), f.cred)
+	require.Equal(t, http.StatusOK, jobs.Code, jobs.Body.String())
+	rows := dataOf[[]map[string]any](t, jobs)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "1.0.0", rows[0]["script_version"])
+	assert.Equal(t, vs.Hash, rows[0]["script_hash"])
 }
 
 func jsonDataOf(t *testing.T, rec *httptest.ResponseRecorder) string {

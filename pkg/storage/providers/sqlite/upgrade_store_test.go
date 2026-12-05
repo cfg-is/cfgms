@@ -4,7 +4,11 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -291,4 +295,231 @@ func TestSQLiteProvider_CreateUpgradeStore_OpenFailure(t *testing.T) {
 	store, err := (&SQLiteProvider{}).CreateUpgradeStore(map[string]interface{}{"path": t.TempDir()})
 	require.Error(t, err)
 	assert.Nil(t, store)
+}
+
+// TestUpgradeStore_BusyTimeoutOnEveryPooledConnection holds several pooled
+// connections at once and reads busy_timeout on each. A pragma set by one Exec
+// reaches only the connection that ran it; every connection the pool opens must
+// carry the lock wait.
+func TestUpgradeStore_BusyTimeoutOnEveryPooledConnection(t *testing.T) {
+	const connCount = 4
+	store := newTestUpgradeStore(t)
+	ctx := context.Background()
+
+	conns := make([]*sql.Conn, 0, connCount)
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	for i := 0; i < connCount; i++ {
+		c, err := store.db.Conn(ctx)
+		require.NoError(t, err)
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		var timeout int
+		require.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout))
+		assert.Equal(t, 15000, timeout, "connection %d busy_timeout", i)
+	}
+}
+
+// TestUpgradeStore_WriteWaitsForWriteLock holds the write lock from a second,
+// independent pool while several goroutines write through the store. Every
+// write must wait for the lock and succeed once it is released, not fail at once
+// with SQLITE_BUSY.
+func TestUpgradeStore_WriteWaitsForWriteLock(t *testing.T) {
+	const writers = 8
+	dbPath := filepath.Join(t.TempDir(), "upgrade_lock.db")
+	store, err := NewUpgradeStoreSQLFromDSN("file:" + dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+
+	locker, err := sql.Open("sqlite", "file:"+dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = locker.Close() })
+	lockConn, err := locker.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lockConn.Close() })
+	_, err = lockConn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	want := make([]string, 0, writers)
+	for i := 0; i < writers; i++ {
+		id := fmt.Sprintf("upg-lock-%d", i)
+		want = append(want, id)
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			errs <- store.CreateUpgrade(ctx, testUpgradeRecord(id))
+		}(id)
+	}
+
+	// A writer holds a pooled connection while it waits for the lock, so the
+	// lock is released only after all of them are inside their write.
+	allWaiting := assert.Eventually(t, func() bool { return store.db.Stats().InUse == writers },
+		10*time.Second, 5*time.Millisecond, "writers did not all wait for the write lock")
+	time.Sleep(200 * time.Millisecond)
+	if allWaiting {
+		assert.Equal(t, writers, store.db.Stats().InUse, "a writer returned while the write lock was held")
+	}
+	_, err = lockConn.ExecContext(ctx, "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, lockConn.Close())
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("writers did not finish after the write lock was released")
+	}
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+
+	list, err := store.ListUpgradesByTenant(ctx, "tenant-1")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, want, upgradeIDs(list))
+}
+
+// inMemoryUpgradeStoreConfigs are the two provider configs that open an
+// in-memory database: no path (getPath answers ":memory:", so the DSN is
+// "file::memory:") and a named mode=memory path.
+func inMemoryUpgradeStoreConfigs() map[string]map[string]interface{} {
+	return map[string]map[string]interface{}{
+		"no path":          {},
+		"mode=memory path": {"path": "file:upgrade-store-test?mode=memory"},
+	}
+}
+
+// TestSQLiteProvider_CreateUpgradeStore_InMemory runs the shared contract against
+// the store the provider creates on an in-memory database. SQLite gives every
+// pooled connection to such a DSN its own empty database, so the pool must be
+// pinned to one connection.
+func TestSQLiteProvider_CreateUpgradeStore_InMemory(t *testing.T) {
+	for name, cfg := range inMemoryUpgradeStoreConfigs() {
+		t.Run(name, func(t *testing.T) {
+			created, err := (&SQLiteProvider{}).CreateUpgradeStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = created.Close() })
+			store, ok := created.(*SQLiteUpgradeStore)
+			require.True(t, ok, "CreateUpgradeStore returned %T", created)
+			assert.Equal(t, 1, store.db.Stats().MaxOpenConnections)
+			// business.UpgradeStoreContract calls Initialize (idempotent) and Close itself.
+			business.UpgradeStoreContract(t, store)
+		})
+	}
+}
+
+// TestSQLiteProvider_CreateUpgradeStore_InMemory_ConcurrentReads lists and reads
+// records from several goroutines at once on an in-memory database. Every call
+// must see the one database the store created its table in.
+func TestSQLiteProvider_CreateUpgradeStore_InMemory_ConcurrentReads(t *testing.T) {
+	const (
+		recordCount = 4
+		workers     = 8
+		iterations  = 25
+	)
+	for name, cfg := range inMemoryUpgradeStoreConfigs() {
+		t.Run(name, func(t *testing.T) {
+			store, err := (&SQLiteProvider{}).CreateUpgradeStore(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			ctx := context.Background()
+
+			now := time.Now().UTC().Truncate(time.Second)
+			for i := 0; i < recordCount; i++ {
+				rec := testUpgradeRecord(fmt.Sprintf("mem-upg-%d", i))
+				rec.StewardID = "steward-mem"
+				rec.CreatedAt = now.Add(time.Duration(i) * time.Second)
+				require.NoError(t, store.CreateUpgrade(ctx, rec))
+			}
+
+			errs := make(chan error, workers)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					errs <- inMemoryUpgradeReadWorkload(ctx, store, w, iterations, recordCount)
+				}(w)
+			}
+			// A store that runs a statement under open rows waits on its one
+			// connection for ever; fail instead of hanging to the package timeout.
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Minute):
+				t.Fatal("workers did not finish: a store call is waiting on the single in-memory connection")
+			}
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// inMemoryUpgradeReadWorkload is one goroutine of the concurrent read test: it
+// lists the records by tenant and by steward and reads one record, and returns
+// the first error or the first read that does not show every record.
+func inMemoryUpgradeReadWorkload(ctx context.Context, store business.UpgradeStore, worker, iterations, recordCount int) error {
+	want := make([]string, 0, recordCount)
+	for i := 0; i < recordCount; i++ {
+		want = append(want, fmt.Sprintf("mem-upg-%d", i))
+	}
+	for i := 0; i < iterations; i++ {
+		byTenant, err := store.ListUpgradesByTenant(ctx, "tenant-1")
+		if err != nil {
+			return fmt.Errorf("ListUpgradesByTenant: %w", err)
+		}
+		if err := sameIDs(want, upgradeIDs(byTenant)); err != nil {
+			return fmt.Errorf("ListUpgradesByTenant: %w", err)
+		}
+		bySteward, err := store.ListUpgradesBySteward(ctx, "steward-mem")
+		if err != nil {
+			return fmt.Errorf("ListUpgradesBySteward: %w", err)
+		}
+		if err := sameIDs(want, upgradeIDs(bySteward)); err != nil {
+			return fmt.Errorf("ListUpgradesBySteward: %w", err)
+		}
+		id := want[(worker+i)%recordCount]
+		got, err := store.GetUpgrade(ctx, id)
+		if err != nil {
+			return fmt.Errorf("GetUpgrade %s: %w", id, err)
+		}
+		if got.ID != id {
+			return fmt.Errorf("GetUpgrade %s returned %s", id, got.ID)
+		}
+	}
+	return nil
+}
+
+func upgradeIDs(records []*business.UpgradeRecord) []string {
+	ids := make([]string, 0, len(records))
+	for _, r := range records {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+func sameIDs(want, got []string) error {
+	w, g := slices.Sorted(slices.Values(want)), slices.Sorted(slices.Values(got))
+	if !slices.Equal(w, g) {
+		return fmt.Errorf("got IDs %v, want %v", g, w)
+	}
+	return nil
 }

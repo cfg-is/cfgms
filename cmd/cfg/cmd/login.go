@@ -84,8 +84,17 @@ extension.
 A denial, a timeout, or an operator interrupt (Ctrl-C) each exit with a distinct
 message; a timeout names 'cfg credential enrol' as the headless alternative.
 
-Example:
-  cfg login --url https://controller:9443`,
+With a software authenticator selected (--authenticator or CFGMS_AUTHENTICATOR) no
+browser is involved: the authenticator logs in to the controller it is bound to
+(--url may be omitted, or must equal that controller) and its web session is stored in
+the OS keychain under cfgms/authenticator-session/<name>. Later commands run with the
+same --authenticator reuse it and log in again by themselves when it has lapsed;
+'cfg disconnect --authenticator <name>' ends it. Without an OS keychain there is
+nothing to store, and commands run with --authenticator log in per command.
+
+Examples:
+  cfg login --url https://controller:9443
+  cfg login --authenticator agent-1`,
 	RunE: runLogin,
 }
 
@@ -245,6 +254,9 @@ func classifyCliLoginCtxErr(ctx context.Context) error {
 
 func runLogin(cmd *cobra.Command, _ []string) error {
 	out := cmd.OutOrStdout()
+	if name := selectedAuthenticator(); name != "" {
+		return runAuthenticatorLogin(out, name)
+	}
 
 	if loginURL == "" {
 		return fmt.Errorf("--url is required")
@@ -258,10 +270,7 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		name = deriveConnectionName(loginURL)
 	}
 
-	tlsInsecure := loginTLSInsecure
-	if !tlsInsecure {
-		tlsInsecure = os.Getenv("CFGMS_TLS_INSECURE") == "true"
-	}
+	tlsInsecure := tlsInsecureRequested(loginTLSInsecure)
 	serverName := loginServerName
 
 	// A session token is a replayable bearer credential (api_client.go), so every
@@ -303,16 +312,7 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to lodge login request: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(out, "Code: %s\n", logging.SanitizeLogValue(lodged.UserCode))
-	confirmURL := buildCliLoginConfirmURL(loginURL, lodged.RequestID)
-	_, _ = fmt.Fprintf(out, "Approve this login by visiting: %s\n", confirmURL)
-	_, _ = fmt.Fprintf(out, "Expires: %s\n", logging.SanitizeLogValue(lodged.ExpiresAt))
-
-	if loginNoBrowser {
-		_, _ = fmt.Fprintln(out, "Open the URL above in a browser (on this machine or another) to continue.")
-	} else if browserErr := loginOpenBrowserFn(confirmURL); browserErr != nil {
-		_, _ = fmt.Fprintln(out, "Could not open a browser automatically — open the URL above manually.")
-	}
+	announceCliLogin(out, lodged)
 
 	// The verifier is presented as a bearer credential at collect time only — never in
 	// a URL, never logged (Issue #3721 AC).
@@ -336,6 +336,30 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
+	if err := saveCliLogin(name, result); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(name), result.AbsoluteExpiry.Format(time.RFC3339))
+	return nil
+}
+
+// announceCliLogin prints the user code, the approval URL and its expiry, and opens
+// the URL in a browser unless --no-browser is set.
+func announceCliLogin(out io.Writer, lodged *LodgeCliLoginResponse) {
+	_, _ = fmt.Fprintf(out, "Code: %s\n", logging.SanitizeLogValue(lodged.UserCode))
+	confirmURL := buildCliLoginConfirmURL(loginURL, lodged.RequestID)
+	_, _ = fmt.Fprintf(out, "Approve this login by visiting: %s\n", confirmURL)
+	_, _ = fmt.Fprintf(out, "Expires: %s\n", logging.SanitizeLogValue(lodged.ExpiresAt))
+
+	if loginNoBrowser {
+		_, _ = fmt.Fprintln(out, "Open the URL above in a browser (on this machine or another) to continue.")
+	} else if browserErr := loginOpenBrowserFn(confirmURL); browserErr != nil {
+		_, _ = fmt.Fprintln(out, "Could not open a browser automatically — open the URL above manually.")
+	}
+}
+
+// saveCliLogin registers the connection and stores the collected session token.
+func saveCliLogin(name string, result *CollectCliLoginResult) error {
 	// Register non-secret connection metadata, mirroring runConnectFirstTime — this is
 	// what makes the connection visible to `cfg connections list`. There is no bundle
 	// behind it: a later expiry means running `cfg login` again, never `cfg connect
@@ -361,7 +385,35 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	}); err != nil {
 		return fmt.Errorf("failed to store session token: %w", err)
 	}
+	return nil
+}
 
-	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(name), result.AbsoluteExpiry.Format(time.RFC3339))
+// runAuthenticatorLogin is `cfg login --authenticator <name>`: log in with the
+// software authenticator and store its web session in the OS keychain, then end the
+// session it replaced (best effort). No browser, no connection registry entry, and the
+// person's stored session is not touched.
+func runAuthenticatorLogin(out io.Writer, name string) error {
+	ctx := context.Background()
+	session, err := openAuthenticatorSession(ctx, name, loginURL, tlsInsecureRequested(loginTLSInsecure), loginServerName)
+	if err != nil {
+		return err
+	}
+	if store, storeErr := sessionStoreFn(); storeErr != nil || store == nil {
+		return fmt.Errorf("the OS keychain is unavailable, so the session of authenticator %q cannot be stored: "+
+			"commands run with --authenticator log in per command on this host", name)
+	}
+	previous := session.storedEntry() // the session this login replaces, if any
+	client, expiry, err := session.login(ctx)
+	if err != nil {
+		return err
+	}
+	if err := storeSessionRecord(session.key, session.record(client, expiry)); err != nil {
+		webSessionCloser(client)() // nothing refers to the session: end it now
+		return fmt.Errorf("could not store the session of authenticator %q: %s", name, logging.SanitizeLogValue(err.Error()))
+	}
+	if previous != nil {
+		session.endReplaced(previous)
+	}
+	_, _ = fmt.Fprintf(out, "Logged in with authenticator %q (expires %s)\n", name, expiry.Format(time.RFC3339))
 	return nil
 }

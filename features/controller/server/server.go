@@ -115,7 +115,6 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/s3"         // register S3 blob provider for cluster mode (Issue #2118)
 	dbprovider "github.com/cfgis/cfgms/pkg/storage/providers/database"    // Postgres-backed stores; used by initializeSessionStore in cluster mode (Issue #2775)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile"             // register flatfile provider for OSS composite manager
-	memoryprovider "github.com/cfgis/cfgms/pkg/storage/providers/memory"  // in-memory fallback stores (Issue #1948, #2296)
 	sqliteprovider "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"  // register sqlite provider
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -1613,7 +1612,6 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	var commandPublisher *commands.Publisher
 	var executionQueue *scriptmodule.ExecutionQueue
 	var scriptMonitor *scriptmodule.ExecutionMonitor
-	var scriptKeyManager *scriptmodule.EphemeralKeyManager
 	var scriptLibrary *scriptmodule.TenantScriptRepository
 	var jobDispatcher *dispatcher.Dispatcher
 	// ADR-031 Decision 3, Issue #3764: internal controller-to-controller delivery
@@ -1706,33 +1704,6 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, haManager, logger)
 		registerRoutingDisconnectCleanup(connRegistry, routingStore, routingHook.localNodeID, logger)
 
-		// Initialize execution queue and job dispatcher (Issue #1672).
-		// The dispatcher drains the execution queue on every steward heartbeat and
-		// on a 30-second polling loop. The heartbeat service wires dispatcher.OnHeartbeat
-		// via OnHeartbeatReceived so that the queue is drained within one heartbeat
-		// cycle even before the next polling tick.
-		logger.Info("Initializing execution queue and job dispatcher...")
-		scriptMonitor = scriptmodule.NewExecutionMonitor()
-		scriptKeyManager = scriptmodule.NewEphemeralKeyManager()
-		// The script library is stored per tenant; the queue resolves a library run
-		// from the run's tenant, and the API server serves the caller's tenant.
-		var libErr error
-		if scriptLibrary, libErr = newScriptLibrary(storageManager); libErr != nil {
-			return nil, libErr
-		}
-		// Issue #4528: in cluster mode the queue is the shared database store, so
-		// the node holding a steward's session dispatches its work whichever node
-		// queued it. Single-node keeps the in-memory store (nil).
-		queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
-		executionQueue = scriptmodule.NewExecutionQueue(
-			scriptMonitor,
-			scriptKeyManager,
-			0,                                 // maxAge — defaults to 24 h
-			cfg.ListenAddr,                    // controllerURL for ephemeral-key callbacks
-			queueStore,                        // store — nil defaults to InMemoryQueueStore
-			scriptRepoForQueue(scriptLibrary), // per-tenant script library (nil when no config store)
-			0,                                 // dispatchTimeout — defaults to 1 h
-		)
 		// Every controller-signed command (publisher, dispatcher, relay) picks its
 		// signing payload version from this resolver: v1 for a steward whose
 		// connection resolves to the floor profile, v2 otherwise.
@@ -1742,15 +1713,14 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// replay set re-run. The same resolver and the same slotted hooks as the
 		// composite on-connect hook are used.
 		lateReplay.Set(service.NewLateDeclarationReplay(logger, storageManager.GetCommandStore(), drainHook.FloorSent(), signingVersions, cpStage.slottedHooks...))
-		var dispatcherErr error
-		jobDispatcher, dispatcherErr = dispatcher.New(&dispatcher.Config{
-			Queue:              executionQueue,
+		// Initialize execution queue and job dispatcher (Issue #1672).
+		logger.Info("Initializing execution queue and job dispatcher...")
+		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
 			ControlPlane:       dispatchControlPlane,
 			Signer:             commandSigner,
 			SignerChains:       signerChains,
 			SigningVersions:    signingVersions,
 			RequireSignedAdhoc: cfg.Execution.RequireSignedAdhoc,
-			IsLocallyConnected: isLocallyConnected,
 			// Issue #5665: refuse before preparing a payload for a locked steward.
 			Lockdown: lockdown,
 			// Issue #4510: same term source as the command publisher below, so
@@ -1761,9 +1731,11 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			ActionAudit: dispatcher.NewAuditManagerSink(auditManager, logger),
 			Logger:      logger,
 		})
-		if dispatcherErr != nil {
-			return nil, fmt.Errorf("failed to initialize job dispatcher: %w", dispatcherErr)
+		if scriptStageErr != nil {
+			return nil, scriptStageErr
 		}
+		scriptMonitor, scriptLibrary = scriptStage.monitor, scriptStage.library
+		executionQueue, jobDispatcher = scriptStage.queue, scriptStage.dispatcher
 		logger.Info("Execution queue and job dispatcher initialized")
 
 		// Wire the IP-trust evaluator into the heartbeat service when the
@@ -1909,7 +1881,6 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			deliveryServer:          deliveryServer,
 			signingRotationSvc:      signingRotationSvc,
 			scriptMonitor:           scriptMonitor,
-			scriptKeyManager:        scriptKeyManager,
 			scriptLibrary:           scriptLibrary,
 		},
 	}
@@ -1950,7 +1921,6 @@ type apiWiringInputs struct {
 	deliveryServer          *internaldelivery.Server
 	signingRotationSvc      *service.SigningRotationService
 	scriptMonitor           *scriptmodule.ExecutionMonitor
-	scriptKeyManager        *scriptmodule.EphemeralKeyManager
 	scriptLibrary           *scriptmodule.TenantScriptRepository
 }
 
@@ -2154,6 +2124,9 @@ func (w *apiWiring) wireHTTPAPIServer() error {
 		return err
 	}
 	if err := w.wireM365Inventory(); err != nil {
+		return err
+	}
+	if err := w.srv.httpServer.SetSessionKeyAlgorithms(w.srv.cfg.SessionKeyAlgorithms); err != nil {
 		return err
 	}
 	w.wireDurableStores()
@@ -2405,22 +2378,11 @@ func (w *apiWiring) wireDurableStores() {
 	s.sessionStore = initializeSessionStore(context.Background(), s.cfg, logger)
 	httpServer.SetDurableSessionStore(s.sessionStore)
 
-	// Issue #2296: Wire batch job store and rolling-batch executor so that
-	// POST /api/v1/jobs and GET /api/v1/jobs/{id} are operational.
-	// The in-memory store is used for the OSS composite deployment; a durable
-	// SQLite-backed store is a follow-on story that shares batchjob/store_sqlite.go.
-	batchJobStore := memoryprovider.NewBatchJobStore()
-	batchJobFleetQuery := &serverBatchjobFleetQuery{svc: s.controllerService}
-	batchJobExecutor := batchjob.NewRollingBatchExecutor(
-		batchJobStore,
-		batchJobFleetQuery,
-		s.commandPublisher,
-		batchjob.NewDnaRoleQuorumChecker(),
-		logger,
-	)
-	httpServer.SetBatchJobStore(batchJobStore)
-	httpServer.SetBatchJobExecutor(batchJobExecutor)
-	logger.Info("Batch job store and executor wired to HTTP API server (Issue #2296)")
+	// Issue #6568: wire the batch job store the storage provider created (shared
+	// database in a cluster, SQLite on a single node) and the rolling-batch
+	// executor over it. No store means the batch job endpoints answer 503; there
+	// is no in-memory fallback.
+	wireBatchJobStore(httpServer, storageManager, &serverBatchjobFleetQuery{svc: s.controllerService}, s.commandPublisher, logger)
 }
 
 // wireRoutingAndDelivery wires the shared connection registry, the steward
@@ -2711,11 +2673,10 @@ func (w *apiWiring) wireWorkflow() error {
 	workflowRuntimeDir := filepath.Join(resolveDNADataRoot(s.cfg), "workflow-runtime")
 	workflowModuleRuntime := workflowruntime.NewModuleRuntime(workflowRuntimeDir)
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, w.moduleCache, workflowModuleRuntime, logger, s.httpServer.GetSecretStore(), s.configService, workflowScriptDeps{
-		Queue:      s.executionQueue,
-		Monitor:    w.scriptMonitor,
-		KeyManager: w.scriptKeyManager,
-		Library:    w.scriptLibrary,
-		Fleet:      controllerFleet.NewMemoryQuery(&serverFleetStewardProvider{svc: s.controllerService}),
+		Queue:   s.executionQueue,
+		Monitor: w.scriptMonitor,
+		Library: w.scriptLibrary,
+		Fleet:   controllerFleet.NewMemoryQuery(&serverFleetStewardProvider{svc: s.controllerService}),
 
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
@@ -3180,15 +3141,56 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 	return controllerrun.NewSharedQueueStore(shared), isLocallyConnected
 }
 
+// scriptDispatchStage is the script library, execution monitor, execution queue
+// and job dispatcher New builds when a transport is configured (Issue #1672).
+type scriptDispatchStage struct {
+	monitor    *scriptmodule.ExecutionMonitor
+	library    *scriptmodule.TenantScriptRepository
+	queue      *scriptmodule.ExecutionQueue
+	dispatcher *dispatcher.Dispatcher
+}
+
+// newScriptDispatchStage builds the per-tenant script library, the execution queue
+// and the job dispatcher that drains it. The dispatcher drains the queue on every
+// steward heartbeat and on a 30-second polling loop; the heartbeat service wires
+// dispatcher.OnHeartbeat via OnHeartbeatReceived so that the queue is drained
+// within one heartbeat cycle even before the next polling tick. dc carries every
+// dispatcher setting except Queue and IsLocallyConnected, which come from the
+// queue built here.
+func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
+	st := &scriptDispatchStage{monitor: scriptmodule.NewExecutionMonitor()}
+	var err error
+	// The script library is stored per tenant; the queue resolves a library run
+	// from the run's tenant, and the API server serves the caller's tenant.
+	if st.library, err = newScriptLibrary(storageManager); err != nil {
+		return nil, err
+	}
+	// Issue #4528: in cluster mode the queue is the shared database store, so
+	// the node holding a steward's session dispatches its work whichever node
+	// queued it. Single-node keeps the in-memory store (nil).
+	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
+	st.queue = scriptmodule.NewExecutionQueue(
+		st.monitor,
+		0,                              // maxAge — defaults to 24 h
+		queueStore,                     // store — nil defaults to InMemoryQueueStore
+		scriptRepoForQueue(st.library), // per-tenant script library (nil when no config store)
+		0,                              // dispatchTimeout — defaults to 1 h
+	)
+	dc.Queue, dc.IsLocallyConnected = st.queue, isLocallyConnected
+	if st.dispatcher, err = dispatcher.New(dc); err != nil {
+		return nil, fmt.Errorf("failed to initialize job dispatcher: %w", err)
+	}
+	return st, nil
+}
+
 // workflowScriptDeps are the collaborators the workflow script step executor is
 // built from. Queue and Monitor are nil when the controller runs without a
 // transport; a script step then refuses to run rather than running inline.
 type workflowScriptDeps struct {
-	Queue      *scriptmodule.ExecutionQueue
-	Monitor    *scriptmodule.ExecutionMonitor
-	KeyManager *scriptmodule.EphemeralKeyManager
-	Library    *scriptmodule.TenantScriptRepository
-	Fleet      controllerFleet.FleetQuery
+	Queue   *scriptmodule.ExecutionQueue
+	Monitor *scriptmodule.ExecutionMonitor
+	Library *scriptmodule.TenantScriptRepository
+	Fleet   controllerFleet.FleetQuery
 	// VerifyPublication re-verifies the Publication stored on a workflow version held
 	// by tenantID (api.Server.VerifyWorkflowPublication). Without it no script step
 	// runs outside an automation grant.
@@ -3205,7 +3207,7 @@ type workflowScriptDeps struct {
 // set: the queue's tracker is wired where the script module's audit store is
 // (none in this composition root yet), and the queue records through it.
 func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptStepExecutor {
-	executor := workflownodes.NewScriptStepExecutor(scriptRepoForQueue(deps.Library), deps.Monitor, deps.KeyManager)
+	executor := workflownodes.NewScriptStepExecutor(scriptRepoForQueue(deps.Library), deps.Monitor)
 	executor.SetExecutionQueue(deps.Queue)
 	executor.SetFleetQuery(deps.Fleet)
 	if deps.ScriptApprover != nil {

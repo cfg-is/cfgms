@@ -18,7 +18,6 @@ import (
 
 var (
 	osqueryURL         string
-	osqueryTLSCACert   string
 	osqueryTLSInsecure bool
 	osqueryServerName  string
 	osquerySelector    string
@@ -75,12 +74,10 @@ Examples:
 
 func init() {
 	osqueryCatalogCmd.Flags().StringVar(&osqueryURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	osqueryCatalogCmd.Flags().StringVar(&osqueryTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 	osqueryCatalogCmd.Flags().BoolVar(&osqueryTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 	osqueryCatalogCmd.Flags().StringVar(&osqueryServerName, "server-name", "", "Override TLS server name for certificate verification")
 
 	osqueryQueryCmd.Flags().StringVar(&osqueryURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
-	osqueryQueryCmd.Flags().StringVar(&osqueryTLSCACert, "tls-ca-cert", "", "Path to CA certificate (env: CFGMS_TLS_CA_CERT)")
 	osqueryQueryCmd.Flags().BoolVar(&osqueryTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 	osqueryQueryCmd.Flags().StringVar(&osqueryServerName, "server-name", "", "Override TLS server name for certificate verification")
 	osqueryQueryCmd.Flags().StringVar(&osquerySelector, "selector", "", "Fleet selector choosing the stewards to query (required)")

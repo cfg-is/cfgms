@@ -323,7 +323,7 @@ PASS requires BOTH: the Findings table is empty AND every Code-Reference Verific
 # open after the PR merges without it.
 /opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR_NUM> <STORY_NUM>
 # Slice PR (feature/epic-<N>-slice-<n>): enqueue <PR_NUM> --head <reviewed sha>, no story. See "Slice PRs of an owner-run epic".
-# PR with no story: class AUTO only (docs/ outside ADRs, product intent, docs/development/), enqueue <PR_NUM> --head <reviewed sha>, no story; class APPROVAL (incl. the tooling pointer) never. See "PRs with no story".
+# PR with no story: class AUTO only (docs/ outside ADRs, product intent, docs/development/), enqueue <PR_NUM> --head <reviewed sha>, no story; class CLAUDE_DIR (incl. the tooling pointer) and class APPROVAL never. See "PRs with no story".
 
 ```
 
@@ -408,12 +408,14 @@ A PR on `feature/epic-<N>-slice-<n>` is a slice of an owner-run epic, not a stor
 
 ## PRs with no story
 
-The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no project item: a `.claude/tooling` pointer move, a prompt or a document change. `agent-dispatch.sh review-pr` gives you a no-story prompt that names the PR's class; where it and this file differ, the prompt wins. Class AUTO is only `docs/` outside `docs/architecture/decisions/`, `docs/product/` and `docs/development/`. Everything else it may change is class APPROVAL, also the `.claude/tooling` pointer. In short:
+The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no project item: a `.claude/tooling` pointer move, a prompt or a document change. `agent-dispatch.sh review-pr` gives you a no-story prompt that names the PR's class; where it and this file differ, the prompt wins. Class AUTO is only `docs/` outside `docs/architecture/decisions/`, `docs/product/` and `docs/development/`. Class CLAUDE_DIR is the `.claude/tooling` pointer and `.md` files under `.claude/` outside any `hooks/` folder whose frontmatter block did not change. Everything else it may change is class APPROVAL. In short:
 
 - The PR title and body are the specification. There are no acceptance criteria and no item, so the item and status steps of this file do not apply: the `status "In Progress"` writes in Phase 0.5 and Phase 0 (post the comment that the phase asks for and stop), the item read and the round count in Phase 1, the story-body parts of Phase 2.5 and Phase 3, and the `Done` / `Fix` / `Blocked` writes and the assignee in Phase 5.
 - The verdict comment starts with the sentinel, the heading and a line `Reviewed head: <sha>` naming the commit you reviewed. It has no "Enqueued" line. Post it FIRST.
 - Class AUTO, PASS: after the comment, run `/opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument; never the copy under /workspace. `ENQUEUED` or `ALREADY_QUEUED`: done. Anything else: post its line as a second, plain comment and stop; do not retry.
+- Class CLAUDE_DIR: before the verdict comment, write `/review-verdict/verdict.json` exactly as the prompt says (PASS or FAIL; no file on WAIT). Only that file counts. On PASS post the verdict comment only. Never enqueue: the pipeline enqueues the head after two review runs recorded a clean PASS of it.
 - Class APPROVAL, PASS: post the verdict comment only. Never enqueue, never apply a label, never approve: a person lets it merge.
+- ADR copy (branch `adr/issue-<N>`, from `adr-publish.sh`): the prompt has a line `ADR copy check:` and, under it, the `ADR_VERIFY:` result that the host got for the reviewed head. Put a line `ADR copy check:` in the verdict comment and, under it, that result exactly as the prompt gives it. A result that does not start with `ADR_VERIFY:PASS` is a finding. Do not run the check yourself. Do not ask for changes to the ADR text: the founder approved it, and a change goes through a new issue text. Put concerns about the text in the comment as notes for the founder; they are not findings.
 - FAIL (any class): the verdict comment and nothing else. No board field, no assignee, no second-review escalation, and no fix cycle.
 - WAIT (checks pending): as this file says for WAIT; the comment has no `Reviewed head:` line.
 
@@ -431,4 +433,4 @@ The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no pro
 - Merge enqueue uses `--squash` — merge queue handles the rest (rebase + re-validation + actual merge)
 - **A PASS verdict is not self-executing.** The PR moves only when `po-act.sh enqueue` runs and prints `ENQUEUED:<PR>`. Never write the verdict as though the merge happened without that line in hand — a PASS that was never enqueued is indistinguishable, from the outside, from a review that never ran.
 - Clean up the agent container/worktree only after a confirmed `ENQUEUED:<PR>` — the agent infrastructure is no longer needed at that point
-- If the PR targets any base other than `develop` — `main`, or a `release/*` branch — this is a BLOCKING workflow violation. Report it and do not merge. Release PRs (`release/*` → `main`) and backport PRs (→ `release/*`) are merged by a human, never through the pipeline; `po-act.sh enqueue` refuses them with `ENQUEUE_REFUSED:<PR>:base_not_develop_*` (Issue #4693).
+- If the PR targets any base other than the repository's default branch — read it with `gh repo view cfg-is/cfgms --json defaultBranchRef --jq .defaultBranchRef.name` (`develop` while `develop` is the default, so `main` is then such a base), or a `release/*` branch — this is a BLOCKING workflow violation. Report it and do not merge. Release PRs (`release/*` → `main`) and backport PRs (→ `release/*`) are merged by a human, never through the pipeline; `po-act.sh enqueue` refuses them with `ENQUEUE_REFUSED:<PR>:base_not_<base branch>_*`, where `<base branch>` is the pipeline's base branch (`CFGMS_BASE_BRANCH`, default `develop`) (Issue #4693).

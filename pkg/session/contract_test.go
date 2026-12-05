@@ -41,6 +41,10 @@ func (s *stubManager) IssueRootScoped(_ context.Context, _, _, _ string) (*sessi
 func (s *stubManager) IssueBound(_ context.Context, _, _, _ string, _ bool, _, _ []byte) (*session.Session, string, error) {
 	return nil, "", nil
 }
+func (s *stubManager) IssueWith(_ context.Context, _ session.IssueParams) (*session.Session, string, error) {
+	return nil, "", nil
+}
+func (s *stubManager) ConsumeProof(_ context.Context, _ *session.Proof) error { return nil }
 func (s *stubManager) Validate(_ context.Context, _ string) (*session.Session, error) {
 	return nil, nil
 }
@@ -68,8 +72,11 @@ func (s *stubStore) Rotate(_ context.Context, _, _ string, _ *session.Session, _
 }
 func (s *stubStore) Get(_ context.Context, _ string) (*session.Session, error)     { return nil, nil }
 func (s *stubStore) GetByID(_ context.Context, _ string) (*session.Session, error) { return nil, nil }
-func (s *stubStore) Delete(_ context.Context, _ string) error                      { return nil }
-func (s *stubStore) ListAll(_ context.Context) ([]*session.Session, error)         { return nil, nil }
+func (s *stubStore) ReserveProofID(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return true, nil
+}
+func (s *stubStore) Delete(_ context.Context, _ string) error              { return nil }
+func (s *stubStore) ListAll(_ context.Context) ([]*session.Session, error) { return nil, nil }
 
 // TestManagerInterfaceSatisfied verifies Manager can be satisfied by a concrete type.
 func TestManagerInterfaceSatisfied(t *testing.T) {
@@ -252,9 +259,10 @@ func RunStoreContractSuite(t *testing.T, store session.Store) {
 		if err := store.Set(ctx, hash, sess); err != nil {
 			t.Fatalf("initial Set: %v", err)
 		}
-		// Update LastActivity.
+		// Update LastActivity, at the microsecond precision the Manager writes
+		// (a PostgreSQL timestamptz keeps no more).
 		updated := *sess
-		updated.LastActivity = updated.LastActivity.Add(5 * time.Minute)
+		updated.LastActivity = updated.LastActivity.Add(5 * time.Minute).Round(time.Microsecond)
 		if err := store.Set(ctx, hash, &updated); err != nil {
 			t.Fatalf("update Set: %v", err)
 		}
@@ -725,6 +733,8 @@ func RunStoreContractSuite(t *testing.T, store session.Store) {
 			}
 		}
 	})
+
+	runKeyBindingStoreContract(t, store)
 }
 
 // TestStoreContract_MemStore runs the shared contract suite against the in-memory MemStore.

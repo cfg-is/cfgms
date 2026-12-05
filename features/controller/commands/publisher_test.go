@@ -4,6 +4,7 @@ package commands_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,10 +158,15 @@ func (c *sendHookCP) SendCommand(_ context.Context, cmd *types.SignedCommand) er
 
 func newSendHookPublisher(t *testing.T, onSend func(*types.SignedCommand) error) *commands.Publisher {
 	t.Helper()
+	return newSendHookPublisherWithLogger(t, onSend, logging.NewLogger("error"))
+}
+
+func newSendHookPublisherWithLogger(t *testing.T, onSend func(*types.SignedCommand) error, logger logging.Logger) *commands.Publisher {
+	t.Helper()
 	pub, err := commands.New(&commands.Config{
 		ControlPlane: &sendHookCP{onSend: onSend},
 		TermSource:   &staticTermSource{term: 9},
-		Logger:       logging.NewLogger("error"),
+		Logger:       logger,
 	})
 	require.NoError(t, err)
 	return pub
@@ -264,6 +270,255 @@ func TestPublishCommandWithSignerAndCallback_TimesOutWithoutCompletion(t *testin
 		t.Fatal("timeout callback did not fire")
 	}
 	assert.Empty(t, pub.GetPendingCommands())
+}
+
+// callbackRecorder counts the callbacks of one callback publish.
+type callbackRecorder struct {
+	completions, timeouts atomic.Int32
+	completed             chan *types.Event
+	timedOut              chan struct{}
+}
+
+func newCallbackRecorder() *callbackRecorder {
+	return &callbackRecorder{completed: make(chan *types.Event, 4), timedOut: make(chan struct{}, 4)}
+}
+
+func (r *callbackRecorder) onComplete(ev *types.Event) {
+	r.completions.Add(1)
+	r.completed <- ev
+}
+
+func (r *callbackRecorder) onTimeout() {
+	r.timeouts.Add(1)
+	r.timedOut <- struct{}{}
+}
+
+func (r *callbackRecorder) requireSilent(t *testing.T, wait time.Duration) {
+	t.Helper()
+	select {
+	case <-r.completed:
+		t.Fatal("OnComplete ran")
+	case <-r.timedOut:
+		t.Fatal("OnTimeout ran")
+	case <-time.After(wait):
+	}
+}
+
+func deliverEvents(pub *commands.Publisher, cmd *types.SignedCommand, evTypes ...types.EventType) error {
+	for _, evType := range evTypes {
+		if err := pub.HandleEventUpdate(context.Background(), stewardEvent(evType, cmd.Command.ID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestPublishCommandWithCallback_CompletionDuringSend(t *testing.T) {
+	rec := newCallbackRecorder()
+	var pub *commands.Publisher
+	var sentID string
+	pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+		sentID = cmd.Command.ID
+		return deliverEvents(pub, cmd, types.EventCommandReceived, types.EventCommandCompleted)
+	})
+
+	id, err := pub.PublishCommandWithCallback(context.Background(), "steward-1",
+		types.CommandSyncConfig, map[string]interface{}{"k": "v"}, time.Minute, rec.onComplete, rec.onTimeout)
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	assert.Equal(t, id, sentID, "the returned ID is the one the steward received")
+
+	select {
+	case ev := <-rec.completed:
+		assert.Equal(t, id, ev.CommandID)
+		assert.Equal(t, types.EventCommandCompleted, ev.Type)
+	case <-time.After(5 * time.Second):
+		t.Fatal("completion delivered during SendCommand was lost")
+	}
+	assert.Empty(t, pub.GetPendingCommands())
+
+	require.NoError(t, pub.HandleEventUpdate(context.Background(), stewardEvent(types.EventCommandCompleted, id)))
+	rec.requireSilent(t, 100*time.Millisecond)
+	assert.Equal(t, int32(1), rec.completions.Load(), "OnComplete runs exactly once")
+	assert.Zero(t, rec.timeouts.Load())
+}
+
+func TestPublishCommandWithCallback_SendFailureCancelsEntry(t *testing.T) {
+	sends := 0
+	pub := newSendHookPublisher(t, func(*types.SignedCommand) error {
+		sends++
+		return assert.AnError
+	})
+
+	rec := newCallbackRecorder()
+	id, err := pub.PublishCommandWithCallback(context.Background(), "steward-1",
+		types.CommandSyncConfig, nil, 50*time.Millisecond, rec.onComplete, rec.onTimeout)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, assert.AnError, "the send error reaches the caller unchanged")
+	assert.Empty(t, id)
+	assert.Equal(t, 1, sends)
+	assert.Empty(t, pub.GetPendingCommands())
+
+	rec.requireSilent(t, 200*time.Millisecond)
+}
+
+// TestCallbackPublish_OutcomeDuringFailedSendRunsNoCallback settles the command
+// while SendCommand is still running and then fails the send: the caller gets the
+// error and nothing else.
+func TestCallbackPublish_OutcomeDuringFailedSendRunsNoCallback(t *testing.T) {
+	const timeout = 40 * time.Millisecond
+	duringSend := map[string]func(pub *commands.Publisher, cmd *types.SignedCommand) error{
+		"completed": func(pub *commands.Publisher, cmd *types.SignedCommand) error {
+			return deliverEvents(pub, cmd, types.EventCommandReceived, types.EventCommandCompleted)
+		},
+		"failed": func(pub *commands.Publisher, cmd *types.SignedCommand) error {
+			return deliverEvents(pub, cmd, types.EventCommandFailed)
+		},
+		"timeout": func(*commands.Publisher, *types.SignedCommand) error {
+			time.Sleep(4 * timeout)
+			return nil
+		},
+	}
+
+	for entryPoint, publish := range callbackPublishVariants(t) {
+		for outcome, settle := range duringSend {
+			t.Run(entryPoint+"/"+outcome, func(t *testing.T) {
+				rec := newCallbackRecorder()
+				var pub *commands.Publisher
+				pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+					require.NoError(t, settle(pub, cmd))
+					return assert.AnError
+				})
+
+				id, err := publish(pub, timeout, rec.onComplete, rec.onTimeout)
+				require.ErrorIs(t, err, assert.AnError)
+				assert.Empty(t, id)
+				assert.Empty(t, pub.GetPendingCommands())
+				rec.requireSilent(t, 4*timeout)
+			})
+		}
+	}
+}
+
+// TestCallbackPublish_OutcomeDuringSendIsDeliveredAfterTheSend holds the outcome
+// while SendCommand is still running: no callback may run until the send has
+// succeeded, and then exactly one does.
+func TestCallbackPublish_OutcomeDuringSendIsDeliveredAfterTheSend(t *testing.T) {
+	const timeout = 40 * time.Millisecond
+
+	for entryPoint, publish := range callbackPublishVariants(t) {
+		t.Run(entryPoint+"/failed event", func(t *testing.T) {
+			rec := newCallbackRecorder()
+			var pub *commands.Publisher
+			pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+				require.NoError(t, deliverEvents(pub, cmd, types.EventCommandFailed, types.EventCommandCompleted))
+				time.Sleep(4 * timeout)
+				assert.Zero(t, rec.completions.Load()+rec.timeouts.Load(), "a callback ran before the send returned")
+				return nil
+			})
+
+			id, err := publish(pub, timeout, rec.onComplete, rec.onTimeout)
+			require.NoError(t, err)
+
+			select {
+			case ev := <-rec.completed:
+				assert.Equal(t, id, ev.CommandID)
+				assert.Equal(t, types.EventCommandFailed, ev.Type, "the first terminal event is the outcome")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the held terminal event was never delivered")
+			}
+			rec.requireSilent(t, 4*timeout)
+			assert.Empty(t, pub.GetPendingCommands())
+		})
+
+		t.Run(entryPoint+"/timeout", func(t *testing.T) {
+			rec := newCallbackRecorder()
+			pub := newSendHookPublisher(t, func(*types.SignedCommand) error {
+				time.Sleep(4 * timeout)
+				assert.Zero(t, rec.completions.Load()+rec.timeouts.Load(), "a callback ran before the send returned")
+				return nil
+			})
+
+			id, err := publish(pub, timeout, rec.onComplete, rec.onTimeout)
+			require.NoError(t, err)
+
+			select {
+			case <-rec.timedOut:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the timeout that elapsed during the send was never delivered")
+			}
+			assert.Empty(t, pub.GetPendingCommands())
+
+			require.NoError(t, pub.HandleEventUpdate(context.Background(), stewardEvent(types.EventCommandCompleted, id)))
+			rec.requireSilent(t, 4*timeout)
+			assert.Equal(t, int32(1), rec.timeouts.Load(), "OnTimeout runs exactly once")
+		})
+	}
+}
+
+// TestCallbackPublish_PanicInSendLeavesNoEntry: a send that panics must not
+// leave an entry that stays pending with no way to settle.
+func TestCallbackPublish_PanicInSendLeavesNoEntry(t *testing.T) {
+	const timeout = 40 * time.Millisecond
+
+	for entryPoint, publish := range callbackPublishVariants(t) {
+		t.Run(entryPoint, func(t *testing.T) {
+			rec := newCallbackRecorder()
+			var pub *commands.Publisher
+			pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+				require.NoError(t, deliverEvents(pub, cmd, types.EventCommandCompleted))
+				panic("send blew up")
+			})
+
+			assert.PanicsWithValue(t, "send blew up", func() {
+				_, _ = publish(pub, timeout, rec.onComplete, rec.onTimeout)
+			})
+			assert.Empty(t, pub.GetPendingCommands())
+			rec.requireSilent(t, 4*timeout)
+		})
+	}
+}
+
+// TestCallbackPublish_HeldOutcomeRunsOffThePublishingGoroutine publishes while
+// holding a lock the callback takes, as a caller may: the publish must return,
+// and the callback must still run.
+func TestCallbackPublish_HeldOutcomeRunsOffThePublishingGoroutine(t *testing.T) {
+	for entryPoint, publish := range callbackPublishVariants(t) {
+		t.Run(entryPoint, func(t *testing.T) {
+			var pub *commands.Publisher
+			pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+				return deliverEvents(pub, cmd, types.EventCommandCompleted)
+			})
+
+			var callerLock sync.Mutex
+			completed := make(chan struct{})
+			returned := make(chan error, 1)
+			go func() {
+				callerLock.Lock()
+				defer callerLock.Unlock()
+				_, err := publish(pub, time.Minute,
+					func(*types.Event) {
+						callerLock.Lock()
+						defer callerLock.Unlock()
+						close(completed)
+					},
+					func() { t.Error("timeout must not fire") })
+				returned <- err
+			}()
+
+			select {
+			case err := <-returned:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("publish did not return: the callback ran on the publishing goroutine")
+			}
+			select {
+			case <-completed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the held completion was never delivered")
+			}
+		})
+	}
 }
 
 // TestPublishCommandWithID_SendsCallerID verifies the caller's ID reaches the
@@ -487,7 +742,11 @@ func callbackPublishVariants(t *testing.T) map[string]callbackPublish {
 }
 
 func stewardEvent(eventType types.EventType, commandID string) *types.Event {
-	return &types.Event{Type: eventType, StewardID: "steward-1", CommandID: commandID, Timestamp: time.Now()}
+	return eventFrom("steward-1", eventType, commandID)
+}
+
+func eventFrom(stewardID string, eventType types.EventType, commandID string) *types.Event {
+	return &types.Event{Type: eventType, StewardID: stewardID, CommandID: commandID, Timestamp: time.Now()}
 }
 
 // TestHandleEventUpdate_ReceivedThenTerminal_CompletesOnceWithTerminalEvent
@@ -561,5 +820,158 @@ func TestHandleEventUpdate_ReceivedOnly_TimesOut(t *testing.T) {
 			require.NoError(t, pub.HandleEventUpdate(ctx, stewardEvent(types.EventCommandCompleted, id)))
 			assert.Zero(t, completions.Load(), "OnComplete must never run once OnTimeout fired")
 		})
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_DoesNotSettle sends a terminal
+// event for a pending command from a steward the command was not sent to: the
+// command stays pending with no callback, a warning is logged, and the target's
+// own terminal event still settles it once.
+func TestHandleEventUpdate_TerminalFromOtherSteward_DoesNotSettle(t *testing.T) {
+	for name, publish := range callbackPublishVariants(t) {
+		for _, terminal := range []types.EventType{types.EventCommandCompleted, types.EventCommandFailed} {
+			t.Run(name+"/"+string(terminal), func(t *testing.T) {
+				logger := logging.NewCapturingLogger()
+				pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+				ctx := context.Background()
+
+				rec := newCallbackRecorder()
+				id, err := publish(pub, time.Minute, rec.onComplete, rec.onTimeout)
+				require.NoError(t, err)
+
+				require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom("steward-2", terminal, id)))
+				assert.Equal(t, []string{id}, pub.GetPendingCommands(), "a foreign terminal event must leave the command pending")
+				rec.requireSilent(t, 100*time.Millisecond)
+
+				entry, ok := logger.FindWarn("command event steward does not match command target")
+				require.True(t, ok, "the refused event must be logged as a warning")
+				assert.Equal(t, id, entry["command_id"])
+				assert.Equal(t, "steward-1", entry["target_steward_id"])
+				assert.Equal(t, "steward-2", entry["event_steward_id"])
+
+				own := stewardEvent(terminal, id)
+				require.NoError(t, pub.HandleEventUpdate(ctx, own))
+				select {
+				case ev := <-rec.completed:
+					assert.Same(t, own, ev)
+				case <-time.After(5 * time.Second):
+					t.Fatal("the target's terminal event did not settle the command")
+				}
+				assert.Empty(t, pub.GetPendingCommands())
+				rec.requireSilent(t, 100*time.Millisecond)
+				assert.Equal(t, int32(1), rec.completions.Load())
+				assert.Zero(t, rec.timeouts.Load())
+			})
+		}
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_TimeoutStillFires proves a
+// refused terminal event, from another steward or with no steward ID, does not
+// disarm the timeout.
+func TestHandleEventUpdate_TerminalFromOtherSteward_TimeoutStillFires(t *testing.T) {
+	const timeout = 150 * time.Millisecond
+
+	for name, publish := range callbackPublishVariants(t) {
+		for caseName, stewardID := range map[string]string{"mismatched": "steward-2", "empty": ""} {
+			t.Run(name+"/"+caseName, func(t *testing.T) {
+				pub := newSendHookPublisher(t, func(*types.SignedCommand) error { return nil })
+				rec := newCallbackRecorder()
+				id, err := publish(pub, timeout, rec.onComplete, rec.onTimeout)
+				require.NoError(t, err)
+
+				require.NoError(t, pub.HandleEventUpdate(context.Background(),
+					eventFrom(stewardID, types.EventCommandCompleted, id)))
+
+				select {
+				case <-rec.timedOut:
+				case <-rec.completed:
+					t.Fatal("OnComplete ran for a refused event")
+				case <-time.After(5 * time.Second):
+					t.Fatal("OnTimeout did not fire after a refused terminal event")
+				}
+				assert.Empty(t, pub.GetPendingCommands())
+				rec.requireSilent(t, 3*timeout)
+				assert.Equal(t, int32(1), rec.timeouts.Load(), "OnTimeout runs exactly once")
+				assert.Zero(t, rec.completions.Load())
+			})
+		}
+	}
+}
+
+// TestHandleEventUpdate_TerminalFromOtherSteward_DuringSendIsNotHeld delivers a
+// foreign terminal event while the send is in flight: it must not be held for
+// delivery once the send returns.
+func TestHandleEventUpdate_TerminalFromOtherSteward_DuringSendIsNotHeld(t *testing.T) {
+	for name, publish := range callbackPublishVariants(t) {
+		t.Run(name, func(t *testing.T) {
+			rec := newCallbackRecorder()
+			var pub *commands.Publisher
+			pub = newSendHookPublisher(t, func(cmd *types.SignedCommand) error {
+				return pub.HandleEventUpdate(context.Background(),
+					eventFrom("steward-2", types.EventCommandCompleted, cmd.Command.ID))
+			})
+
+			id, err := publish(pub, time.Minute, rec.onComplete, rec.onTimeout)
+			require.NoError(t, err)
+			assert.Equal(t, []string{id}, pub.GetPendingCommands())
+			rec.requireSilent(t, 100*time.Millisecond)
+
+			own := stewardEvent(types.EventCommandCompleted, id)
+			require.NoError(t, pub.HandleEventUpdate(context.Background(), own))
+			select {
+			case ev := <-rec.completed:
+				assert.Same(t, own, ev)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the target's terminal event did not settle the command")
+			}
+			assert.Empty(t, pub.GetPendingCommands())
+			rec.requireSilent(t, 100*time.Millisecond)
+			assert.Equal(t, int32(1), rec.completions.Load())
+		})
+	}
+}
+
+// TestHandleEventUpdate_EmptyStewardIDNeverSettles pins the fail-closed rule: an
+// event with no steward ID settles nothing, even a command whose recorded
+// target is empty too.
+func TestHandleEventUpdate_EmptyStewardIDNeverSettles(t *testing.T) {
+	logger := logging.NewCapturingLogger()
+	pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+	ctx := context.Background()
+
+	rec := newCallbackRecorder()
+	id, err := pub.PublishCommandWithCallback(ctx, "", types.CommandSyncConfig, nil, time.Minute, rec.onComplete, rec.onTimeout)
+	require.NoError(t, err)
+
+	require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom("", types.EventCommandCompleted, id)))
+	assert.Equal(t, []string{id}, pub.GetPendingCommands())
+	rec.requireSilent(t, 100*time.Millisecond)
+	_, warned := logger.FindWarn("command event steward does not match command target")
+	assert.True(t, warned)
+}
+
+// TestHandleEventUpdate_RefusedEventLogValuesAreSanitized feeds control
+// characters through both steward IDs of the refusal warning.
+func TestHandleEventUpdate_RefusedEventLogValuesAreSanitized(t *testing.T) {
+	const target = "steward-1\nforged=target"
+	const other = "steward-2\r\nforged=event"
+
+	logger := logging.NewCapturingLogger()
+	pub := newSendHookPublisherWithLogger(t, func(*types.SignedCommand) error { return nil }, logger)
+	ctx := context.Background()
+
+	id, err := pub.PublishCommandWithCallback(ctx, target, types.CommandSyncConfig, nil, time.Minute, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, pub.HandleEventUpdate(ctx, eventFrom(other, types.EventCommandCompleted, id)))
+
+	entry, ok := logger.FindWarn("command event steward does not match command target")
+	require.True(t, ok)
+	assert.Equal(t, id, entry["command_id"])
+	assert.Equal(t, logging.SanitizeLogValue(target), entry["target_steward_id"])
+	assert.Equal(t, logging.SanitizeLogValue(other), entry["event_steward_id"])
+	for _, key := range []string{"target_steward_id", "event_steward_id"} {
+		assert.NotContains(t, entry[key], "\n")
+		assert.NotContains(t, entry[key], "\r")
 	}
 }

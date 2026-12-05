@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+/*
+ * Run detail: one script run with its per-device results and a cancel control.
+ * Reads GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs (polled
+ * until the run is terminal) and cancels with DELETE /api/v1/runs/{run_id}
+ * after a confirm dialog.
+ *
+ * Security A9.1: run IDs, device IDs, statuses, output, stderr, and server
+ * error messages are untrusted-origin data — rendered as JSX text nodes only,
+ * never dangerouslySetInnerHTML, and never placed in an attribute other than
+ * a React key.
+ */
+import { useEffect, useRef, useState } from 'react'
+import { cancelRun, RUN_TERMINAL, useRunJobs, useRunStatus } from './useScripts.ts'
+
+function runStatusTone(status: string): string {
+  switch (status) {
+    case 'completed':
+      return 'ok'
+    case 'failed':
+    case 'cancelled':
+      return 'crit'
+    case 'running':
+    case 'pending':
+      return 'warn'
+    default:
+      return 'neutral'
+  }
+}
+
+interface RunDetailProps {
+  runId: string
+  onClose?: () => void
+}
+
+const OUTPUT_STYLE = {
+  margin: 0,
+  maxHeight: '12em',
+  maxWidth: '48ch',
+  overflow: 'auto',
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
+} as const
+
+const hashStyle = { wordBreak: 'break-all' as const, whiteSpace: 'normal' as const }
+
+export default function RunDetail({ runId, onClose }: RunDetailProps) {
+  const { run, error: runError } = useRunStatus(runId)
+  const isTerminal = run !== null && RUN_TERMINAL.has(run.status)
+  const { jobs, error: jobsError } = useRunJobs(runId, isTerminal)
+  const jobsVersioned = jobs.some((j) => j.script_version !== '')
+
+  const [confirming, setConfirming] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelRequested, setCancelRequested] = useState(false)
+  const [cancelError, setCancelError] = useState<string | null>(null)
+
+  // The detail opens below a table that can be longer than the screen; focus
+  // on the Close button brings it into view.
+  const closeRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    closeRef.current?.focus()
+  }, [])
+
+  function openConfirm() {
+    setCancelError(null)
+    setConfirming(true)
+  }
+
+  async function handleConfirmCancel() {
+    setConfirming(false)
+    setCancelling(true)
+    try {
+      await cancelRun(runId)
+      setCancelRequested(true)
+    } catch (cause: unknown) {
+      setCancelError(cause instanceof Error && cause.message ? cause.message : 'Cancel failed')
+    } finally {
+      setCancelling(false)
+    }
+  }
+
+  return (
+    <div data-testid="run-detail">
+      {onClose !== undefined && (
+        <button
+          type="button"
+          ref={closeRef}
+          className="cfg-btn-secondary"
+          onClick={onClose}
+          data-testid="run-detail-close-btn"
+        >
+          Close
+        </button>
+      )}
+
+      {run === null && runError === null && (
+        <div className="mono2" data-testid="run-detail-loading">
+          Loading run…
+        </div>
+      )}
+
+      {runError !== null && (
+        <div className="cfg-validation-err" data-testid="run-detail-error">
+          {runError}
+        </div>
+      )}
+
+      {run !== null && (
+        <div className="cfg-push-status" data-testid="run-status" style={{ flexWrap: 'wrap' }}>
+          <span className={`pill ${runStatusTone(run.status)}`}>
+            <span className="dot" />
+            {run.status}
+          </span>
+          <span className="mono2">Run ID: {runId}</span>
+          <span className="mono2">
+            Jobs: {run.completed_jobs}/{run.job_count}
+            {run.failed_jobs > 0 ? ` (${run.failed_jobs} failed)` : ''}
+          </span>
+          {run.script_version !== '' && (
+            <>
+              <span className="mono2" data-testid="run-script-version">
+                Version: {run.script_version}
+              </span>
+              <span className="mono2" style={hashStyle} data-testid="run-script-hash">
+                Hash: {run.script_hash}
+              </span>
+            </>
+          )}
+          {!isTerminal && !cancelRequested && (
+            <button
+              type="button"
+              className="cfg-btn-danger"
+              disabled={cancelling}
+              onClick={openConfirm}
+              data-testid="run-cancel-btn"
+            >
+              {cancelling ? 'Cancelling…' : 'Cancel run'}
+            </button>
+          )}
+          {!isTerminal && cancelRequested && (
+            <span role="status" data-testid="run-cancel-requested">
+              Cancel requested
+            </span>
+          )}
+        </div>
+      )}
+
+      {cancelError !== null && (
+        <div className="cfg-validation-err" role="alert" data-testid="run-cancel-error">
+          {cancelError}
+        </div>
+      )}
+
+      {jobsError !== null && (
+        <div className="cfg-validation-err" data-testid="run-jobs-error">
+          {jobsError}
+        </div>
+      )}
+
+      {jobs.length > 0 && (
+        <div
+          className="cfg-deployment-breakdown"
+          data-testid="run-jobs-table-container"
+          style={{ overflowX: 'auto' }}
+        >
+          <table className="tbl" data-testid="run-jobs-table">
+            <thead>
+              <tr>
+                <th>Steward</th>
+                <th>Status</th>
+                <th>Exit code</th>
+                {jobsVersioned && <th>Version</th>}
+                {jobsVersioned && <th>Hash</th>}
+                <th>Output</th>
+                <th>Stderr</th>
+              </tr>
+            </thead>
+            <tbody>
+              {jobs.map((j) => (
+                <tr key={j.job_id} data-testid="run-job-row">
+                  <td><span className="mono2">{j.device_id}</span></td>
+                  <td>
+                    <span className={`pill ${runStatusTone(j.status)}`}>
+                      <span className="dot" />
+                      {j.status}
+                    </span>
+                  </td>
+                  <td><span className="mono2">{j.exit_code}</span></td>
+                  {jobsVersioned && (
+                    <td>
+                      <span className="mono2" data-testid="run-job-version">{j.script_version}</span>
+                    </td>
+                  )}
+                  {jobsVersioned && (
+                    <td>
+                      <span className="mono2" style={hashStyle} data-testid="run-job-hash">{j.script_hash}</span>
+                    </td>
+                  )}
+                  <td>
+                    {j.output !== '' ? (
+                      <pre className="mono2" style={OUTPUT_STYLE} data-testid="run-job-output">
+                        {j.output}
+                      </pre>
+                    ) : (
+                      <span className="mono2">—</span>
+                    )}
+                  </td>
+                  <td>
+                    {j.stderr !== '' ? (
+                      <pre className="mono2" style={OUTPUT_STYLE} data-testid="run-job-stderr">
+                        {j.stderr}
+                      </pre>
+                    ) : (
+                      <span className="mono2">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {confirming && (
+        <div
+          className="cfg-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="run-cancel-confirm-title"
+        >
+          <div className="cfg-modal">
+            <h3 id="run-cancel-confirm-title">Cancel this run?</h3>
+            <p>
+              Run <code>{runId}</code>
+            </p>
+            <p>
+              Jobs that are pending or running are marked cancelled and queued work is
+              withdrawn. A script that has already started on a device may still finish.
+            </p>
+            <div className="cfg-modal-actions">
+              <button
+                type="button"
+                className="cfg-btn-secondary"
+                onClick={() => setConfirming(false)}
+                data-testid="run-cancel-dismiss-btn"
+              >
+                Keep running
+              </button>
+              <button
+                type="button"
+                className="cfg-btn-danger"
+                onClick={handleConfirmCancel}
+                data-testid="run-cancel-confirm-btn"
+              >
+                Confirm cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

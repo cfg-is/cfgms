@@ -456,6 +456,10 @@ type TransportClient struct {
 	// used by the upgrade download step. Injectable for testing. (Issue #1943)
 	upgradeHTTPClient *http.Client
 
+	// pushDownloadJitter, when non-nil, replaces the random [0, 1s) jitter added to
+	// each push-download retry wait. Injectable for testing.
+	pushDownloadJitter func() time.Duration
+
 	// launcherPathOverride, when non-empty, overrides the compile-time constant
 	// launcher path returned by launcherPath(). Injectable for testing. (Issue #1943)
 	launcherPathOverride string

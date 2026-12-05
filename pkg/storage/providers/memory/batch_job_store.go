@@ -38,15 +38,25 @@ func (s *BatchJobStore) CreateBatchJob(_ context.Context, job *business.BatchJob
 	return nil
 }
 
-// UpdateBatchJobStatus sets the top-level status and updates UpdatedAt.
-func (s *BatchJobStore) UpdateBatchJobStatus(_ context.Context, id string, status business.BatchJobStatus) error {
+// TransitionBatchJobStatus applies t when the stored status and pause reason are the expected ones.
+func (s *BatchJobStore) TransitionBatchJobStatus(_ context.Context, id string, t business.BatchJobTransition) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, ok := s.jobs[id]
 	if !ok {
 		return business.ErrBatchJobNotFound
 	}
-	j.Status = status
+	if j.Status != t.From || j.PauseReason != t.FromPauseReason {
+		return business.ErrBatchJobStatusConflict
+	}
+	j.Status = t.To
+	j.PauseReason = t.PauseReason
+	if t.Action != nil {
+		j.ControlActions = append(j.ControlActions, *t.Action)
+	}
 	j.UpdatedAt = time.Now().UTC()
 	return nil
 }
@@ -64,6 +74,24 @@ func (s *BatchJobStore) UpdateBatchTargets(_ context.Context, id string, targets
 	return nil
 }
 
+// StartBatchStep stores step when the job is running and holds controlActions control actions.
+func (s *BatchJobStore) StartBatchStep(_ context.Context, jobID string, step business.BatchStep, controlActions int) error {
+	if step.Status != business.BatchStepStatusRunning {
+		return fmt.Errorf("%w: a started step must be running", business.ErrInvalidBatchJobTransition)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[jobID]
+	if !ok {
+		return business.ErrBatchJobNotFound
+	}
+	if j.Status != business.BatchJobStatusRunning || len(j.ControlActions) != controlActions {
+		return business.ErrBatchJobStatusConflict
+	}
+	putStep(j, step)
+	return nil
+}
+
 // UpdateBatchStep upserts the step identified by step.Index within the job.
 // A matching index is replaced in-place; an unrecognised index appends a new step.
 func (s *BatchJobStore) UpdateBatchStep(_ context.Context, jobID string, step business.BatchStep) error {
@@ -73,17 +101,21 @@ func (s *BatchJobStore) UpdateBatchStep(_ context.Context, jobID string, step bu
 	if !ok {
 		return business.ErrBatchJobNotFound
 	}
+	putStep(j, step)
+	return nil
+}
+
+// putStep replaces the step with step.Index in j or appends step.
+func putStep(j *business.BatchJob, step business.BatchStep) {
 	cp := copyStep(step)
+	j.UpdatedAt = time.Now().UTC()
 	for i := range j.Steps {
 		if j.Steps[i].Index == step.Index {
 			j.Steps[i] = cp
-			j.UpdatedAt = time.Now().UTC()
-			return nil
+			return
 		}
 	}
 	j.Steps = append(j.Steps, cp)
-	j.UpdatedAt = time.Now().UTC()
-	return nil
 }
 
 // GetBatchJob retrieves a deep copy of the batch job identified by id.
@@ -145,6 +177,7 @@ var _ business.BatchJobStore = (*BatchJobStore)(nil)
 func deepCopyJob(j *business.BatchJob) *business.BatchJob {
 	cp := *j
 	cp.Targets = append([]string(nil), j.Targets...)
+	cp.ControlActions = append([]business.BatchJobControlAction{}, j.ControlActions...)
 	cp.Steps = make([]business.BatchStep, len(j.Steps))
 	for i, s := range j.Steps {
 		cp.Steps[i] = copyStep(s)

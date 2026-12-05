@@ -25,12 +25,15 @@ import {
   parseJobList,
   parseBatchJob,
   parseBatchJobList,
+  useBatchJob,
+  BATCH_JOB_ACTIVE,
   useScriptList,
   useRunList,
   useRunStatus,
   useRunJobs,
   useJobList,
   setPrivilege,
+  cancelRun,
   RUN_POLL_INTERVAL,
   RUN_TERMINAL,
 } from './useScripts.ts'
@@ -103,14 +106,24 @@ function makeJobRecord(overrides: Partial<Record<string, unknown>> = {}) {
 
 function makeBatchJob(overrides: Partial<Record<string, unknown>> = {}) {
   return {
-    id: 'bjob-1',
-    tenant_id: 'root',
-    selector: 'name:web*',
-    status: 'completed',
-    targets: ['s-1', 's-2'],
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:01:00Z',
-    initiated_by: 'admin',
+    ID: 'bjob-1',
+    TenantID: 'root',
+    Selector: 'name:web*',
+    Status: 'completed',
+    Targets: ['s-1', 's-2'],
+    CreatedAt: '2026-01-01T00:00:00Z',
+    UpdatedAt: '2026-01-01T00:01:00Z',
+    InitiatedBy: 'admin',
+    Steps: [
+      {
+        Index: 0,
+        StewardIDs: ['s-1', 's-2'],
+        Status: 'completed',
+        StartedAt: '2026-01-01T00:00:10Z',
+        CompletedAt: '2026-01-01T00:00:50Z',
+        FailedIDs: [],
+      },
+    ],
     ...overrides,
   }
 }
@@ -305,12 +318,102 @@ describe('parseBatchJob', () => {
 
   it('returns null for non-object or missing id', () => {
     expect(parseBatchJob(null)).toBeNull()
-    expect(parseBatchJob({ selector: 'all' })).toBeNull()
+    expect(parseBatchJob({ Selector: 'all' })).toBeNull()
   })
 
   it('coerces non-array targets to empty array', () => {
-    const j = parseBatchJob({ id: 'j-1', targets: 'not-an-array' })
+    const j = parseBatchJob({ ID: 'j-1', Targets: 'not-an-array' })
     expect(j!.targets).toEqual([])
+  })
+
+  it("parses batch jobs in the controller's wire shape", () => {
+    const wire = {
+      ID: 'bjob-wire',
+      TenantID: 'root',
+      Selector: 'name:web*',
+      Status: 'running',
+      Targets: ['s-1', 's-2'],
+      CreatedAt: '2026-01-01T00:00:00Z',
+      InitiatedBy: 'admin',
+      Steps: [
+        {
+          Index: 3,
+          StewardIDs: ['s-1', 's-2'],
+          Status: 'running',
+          StartedAt: null,
+          FailedIDs: ['s-2'],
+        },
+      ],
+    }
+    const list = parseBatchJobList([wire])
+    expect(list).toHaveLength(1)
+    const j = list[0]!
+    expect(j.id).toBe(wire.ID)
+    expect(j.selector).toBe(wire.Selector)
+    expect(j.status).toBe(wire.Status)
+    expect(j.targets).toEqual(wire.Targets)
+    expect(j.steps[0]!.index).toBe(3)
+    expect(j.steps[0]!.steward_ids).toEqual(['s-1', 's-2'])
+    expect(j.steps[0]!.failed_ids).toEqual(['s-2'])
+    expect(j.steps[0]!.started_at).toBe('')
+  })
+
+  it('drops a record that has only lowercase keys', () => {
+    expect(parseBatchJob(JSON.parse('{"id":"bjob-1","status":"running"}'))).toBeNull()
+  })
+
+  it('coerces null Steps and Targets to empty arrays', () => {
+    const j = parseBatchJob({ ID: 'j-1', Steps: null, Targets: null })
+    expect(j!.steps).toEqual([])
+    expect(j!.targets).toEqual([])
+  })
+
+  it('parses the rollback job ID of a step', () => {
+    const j = parseBatchJob({ ID: 'j-1', Steps: [{ Index: 0, RollbackJobID: 'rb-123' }] })
+    expect(j!.steps[0]!.rollback_job_id).toBe('rb-123')
+  })
+
+  it('defaults the rollback job ID to empty when the key is absent', () => {
+    const j = parseBatchJob({ ID: 'j-1', Steps: [{ Index: 0 }] })
+    expect(j!.steps[0]!.rollback_job_id).toBe('')
+  })
+
+  it('coerces a non-string rollback job ID to empty', () => {
+    const j = parseBatchJob({
+      ID: 'j-1',
+      Steps: [
+        { Index: 0, RollbackJobID: 7 },
+        { Index: 1, RollbackJobID: null },
+        { Index: 2, RollbackJobID: { id: 'rb-1' } },
+      ],
+    })
+    expect(j!.steps.map((s) => s.rollback_job_id)).toEqual(['', '', ''])
+  })
+
+  it('coerces null step slices and times, drops non-string members and non-object steps', () => {
+    const j = parseBatchJob({
+      ID: 'j-1',
+      Targets: ['a', 1, null],
+      Steps: [
+        'nope',
+        null,
+        { Index: 'x', StewardIDs: null, FailedIDs: null, StartedAt: null, CompletedAt: null },
+        { Index: 2, StewardIDs: ['s-1', 7, {}], FailedIDs: [false, 's-1'] },
+      ],
+    })
+    expect(j!.targets).toEqual(['a'])
+    expect(j!.steps).toHaveLength(2)
+    expect(j!.steps[0]).toEqual({
+      index: 0,
+      steward_ids: [],
+      status: '',
+      started_at: '',
+      completed_at: '',
+      failed_ids: [],
+      rollback_job_id: '',
+    })
+    expect(j!.steps[1]!.steward_ids).toEqual(['s-1'])
+    expect(j!.steps[1]!.failed_ids).toEqual(['s-1'])
   })
 })
 
@@ -318,7 +421,7 @@ describe('parseBatchJob', () => {
 
 describe('parseBatchJobList', () => {
   it('parses a valid array', () => {
-    const result = parseBatchJobList([makeBatchJob(), makeBatchJob({ id: 'bjob-2' })])
+    const result = parseBatchJobList([makeBatchJob(), makeBatchJob({ ID: 'bjob-2' })])
     expect(result).toHaveLength(2)
   })
 
@@ -499,6 +602,73 @@ describe('useRunStatus', () => {
     expect(RUN_TERMINAL.has('failed')).toBe(true)
   })
 
+  it('keeps the last run while the next poll is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.run?.status).toBe('running')
+    expect(result.current.loading).toBe(false)
+
+    await act(async () => {
+      answer(makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })))
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+  })
+
+  it('keeps the last run and reports the error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    expect(result.current.run?.status).toBe('running')
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+    expect(result.current.error).toBeNull()
+  })
+
+  it('shows nothing of the previous run after the run ID changes', async () => {
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-a', status: 'completed' })),
+    )
+    const { result, rerender } = renderHook(({ id }) => useRunStatus(id), {
+      initialProps: { id: 'run-a' },
+    })
+    await waitFor(() => expect(result.current.run?.run_id).toBe('run-a'))
+
+    fetchMock.mockReturnValueOnce(new Promise(() => {}))
+    rerender({ id: 'run-b' })
+    expect(result.current.run).toBeNull()
+    expect(result.current.loading).toBe(true)
+  })
+
   it('all terminal states are in RUN_TERMINAL', () => {
     expect(RUN_TERMINAL.has('completed')).toBe(true)
     expect(RUN_TERMINAL.has('failed')).toBe(true)
@@ -530,6 +700,85 @@ describe('useRunJobs', () => {
     expect(result.current.jobs).toHaveLength(1)
     expect(result.current.jobs[0]!.job_id).toBe('job-1')
     expect(result.current.error).toBeNull()
+  })
+
+  it('keeps the last jobs while the next poll is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve
+      }),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.jobs).toHaveLength(1)
+    expect(result.current.loading).toBe(false)
+
+    await act(async () => {
+      answer(
+        makeSuccessResponse([makeJobRecord(), makeJobRecord({ job_id: 'job-2', device_id: 's-2' })]),
+      )
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(2))
+  })
+
+  it('keeps the last jobs and reports the error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    expect(result.current.jobs).toHaveLength(1)
+  })
+
+  it('fetches the jobs once more when the run turns terminal', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse([makeJobRecord({ status: 'running', output: '' })]),
+    )
+    const { result, rerender } = renderHook(({ terminal }) => useRunJobs('run-1', terminal), {
+      initialProps: { terminal: false },
+    })
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe('running'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse([makeJobRecord({ status: 'completed', output: 'done' })]),
+    )
+    rerender({ terminal: true })
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe('completed'))
+    expect(result.current.jobs[0]?.output).toBe('done')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows no jobs of the previous run after the run ID changes', async () => {
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result, rerender } = renderHook(({ id }) => useRunJobs(id, true), {
+      initialProps: { id: 'run-a' },
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+
+    fetchMock.mockReturnValueOnce(new Promise(() => {}))
+    rerender({ id: 'run-b' })
+    expect(result.current.jobs).toEqual([])
+    expect(result.current.loading).toBe(true)
   })
 
   it('does not start polling when isRunTerminal is true', async () => {
@@ -587,6 +836,257 @@ describe('useJobList', () => {
   })
 })
 
+// ── useBatchJob ───────────────────────────────────────────────────────────────
+
+describe('useBatchJob', () => {
+  function routed(statuses: string[]) {
+    let n = 0
+    fetchMock.mockImplementation(() => {
+      const status = statuses[Math.min(n, statuses.length - 1)]!
+      n++
+      return Promise.resolve(makeSuccessResponse(makeBatchJob({ Status: status })))
+    })
+  }
+
+  it('makes no request for a null job ID', () => {
+    const { result } = renderHook(() => useBatchJob(null))
+    expect(result.current.job).toBeNull()
+    expect(result.current.loading).toBe(false)
+    expect(result.current.error).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('returns the parsed job and requests the encoded job path', async () => {
+    routed(['completed'])
+    const { result } = renderHook(() => useBatchJob('job/1'))
+    expect(result.current.loading).toBe(true)
+    await waitFor(() => expect(result.current.job?.id).toBe('bjob-1'))
+    expect(result.current.loading).toBe(false)
+    expect(result.current.error).toBeNull()
+    expect(String(fetchMock.mock.calls[0]![0])).toMatch(/\/api\/v1\/jobs\/job%2F1$/)
+  })
+
+  it('surfaces a non-ok status', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({}, 404)))
+    const { result } = renderHook(() => useBatchJob('bjob-9'))
+    await waitFor(() => expect(result.current.error).toBe('GET /api/v1/jobs/bjob-9 — 404'))
+    expect(result.current.job).toBeNull()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('reports an unexpected response shape', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({ Status: 'running' })))
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.error).toBe('unexpected response shape'))
+  })
+
+  it('polls again while running and keeps the job during the poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    routed(['running'])
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.job?.status).toBe('running'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fetchMock.mockImplementation(() => new Promise(() => {}))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.job).not.toBeNull()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('stops polling once a completed answer arrives', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    routed(['pending', 'completed'])
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.job?.status).toBe('pending'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.job?.status).toBe('completed'))
+    const calls = fetchMock.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(calls)
+  })
+
+  it('does not poll for a paused job', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    routed(['paused'])
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.job?.status).toBe('paused'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(BATCH_JOB_ACTIVE.has('paused')).toBe(false)
+  })
+
+  it('keeps the last job and sets error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    routed(['running'])
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.job?.status).toBe('running'))
+
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({}, 500)))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toBe('GET /api/v1/jobs/bjob-1 — 500'))
+    expect(result.current.job?.status).toBe('running')
+
+    routed(['running'])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toBeNull())
+  })
+
+  it('uses an answer that is slower than the poll interval', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+    )
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 2)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      answer(makeSuccessResponse(makeBatchJob({ Status: 'running' })))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.job?.status).toBe('running'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps trying after a failed first request', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({}, 503)))
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.error).toBe('GET /api/v1/jobs/bjob-1 — 503'))
+    expect(result.current.job).toBeNull()
+
+    routed(['completed'])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.job?.status).toBe('completed'))
+    expect(result.current.error).toBeNull()
+  })
+
+  it('does not ask again after a 404', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({}, 404)))
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.error).toBe('GET /api/v1/jobs/bjob-1 — 404'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not ask again after a body that is not a job', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockImplementation(() => Promise.resolve(makeSuccessResponse({ Status: 'running' })))
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.error).toBe('unexpected response shape'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks again after a network failure', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockImplementation(() => Promise.reject(new TypeError('Failed to fetch')))
+    const { result } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.error).toBe('Failed to fetch'))
+
+    routed(['completed'])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.job?.status).toBe('completed'))
+  })
+
+  it('stops polling when unmounted with a poll pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    routed(['running'])
+    const { result, unmount } = renderHook(() => useBatchJob('bjob-1'))
+    await waitFor(() => expect(result.current.job?.status).toBe('running'))
+    unmount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not poll after an answer that arrives after unmount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let answer: (response: Response) => void = () => {}
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve
+        }),
+    )
+    const { unmount } = renderHook(() => useBatchJob('bjob-1'))
+    unmount()
+    await act(async () => {
+      answer(makeSuccessResponse(makeBatchJob({ Status: 'running' })))
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a late answer for the previous job ID', async () => {
+    const answers: Array<(response: Response) => void> = []
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          answers.push(resolve)
+        }),
+    )
+    const { result, rerender } = renderHook(({ id }) => useBatchJob(id), {
+      initialProps: { id: 'bjob-1' },
+    })
+    rerender({ id: 'bjob-2' })
+    expect(answers).toHaveLength(2)
+    await act(async () => {
+      answers[0]!(makeSuccessResponse(makeBatchJob({ ID: 'bjob-1' })))
+      await Promise.resolve()
+    })
+    expect(result.current.job).toBeNull()
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      answers[1]!(makeSuccessResponse(makeBatchJob({ ID: 'bjob-2' })))
+    })
+    await waitFor(() => expect(result.current.job?.id).toBe('bjob-2'))
+  })
+
+  it('does not return the old job for a new job ID', async () => {
+    routed(['completed'])
+    const { result, rerender } = renderHook(({ id }) => useBatchJob(id), {
+      initialProps: { id: 'bjob-1' },
+    })
+    await waitFor(() => expect(result.current.job?.id).toBe('bjob-1'))
+    fetchMock.mockImplementation(() => new Promise(() => {}))
+    rerender({ id: 'bjob-2' })
+    expect(result.current.job).toBeNull()
+    expect(result.current.loading).toBe(true)
+  })
+})
+
 // ── setPrivilege (Issue #5447) ───────────────────────────────────────────────
 
 describe('useScripts setPrivilege', () => {
@@ -622,5 +1122,52 @@ describe('useScripts setPrivilege', () => {
     await expect(
       setPrivilege('script-1', { required_api_scope: [], param_platform_bindings: { p: 'amiga' } }),
     ).rejects.toThrow('bad platform "amiga"')
+  })
+})
+
+// ── cancelRun ────────────────────────────────────────────────────────────────
+
+describe('useScripts cancelRun', () => {
+  it('cancelRun sends DELETE', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(makeSuccessResponse({ cancelled: true })),
+    )
+    await expect(cancelRun('run-1')).resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('/api/v1/runs/run-1')
+    expect(init?.method).toBe('DELETE')
+
+    await cancelRun('run/1 x')
+    expect(String(fetchMock.mock.calls[1]![0])).toBe('/api/v1/runs/run%2F1%20x')
+
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: { code: 'ALREADY_TERMINAL', message: 'Run is already in a terminal state' },
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    )
+    const rejection = cancelRun('run-1')
+    await expect(rejection).rejects.toBeInstanceOf(Error)
+    await expect(rejection).rejects.toHaveProperty('message', 'Run is already in a terminal state')
+  })
+
+  it('falls back to the status code when the error body is not JSON', async () => {
+    fetchMock.mockResolvedValue(new Response('upstream exploded', { status: 500 }))
+    await expect(cancelRun('run-1')).rejects.toThrow('Cancel failed — 500')
+  })
+
+  it('accepts the string form of the error field', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'boom' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    await expect(cancelRun('run-1')).rejects.toThrow('boom')
   })
 })

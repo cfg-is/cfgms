@@ -11,6 +11,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,8 +66,9 @@ func TestLinuxKeyringFallback(t *testing.T) {
 		// Justified skip: the kernel keyring (keyctl) is a host/kernel
 		// capability, not something the test controls. GitHub-hosted Linux
 		// runners support the session keyring; a kernel built without
-		// CONFIG_KEYS (ENOSYS) cannot exercise this path.
-		t.Skip("kernel session keyring unavailable (no CONFIG_KEYS); cannot exercise keyring fallback")
+		// CONFIG_KEYS (ENOSYS), or a runtime whose filter lets the keyring be
+		// looked up but refuses add_key, cannot exercise this path.
+		t.Skip("kernel session keyring unavailable (no CONFIG_KEYS, or the keyring refuses writes); cannot exercise keyring fallback")
 	}
 
 	// With Secret Service unavailable, backend selection must fall through to
@@ -109,6 +113,11 @@ func sessionKeyringContents(t *testing.T) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
+	// KEYCTL_READ answers with the full size even when the buffer is smaller,
+	// which happens when another process adds a key between the two calls.
+	if n > len(buf) {
+		n = len(buf)
+	}
 	return buf[:n], true
 }
 
@@ -120,17 +129,17 @@ func TestNativeOnlyNeverUsesKernelKeyring(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
 	require.False(t, newSecretServiceBackend().available())
 
-	before, readable := sessionKeyringContents(t)
 	p := &Provider{}
 
-	store, err := p.CreateSecretStore(map[string]interface{}{ConfigNativeOnly: true})
-	require.Error(t, err, "native_only must refuse when only the kernel keyring remains")
-	assert.Contains(t, err.Error(), "oskeychain: no ", "no keyring-backed store is handed out")
-	assert.Nil(t, store)
+	unchanged, readable := sessionKeyringUnchangedBy(t, func() {
+		store, err := p.CreateSecretStore(map[string]interface{}{ConfigNativeOnly: true})
+		require.Error(t, err, "native_only must refuse when only the kernel keyring remains")
+		assert.Contains(t, err.Error(), "oskeychain: no ", "no keyring-backed store is handed out")
+		assert.Nil(t, store)
+	})
 
 	if readable {
-		after, _ := sessionKeyringContents(t)
-		assert.Equal(t, before, after, "the kernel session keyring must be unchanged")
+		assert.True(t, unchanged, "the kernel session keyring must be unchanged")
 	}
 }
 
@@ -152,6 +161,228 @@ func TestSessionCallersKeepKeyringFallback(t *testing.T) {
 	s, ok := store.(*Store)
 	require.True(t, ok)
 	assert.Equal(t, "linux-kernel-keyring", s.backend.name())
+}
+
+// probeKeyPrefix is the description prefix of the availability probe's
+// throwaway key. Written out here, not taken from the production code, so the
+// test pins the name.
+const probeKeyPrefix = "cfgms/probe/"
+
+// refuseAddKey makes every add_key call of this package fail with errno until
+// the test ends. This is fault injection at the kernel syscall boundary: the
+// backend, store and provider under test stay the real ones. It returns a
+// counter of the refused calls.
+func refuseAddKey(t *testing.T, errno unix.Errno) *int {
+	t.Helper()
+	calls := 0
+	old := addKey
+	addKey = func(string, string, []byte, int) (int, error) {
+		calls++
+		return -1, errno
+	}
+	t.Cleanup(func() { addKey = old })
+	return &calls
+}
+
+// keyringCompareAttempts bounds sessionKeyringUnchangedBy.
+const keyringCompareAttempts = 5
+
+// sessionKeyringUnchangedBy runs op and reports whether the session keyring
+// held the same keys before and after it. readable is false when the keyring
+// cannot be listed on this host; op has still run at least once then.
+//
+// The session keyring is shared with every other process of the login session.
+// Other test binaries of the same `go test` call (the secrets contract tests)
+// store keys in it and probe it while this one runs, so one before/after pair
+// can see a foreign key come or go. The comparison therefore repeats op up to
+// keyringCompareAttempts times and must hold once. An op that leaves a key
+// behind changes the listing on every attempt, so it is still caught.
+func sessionKeyringUnchangedBy(t *testing.T, op func()) (unchanged, readable bool) {
+	t.Helper()
+	for i := 0; i < keyringCompareAttempts; i++ {
+		before, beforeOK := sessionKeyringContents(t)
+		op()
+		after, afterOK := sessionKeyringContents(t)
+		if !beforeOK || !afterOK {
+			return false, false
+		}
+		if slices.Equal(sortedKeyIDs(before), sortedKeyIDs(after)) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// sortedKeyIDs splits a raw session-keyring listing (an array of 4-byte key
+// serials) into its serials, sorted, so two listings compare by content and
+// not by the order the kernel happened to return.
+func sortedKeyIDs(raw []byte) []string {
+	ids := make([]string, 0, len(raw)/4)
+	for i := 0; i+4 <= len(raw); i += 4 {
+		ids = append(ids, string(raw[i:i+4]))
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// TestKeyringAvailable_RefusedAddKeyIsUnavailable is the [REQUIRED TEST] that a
+// kernel keyring which can be looked up but refuses add_key (a seccomp filter
+// that answers ENOSYS) counts as unavailable. A backend whose every write fails
+// cannot be used.
+func TestKeyringAvailable_RefusedAddKeyIsUnavailable(t *testing.T) {
+	refused := refuseAddKey(t, unix.ENOSYS)
+	kr := newKeyringBackend()
+
+	assert.False(t, kr.available(), "a keyring that refuses add_key must report unavailable")
+
+	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err == nil {
+		// Where the lookup succeeds, the answer above can only come from the
+		// write probe.
+		assert.Equal(t, 1, *refused, "the probe must try exactly one write")
+	}
+
+	// The store's write goes through the same call the probe uses, so the
+	// refusal injected here is the one a real store would meet.
+	*refused = 0
+	err := kr.set("cfgms/session/refused-"+randHex(t, 6), []byte("tok"))
+	require.ErrorIs(t, err, unix.ENOSYS)
+	assert.Equal(t, 1, *refused, "set must write through the same add_key call as the probe")
+}
+
+// TestKeyringAvailable_EveryAddKeyErrorIsUnavailable pins that the probe treats
+// every add_key error alike: a denied call and a full key quota count as
+// unavailable just as a missing syscall does. On a host where the keyring
+// lookup itself fails the answer is false before add_key is reached, so the
+// errno only decides the outcome where the lookup succeeds.
+func TestKeyringAvailable_EveryAddKeyErrorIsUnavailable(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EPERM, unix.EACCES, unix.EDQUOT} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			refuseAddKey(t, errno)
+			assert.False(t, newKeyringBackend().available(),
+				"add_key failing with %v must report unavailable", errno)
+		})
+	}
+}
+
+// TestKeyringAvailable_UnlinkFailureIsUnavailable pins the last step of the
+// probe: when the add succeeds but the key cannot be unlinked again, the
+// keyring counts as unavailable. add_key is made to answer with serial 0, which
+// is never a key, so the real KEYCTL_UNLINK that follows fails. On a host where
+// the keyring lookup itself fails the probe stops before the unlink, so the
+// unlink only decides the outcome where the lookup succeeds.
+func TestKeyringAvailable_UnlinkFailureIsUnavailable(t *testing.T) {
+	old := addKey
+	addKey = func(string, string, []byte, int) (int, error) { return 0, nil }
+	t.Cleanup(func() { addKey = old })
+
+	assert.False(t, newKeyringBackend().available(),
+		"a probe key that cannot be unlinked must report unavailable")
+}
+
+// addKeyCall is one add_key call seen by the recording wrapper in
+// TestKeyringAvailable_ProbeWritesAndLeavesNoKey.
+type addKeyCall struct {
+	keyType     string
+	description string
+	payloadLen  int
+	ringID      int
+}
+
+// TestKeyringAvailable_ProbeWritesAndLeavesNoKey is the [REQUIRED TEST] that on
+// a host whose session keyring takes a write, the probe answers true by really
+// adding one throwaway "user" key, and leaves the keyring as it found it.
+func TestKeyringAvailable_ProbeWritesAndLeavesNoKey(t *testing.T) {
+	// The test's own throwaway key, through the unwrapped syscall, decides
+	// whether this host can run the success path at all.
+	own := "cfgms/test/probe-precheck-" + randHex(t, 8)
+	id, err := unix.AddKey(keyringType, own, []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING)
+	if err != nil {
+		// Justified skip: whether the kernel session keyring takes a write is a
+		// property of the host and its seccomp filter, not of the test. The
+		// GitHub-hosted Linux runners take the write and run this test; the
+		// refusal path is covered on every host by the two tests around it.
+		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise the write probe's success path", err)
+	}
+	_, err = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
+	require.NoError(t, err, "the test's own throwaway key must unlink")
+
+	var calls []addKeyCall
+	old := addKey
+	addKey = func(keyType, description string, payload []byte, ringID int) (int, error) {
+		calls = append(calls, addKeyCall{keyType, description, len(payload), ringID})
+		return unix.AddKey(keyType, description, payload, ringID)
+	}
+	t.Cleanup(func() { addKey = old })
+
+	kr := newKeyringBackend()
+
+	// The checks on the probe's own key are exact on every attempt; only the
+	// whole-listing comparison tolerates a foreign key (see
+	// sessionKeyringUnchangedBy).
+	unchanged, readable := sessionKeyringUnchangedBy(t, func() {
+		calls = nil
+		require.True(t, kr.available(), "a keyring that takes a write must report available")
+
+		require.Len(t, calls, 1, "one probe is exactly one add_key call")
+		probe := calls[0]
+		assert.Equal(t, "user", probe.keyType)
+		assert.True(t, strings.HasPrefix(probe.description, probeKeyPrefix),
+			"probe key %q must be named %s<random>", probe.description, probeKeyPrefix)
+		assert.Greater(t, len(probe.description), len(probeKeyPrefix), "probe key needs a random suffix")
+		assert.Positive(t, probe.payloadLen, "a user key needs a non-empty payload")
+		assert.Equal(t, unix.KEY_SPEC_SESSION_KEYRING, probe.ringID)
+
+		_, err := unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, probe.description, 0)
+		require.ErrorIs(t, err, unix.ENOKEY, "the probe key must be gone from the session keyring")
+	})
+	require.True(t, readable, "the session keyring must be readable where it takes a write")
+	assert.True(t, unchanged, "the session keyring must hold the same keys before and after the probe")
+}
+
+// TestKeyringAvailable_ProbeNamesAreUnique pins that two probes never share a
+// key description, so concurrent probes cannot unlink each other's key.
+func TestKeyringAvailable_ProbeNamesAreUnique(t *testing.T) {
+	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err != nil {
+		// Justified skip: the probe stops at the lookup on a host without a
+		// session keyring, so it never names a key there.
+		t.Skipf("kernel session keyring cannot be looked up on this host (%v); the probe never reaches add_key", err)
+	}
+	seen := map[string]bool{}
+	old := addKey
+	addKey = func(_, description string, _ []byte, _ int) (int, error) {
+		seen[description] = true
+		return -1, unix.ENOSYS
+	}
+	t.Cleanup(func() { addKey = old })
+
+	kr := newKeyringBackend()
+	const probes = 16
+	for i := 0; i < probes; i++ {
+		assert.False(t, kr.available())
+	}
+	assert.Len(t, seen, probes, "every probe must use its own key description")
+}
+
+// TestProviderUnavailableWhenKeyringRefusesWrites is the [REQUIRED TEST] of the
+// provider-level outcome: with no Secret Service and a kernel keyring that
+// refuses writes, the provider reports (false, nil) and hands out no store, so
+// callers take the --bundle path instead of a store whose every write fails.
+func TestProviderUnavailableWhenKeyringRefusesWrites(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	refuseAddKey(t, unix.ENOSYS)
+	p := &Provider{}
+
+	ok, err := p.Available()
+	require.NoError(t, err, "no usable backend is an answer, not an error")
+	assert.False(t, ok, "a keyring that refuses writes is not a usable backend")
+
+	b, err := platformNewBackend()
+	require.NoError(t, err)
+	assert.Equal(t, "none", b.name(), "selection must not stop at the kernel keyring")
+
+	store, err := p.CreateSecretStore(nil)
+	require.Error(t, err, "no store may be handed out when every write would fail")
+	assert.Nil(t, store)
 }
 
 // helperEnv switches the re-executed test binary into the never-exiting

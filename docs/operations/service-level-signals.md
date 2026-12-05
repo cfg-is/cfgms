@@ -122,20 +122,51 @@ signals are rendered.
   `cfgms_command_send_total` and `cfgms_command_completion_seconds` count every
   command a controller node hands to a steward, whichever component sent it,
   including a command a peer node forwarded to this node. `outcome="sent"` and the completion are
-  recorded on the node that holds the steward's connection, which is the node
-  the steward's terminal event arrives on. `outcome="send_failed"` is recorded
-  once, on the node where the send started, when neither that node nor a peer
-  delivered the command. A command is tracked from the hand-off until the
-  steward's command-completed or command-failed event. The tracking window is
-  5 minutes. A command sent with a caller timeout (batch jobs, rollbacks,
-  upgrades, the signing migration) and delivered by the sending node is tracked
-  for that timeout instead. A command with no terminal event inside its window,
-  such as a script that runs longer, is recorded once as `outcome="timeout"`.
-  A terminal event that arrives after the window, a duplicate event, and an
-  event for a command the node is not tracking record nothing. A node tracks at
-  most 1024 commands in flight per steward; a command beyond that is sent and
-  counted as `sent`, and its completion is not recorded. Tracking is held in
-  memory, so a restart forgets the commands in flight without recording them.
+  recorded on the node that handed the command to the steward's connection.
+  `outcome="send_failed"` is recorded once, on the node where the send started,
+  when neither that node nor a peer delivered the command. A command is tracked
+  from the hand-off until the steward's command-completed or command-failed
+  event. The tracking window is 5 minutes. A command sent with a caller timeout
+  (batch jobs, rollbacks, upgrades, the signing migration) and delivered by the
+  sending node is tracked for that timeout instead. A command with no terminal
+  event inside its window, such as a script that runs longer, is recorded once
+  as `outcome="timeout"`. A terminal event that arrives after the window, a
+  duplicate event, and an event for a command no node is tracking record
+  nothing. A node tracks at most 1024 commands in flight per steward; a command
+  beyond that is sent and counted as `sent`, and its completion is not
+  recorded. Tracking is held in memory, so a restart forgets the commands in
+  flight without recording them.
+- **A steward that reports to another node is recorded on the delivering
+  node.** A steward's terminal event arrives on the node that holds its
+  connection at that moment. That is another node than the one that delivered
+  the command when the steward reconnected in between: after a `reconnect`
+  command, whose completion the steward reports on its new connection, and for
+  a completion the steward could not send before its connection ended and
+  reports from its offline queue on the next connection, such as a
+  `push_steward_binary` completion after the restart. A node that receives a
+  terminal event for a command it is not tracking passes the event to the
+  other nodes of the cluster over the internal delivery listener, and the node
+  that delivered the command records
+  the completion once, measured from its own send to the arrival of the passed
+  event. The receiving node records nothing. Events are passed on in batches,
+  at once on a quiet node and at most one batch every 250 milliseconds under
+  load. A node holds at most 4096 such events waiting to be passed on, and at
+  most 8 for one steward; an event beyond that is not passed on, and the
+  command is recorded as `outcome="timeout"` on the delivering node when its
+  window ends. The same happens when the delivering node cannot be reached
+  when the event is passed on.
+- **A command the steward refuses is recorded as failed at once.** A steward
+  that refuses a command on receipt reports the reason instead of a terminal
+  event. For the reasons `unauthenticated`, `wrong_steward`, `stale_timestamp`,
+  `invalid_command`, `params_too_large` and `duplicate_id` the command is
+  recorded as `outcome="failed"` when the refusal arrives. A refusal of a
+  repeated send under the same command ID does not end a command whose earlier
+  delivery is still running; that command is recorded by its own terminal
+  event. A repeated send of a command that has already been recorded is tracked
+  as a new command, and its refusal is recorded as `outcome="failed"`. A command
+  refused as `term_fenced` stays tracked, because the controller sends it again
+  under the same command ID, and is recorded by the terminal event of the
+  repeated send or as `outcome="timeout"`.
 - **Config push has three signals.** The send outcome is
   `cfgms_command_send_total{command_type="sync_config"}`.
   `cfgms_command_completion_seconds{command_type="sync_config"}` is the time

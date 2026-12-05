@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -26,6 +27,7 @@ type MemStore struct {
 	byID    map[string][]string    // key = session ID → token hashes (current + maybe prev)
 	cfg     Config
 	clockFn func() time.Time
+	proofs  map[string]time.Time // key = proof id digest → instant until which it is spent
 	stop    chan struct{}
 	done    chan struct{}
 }
@@ -39,6 +41,7 @@ func NewMemStore(cfg Config, clockFn func() time.Time) *MemStore {
 	s := &MemStore{
 		records: make(map[string]*storeEntry),
 		byID:    make(map[string][]string),
+		proofs:  make(map[string]time.Time),
 		cfg:     cfg,
 		clockFn: clockFn,
 		stop:    make(chan struct{}),
@@ -96,6 +99,12 @@ func (s *MemStore) Update(_ context.Context, tokenHash string, session *Session)
 	defer s.mu.Unlock()
 	if !s.sessionLive(session.ID, s.clockFn()) {
 		return ErrSessionNotFound
+	}
+	if old, exists := s.records[tokenHash]; exists {
+		// A row's device key is written only when the row is created.
+		cp := *session
+		cp.KeyThumbprint, cp.KeyAlgorithm = old.session.KeyThumbprint, old.session.KeyAlgorithm
+		session = &cp
 	}
 	s.put(tokenHash, session, time.Time{})
 	return nil
@@ -224,6 +233,7 @@ func (s *MemStore) sweep() {
 	now := s.clockFn()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dropExpiredProofs(now)
 	for hash, entry := range s.records {
 		if entry.session == nil || !now.After(entry.session.AbsoluteExpiresAt) {
 			continue
@@ -243,6 +253,37 @@ func (s *MemStore) sweep() {
 			delete(s.byID, id)
 		} else {
 			s.byID[id] = filtered
+		}
+	}
+}
+
+// ReserveProofID records id as used until expiresAt and reports whether this call was
+// the first to record it. An id whose recorded expiry has passed counts as never
+// recorded. The check and the write happen under one lock, so of any number of
+// concurrent calls with the same id exactly one gets true.
+func (s *MemStore) ReserveProofID(_ context.Context, id string, expiresAt time.Time) (bool, error) {
+	if id == "" {
+		return false, errors.New("session: proof id must not be empty")
+	}
+	now := s.clockFn()
+	if !expiresAt.After(now) {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if until, ok := s.proofs[id]; ok && !now.After(until) {
+		return false, nil
+	}
+	s.proofs[id] = expiresAt
+	return true, nil
+}
+
+// dropExpiredProofs forgets every proof id whose recorded expiry has passed.
+// Caller must hold s.mu.
+func (s *MemStore) dropExpiredProofs(now time.Time) {
+	for id, until := range s.proofs {
+		if now.After(until) {
+			delete(s.proofs, id)
 		}
 	}
 }

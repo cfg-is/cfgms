@@ -13,6 +13,8 @@ case_content 1
 case_pins 1
 cases 1
 cfgms_alert_states 1
+cfgms_batch_job_steps 1
+cfgms_batch_jobs 1
 cfgms_cert_revocations 1
 cfgms_execution_grants 1
 cfgms_execution_queue 1
@@ -50,6 +52,7 @@ rbac_roles 1
 rbac_subjects 1
 refresh_nonces 1
 refresh_policies 1
+session_proof_ids 1
 session_token_store 1
 sessions 1
 steward_records 1

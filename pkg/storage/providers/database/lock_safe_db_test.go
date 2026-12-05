@@ -133,8 +133,10 @@ func allSchemaMethods(s DatabaseSchemas) []namedSchemaMethod {
 		{"CreateCommandRecordsTable", s.CreateCommandRecordsTable},
 		{"CreateRolloutRecordsTable", s.CreateRolloutRecordsTable},
 		{"CreateUpgradeRecordsTable", s.CreateUpgradeRecordsTable},
+		{"CreateBatchJobTables", s.CreateBatchJobTables},
 		{"CreateCommandTransitionsTable", s.CreateCommandTransitionsTable},
 		{"CreateSessionTokenStoreTable", s.CreateSessionTokenStoreTable},
+		{"CreateSessionProofIDsTable", s.CreateSessionProofIDsTable},
 		{"CreateTriggersTable", s.CreateTriggersTable},
 		{"CreatePushRecordsTable", s.CreatePushRecordsTable},
 		{"CreateAlertStatesTable", s.CreateAlertStatesTable},
@@ -507,6 +509,7 @@ func addColumnLockCases() []struct {
 		run   func(context.Context, schemaExecutor) error
 	}{
 		{"cases", s.CreateCaseTables},
+		{"cfgms_batch_jobs", s.CreateBatchJobTables},
 		{"cfgms_node_registry", s.CreateNodeRegistryTable},
 		{"cfgms_pending_registrations", s.CreatePendingRegistrationsTable},
 		{"cfgms_push_records", s.CreatePushRecordsTable},

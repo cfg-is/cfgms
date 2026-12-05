@@ -86,9 +86,6 @@ updates:
     # Allow Dependabot to rebase PRs when needed
     rebase-strategy: "auto"
 
-    # Target branch for PRs
-    target-branch: "develop"
-
   # GitHub Actions workflow dependency updates
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -121,8 +118,6 @@ updates:
       prefix: "ci"
       include: "scope"
 
-    target-branch: "develop"
-
   # npm dependency updates for the web SPA (web/)
   - package-ecosystem: "npm"
     directory: "/web"
@@ -144,8 +139,6 @@ updates:
 
     commit-message:
       prefix: "deps-web"
-
-    target-branch: "develop"
 
   # Docker base image updates
   - package-ecosystem: "docker"
@@ -170,5 +163,3 @@ updates:
     commit-message:
       prefix: "docker"
       include: "scope"
-
-    target-branch: "develop"

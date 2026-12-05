@@ -239,15 +239,22 @@ func init() {
 
 // getAutomationClient creates the API client for the automation commands.
 func getAutomationClient() (*APIClient, error) {
-	apiURL := strings.TrimSuffix(automationURL, "/")
+	return commandGroupClient(automationURL, automationTLSInsecure, automationServerName)
+}
+
+// commandGroupClient creates the API client of a command group from its persistent
+// --url, --tls-insecure and --server-name flags, falling back to CFGMS_API_URL and
+// CFGMS_TLS_INSECURE.
+func commandGroupClient(flagURL string, flagTLSInsecure bool, serverName string) (*APIClient, error) {
+	apiURL := strings.TrimSuffix(flagURL, "/")
 	if apiURL == "" {
 		apiURL = os.Getenv("CFGMS_API_URL")
 	}
-	tlsInsecure := automationTLSInsecure
+	tlsInsecure := flagTLSInsecure
 	if !tlsInsecure {
 		tlsInsecure = os.Getenv("CFGMS_TLS_INSECURE") == "true"
 	}
-	client, err := requireSessionOrBundleClient(apiURL, tlsInsecure, automationServerName)
+	client, err := requireSessionOrBundleClient(apiURL, tlsInsecure, serverName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
@@ -259,6 +266,12 @@ func getAutomationClient() (*APIClient, error) {
 // doRequest through the presence relay and the request retried, so a caller sees
 // only the final result.
 func automationCall(client *APIClient, method, path string, body any) (json.RawMessage, error) {
+	return envelopeCall(client, method, path, body, client.parseError)
+}
+
+// envelopeCall is automationCall with the renderer of a non-success response
+// supplied by the caller.
+func envelopeCall(client *APIClient, method, path string, body any, renderError func(*http.Response) error) (json.RawMessage, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -278,7 +291,7 @@ func automationCall(client *APIClient, method, path string, body any) (json.RawM
 	case http.StatusNoContent:
 		return nil, nil
 	default:
-		return nil, client.parseError(resp)
+		return nil, renderError(resp)
 	}
 	var envelope struct {
 		Data json.RawMessage `json:"data"`

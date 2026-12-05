@@ -599,7 +599,7 @@ func (d *Dispatcher) refusesLockedDown(ctx context.Context, deviceID string, cmd
 // applyScriptLockdown applies the lockdown gate to an execute_script dispatch
 // before its payload is prepared. For an unlocked steward exec is returned
 // unchanged. For a locked steward an operator-origin execution is returned as a
-// copy that mints no credential and carries no controller-resolved environment;
+// copy that carries no controller-resolved environment;
 // anything else is refused and ok is false. When the lockdown status cannot be
 // established nothing is prepared or sent, the device slot is freed, ok is false
 // and the dispatched entry is left for background maintenance to re-queue.
@@ -617,7 +617,6 @@ func (d *Dispatcher) applyScriptLockdown(ctx context.Context, deviceID string, e
 		return nil, false
 	}
 	stripped := *exec
-	stripped.GenerateAPIKey = false
 	stripped.Environment = nil
 	return &stripped, true
 }
@@ -840,7 +839,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 
 	// A locked-down steward gets nothing automatic, and nothing the controller
 	// resolves for it: refuse before the payload is prepared, and for an
-	// operator-origin run prepare it without minting a credential.
+	// operator-origin run prepare it without a controller-resolved environment.
 	exec, ok := d.applyScriptLockdown(ctx, deviceID, exec)
 	if !ok {
 		return
@@ -1282,23 +1281,8 @@ func (d *Dispatcher) captureCompletionMeta(deviceID, executionID string) complet
 // count. The run/job tracking record is NOT advanced yet — it will be updated
 // when the retry completes (success or second failure).
 func (d *Dispatcher) requeueIdempotent(deviceID string, m completionMeta) {
-	origQE := m.origQE
-	retryMeta := make(map[string]interface{}, len(origQE.Metadata))
-	for k, v := range origQE.Metadata {
-		retryMeta[k] = v
-	}
-	retryMeta["retry_count"] = m.retryCount + 1
-
-	retryQE := &script.QueuedExecution{
-		ExecutionID:   uuid.New().String(),
-		ScriptID:      origQE.ScriptID,
-		ScriptVersion: origQE.ScriptVersion,
-		ScriptRef:     origQE.ScriptRef,
-		Shell:         origQE.Shell,
-		Parameters:    origQE.Parameters,
-		Timeout:       origQE.Timeout,
-		Metadata:      retryMeta,
-	}
+	retryQE := m.origQE.RetryCopy(uuid.New().String())
+	retryQE.Metadata["retry_count"] = m.retryCount + 1
 	if err := d.queue.QueueExecution(deviceID, retryQE); err != nil {
 		d.logger.Error("Failed to re-queue idempotent execution after failure",
 			"device_id", logging.SanitizeLogValue(deviceID),

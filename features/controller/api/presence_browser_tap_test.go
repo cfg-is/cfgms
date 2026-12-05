@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strings"
 	"testing"
@@ -33,7 +34,7 @@ func storeBoundTokenWithExpiry(t *testing.T, s *Server, bound *http.Request, per
 		principalID:       "test-admin",
 		expires:           expires,
 		boundMethod:       bound.Method,
-		boundPath:         canonicalRequestTarget(bound.URL.Path, bound.URL.RawQuery),
+		boundPath:         canonicalRequestTarget(bound.URL.EscapedPath(), bound.URL.RawQuery),
 		boundBodyHash:     bodyHash,
 		boundPermissionID: permissionID,
 	})
@@ -149,3 +150,108 @@ func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *te
 }
 
 func ioNopCloser(s string) io.ReadCloser { return io.NopCloser(bytes.NewReader([]byte(s))) }
+
+// TestRequirePermission_PresenceTap_EscapedPathSegment pins that bind and use compare the escaped path.
+func TestRequirePermission_PresenceTap_EscapedPathSegment(t *testing.T) {
+	const base = "/api/v1/test/presence-action/"
+	withPresencePermission(t)
+	adminCert := makeSelfSignedAdminCert(t)
+
+	present := func(s *Server, resource, action, token, target string) *httptest.ResponseRecorder {
+		req := requestWithTLSCert(http.MethodPost, target, adminCert)
+		req.Header.Set(presenceTokenHeader, token)
+		rec := httptest.NewRecorder()
+		wrapWithAuth(s, resource, action,
+			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }).ServeHTTP(rec, req)
+		return rec
+	}
+	canonical := func(t *testing.T, target string) string {
+		t.Helper()
+		got, ok := canonicalizeBindingTarget(target)
+		require.True(t, ok, "target %q must canonicalize", target)
+		return got
+	}
+	beginToken := func(t *testing.T, s *Server, bindTarget string) string {
+		t.Helper()
+		return mintBoundPresenceToken(t, s, "test-admin", http.MethodPost, canonical(t, bindTarget), emptyBodyHashHex, "test:presence-required")
+	}
+	expectBound := func(t *testing.T, bindTarget, useTarget string, wantOK bool) {
+		t.Helper()
+		s := setupTestServer(t)
+		bindTestAdminCertOn(t, s, adminCert)
+		rec := present(s, "test", "presence-required", beginToken(t, s, bindTarget), useTarget)
+		if wantOK {
+			assert.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			return
+		}
+		require.Equal(t, http.StatusUnauthorized, rec.Code, "body: %s", rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "presence_token_action_mismatch")
+	}
+
+	t.Run("begin binding accepts the same escaped path", func(t *testing.T) {
+		expectBound(t, base+"my%20id", base+"my%20id", true)
+	})
+	t.Run("begin binding refuses a double-encoded path", func(t *testing.T) {
+		expectBound(t, base+"my%20id", base+"my%2520id", false)
+	})
+	t.Run("begin binding treats a raw space and %20 alike", func(t *testing.T) {
+		assert.Equal(t, canonical(t, base+"my%20id"), canonical(t, base+"my id"))
+	})
+	t.Run("begin binding reads a raw # as a path byte, as the server does", func(t *testing.T) {
+		assert.Equal(t, base+"a%23b", canonical(t, base+"a#b"))
+		assert.Equal(t, base+"a%23b", requestWithTLSCert(http.MethodPost, base+"a#b", adminCert).URL.EscapedPath())
+	})
+	for _, id := range []string{"a?b", "a#b", "a;b", "100%", "caf\u00e9", "a b/c"} {
+		t.Run("begin binding accepts id "+id, func(t *testing.T) {
+			expectBound(t, base+url.PathEscape(id), base+url.PathEscape(id), true)
+		})
+	}
+
+	relayToken := func(t *testing.T, s *Server, lodged *pendingCliPresenceRequest) string {
+		t.Helper()
+		raw := make([]byte, 32)
+		_, err := rand.Read(raw)
+		require.NoError(t, err)
+		token := base64.RawURLEncoding.EncodeToString(raw)
+		storePresenceTokenForTest(t, s, hashPresenceToken(token), newPresenceTokenRecord("test-admin", lodged, nil))
+		return token
+	}
+	relayCase := func(t *testing.T, lodgeTarget, useTarget string, wantOK bool) {
+		t.Helper()
+		s := setupTestServer(t)
+		bindTestAdminCertOn(t, s, adminCert)
+		body := validLodgeBody()
+		body.Path = lodgeTarget
+		out := lodgeAndDecode(t, s, testAdminPrincipal(), body)
+		lodged, err := s.getCliPresenceRequestByID(t.Context(), out.RequestID)
+		require.NoError(t, err)
+		require.NotNil(t, lodged)
+		rec := present(s, "module", "approve", relayToken(t, s, lodged), useTarget)
+		if wantOK {
+			assert.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			return
+		}
+		require.Equal(t, http.StatusUnauthorized, rec.Code, "body: %s", rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "presence_token_action_mismatch")
+	}
+
+	t.Run("relay binding accepts the same escaped path", func(t *testing.T) {
+		relayCase(t, base+"my%20id", base+"my%20id", true)
+	})
+	t.Run("relay binding refuses a double-encoded path", func(t *testing.T) {
+		relayCase(t, base+"my%20id", base+"my%2520id", false)
+	})
+	t.Run("relay binding lodged with a byte Go re-encodes accepts that request", func(t *testing.T) {
+		relayCase(t, base+"a|b", base+"a|b", true)
+	})
+
+	t.Run("bound to an encoded slash, refused for the path separator", func(t *testing.T) {
+		expectBound(t, base+"a%2Fb", base+"a/b", false)
+	})
+	t.Run("bound to the path separator, refused for an encoded slash", func(t *testing.T) {
+		expectBound(t, base+"a/b", base+"a%2Fb", false)
+	})
+	t.Run("bound to an encoded slash, accepted for the same encoded slash", func(t *testing.T) {
+		expectBound(t, base+"a%2Fb", base+"a%2Fb", true)
+	})
+}

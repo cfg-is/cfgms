@@ -115,28 +115,40 @@ type presenceActionBinding struct {
 	PermissionID string `json:"permission_id"`
 }
 
-// canonicalRequestTarget returns the path plus the query string with parameters
-// URL-decoded and sorted by key (values keep their order), so a presence token is
-// bound to the target tenant/resource chosen by query parameters as well as the path.
-func canonicalRequestTarget(path, rawQuery string) string {
+// canonicalRequestTarget returns the escaped (percent-encoded) path plus the query
+// string with parameters URL-decoded and sorted by key (values keep their order), so a
+// presence token is bound to the target tenant/resource chosen by query parameters as
+// well as the path. The path stays escaped because the decoded form cannot tell
+// "/a%2Fb" from "/a/b".
+func canonicalRequestTarget(escapedPath, rawQuery string) string {
 	if rawQuery == "" {
-		return path
+		return escapedPath
 	}
 	q, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return path + "?" + rawQuery
+		return escapedPath + "?" + rawQuery
 	}
 	if len(q) == 0 {
-		return path
+		return escapedPath
 	}
-	return path + "?" + q.Encode()
+	return escapedPath + "?" + q.Encode()
 }
 
-// canonicalizeBindingTarget canonicalizes a client-supplied request target
-// ("/path?query") with the same form requirePermission computes at use.
-func canonicalizeBindingTarget(target string) string {
+// canonicalizeBindingTarget brings a client-supplied request target ("/path?query") to
+// the form checkPresenceAction computes at use: the path part is parsed the way
+// net/http parses a request line and taken as (*url.URL).EscapedPath(), so "/a b" and
+// "/a%20b" bind identically and "/a%2Fb" stays distinct from "/a/b". ok is false for a
+// target that is not an absolute path or does not parse.
+func canonicalizeBindingTarget(target string) (canonical string, ok bool) {
 	path, rawQuery, _ := strings.Cut(target, "?")
-	return canonicalRequestTarget(path, rawQuery)
+	if !strings.HasPrefix(path, "/") {
+		return "", false
+	}
+	u, err := url.ParseRequestURI(path)
+	if err != nil {
+		return "", false
+	}
+	return canonicalRequestTarget(u.EscapedPath(), rawQuery), true
 }
 
 // valid reports whether every field of the binding is populated. BodyHash is the
@@ -831,8 +843,14 @@ func (s *Server) decodePresenceBinding(w http.ResponseWriter, r *http.Request) (
 			"Presence binding requires method, path, body_hash and permission_id", "INVALID_REQUEST")
 		return nil, false
 	}
+	target, pathOK := canonicalizeBindingTarget(in.Path)
+	if !pathOK {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"Presence binding path must be an absolute request path", "INVALID_REQUEST")
+		return nil, false
+	}
 	in.Method = strings.ToUpper(in.Method)
-	in.Path = canonicalizeBindingTarget(in.Path)
+	in.Path = target
 	return &in, true
 }
 

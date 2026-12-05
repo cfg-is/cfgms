@@ -40,17 +40,38 @@ were retired end-to-end (no migration shim; pre-production clean break):
   `pkg/secrets` provider (encrypted at rest, distinct `secret_type:
   account`), with an in-memory map as cache only. Accounts survive
   controller restart.
-- **Provisioning:** AssuranceStrong only (ADR-021). `POST /api/v1/accounts` (create, and
-  admin-driven reset via upsert) and
-  `DELETE /api/v1/accounts/{username}` require an admin mTLS certificate;
-  API-key callers receive `403 INSUFFICIENT_PERMISSIONS`; Basic-assurance session callers
-  receive `401` with a `WWW-Authenticate: CFGMS-StepUp` challenge. Every
-  create/reset/delete emits an audit event with the sanitized username and the
-  acting admin principal. Passkeys are registered separately through the
-  existing WebAuthn enrollment ceremony (Issue #2782) and are never included
-  in logs or error responses.
-- **Scope:** web accounts carry a tenant scope and an allow-listed permission
-  set — RBAC-equivalent to API-key principals, never implicit global admins.
+- **Provisioning:** `POST /api/v1/accounts` (`account:create`: create, and
+  admin-driven reset via upsert) and `PUT /api/v1/accounts/{username}`
+  (`account:update`) require AssuranceStrong and a presence tap for each
+  request (ADR-021; see [Auth-Tier Policy](#auth-tier-policy)).
+  `DELETE /api/v1/accounts/{username}` (`account:delete`) requires
+  AssuranceStrong only. API-key callers receive `403 INSUFFICIENT_PERMISSIONS`;
+  Basic-assurance session callers receive `401` with a
+  `WWW-Authenticate: CFGMS-StepUp` challenge; a Strong caller without a
+  presence token receives the same challenge with `presence="required"`.
+  Two identities can complete an account creation:
+  - **A root-scope account with a passkey.** It reaches Strong with a passkey
+    login session, a WebAuthn-elevated session or its bound mTLS admin
+    certificate, and gives the tap with its passkey.
+  - **The root agent account.** Its fixed permission list holds
+    `account:create` but not `account:update` or `account:delete`, and the
+    handler limits it to creating a new tenant-scoped account: a root-scope
+    account, an existing username or a credential reset is refused with
+    `403 ROOT_AGENT_LIMITED`.
+
+  Both are root-scope identities, so creating an account in a client tenant
+  also needs an active tenant crossing into that tenant. A tenant-scoped
+  account cannot give the tap (see
+  [Who can give a tap](#who-can-give-a-tap)). The operator steps are in
+  [Account creation and module approval need a root-scope identity](../administration/agent-onboarding.md#account-creation-and-module-approval-need-a-root-scope-identity).
+  Every create/reset/delete emits an audit event with the sanitized username
+  and the acting admin principal. Passkeys are registered separately through
+  the existing WebAuthn enrollment ceremony (Issue #2782) and are never
+  included in logs or error responses.
+- **Scope:** a tenant-scoped web account carries a tenant scope and an
+  allow-listed permission set, and is held to that set — RBAC-equivalent to an
+  API-key principal. Root-scope accounts are described in
+  [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3).
 - **Login-assertion hardening:** the login-begin endpoint always returns a
   discoverable (usernameless) WebAuthn challenge regardless of whether the
   optional username exists or has enrolled credentials, so unknown-account,
@@ -59,9 +80,13 @@ were retired end-to-end (no migration shim; pre-production clean break):
   and per-source-IP with exponential backoff and no hard lockout (see
   Web Login below).
 
-**Threat notes:** provisioning is bound to the admin mTLS credential bundle, so
-a stolen API key cannot mint a web account or enroll a passkey for it. A
-compromised admin session's account changes are fully audited. Public-key-only
+**Threat notes:** creating or changing an account takes a Strong credential and
+a presence tap that is bound to the one request it approves, so a stolen API key
+cannot mint a web account or enroll a passkey for it, and a hijacked session
+cannot do so without a fresh gesture on the account holder's authenticator.
+Deleting an account takes a Strong credential and, unless a tenant's assurance
+policy adds one, no tap. A compromised admin session's account changes are
+fully audited. Public-key-only
 storage means a stolen secret store yields no crackable credential material —
 there is no password hash to attack offline.
 
@@ -198,8 +223,10 @@ pass through `csrfMiddleware` (applied after `authenticationMiddleware`):
 
 The four endpoints on the **base router** (`/api/v1/web/csrf`,
 `/api/v1/web/passkey/login/begin`, `/api/v1/web/passkey/login/finish`,
-`/api/v1/web/logout`) are explicitly wrapped in `s.authDefense.Middleware` because the
-api subrouter middleware chain does not apply to base-router routes (security A5.4).
+`/api/v1/web/logout`) are outside the api subrouter middleware chain. The base router's
+own auth-defense middleware (`s.router.Use(s.authDefense.Middleware)`) covers them: each
+request passes it once, and a request answered 401 or 403 counts as one failure against
+the source address.
 
 #### Logout
 
@@ -231,73 +258,164 @@ Audit payloads carry sanitized username, tenant, outcome. Credential material
 
 ### Auth-Tier Policy
 
-The controller REST API assigns every endpoint to one of four authentication tiers. The tier determines what credential strength is required to reach the handler — independently of which permissions the caller holds.
+The controller REST API assigns every endpoint to one of three authentication tiers. The tier determines what credential strength is required to reach the handler — independently of which permissions the caller holds.
 
 **Identity assurance levels** (ADR-021, Issue #2780 — replaces the former Tier-3 / `requireTier(TierMTLSOnly)` gate):
 
 | Level | Name | Credential type |
 |-------|------|-----------------|
 | 0 | Machine | API key |
-| 1 | Basic | cfg-CLI Bearer session (ADR-014) or web-session cookie (ADR-018) |
-| 2 | Strong | mTLS admin certificate |
+| 1 | Basic | cfg-CLI Bearer session (ADR-014); a web session (ADR-018) that has lost its Strong standing |
+| 2 | Strong | mTLS admin certificate; a passkey login session; a web session raised by the WebAuthn step-up |
 
-Routes that require elevated assurance are declared in `permissionAssurance` (`features/controller/api/assurance.go`). The `requirePermission` middleware enforces the check after authentication: a Machine-assurance principal holding the matching permission receives `403 INSUFFICIENT_PERMISSIONS`; a Basic-assurance principal receives `401` with a `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong"` challenge.
+A browser login is a passkey assertion, so the web session it issues starts at Strong (ADR-021 Amendment 1). A Strong session falls back to Basic when a request arrives from a source IP other than the one its last proof came from (ADR-021 Decision 5). The step-up — `POST /api/v1/webauthn/elevate/begin` and `/finish` (`webauthn:elevate`, callable at Basic) — raises a web session to Strong again with a fresh passkey assertion (ADR-021 Amendment 2). A session that `cfg` opens with a software authenticator (`--authenticator`) is a passkey login session of this kind. A cfg-CLI Bearer session is issued at Basic and stays there.
 
-**Strong-assurance endpoint surface** (`permissionAssurance` registry, `Min: AssuranceStrong`):
+Routes that require elevated assurance are declared in `permissionAssurance` (`features/controller/api/assurance.go`). The `requirePermission` middleware enforces the check after authentication: a Machine-assurance principal holding the matching permission receives `403 INSUFFICIENT_PERMISSIONS`; a Basic-assurance principal receives `401` with a `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong"` challenge. An entry with `AllowMachine: true` is the exception for automation that cannot tap a passkey: an API-key principal that holds the permission passes the assurance check and the presence check, while a human session keeps the full requirement. The registry holds the built-in requirements, and the tables below show those. A tenant's assurance policy (`assurance-policy:set`) can raise the level or add a presence tap for a permission in that tenant and its descendants, and can never lower either; a tap added this way also withdraws that permission's exempt routes.
+
+**Strong-assurance endpoint surface** (`permissionAssurance` registry, `Min: AssuranceStrong`, no presence tap). The presence-gated permissions in the [next table](#presence-gated-permissions) require Strong as well and are listed only there.
 
 | Permission | Endpoint |
 |------------|----------|
 | `certificate:provision` | `POST /api/v1/certificates/provision` |
-| `certificate:rotate` | `POST /api/v1/certificates/signing/rotate` |
-| `certificate:rotate` | `POST /api/v1/certificates/signing/revoke` |
-| `certificate:rotate` | `POST /api/v1/certificates/signing/elect` |
-| `rbac:create-role` | `POST /api/v1/rbac/roles` |
-| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}` |
+| `certificate:rotate` | `POST /api/v1/certificates/signing/rotate`, `POST /api/v1/certificates/signing/revoke`, `POST /api/v1/certificates/signing/elect` |
+| `certificate:revoke` | `POST /api/v1/certificates/{serial}/revoke` |
 | `rbac:delete-role` | `DELETE /api/v1/rbac/roles/{id}` |
-| `api-key:create` | `POST /api/v1/api-keys` |
+| `rbac:revoke-role` | `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` |
 | `api-key:delete` | `DELETE /api/v1/api-keys/{id}` |
 | `registration:create-token` | `POST /api/v1/registration/tokens` |
 | `registration:delete-token` | `DELETE /api/v1/registration/tokens/{token}` |
 | `registration:revoke-token` | `POST /api/v1/registration/tokens/{token}/revoke` |
 | `registration:rotate-token` | `POST /api/v1/registration/tokens/{tenant_id}/rotate` |
-| `registration:approve` | `POST /api/v1/registration/{id}/approve`, `/approve-all` |
-| `registration:approve-by-cidr` | `POST /api/v1/registration/approve-by-cidr` — **also requires user presence** (see below) |
-| `registration:manage-ip-trust` | `POST /api/v1/registration/ip-trust`, `DELETE /api/v1/registration/ip-trust/{tenant}/{cidr}` |
+| `registration:approve` | `POST /api/v1/registration/{id}/approve`, `POST /api/v1/registration/approve-all` |
+| `registration:manage-ip-trust` | `POST /api/v1/registration/ip-trust`, `DELETE /api/v1/registration/ip-trust/{tenant_id}/{cidr}` |
 | `tenant:create` | `POST /api/v1/tenants` |
+| `tenant:update` | `PUT /api/v1/tenants/{id}`, `PUT /api/v1/tenants/{id}/admin-contacts` |
+| `tenant:manage` | `POST /api/v1/tenants/{id}/suspend`, `POST /api/v1/tenants/{id}/restore`, `POST /api/v1/tenants/{id}/config-source/test`, `PUT /api/v1/tenants/{id}/config-source/credential`, `PUT /api/v1/tenants/{id}/m365-connection`, `DELETE /api/v1/tenants/{id}/m365-connection`, `POST /api/v1/tenants/{id}/m365-gdap-customers`, `POST /api/v1/tenants/{id}/m365-gdap-links` |
+| `tenant:delete` | `POST /api/v1/tenants/{id}/delete`, `DELETE /api/v1/tenants/{id}/delete` |
+| `tenant:crossing-grant` | `POST /api/v1/tenants/{id}/access-grants` |
+| `tenant:crossing-end` | `DELETE /api/v1/tenants/{id}/access-grants/{crossing_id}` |
+| `assurance-policy:set` | `PUT /api/v1/tenants/{tenant_path}/assurance-policy` |
+| `notification:configure` | `GET /api/v1/notifications/email`, `PUT /api/v1/notifications/email/credential`, `POST /api/v1/notifications/email/test` |
+| `notification:configure-msp` | `GET /api/v1/tenants/{id}/email-sender`, `PUT /api/v1/tenants/{id}/email-sender`, `DELETE /api/v1/tenants/{id}/email-sender`, `POST /api/v1/tenants/{id}/email-sender/test` |
+| `report:manage` | `POST /api/v1/reports/custom-templates`, `DELETE /api/v1/reports/custom-templates/{id}`, `POST /api/v1/reports/custom-templates/{id}/share` |
 | `refresh:approve` | `POST /api/v1/stewards/refresh/{pending_id}/approve` |
-| `refresh:set-policy` | `PUT /api/v1/tenants/{tenant_path}/refresh-policy` |
+| `refresh:reject` | `POST /api/v1/stewards/refresh/{pending_id}/reject` |
 | `steward:move` | `POST /api/v1/stewards/{id}/move` |
 | `steward:decommission` | `DELETE /api/v1/stewards/{id}` |
 | `steward:rotate-credentials` | `POST /api/v1/stewards/{id}/credentials/rotate` |
 | `steward:move-identity` | `POST /api/v1/stewards/{id}/identity/move` |
-| `account:create` | `POST /api/v1/accounts` |
+| `steward:tamper-restore` | `POST /api/v1/stewards/{id}/tamper/restore` |
+| `steward:tamper-ban` | `POST /api/v1/stewards/{id}/tamper/ban` |
+| `steward:tamper-repair` | `POST /api/v1/stewards/{id}/tamper/repair`, `GET /api/v1/stewards/{id}/tamper/repair` |
+| `steward:write-config` | `PUT /api/v1/stewards/{id}/config` |
+| `steward:service-control` | `POST /api/v1/stewards/{id}/services/{name}/actions`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets a service |
+| `steward:process-control` | `POST /api/v1/stewards/{id}/processes/{pid}/actions`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets a process |
+| `terminal:create` | `GET /api/v1/terminal/ws/{steward_id}`, `POST /api/v1/terminal/prepare/{steward_id}`, `POST /api/v1/terminal/tickets/{steward_id}` |
+| `operator-payload:sign` | `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/operator-payload/sign/finish` |
 | `account:delete` | `DELETE /api/v1/accounts/{username}` |
-| `cert-binding:bind` | `POST /api/v1/accounts/{username}/certs/bind` — `cert-binding:list` is permission-gated only (reads are outside the elevated surface) |
-| `cert-binding:revoke` | `POST /api/v1/accounts/{username}/certs/revoke/{serial}` |
-| `cert-binding:rotate` | `POST /api/v1/accounts/{username}/certs/rotate/{old_serial}` — atomically binds a new certificate and revokes the old one; resumable if interrupted mid-operation (Issue #3579) |
+| `account:revoke-enrollment-link` | `POST /api/v1/accounts/{username}/enrollment-link/revoke` |
+| `webauthn:revoke` | `POST /api/v1/accounts/{username}/webauthn/revoke/{credential_id}` |
+| `webauthn:rename` | `PATCH /api/v1/accounts/{username}/webauthn/credentials/{credential_id}` |
+| `webauthn:assert-presence` | `POST /api/v1/webauthn/presence/begin`, `POST /api/v1/webauthn/presence/finish` — not grantable; see [Who can give a tap](#who-can-give-a-tap) |
+| `cert-binding:revoke` | `POST /api/v1/accounts/{username}/certs/revoke/{serial}` — `cert-binding:list` is permission-gated only (reads are outside the elevated surface) |
+| `session:create` | `POST /api/v1/sessions` — grantable to tenant-scoped accounts (Issue #3584); `session:list` and `session:revoke` are also grantable but absent from this table (no elevated assurance required for list/revoke) |
+| `cli-login:approve` | `GET /api/v1/cli-login/{id}`, `POST /api/v1/cli-login/{id}/approve` |
+| `enrolment-token:mint` | `POST /api/v1/enrolment-tokens` |
+| `enrolment-token:revoke` | `POST /api/v1/enrolment-tokens/{id}/revoke` |
+| `enrolment-token:revoke-issued` | `POST /api/v1/enrolment-tokens/{id}/revoke-issued-credentials` |
+| `credential-request:cancel` | `POST /api/v1/credential-requests/{id}/cancel` |
+| `credential-request:revoke-orphaned` | `POST /api/v1/credential-requests/orphaned/{serial}/revoke` |
 | `cluster:drain-node` | `POST /api/v1/cluster/nodes/{id}/drain` |
 | `cluster:decommission-node` | `POST /api/v1/cluster/nodes/{id}/decommission` |
-| `session:create` | `POST /api/v1/sessions` — grantable to tenant-scoped accounts (Issue #3584); `session:list` and `session:revoke` are also grantable but absent from this table (no elevated assurance required for list/revoke) |
-| `module:approve`, `module:reject`, `publisher-trust:add` | _(forward-declared; routes not yet wired)_ |
+| `alert:silence` | `POST /api/v1/alerts/{id}/silence` |
+| `alert:unsilence` | `POST /api/v1/alerts/{id}/unsilence` |
+| `workflow:approve` | `POST /api/v1/workflows/approvals/{approval_id}/decision` |
+| `workflow:publish` | `POST /api/v1/workflows/{id}/versions/{version}/publish/begin`, `POST /api/v1/workflows/{id}/versions/{version}/publish/finish` |
+| `automation-grant:revoke` | `DELETE /api/v1/automation/grants/{id}` |
+| `content-approval:revoke` | `DELETE /api/v1/automation/approvals/scripts/{id}/{version}/{approval_hash}`, `DELETE /api/v1/automation/approvals/workflows/{id}/{version}/{approval_hash}` |
+| `config:push` | `POST /api/v1/config/push`, `GET /api/v1/config/push/{id}`, `GET /api/v1/commands/{id}` — `AllowMachine`: an API key that holds the permission passes |
+| `config:rollback` | every route under `/api/v1/rollback`: `GET /points`, `POST /preview`, `POST /execute`, `GET /{rollback_id}/status`, `POST /{rollback_id}/cancel`, `GET /history` — `AllowMachine`: an API key that holds the permission passes |
+| `monitoring:write-markers` | `POST /api/v1/monitoring/markers`, served on the private metrics listener only — `AllowMachine`: an API key that holds the permission passes |
+
+Two entries have a Basic floor instead, which keeps API keys out without asking for a strong proof: `steward:visibility` (`PATCH /api/v1/stewards/{id}/visibility`) and `webauthn:elevate` (the step-up routes above).
 
 The canonical source of truth is `permissionAssurance` in `features/controller/api/assurance.go`. The `TestF2_AssuranceGate_ParityWithPermissionRegistry` test asserts at test time that the wired route set and the registry match — any drift is a test failure.
 
-**Grantable session permissions (Issue #3584):** `session:create`, `session:list`, and `session:revoke` are present in `knownPermissions` and can be explicitly granted to a tenant-scoped account or API key via `POST /api/v1/accounts` or `POST /api/v1/api-keys`. `session:create` retains its `AssuranceStrong` floor — a Basic-assurance session (web-session cookie or existing cfg-CLI Bearer) cannot satisfy the gate, closing the self-perpetuating-compromise gap. `session:list` and `session:revoke` are intentionally absent from `permissionAssurance` (revoking a session is a de-escalation/safety action that must succeed even when the strong authenticator is unavailable).
+**Grantable session permissions (Issue #3584):** `session:create`, `session:list`, and `session:revoke` are present in `knownPermissions` and can be explicitly granted to a tenant-scoped account or API key via `POST /api/v1/accounts` or `POST /api/v1/api-keys`. `session:create` retains its `AssuranceStrong` floor — a Basic-assurance session (a cfg-CLI Bearer session, or a web session that has lost its Strong standing) cannot satisfy the gate, closing the self-perpetuating-compromise gap. `session:list` and `session:revoke` are intentionally absent from `permissionAssurance` (revoking a session is a de-escalation/safety action that must succeed even when the strong authenticator is unavailable).
 
 **Confinement guarantee (Issue #3576 + #3584):** A CLI Bearer session minted by a tenant-scoped account is confined to that account's permission grants on every request. `authenticationMiddleware` re-derives the principal from the bound account on each Bearer request — `ImplicitAdmin` is set only for root-scope or unbound (certificate-derived) sessions; a tenant-scoped account session is held to its `Permissions` slice verbatim. A session minted by an account that holds only `session:create` cannot reach `steward:list`, `rbac:assign-role`, or any other route the account's grants do not cover.
 
-**Presence-gated subset** (`RequireUserPresence: true`, ADR-021 Decision 4): `AssuranceStrong` alone is not sufficient. `requirePermission` additionally requires an `X-Presence-Token` header — a fresh, single-use token minted by `POST /api/v1/webauthn/presence/finish` after a WebAuthn assertion with `userVerification: "required"`. Requests without one receive `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong", presence="required"`.
+#### Presence-gated permissions
 
-| Permission | Endpoint | Why presence |
-|------------|----------|--------------|
-| `module:approve`, `module:reject`, `publisher-trust:add` | _(forward-declared; routes not yet wired)_ | An approved bundle or trusted publisher is code that executes on every managed endpoint |
-| `registration:approve-by-cidr` | `POST /api/v1/registration/approve-by-cidr` | A single call admits every pending steward in an IP range; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter |
-| `osquery:execute` | `POST /api/v1/osquery/query` (Issue #3569) | Ad-hoc catalog queries dispatch SQL to fleet endpoints; catalog templates may expose sensitive host state (process lists, open files, listening sockets) |
-| `tenant:approve-delete` | `POST /api/v1/tenants/{id}/delete/approve` (Issue #3182) | Approving a deletion is irreversible — the subtree and all its resources are permanently removed |
+For a permission with `RequireUserPresence: true` (ADR-021 Decision 4), `AssuranceStrong` alone is not sufficient. `requirePermission` additionally requires an `X-Presence-Token` header: a short-lived, single-use token minted by `POST /api/v1/webauthn/presence/finish` after a WebAuthn assertion with `userVerification: "required"`. The token is bound to the principal that made the gesture and to the one request it approves (method, path with its query, body hash and permission). The path is compared in its percent-encoded form, so a token bound to `/a%2Fb` does not satisfy a request to `/a/b`. A request without one receives `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="<permission ID>"`.
+
+The table lists every presence-gated permission. A route in the third column is exempt through `PresenceExemptRoutes`: it needs Strong and no tap. The last column says what an API-key principal that holds the permission gets: `403`, or, where the entry sets `AllowMachine: true`, the request passes with no step-up and no tap. `TestSecurityArchitectureDoc_PresenceTableMatchesRegistry` and `TestSecurityArchitectureDoc_PresenceTableNamesExemptRoutes` (`features/controller/api`) fail when the first column or the exempt routes differ from the registry.
+
+<!-- presence-gated-permissions-table -->
+| Permission | A tap is required on | No tap on (Strong only) | API key |
+|------------|----------------------|-------------------------|---------|
+| `account:create` | `POST /api/v1/accounts` | — | `403` |
+| `account:update` | `PUT /api/v1/accounts/{username}` | — | `403` |
+| `account:set-software-authenticator` | `PUT /api/v1/accounts/{username}/software-authenticator` | — | `403` |
+| `webauthn:register` | `POST /api/v1/accounts/{username}/webauthn/register/begin`, `POST /api/v1/accounts/{username}/webauthn/register/finish` | — | `403` |
+| `cert-binding:bind` | `POST /api/v1/accounts/{username}/certs/bind` | — | `403` |
+| `cert-binding:rotate` | `POST /api/v1/accounts/{username}/certs/rotate/{old_serial}` | — | `403` |
+| `api-key:create` | `POST /api/v1/api-keys` | — | `403` |
+| `rbac:create-role` | `POST /api/v1/rbac/roles` | — | `403` |
+| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}` | — | `403` |
+| `rbac:assign-role` | `POST /api/v1/rbac/subjects/{id}/roles` | — | `403` |
+| `role:write` | `POST /api/v1/roles` | `DELETE /api/v1/roles/{name}` | `403` |
+| `signing-credential:request` | `POST /api/v1/signing-credential/request` | — | `403` |
+| `credential-request:approve` | `POST /api/v1/credential-requests/{id}/approve` | — | `403` |
+| `rollout-credential:create` | `POST /api/v1/rollout-credentials` | — | `403` |
+| `directory:credential-reveal` | `POST /api/v1/directory/credentials/{id}/reveal` | — | `403` |
+| `tenant:approve-delete` | `POST /api/v1/tenants/{id}/delete/approve` | — | `403` |
+| `tenant:crossing-break-glass` | `POST /api/v1/tenants/{id}/break-glass` | — | `403` |
+| `tenant:crossing-approve-break-glass` | `POST /api/v1/tenants/{id}/break-glass/{crossing_id}/approve` | — | `403` |
+| `refresh:set-policy` | `PUT /api/v1/tenants/{tenant_path}/refresh-policy` | — | `403` |
+| `registration:approve-by-cidr` | `POST /api/v1/registration/approve-by-cidr` | — | `403` |
+| `module:approve` | `POST /api/v1/modules/approvals/{address}/approve` | — | `403` |
+| `module:reject` | `POST /api/v1/modules/approvals/{address}/reject` | — | `403` |
+| `publisher-trust:add` | _(no route is registered for this permission)_ | — | `403` |
+| `osquery:execute` | `POST /api/v1/osquery/query` | — | `403` |
+| `steward:execute-scripts` | `POST /api/v1/runs/script`, `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` | `POST /api/v1/runs/command`, `DELETE /api/v1/runs/{run_id}` | `403` |
+| `script:admin` | `PUT /api/v1/scripts/{id}/privilege` | `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` | `403` |
+| `hyperv-profile:create` | `POST /api/v1/hyperv/profiles` | — | `403` |
+| `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
+| `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |
+| `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | — | passes |
+| `trigger:manage` | `POST /api/v1/triggers`, `PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/enable`, `POST /api/v1/triggers/{id}/execute` | `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable`, `GET /api/v1/triggers/{id}/executions` | passes |
+| `installer:upload` | `PUT /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
+| `installer:delete` | `DELETE /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
+| `installer:publish:steward` | `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}` | — | passes |
+| `installer:approve:steward` | `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve` | — | `403` |
+| `installer:dispatch:steward` | `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade` | `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` | passes |
+| `rollout-automation:set` | `PUT /api/v1/rollout-settings/unattended` | — | `403` |
+| `automation-grant:create` | `POST /api/v1/automation/grants` | — | `403` |
+| `content-approval:approve` | `POST /api/v1/automation/approvals/scripts`, `POST /api/v1/automation/approvals/workflows` | — | `403` |
+| `content-library:set-mode` | `PUT /api/v1/automation/libraries/{kind}/mode` | — | `403` |
+
+What the tap protects:
+
+- **Identities, credentials and authority:** creating or changing an account, registering a passkey, binding or rotating an admin certificate, allowing a software authenticator, creating an API key, writing or assigning a role, requesting a signing credential, approving a credential request, minting a rollout credential, and the one-time reveal of a directory credential.
+- **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout. An ad-hoc `osquery:execute` query dispatches SQL to fleet endpoints, and catalog templates may expose sensitive host state (process lists, open files, listening sockets).
+- **Trust boundaries:** `registration:approve-by-cidr` admits every pending steward in an IP range in a single call; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter. A break-glass session, and its approval by a second root-scope operator, open a client tenant to a root-scope operator. `refresh:set-policy` sets a tenant's steward refresh policy. Approving a tenant deletion is irreversible — the subtree and all its resources are permanently removed.
+- **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
+
+The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature.
 
 The read-only dry run for the CIDR match set — `GET /api/v1/registration/approve-by-cidr/preview` — is *not* in this set. It mutates nothing and is gated on `registration:list-pending` (Machine assurance), so an operator can inspect exactly which entries a call would approve before spending a presence gesture on the mutation.
 
-**Rationale:** Endpoints in this set can issue credentials, modify trust anchors, or alter the authorization model itself. Restricting them to `AssuranceStrong` provides a hardware-backed authentication guarantee that cannot be replicated by a compromised or stolen API key or web session. Operators who need these capabilities must authenticate with an admin credential bundle (mTLS client certificate).
+**Rationale:** Endpoints in the Strong set can issue credentials, modify trust anchors, or alter the authorization model itself. Requiring `AssuranceStrong` means a stolen API key, or a session with no current strong proof, cannot reach them: the caller presents an mTLS admin certificate or makes a passkey assertion, at login or through the step-up. The presence-gated set adds a gesture for each request, so a hijacked Strong session cannot perform those actions on its own.
+
+#### Who can give a tap
+
+The presence routes (`POST /api/v1/webauthn/presence/begin` and `/finish`) require `webauthn:assert-presence` at `AssuranceStrong`, and the account that calls them must have a registered WebAuthn credential that it is permitted to use (`409 NO_CREDENTIALS` otherwise). `webauthn:assert-presence` is not a grantable permission: account and API-key creation accept only the IDs in `knownPermissions`, and it is not one of them. Two kinds of identity hold it:
+
+- **A root-scope account** that is not a root agent account. It holds every permission as an implicit admin (see [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3)), so with a passkey it can give the tap on every route in the table. A route that acts on a client tenant still needs a tenant crossing.
+- **The root agent account** (ADR-021 Amendment 11): a root-scope account that carries the software-authenticator flag. It is not an implicit admin; its fixed permission list (`rootAgentPermissions` in `features/controller/api/root_agent_permissions.go`) is all it holds, and that list includes `webauthn:assert-presence`. It taps with its software authenticator, for the three presence-gated permissions on that list: `account:create`, `module:approve` and `steward:execute-scripts`. [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions) describes how its `cfg` session answers the challenge.
+
+A tenant-scoped account cannot give a tap, whatever permissions it has been granted, because it cannot hold `webauthn:assert-presence`: it receives the `401` presence challenge on the gated route and `403 INSUFFICIENT_PERMISSIONS` on the presence routes.
 
 ### Principal Model and Implicit Admin (ADR-025 Amendment 3)
 

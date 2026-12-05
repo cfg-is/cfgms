@@ -37,17 +37,8 @@ type DatabaseRolloutStore struct {
 // NewDatabaseRolloutStore creates the store on the shared connection pool db
 // (owned by DatabaseProvider; ADR-031 Decision 6) and ensures its table exists.
 func NewDatabaseRolloutStore(db *sql.DB, _ map[string]interface{}) (*DatabaseRolloutStore, error) {
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("database: failed to acquire rollout schema connection: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", rolloutSchemaLockID); err != nil {
-		return nil, fmt.Errorf("database: failed to acquire rollout schema lock: %w", err)
-	}
-	defer func() { _, _ = conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", rolloutSchemaLockID) }()
-	if err := NewDatabaseSchemas().CreateRolloutRecordsTable(ctx, db); err != nil {
+	if err := createSchemaUnderAdvisoryLock(context.Background(), db, rolloutSchemaLockID, "rollout",
+		NewDatabaseSchemas().CreateRolloutRecordsTable); err != nil {
 		return nil, err
 	}
 	return &DatabaseRolloutStore{db: db}, nil

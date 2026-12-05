@@ -46,8 +46,11 @@ type ClusterAwareSender struct {
 	tlsConfig    *tls.Config
 	logger       logging.Logger
 
-	mu    sync.Mutex
-	conns map[string]*grpc.ClientConn // keyed by dial address
+	mu     sync.Mutex
+	conns  map[string]*grpc.ClientConn // keyed by dial address
+	closed bool                        // set by Close so a late caller cannot create a connection nobody closes
+
+	relay eventRelay
 }
 
 // Compile-time assertion.
@@ -209,6 +212,9 @@ func (c *ClusterAwareSender) dial(addr string) (*grpc.ClientConn, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return nil, errors.New("internaldelivery: sender is closed")
+	}
 	if conn, ok := c.conns[addr]; ok {
 		return conn, nil
 	}
@@ -224,9 +230,14 @@ func (c *ClusterAwareSender) dial(addr string) (*grpc.ClientConn, error) {
 // Close tears down every cached outbound peer connection. Independent of the
 // wrapped local provider's own lifecycle — callers close that separately.
 func (c *ClusterAwareSender) Close() error {
+	// The relay worker dials through the cached connections, so it must be
+	// gone before they are closed.
+	c.relay.stop()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.closed = true
 	var firstErr error
 	for addr, conn := range c.conns {
 		if err := conn.Close(); err != nil && firstErr == nil {

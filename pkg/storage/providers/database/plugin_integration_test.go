@@ -39,6 +39,7 @@ func TestDatabaseProvider_Integration(t *testing.T) {
 	assert.Equal(t, "database", storageManager.GetProviderName())
 	assert.NotNil(t, storageManager.GetConfigStore())
 	assert.NotNil(t, storageManager.GetAuditStore())
+	assert.NotNil(t, storageManager.GetBatchJobStore(), "the single-provider manager must wire the batch job store")
 
 	capabilities := storageManager.GetCapabilities()
 	assert.True(t, capabilities.SupportsTransactions)

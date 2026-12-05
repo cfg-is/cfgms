@@ -1,9 +1,24 @@
 name: Develop Branch Sanity
 
+# Two jobs (CI trim 2026-12-04):
+#
+# build-sanity (`Post-merge build check`): `go build ./...` on every push to
+# main/develop, opening a `pipeline:incident` issue on failure. It stays: the
+# cfgms-tooling test cell requires this check name on the deployed commit
+# (testcell/config.py POST_MERGE_CONTEXT).
+#
+# warm-go-cache: the default-branch Go cache writer (Issue #4234). A cache
+# entry cannot be overwritten, so a warm run is useful only when the
+# `<os>-go-modules-<hash(go.sum)>` entry is missing: after a go.sum change, or
+# after GitHub evicted it. It runs on a push that changes a go.sum, on the
+# daily schedule (re-warms an evicted entry) and on manual dispatch, and every
+# leg first looks the key up (lookup-only) and skips the warm when it exists.
 on:
   push:
-    branches:
-      - develop
+    branches: [ main, develop ]
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
 
 # Deny by default at the workflow level; each job re-grants what it needs.
 # Scorecard's Token-Permissions check scores any top-level write grant as a
@@ -16,6 +31,9 @@ env:
 jobs:
   build-sanity:
     name: Post-merge build check
+    # Every push to main/develop, as before the CI trim. The schedule and
+    # manual runs below are cache-warm runs only.
+    if: github.event_name == 'push'
     permissions:
       contents: read
       issues: write
@@ -98,19 +116,30 @@ jobs:
         if: steps.build.outcome == 'failure'
         run: exit 1
 
-  # Develop-scoped Go cache writer (Issue #4234). This workflow's only
-  # trigger is `push: branches: [develop]`, so every cache this job saves is
-  # scoped to refs/heads/develop — GitHub's default-branch cache scope, the
-  # only scope every PR and merge-queue run can read regardless of its own
-  # ref. This is now the SINGLE writer of each OS's `<os>-go-modules-<go.sum
+  # Default-branch Go cache writer (Issue #4234). The job runs only on the
+  # repository's default branch (a push there, the schedule, or a manual run
+  # from it), so every cache it saves is in GitHub's default-branch cache
+  # scope, the only scope every PR and merge-queue run can read regardless of
+  # its own ref. This is now the SINGLE writer of each OS's `<os>-go-modules-<go.sum
   # hash>` entry; cross-platform-build-pr.yml, cross-platform-build.yml,
   # test-suite.yml and fleet-e2e.yml only ever restore it — verifiable with
   # `grep -rn 'go-modules-' .github/workflows/`, where every other hit is an
-  # `actions/cache/restore` step. Runs independently of build-sanity
-  # above — a cache-warm failure must never block or incident-page the
-  # develop build check, so its steps are continue-on-error.
+  # `actions/cache/restore` step (the lookup-only step below included). Runs
+  # independently of build-sanity above — a cache-warm failure must never block
+  # or incident-page the develop build check, so its steps are continue-on-error.
   warm-go-cache:
     name: Warm Go cache (${{ matrix.platform }})
+    # Schedule (always the default branch), manual run from the default
+    # branch, or a push to the default branch whose commits change a go.sum
+    # (the push payload's file lists). A push this misses is warmed by the
+    # next daily run.
+    if: >-
+      github.event_name == 'schedule'
+      || (github.ref_name == github.event.repository.default_branch
+          && (github.event_name == 'workflow_dispatch'
+              || contains(toJSON(github.event.commits.*.added), 'go.sum')
+              || contains(toJSON(github.event.commits.*.modified), 'go.sum')
+              || contains(toJSON(github.event.commits.*.removed), 'go.sum')))
     permissions:
       contents: read
     strategy:
@@ -130,21 +159,45 @@ jobs:
         with:
           persist-credentials: false
 
+      # Same path list and key as the save step below, so the lookup matches
+      # exactly the entry the save would create. lookup-only downloads nothing.
+      - name: Look up the Go module/build cache entry
+        id: lookup
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/Library/Caches/go-build
+            ~\AppData\Local\go-build
+            ~\go\pkg\mod
+          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
+          lookup-only: true
+
+      - name: Cache entry already exists
+        if: steps.lookup.outputs.cache-hit == 'true'
+        run: echo "The $RUNNER_OS Go cache entry for this go.sum exists; nothing to warm."
+
       - name: Set up Go
+        if: steps.lookup.outputs.cache-hit != 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Download dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
         continue-on-error: true
         run: bash scripts/go-fetch-retry.sh mod download
 
       - name: Warm build cache
+        if: steps.lookup.outputs.cache-hit != 'true'
         continue-on-error: true
         run: go build ./...
 
       - name: Save Go module/build cache
+        if: steps.lookup.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

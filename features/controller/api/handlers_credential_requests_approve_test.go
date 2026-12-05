@@ -525,7 +525,7 @@ func TestApproveCredentialRequest_RootScopeMarker_WebSession(t *testing.T) {
 				principalID:       principalID,
 				expires:           time.Now().Add(presenceTokenTTL),
 				boundMethod:       bound.Method,
-				boundPath:         canonicalRequestTarget(bound.URL.Path, bound.URL.RawQuery),
+				boundPath:         canonicalRequestTarget(bound.URL.EscapedPath(), bound.URL.RawQuery),
 				boundBodyHash:     bodyHash,
 				boundPermissionID: "credential-request:approve",
 			})

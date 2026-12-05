@@ -195,6 +195,46 @@ func TestCompareAndSwapSecret_Contract(t *testing.T) {
 	}
 }
 
+// TestCompareAndSwapSecret_Contract_DeleteThenCreate is the [REQUIRED TEST] for
+// the contract's "no secret currently exists at key" rule after a delete: once
+// DeleteSecret has removed a secret, a create-if-absent against the same key must
+// win, for every provider case above. A provider that keeps its version record
+// past the delete would refuse the key for good.
+func TestCompareAndSwapSecret_Contract_DeleteThenCreate(t *testing.T) {
+	for _, tc := range casProviderCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			store, skip := tc.newStore(t)
+			if skip != "" {
+				t.Skip(skip)
+			}
+			ctx := context.Background()
+			key, tenantID := tc.newKeyPair(t)
+			lookupKey := storeKey(tenantID, key)
+			t.Cleanup(func() { _ = store.DeleteSecret(ctx, lookupKey) })
+
+			_, ok, err := store.CompareAndSwapSecret(ctx, lookupKey, 0, &secretsif.SecretRequest{
+				Key: key, Value: "first", TenantID: tenantID, CreatedBy: "test",
+			})
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			require.NoError(t, store.DeleteSecret(ctx, lookupKey))
+			_, err = store.GetSecret(ctx, lookupKey)
+			require.Error(t, err, "a deleted secret must not be readable")
+
+			_, ok, err = store.CompareAndSwapSecret(ctx, lookupKey, 0, &secretsif.SecretRequest{
+				Key: key, Value: "second", TenantID: tenantID, CreatedBy: "test",
+			})
+			require.NoError(t, err)
+			require.True(t, ok, "create-if-absent must succeed against a key whose secret was deleted")
+
+			got, err := store.GetSecret(ctx, lookupKey)
+			require.NoError(t, err)
+			assert.Equal(t, "second", got.Value)
+		})
+	}
+}
+
 // TestCompareAndSwapSecret_Contract_ConcurrentRace proves exactly one of N
 // concurrent create-if-absent CAS calls against the same key succeeds, for
 // every provider case above.

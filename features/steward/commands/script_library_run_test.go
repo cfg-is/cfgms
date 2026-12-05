@@ -32,7 +32,7 @@ func newLibraryRunFixture(t *testing.T) *libraryRunFixture {
 	repo, err := script.NewTenantScriptRepository(sm.GetConfigStore())
 	require.NoError(t, err)
 
-	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), nil, 0, "", nil, repo, 0)
+	queue := script.NewExecutionQueue(script.NewExecutionMonitor(), 0, nil, repo, 0)
 	t.Cleanup(queue.Stop)
 
 	key := sigTestRSAKey(t)

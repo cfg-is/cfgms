@@ -100,7 +100,7 @@ Until a binary is approved, every path that hands it to a steward refuses it:
 |------|-------------------|
 | `POST /api/v1/stewards/upgrade` and its rollback | 403 `NOT_APPROVED` |
 | `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version. |
-| steward self-fetch (`GET /api/v1/public/steward-binaries/...`) | 404 |
+| steward binary download, pushed or self-fetched (`GET /api/v1/public/steward-binaries-authenticated/...`, and the anonymous `GET /api/v1/public/steward-binaries/...` a self-fetch falls back to) | 404 |
 
 If the approval store is not configured or cannot be read, these paths refuse with 503
 `APPROVAL_UNAVAILABLE` rather than treating the binary as approved.
@@ -123,9 +123,14 @@ cfg steward upgrade <selector> --version <version>
 | `--wait` | No | Block until all dispatched stewards reach a terminal state |
 | `--wait-timeout` | No | Maximum wait duration when `--wait` is set (default: `2m`) |
 | `--url` | No | Controller API URL (overrides `CFGMS_API_URL`) |
-| `--tls-ca-cert` | No | Path to CA certificate for TLS verification |
 
 Note: `--tls-insecure` is not available on the upgrade command.
+
+`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
+(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
+authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+the session. A `cfg login` session holds no CA and is checked against the system trust
+store.
 
 ### Examples
 
@@ -163,6 +168,13 @@ steward-3901879957445270929           committed
 
 Exit code is 1 if any steward reaches `failed` or `rolled_back` state.
 
+The controller answers a binary download that is over a download budget (see
+[How a steward downloads the binary](#how-a-steward-downloads-the-binary)) with
+`429 Too Many Requests` and a `Retry-After` header. A steward that
+receives 429 for a pushed upgrade retries the download, up to 5 attempts in total, waiting
+the `Retry-After` value (capped at 10 s) plus up to 1 s of random jitter before each retry.
+Any other non-200 status fails that steward's upgrade at once.
+
 Both the steward and the privileged launcher enforce the downgrade boundary.
 The steward accepts only valid semantic versions and passes an override to the
 launcher only when `allow_downgrade` is explicitly authorized. The launcher
@@ -170,6 +182,86 @@ independently rejects an older semantic version (including a
 release-to-prerelease rollback) and rejects opaque candidates after
 semantic-version migration. A direct privileged downgrade requires the
 launcher's explicit `--allow-downgrade` flag.
+
+### How a steward downloads the binary
+
+A steward downloads its binary from the steward-authenticated route of the controller's
+HTTPS endpoint. A pushed upgrade carries a `download_url` on that route, and a steward
+converging to a `desired_version` that is not staged requests the same route itself
+(self-fetch):
+
+```
+GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=<namespace>
+```
+
+The `public` path prefix only reflects where the route is registered; the route is not
+anonymous. The steward authenticates with its own mTLS certificate, and the controller
+answers 403 unless all four conditions hold:
+
+- the certificate chains to the controller CA;
+- the certificate is not revoked;
+- the certificate belongs to a registered steward;
+- that steward's status is not deregistered, revoked, archived or dormant.
+
+`?tenant=` selects the namespace the same way it does on the anonymous
+`/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
+served; an unapproved binary returns 404.
+
+A self-fetch requests the steward's own tenant first and then `default`; a 404 under one
+tenant moves on to the next. When the route answers 404 under every tenant, the steward
+runs the same tenant order once more against the anonymous
+`GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=<namespace>`.
+A controller of an older release does not have the steward-authenticated route and
+answers 404 for it, so a newer steward still converges against it. Any other answer from
+the steward-authenticated route (403, 429, a 5xx or a network error) ends the attempt
+without a fallback, and the steward tries again on its next convergence cycle.
+
+Two budgets limit downloads on this route. At most 1 download per steward is in flight
+at a time (fixed, not configurable), and at most `steward_binary_download.max_concurrent`
+downloads are in flight on one controller node. A request over either budget is answered
+`429` with a `Retry-After` header. The anonymous route keeps its own limits (2 concurrent
+per source IP, 8 per controller and 120 requests per IP per minute), which the installer
+download and the self-fetch fallback also use.
+
+### Sizing `steward_binary_download.max_concurrent`
+
+The cap is the `max_concurrent` key of the `steward_binary_download` block in
+`controller.cfg`. It is per controller node (each node reads its own `controller.cfg` and
+counts only its own in-flight downloads), defaults to 256, must be at least 1, and has no
+environment override. See the [config schema](../reference/config-schema.md#steward_binary_download).
+The per-steward limit of 1 is fixed.
+
+```yaml
+steward_binary_download:
+  max_concurrent: 256
+```
+
+One steward binary is about 40 MB, so the cap times 40 MB is the data in flight on one
+node. A node with bandwidth B (MB/s) serves a full wave of `max_concurrent` downloads in
+about `max_concurrent x 40 / B` seconds, and that is also roughly how long each download
+in a full wave takes. For example, 256 concurrent downloads on a 1 Gbit/s link (about
+125 MB/s) take about 256 x 40 / 125 = 82, or roughly 80 seconds per wave.
+
+A download has to fit in two time limits:
+
+- Up to 5 minutes for one download: the route sets a response write deadline of 5
+  minutes, and the steward's download client gives up after the same time. A self-fetch
+  download has no other limit.
+- For a pushed upgrade, the steward's command timeout of 30 seconds, which covers the
+  download, the verification and the launcher swap together.
+
+For pushed upgrades the wave time has to stay well under 30 seconds. On the 1 Gbit/s
+example link, 30 s x 125 MB/s / 40 MB is about 94, so a cap of about 90 concurrent
+downloads or lower keeps a full wave inside the command timeout. The default of 256
+keeps a full pushed wave inside it on a link of about 340 MB/s (2.7 Gbit/s) or faster
+(256 x 40 MB / 30 s).
+
+A download whose connection is lost without being closed keeps its slot until the
+controller's write to it fails, at the latest when the 5-minute deadline passes. Until
+then a new request from the same steward is answered `429`.
+
+Lower the cap when downloads compete with other controller traffic or time out. Raise it
+on a faster link.
 
 ## Step 5a: Check upgrade status
 
@@ -186,7 +278,6 @@ cfg steward upgrade status --upgrade-id <id>
 |------|-------------|
 | `--upgrade-id` | Query a specific upgrade record by ID |
 | `--url` | Controller API URL |
-| `--tls-ca-cert` | Path to CA certificate |
 
 Pass either a positional selector argument or `--upgrade-id`. If a selector is
 given, the most recent upgrade record per matching steward is returned.
@@ -235,7 +326,6 @@ cfg steward upgrade rollback --upgrade-id <id> [--to-version <ver>]
 | `--upgrade-id` | Yes | Upgrade record ID to roll back |
 | `--to-version` | No | Target version to roll back to (optional; used with `--upgrade-id`) |
 | `--url` | No | Controller API URL |
-| `--tls-ca-cert` | No | Path to CA certificate |
 
 Rollback requires an explicit `--upgrade-id`. There is no selector-based
 most-recent rollback — the upgrade record must be identified explicitly to

@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -63,12 +64,17 @@ pick it automatically while that connection is active. Without a session the
 legacy name signing-key is used. --signing-credential <name> stores (and later
 selects) the credential under an explicit name instead.
 
-Requires an existing admin mTLS bundle or active session (see 'cfg connect')
-that holds the signing-credential:request permission, plus a fresh WebAuthn
-presence assertion — the CLI opens a browser automatically if one is needed.
+Run it with --bundle <path> (or CFGMS_ADMIN_BUNDLE): an admin mTLS bundle bound
+to the account that holds the signing-credential:request permission. The
+request needs Strong assurance and a fresh WebAuthn presence proof. A stored
+'cfg login' / 'cfg connect' session is Basic and is not enough: its request
+ends with an error that names --bundle. With the bundle, cfg runs the presence
+relay: it prints a code and a confirmation URL, opens the URL in a browser when
+it runs on a terminal (unless --no-browser is set), and waits until the account
+has confirmed with its passkey.
 
 Examples:
-  cfg credential request-signing-cert
+  cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
   cfg credential request-signing-cert --cert-out ~/.config/cfgms/signing-cert.pem
   cfg credential request-signing-cert --export-plaintext-key --key-out ./dev-signing-key.pem`,
 	RunE: runCredentialRequestSigningCert,
@@ -102,11 +108,17 @@ type signingCredentialResponseBody struct {
 	ExpiresAt        time.Time `json:"expires_at"`
 }
 
-// getCredentialAPIClient resolves an authenticated client for signing-credential
-// commands. requireSessionOrBundleClient wires OnStepUpRequired to
-// defaultStepUpHandler, so the AssuranceStrong + user-presence gate on
-// signing-credential:request is satisfied transparently (browser relay ceremony)
-// rather than needing bespoke step-up handling here.
+// errSigningCertNeedsBundle is returned when a stored session gets the controller's
+// step-up challenge for the signing-credential request.
+var errSigningCertNeedsBundle = errors.New("the signing-credential request needs Strong assurance with a presence tap; " +
+	"a stored 'cfg login' / 'cfg connect' session is Basic and cannot provide it: " +
+	"run 'cfg credential request-signing-cert --bundle <path>' with an admin bundle bound to your account")
+
+// getCredentialAPIClient resolves the client for the signing-credential request. The
+// presence gate on signing-credential:request is answered only for a Strong client: an
+// admin bundle bound to an account runs the presence relay, an --authenticator session
+// answers it itself. The controller challenges a stored bearer session, which is Basic,
+// without presence="required"; that challenge ends in errSigningCertNeedsBundle.
 func getCredentialAPIClient() (*APIClient, error) {
 	apiURL := credentialRequestSigningCertAPIURL
 	if apiURL == "" {
@@ -116,7 +128,25 @@ func getCredentialAPIClient() (*APIClient, error) {
 	if !tlsInsecure {
 		tlsInsecure = os.Getenv("CFGMS_TLS_INSECURE") == "true"
 	}
-	return requireSessionOrBundleClient(apiURL, tlsInsecure, credentialRequestSigningCertServerName)
+	client, err := requireSessionOrBundleClient(apiURL, tlsInsecure, credentialRequestSigningCertServerName)
+	if err != nil {
+		return nil, err
+	}
+	if client.bearerToken != "" {
+		client.onStepUpRequired = signingCertSessionStepUp(client.onStepUpRequired)
+	}
+	return client, nil
+}
+
+// signingCertSessionStepUp wraps a stored session's step-up callback: a challenge
+// without presence="required" returns errSigningCertNeedsBundle, any other goes to next.
+func signingCertSessionStepUp(next func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error)) func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+	return func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+		if _, presenceRequired, _ := parseStepUpHeader(wwwAuthenticate); !presenceRequired {
+			return "", errSigningCertNeedsBundle
+		}
+		return next(wwwAuthenticate, method, path, bodyBytes)
+	}
 }
 
 // requestSigningCertificate submits pubPEM — the only field the request carries — to

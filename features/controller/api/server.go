@@ -118,6 +118,7 @@ type Server struct {
 	signerCertSerial                string                                   // Story #378: Serial of cert used for config signing
 	authDefense                     *authdefense.AuthDefenseSystem           // Story #380: Three-tier auth defense
 	publicDownloadGuard             *publicDownloadGuard                     // PB-015: successful anonymous-download rate/concurrency budgets
+	stewardBinaryDownloads          *stewardBinaryDownloadLimiter            // authenticated steward binary downloads in flight: per steward and per node
 	publicDownloadCache             *publicDownloadCache                     // PB-015: bounded/coalesced installer and steward-binary response cache
 	rollbackManager                 rollback.RollbackManager                 // Story #416: Rollback system
 	reportsHandler                  *reportapi.Handler                       // Story #416: Reports engine
@@ -170,6 +171,9 @@ type Server struct {
 	sessionManager                  session.Manager                          // Issue #2232: admin session token issuance/revocation
 	sessionCfg                      session.Config                           // Issue #2232: session lifecycle tunables (idle TTL, absolute cap, grace window)
 	webSessionManager               session.Manager                          // Issue #2492: second session manager for browser cookie auth (ADR-018 §1,2)
+	sessionKeyAlgs                  []string                                 // Issue #6648: device key algorithm allowlist (ADR-014 A1.5); empty = session.DefaultKeyAlgorithms; set once before the listener starts, read without a lock
+	proofClock                      func() time.Time                         // Issue #6648: clock for the age of a session proof; nil = time.Now (tests inject one)
+	publicAPILeaf                   *x509.Certificate                        // Issue #6648: the public API certificate validated at Start; a session proof is accepted only for a host it covers (or the external_url host). Set once before the listener starts
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
@@ -435,6 +439,7 @@ func New(
 		blobStore:               blobStore,                // Issue #1702: installer artifact storage
 		publicDownloadGuard:     newPublicDownloadGuard(defaultPublicDownloadGuardConfig()),
 		publicDownloadCache:     newPublicDownloadCache(),
+		stewardBinaryDownloads:  newStewardBinaryDownloadLimiter(stewardBinaryDownloadMaxPerSteward, cfg.StewardBinaryDownload.GetMaxConcurrent()),
 		popVerifier:             defaultPoPVerifier{},    // Issue #2096: default PoP verifier; override in tests
 		sessionCfg:              session.DefaultConfig(), // Issue #2232: ADR-014 session lifecycle tunables
 		stopCleanup:             make(chan struct{}),
@@ -1027,26 +1032,22 @@ func (s *Server) setupRouter() {
 		s.requirePermission("refresh", "reject")(http.HandlerFunc(s.handleRejectRefresh))).Methods("POST")
 
 	// Web CSRF / logout / passkey-login endpoints (Issue #2493, #2993, ADR-018 §3,4).
-	// Registered on the BASE router (TierPublic pattern) and explicitly wrapped in
-	// authDefense.Middleware. The api subrouter chain at line ~414 does NOT cover
-	// base-router routes (security A5.4), so wrapping is mandatory here.
-	s.router.Handle("/api/v1/web/csrf",
-		s.authDefense.Middleware(http.HandlerFunc(s.handleGetWebCSRF))).Methods("GET")
-	s.router.Handle("/api/v1/web/logout",
-		s.authDefense.Middleware(http.HandlerFunc(s.handleWebLogout))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/login/begin",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyLoginBegin))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/login/finish",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyLoginFinish))).Methods("POST")
+	// Registered on the BASE router (TierPublic pattern). The router-level
+	// s.router.Use(s.authDefense.Middleware) above covers these routes and the
+	// passkey enrollment routes below, so each request passes auth-defense once
+	// and a refused request is one failure against its source address. Wrapping a
+	// handler here a second time would count it twice (Issue #6631).
+	s.router.HandleFunc("/api/v1/web/csrf", s.handleGetWebCSRF).Methods("GET")
+	s.router.HandleFunc("/api/v1/web/logout", s.handleWebLogout).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/login/begin", s.handlePasskeyLoginBegin).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/login/finish", s.handlePasskeyLoginFinish).Methods("POST")
 
 	// First-passkey enrollment routes (Issue #2966: ADR-021 Amendment 1).
 	// Registered on the BASE router (public pattern): the enrollment token is the bearer
 	// credential; no web session is required. Self-scoped to the account the token identifies —
 	// never to a caller-supplied {username}. Token is passed via X-Enrollment-Token header.
-	s.router.Handle("/api/v1/web/passkey/enroll/begin",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyEnrollBegin))).Methods("POST")
-	s.router.Handle("/api/v1/web/passkey/enroll/finish",
-		s.authDefense.Middleware(http.HandlerFunc(s.handlePasskeyEnrollFinish))).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/enroll/begin", s.handlePasskeyEnrollBegin).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/enroll/finish", s.handlePasskeyEnrollFinish).Methods("POST")
 
 	// Installer package download — public, no auth required (Issue #1704).
 	// Assembles a per-platform tar.gz on the fly. The download URL is the distribution mechanism.
@@ -1057,10 +1058,22 @@ func (s *Server) setupRouter() {
 
 	// Steward binary public download — no auth required (Issue #1948).
 	// The binary's Ed25519 signature authenticates content at the steward side.
-	// Steward mTLS certs lack the admin marker required by the authenticated GET endpoint.
+	// Stewards of this release download from the steward-authenticated route below, for a
+	// pushed upgrade and for a self-fetch. This anonymous route stays for stewards of older
+	// releases, and for the self-fetch fallback when that route answers 404 under every tenant.
 	s.router.Handle(
 		"/api/v1/public/steward-binaries/{version}/{platform}/{arch}",
 		s.publicDownloadGuard.middleware(s.trustedProxies, http.HandlerFunc(s.handleGetStewardBinaryPublic)),
+	).Methods("GET")
+
+	// Steward binary download authenticated by the steward's own mTLS certificate
+	// (stewardTenantFromPeerCertificate); the public prefix only keeps it on the base
+	// router. Budgets: 1 download in flight per steward and steward_binary_download.max_concurrent
+	// per controller node, not the anonymous guard's per-IP budgets.
+	// push_steward_binary download URLs name this route and a self-fetch requests it first.
+	s.router.HandleFunc(
+		"/api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
+		s.handleGetStewardBinaryAuthenticated,
 	).Methods("GET")
 
 	// Steward-scoped revocation manifest — no API key/admin-cert/session auth; the
@@ -1402,6 +1415,7 @@ func (s *Server) validatePublicAPITLSConfig(tlsConfig *tls.Config) error {
 	if err := leaf.VerifyHostname(hostname); err != nil {
 		return fmt.Errorf("public API certificate does not match external_url hostname %q: %w", hostname, err)
 	}
+	s.publicAPILeaf = leaf
 	return nil
 }
 
@@ -1597,7 +1611,7 @@ func (s *Server) stopAuditAndServices(ctx context.Context, errs *closeErrors) {
 	}
 
 	errs.enter("execution queue and config service")
-	// Stop the execution queue, which also stops its EphemeralKeyManager goroutine.
+	// Stop the execution queue's background maintenance goroutine.
 	if s.runExecutionQueue != nil {
 		s.runExecutionQueue.Stop()
 	}
@@ -2416,8 +2430,34 @@ func (s *Server) SetDurableSessionStore(store session.Store) {
 	// tokens issued by the web manager, and vice versa (Issue #3310).
 	cliCfg := s.sessionCfg
 	cliCfg.Channel = "cli"
+	cliCfg.KeyAlgorithms = s.sessionKeyAlgs
+	webCfg.KeyAlgorithms = s.sessionKeyAlgs
 	s.sessionManager = session.NewManager(cliCfg, store, time.Now)
 	s.webSessionManager = session.NewManager(webCfg, store, time.Now)
+}
+
+// SetSessionKeyAlgorithms sets the allowlist of device key algorithms (ADR-014
+// Amendment 1, A1.5): a session bound with an algorithm outside it is refused, so
+// removing an algorithm ends every session bound with it. Only
+// session.KeyAlgorithmES256 and session.KeyAlgorithmES384 are accepted; an unknown name
+// and an empty non-nil list are refused with an error. nil keeps the default
+// (session.DefaultKeyAlgorithms). It must be called before SetDurableSessionStore,
+// which hands the list to the session managers. Set once before the listener starts and
+// never changed afterwards, so the request path reads it without a lock.
+func (s *Server) SetSessionKeyAlgorithms(algs []string) error {
+	if algs != nil && len(algs) == 0 {
+		return errors.New("session key algorithms: the list must not be empty")
+	}
+	for _, alg := range algs {
+		if alg != session.KeyAlgorithmES256 && alg != session.KeyAlgorithmES384 {
+			return fmt.Errorf("session key algorithms: unknown algorithm %q (allowed: %s, %s)",
+				alg, session.KeyAlgorithmES384, session.KeyAlgorithmES256)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionKeyAlgs = append([]string(nil), algs...)
+	return nil
 }
 
 // SetMembershipStore wires the cluster MembershipStore used by the drain endpoint
@@ -2451,8 +2491,9 @@ func (s *Server) SetBatchJobStore(store business.BatchJobStore) {
 }
 
 // SetBatchJobExecutor wires the rolling-batch executor used to run batch jobs
-// asynchronously (Issue #2296). When nil (default), job creation still persists
-// the record but does not start execution. Call after New() but before Start().
+// asynchronously (Issue #2296). When nil (default), POST /api/v1/jobs answers
+// 503 and stores nothing, while GET /api/v1/jobs and GET /api/v1/jobs/{id} still
+// read the store. Call after New() but before Start().
 func (s *Server) SetBatchJobExecutor(exec jobExecutor) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

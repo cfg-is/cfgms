@@ -16,7 +16,7 @@ import (
 	"github.com/cfgis/cfgms/scripts/complexity/metrics"
 )
 
-// prNumber matches the squash-merge "(#NNNN)" suffix of a develop subject.
+// prNumber matches the squash-merge "(#NNNN)" suffix of a base-branch subject.
 var prNumber = regexp.MustCompile(`\(#(\d+)\)\s*$`)
 
 type replayOptions struct {
@@ -42,7 +42,7 @@ type replayResult struct {
 }
 
 // replayCmd replays gate rule 3 (and lists rules 1 and 2) against the last N
-// first-parent commits of develop, each measured as parent -> commit through
+// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default develop), each measured as parent -> commit through
 // the same analyzer and gate.Evaluate path the check subcommand uses. The
 // partition check is deliberately not applied: old trees predate the manifest.
 func replayCmd(args []string, stdout, stderr io.Writer) int {
@@ -50,7 +50,7 @@ func replayCmd(args []string, stdout, stderr io.Writer) int {
 	fset.SetOutput(stderr)
 	var o replayOptions
 	fset.StringVar(&o.root, "root", ".", "repository root to replay")
-	fset.IntVar(&o.n, "n", 30, "number of merged develop commits to replay")
+	fset.IntVar(&o.n, "n", 30, "number of merged "+baseBranchLabel()+" commits to replay")
 	if err := fset.Parse(args); err != nil {
 		return exitError
 	}
@@ -132,6 +132,10 @@ func replayTo(o replayOptions, stdout, stderr *printer) int {
 // reachable commits (or a window reaching a parentless commit), fails closed
 // with the same history message the check subcommand gives.
 func replayWindow(root string, n int) (string, []replayCommit, error) {
+	refs, err := baseRefs()
+	if err != nil {
+		return "", nil, err
+	}
 	out, err := git(root, "rev-parse", "--is-shallow-repository")
 	if err != nil {
 		return "", nil, err
@@ -139,15 +143,9 @@ func replayWindow(root string, n int) (string, []replayCommit, error) {
 	if strings.TrimSpace(string(out)) == "true" {
 		return "", nil, errShallow
 	}
-	ref := ""
-	for _, r := range baseRefs {
-		if _, err := git(root, "rev-parse", "--verify", "--quiet", r+"^{commit}"); err == nil {
-			ref = r
-			break
-		}
-	}
-	if ref == "" {
-		return "", nil, fmt.Errorf("neither %s resolves; fetch the base branch", strings.Join(baseRefs, " nor "))
+	ref, err := resolveBaseRef(root, refs)
+	if err != nil {
+		return "", nil, err
 	}
 	tipOut, err := git(root, "rev-parse", ref+"^{commit}")
 	if err != nil {
@@ -250,7 +248,7 @@ func short(sha string) string {
 }
 
 func printReplay(w *printer, tip string, results []replayResult) {
-	w.printf("develop: %s\n", tip)
+	w.printf("%s: %s\n", baseBranchLabel(), tip)
 	w.printf("%-10s  %-6s  %5s  %9s  %-7s  %s\n", "commit", "PR", "files", "functions", "rule3", "outcome")
 	fired, unmeasurable, total := 0, 0, 0
 	top := map[string]int{}

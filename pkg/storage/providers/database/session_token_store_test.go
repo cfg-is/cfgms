@@ -8,7 +8,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -956,6 +959,343 @@ func TestBackfillAddsCSRFTokenHashColumn(t *testing.T) {
 		`SELECT csrf_token_hash FROM session_token_store WHERE token_hash='pre-csrf-hash'`).Scan(&hash))
 	assert.Equal(t, "", hash, "legacy row must default to an empty CSRF hash")
 
+	// Issue #6648: the same back-fill adds the device key columns; a row written
+	// before it reads as empty strings.
+	var thumbprint, algorithm string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT key_thumbprint, key_algorithm FROM session_token_store WHERE token_hash='pre-csrf-hash'`).
+		Scan(&thumbprint, &algorithm))
+	assert.Equal(t, "", thumbprint, "legacy row must default to an empty key thumbprint")
+	assert.Equal(t, "", algorithm, "legacy row must default to an empty key algorithm")
+
 	require.NoError(t, schemas.BackfillSessionTokenStoreContinuity(ctx, db), "second back-fill (idempotency)")
 	assert.True(t, csrfColumnPresent())
+}
+
+// TestDatabaseSessionTokenStore_KeyBindingRoundTrip verifies the device key fields
+// (Issue #6648) round-trip through Set, Get, GetByID, ListAll and Update, and that
+// Rotate gives both the new current row and the grace row the same values.
+func TestDatabaseSessionTokenStore_KeyBindingRoundTrip(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+
+	hashA := session.HashToken(mustGenerateToken(t))
+	hashB := session.HashToken(mustGenerateToken(t))
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sess := &session.Session{
+		ID:                "key-roundtrip-pg",
+		PrincipalID:       "dave",
+		ConnectionName:    "ctrl",
+		TenantID:          "tenant-1",
+		IssuedAt:          now,
+		LastActivity:      now,
+		AbsoluteExpiresAt: now.Add(time.Hour),
+		Assurance:         session.AssuranceBasic,
+		Channel:           "web",
+		KeyThumbprint:     "thumb-aa",
+		KeyAlgorithm:      "ES256",
+	}
+	require.NoError(t, store.Set(ctx, hashA, sess))
+
+	check := func(name string, got *session.Session, err error) {
+		t.Helper()
+		require.NoError(t, err, name)
+		assert.Equal(t, "thumb-aa", got.KeyThumbprint, name)
+		assert.Equal(t, "ES256", got.KeyAlgorithm, name)
+	}
+	got, err := store.Get(ctx, hashA)
+	check("Get", got, err)
+	got, err = store.GetByID(ctx, sess.ID)
+	check("GetByID", got, err)
+	all, err := store.ListAll(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	check("ListAll", all[0], nil)
+
+	sess.LastActivity = sess.LastActivity.Add(time.Minute)
+	require.NoError(t, store.Update(ctx, hashA, sess))
+	got, err = store.Get(ctx, hashA)
+	check("Update", got, err)
+
+	require.NoError(t, store.Rotate(ctx, hashA, hashB, sess, time.Now().Add(30*time.Second)))
+	got, err = store.Get(ctx, hashB)
+	check("Rotate new row", got, err)
+	got, err = store.Get(ctx, hashA)
+	check("Rotate grace row", got, err)
+	all, err = store.ListAll(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	check("ListAll after Rotate", all[0], nil)
+}
+
+// TestDatabaseSessionTokenStore_NoKeyBindingByDefault verifies a session stored without
+// a key reads back with empty key fields.
+func TestDatabaseSessionTokenStore_NoKeyBindingByDefault(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+	hash := session.HashToken(mustGenerateToken(t))
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	require.NoError(t, store.Set(ctx, hash, &session.Session{
+		ID: "no-key-pg", PrincipalID: "p", ConnectionName: "c", TenantID: "tenant-1",
+		IssuedAt: now, LastActivity: now, AbsoluteExpiresAt: now.Add(time.Hour),
+		Assurance: session.AssuranceBasic, Channel: "web",
+	}))
+	got, err := store.Get(ctx, hash)
+	require.NoError(t, err)
+	assert.Empty(t, got.KeyThumbprint)
+	assert.Empty(t, got.KeyAlgorithm)
+}
+
+func TestDatabaseSessionTokenStore_ReserveProofID(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+	future := time.Now().Add(time.Minute)
+
+	ok, err := store.ReserveProofID(ctx, "proof-1", future)
+	require.NoError(t, err)
+	assert.True(t, ok, "first reservation")
+	ok, err = store.ReserveProofID(ctx, "proof-1", future)
+	require.NoError(t, err)
+	assert.False(t, ok, "second reservation of the same id")
+	ok, err = store.ReserveProofID(ctx, "proof-2", future)
+	require.NoError(t, err)
+	assert.True(t, ok, "a different id")
+
+	_, err = store.ReserveProofID(ctx, "", future)
+	assert.Error(t, err, "empty id")
+}
+
+// countReservations runs n concurrent reservations of id on the given stores
+// (round-robin) and returns how many returned true.
+func countReservations(t *testing.T, stores []*DatabaseSessionTokenStore, id string, n int) int32 {
+	t.Helper()
+	future := time.Now().Add(time.Minute)
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(st *DatabaseSessionTokenStore) {
+			defer wg.Done()
+			ok, err := st.ReserveProofID(context.Background(), id, future)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if ok {
+				wins.Add(1)
+			}
+		}(stores[i%len(stores)])
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	return wins.Load()
+}
+
+func TestDatabaseSessionTokenStore_ReserveProofIDConcurrent(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	assert.Equal(t, int32(1), countReservations(t, []*DatabaseSessionTokenStore{store}, "proof-race", 16),
+		"exactly one of 16 callers wins")
+}
+
+// TestDatabaseSessionTokenStore_ReserveProofIDTwoNodes uses two stores on separate
+// connection pools (two controller nodes sharing one database).
+func TestDatabaseSessionTokenStore_ReserveProofIDTwoNodes(t *testing.T) {
+	nodeA := newTestSessionTokenStore(t)
+	dbB := getTestDB(t)
+	t.Cleanup(func() { _ = dbB.Close() })
+	nodeB, err := NewDatabaseSessionTokenStore(dbB, getTestConfig())
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(1), countReservations(t, []*DatabaseSessionTokenStore{nodeA, nodeB}, "proof-two-nodes", 16),
+		"exactly one reservation across two nodes")
+	ok, err := nodeB.ReserveProofID(context.Background(), "proof-two-nodes", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func (s *DatabaseSessionTokenStore) proofRows(t *testing.T, id string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, s.db.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM session_proof_ids WHERE proof_id = $1`, id).Scan(&n))
+	return n
+}
+
+func TestDatabaseSessionTokenStore_ReserveProofIDExpiredCanBeReserved(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+
+	// An expiry that is not ahead of the store's clock is refused and not recorded.
+	ok, err := store.ReserveProofID(ctx, "proof-past", time.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "expired proof is refused")
+	assert.Equal(t, 0, store.proofRows(t, "proof-past"), "nothing recorded for an expired proof")
+	ok, err = store.ReserveProofID(ctx, "proof-past", time.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "still refused, so it can never be replayed")
+
+	// A live id is refused a second time.
+	ok, err = store.ReserveProofID(ctx, "proof-live", time.Now().Add(10*time.Second))
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = store.ReserveProofID(ctx, "proof-live", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "recorded and not yet expired")
+
+	// Once the recorded expiry has passed, an offer in the past does not take the row
+	// over, and a new future expiry reserves the id again.
+	exp := time.Now().Add(time.Second)
+	ok, err = store.ReserveProofID(ctx, "proof-short", exp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return time.Now().After(exp.Add(100 * time.Millisecond)) },
+		10*time.Second, 50*time.Millisecond)
+	ok, err = store.ReserveProofID(ctx, "proof-short", time.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "expired row, expired offer")
+	ok, err = store.ReserveProofID(ctx, "proof-short", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	assert.True(t, ok, "an id whose recorded expiry has passed counts as never recorded")
+	assert.Equal(t, 1, store.proofRows(t, "proof-short"))
+}
+
+// TestDatabaseSessionTokenStore_ReserveProofIDWholeSecondExpiry covers the production
+// shape of an expiry (whole seconds).
+func TestDatabaseSessionTokenStore_ReserveProofIDWholeSecondExpiry(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+
+	exp := time.Now().Add(4 * time.Second).Truncate(time.Second)
+	ok, err := store.ReserveProofID(ctx, "proof-whole", exp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = store.ReserveProofID(ctx, "proof-whole", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "still live")
+
+	require.Eventually(t, func() bool {
+		ok, err := store.ReserveProofID(ctx, "proof-whole", time.Now().Add(time.Minute))
+		require.NoError(t, err)
+		return ok
+	}, 10*time.Second, 50*time.Millisecond, "reservable again after the expiry")
+}
+
+// TestDatabaseSessionTokenStore_ReserveProofIDPurge verifies expired ids are removed and
+// live ones kept, that the purge runs at most once per interval, and that a zero
+// interval means the default rather than "every call".
+func TestDatabaseSessionTokenStore_ReserveProofIDPurge(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+	reserve := func(id string, d time.Duration) {
+		t.Helper()
+		_, err := store.ReserveProofID(ctx, id, time.Now().Add(d))
+		require.NoError(t, err)
+	}
+
+	reserve("first", time.Minute)
+	expiry := time.Now().Add(time.Second)
+	_, err := store.ReserveProofID(ctx, "expired", expiry)
+	require.NoError(t, err)
+	reserve("live", time.Minute)
+	require.Eventually(t, func() bool { return time.Now().After(expiry.Add(100 * time.Millisecond)) },
+		10*time.Second, 50*time.Millisecond)
+
+	store.proofPurgeInterval = 0 // zero means the default, not "purge every call"
+	reserve("probe-zero", time.Minute)
+	assert.Equal(t, 1, store.proofRows(t, "expired"), "within the interval the expired row is not purged")
+
+	store.proofPurgeInterval = time.Nanosecond
+	n := 0
+	require.Eventually(t, func() bool {
+		n++
+		reserve(fmt.Sprintf("probe-%d", n), time.Minute)
+		return store.proofRows(t, "expired") == 0
+	}, 10*time.Second, 50*time.Millisecond, "the expired row is purged")
+	assert.Equal(t, 1, store.proofRows(t, "live"))
+	assert.Equal(t, 1, store.proofRows(t, "first"))
+	ok, err := store.ReserveProofID(ctx, "live", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "a live id survives the purge")
+}
+
+func keyTestSession(id string) *session.Session {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	return &session.Session{
+		ID: id, PrincipalID: "p", ConnectionName: "c", TenantID: "tenant-1",
+		IssuedAt: now, LastActivity: now, AbsoluteExpiresAt: now.Add(time.Hour),
+		Assurance: session.AssuranceBasic, Channel: "web",
+	}
+}
+
+// TestDatabaseSessionTokenStore_KeyImmutableOnUpdate verifies the device key is written
+// when a row is inserted and an Update of that row never changes it.
+func TestDatabaseSessionTokenStore_KeyImmutableOnUpdate(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+	hashA := session.HashToken(mustGenerateToken(t))
+	hashB := session.HashToken(mustGenerateToken(t))
+
+	sess := keyTestSession("key-immutable-pg")
+	sess.KeyThumbprint, sess.KeyAlgorithm = "K1", "ES256"
+	require.NoError(t, store.Set(ctx, hashA, sess))
+
+	other := *sess
+	other.KeyThumbprint, other.KeyAlgorithm = "K2", "ES384"
+	other.BoundIP = "203.0.113.7"
+	require.NoError(t, store.Update(ctx, hashA, &other))
+	got, err := store.Get(ctx, hashA)
+	require.NoError(t, err)
+	assert.Equal(t, "K1", got.KeyThumbprint, "update with another key")
+	assert.Equal(t, "ES256", got.KeyAlgorithm)
+	assert.Equal(t, "203.0.113.7", got.BoundIP, "the other mutable fields changed")
+
+	empty := *sess
+	empty.KeyThumbprint, empty.KeyAlgorithm = "", ""
+	require.NoError(t, store.Update(ctx, hashA, &empty))
+	got, err = store.Get(ctx, hashA)
+	require.NoError(t, err)
+	assert.Equal(t, "K1", got.KeyThumbprint, "update with empty key fields")
+	assert.Equal(t, "ES256", got.KeyAlgorithm)
+
+	rot := *sess
+	rot.KeyThumbprint, rot.KeyAlgorithm = "K2", "ES384"
+	require.NoError(t, store.Rotate(ctx, hashA, hashB, &rot, time.Now().Add(time.Minute)))
+	got, err = store.Get(ctx, hashB)
+	require.NoError(t, err)
+	assert.Equal(t, "K2", got.KeyThumbprint, "new row")
+	assert.Equal(t, "ES384", got.KeyAlgorithm)
+	got, err = store.Get(ctx, hashA)
+	require.NoError(t, err)
+	assert.Equal(t, "K1", got.KeyThumbprint, "grace row")
+	assert.Equal(t, "ES256", got.KeyAlgorithm)
+}
+
+// TestDatabaseSessionTokenStore_RowWithoutKeyColumnsStaysUnkeyed seeds a row with the
+// statement the previous version used (it names no key column).
+func TestDatabaseSessionTokenStore_RowWithoutKeyColumnsStaysUnkeyed(t *testing.T) {
+	store := newTestSessionTokenStore(t)
+	ctx := context.Background()
+	_, err := store.db.ExecContext(ctx, `INSERT INTO session_token_store
+		(token_hash, session_id, principal_id, connection_name, tenant_id, issued_at, last_activity,
+		 absolute_expires_at, hash_expires_at, assurance, bound_ip, last_proven_at, credential_id,
+		 login_credential_id, root_scoped, channel, csrf_token_hash)
+		VALUES ('prev-hash', 'prev-sess', 'admin', 'ctrl', 'tenant-1', now(), now(),
+		        now() + interval '8 hours', NULL, 1, '', NULL, NULL, NULL, FALSE, 'web', '')`)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "prev-hash")
+	require.NoError(t, err)
+	assert.Equal(t, "", got.KeyThumbprint)
+	assert.Equal(t, "", got.KeyAlgorithm)
+
+	got.KeyThumbprint, got.KeyAlgorithm = "K9", "ES256"
+	require.NoError(t, store.Update(ctx, "prev-hash", got))
+	got, err = store.Get(ctx, "prev-hash")
+	require.NoError(t, err)
+	assert.Equal(t, "", got.KeyThumbprint, "stays empty after an Update")
+	assert.Equal(t, "", got.KeyAlgorithm)
 }

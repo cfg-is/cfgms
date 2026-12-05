@@ -15,6 +15,7 @@ import (
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -310,7 +311,6 @@ steps:
 
 func TestWorkflowRunCmd_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, workflowRunCmd.Flags().Lookup("url"), "--url flag must be registered")
-	assert.NotNil(t, workflowRunCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered")
 	assert.NotNil(t, workflowRunCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered")
 }
 
@@ -447,7 +447,6 @@ func TestWorkflowList_NonOKStatus_ReturnsError(t *testing.T) {
 
 func TestWorkflowList_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, workflowListCmd.Flags().Lookup("url"), "--url flag must be registered on workflow list")
-	assert.NotNil(t, workflowListCmd.Flags().Lookup("tls-ca-cert"), "--tls-ca-cert flag must be registered on workflow list")
 	assert.NotNil(t, workflowListCmd.Flags().Lookup("tls-insecure"), "--tls-insecure flag must be registered on workflow list")
 }
 
@@ -532,7 +531,6 @@ func TestWorkflowStatus_InvalidExecutionID_ReturnsError(t *testing.T) {
 func TestWorkflowStatus_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, workflowStatusCmd.Flags().Lookup("url"), "--url flag must be registered on workflow status")
 	assert.NotNil(t, workflowStatusCmd.Flags().Lookup("workflow"), "--workflow flag must be registered on workflow status")
-	assert.NotNil(t, workflowStatusCmd.Flags().Lookup("tls-ca-cert"))
 	assert.NotNil(t, workflowStatusCmd.Flags().Lookup("tls-insecure"))
 }
 
@@ -643,7 +641,6 @@ func TestWorkflowCancel_InvalidExecutionID_ReturnsError(t *testing.T) {
 func TestWorkflowCancel_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, workflowCancelCmd.Flags().Lookup("url"), "--url flag must be registered on workflow cancel")
 	assert.NotNil(t, workflowCancelCmd.Flags().Lookup("workflow"), "--workflow flag must be registered on workflow cancel")
-	assert.NotNil(t, workflowCancelCmd.Flags().Lookup("tls-ca-cert"))
 	assert.NotNil(t, workflowCancelCmd.Flags().Lookup("tls-insecure"))
 }
 
@@ -1011,9 +1008,22 @@ func TestRunWorkflowPromoteHVRole_ExecuteBodyContainsAllVariables(t *testing.T) 
 	assert.Equal(t, "tenant-123", vars["tenant_id"])
 }
 
+// TestWorkflowVerbs_ConnectionFlags asserts every cfg workflow verb registered in
+// workflow.go takes the shared connection flags and refuses to run without --url.
+func TestWorkflowVerbs_ConnectionFlags(t *testing.T) {
+	for _, c := range []*cobra.Command{workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd} {
+		t.Run(c.Name(), func(t *testing.T) {
+			url := c.Flags().Lookup("url")
+			require.NotNil(t, url, "--url must be registered")
+			assert.Equal(t, []string{"true"}, url.Annotations[cobra.BashCompOneRequiredFlag], "--url must be required")
+			assert.NotNil(t, c.Flags().Lookup("tls-insecure"), "--tls-insecure must be registered")
+			assert.NotNil(t, c.Flags().Lookup("server-name"), "--server-name must be registered")
+		})
+	}
+}
+
 func TestWorkflowPromoteHVRoleCmd_FlagsRegistered(t *testing.T) {
 	assert.NotNil(t, workflowPromoteHVRoleCmd.Flags().Lookup("url"))
-	assert.NotNil(t, workflowPromoteHVRoleCmd.Flags().Lookup("tls-ca-cert"))
 	assert.NotNil(t, workflowPromoteHVRoleCmd.Flags().Lookup("tls-insecure"))
 	assert.NotNil(t, workflowPromoteHVRoleCmd.Flags().Lookup("cluster"), "--cluster must be registered")
 	assert.Nil(t, workflowPromoteHVRoleCmd.Flags().Lookup("yes"), "--yes must NOT be registered on promote-hv-role")
