@@ -1943,6 +1943,30 @@ docs_only_job_ok() {
         || { echo "docs-only sets nondocs=false other than on the filter's exact false" >&2; return 1; }
     grep -qF '[ "$listed" -eq "$CHANGED_FILES" ]' <<< "$block" \
         || { echo "docs-only does not check the files API listed every file" >&2; return 1; }
+    grep -qF -- "--jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'" <<< "$block" \
+        && grep -qF "tr '\\t' '\\n' < \"\$RUNNER_TEMP/pr-files.tsv\" > \"\$RUNNER_TEMP/pr-files.txt\"" <<< "$block" \
+        || { echo "docs-only does not classify a renamed file's old name" >&2; return 1; }
+    grep -qxF '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}' <<< "$block" \
+        && grep -qF "live_head=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" <<< "$block" \
+        && grep -qF 'if [ "$live_head" != "$HEAD_SHA" ]; then' <<< "$block" \
+        || { echo "docs-only does not fail closed when the pull request head moved" >&2; return 1; }
+    # The jq program itself, run over a files-API page holding a rename from
+    # code into docs/: the old name reaches the filter, which says nondocs.
+    local jqprog tmp out
+    jqprog=$(sed -n "s/.*--jq '\(\.\[\] | \[.filename[^']*\)' > .*/\1/p" <<< "$block")
+    [[ -n "$jqprog" ]] || { echo "docs-only: cannot read the files-API jq program" >&2; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "docs-only: jq is not on PATH (the files-API program is checked with it)" >&2; return 1
+    fi
+    tmp=$(mktemp -d)
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"cmd/cfg/main.go"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/renamed.txt"
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"docs/old.md"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/docs.txt"
+    out="$(bash scripts/ci-path-filter.sh --files "$tmp/renamed.txt" nondocs 2>/dev/null) $(bash scripts/ci-path-filter.sh --files "$tmp/docs.txt" nondocs 2>/dev/null)"
+    rm -rf "$tmp"
+    [[ "$out" == "nondocs=true nondocs=false" ]] \
+        || { echo "docs-only: a rename from code into docs/ and a docs-only rename gave '${out}', want 'nondocs=true nondocs=false'" >&2; return 1; }
 }
 
 # ci_posters_ok <dir>: the posters of every required context match the
@@ -2076,6 +2100,8 @@ test_ci_required_context_posters() {
         "the plain-named CLA check skipped on pull requests (it still posts the context, as skipped)|cla-check.yml|s/^    if: .*/    if: github.event_name == 'merge_group'/"
         "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
         "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
+        "docs-only classifier ignores a renamed file's old name|documentation.yml|s/ | \\[.filename, (.previous_filename \\/\\/ empty)\\] | @tsv'/ | [.filename] | @tsv'/"
+        "docs-only classifier does not compare the live head|documentation.yml|s/^            if \\[ \"\\\$live_head\" != \"\\\$HEAD_SHA\" \\]; then\$/            if false; then/"
         "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
         "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"

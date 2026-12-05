@@ -250,13 +250,22 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -uo pipefail
           result="nondocs=true"
-          if gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > "$RUNNER_TEMP/pr-files.txt"; then
-            listed=$(wc -l < "$RUNNER_TEMP/pr-files.txt")
+          # One line per changed file: its name and, for a rename, its old
+          # name. A file renamed from code into docs/ is not a docs change.
+          if gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv' > "$RUNNER_TEMP/pr-files.tsv" \
+            && live_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha'); then
+            listed=$(wc -l < "$RUNNER_TEMP/pr-files.tsv")
+            tr '\t' '\n' < "$RUNNER_TEMP/pr-files.tsv" > "$RUNNER_TEMP/pr-files.txt"
             # The files API stops at 3000 entries; a short list is a defect.
-            if [ "$listed" -gt 0 ] && [ "$listed" -eq "$CHANGED_FILES" ]; then
+            # A push after this run started changes the files: the list must
+            # belong to the head this run checks.
+            if [ "$live_head" != "$HEAD_SHA" ]; then
+              echo "::warning::the pull request head moved from ${HEAD_SHA} to ${live_head} while its files were listed — not a docs-only PR"
+            elif [ "$listed" -gt 0 ] && [ "$listed" -eq "$CHANGED_FILES" ]; then
               status=0
               out=$(bash scripts/ci-path-filter.sh --files "$RUNNER_TEMP/pr-files.txt" nondocs) || status=$?
               if [ "$status" -eq 0 ] && [ "$out" = "nondocs=false" ]; then
