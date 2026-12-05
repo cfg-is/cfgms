@@ -384,7 +384,9 @@ The table lists every presence-gated permission. A route in the third column is 
 | `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
 | `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |
 | `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | — | passes |
-| `trigger:manage` | `POST /api/v1/triggers`, `PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/enable`, `POST /api/v1/triggers/{id}/execute` | `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable`, `GET /api/v1/triggers/{id}/executions` | passes |
+| `trigger:create` | `POST /api/v1/triggers` | — | `403` |
+| `trigger:update` | `PUT /api/v1/triggers/{id}` | — | `403` |
+| `trigger:manage` | `POST /api/v1/triggers/{id}/enable`, `POST /api/v1/triggers/{id}/execute` | `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable`, `GET /api/v1/triggers/{id}/executions` | passes |
 | `installer:upload` | `PUT /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
 | `installer:delete` | `DELETE /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
 | `installer:publish:steward` | `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}` | — | passes |

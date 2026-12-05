@@ -489,7 +489,7 @@ func TestWorkflowHandler_RegisterTriggerRoutes_NilManager_NoRegistration(t *test
 	sub := router.PathPrefix("/triggers").Subrouter()
 	// Should not panic when trigger manager is nil
 	assert.NotPanics(t, func() {
-		h.RegisterTriggerRoutes(sub)
+		h.RegisterTriggerRoutes(sub, allowAllPermFn)
 	})
 }
 
@@ -509,7 +509,7 @@ func TestTriggerRouteRegistration(t *testing.T) {
 
 	router := mux.NewRouter()
 	sub := router.PathPrefix("/triggers").Subrouter()
-	h.RegisterTriggerRoutes(sub)
+	h.RegisterTriggerRoutes(sub, allowAllPermFn)
 
 	paths := []struct {
 		method string

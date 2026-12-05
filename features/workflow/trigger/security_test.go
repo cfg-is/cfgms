@@ -516,7 +516,7 @@ func TestSecurityEdgeCases_APIEndpointSecurity(t *testing.T) {
 	handler := NewAPIHandler(mockTriggerManager)
 	router := mux.NewRouter()
 	sub := router.PathPrefix("/triggers").Subrouter()
-	handler.RegisterRoutes(sub)
+	handler.RegisterGatedRoutes(sub, passThroughGate)
 
 	tests := []struct {
 		name           string

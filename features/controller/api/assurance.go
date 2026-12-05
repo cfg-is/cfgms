@@ -317,9 +317,11 @@ var permissionAssurance = map[string]Requirement{
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same
-	// tap as running the workflow (Issue #6488). Classification is per permission ID, so every
-	// route under /api/v1/triggers shares this entry: delete, disable and the reads are the
-	// only routes exempt from the tap (stopping or removing automation is a de-escalation, and
+	// tap as running the workflow (Issue #6488). Creating and updating a trigger have their own
+	// permissions, trigger:create and trigger:update, registered in trigger_permissions.go with
+	// a tap and no machine allowance (ADR-036 Amendment 3). Classification is per permission ID,
+	// so the eight other routes under /api/v1/triggers share this entry: delete, disable and the
+	// reads are the only routes exempt from the tap (stopping or removing automation is a de-escalation, and
 	// reads change nothing) but still need a Strong session. Machine principals are treated as
 	// for workflow:execute. The routes are registered by SetWorkflowHandler after New() has
 	// validated the exemptions, so this permission is validated there

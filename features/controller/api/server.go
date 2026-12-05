@@ -1825,7 +1825,7 @@ func (s *Server) requestHoldsPermission(r *http.Request, permissionID string) bo
 // SetWorkflowHandler sets the workflow handler and registers workflow and trigger API routes
 // (Issue #414). Propagates the server's fleet query so that script dispatch targeting is wired
 // at setup time (Issue #609). Wires requirePermission into the handler so every workflow route
-// is RBAC-gated and the trigger subrouter carries a coarse-grained trigger:manage gate (Issue #2725).
+// is RBAC-gated and the trigger routes are gated per route: trigger:create, trigger:update and trigger:manage (Issue #2725).
 // Call this after New() returns but before Start() is called.
 func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	s.mu.Lock()
@@ -1855,8 +1855,7 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
 	triggerRouter := s.apiRouter.PathPrefix("/triggers").Subrouter()
-	triggerRouter.Use(s.requirePermission("trigger", "manage"))
-	h.RegisterTriggerRoutes(triggerRouter)
+	h.RegisterTriggerRoutes(triggerRouter, s.requirePermission)
 	if h.triggerAPI != nil {
 		// New() validated every presence exemption except the ones whose routes are
 		// registered here (latePresenceExemptPermissions); a stale trigger exemption

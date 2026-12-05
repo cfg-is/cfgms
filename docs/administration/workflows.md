@@ -313,23 +313,23 @@ For every verb that takes an id, a `404` from the controller ends with the error
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which require the `trigger:manage` permission. `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
-| Action | Route | Presence tap | `workflow:execute` |
-|---|---|---|---|
-| Create | `POST /api/v1/triggers` | Required | Required |
-| Update (re-target or re-schedule) | `PUT /api/v1/triggers/{id}` | Required | Required |
-| Enable | `POST /api/v1/triggers/{id}/enable` | Required | Not checked |
-| Run now | `POST /api/v1/triggers/{id}/execute` | Required | Required |
-| Disable | `POST /api/v1/triggers/{id}/disable` | Not required | Not checked |
-| Delete | `DELETE /api/v1/triggers/{id}` | Not required | Not checked |
-| Read (list, get, executions, health) | `GET` | Not required | Not checked |
+| Action | Route | Permission | Presence tap | `workflow:execute` |
+|---|---|---|---|---|
+| Create | `POST /api/v1/triggers` | `trigger:create` | Required | Required |
+| Update (re-target or re-schedule) | `PUT /api/v1/triggers/{id}` | `trigger:update` | Required | Required |
+| Enable | `POST /api/v1/triggers/{id}/enable` | `trigger:manage` | Required | Not checked |
+| Run now | `POST /api/v1/triggers/{id}/execute` | `trigger:manage` | Required | Required |
+| Disable | `POST /api/v1/triggers/{id}/disable` | `trigger:manage` | Not required | Not checked |
+| Delete | `DELETE /api/v1/triggers/{id}` | `trigger:manage` | Not required | Not checked |
+| Read (list, get, executions, health) | `GET` | `trigger:manage` | Not required | Not checked |
 
 - A human session needs strong assurance for every trigger route. The presence tap is a passkey assertion, asked for through the same step-up prompt as other tapped actions. Disable, delete and reads take no tap because stopping or removing automation is a de-escalation and a read changes nothing; they still need a strong session.
-- `trigger:manage` alone is not enough to create, update or run a trigger: the caller must also hold `workflow:execute`. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
-- A scoped API key is never asked for a tap, as for `workflow:execute`, and still needs both permissions.
+- Editing a workflow (`workflow:write`), creating a trigger (`trigger:create`), changing a trigger (`trigger:update`) and running a workflow (`workflow:execute`) are granted independently, and no permission implies another. `trigger:manage` alone cannot create or update a trigger. Creating, updating or running a trigger also needs `workflow:execute`: the caller must hold both. Holders of `trigger:manage` who used to create or update triggers need `trigger:create` and `trigger:update` granted. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
+- A scoped API key is never asked for a tap on enable, run now, disable, delete and reads, and needs `workflow:execute` for run now. An API key is refused with `403` on create and update, even when it holds `trigger:create`, `trigger:update` and `workflow:execute`: only a person with a presence tap creates or changes a trigger.
 - Every trigger records the principal that created it (`created_by`) and the principal that last updated it (`updated_by`; an update, enable or disable sets it). Both come from the authenticated caller; a `created_by` in a request body is ignored and an update keeps the original creator.
 - Triggers created before the owner was recorded have no `created_by`. They keep firing, and `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}` report them with `"ownerless": true`. The flag is computed on read and is not stored. Updating an ownerless trigger does not assign it an owner.
 

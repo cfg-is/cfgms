@@ -105,6 +105,8 @@ func TestPermissionAssurance_CatastrophicForwardDeclarations(t *testing.T) {
 		"osquery:execute",              // Issue #3569: catalog queries may reach sensitive host state
 		"signing-credential:request",   // Issue #3687: mints a CSR-signing credential
 		"trigger:manage",               // Issue #6488: a trigger runs a workflow later, so it takes the same tap as running one
+		"trigger:create",               // ADR-036 Amendment 3: only a person with a tap creates a trigger
+		"trigger:update",               // ADR-036 Amendment 3: only a person with a tap changes a trigger
 	}
 	for _, perm := range catastrophic {
 		req, found := permissionAssurance[perm]
@@ -404,7 +406,9 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"account:set-software-authenticator":  true, // Issue #6141: a tap to allow a software authenticator for an account
 		"workflow:write":                      true, // Issue #5899: a tap to save a workflow
 		"workflow:execute":                    true, // Issue #5899: a tap to start a workflow
-		"trigger:manage":                      true, // Issue #6488: a trigger runs a workflow later, so create, change, enable and manual run take the tap; delete, disable and reads are exempt
+		"trigger:manage":                      true, // Issue #6488: a trigger runs a workflow later, so enable and manual run take the tap; delete, disable and reads are exempt
+		"trigger:create":                      true, // ADR-036 Amendment 3: a tap to create a trigger
+		"trigger:update":                      true, // ADR-036 Amendment 3: a tap to change a trigger
 		// Issue #6408 (ADR-021 Amendment 13): credential creation, authenticator and
 		// certificate binding, permission widening, account changes and break-glass.
 		"account:create":              true,
@@ -543,7 +547,9 @@ func TestPermissionAssurance_WorkflowWriteExecute_FloorEnforced(t *testing.T) {
 
 // triggerManageTappedRoutes are the trigger routes that take a presence tap, and
 // triggerManageExemptRoutes the ones that do not (Issue #6488). The route-classification test
-// requires every registered /api/v1/triggers route to appear in exactly one of them.
+// requires every registered /api/v1/triggers route to appear in exactly one of them. The create
+// and update routes are gated by trigger:create and trigger:update, so they are not in
+// trigger:manage's PresenceExemptRoutes either way.
 var triggerManageTappedRoutes = []string{
 	"POST /api/v1/triggers",
 	"PUT /api/v1/triggers/{id}",
@@ -576,20 +582,24 @@ func TestPermissionAssurance_TriggerManage_FloorEnforced(t *testing.T) {
 
 	// Holding workflow:execute too keeps the workflow:execute check out of the way: this test
 	// is about the assurance gate.
-	perms := []string{"trigger:manage", "workflow:execute"}
-	machine := triggerGatePrincipal("seed-key", session.AssuranceMachine, perms...)
+	perms := []string{"trigger:manage", "trigger:create", "trigger:update", "workflow:execute"}
+	seeder := triggerGatePrincipal("seeder", session.AssuranceStrong, perms...)
+	seedReq := triggerGateRequest(http.MethodPost, "/api/v1/triggers", string(scheduleTriggerBody(t, "t1")), seeder)
+	tapTriggerRequest(t, server, seedReq, seeder)
 	seed := httptest.NewRecorder()
-	router.ServeHTTP(seed, triggerGateRequest(http.MethodPost, "/api/v1/triggers", string(scheduleTriggerBody(t, "t1")), machine))
+	router.ServeHTTP(seed, seedReq)
 	require.Equal(t, http.StatusCreated, seed.Code, seed.Body.String())
 
 	routes := []struct {
 		method, template, path, body string
 		wantOK                       int
+		permission                   string
+		machineOK                    bool
 	}{
-		{http.MethodPost, "/api/v1/triggers", "/api/v1/triggers", string(scheduleTriggerBody(t, "t2")), http.StatusCreated},
-		{http.MethodPut, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", string(scheduleTriggerBody(t, "t1")), http.StatusOK},
-		{http.MethodPost, "/api/v1/triggers/{id}/enable", "/api/v1/triggers/t1/enable", "", http.StatusOK},
-		{http.MethodPost, "/api/v1/triggers/{id}/execute", "/api/v1/triggers/t1/execute", "{}", http.StatusOK},
+		{http.MethodPost, "/api/v1/triggers", "/api/v1/triggers", string(scheduleTriggerBody(t, "t2")), http.StatusCreated, "trigger:create", false},
+		{http.MethodPut, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", string(scheduleTriggerBody(t, "t1")), http.StatusOK, "trigger:update", false},
+		{http.MethodPost, "/api/v1/triggers/{id}/enable", "/api/v1/triggers/t1/enable", "", http.StatusOK, "trigger:manage", true},
+		{http.MethodPost, "/api/v1/triggers/{id}/execute", "/api/v1/triggers/t1/execute", "{}", http.StatusOK, "trigger:manage", true},
 	}
 	for _, rt := range routes {
 		t.Run(rt.method+" "+rt.template, func(t *testing.T) {
@@ -605,27 +615,39 @@ func TestPermissionAssurance_TriggerManage_FloorEnforced(t *testing.T) {
 			assert.Contains(t, rec.Header().Get("WWW-Authenticate"), "CFGMS-StepUp")
 
 			human := triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...)
-			assertPresenceChallenge(t, serve(triggerGateRequest(rt.method, rt.path, rt.body, human)), "trigger:manage")
+			assertPresenceChallenge(t, serve(triggerGateRequest(rt.method, rt.path, rt.body, human)), rt.permission)
 
 			tapped := triggerGateRequest(rt.method, rt.path, rt.body, human)
 			tapTriggerRequest(t, server, tapped, human)
 			rec = serve(tapped)
 			assert.Equal(t, rt.wantOK, rec.Code, "a tapped Strong session reaches the handler: %s", rec.Body.String())
+
+			// An API key needs no tap on the trigger:manage routes and is refused on create and update.
+			key := triggerGatePrincipal("key", session.AssuranceMachine, perms...)
+			rec = serve(triggerGateRequest(rt.method, rt.path, rt.body, key))
+			if rt.machineOK {
+				assert.Equal(t, rt.wantOK, rec.Code, "machine principal on %s %s needs no tap: %s", rt.method, rt.template, rec.Body.String())
+			} else {
+				assert.Equal(t, http.StatusForbidden, rec.Code, "an API key may not create or change a trigger: %s", rec.Body.String())
+			}
 		})
 	}
+	assert.ElementsMatch(t, []string{"t1", "t2"}, storedTriggerIDs(t, mgr))
+}
 
-	// The machine principal needs no tap on any of them. Run last: the create above stored t2.
-	for _, rt := range routes {
-		rec := httptest.NewRecorder()
-		body := rt.body
-		path := rt.path
-		if rt.method == http.MethodPost && rt.template == "/api/v1/triggers" {
-			body = string(scheduleTriggerBody(t, "t3"))
-		}
-		router.ServeHTTP(rec, triggerGateRequest(rt.method, path, body, machine))
-		assert.Equal(t, rt.wantOK, rec.Code, "machine principal on %s %s needs no tap: %s", rt.method, rt.template, rec.Body.String())
+// TestPermissionAssurance_TriggerCreateUpdate_Registry pins the registry entries for the two
+// permissions that create and change a trigger (ADR-036 Amendment 3): a Strong floor and a tap,
+// no machine allowance, no exempt route.
+func TestPermissionAssurance_TriggerCreateUpdate_Registry(t *testing.T) {
+	for _, perm := range []string{"trigger:create", "trigger:update"} {
+		req, found := permissionAssurance[perm]
+		require.True(t, found, "%s must be in permissionAssurance", perm)
+		assert.Equal(t, session.AssuranceStrong, req.Min)
+		assert.True(t, req.RequireUserPresence)
+		assert.False(t, req.AllowMachine, "no API key creates or changes a trigger")
+		assert.Empty(t, req.PresenceExemptRoutes)
+		assert.True(t, isKnownPermission(perm), "%s must be grantable", perm)
 	}
-	assert.ElementsMatch(t, []string{"t1", "t2", "t3"}, storedTriggerIDs(t, mgr))
 }
 
 // TestPermissionAssurance_TriggerManage_ExemptRoutesNeedNoTap is a REQUIRED test (Issue #6488):
@@ -634,7 +656,7 @@ func TestPermissionAssurance_TriggerManage_FloorEnforced(t *testing.T) {
 // answered with a step-up challenge stores nothing.
 func TestPermissionAssurance_TriggerManage_ExemptRoutesNeedNoTap(t *testing.T) {
 	server, router, mgr := triggerGateFixture(t)
-	perms := []string{"trigger:manage", "workflow:execute"}
+	perms := []string{"trigger:manage", "trigger:create", "workflow:execute"}
 	human := triggerGatePrincipal("strong-user", session.AssuranceStrong, perms...)
 
 	serve := func(method, path, body string, p *Principal) *httptest.ResponseRecorder {
@@ -645,7 +667,7 @@ func TestPermissionAssurance_TriggerManage_ExemptRoutesNeedNoTap(t *testing.T) {
 
 	// A create without a tap is challenged and stores nothing.
 	rec := serve(http.MethodPost, "/api/v1/triggers", string(scheduleTriggerBody(t, "untapped")), human)
-	assertPresenceChallenge(t, rec, "trigger:manage")
+	assertPresenceChallenge(t, rec, "trigger:create")
 	assert.Empty(t, storedTriggerIDs(t, mgr), "a create answered with a step-up challenge must store nothing")
 
 	for _, id := range []string{"a", "b"} {
