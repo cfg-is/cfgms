@@ -23,6 +23,11 @@ on:
     branches:
       - main  # Run on main for release validation
       # NOTE: Removed develop - tests already run on PR before merge (no redundant post-merge testing)
+  # Daily run of the test/integration packages on the default branch (CI trim
+  # phase 1b, founder decision A, 2026-12-05): they no longer run in the merge
+  # queue. Only the `integration-tests` job and its gate act on this event.
+  schedule:
+    - cron: '30 4 * * *'
   workflow_dispatch:
 
 # Never cancel an in-flight merge_group run — only PR pushes cancel their own
@@ -279,8 +284,7 @@ jobs:
   # Group boundaries and the CFGMS_API_TEST_SHARDS internal sharding are
   # explained on test-go-group-* / test-framework-api-sharded in the Makefile.
   # The aggregator below re-creates the single `unit-tests` required-context
-  # name so branch protection and `integration-tests`'s `needs: unit-tests`
-  # need no change (AC4).
+  # name so branch protection needs no change (AC4).
   #
   # runs-on routing (#2337, #2501, epic #565): always ubuntu-latest for all
   # events. Measured 2026-07-09: GitHub-hosted queue ~6s vs self-hosted
@@ -297,8 +301,7 @@ jobs:
   #
   # Each leg needs `changes` and requires `always()` so a PR-side skip (via
   # `needs.changes.outputs.code == 'false'`) doesn't get treated as an
-  # unsatisfied dependency by the default needs-gate — same reasoning as
-  # `integration-tests`'s `needs: unit-tests` below.
+  # unsatisfied dependency by the default needs-gate.
 
   unit-tests-controller-core:
     permissions:
@@ -557,7 +560,7 @@ jobs:
       run: make test-install-sh
 
   # Aggregator: re-creates the single `unit-tests` required-context name so
-  # branch protection and integration-tests's `needs: unit-tests` are
+  # branch protection is
   # unaffected by the group split (AC4). `if: always()` is required, not
   # cosmetic — without it, a failed (or, on a docs-only PR, skipped) leg would
   # make the default needs-gate SKIP this job rather than run it, and CLAUDE.md
@@ -579,6 +582,7 @@ jobs:
   # this aggregator is the only PR-side poster of the context, docs-only PRs
   # included.
   unit-tests:
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'unit-tests' || format('unit-tests ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     needs:
@@ -656,18 +660,18 @@ jobs:
   # run satisfies the required check before the `needs:`-delayed aggregator
   # exists. See that file's header and CLAUDE.md "Stub exclusivity".
 
-  # Integration tests - QUEUE-REAL (#2595): the real `make test-production-critical`
-  # run is queue-only (merge_group) and on push to main/workflow_dispatch — NOT on
-  # pull_request. This also fixes a live bug: the prior condition never matched
-  # `merge_group`, so the required `integration-tests` context was silently
-  # skipping (and passing) on every merge-queue entry — production-critical tests
-  # were never actually validated against a real merge commit. The PR-time stub
-  # (below) posts the required context on code PRs; docs-only PRs are covered by
-  # documentation.yml's own stub instead. Before #4174 that split was drawn by
-  # this whole workflow being paths-ignored for docs; the path filter is gone
-  # now (this file also owns `unit-tests`, which no longer tolerates one), so
-  # the PR-time stub below reuses the `changes` job's code/docs-only verdict
-  # to reproduce the same split without a workflow-level path filter.
+  # Integration tests — the real run of the test/integration packages no other
+  # job runs. It runs on push to main, workflow_dispatch and the daily schedule
+  # on the default branch, and NOT on pull_request or merge_group (CI trim
+  # phase 1b, founder decision A, 2026-12-05). It ran in the merge queue from
+  # #2595 until then: 0 failures in 834 queue runs over 45 days, so the queue
+  # run was dropped; the daily run on develop keeps the packages exercised.
+  # What this gives up: a change that breaks one of these 19 tests is caught on
+  # develop the next day, not before it merges.
+  #
+  # The required `integration-tests` context comes from `integration-tests-gate`
+  # below, which `needs:` this job. Its job name here is different so that the
+  # gate is the only job in any workflow that posts the context on merge_group.
   #
   # runs-on routing (#2337 routed this to self-hosted; reverted 2026-08-01):
   # self-hosted Linux execution measured 2-3.5x faster than hosted
@@ -678,17 +682,16 @@ jobs:
   # (#2501) and the Windows native-build move (#2559): this repo no longer
   # depends on self-hosted CI runner uptime.
   integration-tests:
+    name: integration-tests (run)
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # always() is required here: unit-tests is intentionally skipped on
-    # merge_group (PR-real design above), and GitHub's default implicit
-    # `needs` gate treats "skipped" as not-satisfied — without always(), this
-    # job would itself silently skip on merge_group despite its own event
-    # condition matching, recreating the exact bug this split was meant to fix.
-    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main')
-    needs: unit-tests
+    # No `needs:`: on merge_group and a pull request to develop this job is
+    # skipped at once, so the gate below is not held behind the unit-test
+    # legs. A pull request to main (a release; main has no merge queue) runs
+    # it for real.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -764,30 +767,76 @@ jobs:
         path: resource-samples-integration-tests.txt
         retention-days: 30
 
-  # PR-time stub for the `integration-tests` required context (#2595). The real
-  # run is queue-only (job above) — it validates the test/integration packages no other job runs
-  # against the merge commit rather than paying for it twice per PR.
+  # The `integration-tests` required context, on every event (CI trim phase 1b,
+  # the CodeQL gate pattern). It is the only job named `integration-tests` in
+  # this file — the former PR-time stub is folded in here — because a job whose
+  # `if:` is false still posts a `skipped` run, and a skipped run satisfies a
+  # required check (CLAUDE.md "Stub exclusivity").
   #
-  # Gated on `needs.changes.outputs.code == 'true'` (Issue #4174) to preserve
-  # pre-#4174 behavior now that this workflow's paths-ignore is gone: on a
-  # docs-only PR this stub stays skipped, exactly as it was skipped by the
-  # workflow-level path filter before, so documentation.yml's own
-  # `integration-tests` stub remains the sole PR-side poster there. Without
-  # this gate, this job would newly fire on every docs-only PR too (harmless —
-  # it is a flat, non-`needs:`-delayed job racing another flat stub, not the
-  # needs-delayed hazard `unit-tests` had — but a needless second poster of a
-  # context that used to have exactly one).
-  integration-tests-pr-stub:
-    name: integration-tests
+  # scripts/ci-gate-rule.sh decides:
+  #   pull_request (to develop), stub: passes only when the real job above was
+  #   merge_group                skipped (it never runs on these events)
+  #   pull request to main,      passes only when the real job succeeded
+  #   main push, dispatch,
+  #   schedule
+  #
+  # It runs on every pull request, docs-only included: it is the only PR-side
+  # poster of this context (documentation.yml has no `integration-tests` stub,
+  # so a code PR that touches docs gets no early green from there).
+  # test_ci_required_context_posters in scripts/test-scripts.sh checks which
+  # workflows post this context.
+  integration-tests-gate:
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'integration-tests' || format('integration-tests ({0})', github.event_name) }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    needs: [integration-tests]
+    if: always()
+    steps:
+      # Only to read scripts/ci-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: integration-tests gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          RUN_RESULT: ${{ needs.integration-tests.result }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests "$BASE_REF"
+
+  # release-gate-tests: posted only by a pull request to main (a release). The merge queue
+  # advances develop to the commit it tested, and that commit already carries
+  # the queue's passing integration-tests, security-deployment-gate, unit-tests
+  # and Build Gate runs, so a develop -> main pull request at that SHA shows
+  # main's four required contexts green before its own jobs post. This context
+  # comes from no merge_group run: it passes only when every job it needs ran
+  # on this pull request and succeeded. Main's ruleset requires it.
+  #
+  # One context per workflow, not one overall: `needs:` cannot reach a job in
+  # another workflow (see .github/workflows/README.md "Release pull requests").
+  # `if: always()` so it posts, as a failure, when a needed job failed or was
+  # skipped. On every other event it is skipped, and a job skipped by its
+  # `if:` posts its raw name text, never the plain name. A pull request
+  # retargeted from develop to main gets no run of it (pull_request has no
+  # `edited` type here): the context stays missing and blocks until the next
+  # push to the head branch, or a close and reopen.
+  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
+  release-gate-tests:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-tests' || 'release-gate-tests (not a release pull request)' }}
     permissions: {}
     runs-on: ubuntu-latest
-    needs: changes
-    if: always() && github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    timeout-minutes: 5
+    needs: [unit-tests, integration-tests]
+    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
     steps:
-      - name: PR-time stub (real run happens in the merge queue)
+      - name: Every needed job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          echo "integration-tests: real production-critical suite runs in the merge queue (merge_group) per #2595."
-          echo "This PR-time stub posts the required context; the authoritative run validates the merge commit."
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null
 
   # Test summary and validation
   test-summary:
@@ -810,7 +859,7 @@ jobs:
         if [[ "${{ needs.integration-tests.result }}" == "success" ]]; then
           echo "✅ **Integration Tests**: Passed" >> $GITHUB_STEP_SUMMARY
         elif [[ "${{ needs.integration-tests.result }}" == "skipped" ]]; then
-          echo "⏭️ **Integration Tests**: Deferred to merge queue (#2595)" >> $GITHUB_STEP_SUMMARY
+          echo "⏭️ **Integration Tests**: Not run on this event (pull requests to main, main push, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
         else
           echo "❌ **Integration Tests**: Failed" >> $GITHUB_STEP_SUMMARY
         fi

@@ -1196,7 +1196,14 @@ codeql_merge_group_context_ok() {
             /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
             top == "on" && /^  merge_group:/ { mg = 1; next }
             top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
-            top == "jobs" && /^    name:/ { jname[job] = val($0); next }
+            top == "jobs" && /^    name:/ {
+                jname[job] = val($0)
+                # The conditional name (CI trim phase 1b) posts CodeQL only on
+                # the listed events; count it when merge_group is one of them.
+                if (jname[job] ~ /^\$\{\{ contains\(fromJSON\(\047\[[^]]*"merge_group"[^]]*\]\047\), github\.event_name\) && \047CodeQL\047 \|\| format\(\047CodeQL \(\{0\}\)\047, github\.event_name\) \}\}$/)
+                    jname[job] = "CodeQL"
+                next
+            }
             top == "jobs" && /^    if:/ { jif[job] = val($0); hasif[job] = 1; next }
             END {
                 ok = 0
@@ -1366,6 +1373,1284 @@ test_codeql_context_present_on_merge_group() {
     fi
 
     rm -rf "$tmp_dir"
+}
+
+# ---- CI trim phase 1b (founder decision A, 2026-12-05) ----------------------
+# Path-gated and stubbed required contexts: scripts/ci-gate-rule.sh decides a
+# gate job's verdict, scripts/ci-path-filter.sh decides which merge-queue (and
+# zizmor/nancy pull-request) suites run, and every required context has a
+# fixed set of posting jobs per event (CLAUDE.md "Stub exclusivity").
+
+# ci_gate_rule_ok <ci-gate-rule.sh>: runs the rule over event/result pairs
+# and returns 0 only when every exit code is the expected one.
+ci_gate_rule_ok() {
+    local rule="$1" row ev res stub filt chg out base want rc
+    # event|run_result|stub_events|filter_events|changes_result|filter_output|base_ref|exit
+    local -a table=(
+        "merge_group|skipped|merge_group|none||||0"
+        "merge_group|success|merge_group|none||||1"
+        "merge_group|failure|merge_group|none||||1"
+        "merge_group|cancelled|merge_group|none||||1"
+        "merge_group|skipped|pull_request,merge_group|none||||0"
+        "pull_request|skipped|pull_request,merge_group|none||||0"
+        "pull_request|success|pull_request,merge_group|none||||1"
+        "pull_request|failure|pull_request,merge_group|none||||1"
+        "push|success|merge_group|none||||0"
+        "push|skipped|merge_group|none||||1"
+        "schedule|success|pull_request,merge_group|none||||0"
+        "schedule|skipped|pull_request,merge_group|none||||1"
+        "schedule|failure|merge_group|none||||1"
+        "workflow_dispatch|cancelled|merge_group|none||||1"
+        "merge_group|skipped|pull_request|merge_group|success|false||0"
+        "merge_group|success|pull_request|merge_group|success|true||0"
+        "merge_group|success|pull_request|merge_group|success|false||0"
+        "merge_group|success|pull_request|merge_group|failure|||0"
+        "merge_group|skipped|pull_request|merge_group|success|true||1"
+        "merge_group|skipped|pull_request|merge_group|success|||1"
+        "merge_group|skipped|pull_request|merge_group|success|maybe||1"
+        "merge_group|skipped|pull_request|merge_group|failure|false||1"
+        "merge_group|skipped|pull_request|merge_group|skipped|false||1"
+        "merge_group|skipped|pull_request|merge_group|cancelled|||1"
+        "merge_group|failure|pull_request|merge_group|success|true||1"
+        "merge_group|cancelled|pull_request|merge_group|success|false||1"
+        "pull_request|skipped|pull_request|merge_group||||0"
+        "pull_request|success|pull_request|merge_group||||1"
+        "schedule|skipped|pull_request|merge_group|success|false||1"
+        "pull_request|skipped|merge_group|pull_request|success|false||0"
+        "pull_request|skipped|merge_group|pull_request|failure|||1"
+        "push|skipped|merge_group|pull_request|success|false||1"
+        "merge_group|skipped|merge_group|merge_group|success|false||2"
+        "|success|none|none||||2"
+        "pull_request|skipped|pull_request,merge_group|none|||develop|0"
+        "pull_request|success|pull_request,merge_group|none|||develop|1"
+        "pull_request|skipped|pull_request,merge_group|none|||main|1"
+        "pull_request|success|pull_request,merge_group|none|||main|0"
+        "pull_request|failure|pull_request,merge_group|none|||main|1"
+        "pull_request|skipped|pull_request|merge_group|||main|1"
+        "pull_request|success|pull_request|merge_group|||main|0"
+        "pull_request|skipped|merge_group|pull_request|success|false|main|1"
+        "pull_request|success|merge_group|pull_request|success|false|main|0"
+        "pull_request|cancelled|merge_group|pull_request|success|true|main|1"
+        "push|success|merge_group|none|||main|0"
+        "merge_group|skipped|merge_group|none|||main|0"
+    )
+    for row in "${table[@]}"; do
+        IFS='|' read -r ev res stub filt chg out base want <<< "$row"
+        rc=0
+        bash "$rule" "$ev" "$res" "$stub" "$filt" "$chg" "$out" label "$base" >/dev/null 2>&1 || rc=$?
+        if [[ "$rc" != "$want" ]]; then
+            echo "ci-gate-rule: event='${ev}' result='${res}' stub='${stub}' filter='${filt}' changes='${chg}' output='${out}' base='${base}': want exit ${want}, got ${rc}" >&2
+            return 1
+        fi
+    done
+    rc=0
+    bash "$rule" merge_group skipped merge_group none "" "" label >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -ne 2 ]]; then
+        echo "ci-gate-rule: seven arguments (no base_ref) must be a usage error (exit 2), got ${rc}" >&2
+        return 1
+    fi
+    return 0
+}
+
+test_ci_gate_rule() {
+    log_test "Testing ci-gate-rule.sh: a stub event passes only on a skipped real job, a filter event follows macos-gate-rule.sh, any other event needs success..."
+
+    local rule=scripts/ci-gate-rule.sh
+    if [[ ! -f "$rule" || ! -f scripts/macos-gate-rule.sh ]]; then
+        log_fail "$rule or scripts/macos-gate-rule.sh is missing"
+        return
+    fi
+    local err
+    if ! err=$(ci_gate_rule_ok "$rule" 2>&1 >/dev/null); then
+        log_fail "ci-gate-rule.sh: $err"
+        return
+    fi
+
+    # Each mutation must be rejected, or the table above proves nothing. The
+    # copy sits beside a copy of macos-gate-rule.sh, which it calls by path.
+    local tmp_dir label m
+    tmp_dir="$(mktemp -d)"
+    mkmut() {
+        mkdir -p "$tmp_dir/$1"
+        cp scripts/macos-gate-rule.sh "$tmp_dir/$1/"
+        sed "$2" "$rule" > "$tmp_dir/$1/ci-gate-rule.sh"
+    }
+    mkmut m1 's/    if \[ "\$run_result" = "skipped" \]; then/    if true; then/'
+    mkmut m2 's/^if \[ "\$run_result" = "success" \]; then/if [ "$run_result" != "failure" ]; then/'
+    mkmut m3 's/    if bash "\$rule" "\$changes_result"/    if true || bash "$rule" "$changes_result"/'
+    mkmut m4 's/^in_list "\$event" "\$stub_events" && is_stub=true$/:/'
+    mkmut m5 's/^in_list "\$event" "\$filter_events" && is_filter=true$/:/'
+    mkmut m6 's/^if \[ "\$event" = "pull_request" \] \&\& \[ "\$base_ref" = "main" \]; then$/if false; then/'
+    for label in "m1:stub event passes any result" "m2:other events pass a skipped real job" \
+                 "m3:filter event ignores the macos-gate-rule verdict" "m4:stub events not recognised" \
+                 "m5:filter events not recognised" "m6:a pull request to main is stubbed like one to develop"; do
+        m="${label%%:*}"
+        if cmp -s "$rule" "$tmp_dir/$m/ci-gate-rule.sh"; then
+            log_fail "ci-gate-rule mutation (${label#*:}) changed nothing in $rule (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_gate_rule_ok "$tmp_dir/$m/ci-gate-rule.sh" 2>/dev/null; then
+            log_fail "ci-gate-rule check accepted a mutation: ${label#*:}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "ci-gate-rule.sh: every event/result pair gives the expected exit code, a pull request to main needs the real job's success; six mutations are rejected"
+}
+
+# wf_job_block <workflow> <job id>: the job's lines (2-space job keys).
+wf_job_block() {
+    awk -v id="  $2:" '
+        $0 == id { on = 1; next }
+        on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }
+        on && /^[A-Za-z]/ { exit }
+        on { print }' "$1"
+}
+
+# job_if_expr: the job-level `if:` of a job block on stdin, with its
+# continuation lines (`if: >-`), without comments.
+job_if_expr() {
+    awk '/^    if:/ { on = 1; print; next }
+         on && /^      / { print; next }
+         on { exit }'
+}
+
+# ci_eval_job_name <raw name> <event>: the check-run name a job posts on
+# <event>. A required-context job outside the PR/queue events is named
+#   ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'X' || format('X ({0})', github.event_name) }}
+# so a scheduled, manual or push run on the develop head posts `X (schedule)`,
+# never a skipped `X` that a develop -> main pull request (same head SHA) would
+# count. Any other `${{` in a name, or a malformed form, is an error (exit 1).
+#
+# documentation.yml's docs-only stubs use a second form,
+#   ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'X' || 'X (not a docs-only pull request)' }}
+# which posts X only on a docs-only pull request. CI_PR_SCENARIO picks the
+# pull request being modelled: `docs` (docs-only), `code` (code beside docs)
+# or empty (either: the job may post X).
+#
+# The release gates use a third form,
+#   ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}
+# which posts X only on a pull request to main (CI_PR_BASE).
+CI_PR_SCENARIO=""
+ci_eval_job_name() {
+    ci_eval_job_name_v "$@" || return 1
+    printf '%s\n' "$CI_EVAL_NAME"
+}
+
+# ci_eval_job_name_v: ci_eval_job_name into CI_EVAL_NAME, without a
+# subshell (the posters test evaluates thousands of names).
+CI_EVAL_NAME=""
+ci_eval_job_name_v() {
+    local raw="$1" ev="$2" list ctx alt
+    CI_EVAL_NAME=""
+    local head='${{ contains(fromJSON('"'"'['
+    local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
+    local rhead="\${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '"
+    if [[ "$raw" == "$rhead"* ]]; then
+        ctx=${raw#"$rhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${rhead}${ctx}' || '${ctx} (not a release pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == main ]]; then
+            CI_EVAL_NAME="$ctx"
+        else
+            CI_EVAL_NAME="$ctx (not a release pull request)"
+        fi
+        return 0
+    fi
+    if [[ "$raw" == "$dhead"* ]]; then
+        ctx=${raw#"$dhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${dhead}${ctx}' || '${ctx} (not a docs-only pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" != code ]]; then
+            CI_EVAL_NAME="$ctx"
+        else
+            CI_EVAL_NAME="$ctx (not a docs-only pull request)"
+        fi
+        return 0
+    fi
+    if [[ "$raw" == "$head"* ]]; then
+        list=${raw#"$head"}; list=${list%%"]')"*}
+        ctx=${raw#*"&& '"}; ctx=${ctx%%"' ||"*}
+        alt=${raw#*"|| format('"}; alt=${alt%%" ({0})', github.event_name) }}"}
+        if [[ "$alt" != "$ctx" || "$raw" != *" ({0})', github.event_name) }}" || "$raw" != *"]'), github.event_name) && '"* ]]; then
+            return 1
+        fi
+        if [[ ",$list," == *",\"$ev\","* ]]; then CI_EVAL_NAME="$ctx"; else CI_EVAL_NAME="$ctx ($ev)"; fi
+        return 0
+    fi
+    [[ "$raw" == *'${{'* ]] && return 1
+    CI_EVAL_NAME="$raw"
+}
+
+# ci_job_runs <if> <event>: whether a job with that `if:` runs on <event>.
+# Returns 0 when it runs, 1 when it is skipped and 2 when the expression
+# uses a form this evaluator does not know. The pull-request scenario comes
+# from CI_PR_SCENARIO: `docs` (every path filter output is false and the
+# docs-only classifier prints nondocs=false), `code` (nondocs=true; other
+# filter outputs may be either) or empty (any pull request). A filter output
+# that may be either counts as true: the job may run. A pull request is
+# assumed ready for review (not a draft), as every merged one is. An empty
+# `if:` runs. CI_PR_FILTERS=false models every path filter output as false
+# (a job that must run whatever the filter says). CI_PR_BASE is the pull
+# request's target branch (develop unless set).
+ci_job_runs() {
+    local e="$1" ev="$2" list atom val
+    e=${e#'${{'}; e=${e%'}}'}
+    while [[ "$e" =~ contains\(fromJSON\(\'\[([^]]*)\]\'\),\ github\.event_name\) ]]; do
+        list=${BASH_REMATCH[1]}
+        if [[ ",$list," == *",\"$ev\","* ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ github\.event_name\ (==|!=)\ \'([a-z_]+)\' ]]; do
+        if [[ "$ev" == "${BASH_REMATCH[2]}" ]]; then val=1; else val=0; fi
+        [[ "${BASH_REMATCH[1]}" == '!=' ]] && val=$(( 1 - val ))
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ needs\.([a-z0-9_-]+)\.outputs\.([a-z0-9_]+)\ (==|!=)\ \'(true|false)\' ]]; do
+        atom=${BASH_REMATCH[0]}
+        if [[ "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" == docs-only.nondocs && "$CI_PR_SCENARIO" == code ]]; then
+            [[ "${BASH_REMATCH[4]}" == true ]] && val=1 || val=0
+        elif [[ "$CI_PR_SCENARIO" == docs || "${CI_PR_FILTERS:-}" == false ]]; then
+            [[ "${BASH_REMATCH[4]}" == false ]] && val=1 || val=0
+        else
+            val=2
+        fi
+        if [[ "$val" == 2 ]]; then
+            val=1
+        elif [[ "${BASH_REMATCH[3]}" == '!=' ]]; then
+            val=$(( 1 - val ))
+        fi
+        e=${e/"$atom"/$val}
+    done
+    # CI_PR_BASE is the modelled pull request's target branch (develop unless
+    # set); github.base_ref is empty on every other event.
+    while [[ "$e" =~ github\.base_ref\ (==|!=)\ \'([a-z_/-]+)\' ]]; do
+        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == "${BASH_REMATCH[2]}" ]]; then val=1; else val=0; fi
+        [[ "${BASH_REMATCH[1]}" == '!=' ]] && val=$(( 1 - val ))
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    # The default branch is develop: github.ref is refs/heads/main only on a
+    # push to main or a dispatch run on main.
+    while [[ "$e" =~ github\.ref\ ==\ \'refs/heads/main\' ]]; do
+        if [[ "$ev" == push || "$ev" == workflow_dispatch ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ startsWith\(github\.ref,\ \'refs/tags/[A-Za-z0-9._-]*\'\) ]]; do
+        if [[ "$ev" == push ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    e=${e//'always()'/1}
+    e=${e//'!cancelled()'/1}
+    e=${e//'!github.event.pull_request.draft'/1}
+    [[ -z "${e//[[:space:]]/}" ]] && return 0
+    [[ "$e" =~ ^[01\(\)\&\|\!\ ]+$ ]] || return 2
+    if (( e )); then return 0; fi
+    return 1
+}
+
+# job_raw_name: the `name:` value of a job block on stdin (the job id if none).
+job_raw_name() {
+    awk 'NR == 1 && !/^    / { next } /^    name:/ { v = $0; sub(/^    name:[[:space:]]*/, "", v); print v; exit }'
+}
+
+# ci_gate_wiring_ok <dir>: every path-gated or stubbed required context in the
+# workflows under <dir> is posted by its gate job, wired to its real job with
+# the agreed stub and filter events. Prints the first problem on stderr.
+#
+# Rows: workflow|gate job|context|real job|stub events|filter events|filter output
+# The clause that runs a real job on a pull request to main (a release; main
+# has no merge queue).
+CI_PR_TO_MAIN="(github.event_name == 'pull_request' && github.base_ref == 'main')"
+CI_GATE_ROWS=(
+    "test-suite.yml|integration-tests-gate|integration-tests|integration-tests|pull_request,merge_group|none|"
+    "steward-compat-e2e.yml|steward-compat-e2e-gate|steward-compat-e2e|steward-compat-e2e|merge_group|none|"
+    "zizmor.yml|zizmor-gate|zizmor|zizmor|merge_group|pull_request|zizmor"
+    "security-scan.yml|trivy-scan-gate|trivy-scan|trivy-scan|pull_request|merge_group|deps"
+    "production-gates.yml|security-deployment-gate-result|security-deployment-gate|security-deployment-gate|pull_request|merge_group|deps"
+    "production-gates.yml|integration-tests-controller-gate|Controller Integration Tests (Linux)|integration-tests-controller|pull_request|merge_group|controller_integration"
+)
+ci_gate_wiring_ok() {
+    local dir="$1" row wf gate ctx real stub filt key block rblock runline ev
+    for row in "${CI_GATE_ROWS[@]}"; do
+        IFS='|' read -r wf gate ctx real stub filt key <<< "$row"
+        block=$(wf_job_block "$dir/$wf" "$gate")
+        rblock=$(wf_job_block "$dir/$wf" "$real")
+        if [[ -z "$block" || -z "$rblock" ]]; then
+            echo "$wf: job $gate or $real not found" >&2; return 1
+        fi
+        local graw rraw nm
+        graw=$(job_raw_name <<< "$block")
+        rraw=$(job_raw_name <<< "$rblock")
+        for ev in ${stub//,/ } ${filt//,/ }; do
+            [[ "$ev" == none ]] && continue
+            nm=$(ci_eval_job_name "$graw" "$ev") || { echo "$wf: $gate has an unparsed name: $graw" >&2; return 1; }
+            if [[ "$nm" != "$ctx" ]]; then
+                echo "$wf: $gate is not named '$ctx' on $ev (got '$nm')" >&2; return 1
+            fi
+        done
+        for ev in pull_request merge_group schedule workflow_dispatch push; do
+            nm=$(ci_eval_job_name "$rraw" "$ev") || { echo "$wf: $real has an unparsed name: $rraw" >&2; return 1; }
+            if [[ "$nm" == "$ctx" ]]; then
+                echo "$wf: the real job $real carries the context name '$ctx' on $ev" >&2; return 1
+            fi
+        done
+        if ! grep -qE "^    if: always\(\)( |\$)" <<< "$block"; then
+            echo "$wf: $gate has no 'if: always()...' (a skipped real job would skip the gate)" >&2; return 1
+        fi
+        if ! grep -E '^    needs:' <<< "$block" | grep -qE "[[ ,]${real}[],]"; then
+            echo "$wf: $gate does not need $real, so it could report before the real job" >&2; return 1
+        fi
+        if ! grep -qF "RUN_RESULT: \${{ needs.${real}.result }}" <<< "$block"; then
+            echo "$wf: $gate does not read needs.${real}.result" >&2; return 1
+        fi
+        runline=$(grep -E '^        run: bash scripts/ci-gate-rule\.sh ' <<< "$block") || runline=""
+        # A pull request to main is a must-succeed event: the gate passes
+        # github.base_ref, and the real job runs on it.
+        if [[ "$runline" != *' "$BASE_REF"' ]] || ! grep -qxF '          BASE_REF: ${{ github.base_ref }}' <<< "$block"; then
+            echo "$wf: $gate does not pass github.base_ref to ci-gate-rule.sh" >&2; return 1
+        fi
+        if [[ ",$stub,$filt," == *",pull_request,"* ]] && ! job_if_expr <<< "$rblock" | grep -qF "$CI_PR_TO_MAIN"; then
+            echo "$wf: $real does not run on a pull request to main ($CI_PR_TO_MAIN)" >&2; return 1
+        fi
+        if [[ "$filt" == none ]]; then
+            if [[ "$runline" != "        run: bash scripts/ci-gate-rule.sh \"\$EVENT_NAME\" \"\$RUN_RESULT\" $stub none \"\" \"\" "* ]]; then
+                echo "$wf: $gate does not call ci-gate-rule.sh with stub events '$stub' and no filter events" >&2; return 1
+            fi
+        else
+            if [[ "$runline" != "        run: bash scripts/ci-gate-rule.sh \"\$EVENT_NAME\" \"\$RUN_RESULT\" $stub $filt \"\$CHANGES_RESULT\" \"\$FILTER_OUTPUT\" "* ]]; then
+                echo "$wf: $gate does not call ci-gate-rule.sh with stub events '$stub' and filter events '$filt'" >&2; return 1
+            fi
+            if ! grep -qF "FILTER_OUTPUT: \${{ needs.changes.outputs.${key} }}" <<< "$block" \
+                || ! grep -E '^    needs:' <<< "$block" | grep -qE '[[ ,]changes[],]'; then
+                echo "$wf: $gate does not need changes or read needs.changes.outputs.${key}" >&2; return 1
+            fi
+            # Fail closed: the real job runs unless the filter said exactly false,
+            # and a failed `changes` job does not skip it.
+            if ! job_if_expr <<< "$rblock" | grep -qF "needs.changes.outputs.${key} != 'false'" \
+                || ! job_if_expr <<< "$rblock" | grep -qF '!cancelled() && ('; then
+                echo "$wf: $real does not run on '!cancelled() && ... needs.changes.outputs.${key} != 'false''" >&2; return 1
+            fi
+        fi
+        # The real job never runs on a stub event: its if: must not name one
+        # (other than to exclude it with !=).
+        for ev in ${stub//,/ }; do
+            if job_if_expr <<< "$rblock" | sed "s/$(sed 's/[][\.*^$/]/\\&/g' <<< "$CI_PR_TO_MAIN")//" | grep -E "event_name == '${ev}'" >/dev/null; then
+                echo "$wf: $real's if: can be true on its stub event $ev" >&2; return 1
+            fi
+            if [[ "$ev" == merge_group ]] && ! job_if_expr <<< "$rblock" | grep -qE "^    if:.*event_name != 'merge_group'|^    if: (github|>-)"; then
+                echo "$wf: $real has no job-level if: (it would run on $ev)" >&2; return 1
+            fi
+        done
+    done
+    # Build Gate (cross-platform-build.yml): the Postgres leg is filtered on
+    # merge_group by the same rule.
+    block=$(wf_job_block "$dir/cross-platform-build.yml" build-gate)
+    if ! grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres ""' <<< "$block" \
+        || ! grep -qF 'POSTGRES_CHANGES: ${{ needs.changes.outputs.postgres }}' <<< "$block" \
+        || ! grep -qE '^    needs: \[changes, native-builds, postgres-integration\]$' <<< "$block"; then
+        echo "cross-platform-build.yml: build-gate does not apply ci-gate-rule.sh (filter event merge_group) to the Postgres leg" >&2; return 1
+    fi
+    if ! grep -qF '[[ "$NATIVE_RESULT" != "success" ]]' <<< "$block"; then
+        echo "cross-platform-build.yml: build-gate does not require a successful native build" >&2; return 1
+    fi
+    rblock=$(wf_job_block "$dir/cross-platform-build.yml" postgres-integration)
+    if ! job_if_expr <<< "$rblock" | grep -qF "needs.changes.outputs.postgres != 'false'" \
+        || ! job_if_expr <<< "$rblock" | grep -qF '!cancelled() && ('; then
+        echo "cross-platform-build.yml: postgres-integration does not run on '!cancelled() && ... postgres != 'false''" >&2; return 1
+    fi
+    return 0
+}
+
+test_ci_gate_jobs_wiring() {
+    log_test "Testing each stubbed or path-gated required context is posted by a gate that needs its real job, with the agreed stub and filter events..."
+
+    local dir=.github/workflows err
+    err=$(ci_gate_wiring_ok "$dir" 2>&1 >/dev/null) || {
+        log_fail "gate wiring: $err"
+        return
+    }
+
+    local tmp_dir label m src expr
+    tmp_dir="$(mktemp -d)"
+    # mutation|workflow|sed expression
+    local -a muts=(
+        "stub list widened (zizmor gate stubs pull_request too)|zizmor.yml|s/\"\$RUN_RESULT\" merge_group pull_request/\"\$RUN_RESULT\" merge_group,pull_request none/"
+        "gate no longer needs the real job|security-scan.yml|s/^    needs: \[changes, trivy-scan, secret-scan\]\$/    needs: [changes, secret-scan]/"
+        "gate if: always() dropped|production-gates.yml|/^  integration-tests-controller-gate:\$/,/^    if: always()\$/{/^    if: always()\$/d}"
+        "real job fails open on a failed changes job|cross-platform-build.yml|s/      !cancelled() \&\& (/      (/"
+        "real compat job runs in the merge queue|steward-compat-e2e.yml|/^    name: steward-compat-e2e (run)\$/{n;s/^    if: .*/    if: always()/}"
+        "real integration-tests job runs in the merge queue|test-suite.yml|s/^    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'/    if: github.event_name == 'merge_group' || github.event_name == 'schedule'/"
+        "filter output key swapped|production-gates.yml|s/FILTER_OUTPUT: \${{ needs.changes.outputs.controller_integration }}/FILTER_OUTPUT: \${{ needs.changes.outputs.deps }}/"
+        "gate no longer passes github.base_ref (a pull request to main is stubbed)|security-scan.yml|s/ trivy-scan \"\$BASE_REF\"\$/ trivy-scan \"\"/"
+        "real Controller Integration job no longer runs on a pull request to main|production-gates.yml|/^  integration-tests-controller:\$/,/^    steps:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label src expr <<< "$m"
+        rm -rf "$tmp_dir/wf"; mkdir -p "$tmp_dir/wf"
+        cp "$dir"/*.yml "$tmp_dir/wf/"
+        sed "$expr" "$dir/$src" > "$tmp_dir/wf/$src"
+        if cmp -s "$dir/$src" "$tmp_dir/wf/$src"; then
+            log_fail "gate wiring mutation (${label}) changed nothing in $src (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_gate_wiring_ok "$tmp_dir/wf" 2>/dev/null; then
+            log_fail "gate wiring check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "six gates and the queue Build Gate's Postgres leg are wired to their real jobs with the agreed events; ${#muts[@]} mutations are rejected"
+}
+
+# ci_context_posters <event> <workflow>...: "<check name>|<workflow>|<job id>"
+# for every job in a workflow whose `on:` lists <event> (paths filters are
+# ignored: a filtered workflow may still post), with the job name evaluated
+# for <event> (ci_eval_job_name; an unparsed name prints UNPARSED). A job
+# whose `if:` is false still posts a `skipped` run, so every job counts.
+#
+# With CI_PR_SCENARIO=docs and <event> pull_request, a workflow whose
+# pull_request trigger has `paths:` without docs/** or `paths-ignore:` with
+# docs/** does not run (a docs-only PR); with `code` every pull_request
+# workflow runs (a PR changing code and docs matches every filter here).
+ci_context_posters() {
+    local ev="$1" raw wf job cond nm mode hasdocs skip=0
+    shift
+        # One awk reads every workflow: a TRIGGER line per workflow the event
+        # triggers, then its jobs.
+        while IFS=$'\t' read -r raw wf job cond; do
+            if [[ "$raw" == TRIGGER ]]; then
+                mode="$wf"; hasdocs="$job"; skip=0
+                if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" == docs ]]; then
+                    if [[ "$mode" == paths && "$hasdocs" != 1 ]] || [[ "$mode" == ignore && "$hasdocs" == 1 ]]; then
+                        skip=1
+                    fi
+                fi
+                continue
+            fi
+            [[ "$skip" == 1 ]] && continue
+            if ci_eval_job_name_v "$raw" "$ev"; then nm="$CI_EVAL_NAME"; else nm="UNPARSED ${raw}"; fi
+            ci_job_runs "$cond" "$ev"
+            case $? in
+                0) printf '%s|%s|%s\n' "$nm" "$wf" "$job" ;;
+                # A job skipped by its `if:` posts its raw name text, not
+                # the evaluated name (measured on PR #6774). A plain name is
+                # still the context, so the line is marked: no table lists
+                # a skipped poster.
+                1) printf '%s|%s|%s|skipped\n' "$raw" "$wf" "$job" ;;
+                *) printf 'UNPARSED-IF %s|%s|%s|if: %s\n' "$nm" "$wf" "$job" "$cond" ;;
+            esac
+        done < <(
+        awk -v ev="$ev" '
+            function flush(   i) {
+                if (hit) {
+                    print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
+                    for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] "\t" jif[order[i]]
+                }
+                hit = 0; inev = 0; mode = ""; hasdocs = 0; n = 0; top = ""; inif = 0
+                split("", order); split("", jname); split("", jif)
+            }
+            FNR == 1 { if (NR > 1) flush(); wf = FILENAME; sub(/.*\//, "", wf) }
+            function val(line,    v) {
+                v = line
+                sub(/^[^:]*:[[:space:]]*/, "", v)
+                sub(/[[:space:]]+#.*$/, "", v)
+                sub(/[[:space:]]+$/, "", v)
+                gsub(/^["\047]|["\047]$/, "", v)
+                return v
+            }
+            /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
+            top == "on" && $0 ~ ("^  " ev ":") { hit = 1; inev = 1; next }
+            top == "on" && /^  [A-Za-z_]+:/ { inev = 0; next }
+            top == "on" && inev && /^    paths:/ { mode = "paths"; next }
+            top == "on" && inev && /^    paths-ignore:/ { mode = "ignore"; next }
+            top == "on" && inev && /^    [A-Za-z_-]+:/ { inlist = 0 }
+            top == "on" && inev && mode != "" && /^      - [\047"]?docs\/\*\*[\047"]?/ { hasdocs = 1; next }
+            top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); order[++n] = job; jname[job] = job; jif[job] = ""; inif = 0; next }
+            top == "jobs" && /^    name:/ { jname[job] = val($0); inif = 0; next }
+            top == "jobs" && /^    if:/ {
+                v = $0; sub(/^    if:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+                if (v ~ /^[>|]-?$/) { inif = 1; jif[job] = "" } else { inif = 0; jif[job] = v }
+                next
+            }
+            top == "jobs" && inif && /^      / { v = $0; sub(/^[[:space:]]+/, "", v); jif[job] = jif[job] (jif[job] == "" ? "" : " ") v; next }
+            top == "jobs" && /^    [^ ]/ { inif = 0 }
+            END { flush() }
+        ' "$@")
+}
+
+# The posting jobs per required context and event. Each line is
+# context|workflow|job; a context's lines are every job that may post it.
+#
+# merge_group: exactly one poster per context. A job skipped by its `if:`
+# posts its raw name text, so test-suite.yml's PR aggregator (skipped in the
+# queue) does not post `unit-tests` beside unit-tests-queue-stub.yml's stub.
+CI_POSTERS_MERGE_GROUP='Build Gate|cross-platform-build.yml|build-gate
+CLA signature check|cla-check.yml|cla-check
+CodeQL|codeql-analysis.yml|codeql-summary
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+fleet-e2e-tests|fleet-e2e.yml|fleet-e2e-tests
+frontend-checks|frontend-ci.yml|frontend-checks
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+steward-compat-e2e|steward-compat-e2e.yml|steward-compat-e2e-gate
+trivy-scan|security-scan.yml|trivy-scan-gate
+unit-tests|unit-tests-queue-stub.yml|unit-tests-mq-stub
+zizmor|zizmor.yml|zizmor-gate'
+# pull_request (and pull_request_target): every job that may post, across
+# all pull requests. The second poster of a context is documentation.yml's
+# docs-only stub (it posts only on a docs-only PR, checked by the tables
+# below) or codeql-stub.yml (non-Go PRs).
+CI_POSTERS_PULL_REQUEST='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+Build Gate|documentation.yml|build-gate
+CLA signature check|cla-check.yml|cla-check
+CodeQL|codeql-analysis.yml|codeql-summary
+CodeQL|codeql-stub.yml|CodeQL
+Controller Integration Tests (Linux)|documentation.yml|integration-tests-controller
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+fleet-e2e-tests|fleet-e2e-pr-stub.yml|fleet-e2e-pr-stub
+frontend-checks|frontend-ci.yml|frontend-checks
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|documentation.yml|security-deployment-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+steward-compat-e2e|fleet-e2e-pr-stub.yml|steward-compat-e2e-pr-stub
+trivy-scan|documentation.yml|trivy-scan
+trivy-scan|security-scan.yml|trivy-scan-gate
+unit-tests|test-suite.yml|unit-tests
+zizmor|zizmor.yml|zizmor-gate'
+
+# The five contexts documentation.yml used to stub: exactly one poster on a
+# docs-only PR and exactly one, the real workflow's, on a PR that changes
+# code beside docs (PR #6712: the docs stub's `Build Gate` passed 10.5
+# minutes before the real one).
+CI_POSTERS_DOCS_ONLY_PR='Build Gate|documentation.yml|build-gate
+Controller Integration Tests (Linux)|documentation.yml|integration-tests-controller
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|documentation.yml|security-deployment-gate
+trivy-scan|documentation.yml|trivy-scan'
+CI_POSTERS_CODE_AND_DOCS_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+trivy-scan|security-scan.yml|trivy-scan-gate'
+
+# A pull request to main (a release): main requires these four contexts and
+# has no merge queue, so each must come from a job that runs the check, and
+# the real job behind every gate whose pull-request side is a stub or a
+# path filter must run.
+CI_POSTERS_MAIN_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+unit-tests|test-suite.yml|unit-tests'
+CI_MAIN_PR_REAL_JOBS='production-gates.yml|integration-tests-controller
+production-gates.yml|security-deployment-gate
+security-scan.yml|secret-scan
+security-scan.yml|trivy-scan
+test-suite.yml|integration-tests
+zizmor.yml|zizmor'
+
+# The release gates (main's ruleset requires each). The merge queue's runs on
+# the develop head make main's four contexts green on a develop -> main pull
+# request before its own jobs post, so each of these is posted only by a pull
+# request to main, from one job that needs the real jobs listed and passes
+# only when every one succeeded. No other event or pull request posts the
+# plain name. One per workflow: `needs:` cannot cross workflows.
+# context|workflow|job|needs (in order)
+CI_RELEASE_GATES='release-gate-production|production-gates.yml|release-gate-production|security-deployment-gate,integration-tests-controller
+release-gate-security|security-scan.yml|release-gate-security|trivy-scan,secret-scan
+release-gate-tests|test-suite.yml|release-gate-tests|unit-tests,integration-tests
+release-gate-zizmor|zizmor.yml|release-gate-zizmor|zizmor'
+
+# release_gate_jobs_ok <dir>: each release gate needs exactly its listed jobs,
+# runs whatever they returned (`if: always() && ...`) and its step passes only
+# when every needed job succeeded (its jq program, run here on sample needs).
+release_gate_jobs_ok() {
+    local dir="$1" ctx wf job needs block prog rc sample want
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "release gates: jq is not on PATH (their check is run with it)" >&2; return 1
+    fi
+    while IFS='|' read -r ctx wf job needs; do
+        block=$(wf_job_block "$dir/$wf" "$job")
+        [[ -n "$block" ]] || { echo "$wf: release gate $job not found" >&2; return 1; }
+        grep -qxF "    needs: [${needs//,/, }]" <<< "$block" \
+            || { echo "$wf: $job does not need exactly [${needs//,/, }]" >&2; return 1; }
+        grep -qxF "    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'" <<< "$block" \
+            || { echo "$wf: $job does not run with always() on a pull request to main only" >&2; return 1; }
+        grep -qxF '          NEEDS_JSON: ${{ toJSON(needs) }}' <<< "$block" \
+            || { echo "$wf: $job does not read every need's result" >&2; return 1; }
+        prog=$(sed -n 's/^          jq -e '"'"'\(.*\)'"'"' <<< "$NEEDS_JSON" > \/dev\/null$/\1/p' <<< "$block")
+        [[ -n "$prog" && $(grep -c '^          jq -e ' <<< "$block") -eq 1 ]] \
+            || { echo "$wf: $job has no single jq -e check of the needs" >&2; return 1; }
+        for sample in 'pass|{"a":{"result":"success"},"b":{"result":"success"}}' \
+                      'fail|{"a":{"result":"success"},"b":{"result":"skipped"}}' \
+                      'fail|{"a":{"result":"failure"}}' 'fail|{"a":{"result":"cancelled"}}' 'fail|{}'; do
+            want=${sample%%|*}
+            rc=0; jq -e "$prog" <<< "${sample#*|}" > /dev/null 2>&1 || rc=$?
+            if [[ "$want" == pass && "$rc" -ne 0 ]] || [[ "$want" == fail && "$rc" -eq 0 ]]; then
+                echo "$wf: $job's check gives exit $rc on needs ${sample#*|} (want $want)" >&2; return 1
+            fi
+        done
+    done <<< "$CI_RELEASE_GATES"
+}
+
+# docs_only_job_ok <documentation.yml>: the docs-only classifier fails closed
+# (nondocs=true unless the base branch's filter printed exactly false).
+docs_only_job_ok() {
+    local block
+    block=$(wf_job_block "$1" docs-only)
+    [[ -n "$block" ]] || { echo "docs-only job not found" >&2; return 1; }
+    grep -qxF '          ref: ${{ github.event.pull_request.base.sha }}' <<< "$block" \
+        || { echo "docs-only does not check out the base branch's filter" >&2; return 1; }
+    grep -qxF '          result="nondocs=true"' <<< "$block" \
+        || { echo "docs-only does not start from nondocs=true" >&2; return 1; }
+    [[ $(grep -c 'result="nondocs=false"' <<< "$block") -eq 1 ]] \
+        && grep -qF 'if [ "$status" -eq 0 ] && [ "$out" = "nondocs=false" ]; then' <<< "$block" \
+        || { echo "docs-only sets nondocs=false other than on the filter's exact false" >&2; return 1; }
+    grep -qF '[ "$listed" -eq "$CHANGED_FILES" ]' <<< "$block" \
+        || { echo "docs-only does not check the files API listed every file" >&2; return 1; }
+    grep -qF -- "--jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'" <<< "$block" \
+        && grep -qF "tr '\\t' '\\n' < \"\$RUNNER_TEMP/pr-files.tsv\" > \"\$RUNNER_TEMP/pr-files.txt\"" <<< "$block" \
+        || { echo "docs-only does not classify a renamed file's old name" >&2; return 1; }
+    grep -qxF '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}' <<< "$block" \
+        && grep -qF 'if [ "$head_before" != "$HEAD_SHA" ] || [ "$head_after" != "$HEAD_SHA" ]; then' <<< "$block" \
+        || { echo "docs-only does not fail closed when the pull request head moved" >&2; return 1; }
+    # The head is read before the files are listed and again after.
+    local order
+    order=$(awk -v h="head_before=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" \
+                -v a="head_after=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" '
+        index($0, h) { print "before" } index($0, "gh api --paginate \"repos/${REPO}/pulls/${PR_NUMBER}/files\"") { print "files" }
+        index($0, a) { print "after" }' <<< "$block" | tr '\n' ' ')
+    [[ "$order" == "before files after " ]] \
+        || { echo "docs-only does not read the pull request head before and after listing its files (got: ${order})" >&2; return 1; }
+    # The jq program itself, run over a files-API page holding a rename from
+    # code into docs/: the old name reaches the filter, which says nondocs.
+    local jqprog tmp out
+    jqprog=$(sed -n "s/.*--jq '\(\.\[\] | \[.filename[^']*\)' > .*/\1/p" <<< "$block")
+    [[ -n "$jqprog" ]] || { echo "docs-only: cannot read the files-API jq program" >&2; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "docs-only: jq is not on PATH (the files-API program is checked with it)" >&2; return 1
+    fi
+    tmp=$(mktemp -d)
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"cmd/cfg/main.go"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/renamed.txt"
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"docs/old.md"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/docs.txt"
+    out="$(bash scripts/ci-path-filter.sh --files "$tmp/renamed.txt" nondocs 2>/dev/null) $(bash scripts/ci-path-filter.sh --files "$tmp/docs.txt" nondocs 2>/dev/null)"
+    rm -rf "$tmp"
+    [[ "$out" == "nondocs=true nondocs=false" ]] \
+        || { echo "docs-only: a rename from code into docs/ and a docs-only rename gave '${out}', want 'nondocs=true nondocs=false'" >&2; return 1; }
+}
+
+# ci_posters_ok <dir>: the posters of every required context match the
+# tables above, and no workflow defines two jobs with the same required
+# context name (a same-file sibling posts `skipped` while a needs:-delayed
+# gate is still waiting).
+# ci_posters_for <dir> <event> [scenario] [base]: ci_context_posters of every
+# workflow in <dir> into CI_POSTERS_CACHE[<event>/<scenario>], computed once
+# per ci_posters_ok call (it is the slow part).
+declare -A CI_POSTERS_CACHE=()
+ci_posters_for() {
+    local key="$2/${3:-}/${4:-develop}"
+    if [[ -z "${CI_POSTERS_CACHE[$key]+set}" ]]; then
+        # A pull request to main is modelled with every path filter output
+        # false: its real jobs must run whatever the filter says.
+        CI_POSTERS_CACHE[$key]=$(CI_PR_SCENARIO="${3:-}" CI_PR_BASE="${4:-develop}" \
+            CI_PR_FILTERS="$([[ "${4:-develop}" == main ]] && echo false)" ci_context_posters "$2" "$1"/*.yml)
+    fi
+    CI_POSTERS="${CI_POSTERS_CACHE[$key]}"
+}
+
+ci_posters_ok() {
+    local dir="$1" contexts got want f dup all
+    CI_POSTERS_CACHE=()
+    contexts=$(cut -d'|' -f1 <<< "$CI_POSTERS_MERGE_GROUP" | sort -u)
+    ci_posters_for "$dir" merge_group
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS" | sort)
+    want=$(sort <<< "$CI_POSTERS_MERGE_GROUP")
+    if [[ "$got" != "$want" ]]; then
+        echo "merge_group posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    ci_posters_for "$dir" pull_request; all="$CI_POSTERS"
+    ci_posters_for "$dir" pull_request_target
+    got=$(printf '%s\n%s\n' "$all" "$CI_POSTERS" \
+        | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - | sort -u)
+    want=$(sort <<< "$CI_POSTERS_PULL_REQUEST")
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    local scen table five
+    five=$(cut -d'|' -f1 <<< "$CI_POSTERS_DOCS_ONLY_PR" | sort -u)
+    for scen in docs code; do
+        if [[ "$scen" == docs ]]; then table="$CI_POSTERS_DOCS_ONLY_PR"; else table="$CI_POSTERS_CODE_AND_DOCS_PR"; fi
+        ci_posters_for "$dir" pull_request "$scen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$five") - <<< "$CI_POSTERS" | sort)
+        want=$(sort <<< "$table")
+        if [[ "$got" != "$want" ]]; then
+            echo "pull_request ($scen PR) posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+            return 1
+        fi
+    done
+    # A pull request to main that changes code.
+    local mainctx wfj
+    mainctx=$(cut -d'|' -f1 <<< "$CI_POSTERS_MAIN_PR" | sort -u)
+    ci_posters_for "$dir" pull_request code main
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$mainctx") - <<< "$CI_POSTERS" | sort)
+    want=$(sort <<< "$CI_POSTERS_MAIN_PR")
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request to main posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    while IFS= read -r wfj; do
+        if ! awk -F'|' -v wf="${wfj%%|*}" -v job="${wfj#*|}" '$(NF - 1) == wf && $NF == job { ok = 1 } END { exit !ok }' <<< "$CI_POSTERS"; then
+            echo "pull_request to main: the real job ${wfj#*|} in ${wfj%%|*} does not run" >&2
+            return 1
+        fi
+    done <<< "$CI_MAIN_PR_REAL_JOBS"
+    # The release gates: on a pull request to main exactly the listed jobs
+    # post them, and run; on every other event and pull request none does.
+    local relctx
+    relctx=$(cut -d'|' -f1 <<< "$CI_RELEASE_GATES" | sort -u)
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS" | sort)
+    want=$(cut -d'|' -f1-3 <<< "$CI_RELEASE_GATES" | sort)
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request to main: release-gate posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    local key rev rscen
+    for key in merge_group/ pull_request/ pull_request/docs pull_request/code pull_request_target/; do
+        rev=${key%%/*}; rscen=${key#*/}
+        ci_posters_for "$dir" "$rev" "$rscen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS")
+        if [[ -n "$got" ]]; then
+            echo "$rev${rscen:+ ($rscen PR)}, not a pull request to main, posts a release gate: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    release_gate_jobs_ok "$dir" || return 1
+    docs_only_job_ok "$dir/documentation.yml" || return 1
+    # Outside the pull-request and queue events no job may post a required
+    # context at all: the develop head is also a develop -> main PR head.
+    local ev bad
+    contexts=$(printf '%s\n%s\n' "$contexts" "$relctx")
+    for ev in schedule workflow_dispatch push; do
+        ci_posters_for "$dir" "$ev"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS")
+        if [[ -n "$got" ]]; then
+            echo "$ev posts required contexts: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    for ev in merge_group pull_request pull_request_target schedule workflow_dispatch push; do
+        ci_posters_for "$dir" "$ev"; all="$CI_POSTERS"
+        # An expression name other than the form above (a matrix name, say)
+        # is an error only if it could produce a required context; an `if:`
+        # the evaluator does not know is an error on a job named like one.
+        bad=$( { grep '^UNPARSED ' <<< "$all" | cut -d'|' -f1 | grep -F -f <(echo "$contexts")
+                 grep '^UNPARSED-IF ' <<< "$all" | cut -d'|' -f1 | sed 's/^UNPARSED-IF //' \
+                     | awk 'NR == FNR { c[$0] = 1; next } ($0 in c) || /^UNPARSED /' <(echo "$contexts") - \
+                     | grep -F -f <(echo "$contexts"); } || true)
+        if [[ -n "$bad" ]]; then
+            echo "$ev: a job name that may post a required context could not be evaluated: $(head -1 <<< "$bad")" >&2
+            return 1
+        fi
+        # No workflow has two jobs posting the same required context on one
+        # event (a same-file sibling posts `skipped` while a needs:-delayed
+        # gate is still waiting).
+        dup=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c) { print $1 "|" $2 }' <(echo "$contexts") - <<< "$all" | sort | uniq -d)
+        if [[ -n "$dup" ]]; then
+            echo "$ev: a workflow has more than one job posting: $(tr '\n' ' ' <<< "$dup")" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+test_ci_required_context_posters() {
+    log_test "Testing which workflow jobs post each required context on merge_group, pull_request (docs-only and code PRs) and none on schedule, workflow_dispatch or push (stub exclusivity)..."
+
+    local dir=.github/workflows err
+    err=$(ci_posters_ok "$dir" 2>&1 >/dev/null) || {
+        log_fail "required-context posters: $err"
+        return
+    }
+
+    local tmp_dir label m src expr
+    tmp_dir="$(mktemp -d)"
+    local -a muts=(
+        "integration-tests PR stub restored beside the gate|test-suite.yml|s/^  integration-tests:\$/  integration-tests-pr-stub:\n    name: integration-tests\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests:/"
+        "merge_group added to the fleet-e2e PR stub|fleet-e2e-pr-stub.yml|s/^  pull_request:\$/  merge_group:\n  pull_request:/"
+        "real Controller Integration job named like the context|production-gates.yml|s/^    name: Controller Integration Tests (Linux) (run)\$/    name: Controller Integration Tests (Linux)/"
+        "merge_group added to documentation.yml with its trivy-scan stub named and run for merge_group|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/;/^  trivy-scan:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\",\"merge_group\"]'), github.event_name) \&\& 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'merge_group' || needs.docs-only.outputs.nondocs == 'false'/}"
+        "the real trivy-scan named like the context and the gate removed (a skipped real job posts its plain name)|security-scan.yml|/^  trivy-scan:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan/};/^  trivy-scan-gate:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan gate/}"
+        "test-suite integration-tests gate skips docs-only pull requests again (bricks every docs-only PR)|test-suite.yml|/^  integration-tests-gate:\$/,/^    if:/{s/^    needs: \[integration-tests\]\$/    needs: [changes, integration-tests]/;s/^    if: always()\$/    if: always() \&\& (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')/}"
+        "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
+        "unit-tests aggregator names its scheduled run like the context|test-suite.yml|s/format('unit-tests ({0})', github.event_name)/'unit-tests'/"
+        "docs Build Gate stub posts on every pull request again|documentation.yml|/^  build-gate:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'Build Gate' || format('Build Gate ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'pull_request'/}"
+        "integration-tests real job no longer runs on a pull request to main|test-suite.yml|s/ || (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$//"
+        "security-deployment-gate scan no longer runs on a pull request to main|production-gates.yml|/^  security-deployment-gate:\$/,/^    outputs:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
+        "zizmor audit no longer runs on a pull request to main|zizmor.yml|s/^        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false') ||\$/        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false')/;/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$/d"
+        "the plain-named CLA check skipped on pull requests (it still posts the context, as skipped)|cla-check.yml|s/^    if: .*/    if: github.event_name == 'merge_group'/"
+        "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
+        "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
+        "docs-only classifier ignores a renamed file's old name|documentation.yml|s/ | \\[.filename, (.previous_filename \\/\\/ empty)\\] | @tsv'/ | [.filename] | @tsv'/"
+        "docs-only classifier does not compare the head read after the listing|documentation.yml|s/ || \\[ \"\\\$head_after\" != \"\\\$HEAD_SHA\" \\]; then\$/; then/"
+        "docs-only classifier reads the head only after the listing|documentation.yml|s/^          if head_before=\\\$(gh api \"repos\\/\\\${REPO}\\/pulls\\/\\\${PR_NUMBER}\" --jq '.head.sha') \\\\\$/          if true \\\\/"
+        "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
+        "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
+        "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
+        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|s/^    needs: \[unit-tests, integration-tests\]\$/    needs: [unit-tests]/"
+        "release-gate-security no longer needs secret-scan|security-scan.yml|s/^    needs: \[trivy-scan, secret-scan\]\$/    needs: [trivy-scan]/"
+        "release-gate-zizmor named plainly (posts the plain name, skipped, on every other event)|zizmor.yml|/^  release-gate-zizmor:\$/,/^    name:/{s/^    name: .*/    name: release-gate-zizmor/}"
+        "release-gate-production without always() (skipped, not failed, when a needed job fails)|production-gates.yml|s/^    if: always() \&\& github.event_name == 'pull_request' \&\& github.base_ref == 'main'\$/    if: github.event_name == 'pull_request' \&\& github.base_ref == 'main'/"
+        "release-gate-security passes a skipped need|security-scan.yml|s/all(.\[\]; .result == \"success\")/all(.[]; .result != \"failure\")/"
+        "release-gate-tests posted on every pull request|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'release-gate-tests' || format('release-gate-tests ({0})', github.event_name) }}/;s/^    if: .*/    if: always() \&\& github.event_name == 'pull_request'/}"
+        "release-gate-zizmor job removed|zizmor.yml|/^  release-gate-zizmor:\$/,\$d"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label src expr <<< "$m"
+        rm -rf "$tmp_dir/wf"; mkdir -p "$tmp_dir/wf"
+        cp "$dir"/*.yml "$tmp_dir/wf/"
+        sed "$expr" "$dir/$src" > "$tmp_dir/wf/$src"
+        if cmp -s "$dir/$src" "$tmp_dir/wf/$src"; then
+            log_fail "posters mutation (${label}) changed nothing in $src (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_posters_ok "$tmp_dir/wf" 2>/dev/null; then
+            log_fail "posters check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's four contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
+}
+
+# ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and
+# replays its recorded stdout, stderr and exit status when `go list` is
+# called again with the same arguments, working directory and GOOS,
+# CGO_ENABLED and GOFLAGS. Every other go command runs the real go. The
+# path-filter test runs the filter some 200 times against one unchanged
+# tree; its closure `go list -deps -test` calls repeat verbatim, so the
+# recorded output is exactly what the real go prints. A mutation that
+# changes a go list call (a package spec, a tag) misses and runs the real
+# one. Use <dir> for one test run only: the tree must not change under it.
+ci_go_list_memo() {
+    local dir="$1" real
+    real=$(command -v go) || return 1
+    mkdir -p "$dir/rec" || return 1
+    cat > "$dir/go" <<EOF
+#!/usr/bin/env bash
+[ "\${1:-}" = list ] || exec "$real" "\$@"
+rec="$dir/rec/\$(printf '%s\\0' "\$PWD" "\${GOOS:-}" "\${CGO_ENABLED:-}" "\${GOFLAGS:-}" "\$@" | sha256sum | cut -c1-64)"
+if [ ! -f "\$rec.rc" ]; then
+    "$real" "\$@" > "\$rec.out.\$\$" 2> "\$rec.err.\$\$"
+    echo "\$?" > "\$rec.rc.\$\$"
+    mv "\$rec.out.\$\$" "\$rec.out" && mv "\$rec.err.\$\$" "\$rec.err" && mv "\$rec.rc.\$\$" "\$rec.rc"
+fi
+cat "\$rec.out"
+cat "\$rec.err" >&2
+exit "\$(cat "\$rec.rc")"
+EOF
+    chmod +x "$dir/go"
+}
+
+# The path filter's fixture cases, verdicts in suite order: zizmor deps
+# nancy controller_integration postgres.
+# label|verdicts|files (comma separated; all must exist in the tree)
+CI_PF_CASES=(
+    "database provider|false false false true true|pkg/storage/providers/database/alert_store.go"
+    "package outside both closures|false false false false false|OTHER_GO"
+    "a workflow|true false false true true|.github/workflows/zizmor.yml"
+    "docs only|false false false false false|docs/development/ci-test-tiers.md,README.md"
+    "go.mod|false true true true true|go.mod"
+    "the filter itself|true true true true true|scripts/ci-path-filter.sh"
+    "npm lockfile|false true false false false|web/package-lock.json"
+    "frontend source|false false false false false|web/src/main.tsx"
+    "Dockerfile|false true false true true|cmd/controller/Dockerfile"
+    "migration|false false false false true|PG_MIGRATION"
+    "controller server|false false false true true|features/controller/server/server.go"
+    "unrelated scripts and tooling|false false false false false|scripts/test-scripts.sh,.claude/agents/techlead.md"
+    "Postgres init SQL|false false false true true|PG_INIT_SQL"
+    "nancy ignore list|false false true false false|.nancy-ignore"
+    "golangci config|false false false false false|.golangci.yml"
+    "cfg binary built at test time (module_distribution_test.go)|false false false true false|cmd/cfg/main.go"
+    "package only the test-time cfg build reaches|false false false true false|pkg/credential/unlocker.go"
+    "package only the test-time cfg build reaches (migrate)|false false false true false|pkg/migrate/migrate.go"
+    "yaml_module test binary (testdata package)|false false false true false|features/steward/execution/testdata/yaml_module/main.go"
+    "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
+    "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
+    "a path starting -v/ beside a new directory|false false false true true|!-v/a.txt,!zzz-newdir/b.txt"
+    "nested trivy.yaml|false true false false false|!docs/sub/trivy.yaml"
+    "nested trivy-secret.yaml|false true false false false|!docs/trivy-secret.yaml"
+    "nested .trivyignore|false true false false false|!docs/sub/.trivyignore"
+    "nested .trivyignore.yaml|false true false false false|!docs/.trivyignore.yaml"
+    "a path starting with a dash beside a new directory|false false false true true|!-q,!zzz-newdir/b.txt"
+)
+
+# ci_path_filter_ok <filter> <root> [only]: fail-closed defects, then fixture
+# cases against the real package graph (cheap checks first, so a mutation
+# fails fast). Prints the first wrong verdict on stderr. [only] is a comma
+# list of the checks to run: `defects` and case labels from CI_PF_CASES
+# (each mutation runs the checks that catch it).
+ci_path_filter_ok() {
+    local filter="$1" root="$2" only="${3:-}" tmp out want label
+    tmp=$(mktemp -d)
+    local suites="zizmor deps nancy controller_integration postgres"
+
+    # Fail closed: every defect is `true` for every suite asked for.
+    if [[ -z "$only" || ",$only," == *",defects,"* ]]; then
+    local all_true='zizmor=true deps=true nancy=true controller_integration=true postgres=true '
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --files "$tmp/missing.txt" $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "unreadable list: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    : > "$tmp/empty.txt"
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --files "$tmp/empty.txt" $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "empty list: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --base 'not-a-sha' --head 0123456 $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "bad --base: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --base 0000000 --head 1111111 $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "unknown commits (git diff fails): got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    printf 'docs/x.md\n' > "$tmp/doc.txt"
+    out=$(bash "$filter" --root "$root" --files "$tmp/doc.txt" zizmor nosuchsuite 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "zizmor=true nosuchsuite=true " ]] || { echo "unknown suite: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    out=$(bash "$filter" --root "$tmp" --files "$tmp/doc.txt" postgres 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "postgres=true " ]] || { echo "go list failure (root without a module): got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    printf 'newtopdir/config.yaml\n' > "$tmp/unknown.txt"
+    out=$(bash "$filter" --root "$root" --files "$tmp/unknown.txt" controller_integration postgres 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "controller_integration=true postgres=true " ]] || { echo "unknown path: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    fi
+
+    # Facts about today's graph the cases rely on; fail loud if they stop
+    # holding, so a case does not silently test nothing.
+    local pg_mig pg_sql other_go pgc cic dir
+    pg_mig=$(cd "$root" && ls pkg/storage/providers/database/migrations/*.sql 2>/dev/null | head -1)
+    pg_sql=$(cd "$root" && ls test/sql/*.sql 2>/dev/null | head -1)
+    pgc=$(bash "$filter" --root "$root" --print-closure postgres 2>/dev/null)
+    cic=$(bash "$filter" --root "$root" --print-closure controller_integration 2>/dev/null)
+    other_go=""
+    # A Go file in a package outside both closures.
+    for dir in cmd/cert-manager features/modules/conformance features/workflow/modules/m365/intune_policy features/modules/stdlib/time features/workflow/modules/m365/entra_user; do
+        if ! grep -qxF "$dir" <<< "$pgc" && ! grep -qxF "$dir" <<< "$cic"; then
+            other_go=$(cd "$root" && ls "$dir"/*.go 2>/dev/null | grep -v '_test\.go$' | head -1)
+            [[ -n "$other_go" ]] && break
+        fi
+    done
+    if [[ -z "$pg_mig" || -z "$pg_sql" || -z "$other_go" || -z "$pgc" || -z "$cic" ]]; then
+        echo "fixture facts no longer hold (migration '${pg_mig}', init sql '${pg_sql}', package outside both closures '${other_go}', closures printed: postgres=$([[ -n $pgc ]] && echo y || echo n) controller_integration=$([[ -n $cic ]] && echo y || echo n))" >&2
+        rm -rf "$tmp"; return 1
+    fi
+
+    local row files verdicts f
+    for row in "${CI_PF_CASES[@]}"; do
+        IFS='|' read -r label verdicts files <<< "$row"
+        [[ -z "$only" || ",$only," == *",$label,"* ]] || continue
+        files=${files//PG_MIGRATION/$pg_mig}
+        files=${files//PG_INIT_SQL/$pg_sql}
+        files=${files//OTHER_GO/$other_go}
+        # A leading `!` marks a file the case treats as deleted: it must not
+        # exist in the tree.
+        tr ',' '\n' <<< "$files" > "$tmp/files.raw"
+        : > "$tmp/files.txt"
+        while IFS= read -r f; do
+            if [[ "$f" == '!'* ]]; then
+                f="${f#!}"
+                if [[ -e "$root/$f" ]]; then
+                    echo "case '${label}': fixture file $f must not exist" >&2
+                    rm -rf "$tmp"; return 1
+                fi
+            elif [[ ! -e "$root/$f" ]]; then
+                echo "case '${label}': fixture file $f does not exist" >&2
+                rm -rf "$tmp"; return 1
+            fi
+            printf '%s\n' "$f" >> "$tmp/files.txt"
+        done < "$tmp/files.raw"
+        # shellcheck disable=SC2086
+        out=$(bash "$filter" --root "$root" --files "$tmp/files.txt" $suites 2>/dev/null | sed 's/^[a-z_]*=//' | tr '\n' ' ')
+        want="$verdicts "
+        if [[ "$out" != "$want" ]]; then
+            echo "case '${label}' ($files): want '${verdicts}', got '${out}'" >&2
+            rm -rf "$tmp"; return 1
+        fi
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+test_ci_path_filter() {
+    log_test "Testing ci-path-filter.sh against the real package graph: suite verdicts, fail-closed defects and mutations..."
+
+    local filter=scripts/ci-path-filter.sh err
+    if [[ ! -f "$filter" ]]; then
+        log_fail "$filter is missing"
+        return
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        log_fail "ci-path-filter: go is not on PATH (the closure suites need go list)"
+        return
+    fi
+    local memo
+    memo=$(mktemp -d)
+    if ! ci_go_list_memo "$memo"; then
+        log_fail "ci-path-filter: cannot set up the go list recorder"
+        rm -rf "$memo"; return
+    fi
+    PATH="$memo:$PATH" ci_path_filter_checks "$filter"
+    rm -rf "$memo"
+}
+
+# ci_path_filter_checks <filter>: the body of test_ci_path_filter, run with
+# the go list recorder first on PATH.
+ci_path_filter_checks() {
+    local filter="$1" err
+    err=$(ci_path_filter_ok "$filter" "$PWD" 2>&1 >/dev/null) || {
+        log_fail "ci-path-filter: $err"
+        return
+    }
+
+    # Repository readers (rule 4): every marker package is classified, so no
+    # suite runs on every .go change.
+    local suite markers reviewed
+    for suite in controller_integration postgres; do
+        if bash "$filter" --print-markers "$suite" 2>&1 >/dev/null | grep -q 'not classified'; then
+            log_fail "ci-path-filter: $suite has an unclassified repository-reading test package"
+            return
+        fi
+    done
+
+    # Mutations: the copy runs from a scratch scripts/ directory against the
+    # real tree (--root), so each one changes only the filter. Each runs only
+    # the checks that catch it (label|checks|sed expression; checks are
+    # `defects` and CI_PF_CASES labels), so a mutation costs a few filter
+    # runs, not a full pass.
+    local tmp_dir label m expr checks c known row
+    tmp_dir="$(mktemp -d)"
+    local -a muts=(
+        'fail_closed prints false|defects|s/do echo "${s}=true"; done/do echo "${s}=false"; done/'
+        'unknown paths do not run|defects|s/echo "an unclassified path changed: $f"; return 0/continue/'
+        "workflows dropped from the shared always list|a workflow|s|^    '\\.github/workflows/\\*' '\\.github/scripts/\\*'\$|    'none/*'|"
+        'Go sources in non-test closure packages ignored|database provider,controller server|s/\\.(go|s|S|/\\.(nomatch|s|S|/'
+        'repository readers unclassified|package outside both closures|s/^            printf .%s\\n. features\/controller\/server pkg\/cert ;;$/            : ;;/'
+        'embedded files ignored (F3)|embedded non-Go file outside any test package|s/^            if (f in F) { print f; found = 1; exit 0 }$/            if (0) { }/'
+        'deleted files in closure packages ignored (F8)|non-Go file deleted from a closure package|s/^                if grep -qxF -- "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
+        'test-time go build packages dropped from the spec (B1)|cfg binary built at test time (module_distribution_test.go),package only the test-time cfg build reaches|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
+        'a changed path can act as a grep option and the rule 5 loop reads its list on stdin|a path starting -v/ beside a new directory|/^exec < \/dev\/null$/d;s/grep -qxF -- "\$d"/grep -qxF "$d"/g;s/^    while IFS= read -r f <\&3; do$/    while IFS= read -r f; do/;s/^    done 3< "\$work\/changed.txt"$/    done < "$work\/changed.txt"/'
+        "Trivy config files dropped from deps|nested trivy.yaml,nested trivy-secret.yaml,nested .trivyignore.yaml|/^                'trivy.yaml' '\\*\\/trivy.yaml'/d;s/ '\\*\\/.trivyignore' '.trivyignore.yaml' '\\*\\/.trivyignore.yaml'//"
+        'go build test files unclassified (rule 4b)|package outside both closures|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
+    )
+    for m in "${muts[@]}"; do
+        label="${m%%|*}"; m="${m#*|}"; checks="${m%%|*}"; expr="${m#*|}"
+        # Every named check must exist, or the mutation would run nothing.
+        IFS=',' read -ra known <<< "$checks"
+        for c in "${known[@]}"; do
+            [[ "$c" == defects ]] && continue
+            for row in "${CI_PF_CASES[@]}"; do [[ "${row%%|*}" == "$c" ]] && continue 2; done
+            log_fail "ci-path-filter mutation (${label}) names no such case: ${c}"
+            rm -rf "$tmp_dir"; return
+        done
+        rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts"
+        sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
+        if cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"; then
+            log_fail "ci-path-filter mutation (${label}) changed nothing (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_path_filter_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$PWD" "$checks" 2>/dev/null; then
+            log_fail "ci-path-filter check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "ci-path-filter.sh: fixture verdicts for five suites hold on the real graph, every defect fails closed, readers are classified; ${#muts[@]} mutations are rejected"
+}
+
+# ci_trim_details_ok <ci-path-filter.sh> <workflows dir>: the nondocs suite,
+# the NUL-separated diff (non-ASCII names match; a name holding a newline
+# fails closed), the daily schema-compat base and the nancy no-token notice.
+ci_trim_details_ok() {
+    local filter="$1" dir="$2" tmp out row want files
+    tmp=$(mktemp -d)
+    # nondocs: want|files (comma separated)
+    local -a cases=(
+        "false|docs/a.md,README.md,.claude/agents/x.md,LICENSE,.gitignore,.editorconfig"
+        "true|docs/a.md,web/README.md"
+        "true|docs/a.md,.claude/settings.json"
+        "true|docs/a.md,.github/workflows/documentation.yml"
+        "true|docs/a.md,cmd/cfg/main.go"
+        "true|README.txt"
+    )
+    for row in "${cases[@]}"; do
+        want="${row%%|*}"; files="${row#*|}"
+        tr ',' '\n' <<< "$files" > "$tmp/files.txt"
+        out=$(bash "$filter" --files "$tmp/files.txt" nondocs 2>/dev/null)
+        if [[ "$out" != "nondocs=$want" ]]; then
+            echo "nondocs for ${files}: want ${want}, got '${out}'" >&2; rm -rf "$tmp"; return 1
+        fi
+    done
+
+    # A throwaway repository: a non-ASCII docs name must be read verbatim
+    # (docs-only), and a name holding a newline must fail closed even when
+    # both halves look like docs.
+    local repo="$tmp/repo" g b1 b2
+    mkdir -p "$repo/docs"
+    g=(git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+    "${g[@]}" init -q || { rm -rf "$tmp"; return 1; }
+    echo base > "$repo/README.md"
+    "${g[@]}" add README.md && "${g[@]}" commit -q -m base || { rm -rf "$tmp"; return 1; }
+    b1=$("${g[@]}" rev-parse HEAD)
+    echo doc > "$repo/docs/$(printf 'caf\xc3\xa9').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m utf8 || { rm -rf "$tmp"; return 1; }
+    b2=$("${g[@]}" rev-parse HEAD)
+    out=$(bash "$filter" --root "$repo" --base "$b1" --head "$b2" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=false" ]]; then
+        echo "a non-ASCII docs file name was not read verbatim (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    echo doc > "$repo/docs/$(printf 'a\nb').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m newline || { rm -rf "$tmp"; return 1; }
+    out=$(bash "$filter" --root "$repo" --base "$b2" --head "$("${g[@]}" rev-parse HEAD)" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=true" ]]; then
+        echo "a file name holding a newline did not fail closed (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    rm -rf "$tmp"
+
+    # The daily schema-compat base is the develop head's first parent.
+    if ! grep -qxF '          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --first-parent --skip=1 HEAD)"' "$dir/cross-platform-build.yml" \
+        || grep -qF -- "--before=" "$dir/cross-platform-build.yml"; then
+        echo "cross-platform-build.yml: the scheduled schema-compat base is not the first parent of HEAD" >&2; return 1
+    fi
+    # A fork or bot PR's missing-token skip is announced.
+    if ! grep -qF 'echo "::notice title=nancy-scan skipped::' "$dir/security-scan.yml" \
+        || ! grep -qF '} >> "$GITHUB_STEP_SUMMARY"' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: the nancy no-token skip has no ::notice:: and step-summary line" >&2; return 1
+    fi
+    # Every pull request and queue entry gets a secret scan that blocks: the
+    # secret-scan job runs on every event (no job-level if:), and the
+    # trivy-scan gate needs it and fails unless it succeeded.
+    local sblock gblock
+    sblock=$(wf_job_block "$dir/security-scan.yml" secret-scan)
+    gblock=$(wf_job_block "$dir/security-scan.yml" trivy-scan-gate)
+    if [[ -z "$sblock" ]] || grep -qE '^    if:' <<< "$sblock" \
+        || ! grep -qF 'trivy fs . --scanners secret --exit-code 1 ' <<< "$sblock"; then
+        echo "security-scan.yml: no secret-scan job running trivy --scanners secret --exit-code 1 on every event" >&2; return 1
+    fi
+    # Its canary, before the scan: a token generated at run time (none is in
+    # the repository), scanned with the same flags, must make Trivy exit 1.
+    local canary
+    canary=$(awk '/^    - name: Prove the secret scan finds a secret$/ { p = 1 } /^    - name: Scan for secrets$/ { exit } p' <<< "$sblock")
+    if ! grep -qF "printf 'token = \"ghp_%s\"\\n' \"\$(openssl rand -hex 18)\" > \"\$canary/credentials.txt\"" <<< "$canary" \
+        || ! grep -qF 'trivy fs "$canary" --scanners secret --exit-code 1 --skip-dirs .git "${TRIVY_PINNED_CONFIG[@]}" || rc=$?' <<< "$canary" \
+        || ! grep -A1 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qF '::error::' \
+        || ! grep -A2 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qxF '          exit 1'; then
+        echo "security-scan.yml: secret-scan has no canary before the scan that fails unless a generated token makes the same scan exit 1" >&2; return 1
+    fi
+    if grep -qE 'ghp_[0-9A-Za-z]{36}' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: a literal GitHub token is in the workflow" >&2; return 1
+    fi
+    if ! grep -E '^    needs:' <<< "$gblock" | grep -qE '[[ ,]secret-scan[],]' \
+        || ! grep -qF 'SECRET_RESULT: ${{ needs.secret-scan.result }}' <<< "$gblock" \
+        || ! grep -qF 'if [ "$SECRET_RESULT" != "success" ]; then' <<< "$gblock"; then
+        echo "security-scan.yml: trivy-scan-gate does not need secret-scan and require its success" >&2; return 1
+    fi
+    # Every Trivy run passes the pinned configuration, so a trivy.yaml or
+    # trivy-secret.yaml a pull request adds cannot change the scan.
+    local wf bad
+    for wf in security-scan.yml production-gates.yml; do
+        bad=$(grep -E '^\s+(if |[a-z_]+=\$\()?trivy fs ' "$dir/$wf" | grep -vF '"${TRIVY_PINNED_CONFIG[@]}"' || true)
+        if [[ -n "$bad" ]] || ! grep -qF 'TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)' "$dir/$wf"; then
+            echo "$wf: a trivy fs run without the pinned configuration: ${bad:-TRIVY_PINNED_CONFIG not defined}" >&2; return 1
+        fi
+    done
+    return 0
+}
+
+test_ci_trim_details() {
+    log_test "Testing the nondocs suite, the NUL-separated diff, the daily schema-compat base, the nancy no-token notice, the per-entry secret scan and the pinned Trivy config..."
+
+    local filter=scripts/ci-path-filter.sh dir=.github/workflows err
+    err=$(ci_trim_details_ok "$filter" "$dir" 2>&1 >/dev/null) || {
+        log_fail "CI trim details: $err"
+        return
+    }
+    local tmp_dir label m target expr
+    tmp_dir="$(mktemp -d)"
+    # label|file (filter or a workflow)|sed expression
+    local -a muts=(
+        "workflow files count as docs|filter|s/^        docs\\/\\*) return 0 ;;\$/        docs\\/*|.github\\/*) return 0 ;;/"
+        "the newline guard dropped (N1)|filter|s/^        if \\[ \"\$(tr -cd '\\\\n' < \"\$work\\/changed.z\" | wc -c)\" -ne 0 \\]; then\$/        if false; then/"
+        "the diff is read quoted, not NUL-separated (N1)|filter|s/git -C \"\$root\" -c core.quotePath=false diff -z --name-only/git -C \"\$root\" diff --name-only/"
+        "the daily schema-compat base goes back to a date (S3)|cross-platform-build.yml|s/git rev-list -1 --first-parent --skip=1 HEAD/git rev-list -1 --before='24 hours ago' HEAD/"
+        "the nancy no-token notice dropped (N2)|security-scan.yml|/::notice title=nancy-scan skipped::/d"
+        "the trivy-scan gate no longer needs secret-scan|security-scan.yml|s/^    needs: \\[changes, trivy-scan, secret-scan\\]\$/    needs: [changes, trivy-scan]/"
+        "secret-scan runs only on schedule|security-scan.yml|/^  secret-scan:\$/,/^    runs-on:/{s/^    runs-on: ubuntu-latest\$/    if: github.event_name == 'schedule'\n    runs-on: ubuntu-latest/}"
+        "the security-deployment-gate scan reads the repository's trivy.yaml|production-gates.yml|s/--format table \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\"/--format table/"
+        "the secret-scan canary removed|security-scan.yml|/^    - name: Prove the secret scan finds a secret\$/,/^        echo \"the secret scan found the generated canary token\"\$/d"
+        "the secret-scan canary passes when the scan finds nothing|security-scan.yml|s/^        if \\[ \"\\\$rc\" -ne 1 \\]; then\$/        if [ \"\$rc\" -gt 1 ]; then/"
+        "the secret-scan canary scans without the pinned config|security-scan.yml|s/--skip-dirs .git \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\" || rc=\\\$?\$/--skip-dirs .git || rc=\$?/"
+        "the secret-scan canary token is a literal in the workflow|security-scan.yml|s/\"\\\$(openssl rand -hex 18)\"/'0123456789abcdef0123456789abcdef0123'/"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label target expr <<< "$m"
+        rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts" "$tmp_dir/s/wf"
+        cp "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"
+        cp "$dir"/*.yml "$tmp_dir/s/wf/"
+        if [[ "$target" == filter ]]; then
+            sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
+            cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        else
+            sed "$expr" "$dir/$target" > "$tmp_dir/s/wf/$target"
+            cmp -s "$dir/$target" "$tmp_dir/s/wf/$target" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        fi
+        if ci_trim_details_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$tmp_dir/s/wf" 2>/dev/null; then
+            log_fail "CI trim details check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice, every event gets a blocking secret scan whose canary proves it finds a generated token, every Trivy run uses the pinned config; ${#muts[@]} mutations are rejected"
+}
+
+# The closure suites' package patterns must be the workflows' own go test
+# patterns, or the filter evaluates a different set from the one that runs.
+test_ci_path_filter_matches_workflows() {
+    log_test "Testing ci-path-filter.sh's package patterns match the go test lines of the Postgres and Controller Integration jobs..."
+
+    local filter=scripts/ci-path-filter.sh
+    local xpb=.github/workflows/cross-platform-build.yml pg=.github/workflows/production-gates.yml
+    local -a wfs=("$xpb" "$xpb" "$pg")
+    local -a lines=(
+        '        go test -race -timeout=10m ./pkg/testing/storage/... ./features/controller/server/...'
+        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        '            go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")'
+    )
+    local -a specs=(
+        'test||./pkg/testing/storage/... ./features/controller/server/...'
+        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        'test||CI_TEST_PACKAGES'
+    )
+    local i
+    for i in 0 1 2; do
+        if ! grep -qxF -- "${lines[$i]}" "${wfs[$i]}"; then
+            log_fail "${wfs[$i]} no longer has the go test line the filter mirrors: ${lines[$i]}"
+            return
+        fi
+        if ! grep -qF "echo \"${specs[$i]}\"" "$filter"; then
+            log_fail "$filter has no suite_specs line '${specs[$i]}' for ${wfs[$i]}"
+            return
+        fi
+    done
+    if ! grep -qF 'grep -v '"'"'test/integration$'"'"' "$work/ci-pkgs.raw" | grep -v '"'"'test/integration/ha$'"'"'' "$filter"; then
+        log_fail "$filter does not drop test/integration and test/integration/ha from CI_TEST_PACKAGES as the workflow does"
+        return
+    fi
+    if ! grep -qF 'GO_BUILD_TAGS: cfgms_test_endpoints' docker-compose.test.yml \
+        || ! grep -qF 'echo "build|cfgms_test_endpoints|./cmd/controller"' "$filter"; then
+        log_fail "the controller image build tag in docker-compose.test.yml and the filter's build spec disagree"
+        return
+    fi
+    log_pass "the filter's Postgres and Controller Integration package specs match the workflows' go test lines and the compose build tag"
 }
 
 # Fixture suite for scripts/install-git-hooks.sh (Issue #4150). A pre-push hook run
@@ -4612,9 +5897,10 @@ test_tier1_bootstrap() {
 # (api, controller-core, heavy-providers, rest) already runs on every pull
 # request with the same make targets and flags (test-suite.yml), so rerunning
 # any of them in the queue is cost with no coverage. `build-gate` must still
-# `needs:` both the native build and the Postgres job and require both to be
-# `success`, or a failure in either would stop failing the required `Build
-# Gate` context. The workflow path is an optional argument so the test can be
+# `needs:` both the native build and the Postgres job, require the native
+# build to be `success` and judge the Postgres job with ci-gate-rule.sh (a
+# skipped Postgres leg passes only when the queue path filter said skip), or a
+# failure in either would stop failing the required `Build Gate` context. The workflow path is an optional argument so the test can be
 # pointed at a fixture.
 test_queue_native_build_runs_only_shard_1_content() {
     log_test "Testing queue native build runs only make build (Issue #5972, CI trim)..."
@@ -4685,13 +5971,17 @@ test_queue_native_build_runs_only_shard_1_content() {
     gate_code="$(echo "$gate" | sed -E 's/^[[:space:]]*#.*$//')"
     if ! echo "$gate_code" | grep -qE 'NATIVE_RESULT: \$\{\{ needs\.native-builds\.result \}\}' \
         || ! echo "$gate_code" | grep -qE 'POSTGRES_RESULT: \$\{\{ needs\.postgres-integration\.result \}\}' \
-        || ! echo "$gate_code" | grep -qF '[[ "$NATIVE_RESULT" == "success" && "$POSTGRES_RESULT" == "success" ]]'; then
-        log_fail "build-gate's result check must require both native-builds and postgres-integration to be success"
+        || ! echo "$gate_code" | grep -qF '[[ "$NATIVE_RESULT" != "success" ]]' \
+        || ! echo "$gate_code" | grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres'; then
+        # CI trim phase 1b: native-builds must succeed; the Postgres leg is
+        # path-gated in the queue, so a skipped result passes only through
+        # ci-gate-rule.sh (filter succeeded and printed postgres=false).
+        log_fail "build-gate's result check must require native-builds success and judge postgres-integration with ci-gate-rule.sh (filter event merge_group)"
         ok=false
     fi
 
     if [[ "$ok" == true ]]; then
-        log_pass "queue native-builds: make build only, one job; build-gate needs and requires both native-builds and postgres-integration"
+        log_pass "queue native-builds: make build only, one job; build-gate needs both, requires native success and applies the filter rule to postgres-integration"
     fi
 }
 
@@ -4760,6 +6050,12 @@ DISPATCH_TABLE=(
     "test_codeql_context_present_on_merge_group:core"
     "test_codeql_merge_group_stub_behaviour:core"
     "test_post_merge_check_and_zizmor_push_kept:core"
+    "test_ci_gate_rule:core"
+    "test_ci_gate_jobs_wiring:core"
+    "test_ci_required_context_posters:core"
+    "test_ci_path_filter:core"
+    "test_ci_path_filter_matches_workflows:core"
+    "test_ci_trim_details:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"

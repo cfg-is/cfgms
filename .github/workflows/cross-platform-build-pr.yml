@@ -29,7 +29,12 @@ name: Cross-Platform Build Validation (PR)
 # they do not touch (scripts/windows-pr-filter.sh), so a daily full run
 # catches flakes and anything the filter misses. Neither event is a merge
 # queue event, so the invariant above holds. Neither posts a `Build Gate`
-# check either: build-gate-pr-stub runs on pull_request only. A failed
+# check either: build-gate-pr-stub is skipped on them, and a job skipped by its
+# `if:` posts the raw `${{ ... }}` text of its name expression, not the
+# evaluated name (measured on PR #6774), so its check run never carries the
+# context. A skipped job still posts a check run, and under a plain name a
+# skipped `Build Gate` on the develop head
+# would count for a develop -> main pull request with the same head SHA. A failed
 # scheduled run shows only on the Actions run page; nothing notifies anyone of
 # it yet (follow-up, see docs/development/ci-test-tiers.md).
 #
@@ -1420,7 +1425,7 @@ jobs:
   # cross-platform-build.yml's `build-gate` job posts the authoritative result
   # for this same context.
   build-gate-pr-stub:
-    name: Build Gate
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'Build Gate' || format('Build Gate ({0})', github.event_name) }}
     permissions:
       contents: read
     needs:
