@@ -18,8 +18,11 @@ name: Cross-Platform Build Validation
 # The `schedule` trigger is the daily full Postgres + schema-compat run on the
 # default branch (CI trim phase 1b, founder decision A, 2026-12-05): in the
 # merge queue that job runs only when scripts/ci-path-filter.sh finds a change
-# that affects it. Only `postgres-integration` acts on that event; it posts no
-# Build Gate there.
+# that affects it. `build-gate` is skipped on that event and is named
+# `Build Gate (schedule)` there (as on workflow_dispatch), so no run but a
+# merge-queue run posts the required `Build Gate` context: a scheduled run on the
+# develop head must not leave a skipped `Build Gate` that a develop -> main pull
+# request (same head SHA) would count as passing.
 on:
   merge_group:
   schedule:
@@ -240,9 +243,8 @@ jobs:
 
     # The base is the merge group's base commit; a manual dispatch uses the
     # merge-base with the repository's default branch. The daily run uses the
-    # default branch as it was 24 hours earlier (every schema change merged
-    # since, as one group), or its parent commit when nothing merged. The
-    # script resets the database itself.
+    # first parent of the default-branch head (the last merge, as the queue
+    # saw it). The script resets the database itself.
     - name: Check schema compatibility (N / N-1)
       timeout-minutes: 35
       env:
@@ -256,10 +258,12 @@ jobs:
         if [[ -n "$MERGE_GROUP_BASE_SHA" ]]; then
           CFGMS_SCHEMA_COMPAT_BASE_SHA="$MERGE_GROUP_BASE_SHA"
         elif [[ "$EVENT_NAME" == "schedule" ]]; then
-          head_sha="$(git rev-parse HEAD)"
-          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --before='24 hours ago' HEAD)"
-          if [[ -z "$CFGMS_SCHEMA_COMPAT_BASE_SHA" || "$CFGMS_SCHEMA_COMPAT_BASE_SHA" == "$head_sha" ]]; then
-            CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-parse HEAD^1)"
+          # The develop head's first parent: the tree the last merge landed on,
+          # the same base the merge queue used for that entry.
+          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --first-parent --skip=1 HEAD)"
+          if [[ -z "$CFGMS_SCHEMA_COMPAT_BASE_SHA" ]]; then
+            echo "::error::schema-compat: the develop head has no first parent"
+            exit 1
           fi
         else
           CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)"
@@ -290,7 +294,7 @@ jobs:
   # workflow_dispatch it must have succeeded. The native build must always
   # have succeeded.
   build-gate:
-    name: Build Gate
+    name: ${{ contains(fromJSON('["merge_group"]'), github.event_name) && 'Build Gate' || format('Build Gate ({0})', github.event_name) }}
     permissions:
       contents: read
     needs: [changes, native-builds, postgres-integration]
