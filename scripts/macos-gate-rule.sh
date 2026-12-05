@@ -29,6 +29,11 @@
 # failed/cancelled leg is rejected. A leg that ran and succeeded is accepted
 # whatever the output says.
 #
+# The same rule accepts a merge-queue suite skipped by scripts/ci-path-filter.sh
+# (CI trim phase 1b): cross-platform-build.yml's Build Gate calls this script
+# for the Postgres leg, and scripts/ci-gate-rule.sh calls it for every
+# path-gated required context.
+#
 # Tests: test_macos_gate_rule in scripts/test-scripts.sh.
 
 set -euo pipefail

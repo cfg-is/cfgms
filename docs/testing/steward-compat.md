@@ -143,31 +143,36 @@ the container-side steps are in `test/e2e/compat`.
 
 ## CI
 
-The `steward-compat-e2e` job in `.github/workflows/steward-compat-e2e.yml` runs
-`make test-e2e-compat` on `merge_group` and `workflow_dispatch`. It is a separate
-workflow from `fleet-e2e.yml`, so it has no relationship to `fleet-e2e-tests`, a
-20-minute job timeout, a 600-second `go test` timeout, and checks out with
-`fetch-depth: 0` so the release tags are present. The PR-side stub for the same
-context is the `steward-compat-e2e` job in `fleet-e2e-pr-stub.yml`; it runs on
-`pull_request` only and never on `merge_group`.
+The `steward-compat-e2e` job (check name `steward-compat-e2e (run)`) in
+`.github/workflows/steward-compat-e2e.yml` runs `make test-e2e-compat` on a daily
+schedule (05:00 UTC, default branch), on pushes of `release/**` branches and `v*`
+tags, and on `workflow_dispatch`. It does not run in the merge queue (CI trim
+phase 1b, founder decision 2026-12-05): its 13 queue failures in the 45 days
+before were all bring-up on 2026-11-18. It is a separate workflow from
+`fleet-e2e.yml`, so it has no relationship to `fleet-e2e-tests`, a 20-minute job
+timeout, a 600-second `go test` timeout, and checks out with `fetch-depth: 0` so
+the release tags are present.
 
-The job is advisory when it lands. It is not in the ruleset's required contexts;
-requiring it is a separate change made after a green merge-queue history. The
-scenario runs for real first in the merge queue — a pull request run shows only
-the stub.
+`steward-compat-e2e` is a required context. In the merge queue the
+`steward-compat-e2e-gate` job posts it as a passing stub; on a pull request the
+`steward-compat-e2e` job in `fleet-e2e-pr-stub.yml` does (`pull_request` only).
+Neither is evidence the scenario ran: a compat regression lands and is found by
+the next daily run, and the release checklist requires a green scheduled run on
+the release commit.
 
 ### Proving a harness change before merge
 
-Dispatch the workflow on the branch, then check the `steward-compat-e2e` job:
+Dispatch the workflow on the branch, then check the `steward-compat-e2e (run)` job:
 
 ```bash
 gh workflow run steward-compat-e2e.yml --ref <branch>
 ```
 
-The dispatch run executes only the compat job. It creates no `fleet-e2e-tests`
-check run on the branch head, because that job stays in `fleet-e2e.yml`, which
-triggers on `merge_group` only. The job log shows `--- PASS` for
-`TestFloorStewardSharedCommand` and each subtest.
+The dispatch run executes the compat job (`steward-compat-e2e (run)`); its gate
+posts `steward-compat-e2e (workflow_dispatch)`, not the required context. It
+creates no `fleet-e2e-tests` check run on the branch head, because that job stays
+in `fleet-e2e.yml`, which triggers on `merge_group` only. The job log shows
+`--- PASS` for `TestFloorStewardSharedCommand` and each subtest.
 
 ### Controller certificate
 

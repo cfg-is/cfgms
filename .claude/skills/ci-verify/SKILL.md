@@ -67,8 +67,8 @@ for it alone.
      PROGRESS — wait for completion" with the pending check names.
    - `CHECKS:no required checks or PR not found` → Report "CI NOT RUN — branch may
      not be pushed".
-   - All ten contexts present, none failing, none pending → Report "CI PASSED — all
-     ten required checks green".
+   - Every context in `REQUIRED_SET` present, none failing, none pending → Report
+     "CI PASSED — all <N> required checks green", with N from `REQUIRED_SET`.
 
    **`skipping` is not a pass and not a failure.** Several required contexts are
    posted by a stub job on one side of the PR / merge-queue split and by the real
