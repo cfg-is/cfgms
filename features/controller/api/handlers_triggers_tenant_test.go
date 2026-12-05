@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -161,6 +162,8 @@ func storedTriggerIDs(t *testing.T, mgr *trigger.TriggerManagerImpl) []string {
 	for _, tr := range list {
 		ids = append(ids, tr.ID)
 	}
+	// ListTriggers returns map order; callers compare lists.
+	sort.Strings(ids)
 	return ids
 }
 
