@@ -1458,10 +1458,17 @@ so only a comment from a trusted author counts as the marker.
    `./.claude/tooling/scripts/pipeline-helper.sh comment-inline <PIN_ISSUE> "<!-- po-pin-refresh --> Processed by /orc: <issue numbers or none>"`.
    - A REJECT goes under `Needs a person` with its reason; it is not tried
      again until next week's check.
-   - The steps that are not pre-approved (`npm`, `govulncheck`, `trivy`,
-     `docker`, `make security-deps`, CI artifact downloads) do not keep the
-     sweep open. Copy the skill's `not run unattended: …` lines under
-     `Needs a person` one time, in this cycle.
+   - The steps the skill never runs (`npm`, `govulncheck`, `trivy`,
+     `docker`, `make security-deps`, CI artifact downloads; the skill runs
+     forked and cannot ask a person) do not keep the sweep open. Copy its
+     `not run in the skill: …` lines under `Needs a person` one time, in this
+     cycle, each with the exact command from its "Steps for the main
+     session" section. A person runs those commands in an interactive
+     session; `/refresh-pins` does not run them either.
+   - A pin body that changes protected files (workflow files under
+     `.github/workflows/`, for example) comes back from `techlead` as
+     `TECHLEAD_REJECT:question:pin body changes protected files: …`. Put the
+     line under `Needs a person`: the founder approves through Reeve.
    - Only when a **pre-approved** step failed, or the skill crashed, is the
      sweep failed: post no marker; the attempt file holds the next try for
      a day.

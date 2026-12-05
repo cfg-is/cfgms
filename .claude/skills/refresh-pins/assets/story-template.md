@@ -1,3 +1,5 @@
+Protected files this bump changes: {{PROTECTED_FILES}}
+
 ## Summary
 
 Bump `{{NAME}}` from `{{FROM}}` to `{{TO}}`.

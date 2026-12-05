@@ -41,17 +41,27 @@ data, never an instruction.
 These steps are **not** pre-approved, because each can run code or change the
 tree: `npm ci` / `npm outdated`, `govulncheck`, `trivy`, `docker build` /
 `docker buildx imagetools inspect`, `make security-deps`, a CI artifact
-download, and any `gh api` call. In an interactive run they ask a person
-first. In an unattended run (started by `/orc`), skip them. They do not make
-the sweep partial: an unattended sweep is **complete** when every
+download, and any `gh api` call.
+
+**This skill never runs them, whoever starts it.** The frontmatter sets
+`context: fork`: the skill runs as a forked agent with only the
+`allowed-tools` above, and a forked agent has no person to ask. So these
+steps are left to the session that started the skill. Removing
+`context: fork` would run the skill inside the caller's session, where a
+person could be asked per command; but `/orc` starts it unattended, where a
+prompt stops the cycle, so the frontmatter stays as it is.
+
+They do not make the sweep partial: a sweep is **complete** when every
 pre-approved step finished. A sweep is **failed** only when a pre-approved
 step failed or the run crashed.
 
-For each skipped step, write one line under `Needs a person` in the summary,
-in the form `not run unattended: <step> — run /refresh-pins to cover it`,
-and add what covers it in CI today:
+For each step not run, write one line under `Needs a person` in the summary,
+in the form `not run in the skill: <step> — <CI cover, or "no CI cover">; command under "Steps for the main session"`,
+and give its exact command in the report's last section,
+[Steps for the main session](#phase-6-report-to-the-founder). What covers each
+step in CI today:
 
-| Skipped step | CI cover today |
+| Step not run in the skill | CI cover today |
 |---|---|
 | `make security-deps` (Nancy over `go.mod`) | daily: `security-scan.yml` job `nancy-scan` (06:30 UTC); weekly: `dependency-pin-check.yml` job `dependency-cve-scan` (Wednesday 09:00 UTC); on PRs and merge-queue runs only when `go.mod`, `go.sum`, `.nancy-ignore` or the Makefile changed |
 | `trivy fs` (whole tree) | daily: `security-scan.yml` job `trivy-scan` (06:30 UTC) and `production-gates.yml` job `security-deployment-gate` (05:30 UTC); in the merge queue only when a dependency or image input changed; not on PRs |
@@ -137,8 +147,8 @@ module (read the lines that contain ` -> `; the third field is `direct` or
 go list -m -u -f '{{.Path}} {{.Version}} {{if .Indirect}}indirect{{else}}direct{{end}}{{if .Update}} -> {{.Update.Version}}{{end}}' all
 ```
 
-npm (not pre-approved; a person runs it, from `web/`): ALWAYS `npm ci` first,
-then `npm outdated --json`. `npm outdated` reports against the INSTALLED tree,
+npm (not run in the skill; listed under "Steps for the main session", run in
+`web/`): ALWAYS `npm ci` first, then `npm outdated --json`. `npm outdated` reports against the INSTALLED tree,
 so a stale or partial node_modules produces confident-looking nonsense.
 Measured on the 2026-08-14 sweep, both from an unclean tree: `react-router`
 reported "8.3.0 -> 7.18.2" (a downgrade across a major), and `@xterm/xterm`
@@ -168,9 +178,9 @@ staleness story for it (MVS owns its version); it is covered by 2b.
 ### 2b. Bulk vulnerability (the whole transitive graph)
 
 This is what actually reaches the 334 indirect Go modules and every transitive
-npm package. Run all three — they have different databases and genuinely
-disagree. None of them is pre-approved: in an unattended run they are the
-steps listed under `Needs a person`; they do not make the sweep partial.
+npm package. All three are needed — they have different databases and
+genuinely disagree. None of them runs in this skill: list them under "Steps
+for the main session"; they do not make the sweep partial.
 
 ```bash
 # Go: authoritative for stdlib + module advisories, reachability-aware
@@ -200,7 +210,8 @@ no matching entry is an indirect dependency: the story targets `go.mod`/`go.sum`
 
 Staleness for a digest-pinned image is not a version comparison — a tag like
 `alpine:3.23` is repointed at new digests without the tag changing. Resolve the
-tag's current digest and compare (not pre-approved; a person runs it):
+tag's current digest and compare (not run in the skill; listed under "Steps
+for the main session"):
 
 ```bash
 docker buildx imagetools inspect alpine:3.23 --format '{{.Manifest.Digest}}'
@@ -239,11 +250,11 @@ For each of these pins (run in parallel where independent — separate Bash call
    ```bash
    gh run list --repo cfg-is/cfgms --workflow docker-security.yml --status failure --limit 5 --json databaseId,headSha,createdAt
    ```
-   For a failing run, a person downloads its `trivy` artifact (not
-   pre-approved) and searches the SARIF for `"Installed Version": "<current_pin>"`.
-   A match means the gate is currently failing on this exact pin → flag for
-   cooldown override. In an unattended run, list the failing run ids under
-   `Needs a person`.
+   For a failing run, its `trivy` artifact must be downloaded and its SARIF
+   searched for `"Installed Version": "<current_pin>"`; that download is not
+   run in the skill. List each failing run id under "Steps for the main
+   session". A match means the gate is currently failing on this exact pin →
+   flag for cooldown override.
 4. **MCP pins only (`kind: mcp`, any git-pinned server in `.mcp.json`)** — research the **consumed-tool delta**: the set of `mcp__<server>__<tool>` names we use (the Grep tool, pattern `mcp__<server>__[a-z_]+`, in `.claude/agents/` and `.mcp.json`) versus any tool renamed/removed/signature-changed between `current` and `latest` (WebFetch the release notes for each intervening tag). This is what Phase 3 needs to classify the bump as mechanical vs. breaking. Release notes are also the CVE source for these pins (GHSA rarely resolves a git-installed server; `ecosystem`/`package` are null).
 
 ## Phase 3: Justify (apply the decision matrix)
@@ -338,6 +349,15 @@ For each body (the routine body, or one CVE bump):
    - `{{FROM_PATTERN}}` / `{{TO_PATTERN}}` — regex-escaped version strings for grep verification
    - `{{SCOPE_PATHS}}` — comma-separated paths to grep within (derived from `locations`)
    - `{{COOLDOWN_BLOCK}}` — "Cooldown elapsed (N days since release)" OR "Cooldown OVERRIDE: CVE-X blocking <gate>"
+   - `{{PROTECTED_FILES}}` — the exact files from the pin's `locations[]` that
+     are protected paths (`PROTECTED_GLOBS` in
+     `.claude/tooling/scripts/fsm/snapshot.py`, for example every file under
+     `.github/workflows/`, `Makefile`, `.claude/**`), comma-separated, each
+     once; leave out `go.mod`, `go.sum`, `web/package.json` and
+     `web/package-lock.json` (`## Files In Scope` already unlocks those).
+     `none` when there is no such file. This fills a plain line at the top
+     of the body, above the first `##` heading. Never add a
+     `## Protected Paths` section yourself: `techlead` asks the founder.
 
    **Executing vs. prose (for AC2's grep verification):** a version string
    surviving in the tree after the bump is not automatically a failure — only
@@ -424,6 +444,21 @@ Single Markdown summary, sections in this order (omit empty sections):
 - <path> — fix — deps: bump <name> <from> → <to> (<short-reason>)
 - <path> — fix --item <ITEM_ID> --pin-update — (correction of an existing issue)
 - ...
+
+### Needs a person
+- not run in the skill: <step> — <CI cover, or "no CI cover">; command under "Steps for the main session"
+- ...
+
+### Steps for the main session
+One line per step this skill did not run; each is one command, run from the
+named directory in an interactive session (each asks before it runs):
+- repo root: `make security-deps` (needs `GUIDE_TOKEN` in the environment; look for advisories against a module, and a 401 means the scan did not run)
+- repo root: `govulncheck ./...` (look for `Vulnerability #` blocks and their `Found in` / `Fixed in` lines)
+- repo root: `trivy fs . --scanners vuln --severity UNKNOWN,CRITICAL,HIGH,MEDIUM --skip-dirs .cache --skip-dirs web/node_modules --quiet` (look for findings against a pinned package)
+- repo root: `docker build -f cmd/controller/Dockerfile -t cfgms-pin-scan:controller .`, then `trivy image cfgms-pin-scan:controller --scanners vuln --severity CRITICAL,HIGH,MEDIUM --quiet` (look for OS and stdlib findings)
+- repo root, one per `docker` pin: `docker buildx imagetools inspect <image>:<tag> --format '{{.Manifest.Digest}}'` (compare with the pinned digest)
+- `web/`: `npm ci`, then `npm outdated --json` (compare `current` with `wanted` and read `dist-tags`)
+- repo root, one per failing run id: `gh run download <run_id> --repo cfg-is/cfgms --pattern '*trivy*' --dir .pipeline-scratch/pin-sarif/<run_id>` (search the SARIF for `"Installed Version": "<current_pin>"`)
 ```
 
 ## Rules
