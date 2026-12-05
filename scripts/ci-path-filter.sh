@@ -155,7 +155,10 @@ suite_specs() {
         controller_integration)
             echo "test||CI_TEST_PACKAGES"
             echo "build||./cmd/controller ./cmd/steward"
-            echo "build|cfgms_test_endpoints|./cmd/controller" ;;
+            echo "build|cfgms_test_endpoints|./cmd/controller"
+            # Built with `go build` at test time by
+            # test/integration/transport/module_distribution_test.go.
+            echo "build||./cmd/cfg ./features/steward/execution/testdata/yaml_module" ;;
         postgres)
             echo "test||./pkg/testing/storage/... ./features/controller/server/..."
             echo "test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/..." ;;
@@ -218,6 +221,22 @@ suite_reviewed() {
         *) ;;
     esac
 }
+
+# Rule 4b: test files that run `go build` (exec.Command plus a "build"
+# argument) were reviewed: each package they build is a build spec in
+# suite_specs. An unreviewed one makes ANY `.go` change run the suite, because
+# the filter cannot see what it builds. Paths are test files, not packages, so
+# a new builder in a reviewed package is caught too.
+suite_builders_reviewed() {
+    case "$1" in
+        controller_integration)
+            # Builds ./cmd/cfg and features/steward/execution/testdata/yaml_module.
+            printf '%s\n' test/integration/transport/module_distribution_test.go ;;
+        *) ;;
+    esac
+}
+GO_BUILD_MARKER_EXEC='exec\.Command'
+GO_BUILD_MARKER_ARG='"build"'
 
 # Rule 5: known not to affect a closure suite (when not matched above).
 IRRELEVANT_PREFIXES=(
@@ -308,8 +327,17 @@ if [ "$mode" = "filter" ]; then
         [ -n "$base_arg" ] && [ -n "$head_arg" ] || fail_closed "need --files, or both --base and --head"
         [[ "$base_arg" =~ ^[0-9a-f]{7,64}$ ]] || fail_closed "--base '${base_arg}' is not a commit id"
         [[ "$head_arg" =~ ^[0-9a-f]{7,64}$ ]] || fail_closed "--head '${head_arg}' is not a commit id"
-        git -C "$root" diff --name-only --no-renames "${base_arg}...${head_arg}" > "$work/changed.txt" 2> "$work/diff.err" \
+        # -z and core.quotePath=false: names arrive raw and NUL-separated, so a
+        # non-ASCII name is not C-quoted into a path that matches nothing.
+        git -C "$root" -c core.quotePath=false diff -z --name-only --no-renames "${base_arg}...${head_arg}" \
+            > "$work/changed.z" 2> "$work/diff.err" \
             || fail_closed "git diff ${base_arg}...${head_arg} failed: $(head -c 300 "$work/diff.err" | tr '\n' ' ')"
+        # The rest of the filter is line-based: a name holding a newline cannot
+        # be matched reliably, so it fails closed.
+        if [ "$(tr -cd '\n' < "$work/changed.z" | wc -c)" -ne 0 ]; then
+            fail_closed "a changed path contains a newline"
+        fi
+        tr '\0' '\n' < "$work/changed.z" > "$work/changed.txt" || fail_closed "cannot split the changed-file list"
     fi
     sed -i 's/\r$//; s/^\.\///; /^[[:space:]]*$/d' "$work/changed.txt" || fail_closed "cannot normalise the changed-file list"
     [ -s "$work/changed.txt" ] || fail_closed "the changed-file list is empty"
@@ -411,11 +439,15 @@ compute_suite() {
     local marker dir file pkg
     marker=$(read_smoke_marker) || fail_closed "cannot read SMOKE_MARKER from scripts/windows-pr-filter.sh"
     : > "$base.markers.abs"
+    : > "$base.builders.abs"
     while IFS=$'\t' read -r dir file; do
         [ -n "$dir" ] || continue
         [ -r "$dir/$file" ] || fail_closed "cannot read test file $dir/$file"
         if grep -qE "$marker" "$dir/$file"; then
             printf 'D\t%s\n' "$dir" >> "$base.markers.abs"
+        fi
+        if grep -qE "$GO_BUILD_MARKER_EXEC" "$dir/$file" && grep -qF "$GO_BUILD_MARKER_ARG" "$dir/$file"; then
+            printf 'F\t%s\n' "$dir/$file" >> "$base.builders.abs"
         fi
     done < "$base.tf"
     relativize "$base.markers.abs" | awk -F'\t' '{ print $2 }' | sort -u > "$base.markers" \
@@ -429,11 +461,22 @@ compute_suite() {
             printf '%s\n' "$pkg" >> "$base.scanners"
         fi
     done < "$base.markers"
+    # Rule 4b.
+    relativize "$base.builders.abs" | awk -F'\t' '{ print $2 }' | sort -u > "$base.builders" \
+        || fail_closed "cannot relativize $suite go-build test files"
+    suite_builders_reviewed "$suite" | sort -u > "$base.builders.reviewed"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if ! grep -qxF "$file" "$base.builders.reviewed"; then
+            echo "::warning::ci-path-filter: $file ($suite) runs go build and is not classified in suite_builders_reviewed — any .go change runs $suite" >&2
+            printf '%s\n' "$file" >> "$base.scanners"
+        fi
+    done < "$base.builders"
 }
 
 case "$mode" in
     print-closure) compute_suite "$print_suite"; cat "$work/$print_suite.dirs"; exit 0 ;;
-    print-markers) compute_suite "$print_suite"; cat "$work/$print_suite.markers"; exit 0 ;;
+    print-markers) compute_suite "$print_suite"; cat "$work/$print_suite.markers" "$work/$print_suite.builders"; exit 0 ;;
 esac
 
 # Directories holding a .go file in the evaluated tree (rule 5).
