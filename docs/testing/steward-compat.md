@@ -162,7 +162,7 @@ the release commit.
 
 ### Proving a harness change before merge
 
-Dispatch the workflow on the branch, then check the `steward-compat-e2e` job:
+Dispatch the workflow on the branch, then check the `steward-compat-e2e (run)` job:
 
 ```bash
 gh workflow run steward-compat-e2e.yml --ref <branch>

@@ -202,12 +202,12 @@ posted by a gate job that stubs on one event and path-gates on another; see
 
 | Context name | Real run | Stub |
 |---|---|---|
-| `unit-tests` | `test-suite.yml` | `documentation.yml` |
-| `integration-tests` | `test-suite.yml` (daily, dispatch, push to main) | `test-suite.yml` gate (PR and queue); `documentation.yml` |
-| `Build Gate` | `cross-platform-build.yml` (Postgres leg path-gated in the queue) | `documentation.yml` |
-| `security-deployment-gate` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` |
-| `Controller Integration Tests (Linux)` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` |
-| `trivy-scan` | `security-scan.yml` (queue, path-gated) | `security-scan.yml` gate (PR); `documentation.yml` |
+| `unit-tests` | `test-suite.yml` | none |
+| `integration-tests` | `test-suite.yml` (daily, dispatch, push to main) | `test-suite.yml` gate (every PR and the queue) |
+| `Build Gate` | `cross-platform-build.yml` (Postgres leg path-gated in the queue) | `documentation.yml` (docs-only PRs only) |
+| `security-deployment-gate` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
+| `Controller Integration Tests (Linux)` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
+| `trivy-scan` | `security-scan.yml` (queue, path-gated) | `security-scan.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
 | `CodeQL` | `codeql-analysis.yml` | `codeql-stub.yml` |
 | `zizmor` | `zizmor.yml` (PR, path-gated to `.github/**`) | `zizmor.yml` gate (queue) |
 | `frontend-checks` | `frontend-ci.yml` | none |

@@ -70,6 +70,13 @@ and `scripts/test-scripts.sh` pins them per event.
 | `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch |
 | Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
 
+**Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their
+context on any PR that touched a doc or a workflow file, so on a code PR the stub
+passed before the real check (PR #6712: `Build Gate` 10.5 minutes early). They now
+post only when a `docs-only` job, using the base branch's filter (suite `nondocs`),
+says every file is documentation; the `integration-tests` stub is gone because
+`test-suite.yml`'s gate posts that context on every PR.
+
 **Catch rates behind the decision** (45-day window of queue runs, pulled 2026-12-04 for the
 CI trim plan):
 

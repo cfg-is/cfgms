@@ -15,8 +15,8 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 
 | Context name | Source workflow |
 |---|---|
-| `unit-tests` | `test-suite.yml` (PR/merge_group) or `documentation.yml` stub |
-| `integration-tests` | `test-suite.yml` gate job: a passing stub on PR and in the queue; the suite runs daily, on dispatch and on push to main. `documentation.yml` stub on docs-only PRs |
+| `unit-tests` | `test-suite.yml` (PR/merge_group) |
+| `integration-tests` | `test-suite.yml` gate job: a passing stub on every PR (docs-only included) and in the queue; the suite runs daily, on dispatch and on push to main |
 | `Build Gate` | `cross-platform-build.yml` (queue; Postgres leg path-gated) / `cross-platform-build-pr.yml` (PR) or `documentation.yml` stub |
 | `security-deployment-gate` | `production-gates.yml` gate job: PR stub; queue scan only when a dependency or image input changed. `documentation.yml` stub on docs-only PRs |
 | `Controller Integration Tests (Linux)` | `production-gates.yml` gate job: PR stub; queue suite only when its package closure changed. `documentation.yml` stub on docs-only PRs |
@@ -28,13 +28,24 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | `fleet-e2e-tests` | `fleet-e2e.yml` (queue) or `fleet-e2e-pr-stub.yml` (PR) |
 | `steward-compat-e2e` | `steward-compat-e2e.yml` gate job: queue stub; the suite runs daily on develop, on `release/**` and `v*` tag pushes and on dispatch. `fleet-e2e-pr-stub.yml` on PRs |
 
-Docs-only PRs are served by stub jobs in `documentation.yml` (paths-filtered to
-`docs/**`, `*.md`, `.claude/**`) for the seven contexts that have one. Every one of
-those stubs is gated `if: github.event_name == 'pull_request'` (#3189): the workflow
-still triggers on `merge_group`, but each stub job skips there, so in the queue the
-real job is the sole poster of its context. Do not add `merge_group` back to a stub
-— a stub that posts green in the queue lets a PR merge before the real job it stands
-in for has finished.
+Docs-only PRs are served by stub jobs in `documentation.yml` for the four contexts
+whose real workflow is paths-ignored for documentation (`Build Gate`,
+`security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan`),
+plus the advisory `security-validation`. `documentation.yml` also triggers on a code
+PR that touches a doc or a workflow file, and a stub that posted there passed before
+the real check reported (PR #6712: its `Build Gate` passed 10.5 minutes early). So
+each stub `needs:` the `docs-only` job, which lists the PR's files through the API
+and classifies them with the base branch's `scripts/ci-path-filter.sh` (suite
+`nondocs`, the same documentation set the real workflows paths-ignore). A stub takes
+its context name only when that printed `nondocs=false`; otherwise it is skipped
+and named `<context> (not a docs-only pull request)`. Any defect yields
+`nondocs=true`: on a real docs-only PR the contexts then stay missing and the PR
+blocks visibly. `integration-tests` has no stub: `test-suite.yml`'s gate posts it on
+every PR. `test_ci_required_context_posters` checks one poster per context on a
+docs-only PR and only the real one on a PR that changes code beside docs. The stubs
+never post in the queue (#3189): do not add `merge_group` back to this workflow — a
+stub that posts green in the queue lets a PR merge before the real job it stands in
+for has finished.
 
 An event-gated stub is weaker than it looks: a job whose `if:` is false still posts
 a check run with conclusion `skipped`, and GitHub accepts that as satisfying a
@@ -146,7 +157,7 @@ notifies anyone of a failed scheduled run yet.
 **Jobs**:
 - `unit-tests` — `make check-stdlib-completeness` (ADR-016 clause 6 gate) then `make test` with `CFGMS_TEST_INTEGRATION=0`; every PR; emits the `unit-tests` required context
 - `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and push to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
-- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on code PRs and in the merge queue (skipped on docs-only PRs, where `documentation.yml` posts it); on other events it reports the real result as `integration-tests (<event>)`
+- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR (docs-only included; it is the only PR-side poster) and in the merge queue; on other events it reports the real result as `integration-tests (<event>)`
 - `cross-feature-tests` / `production-readiness` / `synthetic-monitoring` — workflow_dispatch `all`/`full` level only
 
 **Runtime**: unit-tests ~5 min per leg (measured 2026-09-24 from PR runs); integration-tests not yet measured after #4220.
@@ -184,7 +195,7 @@ so it can post nothing in the queue, not even a skipped run.
 **Triggers**: Merge Group only (not pull_request — moved off PR per #2550 audit)
 
 **Jobs**:
-- `fleet-e2e-tests` — runs fleet end-to-end scenario tests; emits the `fleet-e2e-tests` context (required check in develop ruleset via `documentation.yml` stub on docs PRs)
+- `fleet-e2e-tests` — runs fleet end-to-end scenario tests; emits the `fleet-e2e-tests` context (required in the develop ruleset; `fleet-e2e-pr-stub.yml` posts it on PRs)
 
 **Runtime**: ~10–20 min
 
@@ -382,7 +393,8 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 - `validate-claude-md` — verifies CLAUDE.md contains required structural concepts and that all internal file references resolve; runs on `pull_request` and `push` (blocking)
 - `validate-roadmap` — checks `docs/product/roadmap.md` format; runs on `pull_request` and `push`
 - `documentation-summary` — step summary aggregating both jobs
-- Stub jobs: `unit-tests`, `integration-tests`, `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `fleet-e2e-tests`, `trivy-scan` — satisfy all required check contexts for docs-only PRs
+- `docs-only` — PR only: lists the PR's files through the API and runs the base branch's `scripts/ci-path-filter.sh ... nondocs`; prints `nondocs=false` only for a docs-only PR (fail closed)
+- Stub jobs: `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan` and the advisory `security-validation` — each posts its context only when `docs-only` printed `nondocs=false`; on any other PR it is skipped under `<context> (not a docs-only pull request)`. `unit-tests`, `integration-tests` and `fleet-e2e-tests` are posted by their own workflows on every PR
 
 **Runtime**: <1 min per job
 
