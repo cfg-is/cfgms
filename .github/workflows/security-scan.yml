@@ -226,7 +226,7 @@ jobs:
   #                 because `changes` succeeded and said deps=false
   #   main, tags, dispatch, schedule  passes only when the scan succeeded
   trivy-scan-gate:
-    name: trivy-scan
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
     needs: [changes, trivy-scan]
     if: always()
     runs-on: ubuntu-latest
@@ -309,7 +309,14 @@ jobs:
         echo "📦 Running Nancy Go Dependency Scan"
         if [ -z "${GUIDE_TOKEN:-}" ] && { [ "$IS_FORK_PR" = "true" ] || [ "$IS_BOT_PR" = "true" ]; }; then
           echo "⏭️  Fork or bot pull request: GUIDE_TOKEN is unavailable to this run."
-          echo "   Dependency scanning runs against this change in the merge queue."
+          echo "   The merge queue scans this change when it touches go.mod, go.sum, .nancy-ignore or the Makefile."
+          echo "::notice title=nancy-scan skipped::GUIDE_TOKEN is unavailable to a fork or bot pull request; no dependency scan ran on this run. The merge queue scans when go.mod, go.sum, .nancy-ignore or the Makefile changed."
+          {
+            echo "### nancy-scan: skipped (no GUIDE_TOKEN)"
+            echo ""
+            echo "This fork or bot pull request cannot read \`GUIDE_TOKEN\`, so no dependency scan ran here."
+            echo "The merge queue scans the change when it touches \`go.mod\`, \`go.sum\`, \`.nancy-ignore\` or the Makefile; the daily run scans develop."
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "status=skipped-no-token" >> "$GITHUB_OUTPUT"
           echo "issues-found=false" >> "$GITHUB_OUTPUT"
           exit 0
@@ -485,16 +492,17 @@ jobs:
         echo ""
 
         # A fork or bot PR cannot reach the Sonatype Guide token. That skip is
-        # only acceptable on such a PR, and only because the merge queue
-        # scans the Go module graph with the secret before anything merges.
-        # Anywhere else it is a failure.
+        # only acceptable on such a PR: the merge queue scans with the secret
+        # whenever the change touches a Nancy input (go.mod, go.sum,
+        # .nancy-ignore, Makefile), and the daily run scans develop. Anywhere
+        # else it is a failure.
         if [ "$NANCY_STATUS" = "skipped-no-token" ]; then
           if [ "$IS_FORK_PR" != "true" ] && [ "$IS_BOT_PR" != "true" ]; then
             echo "❌ Nancy reported a missing-token skip outside a fork or bot pull request"
             echo "issues-found=true" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          echo "ℹ️  Nancy skipped: fork and bot PRs have no GUIDE_TOKEN; the merge queue scans this change."
+          echo "ℹ️  Nancy skipped: fork and bot PRs have no GUIDE_TOKEN; the merge queue scans this change if it touches a Nancy input."
         fi
 
         # A job's absence is only acceptable on an event it does not run on,
