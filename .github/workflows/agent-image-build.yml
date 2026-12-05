@@ -6,8 +6,10 @@ name: Agent Image Build
 # first signal was the host's image-staleness gate refusing every agent launch.
 #
 # One always-run job posts the `Agent Image Build` context on every
-# pull_request and merge_group, so the context can be made required without
-# stranding PRs that do not touch the image. The decision to build is made
+# pull_request, so the context can be made required without stranding PRs that
+# do not touch the image. There is no merge_group run (CI trim, 2026-12-04):
+# the context is not required, and the queue rebuilt the image the PR had just
+# built. If the context is ever made required, the queue needs a poster again. The decision to build is made
 # INSIDE the job by the changed-files gate below, not by a trigger-level
 # `paths:` filter and not by an `if:` on the job. There is deliberately no
 # separate stub workflow and no job-level `if:`: a skipped run satisfies a
@@ -21,7 +23,6 @@ name: Agent Image Build
 on:
   pull_request:
     branches: [ develop, main ]
-  merge_group:
   workflow_dispatch:
 
 permissions: {}
@@ -113,8 +114,8 @@ jobs:
         id: gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -uo pipefail
 

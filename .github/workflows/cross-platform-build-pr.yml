@@ -23,6 +23,16 @@ name: Cross-Platform Build Validation (PR)
 # DO NOT add `merge_group:` to this file. The queue-side `Build Gate` must be
 # posted only by cross-platform-build.yml's `build-gate` job.
 #
+# The `schedule` and `workflow_dispatch` triggers below run every Windows leg
+# with no change filter on the default branch (CI trim, founder decision
+# F1 = A, 2026-12-02): pull requests skip a Windows leg whose package closure
+# they do not touch (scripts/windows-pr-filter.sh), so a daily full run
+# catches flakes and anything the filter misses. Neither event is a merge
+# queue event, so the invariant above holds. Neither posts a `Build Gate`
+# check either: build-gate-pr-stub runs on pull_request only. A failed
+# scheduled run shows only on the Actions run page; nothing notifies anyone of
+# it yet (follow-up, see docs/development/ci-test-tiers.md).
+#
 # Issue #4219: the PR side used to be cross-compile-check alone, with every
 # native build/test deferred to the queue — but 15 of the last 15 queue
 # `Cross-Platform Build Validation` failures (measured 2026-09-22) were
@@ -53,9 +63,14 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - '.editorconfig'
+  # Daily full Windows run (see the file-level comment). The macOS legs are
+  # not part of it: `changes` emits macos=false on these events.
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -81,24 +96,33 @@ jobs:
   # would ship untested code. The `Build Gate` accepts a skipped macOS leg only
   # through scripts/macos-gate-rule.sh.
   #
-  # `postgres` (Issue #6133) is `true` when the PR can affect the real-Postgres
-  # database provider tests and `false` only when scripts/pr-postgres-filter.sh
-  # ran to completion over a non-empty list and matched no trigger path. It
-  # fails closed the same way. It gates only the advisory
-  # `postgres-integration-pr` job, which is not a `Build Gate` input.
+  # The six `win_*` outputs (CI trim, F1 = A) say, per Windows leg, whether the
+  # PR can affect it: `false` only when scripts/windows-pr-filter.sh ran to
+  # completion and found no changed file in that leg's GOOS=windows package
+  # closure, its extra paths or its smoke rule. They fail closed the same way
+  # as `macos` (any defect yields `true` for every leg), and the `Build Gate`
+  # accepts a skipped Windows leg only through scripts/macos-gate-rule.sh with
+  # that leg's output. On `schedule` / `workflow_dispatch` every `win_*` output
+  # is `true` and `macos` is `false`.
   changes:
     permissions:
       contents: read
       pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.filter.outputs.code }}
       macos: ${{ steps.macos.outputs.macos }}
-      postgres: ${{ steps.postgres.outputs.postgres }}
+      win_api: ${{ steps.windows.outputs.win_api }}
+      win_controller: ${{ steps.windows.outputs.win_controller }}
+      win_steward: ${{ steps.windows.outputs.win_steward }}
+      win_cmd: ${{ steps.windows.outputs.win_cmd }}
+      win_cmd_steward: ${{ steps.windows.outputs.win_cmd_steward }}
+      win_rest: ${{ steps.windows.outputs.win_rest }}
     steps:
-      # Checkout (the PR merge ref) and Go are only for the macOS filter below,
-      # which evaluates the GOOS=darwin package closure with `go list`.
+      # Checkout (the PR merge ref) and Go are only for the macOS and Windows
+      # filters below, which evaluate the GOOS=darwin / GOOS=windows package
+      # closures with `go list`.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -131,8 +155,16 @@ jobs:
           # The PR payload's own file count, used below to prove the API list
           # is complete. Not capped the way GET /pulls/{n}/files is.
           PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+
+          # The daily / manual full run has no PR file list: it is a code run.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "${EVENT_NAME} run — no PR file list; running the full Windows set"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # THIS GATE MUST FAIL CLOSED, same as test-suite.yml's `changes` job.
           # `code=false` skips the Windows/macOS/e2e legs below; every defect in
@@ -223,8 +255,16 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CODE: ${{ steps.filter.outputs.code }}
           CODE_DEFECT: ${{ steps.filter.outputs.defect }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -uo pipefail
+
+          # The daily / manual run is the full Windows run only.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "${EVENT_NAME} run — the macOS legs are not part of it"
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           if [ "$CODE" = "false" ]; then
             echo "Documentation-only PR — macOS legs will be skipped"
@@ -258,45 +298,77 @@ jobs:
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
 
-      # Decide whether the real-Postgres database provider job runs (Issue
-      # #6133). FAILS CLOSED: every path that is not a completed "no trigger
-      # path changed" run of scripts/pr-postgres-filter.sh emits postgres=true.
-      - name: Detect database provider changes
-        id: postgres
+      # Decide, per leg, whether the nine native Windows legs run (CI trim,
+      # F1 = A). FAILS CLOSED: every path that is not a completed run of
+      # scripts/windows-pr-filter.sh with six well-formed lines emits true for
+      # every leg.
+      - name: Detect Windows package closure changes
+        id: windows
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CODE: ${{ steps.filter.outputs.code }}
           CODE_DEFECT: ${{ steps.filter.outputs.defect }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -uo pipefail
 
-          # A defective or unresolved file listing leaves changed_files.txt
-          # untrustworthy: run the job rather than guess.
-          if { [ "$CODE" != "true" ] && [ "$CODE" != "false" ]; } || [ "$CODE_DEFECT" = "true" ]; then
-            echo "::warning::file listing was unresolved or defective (code=${CODE:-<unset>}, defect=${CODE_DEFECT:-<unset>}) — running the Postgres job"
-            echo "postgres=true" >> "$GITHUB_OUTPUT"
+          legs="win_api win_controller win_steward win_cmd win_cmd_steward win_rest"
+          emit_all() {
+            for leg in $legs; do
+              echo "${leg}=$1"
+              echo "${leg}=$1" >> "$GITHUB_OUTPUT"
+            done
+          }
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "${EVENT_NAME} run — every Windows leg runs, no filter"
+            emit_all true
+            exit 0
+          fi
+          if [ "$CODE" = "false" ]; then
+            echo "Documentation-only PR — Windows legs will be skipped"
+            emit_all false
+            exit 0
+          fi
+          if [ "$CODE" != "true" ] || [ "$CODE_DEFECT" = "true" ]; then
+            echo "::warning::code classification was unresolved or defective (code=${CODE:-<unset>}, defect=${CODE_DEFECT:-<unset>}) — running every Windows leg"
+            emit_all true
             exit 0
           fi
 
-          # Pre-rename names, so a file moved out of a trigger path still
-          # triggers. Separate from changed_files.txt, which the completeness
-          # check above compares against the PR's file count.
-          pg_rename_status=0
+          # Pre-rename names go in their own file so the `listed ==
+          # changed_files` completeness check above is not affected.
+          win_rename_status=0
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
             --paginate --jq '.[] | select(.previous_filename != null) | .previous_filename' \
-            > pg_renamed_files.txt || pg_rename_status=$?
-          if [ "$pg_rename_status" -ne 0 ]; then
-            echo "::warning::gh api exited ${pg_rename_status} listing renamed files — running the Postgres job"
-            echo "postgres=true" >> "$GITHUB_OUTPUT"
+            > win_renamed_files.txt || win_rename_status=$?
+          if [ "$win_rename_status" -ne 0 ]; then
+            echo "::warning::gh api exited ${win_rename_status} listing renamed files — running every Windows leg"
+            emit_all true
             exit 0
           fi
 
-          pg_filter_status=0
-          result=$(bash scripts/pr-postgres-filter.sh --files changed_files.txt --renamed pg_renamed_files.txt) || pg_filter_status=$?
-          if [ "$pg_filter_status" -ne 0 ] || { [ "$result" != "postgres=true" ] && [ "$result" != "postgres=false" ]; }; then
-            echo "::warning::Postgres filter exited ${pg_filter_status} with unexpected output '${result}' — running the Postgres job"
-            result="postgres=true"
+          win_filter_status=0
+          result=$(bash scripts/windows-pr-filter.sh --files changed_files.txt --renamed win_renamed_files.txt) || win_filter_status=$?
+          # Accept the output only when it is exactly the six legs, in order,
+          # each true or false.
+          ok=true
+          [ "$win_filter_status" -eq 0 ] || ok=false
+          i=0
+          for leg in $legs; do
+            i=$((i + 1))
+            line=$(printf '%s\n' "$result" | sed -n "${i}p")
+            case "$line" in
+              "${leg}=true"|"${leg}=false") ;;
+              *) ok=false ;;
+            esac
+          done
+          [ "$(printf '%s\n' "$result" | wc -l)" -eq 6 ] || ok=false
+          if [ "$ok" != true ]; then
+            echo "::warning::Windows filter exited ${win_filter_status} with unexpected output '${result}' — running every Windows leg"
+            emit_all true
+            exit 0
           fi
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
@@ -365,7 +437,9 @@ jobs:
         echo "- Windows (AMD64) — windows-* legs" >> $GITHUB_STEP_SUMMARY
         echo "- macOS (ARM64) — macos-* legs" >> $GITHUB_STEP_SUMMARY
 
-  # Native Windows unit-test legs (Issue #4219). No -race, matching the queue's
+  # Native Windows unit-test legs (Issue #4219). Each leg runs only when the
+  # PR can affect it (`changes.outputs.win_*`, scripts/windows-pr-filter.sh,
+  # CI trim F1 = A); the schedule runs all of them. No -race, matching the queue's
   # Native Build (Windows) job — Windows -race support is out of scope for this
   # story. Partitioned by measured serial per-package wall time on
   # windows-latest (queue run 35678629960, job 106590441360) to keep each leg
@@ -378,7 +452,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_api == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -425,7 +499,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_controller == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -473,7 +547,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -521,7 +595,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_cmd == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -573,7 +647,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_cmd_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -621,7 +695,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_cmd_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -669,7 +743,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_cmd_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -717,7 +791,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_cmd_steward == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -765,7 +839,7 @@ jobs:
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.win_rest == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -1341,66 +1415,6 @@ jobs:
     - name: Run Full E2E Test Suite (no Docker)
       run: go test -v -race -timeout=20m ./test/e2e/... -run "TestE2EScenarios"
 
-  # Real-Postgres run of the database provider on pull requests that change it
-  # (Issue #6133). Until now these tests ran only in the merge queue
-  # (cross-platform-build.yml `postgres-integration`), so a database PR reached
-  # review with its Postgres tests never executed.
-  #
-  # ADVISORY: this job is deliberately NOT in `build-gate-pr-stub`'s `needs:`
-  # and does not carry the name of any required context. A skipped run
-  # therefore satisfies nothing and the queue-side `Build Gate` topology is
-  # untouched. Making it required is a separate decision.
-  #
-  # Setup is the same make targets as the queue job; the credentials are
-  # generated into `.env.test` at run time, so no repository secret is used and
-  # the job also runs on fork pull requests.
-  postgres-integration-pr:
-    name: Postgres Integration Tests (PR)
-    permissions:
-      contents: read
-    needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    if: needs.changes.outputs.postgres == 'true'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234), same key as the queue job.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-
-    - name: Download dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Start Docker test services
-      run: make test-integration-setup
-
-    - name: Run Postgres-backed database provider tests
-      run: |
-        set -a
-        source .env.test
-        set +a
-        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/storage/providers/database/...
-
-    - name: Stop Docker test services
-      if: always()
-      run: make test-integration-cleanup
-
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where
   # cross-platform-build.yml's `build-gate` job posts the authoritative result
@@ -1433,10 +1447,14 @@ jobs:
       - macos-brew-live
       - e2e
     runs-on: ubuntu-latest
-    if: always()
+    # Pull requests only. The daily schedule and a manual dispatch run every
+    # leg on the default branch, but must not post a `Build Gate` check there:
+    # it would land on the branch head, where the test cell counts a failed
+    # required check name as not green. Their leg results are on the run page.
+    if: always() && github.event_name == 'pull_request'
     steps:
     # Only to read scripts/macos-gate-rule.sh, the acceptance rule for a
-    # skipped macOS leg.
+    # skipped macOS or Windows leg.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
@@ -1467,6 +1485,12 @@ jobs:
         CHANGES_RESULT: ${{ needs.changes.result }}
         CODE_CHANGES: ${{ needs.changes.outputs.code }}
         MACOS_CHANGES: ${{ needs.changes.outputs.macos }}
+        WIN_API_CHANGES: ${{ needs.changes.outputs.win_api }}
+        WIN_CONTROLLER_CHANGES: ${{ needs.changes.outputs.win_controller }}
+        WIN_STEWARD_CHANGES: ${{ needs.changes.outputs.win_steward }}
+        WIN_CMD_CHANGES: ${{ needs.changes.outputs.win_cmd }}
+        WIN_CMD_STEWARD_CHANGES: ${{ needs.changes.outputs.win_cmd_steward }}
+        WIN_REST_CHANGES: ${{ needs.changes.outputs.win_rest }}
       run: |
         echo "## Build Gate Results (PR)" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
@@ -1495,6 +1519,7 @@ jobs:
         echo "| E2E (no Docker) | $E2E_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Docker Integration + Queue Re-validation | deferred to merge queue |" >> $GITHUB_STEP_SUMMARY
         echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
+        echo "| Windows change detection | api=${WIN_API_CHANGES:-<unset>}, controller=${WIN_CONTROLLER_CHANGES:-<unset>}, steward=${WIN_STEWARD_CHANGES:-<unset>}, cmd=${WIN_CMD_CHANGES:-<unset>}, cmd/steward=${WIN_CMD_STEWARD_CHANGES:-<unset>}, rest=${WIN_REST_CHANGES:-<unset>} |" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
 
         # THIS AGGREGATION MUST FAIL CLOSED, same as test-suite.yml's
@@ -1531,7 +1556,7 @@ jobs:
           docs_only=no
         fi
 
-        for result in "$WINDOWS_API_RESULT" "$WINDOWS_CONTROLLER_RESULT" "$WINDOWS_STEWARD_RESULT" "$WINDOWS_CMD_RESULT" "$WINDOWS_CMD_STEWARD_1_RESULT" "$WINDOWS_CMD_STEWARD_2_RESULT" "$WINDOWS_CMD_STEWARD_3_RESULT" "$WINDOWS_CMD_STEWARD_4_RESULT" "$WINDOWS_REST_RESULT" "$MACOS_COMPILE_RESULT" "$E2E_RESULT"; do
+        for result in "$MACOS_COMPILE_RESULT" "$E2E_RESULT"; do
           if [ "$result" = "success" ]; then
             continue
           fi
@@ -1549,6 +1574,20 @@ jobs:
         for result in "$MACOS_PROVIDERS_RESULT" "$MACOS_STEWARD_RESULT" "$MACOS_CMD_STEWARD_1_RESULT" "$MACOS_CMD_STEWARD_2_RESULT" "$MACOS_CMD_STEWARD_3_RESULT" "$MACOS_CMD_STEWARD_4_RESULT" "$MACOS_REST_1_RESULT" "$MACOS_REST_2_RESULT"; do
           bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$result" || fail=1
         done
+
+        # The nine Windows legs (CI trim, F1 = A) are skipped when the PR does
+        # not touch that leg's GOOS=windows closure. The same rule script
+        # accepts `skipped` only when `changes` succeeded AND the leg's own
+        # win_* output is exactly `false`.
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_API_CHANGES" "$WINDOWS_API_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CONTROLLER_CHANGES" "$WINDOWS_CONTROLLER_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_STEWARD_CHANGES" "$WINDOWS_STEWARD_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CMD_CHANGES" "$WINDOWS_CMD_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CMD_STEWARD_CHANGES" "$WINDOWS_CMD_STEWARD_1_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CMD_STEWARD_CHANGES" "$WINDOWS_CMD_STEWARD_2_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CMD_STEWARD_CHANGES" "$WINDOWS_CMD_STEWARD_3_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_CMD_STEWARD_CHANGES" "$WINDOWS_CMD_STEWARD_4_RESULT" Windows || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$WIN_REST_CHANGES" "$WINDOWS_REST_RESULT" Windows || fail=1
 
         # The live root-to-owner job (Issue #6464) has the same skip rule but is
         # judged by its own call, not by the unit-leg loop above.

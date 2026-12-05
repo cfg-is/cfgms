@@ -24,7 +24,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | `CLA signature check` | `cla-check.yml` — no stub |
 | `frontend-checks` | `frontend-ci.yml` — no stub |
 | `trivy-scan` | `security-scan.yml` or `documentation.yml` stub |
-| `CodeQL` | `codeql-analysis.yml` or `codeql-stub.yml` |
+| `CodeQL` | `codeql-analysis.yml` or `codeql-stub.yml`; in the queue, the `CodeQL` job of `codeql-analysis.yml` as a stub (the analysis runs on the PR) |
 
 Docs-only PRs are served by stub jobs in `documentation.yml` (paths-filtered to
 `docs/**`, `*.md`, `.claude/**`) for the seven contexts that have one. Every one of
@@ -38,7 +38,7 @@ An event-gated stub is weaker than it looks: a job whose `if:` is false still po
 a check run with conclusion `skipped`, and GitHub accepts that as satisfying a
 required check. Exclusivity is therefore enforced by **trigger**, not by `if:`:
 
-- `cross-platform-build-pr.yml` — `pull_request` only
+- `cross-platform-build-pr.yml` — `pull_request` (plus `schedule` / `workflow_dispatch` for the daily full Windows run; neither is a queue event)
 - `cross-platform-build.yml` — `merge_group` / `workflow_dispatch` only
 - `documentation.yml` — **no `merge_group` trigger at all**
 
@@ -73,24 +73,24 @@ that never creates a check run blocks the merge queue indefinitely.
 
 #### `cross-platform-build-pr.yml` — Cross-Platform Build Validation (PR)
 
-**Triggers**: Pull Requests to main/develop **only** — deliberately no `merge_group`,
+**Triggers**: Pull Requests to main/develop, plus a daily `schedule` and `workflow_dispatch` that run every Windows leg with no filter — deliberately no `merge_group`,
 so it can post nothing in the queue, not even a skipped run.
 
 **Jobs**:
 - `cross-compile-check` — `make build-cross-validate` for all targets (Linux/macOS/Windows AMD64+ARM64)
-- `changes` — classifies the PR's files. Emits `code` (not documentation-only; gates the Windows, e2e and compile legs) and `macos` (Issue #5974)
-- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, gated on `code`. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
+- `changes` — classifies the PR's files. Emits `code` (not documentation-only; gates the e2e and compile legs), `macos` (Issue #5974) and one `win_*` output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`, `win_rest`)
+- `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate` (the gate job runs on `pull_request` only); nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
 - `macos-test-compile` — Linux, every code PR: `make test-macos-compile` compiles and links the macOS-shipped test binaries for `darwin/arm64` without running them, so a darwin-only test-build break fails the PR even when the macOS legs are skipped
 - `macos-providers`, `macos-steward` (`features/steward` and `cmd` without `cmd/steward`), `macos-cmd-steward-1`, `macos-cmd-steward-2`, `macos-cmd-steward-3`, `macos-cmd-steward-4` (the four name shards of `cmd/steward`, single-package `go test -v`, `-timeout=6m`), `macos-rest-1`, `macos-rest-2` — native macOS unit tests (`-race`, each `timeout-minutes: 15` with `-timeout` at most that minus 9, Issue #6033), run only when `changes.outputs.macos == 'true'`. `scripts/macos-pr-filter.sh` sets it to `false` only when it ran to completion and no changed file is in the macOS package closure (the `GOOS=darwin` dependency closure of the macOS binaries, their test-only imports except controller-only packages, their directories, `testdata/` trees and embedded files). Any defect in the file list or in `go list` resolves to `true` (fail closed: macOS does not run in the merge queue)
 - `macos-brew-live` (Issue #6464) — `macos-latest`, same `changes.outputs.macos == 'true'` trigger, `timeout-minutes: 15`. Not a unit-test leg: it proves the `package` module started as root runs `brew` as the Homebrew prefix owner (Issue #6459), which the non-root unit legs cannot. It builds the test binary as the runner user (`go test -c -tags brewlive`) and runs only that binary under `sudo` (hosted macOS runners have passwordless `sudo`; Homebrew is at its fixed path, owned by the runner user), restricted to `TestBrewLiveRunsAsPrefixOwner` so no other test runs as root. It installs, lists and removes the `hello` formula and fails if its keg is owned by root
-- `build-gate-pr-stub` — emits the PR-side `Build Gate` context; accepts a skipped macOS leg only through `scripts/macos-gate-rule.sh` (`changes` succeeded and `macos` exactly `false`); `macos-brew-live` is judged by its own `scripts/macos-gate-rule.sh` call with the same rule
+- `build-gate-pr-stub` — emits the PR-side `Build Gate` context; accepts a skipped macOS leg only through `scripts/macos-gate-rule.sh` (`changes` succeeded and `macos` exactly `false`); `macos-brew-live` is judged by its own `scripts/macos-gate-rule.sh` call with the same rule; each Windows leg is judged by the same script with its own `win_*` output
 
 #### `cross-platform-build.yml` — Cross-Platform Build Validation
 
 **Triggers**: Merge Group, Manual dispatch — deliberately no `pull_request`.
 
 **Jobs**:
-- `native-builds` — Linux only, one job (Issues #4220, #5972): `make build` plus the api and controller-core `make` group targets, run once against the merge commit to catch a PR that breaks only in combination with what merged ahead of it. The heavy-providers and rest groups run on pull requests only (`test-suite.yml`). Windows and macOS run on the PR side only (`cross-platform-build-pr.yml`, Issue #4219). The macOS legs are skipped when the PR does not touch the macOS package closure (see `cross-platform-build-pr.yml` above, Issue #5974).
+- `native-builds` — Linux only, one job (Issues #4220, #5972): `make build` against the merge commit, to catch a PR that breaks the build only in combination with what merged ahead of it. No unit group reruns here: all four run on pull requests (`test-suite.yml`), on the PR head only. Dropping the api and controller-core rerun on the merge commit (CI trim 2026-12-04, founder plan A) is an accepted loss of merge-commit coverage: queue run 44442929275 caught `TestWorkflowExecute_EditedVersionNeedsPublishingAgain` there. Windows and macOS run on the PR side only (`cross-platform-build-pr.yml`, Issue #4219). The macOS legs are skipped when the PR does not touch the macOS package closure (see `cross-platform-build-pr.yml` above, Issue #5974).
 - `postgres-integration` — the Postgres-backed suites no PR job can run (the `features/controller/server` database subtests, and the integration-tagged cert and database-provider suites); the part of the former `Integration Tests (Docker)` job no other job repeats.
 - `build-gate` — emits the queue-side `Build Gate` context; `needs: [native-builds, postgres-integration]`, so it cannot report before they finish.
 
@@ -139,12 +139,13 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `codeql-analysis.yml` — CodeQL Security Analysis
 
-**Triggers**: Pull Requests (Go/CodeQL/web paths), Merge Group, push to main/develop, Weekly schedule
+**Triggers**: Pull Requests (Go/CodeQL/web paths), Merge Group, push to main, daily schedule (develop), Manual dispatch
 
 **What it does**:
-- Semantic code analysis for Go (with `cfg-is/cfgms-go-extensions` data-extension pack) and `javascript-typescript` (web SPA)
+- Semantic code analysis for Go (with `cfg-is/cfgms-go-extensions` data-extension pack) and `javascript-typescript` (web SPA), on pull requests, the daily schedule, pushes to main and manual runs
 - Uploads findings to GitHub Security tab
 - Emits the `CodeQL` required context for Go and web PRs
+- On `merge_group` the analysis does not run: the `CodeQL` job posts the required context as a stub (founder decision, 2026-12-02). Findings gate on the PR
 
 **Runtime**: ~5–10 min
 
@@ -154,7 +155,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 **Triggers**: Pull Requests that touch no Go code, CodeQL config, or web sources (exact complement of `codeql-analysis.yml`'s path filter)
 
-**What it does**: Emits `CodeQL` as success for docs-only / scripts-only / yaml-only PRs so the required check is satisfied without running the full analysis. Does NOT trigger on `merge_group` (the real analysis is authoritative there).
+**What it does**: Emits `CodeQL` as success for docs-only / scripts-only / yaml-only PRs so the required check is satisfied without running the full analysis. Does NOT trigger on `merge_group`; `codeql-analysis.yml` posts the queue's `CodeQL` context.
 
 **Runtime**: <1 min
 
@@ -192,7 +193,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `zizmor.yml` — zizmor
 
-**Triggers**: Pull Requests to main/develop, Merge Group, Manual dispatch
+**Triggers**: Pull Requests to main/develop, Merge Group, push to main/develop touching `.github/**` (keeps the code-scanning baseline), Manual dispatch
 
 **What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit. Emits the `zizmor` required context. `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
 
@@ -202,7 +203,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `scorecard.yml` — OpenSSF Scorecard
 
-**Triggers**: push to `main` or `develop` (the job runs only on a push to the default branch), Weekly schedule (Saturday 05:41 UTC), Manual dispatch
+**Triggers**: Weekly schedule (Saturday 05:41 UTC), Manual dispatch
 
 **What it does**: Runs the [OpenSSF Scorecard](https://github.com/ossf/scorecard) supply-chain
 security analysis against the default branch. Measures 18 checks (token permissions, branch
@@ -305,11 +306,13 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 #### `develop-sanity.yml` — Develop Branch Sanity
 
-**Triggers**: push to `main` or `develop`
+**Triggers**: push to main/develop, daily schedule, Manual dispatch
 
-**What it does**: Runs `go build ./...` after every merge to `main` or `develop`. On failure, opens a `pipeline:incident`-labeled issue with the build output so regressions are immediately visible. Not a PR gate — fires post-merge. Its `warm-go-cache` job (the single writer of the Go module cache) runs only on a push to the default branch.
+**What it does**:
+- `build-sanity` (`Post-merge build check`, pushes only): runs `go build ./...` after every merge. On failure, opens a `pipeline:incident`-labeled issue with the build output. Not a PR gate. The cfgms-tooling test cell requires this check name on the commit it deploys.
+- `warm-go-cache`: writes the default-branch Go module/build cache (`<os>-go-modules-<hash(go.sum)>`) for Linux, Windows and macOS, the only cache that PR and queue jobs restore. It runs on a default-branch push that changes a `go.sum`, on the daily schedule (re-creates an entry GitHub evicted) and on manual dispatch; each leg first looks the key up (`lookup-only`) and does nothing when the entry exists.
 
-**Runtime**: ~1 min
+**Runtime**: build check ~1 min; cache warm seconds when the entry exists, a few minutes per OS when it warms
 
 ---
 
@@ -318,18 +321,18 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | Workflow | push main/develop | pull_request | merge_group | Schedule | Manual |
 |---|---|---|---|---|---|
 | `test-suite.yml` | push main only | ✅ | ✅ | ❌ | ✅ |
-| `cross-platform-build-pr.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
+| `cross-platform-build-pr.yml` | ❌ | ✅ | ❌ | Daily (all Windows legs) | ✅ |
 | `cross-platform-build.yml` | ❌ | ❌ | ✅ | ❌ | ✅ |
 | `fleet-e2e.yml` | ❌ | ❌ | ✅ | ❌ | ❌ |
 | `steward-compat-e2e.yml` | ❌ | ❌ | ✅ | ❌ | ✅ |
 | `security-scan.yml` | ✅ | ✅ | ✅ | Daily 3 AM UTC | ❌ |
-| `codeql-analysis.yml` | ✅ | ✅ (Go/CodeQL/web paths) | ✅ | Weekly | ❌ |
+| `codeql-analysis.yml` | main only | ✅ (Go/CodeQL/web paths) | stub only | Daily | ✅ |
 | `codeql-stub.yml` | ❌ | ✅ (non-Go/non-web) | ❌ | ❌ | ❌ |
 | `codeql-pack-publish.yml` | ✅ (extensions path) | ❌ | ❌ | ❌ | ✅ |
 | `dast-scan.yml` | ❌ | ❌ | ❌ | Weekly Sun | ✅ |
 | `docker-security.yml` | ✅ | ✅ | ❌ | ❌ | ✅ |
-| `zizmor.yml` | main/develop (`.github/**`) | ✅ | ✅ | ❌ | ✅ |
-| `scorecard.yml` | push main/develop (job runs on the default branch only) | ❌ | ❌ | Weekly Sat | ✅ |
+| `zizmor.yml` | ✅ (`.github/**`) | ✅ | ✅ | ❌ | ✅ |
+| `scorecard.yml` | ❌ | ❌ | ❌ | Weekly Sat | ✅ |
 | `dependency-pin-check.yml` | ❌ | ✅ (path-filtered) | ❌ | Weekly Wed | ✅ |
 | `ci-image-mirror.yml` | main/develop (`.github/ci-images.yml`, workflow file); PRs via `workflow_call` | ❌ (deliberate) | ❌ | ❌ | ✅ (+ `workflow_call`) |
 | `production-gates.yml` | ✅ | ✅ | ✅ | ❌ | ✅ |
@@ -337,7 +340,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `cla-check.yml` | ❌ | pull_request_target | ✅ | ❌ | ❌ |
 | `label-decommission-gate.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `documentation.yml` | push main (paths) | ✅ (paths) | ❌ (deliberate) | ❌ | ✅ |
-| `develop-sanity.yml` | push main/develop (`warm-go-cache` on the default branch only) | ❌ | ❌ | ❌ | ❌ |
+| `develop-sanity.yml` | ✅ (cache warm only on `go.sum` changes) | ❌ | ❌ | Daily (cache warm) | ✅ |
 | `frontend-ci.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
 
 ---

@@ -1209,6 +1209,107 @@ codeql_merge_group_context_ok() {
     return 1
 }
 
+# codeql_stub_behaviour_ok <codeql-analysis.yml>: the analyze job is skipped on
+# merge_group (job-level if:), and the CodeQL summary job's script exits 0 on
+# merge_group only when analyze was skipped, and off merge_group only when it
+# succeeded. The summary script is extracted and run for each case.
+codeql_stub_behaviour_ok() {
+    local wf="$1" tmp rc ev res want
+    awk '$0 == "  analyze:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: github.event_name != 'merge_group'" || return 1
+    tmp=$(mktemp -d)
+    awk '$0 == "  codeql-summary:" { on = 1; next }
+         on && /^  [a-z0-9-]+:$/ { exit }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/summary.sh"
+    if [[ ! -s "$tmp/summary.sh" ]]; then rm -rf "$tmp"; return 1; fi
+    for row in merge_group:skipped:0 merge_group:success:1 merge_group:failure:1 merge_group:cancelled:1 \
+               pull_request:success:0 pull_request:skipped:1 pull_request:failure:1 \
+               schedule:success:0 schedule:skipped:1 push:success:0 push:cancelled:1; do
+        IFS=: read -r ev res want <<< "$row"
+        rc=0
+        EVENT_NAME="$ev" ANALYZE_RESULT="$res" bash "$tmp/summary.sh" >/dev/null 2>&1 || rc=$?
+        [[ "$rc" -ne 0 ]] && rc=1
+        if [[ "$rc" != "$want" ]]; then rm -rf "$tmp"; return 1; fi
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+# The CI trim keeps two push runs that something outside these workflows
+# reads: develop-sanity's `Post-merge build check` (the cfgms-tooling test cell
+# requires that check name on the commit it deploys) and zizmor's push run on
+# .github/** (its SARIF is the code-scanning baseline GitHub's own zizmor PR
+# check compares against).
+test_post_merge_check_and_zizmor_push_kept() {
+    log_test "Testing develop-sanity keeps the Post-merge build check on push and zizmor keeps its push trigger..."
+
+    local sanity="${1:-.github/workflows/develop-sanity.yml}" zz="${2:-.github/workflows/zizmor.yml}"
+    if [[ ! -f "$sanity" || ! -f "$zz" ]]; then
+        log_fail "$sanity or $zz not found"
+        return
+    fi
+    local on_block job
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$sanity")
+    if ! grep -qE '^  push:' <<< "$on_block" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || grep -A3 -E '^  push:' <<< "$on_block" | grep -qE '^    paths'; then
+        log_fail "$sanity does not trigger on every push to main and develop (push with branches [main, develop] and no paths filter)"
+        return
+    fi
+    job=$(awk '$0 == "  build-sanity:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$sanity")
+    if ! grep -qxF '    name: Post-merge build check' <<< "$job"; then
+        log_fail "$sanity has no build-sanity job named 'Post-merge build check'"
+        return
+    fi
+    if grep -E '^    if:' <<< "$job" | grep -qvxF "    if: github.event_name == 'push'"; then
+        log_fail "build-sanity in $sanity has a job-level if: other than github.event_name == 'push'"
+        return
+    fi
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$zz")
+    if ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    paths: \[ *'\.github/\*\*' *\]"; then
+        log_fail "$zz has no push trigger with branches [main, develop] and paths ['.github/**']"
+        return
+    fi
+    log_pass "develop-sanity runs 'Post-merge build check' on every push to main/develop; zizmor runs on pushes to main/develop that touch .github/**"
+}
+
+test_codeql_merge_group_stub_behaviour() {
+    log_test "Testing CodeQL skips analyze on merge_group and the CodeQL gate passes there only on a skipped analyze..."
+
+    local analysis="${1:-.github/workflows/codeql-analysis.yml}"
+    if [[ ! -f "$analysis" ]]; then
+        log_fail "CodeQL stub behaviour: $analysis not found"
+        return
+    fi
+    if ! codeql_stub_behaviour_ok "$analysis"; then
+        log_fail "CodeQL stub behaviour: analyze is not skipped on merge_group, or the CodeQL gate's exit code is wrong for an event/result pair (merge_group passes only on skipped; other events only on success)"
+        return
+    fi
+
+    # Each mutation must be rejected, or the check above proves nothing.
+    local tmp_dir label
+    tmp_dir="$(mktemp -d)"
+    sed "/^    if: github.event_name != 'merge_group'\$/d" "$analysis" > "$tmp_dir/m1.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "skipped" \]; then/if true; then/' "$analysis" > "$tmp_dir/m2.yml"
+    sed 's/if \[ "${EVENT_NAME}" = "merge_group" \]; then/if [ "${EVENT_NAME}" != "pull_request" ]; then/' "$analysis" > "$tmp_dir/m3.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "success" \]; then/if [ "${ANALYZE_RESULT}" != "failure" ]; then/' "$analysis" > "$tmp_dir/m4.yml"
+    for label in "m1:analyze if: removed" "m2:merge_group branch passes any result" "m3:stub branch taken off pull_request" "m4:non-merge_group passes a skipped analyze"; do
+        local m="${label%%:*}"
+        if cmp -s "$analysis" "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour mutation (${label#*:}) changed nothing in $analysis (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if codeql_stub_behaviour_ok "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour check accepted a mutation: ${label#*:}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "CodeQL analyze is skipped on merge_group; the CodeQL gate exits 0 there only on a skipped analyze and elsewhere only on success; four mutations are rejected"
+}
+
 test_codeql_context_present_on_merge_group() {
     log_test "Testing a CodeQL job runs on merge_group (Issue #5973)..."
 
@@ -2589,7 +2690,20 @@ test_macos_gate_rule() {
             log_fail "macos-gate-rule.sh changes='${changes}' macos='${macos}' leg='${leg}': want ${want}, exit ${rc}"
             return
         fi
+        # The optional label (used for the Windows legs) changes only messages.
+        rc=0
+        bash "$rule" "$changes" "$macos" "$leg" Windows >/dev/null 2>&1 || rc=$?
+        if [[ "$want" == "pass" && $rc -ne 0 ]] || [[ "$want" == "fail" && $rc -eq 0 ]]; then
+            log_fail "macos-gate-rule.sh changes='${changes}' output='${macos}' leg='${leg}' label=Windows: want ${want}, exit ${rc}"
+            return
+        fi
     done
+    rc=0
+    bash "$rule" success false skipped Windows extra >/dev/null 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_fail "macos-gate-rule.sh accepted five arguments"
+        return
+    fi
 
     local wf=.github/workflows/cross-platform-build-pr.yml run_block
     run_block=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
@@ -2645,15 +2759,18 @@ test_macos_gate_rule() {
             fi
         done
     done
+    # The Windows cmd/steward shards are judged by the gate rule with the
+    # win_cmd_steward output (CI trim, F1 = A); test_build_gate_windows_legs
+    # covers the other Windows legs.
     for shard_n in 1 2 3 4; do
-        if ! grep -E '^[[:space:]]*for result in ' <<< "$run_block" | grep -qF "\"\$WINDOWS_CMD_STEWARD_${shard_n}_RESULT\""; then
-            log_fail "WINDOWS_CMD_STEWARD_${shard_n}_RESULT is not in the Windows result loop of build-gate-pr-stub"
+        if ! grep -qF "bash scripts/macos-gate-rule.sh \"\$CHANGES_RESULT\" \"\$WIN_CMD_STEWARD_CHANGES\" \"\$WINDOWS_CMD_STEWARD_${shard_n}_RESULT\" Windows || fail=1" <<< "$run_block"; then
+            log_fail "WINDOWS_CMD_STEWARD_${shard_n}_RESULT is not passed to macos-gate-rule.sh with WIN_CMD_STEWARD_CHANGES in build-gate-pr-stub"
             return
         fi
     done
 
-    # The eight legs themselves are gated on the macos output; the Windows and
-    # e2e legs still on code.
+    # The eight legs themselves are gated on the macos output; the e2e leg
+    # still on code. The Windows legs are covered by test_build_gate_windows_legs.
     local leg
     for leg in macos-providers macos-steward macos-cmd-steward-1 macos-cmd-steward-2 macos-cmd-steward-3 macos-cmd-steward-4 macos-rest-1 macos-rest-2; do
         if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
@@ -2662,7 +2779,7 @@ test_macos_gate_rule() {
             return
         fi
     done
-    for leg in windows-api windows-controller windows-steward windows-cmd windows-cmd-steward-1 windows-cmd-steward-2 windows-cmd-steward-3 windows-cmd-steward-4 windows-rest e2e; do
+    for leg in e2e; do
         if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
             | grep -qF "needs.changes.outputs.code == 'true'"; then
             log_fail "$leg is no longer gated on needs.changes.outputs.code == 'true'"
@@ -2670,7 +2787,7 @@ test_macos_gate_rule() {
         fi
     done
 
-    log_pass "macos-gate-rule.sh: 11-row table holds; build-gate-pr-stub calls it for all eight macOS legs and the legs are gated on the macos output"
+    log_pass "macos-gate-rule.sh: 11-row table holds (with and without the Windows label); build-gate-pr-stub calls it for all eight macOS legs and the legs are gated on the macos output"
 }
 
 # The macOS legs are skipped on a PR outside the macOS package closure, so the
@@ -2795,6 +2912,391 @@ test_build_gate_requires_macos_brew_live() {
     fi
 
     log_pass "build-gate-pr-stub needs macos-brew-live, passes its result to macos-gate-rule.sh in its own call, and the job runs only the live test under sudo"
+}
+
+# The nine Windows legs at the PR-side Build Gate (CI trim, founder decision
+# F1 = A). Each leg is gated on its own win_* output from `changes`, judged by
+# macos-gate-rule.sh with that output (never by a for-result loop that accepts
+# skipped on a docs-only PR), and the schedule trigger runs all of them.
+test_build_gate_windows_legs() {
+    log_test "Testing build-gate-pr-stub judges each Windows leg with macos-gate-rule.sh and its own win_* output..."
+
+    local wf="${1:-.github/workflows/cross-platform-build-pr.yml}"
+    local gate changes
+    gate=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
+    changes=$(awk '$0 == "  changes:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$wf")
+    if [[ -z "$gate" || -z "$changes" ]]; then
+        log_fail "build-gate-pr-stub or changes not found in $wf"
+        return
+    fi
+
+    # job|result var|output name
+    local -a legs=(
+        "windows-api|WINDOWS_API_RESULT|win_api"
+        "windows-controller|WINDOWS_CONTROLLER_RESULT|win_controller"
+        "windows-steward|WINDOWS_STEWARD_RESULT|win_steward"
+        "windows-cmd|WINDOWS_CMD_RESULT|win_cmd"
+        "windows-cmd-steward-1|WINDOWS_CMD_STEWARD_1_RESULT|win_cmd_steward"
+        "windows-cmd-steward-2|WINDOWS_CMD_STEWARD_2_RESULT|win_cmd_steward"
+        "windows-cmd-steward-3|WINDOWS_CMD_STEWARD_3_RESULT|win_cmd_steward"
+        "windows-cmd-steward-4|WINDOWS_CMD_STEWARD_4_RESULT|win_cmd_steward"
+        "windows-rest|WINDOWS_REST_RESULT|win_rest"
+    )
+    local row job var out out_var
+    for row in "${legs[@]}"; do
+        IFS='|' read -r job var out <<< "$row"
+        out_var="$(tr '[:lower:]' '[:upper:]' <<< "${out}")_CHANGES"
+        if ! grep -qxF "      - ${job}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub needs does not list ${job}"
+            return
+        fi
+        if ! grep -qF "${var}: \${{ needs.${job}.result }}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub env does not pass needs.${job}.result as ${var}"
+            return
+        fi
+        if ! grep -qF "${out_var}: \${{ needs.changes.outputs.${out} }}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub env does not pass needs.changes.outputs.${out} as ${out_var}"
+            return
+        fi
+        if ! grep -qF "bash scripts/macos-gate-rule.sh \"\$CHANGES_RESULT\" \"\$${out_var}\" \"\$${var}\" Windows || fail=1" <<< "$gate"; then
+            log_fail "build-gate-pr-stub does not pass ${var} to macos-gate-rule.sh with ${out_var}"
+            return
+        fi
+        if grep -E '^[[:space:]]*for result in ' <<< "$gate" | grep -qF "\"\$${var}\""; then
+            log_fail "${var} is also in a for-result loop of build-gate-pr-stub (a docs-only skip would bypass the rule)"
+            return
+        fi
+        if ! awk -v j="  ${job}:" '$0 == j { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+            | grep -qxF "    if: always() && needs.changes.outputs.${out} == 'true'"; then
+            log_fail "${job} is not gated on exactly: always() && needs.changes.outputs.${out} == 'true'"
+            return
+        fi
+        if ! grep -qF "      ${out}: \${{ steps.windows.outputs.${out} }}" <<< "$changes"; then
+            log_fail "changes does not export ${out} from the windows step"
+            return
+        fi
+    done
+
+    # The windows step: runs the filter, every leg true off pull_request, and
+    # every leg false only on a docs-only PR.
+    local step
+    step=$(awk '/- name: Detect Windows package closure changes/ { on = 1 } on && /^      - name: / && !/Detect Windows/ { exit } on' <<< "$changes")
+    if ! grep -qF 'bash scripts/windows-pr-filter.sh --files changed_files.txt --renamed win_renamed_files.txt' <<< "$step"; then
+        log_fail "the windows step does not run scripts/windows-pr-filter.sh over the PR file list"
+        return
+    fi
+    if ! grep -A3 -F 'if [ "$EVENT_NAME" != "pull_request" ]; then' <<< "$step" | grep -qF 'emit_all true'; then
+        log_fail "the windows step does not run every Windows leg off pull_request"
+        return
+    fi
+    if [[ $(grep -c 'emit_all false' <<< "$step") -ne 1 ]] \
+        || ! grep -B2 -F 'emit_all false' <<< "$step" | grep -qF 'if [ "$CODE" = "false" ]; then'; then
+        log_fail "the windows step emits false for every leg somewhere other than the docs-only branch"
+        return
+    fi
+
+    # The windows step accepts the filter's output only when it is exactly
+    # the six legs in order, each true or false; anything else runs every leg.
+    # Run the step's own script against a stand-in filter.
+    local tmp
+    tmp=$(mktemp -d)
+    awk '/- name: Detect Windows package closure changes/ { on = 1 }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/step.sh"
+    mkdir -p "$tmp/ws/scripts" "$tmp/bin"
+    printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/gh"
+    chmod +x "$tmp/bin/gh"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$FAKE_OUT"\nexit "${FAKE_RC:-0}"\n' > "$tmp/ws/scripts/windows-pr-filter.sh"
+    local six=$'win_api=false\nwin_controller=true\nwin_steward=false\nwin_cmd=false\nwin_cmd_steward=true\nwin_rest=false'
+    local every=$'win_api=true\nwin_controller=true\nwin_steward=true\nwin_cmd=true\nwin_cmd_steward=true\nwin_rest=true'
+    # step_out <filter stdout> <filter exit>: the step's GITHUB_OUTPUT.
+    step_out() {
+        : > "$tmp/out"
+        (cd "$tmp/ws" && PATH="$tmp/bin:$PATH" FAKE_OUT="$1" FAKE_RC="$2" EVENT_NAME=pull_request CODE=true CODE_DEFECT=false \
+            PR_NUMBER=1 GITHUB_REPOSITORY=acme-corp/zz GH_TOKEN=zz GITHUB_OUTPUT="$tmp/out" bash "$tmp/step.sh" >/dev/null 2>&1)
+        cat "$tmp/out"
+    }
+    local got case_label case_out case_rc case_want
+    for row in "six valid lines|${six}|0|${six}" \
+               "a seventh line|${six}"$'\nwin_extra=false'"|0|${every}" \
+               "five lines|$(head -5 <<< "$six")|0|${every}" \
+               "legs out of order|$(sed -n 2p <<< "$six"; sed -n 1p <<< "$six"; sed -n 3,6p <<< "$six")|0|${every}" \
+               "a bad value|${six/win_rest=false/win_rest=maybe}|0|${every}" \
+               "a non-zero filter exit|${six}|1|${every}"; do
+        IFS='|' read -r -d '' case_label case_out case_rc case_want <<< "$row" || true
+        case_want="${case_want%$'\n'}"
+        got=$(step_out "$case_out" "$case_rc")
+        if [[ "$got" != "$case_want" ]]; then
+            log_fail "the windows step, filter output with ${case_label}: want '$(tr '\n' ' ' <<< "$case_want")', got '$(tr '\n' ' ' <<< "$got")'"
+            rm -rf "$tmp"; return
+        fi
+    done
+    rm -rf "$tmp"
+
+    # Build Gate posts only on pull requests: a schedule or manual run on the
+    # default branch must not put a `Build Gate` check on the branch head.
+    if ! awk '$0 == "  build-gate-pr-stub:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: always() && github.event_name == 'pull_request'"; then
+        log_fail "build-gate-pr-stub is not gated on exactly: always() && github.event_name == 'pull_request' (a schedule run would post Build Gate on the default branch)"
+        return
+    fi
+
+    # The daily full run on the default branch.
+    if ! awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$wf" | grep -qE "^    - cron: '[^']+'"; then
+        log_fail "$wf has no schedule trigger for the daily full Windows run"
+        return
+    fi
+    if awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$wf" | grep -qE '^  merge_group:'; then
+        log_fail "$wf lists merge_group (the queue-side Build Gate must come only from cross-platform-build.yml)"
+        return
+    fi
+
+    log_pass "build-gate-pr-stub judges all nine Windows legs with macos-gate-rule.sh and their own win_* outputs; legs are gated per output; the windows step accepts only six well-formed lines; a daily schedule runs every leg and posts no Build Gate"
+}
+
+# scripts/windows-pr-filter.sh against the real repository (CI trim, F1 = A):
+# a Windows leg may be skipped only when no changed file is in its closure,
+# its extras or (for a .go change) its smoke packages. Every defect fails
+# closed to true for all six legs.
+test_windows_pr_filter() {
+    log_test "Testing windows-pr-filter.sh against the real GOOS=windows package closures..."
+
+    local filter=scripts/windows-pr-filter.sh
+    if [[ ! -f "$filter" ]]; then
+        log_fail "$filter is missing"
+        return
+    fi
+
+    local tmp
+    tmp=$(mktemp -d)
+    local all_true all_false
+    all_true=$'win_api=true\nwin_controller=true\nwin_steward=true\nwin_cmd=true\nwin_cmd_steward=true\nwin_rest=true'
+    all_false=$'win_api=false\nwin_controller=false\nwin_steward=false\nwin_cmd=false\nwin_cmd_steward=false\nwin_rest=false'
+
+    decide() {
+        printf '%s\n' "$@" > "$tmp/files.txt"
+        bash "$filter" --files "$tmp/files.txt" 2>/dev/null
+    }
+    # verdict_of <output> <leg>
+    verdict_of() { sed -n "s/^$2=//p" <<< "$1"; }
+
+    local out
+    check_all() {
+        local want="$1" label="$2"
+        shift 2
+        out=$(decide "$@") || out="<filter error>"
+        local expect="$all_true"
+        [[ "$want" == false ]] && expect="$all_false"
+        if [[ "$out" != "$expect" ]]; then
+            log_fail "windows-pr-filter: ${label}: want every leg ${want}, got '$(tr '\n' ' ' <<< "$out")'"
+            return 1
+        fi
+    }
+    # check_legs <label> <leg=want,...> <file>...
+    check_legs() {
+        local label="$1" wants="$2" pair leg want got
+        shift 2
+        out=$(decide "$@") || out="<filter error>"
+        for pair in ${wants//,/ }; do
+            leg="${pair%%=*}"; want="${pair##*=}"
+            got=$(verdict_of "$out" "$leg")
+            if [[ "$got" != "$want" ]]; then
+                log_fail "windows-pr-filter: ${label}: want ${leg}=${want}, got '${got:-<none>}' (full: $(tr '\n' ' ' <<< "$out"))"
+                return 1
+            fi
+        done
+    }
+
+    # The cases below rely on these facts about today's graph; fail loud if
+    # they stop holding so a case does not silently test nothing.
+    local api_closure cmd_closure
+    api_closure=$(bash "$filter" --print-closure win_api 2>/dev/null) || api_closure=""
+    cmd_closure=$(bash "$filter" --print-closure win_cmd 2>/dev/null) || cmd_closure=""
+    if [[ -z "$api_closure" || -z "$cmd_closure" ]]; then
+        log_fail "the filter printed no closure for win_api or win_cmd"
+        rm -rf "$tmp"; return
+    fi
+    # A package in the win_api closure that is not in the win_cmd closure.
+    local api_only
+    api_only=$(comm -23 <(sort -u <<< "$api_closure") <(sort -u <<< "$cmd_closure") | head -1)
+    if [[ -z "$api_only" ]]; then
+        log_fail "every win_api closure package is also in the win_cmd closure; the per-leg case has nothing to test"
+        rm -rf "$tmp"; return
+    fi
+    # Rule 4: every package whose GOOS=windows tests carry the repo-read
+    # marker is classified (a scanner or reviewed), and the scanner sets are
+    # what the cases below expect. An unclassified one makes its leg run on
+    # every .go change and must be classified here.
+    local leg smoke smoke_err want_smoke
+    for leg in win_api win_controller win_steward win_cmd win_cmd_steward win_rest; do
+        smoke=$(bash "$filter" --print-smoke "$leg" 2>"$tmp/smoke.err") || smoke="<error>"
+        smoke_err=$(cat "$tmp/smoke.err")
+        if grep -q "is not classified" <<< "$smoke_err"; then
+            log_fail "windows-pr-filter: ${leg} has unclassified repo-reading test packages: $(grep -o '[^ ]* has a test' <<< "$smoke_err" | tr '\n' ' ')"
+            rm -rf "$tmp"; return
+        fi
+        case "$leg" in
+            win_api) want_smoke="features/controller/api" ;;
+            win_controller) want_smoke=$'features/controller/commands\nfeatures/controller/server' ;;
+            win_steward) want_smoke="features/steward/factory" ;;
+            win_rest) want_smoke="pkg/secrets/providers/oskeychain" ;;
+            *) want_smoke="" ;;
+        esac
+        if [[ "$smoke" != "$want_smoke" ]]; then
+            log_fail "windows-pr-filter: ${leg} scanner packages are '$(tr '\n' ' ' <<< "$smoke")', want '${want_smoke}' (update this case if the classification changed on purpose)"
+            rm -rf "$tmp"; return
+        fi
+    done
+
+    check_all false "docs-only change" docs/development/ci-test-tiers.md docs/product/vision.md || { rm -rf "$tmp"; return; }
+    check_all false "a .claude/ shell script (no Go package)" .claude/zz/none.sh || { rm -rf "$tmp"; return; }
+    check_all true "go.mod" go.mod || { rm -rf "$tmp"; return; }
+    check_all true "go.sum" go.sum || { rm -rf "$tmp"; return; }
+    check_all true "Makefile" Makefile || { rm -rf "$tmp"; return; }
+    check_all true "the PR workflow" .github/workflows/cross-platform-build-pr.yml || { rm -rf "$tmp"; return; }
+    check_all true "the filter script itself" scripts/windows-pr-filter.sh || { rm -rf "$tmp"; return; }
+    check_all true "scripts/go-fetch-retry.sh" scripts/go-fetch-retry.sh || { rm -rf "$tmp"; return; }
+    check_all true "go.mod with a leading ./" ./go.mod || { rm -rf "$tmp"; return; }
+
+    # Closure: a non-Go file in a win_api-only package reaches win_api but not
+    # win_cmd (whose closure does not hold that package).
+    check_legs "non-Go file in ${api_only}" "win_api=true,win_cmd=false" "${api_only}/zz_changed.txt" || { rm -rf "$tmp"; return; }
+    # Rule 4: any .go file runs the legs that hold a repository Go scanner,
+    # and only those, when no closure holds the file.
+    check_legs "a .go file outside every closure" "win_api=true,win_controller=true,win_steward=true,win_cmd=false,win_cmd_steward=false,win_rest=true" zz_unmapped_dir/zz.go || { rm -rf "$tmp"; return; }
+    check_legs "a non-Go file outside every closure" "win_api=false,win_controller=false,win_rest=false" zz_unmapped_dir/zz.txt || { rm -rf "$tmp"; return; }
+    # Testdata of a closure package.
+    local td="" d
+    for d in $cmd_closure; do
+        if [[ -d "$d/testdata" ]]; then td="$d"; break; fi
+    done
+    if [[ -n "$td" ]]; then
+        check_legs "file under ${td}/testdata/" "win_cmd=true" "${td}/testdata/zz/nested.json" || { rm -rf "$tmp"; return; }
+    fi
+    # Per-leg extras.
+    check_legs "the cmd/steward shard budget wrapper" "win_cmd_steward=true,win_cmd=false,win_api=false" scripts/cmd-steward-shard-budget.sh || { rm -rf "$tmp"; return; }
+    check_legs "an examples/ci-runners/ config" "win_rest=true,win_cmd=false,win_api=false" examples/ci-runners/zz.yaml || { rm -rf "$tmp"; return; }
+    check_legs "a stdlib module.yaml" "win_steward=true,win_cmd=false" features/modules/stdlib/zz_new_module/module.yaml || { rm -rf "$tmp"; return; }
+    # Files read through relative paths (rule 3; rule 4 found the readers).
+    check_legs "a workflow example (cmd/cfg/cmd globs them)" "win_cmd=true,win_api=false,win_rest=false" features/workflow/examples/zz-example.yaml || { rm -rf "$tmp"; return; }
+    check_legs "a workflow template (features/controller/api parses one; the templates package is in the win_rest closure)" "win_api=true,win_cmd=false,win_rest=true" features/workflow/templates/promote-hv-role.yaml || { rm -rf "$tmp"; return; }
+    check_legs "an HA test fixture (features/controller/server loads it)" "win_controller=true,win_api=false,win_rest=false" test/fixtures/ha/controller-ha.cfg || { rm -rf "$tmp"; return; }
+    check_legs "docker-compose.test.yml (controller/server and pkg/migrate/blob read it)" "win_controller=true,win_rest=true,win_api=false,win_cmd=false" docker-compose.test.yml || { rm -rf "$tmp"; return; }
+    check_legs "a docs/examples/ role config (stdlib/time reads one)" "win_rest=true,win_api=false,win_cmd=false" docs/examples/role-configs/time-sync.cfg || { rm -rf "$tmp"; return; }
+    check_legs "any .cfg under docs/ (stdlib/file walks them)" "win_rest=true,win_cmd=false" docs/zz_new_area/zz.cfg || { rm -rf "$tmp"; return; }
+    check_legs "a .md beside the docs .cfg files" "win_rest=false" docs/zz_new_area/zz.md || { rm -rf "$tmp"; return; }
+    check_legs "the controller Dockerfile (controller/config reads it)" "win_controller=true,win_api=false" cmd/controller/Dockerfile || { rm -rf "$tmp"; return; }
+    check_legs "the dna snapshot fixture (cmd/steward and dnasnapshot read it)" "win_cmd_steward=true,win_rest=true" features/steward/dna/testdata/dna_snapshot.json || { rm -rf "$tmp"; return; }
+
+    # Rule 2 embed: a file a closure package embeds from a subdirectory that is
+    # neither a package directory nor testdata/ matches only through
+    # EmbedFiles. cmd/cfg/cmd embeds templates/promote-hv-role.yaml.
+    local embed_pkg=cmd/cfg/cmd embed_rel=templates/promote-hv-role.yaml
+    if ! grep -qxF "$embed_pkg" <<< "$cmd_closure" \
+        || grep -qxF "$embed_pkg/${embed_rel%/*}" <<< "$cmd_closure" \
+        || ! GOOS=windows go list -f '{{range .EmbedFiles}}{{.}}{{"\n"}}{{end}}' "./$embed_pkg" 2>/dev/null | grep -qxF "$embed_rel"; then
+        log_fail "windows-pr-filter: the embed case's facts no longer hold ($embed_pkg in the win_cmd closure, embedding $embed_rel from a non-package directory); pick another embedded file"
+        rm -rf "$tmp"; return
+    fi
+    check_legs "a file ${embed_pkg} embeds" "win_cmd=true,win_api=false" "$embed_pkg/$embed_rel" || { rm -rf "$tmp"; return; }
+
+    # Renamed files: the pre-rename name counts.
+    printf 'docs/moved.md\n' > "$tmp/files.txt"
+    printf 'go.mod\n' > "$tmp/renamed.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/renamed.txt" 2>/dev/null) || out="<filter error>"
+    if [[ "$out" != "$all_true" ]]; then
+        log_fail "windows-pr-filter: a rename away from go.mod: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"
+        rm -rf "$tmp"; return
+    fi
+
+    # The marker itself: relative-path reads match (a nested call before the
+    # path included); traversal test inputs do not.
+    local marker sample
+    marker=$(sed -n "s/^SMOKE_MARKER='\(.*\)'\$/\1/p" "$filter")
+    if [[ -z "$marker" ]]; then
+        log_fail "windows-pr-filter: SMOKE_MARKER not found in $filter"
+        rm -rf "$tmp"; return
+    fi
+    while IFS= read -r sample; do
+        if ! grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER misses a relative-path read: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	file, err := parser.ParseFile(token.NewFileSet(), "../../types/messages.go", nil, 0)
+	data, err := os.ReadFile("../api/server.go")
+	out, err := exec.Command(makePath, "-n", "-C", "../../..", "build-steward").Output()
+	m, err := LoadModuleMetadata(filepath.Join("..", "workflow", "modules", "m365", name, "module.yaml"))
+	pkgCredDir := filepath.Join(wd, "..", "..", "..", "pkg", "credential")
+	const signalDocPath = "../../../docs/operations/service-level-signals.md"
+	root := ".."
+SAMPLES
+    while IFS= read -r sample; do
+        if grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER matches a traversal test input: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	_, err := SecureReadFile(tempDir, "../../../etc/passwd")
+	for _, bad := range []string{"", "a/b", "..", "a..b", `a\b`} {
+	{"path traversal realm", "../..", "msp-a"},
+	b := filepath.Join(dir, ".", "sub", "..", "k.lock")
+SAMPLES
+
+    # Fail-closed defects: every one must resolve to true for every leg.
+    : > "$tmp/empty.txt"
+    out=$(bash "$filter" --files "$tmp/empty.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an empty input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    printf '\n  \n' > "$tmp/blank.txt"
+    out=$(bash "$filter" --files "$tmp/blank.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a whitespace-only input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --files "$tmp/does-not-exist.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unreadable input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: no --files argument: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --bogus 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unknown argument: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    printf 'docs/a.md\n' > "$tmp/files.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/does-not-exist.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unreadable renamed list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A module root with the Makefile but no go.mod: go list itself errors.
+    mkdir -p "$tmp/nomod"
+    cp Makefile "$tmp/nomod/Makefile"
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/nomod" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: go list failure (no go.mod): want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A module whose Makefile has no Windows group targets: make fails.
+    mkdir -p "$tmp/nomake"
+    printf 'module example.com/zz\n\ngo 1.22\n' > "$tmp/nomake/go.mod"
+    printf 'all:\n\t@true\n' > "$tmp/nomake/Makefile"
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/nomake" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: missing make targets: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/does-not-exist" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a missing module root: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # Fault injection: the go list of the legs' test files fails (the closure
+    # go list before it succeeds). The marker scan must not be dropped
+    # silently: a .go file outside every closure would then skip win_api.
+    local real_go
+    real_go=$(command -v go)
+    mkdir -p "$tmp/fakebin"
+    printf '#!/bin/bash\nfor a in "$@"; do case "$a" in *TestGoFiles*) echo "injected test-file list failure" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$real_go" > "$tmp/fakebin/go"
+    chmod +x "$tmp/fakebin/go"
+    printf 'zz_unmapped_dir/zz.go\n' > "$tmp/files.txt"
+    out=$(PATH="$tmp/fakebin:$PATH" bash "$filter" --files "$tmp/files.txt" 2>"$tmp/fault.err") || out="<filter error>"
+    if ! grep -qF "test files failed" "$tmp/fault.err"; then
+        log_fail "windows-pr-filter: the injected test-file go list failure did not fire (stderr: $(head -c 300 "$tmp/fault.err"))"
+        rm -rf "$tmp"; return
+    fi
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a failing test-file go list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A PR file name with `::` is squeezed in the log line that echoes it.
+    printf 'docs/zz::warning::x.cfg\n' > "$tmp/files.txt"
+    bash "$filter" --files "$tmp/files.txt" >/dev/null 2>"$tmp/log.err"
+    if grep -F 'runs:' "$tmp/log.err" | grep -qF '::'; then
+        log_fail "windows-pr-filter: a '::' in a changed file name reached the 'runs:' log unsanitized: $(grep -F 'runs:' "$tmp/log.err" | head -1)"
+        rm -rf "$tmp"; return
+    fi
+
+    rm -rf "$tmp"
+    log_pass "windows-pr-filter.sh: per-leg closure, embed, extras, scanner and always-trigger rules hold; every repo-reading test is classified; every defect (an injected test-file go list failure included) fails closed to all six legs"
 }
 
 # scripts/macos-pr-filter.sh against the real repository (Issue #5974): the
@@ -3827,16 +4329,17 @@ test_tier1_bootstrap() {
     rm -f "$out_file"
 }
 
-# Regression test (Issue #5972): the merge queue's Linux native build is one job
-# that runs `make build` plus the api and controller-core groups. The
-# heavy-providers and rest groups already run on every pull request
-# (test-suite.yml), so a second shard rerunning them in the queue is cost with
-# no coverage. `build-gate` must still `needs:` both the native build and the
-# Postgres job and require both to be `success`, or a failure in either would
-# stop failing the required `Build Gate` context. The workflow path is an
-# optional argument so the test can be pointed at a fixture.
+# Regression test (Issue #5972, CI trim 2026-12-04): the merge queue's Linux
+# native build is one job that runs `make build` only. Every unit group
+# (api, controller-core, heavy-providers, rest) already runs on every pull
+# request with the same make targets and flags (test-suite.yml), so rerunning
+# any of them in the queue is cost with no coverage. `build-gate` must still
+# `needs:` both the native build and the Postgres job and require both to be
+# `success`, or a failure in either would stop failing the required `Build
+# Gate` context. The workflow path is an optional argument so the test can be
+# pointed at a fixture.
 test_queue_native_build_runs_only_shard_1_content() {
-    log_test "Testing queue native build runs only the build + api + controller-core content (Issue #5972)..."
+    log_test "Testing queue native build runs only make build (Issue #5972, CI trim)..."
 
     local workflow="${1:-.github/workflows/cross-platform-build.yml}"
     if [[ ! -f "$workflow" ]]; then
@@ -3871,24 +4374,21 @@ test_queue_native_build_runs_only_shard_1_content() {
     local native_code
     native_code="$(echo "$native" | sed -E 's/^[[:space:]]*#.*$//')"
 
-    # (a) neither group the PR legs already cover runs in the queue job.
+    # (a) no unit group the PR legs already cover runs in the queue job.
     local group ok=true
-    for group in test-go-group-heavy-providers test-go-group-rest; do
+    for group in test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded test-go-group-controller-core; do
         if echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${group}([^A-Za-z0-9-]|\$)"; then
             log_fail "queue native-builds runs ${group}, which every pull request already runs (test-suite.yml)"
             ok=false
         fi
     done
 
-    # (b) the combined-revision check is still there, and the job is not
+    # (b) the combined-revision build is still there, and the job is not
     # sharded (a matrix could reintroduce a second shard).
-    local target
-    for target in "make build" "test-framework-api-sharded" "test-go-group-controller-core"; do
-        if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${target}([^A-Za-z0-9-]|\$)"; then
-            log_fail "queue native-builds no longer runs '${target}'"
-            ok=false
-        fi
-    done
+    if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])make build([^A-Za-z0-9-]|\$)"; then
+        log_fail "queue native-builds no longer runs 'make build'"
+        ok=false
+    fi
     if echo "$native_code" | grep -qE '^[[:space:]]+(matrix|shard):'; then
         log_fail "queue native-builds is sharded again (matrix/shard key present)"
         ok=false
@@ -3913,7 +4413,7 @@ test_queue_native_build_runs_only_shard_1_content() {
     fi
 
     if [[ "$ok" == true ]]; then
-        log_pass "queue native-builds: build + api + controller-core only, one job; build-gate needs and requires both native-builds and postgres-integration"
+        log_pass "queue native-builds: make build only, one job; build-gate needs and requires both native-builds and postgres-integration"
     fi
 }
 
@@ -3977,6 +4477,8 @@ DISPATCH_TABLE=(
     "test_check_dead_packages:core"
     "test_unit_tests_aggregator_no_python_gate:core"
     "test_codeql_context_present_on_merge_group:core"
+    "test_codeql_merge_group_stub_behaviour:core"
+    "test_post_merge_check_and_zizmor_push_kept:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"
@@ -4004,6 +4506,8 @@ DISPATCH_TABLE=(
     "test_macos_groups_cover_exactly_shipped_packages:core"
     "test_macos_gate_rule:core"
     "test_macos_pr_filter:core"
+    "test_windows_pr_filter:core"
+    "test_build_gate_windows_legs:core"
     "test_agent_image_filter:core"
     "test_build_gate_requires_macos_test_compile:core"
     "test_build_gate_requires_macos_brew_live:core"

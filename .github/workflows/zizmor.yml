@@ -1,5 +1,10 @@
 name: zizmor
 
+# pull_request audits every change before it merges. merge_group stays because
+# `zizmor` is a required context (the run takes well under a minute). The push
+# run on workflow changes stays too: it uploads the branch's SARIF, which is
+# the code-scanning baseline that GitHub's own `zizmor` check on a pull request
+# compares against.
 on:
   pull_request:
     branches: [ main, develop ]
