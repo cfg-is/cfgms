@@ -2153,6 +2153,10 @@ CI_PF_CASES=(
     "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
     "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
     "a path starting -v/ beside a new directory|false false false true true|!-v/a.txt,!zzz-newdir/b.txt"
+    "nested trivy.yaml|false true false false false|!docs/sub/trivy.yaml"
+    "nested trivy-secret.yaml|false true false false false|!docs/trivy-secret.yaml"
+    "nested .trivyignore|false true false false false|!docs/sub/.trivyignore"
+    "nested .trivyignore.yaml|false true false false false|!docs/.trivyignore.yaml"
     "a path starting with a dash beside a new directory|false false false true true|!-q,!zzz-newdir/b.txt"
 )
 
@@ -2306,6 +2310,7 @@ ci_path_filter_checks() {
         'deleted files in closure packages ignored (F8)|non-Go file deleted from a closure package|s/^                if grep -qxF -- "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
         'test-time go build packages dropped from the spec (B1)|cfg binary built at test time (module_distribution_test.go),package only the test-time cfg build reaches|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
         'a changed path can act as a grep option and the rule 5 loop reads its list on stdin|a path starting -v/ beside a new directory|/^exec < \/dev\/null$/d;s/grep -qxF -- "\$d"/grep -qxF "$d"/g;s/^    while IFS= read -r f <\&3; do$/    while IFS= read -r f; do/;s/^    done 3< "\$work\/changed.txt"$/    done < "$work\/changed.txt"/'
+        "Trivy config files dropped from deps|nested trivy.yaml,nested trivy-secret.yaml,nested .trivyignore.yaml|/^                'trivy.yaml' '\\*\\/trivy.yaml'/d;s/ '\\*\\/.trivyignore' '.trivyignore.yaml' '\\*\\/.trivyignore.yaml'//"
         'go build test files unclassified (rule 4b)|package outside both closures|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
     )
     for m in "${muts[@]}"; do
@@ -2392,11 +2397,35 @@ ci_trim_details_ok() {
         || ! grep -qF '} >> "$GITHUB_STEP_SUMMARY"' "$dir/security-scan.yml"; then
         echo "security-scan.yml: the nancy no-token skip has no ::notice:: and step-summary line" >&2; return 1
     fi
+    # Every pull request and queue entry gets a secret scan that blocks: the
+    # secret-scan job runs on every event (no job-level if:), and the
+    # trivy-scan gate needs it and fails unless it succeeded.
+    local sblock gblock
+    sblock=$(wf_job_block "$dir/security-scan.yml" secret-scan)
+    gblock=$(wf_job_block "$dir/security-scan.yml" trivy-scan-gate)
+    if [[ -z "$sblock" ]] || grep -qE '^    if:' <<< "$sblock" \
+        || ! grep -qF 'trivy fs . --scanners secret --exit-code 1 ' <<< "$sblock"; then
+        echo "security-scan.yml: no secret-scan job running trivy --scanners secret --exit-code 1 on every event" >&2; return 1
+    fi
+    if ! grep -E '^    needs:' <<< "$gblock" | grep -qE '[[ ,]secret-scan[],]' \
+        || ! grep -qF 'SECRET_RESULT: ${{ needs.secret-scan.result }}' <<< "$gblock" \
+        || ! grep -qF 'if [ "$SECRET_RESULT" != "success" ]; then' <<< "$gblock"; then
+        echo "security-scan.yml: trivy-scan-gate does not need secret-scan and require its success" >&2; return 1
+    fi
+    # Every Trivy run passes the pinned configuration, so a trivy.yaml or
+    # trivy-secret.yaml a pull request adds cannot change the scan.
+    local wf bad
+    for wf in security-scan.yml production-gates.yml; do
+        bad=$(grep -E '^\s+(if |[a-z_]+=\$\()?trivy fs ' "$dir/$wf" | grep -vF '"${TRIVY_PINNED_CONFIG[@]}"' || true)
+        if [[ -n "$bad" ]] || ! grep -qF 'TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)' "$dir/$wf"; then
+            echo "$wf: a trivy fs run without the pinned configuration: ${bad:-TRIVY_PINNED_CONFIG not defined}" >&2; return 1
+        fi
+    done
     return 0
 }
 
 test_ci_trim_details() {
-    log_test "Testing the nondocs suite, the NUL-separated diff, the daily schema-compat base and the nancy no-token notice..."
+    log_test "Testing the nondocs suite, the NUL-separated diff, the daily schema-compat base, the nancy no-token notice, the per-entry secret scan and the pinned Trivy config..."
 
     local filter=scripts/ci-path-filter.sh dir=.github/workflows err
     err=$(ci_trim_details_ok "$filter" "$dir" 2>&1 >/dev/null) || {
@@ -2412,6 +2441,9 @@ test_ci_trim_details() {
         "the diff is read quoted, not NUL-separated (N1)|filter|s/git -C \"\$root\" -c core.quotePath=false diff -z --name-only/git -C \"\$root\" diff --name-only/"
         "the daily schema-compat base goes back to a date (S3)|cross-platform-build.yml|s/git rev-list -1 --first-parent --skip=1 HEAD/git rev-list -1 --before='24 hours ago' HEAD/"
         "the nancy no-token notice dropped (N2)|security-scan.yml|/::notice title=nancy-scan skipped::/d"
+        "the trivy-scan gate no longer needs secret-scan|security-scan.yml|s/^    needs: \\[changes, trivy-scan, secret-scan\\]\$/    needs: [changes, trivy-scan]/"
+        "secret-scan runs only on schedule|security-scan.yml|/^  secret-scan:\$/,/^    runs-on:/{s/^    runs-on: ubuntu-latest\$/    if: github.event_name == 'schedule'\n    runs-on: ubuntu-latest/}"
+        "the security-deployment-gate scan reads the repository's trivy.yaml|production-gates.yml|s/--format table \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\"/--format table/"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label target expr <<< "$m"
@@ -2431,7 +2463,7 @@ test_ci_trim_details() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice; ${#muts[@]} mutations are rejected"
+    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice, every event gets a blocking secret scan, every Trivy run uses the pinned config; ${#muts[@]} mutations are rejected"
 }
 
 # The closure suites' package patterns must be the workflows' own go test

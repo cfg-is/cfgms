@@ -172,13 +172,20 @@ jobs:
 
         # Check for critical vulnerabilities with Trivy
         echo "🔍 Scanning for Critical/High Vulnerabilities..."
-        trivy fs . --severity CRITICAL,HIGH --exit-code 1 --format table > /tmp/trivy-critical.txt 2>&1
+        # Explicit configuration, so a trivy.yaml or trivy-secret.yaml that a
+        # pull request adds cannot change the scan: an empty config file and
+        # a secret config path that does not exist (Trivy then uses its
+        # built-in rules). .trivyignore is the reviewed suppression list;
+        # changing it is a `deps` change, so the queue scans with it.
+        : > "$RUNNER_TEMP/trivy-empty.yaml"
+        TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)
+        trivy fs . --severity CRITICAL,HIGH --exit-code 1 --format table "${TRIVY_PINNED_CONFIG[@]}" > /tmp/trivy-critical.txt 2>&1
         trivy_exit_code=$?
 
         if [ $trivy_exit_code -ne 0 ]; then
           echo "❌ CRITICAL/HIGH vulnerabilities detected in dependencies"
-          critical_vulns=$(trivy fs . --severity CRITICAL --format json --quiet | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' 2>/dev/null || echo "0")
-          high_vulns=$(trivy fs . --severity HIGH --format json --quiet | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' 2>/dev/null || echo "0")
+          critical_vulns=$(trivy fs . --severity CRITICAL --format json --quiet "${TRIVY_PINNED_CONFIG[@]}" | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' 2>/dev/null || echo "0")
+          high_vulns=$(trivy fs . --severity HIGH --format json --quiet "${TRIVY_PINNED_CONFIG[@]}" | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' 2>/dev/null || echo "0")
           security_issues_found=true
           deployment_blocked=true
 

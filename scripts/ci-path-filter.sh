@@ -120,14 +120,19 @@ suite_patterns() {
             # Trivy's vulnerability scanner reads the dependency manifests and
             # lockfiles; its misconfiguration scanner reads the Dockerfiles;
             # the image inputs are the Dockerfiles, their build context
-            # ignore file and the mirrored base images. The secret scanner
-            # reads every file: that coverage moves to the daily run.
+            # ignore file and the mirrored base images. Trivy's own config
+            # and ignore files, at any depth, can change what it reports (the
+            # Trivy jobs pass an explicit config, so only .trivyignore is
+            # read today). The secret scanner reads every file: secret-scan
+            # in security-scan.yml runs on every event, unfiltered.
             printf '%s\n' 'go.mod' 'go.sum' '*/go.mod' '*/go.sum' \
                 'Cargo.toml' 'Cargo.lock' '*/Cargo.toml' '*/Cargo.lock' \
                 'package.json' 'package-lock.json' '*/package.json' '*/package-lock.json' \
                 'pnpm-lock.yaml' '*/pnpm-lock.yaml' 'yarn.lock' '*/yarn.lock' \
                 'Dockerfile*' '*/Dockerfile*' '.dockerignore' 'docker-compose*' \
-                '.trivyignore' '.github/ci-images.yml' '.github/scripts/install-trivy.sh' \
+                '.github/ci-images.yml' '.github/scripts/install-trivy.sh' \
+                'trivy.yaml' '*/trivy.yaml' 'trivy-secret.yaml' '*/trivy-secret.yaml' \
+                '.trivyignore' '*/.trivyignore' '.trivyignore.yaml' '*/.trivyignore.yaml' \
                 '.github/workflows/security-scan.yml' '.github/workflows/production-gates.yml' \
                 'scripts/ci-path-filter.sh' 'scripts/ci-gate-rule.sh' 'scripts/macos-gate-rule.sh' ;;
         nancy)

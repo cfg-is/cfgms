@@ -122,15 +122,48 @@ jobs:
     - name: Enforce HTTP route security classifications
       run: go test ./features/controller/api -run '^TestEveryHTTPRouteHasSecurityClassification$'
 
+  # A secret scan of every pull request and merge-queue entry (and every other
+  # event). It needs no vulnerability database and takes seconds, so it is
+  # not path-filtered like trivy-scan below; trivy-scan-gate needs it and
+  # fails the required `trivy-scan` context when it finds a secret.
+  secret-scan:
+    name: secret-scan
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install Trivy
+      env:
+        # The same pinned release and archive SHA-256 as trivy-scan below.
+        TRIVY_VERSION: 'v0.76.2'
+        TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+      run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
+
+    - name: Scan for secrets
+      run: |
+        # Explicit configuration, so a trivy.yaml or trivy-secret.yaml that a
+        # pull request adds cannot change the scan: an empty config file and
+        # a secret config path that does not exist (Trivy then uses its
+        # built-in rules). .trivyignore is the reviewed suppression list;
+        # changing it is a `deps` change, so the queue scans with it.
+        : > "$RUNNER_TEMP/trivy-empty.yaml"
+        TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)
+        trivy fs . --scanners secret --exit-code 1 --skip-dirs .git "${TRIVY_PINNED_CONFIG[@]}"
+
   # QUEUE-REAL (#2595): the Trivy scan runs against the merge commit, not the
   # PR head. Since the CI trim phase 1b (founder decision A, 2026-12-05) it
   # runs in the merge queue only when the group changes a dependency manifest,
-  # lockfile or image input (`changes`, suite `deps`), and always on main,
-  # release tags, workflow_dispatch and the daily schedule. In 45 days every
-  # trivy-scan failure was a newly published CVE or infrastructure, none
-  # caused by the PR. What this gives up: the secret and misconfiguration
-  # scanners no longer read every merge-queue entry; a secret committed in a
-  # non-dependency change is found by the next daily run, after it merged.
+  # lockfile or image input (`changes`, suite `deps`), and always on a pull
+  # request to main, main, release tags, workflow_dispatch and the daily
+  # schedule. In 45 days every trivy-scan failure was a newly published CVE or
+  # infrastructure, none caused by the PR. The secret scanner still reads
+  # every merge-queue entry: secret-scan above.
   #
   # The `trivy-scan` required context comes from `trivy-scan-gate` below.
   trivy-scan:
@@ -177,8 +210,15 @@ jobs:
         echo "🔍 Running Trivy Filesystem Scan with SARIF"
         mkdir -p sarif-results
         
+        # Explicit configuration, so a trivy.yaml or trivy-secret.yaml that a
+        # pull request adds cannot change the scan: an empty config file and
+        # a secret config path that does not exist (Trivy then uses its
+        # built-in rules). .trivyignore is the reviewed suppression list;
+        # changing it is a `deps` change, so the queue scans with it.
+        : > "$RUNNER_TEMP/trivy-empty.yaml"
+        TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)
         # Run with SARIF output for GitHub Security tab
-        trivy fs . --format sarif --output sarif-results/trivy.sarif --scanners vuln,secret,misconfig
+        trivy fs . --format sarif --output sarif-results/trivy.sarif --scanners vuln,secret,misconfig "${TRIVY_PINNED_CONFIG[@]}"
         trivy_exit_code=$?
         
         # Also run regular scan for status checking.
@@ -188,7 +228,7 @@ jobs:
         # dropped CVE-2026-46600 (golang.org/x/net) and CVE-2026-56852
         # (golang.org/x/text) from this gate for four days while the non-blocking
         # container scans reported them. Public-beta policy also blocks MEDIUM.
-        if trivy fs . --scanners vuln,secret,misconfig --severity UNKNOWN,CRITICAL,HIGH,MEDIUM --exit-code 1; then
+        if trivy fs . --scanners vuln,secret,misconfig --severity UNKNOWN,CRITICAL,HIGH,MEDIUM --exit-code 1 "${TRIVY_PINNED_CONFIG[@]}"; then
           echo "status=passed" >> $GITHUB_OUTPUT
           echo "issues-found=false" >> $GITHUB_OUTPUT
         else
@@ -225,10 +265,12 @@ jobs:
   #                 queue-real; docs-only PRs get documentation.yml's stub)
   #   merge_group   passes when the scan succeeded, or when it was skipped
   #                 because `changes` succeeded and said deps=false
-  #   main, tags, dispatch, schedule  passes only when the scan succeeded
+  #   pull request to main, main, tags, dispatch, schedule
+  #                 passes only when the scan succeeded
+  # On every event it also fails unless secret-scan succeeded.
   trivy-scan-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
-    needs: [changes, trivy-scan]
+    needs: [changes, trivy-scan, secret-scan]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -248,6 +290,15 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
         run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan "$BASE_REF"
+
+      - name: secret-scan must succeed
+        env:
+          SECRET_RESULT: ${{ needs.secret-scan.result }}
+        run: |
+          if [ "$SECRET_RESULT" != "success" ]; then
+            echo "::error::secret-scan must succeed on every event, got '${SECRET_RESULT:-<unset>}'"
+            exit 1
+          fi
 
   # Go dependency scan. Since the CI trim phase 1b (founder decision A,
   # 2026-12-05) it runs on a pull request and in the merge queue only when the
