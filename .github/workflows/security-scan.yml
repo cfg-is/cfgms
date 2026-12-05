@@ -18,6 +18,12 @@ on:
       - main  # Run on main for release security validation
     tags:
       - 'v*'
+  # Daily full scan of the default branch (CI trim phase 1b, founder decision
+  # A, 2026-12-05): trivy-scan and nancy-scan run in the merge queue only when
+  # a dependency or image input changed (scripts/ci-path-filter.sh), so this
+  # run picks up newly published CVEs and the secret scan of every file.
+  schedule:
+    - cron: '30 6 * * *'
   workflow_dispatch:
     inputs:
       scan_type:
@@ -42,6 +48,51 @@ env:
 permissions: {}
 
 jobs:
+  # Path filter for trivy-scan and nancy-scan (CI trim phase 1b). FAILS
+  # CLOSED: anything other than a completed run of scripts/ci-path-filter.sh
+  # that printed both verdicts leaves both scans to run.
+  changes:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deps: ${{ steps.filter.outputs.deps }}
+      nancy: ${{ steps.filter.outputs.nancy }}
+    steps:
+      # Full history without file contents: enough for `git diff --name-only`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Detect dependency and image input changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -uo pipefail
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            base="$MG_BASE_SHA"; head="$MG_HEAD_SHA"
+          else
+            base="$PR_BASE_SHA"; head="$PR_HEAD_SHA"
+          fi
+          status=0
+          result=$(bash scripts/ci-path-filter.sh --base "$base" --head "$head" deps nancy) || status=$?
+          re=$'^deps=(true|false)\nnancy=(true|false)$'
+          if [ "$status" -ne 0 ] || ! [[ "$result" =~ $re ]]; then
+            echo "::warning::ci-path-filter exited ${status} with unexpected output '${result}' — running both scans"
+            result=$(printf 'deps=true\nnancy=true')
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
   source-security-contract:
     permissions:
       contents: read
@@ -71,32 +122,34 @@ jobs:
     - name: Enforce HTTP route security classifications
       run: go test ./features/controller/api -run '^TestEveryHTTPRouteHasSecurityClassification$'
 
-  # PR-time stub for the `trivy-scan` required context (#2595).
-  # QUEUE-REAL: the real Trivy scan runs in the merge queue (merge_group) and on
-  # push to main — see the trivy-scan job below. This posts the required check
-  # green on code PRs; docs-only PRs are covered by documentation.yml's stub.
-  # Same check-name as the real job; mutually exclusive by event.
-  trivy-scan-pr-stub:
-    name: trivy-scan
-    permissions: {}
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: PR-time stub (real scan runs in the merge queue)
-        run: |
-          echo "trivy-scan: real image/dependency scan runs in the merge queue (merge_group) per #2595."
-          echo "The authoritative scan runs against the merge commit, not this PR head."
-
-  # QUEUE-REAL (#2595): the authoritative Trivy scan runs against the merge
-  # commit, not the PR head — a zero-trust posture the PR-time stub above cannot
-  # provide. security-validation requires this to pass on the events where it
-  # runs, and tolerates its deliberate absence on pull_request.
+  # QUEUE-REAL (#2595): the Trivy scan runs against the merge commit, not the
+  # PR head. Since the CI trim phase 1b (founder decision A, 2026-12-05) it
+  # runs in the merge queue only when the group changes a dependency manifest,
+  # lockfile or image input (`changes`, suite `deps`), and always on main,
+  # release tags, workflow_dispatch and the daily schedule. In 45 days every
+  # trivy-scan failure was a newly published CVE or infrastructure, none
+  # caused by the PR. What this gives up: the secret and misconfiguration
+  # scanners no longer read every merge-queue entry; a secret committed in a
+  # non-dependency change is found by the next daily run, after it merged.
+  #
+  # The `trivy-scan` required context comes from `trivy-scan-gate` below.
   trivy-scan:
+    name: trivy-scan (scan)
+    needs: [changes]
     permissions:
       contents: read
       security-events: write
     runs-on: ubuntu-latest
-    if: github.event_name == 'merge_group' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # !cancelled() so a failed `changes` job runs the scan (its empty output
+    # is not `false`).
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
+        github.ref == 'refs/heads/main' ||
+        startsWith(github.ref, 'refs/tags/v') ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'schedule'
+      )
     timeout-minutes: 10
     outputs:
       status: ${{ steps.scan.outputs.status }}
@@ -164,15 +217,54 @@ jobs:
         echo "❌ Trivy scan found UNKNOWN/MEDIUM/HIGH/CRITICAL findings — see scan output above"
         exit 1
 
-  # PR-REAL (#2595): advisory static analysis — fast, cheap, and deterministic on
-  # the diff. Developer and agent feedback matters more here than re-validating an
-  # unchanged dependency graph against the merge commit, so this deliberately does
-  # not run in the merge queue.
+  # The `trivy-scan` required context on every event (the CodeQL gate pattern,
+  # scripts/ci-gate-rule.sh). It replaces the former PR-time stub, so it is the
+  # only job named `trivy-scan` in this file:
+  #   pull_request  stub: passes only when the scan was skipped (the scan is
+  #                 queue-real; docs-only PRs get documentation.yml's stub)
+  #   merge_group   passes when the scan succeeded, or when it was skipped
+  #                 because `changes` succeeded and said deps=false
+  #   main, tags, dispatch, schedule  passes only when the scan succeeded
+  trivy-scan-gate:
+    name: trivy-scan
+    needs: [changes, trivy-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Only to read scripts/ci-gate-rule.sh and scripts/macos-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: trivy-scan gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RESULT: ${{ needs.trivy-scan.result }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan
+
+  # Go dependency scan. Since the CI trim phase 1b (founder decision A,
+  # 2026-12-05) it runs on a pull request and in the merge queue only when the
+  # change touches the Go module graph or the scan's own inputs (`changes`,
+  # suite `nancy`), and always on workflow_dispatch and the daily schedule.
+  # The merge-queue run is where a pull request that could not reach the
+  # GUIDE_TOKEN secret (a fork, or a bot such as Dependabot) gets its real
+  # scan: the queue has the secret.
   nancy-scan:
+    needs: [changes]
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && (
+        ((github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.changes.outputs.nancy != 'false') ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'schedule'
+      )
     timeout-minutes: 5
     outputs:
       status: ${{ steps.scan.outputs.status }}
@@ -198,22 +290,27 @@ jobs:
       run: make install-nancy
     
     # Nancy v2 authenticates to Sonatype Guide with GUIDE_TOKEN; it cannot scan
-    # anonymously. GitHub withholds secrets from pull_request runs originating in
-    # a fork, so the token is unavailable there through no fault of the
-    # contributor. Skipping on fork PRs is not a bypass: merge_group runs have
-    # the secret, so nothing reaches develop without a real dependency scan.
-    # A missing token on a same-repo run is a misconfiguration and fails closed.
+    # anonymously. GitHub withholds repository secrets from pull_request runs
+    # that originate in a fork, and Dependabot pull requests see only
+    # Dependabot secrets, so the token is unavailable there through no fault of
+    # the change. That is an explicit skip, the same as `make security-deps`
+    # without a token on a workstation, not an infrastructure failure. It is
+    # not a bypass: merge_group runs have the secret and run this scan whenever
+    # the change touches the Go module graph, so no go.mod/go.sum change
+    # reaches develop without a real dependency scan. A missing token on any
+    # other run is a misconfiguration and fails closed.
     - name: Run Nancy Scan
       id: scan
       env:
         GUIDE_TOKEN: ${{ secrets.GUIDE_TOKEN }}
         IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        IS_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot' }}
       run: |
         echo "📦 Running Nancy Go Dependency Scan"
-        if [ -z "${GUIDE_TOKEN:-}" ] && [ "$IS_FORK_PR" = "true" ]; then
-          echo "⏭️  Fork pull request: GUIDE_TOKEN is unavailable to fork runs."
+        if [ -z "${GUIDE_TOKEN:-}" ] && { [ "$IS_FORK_PR" = "true" ] || [ "$IS_BOT_PR" = "true" ]; }; then
+          echo "⏭️  Fork or bot pull request: GUIDE_TOKEN is unavailable to this run."
           echo "   Dependency scanning runs against this change in the merge queue."
-          echo "status=skipped-fork" >> "$GITHUB_OUTPUT"
+          echo "status=skipped-no-token" >> "$GITHUB_OUTPUT"
           echo "issues-found=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -330,7 +427,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    needs: [source-security-contract, trivy-scan, nancy-scan, gosec-scan, staticcheck-scan]
+    needs: [changes, source-security-contract, trivy-scan, nancy-scan, gosec-scan, staticcheck-scan]
     if: always()
     timeout-minutes: 5
     outputs:
@@ -372,6 +469,10 @@ jobs:
         STATICCHECK_RESULT: ${{ needs.staticcheck-scan.result }}
         EVENT_NAME: ${{ github.event_name }}
         IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        IS_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot' }}
+        CHANGES_RESULT: ${{ needs.changes.result }}
+        DEPS_CHANGES: ${{ needs.changes.outputs.deps }}
+        NANCY_CHANGES: ${{ needs.changes.outputs.nancy }}
       run: |
         echo "📊 Parallel Security Scan Summary"
         echo "================================="
@@ -383,27 +484,32 @@ jobs:
         echo "  • staticcheck: $STATICCHECK_STATUS"
         echo ""
 
-        # A fork PR cannot reach the Sonatype Guide token. That skip is only
-        # acceptable on a fork PR, and only because the merge queue re-scans
-        # with the secret before anything merges. Anywhere else it is a failure.
-        if [ "$NANCY_STATUS" = "skipped-fork" ]; then
-          if [ "$IS_FORK_PR" != "true" ]; then
-            echo "❌ Nancy reported a fork skip outside a fork pull request"
+        # A fork or bot PR cannot reach the Sonatype Guide token. That skip is
+        # only acceptable on such a PR, and only because the merge queue
+        # scans the Go module graph with the secret before anything merges.
+        # Anywhere else it is a failure.
+        if [ "$NANCY_STATUS" = "skipped-no-token" ]; then
+          if [ "$IS_FORK_PR" != "true" ] && [ "$IS_BOT_PR" != "true" ]; then
+            echo "❌ Nancy reported a missing-token skip outside a fork or bot pull request"
             echo "issues-found=true" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          echo "ℹ️  Nancy skipped: fork PRs have no GUIDE_TOKEN; the merge queue scans this change."
+          echo "ℹ️  Nancy skipped: fork and bot PRs have no GUIDE_TOKEN; the merge queue scans this change."
         fi
 
-        # The #2595 split means a job's absence is only acceptable on the side of
-        # the split it does not run on. Cancellation, initialization failure, and
-        # an unexpected skip are failures, never implicit approvals.
+        # A job's absence is only acceptable on an event it does not run on,
+        # or where the path filter said it is not affected. Cancellation,
+        # initialization failure, and an unexpected skip are failures, never
+        # implicit approvals.
         #
-        #   NOT-QUEUE source-security-contract — required everywhere but merge_group
-        #   PR-REAL   nancy / gosec / staticcheck — required on pull_request
-        #   QUEUE-REAL trivy — required on merge_group, main, and release tags
+        #   source-security-contract  required everywhere but merge_group
+        #   gosec / staticcheck       required on pull_request
+        #   nancy                     filtered on pull_request and merge_group
+        #                             (suite `nancy`); required on schedule
+        #   trivy                     filtered on merge_group (suite `deps`);
+        #                             required on main, release tags, schedule
         #
-        # workflow_dispatch runs both sides, so every job is required there.
+        # workflow_dispatch runs every job; trivy is required there.
         gate_failed=0
 
         # required: the job runs on this event and must have passed.
@@ -427,6 +533,15 @@ jobs:
           esac
         }
 
+        # filtered: the job runs on this event unless the path filter said
+        # it is unaffected. scripts/macos-gate-rule.sh accepts a skip only
+        # when `changes` succeeded and the filter output is exactly `false`.
+        filtered() {
+          if ! bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$3" "$2" "$1"; then
+            gate_failed=1
+          fi
+        }
+
         # source-security-contract runs everywhere except the merge queue (#4220).
         if [ "$EVENT_NAME" = "merge_group" ]; then
           off_split "source-security-contract" "$SOURCE_RESULT"
@@ -434,17 +549,32 @@ jobs:
           required "source-security-contract" "$SOURCE_RESULT"
         fi
 
-        if [ "$EVENT_NAME" = "pull_request" ]; then
-          required "nancy-scan" "$NANCY_RESULT"
-          required "gosec-scan" "$GOSEC_RESULT"
-          required "staticcheck-scan" "$STATICCHECK_RESULT"
-          off_split "trivy-scan" "$TRIVY_RESULT"
-        else
-          required "trivy-scan" "$TRIVY_RESULT"
-          off_split "nancy-scan" "$NANCY_RESULT"
-          off_split "gosec-scan" "$GOSEC_RESULT"
-          off_split "staticcheck-scan" "$STATICCHECK_RESULT"
-        fi
+        case "$EVENT_NAME" in
+          pull_request)
+            filtered "nancy-scan" "$NANCY_RESULT" "$NANCY_CHANGES"
+            required "gosec-scan" "$GOSEC_RESULT"
+            required "staticcheck-scan" "$STATICCHECK_RESULT"
+            off_split "trivy-scan" "$TRIVY_RESULT"
+            ;;
+          merge_group)
+            filtered "trivy-scan" "$TRIVY_RESULT" "$DEPS_CHANGES"
+            filtered "nancy-scan" "$NANCY_RESULT" "$NANCY_CHANGES"
+            off_split "gosec-scan" "$GOSEC_RESULT"
+            off_split "staticcheck-scan" "$STATICCHECK_RESULT"
+            ;;
+          schedule)
+            required "trivy-scan" "$TRIVY_RESULT"
+            required "nancy-scan" "$NANCY_RESULT"
+            off_split "gosec-scan" "$GOSEC_RESULT"
+            off_split "staticcheck-scan" "$STATICCHECK_RESULT"
+            ;;
+          *)
+            required "trivy-scan" "$TRIVY_RESULT"
+            off_split "nancy-scan" "$NANCY_RESULT"
+            off_split "gosec-scan" "$GOSEC_RESULT"
+            off_split "staticcheck-scan" "$STATICCHECK_RESULT"
+            ;;
+        esac
 
         if [ "$gate_failed" -ne 0 ]; then
           echo "issues-found=true" >> "$GITHUB_OUTPUT"
