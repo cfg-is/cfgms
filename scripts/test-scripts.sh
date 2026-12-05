@@ -1756,7 +1756,7 @@ test_ci_gate_jobs_wiring() {
     # mutation|workflow|sed expression
     local -a muts=(
         "stub list widened (zizmor gate stubs pull_request too)|zizmor.yml|s/\"\$RUN_RESULT\" merge_group pull_request/\"\$RUN_RESULT\" merge_group,pull_request none/"
-        "gate no longer needs the real job|security-scan.yml|s/^    needs: \[changes, trivy-scan\]\$/    needs: [changes]/"
+        "gate no longer needs the real job|security-scan.yml|s/^    needs: \[changes, trivy-scan, secret-scan\]\$/    needs: [changes, secret-scan]/"
         "gate if: always() dropped|production-gates.yml|/^  integration-tests-controller-gate:\$/,/^    if: always()\$/{/^    if: always()\$/d}"
         "real job fails open on a failed changes job|cross-platform-build.yml|s/      !cancelled() \&\& (/      (/"
         "real compat job runs in the merge queue|steward-compat-e2e.yml|/^    name: steward-compat-e2e (run)\$/{n;s/^    if: .*/    if: always()/}"
