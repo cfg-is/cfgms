@@ -304,7 +304,7 @@ jobs:
   #                 because `changes` succeeded and said deps=false
   #   main, dispatch, schedule  passes only when the scan succeeded
   security-deployment-gate-result:
-    name: security-deployment-gate
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
     needs: [changes, security-deployment-gate]
     if: always()
     runs-on: ubuntu-latest
@@ -720,7 +720,7 @@ jobs:
   #                 controller_integration=false
   #   main, dispatch, schedule  passes only when the suite succeeded
   integration-tests-controller-gate:
-    name: Controller Integration Tests (Linux)
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
     needs: [changes, integration-tests-controller]
     if: always()
     runs-on: ubuntu-latest

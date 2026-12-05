@@ -221,7 +221,7 @@ jobs:
   # workflow is paths-ignored. It must NOT fire on merge_group. (Code PRs are covered
   # by the same gate job, which passes on pull_request while the scan skips.)
   security-deployment-gate:
-    name: security-deployment-gate
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
@@ -239,7 +239,7 @@ jobs:
   # Build Gate two minutes before the real gate finished, and PR #3490 merged on this
   # stub while Native Build (Windows) was still running.
   build-gate:
-    name: Build Gate
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'Build Gate' || format('Build Gate ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
@@ -258,7 +258,7 @@ jobs:
   # PR via that workflow's `changes` job, which keeps this stub the sole PR-side poster
   # there. It must NOT fire on merge_group.
   integration-tests:
-    name: integration-tests
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'integration-tests' || format('integration-tests ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
@@ -274,7 +274,7 @@ jobs:
   # entry touches its package closure). This stub only covers docs-only PRs, where
   # production-gates.yml is paths-ignored. It must NOT fire on merge_group.
   integration-tests-controller:
-    name: Controller Integration Tests (Linux)
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
@@ -290,7 +290,7 @@ jobs:
   # This stub only covers docs-only PRs; it must NOT fire on merge_group. (Code PRs are
   # covered by the same gate job, which passes on pull_request while the scan skips.)
   trivy-scan:
-    name: trivy-scan
+    name: ${{ contains(fromJSON('["pull_request"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
     permissions: {}
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'

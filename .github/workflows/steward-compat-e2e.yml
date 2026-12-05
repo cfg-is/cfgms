@@ -94,7 +94,7 @@ jobs:
   # named `steward-compat-e2e` in any workflow that triggers on merge_group
   # (test_ci_required_context_posters in scripts/test-scripts.sh).
   steward-compat-e2e-gate:
-    name: steward-compat-e2e
+    name: ${{ contains(fromJSON('["merge_group"]'), github.event_name) && 'steward-compat-e2e' || format('steward-compat-e2e ({0})', github.event_name) }}
     needs: [steward-compat-e2e]
     if: always()
     runs-on: ubuntu-latest

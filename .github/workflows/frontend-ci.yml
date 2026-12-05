@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   frontend-checks:
-    name: frontend-checks
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'frontend-checks' || format('frontend-checks ({0})', github.event_name) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
