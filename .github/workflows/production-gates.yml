@@ -16,6 +16,12 @@ on:
   push:
     branches:
       - main  # Run on main for production deployment validation and production-readiness-validation (load testing, benchmarks)
+  # Daily full run of Controller Integration Tests (Linux) and the
+  # security-deployment-gate scan on the default branch (CI trim phase 1b,
+  # founder decision A, 2026-12-05): in the merge queue both run only when
+  # scripts/ci-path-filter.sh finds a change that affects them.
+  schedule:
+    - cron: '30 5 * * *'
   workflow_dispatch:
     inputs:
       emergency_override:
@@ -37,36 +43,86 @@ concurrency:
 permissions: {}
 
 jobs:
-  # PR-time stub for the `security-deployment-gate` required context (#2595).
-  # The real scan runs in the merge queue (security-deployment-gate job below);
-  # this posts the required check green on code PRs so branch protection is
-  # satisfied without double-scanning every push. Docs-only PRs are covered by
-  # documentation.yml's stub instead (this workflow is paths-ignored for docs).
-  # Same check-name as the real job; the two are mutually exclusive by event.
-  security-deployment-gate-pr-stub:
-    name: security-deployment-gate
-    permissions: {}
+  # Merge-queue path filter (CI trim phase 1b, founder decision A,
+  # 2026-12-05). merge_group has no `paths:` filter, so this job diffs
+  # merge_group.base_sha...head_sha (the union of every pull request in the
+  # group) with scripts/ci-path-filter.sh:
+  #   controller_integration  the Go package closure of the suite's tests and
+  #                           the binaries it builds, plus the compose
+  #                           volumes, scripts and files it reads
+  #   deps                    dependency manifests, lockfiles, image inputs
+  # FAILS CLOSED: anything other than a completed filter run that printed both
+  # verdicts leaves both jobs to run; so does a failed `changes` job (the real
+  # jobs run unless the output is exactly `false`).
+  changes:
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      controller_integration: ${{ steps.filter.outputs.controller_integration }}
+      deps: ${{ steps.filter.outputs.deps }}
     steps:
-      - name: PR-time stub (real scan runs in the merge queue)
+      # Full history without file contents: enough for `git diff --name-only`
+      # between the group's base and head; the head tree is checked out for
+      # `go list`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Download dependencies
+        run: bash scripts/go-fetch-retry.sh mod download
+
+      - name: Detect affected suites
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
-          echo "security-deployment-gate: real vulnerability scan runs in the merge queue (merge_group) per #2595."
-          echo "This PR-time stub posts the required context; the authoritative scan runs against the merge commit."
+          set -uo pipefail
+          status=0
+          result=$(bash scripts/ci-path-filter.sh --base "$BASE_SHA" --head "$HEAD_SHA" controller_integration deps) || status=$?
+          re=$'^controller_integration=(true|false)\ndeps=(true|false)$'
+          if [ "$status" -ne 0 ] || ! [[ "$result" =~ $re ]]; then
+            echo "::warning::ci-path-filter exited ${status} with unexpected output '${result}' — running both suites"
+            result=$(printf 'controller_integration=true\ndeps=true')
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
 
   # Security Gate - Critical Vulnerability Blocking (Story #99)
-  # QUEUE-REAL (#2595): the real vulnerability scan runs in the merge queue
-  # (merge_group) and on push to main — NOT on pull_request. The queue must scan
-  # the actual merge commit (zero-trust posture), and this is the dedup half of
-  # the #2595 split. The `security-deployment-gate` required context is posted on
-  # PRs by the lightweight `security-deployment-gate-pr-stub` job below (code PRs)
-  # and by documentation.yml (docs-only PRs).
+  # QUEUE-REAL (#2595): the vulnerability scan runs against the merge commit,
+  # NOT on pull_request. Since the CI trim phase 1b it runs in the merge queue
+  # only when the group changes a dependency manifest, lockfile or image input
+  # (`changes`, suite `deps`), and always on push to main, workflow_dispatch and
+  # the daily schedule. Every failure in the 45-day window was a newly
+  # published CVE or infrastructure, none caused by the PR. The
+  # `security-deployment-gate` required context comes from
+  # `security-deployment-gate-result` below on code PRs and in the queue, and
+  # from documentation.yml on docs-only PRs.
   security-deployment-gate:
+    name: security-deployment-gate (scan)
+    needs: [changes]
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: github.event_name == 'merge_group' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
+        github.ref == 'refs/heads/main' ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'schedule'
+      )
     outputs:
       security-status: ${{ steps.security-gate.outputs.security-status }}
       deployment-allowed: ${{ steps.security-gate.outputs.deployment-allowed }}
@@ -239,6 +295,35 @@ jobs:
         name: security-deployment-audit
         path: audit-logs/
         retention-days: 90
+
+  # The `security-deployment-gate` required context (the CodeQL gate pattern,
+  # scripts/ci-gate-rule.sh). It replaces the former PR-time stub, so it is the
+  # only job named `security-deployment-gate` in this file:
+  #   pull_request  stub: passes only when the scan was skipped
+  #   merge_group   passes when the scan succeeded, or when it was skipped
+  #                 because `changes` succeeded and said deps=false
+  #   main, dispatch, schedule  passes only when the scan succeeded
+  security-deployment-gate-result:
+    name: security-deployment-gate
+    needs: [changes, security-deployment-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Only to read scripts/ci-gate-rule.sh and scripts/macos-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: security-deployment-gate gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RESULT: ${{ needs.security-deployment-gate.result }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" security-deployment-gate
 
 
   # ============================================================================
@@ -415,16 +500,28 @@ jobs:
 
   #   # Cross-platform integration testing
   # QUEUE-REAL (#2595): Docker-heavy controller integration suite (Buildx +
-  # image build) validated once against the merge commit rather than paying
-  # for it twice per PR. The `Controller Integration Tests (Linux)` required
-  # context is posted on PRs by the lightweight PR-stub job below (code PRs)
-  # and by documentation.yml (docs-only PRs).
+  # image build) validated against the merge commit rather than per PR. Since
+  # the CI trim phase 1b (founder decision A, 2026-12-05) it runs in the merge
+  # queue only when the group touches the suite's Go package closure or a file
+  # it reads (`changes`, suite `controller_integration`), and always on push to
+  # main, workflow_dispatch and the daily schedule. It made 1 real catch in 45
+  # days at about 1,550 runner-min/wk. The `Controller Integration Tests
+  # (Linux)` required context comes from `integration-tests-controller-gate`
+  # below on code PRs and in the queue, and from documentation.yml on
+  # docs-only PRs.
   integration-tests-controller:
-    name: Controller Integration Tests (Linux)
+    name: Controller Integration Tests (Linux) (run)
+    needs: [changes]
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    if: github.event_name == 'merge_group' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'merge_group' && needs.changes.outputs.controller_integration != 'false') ||
+        github.ref == 'refs/heads/main' ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'schedule'
+      )
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -576,7 +673,8 @@ jobs:
     # When #3284 lands and the suite is green and fast, fold it back into the
     # command above and delete this step. Issue #3183 carries that change.
     - name: Run HA Integration Suite (non-gating, see Issue #3284)
-      if: github.event_name != 'merge_group'
+      # Not in the daily schedule either: ~21 known-red minutes a day.
+      if: github.event_name != 'merge_group' && github.event_name != 'schedule'
       continue-on-error: true
       timeout-minutes: 30
       env:
@@ -613,16 +711,32 @@ jobs:
       run: |
         docker compose -f docker-compose.test.yml down -v || true
 
-  # PR-time stub for the `Controller Integration Tests (Linux)` required context
-  # (#2595). The real suite runs in the merge queue (job above); this posts the
-  # required check green on code PRs.
-  integration-tests-controller-pr-stub:
+  # The `Controller Integration Tests (Linux)` required context (the CodeQL
+  # gate pattern, scripts/ci-gate-rule.sh). It replaces the former PR-time
+  # stub, so it is the only job with that name in this file:
+  #   pull_request  stub: passes only when the suite was skipped
+  #   merge_group   passes when the suite succeeded, or when it was skipped
+  #                 because `changes` succeeded and said
+  #                 controller_integration=false
+  #   main, dispatch, schedule  passes only when the suite succeeded
+  integration-tests-controller-gate:
     name: Controller Integration Tests (Linux)
-    permissions: {}
+    needs: [changes, integration-tests-controller]
+    if: always()
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
     steps:
-      - name: PR-time stub (real integration tests run in the merge queue)
-        run: |
-          echo "Controller Integration Tests (Linux): real Docker-based suite runs in the merge queue (merge_group) per #2595."
-          echo "This PR-time stub posts the required context; the authoritative run validates the merge commit."
+      # Only to read scripts/ci-gate-rule.sh and scripts/macos-gate-rule.sh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Controller Integration gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_RESULT: ${{ needs.integration-tests-controller.result }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FILTER_OUTPUT: ${{ needs.changes.outputs.controller_integration }}
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" "Controller Integration Tests (Linux)"

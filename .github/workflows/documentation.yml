@@ -215,11 +215,11 @@ jobs:
   # PR-real context. See test-suite.yml's `changes` job and CLAUDE.md
   # "Stub exclusivity" for why this had to move rather than stay duplicated.
 
-  # QUEUE-REAL context (#2595): the real security-deployment-gate scan runs in the
-  # merge queue (production-gates.yml). This stub only covers docs-only PRs, where
-  # that workflow is paths-ignored. It must NOT fire on merge_group — the real job
-  # is the sole queue poster there. (Code PRs are covered by production-gates.yml's
-  # security-deployment-gate-pr-stub.)
+  # QUEUE-REAL context (#2595): production-gates.yml's security-deployment-gate-result
+  # gate is the sole queue poster (the scan runs when the queue entry changes a
+  # dependency or image input). This stub only covers docs-only PRs, where that
+  # workflow is paths-ignored. It must NOT fire on merge_group. (Code PRs are covered
+  # by the same gate job, which passes on pull_request while the scan skips.)
   security-deployment-gate:
     name: security-deployment-gate
     permissions: {}
@@ -250,13 +250,13 @@ jobs:
           echo "   Skipping build validation (no code changes)"
           echo "   No compilation required for documentation updates"
 
-  # QUEUE-REAL context (#3189): test-suite.yml's integration-tests job
-  # (if: always() && (workflow_dispatch || merge_group || refs/heads/main)) is the sole
-  # queue-side poster for this context. This stub only covers docs-only PRs. Since
-  # #4174, test-suite.yml no longer has a workflow-level paths-ignore (it also owns
-  # `unit-tests`, which can't tolerate one); its own PR-side `integration-tests-pr-stub`
-  # instead skips on a docs-only PR via that workflow's `changes` job, which keeps this
-  # stub the sole PR-side poster there, same as before. It must NOT fire on merge_group.
+  # test-suite.yml's integration-tests-gate job is the sole queue-side poster for this
+  # context (a passing stub there since CI trim phase 1b; the real run is daily, on
+  # dispatch and on push to main). This stub only covers docs-only PRs. Since #4174,
+  # test-suite.yml no longer has a workflow-level paths-ignore (it also owns
+  # `unit-tests`, which can't tolerate one); its gate job instead skips on a docs-only
+  # PR via that workflow's `changes` job, which keeps this stub the sole PR-side poster
+  # there. It must NOT fire on merge_group.
   integration-tests:
     name: integration-tests
     permissions: {}
@@ -269,9 +269,9 @@ jobs:
           echo "   Skipping integration tests (no code changes)"
           echo "   No integration test validation required for docs-only changes"
 
-  # QUEUE-REAL context (#3189): production-gates.yml's integration-tests-controller job
-  # (if: merge_group || refs/heads/main || workflow_dispatch) is the sole queue-side
-  # poster for this context. This stub only covers docs-only PRs, where
+  # QUEUE-REAL context (#3189): production-gates.yml's integration-tests-controller-gate
+  # job is the sole queue-side poster for this context (the suite runs when the queue
+  # entry touches its package closure). This stub only covers docs-only PRs, where
   # production-gates.yml is paths-ignored. It must NOT fire on merge_group.
   integration-tests-controller:
     name: Controller Integration Tests (Linux)
@@ -285,9 +285,10 @@ jobs:
           echo "   Skipping controller integration tests (no code changes)"
           echo "   No controller test validation required for docs-only changes"
 
-  # QUEUE-REAL context (#2595): the real trivy-scan runs in the merge queue
-  # (security-scan.yml). This stub only covers docs-only PRs; it must NOT fire on
-  # merge_group. (Code PRs are covered by security-scan.yml's trivy-scan-pr-stub.)
+  # QUEUE-REAL context (#2595): security-scan.yml's trivy-scan-gate is the sole queue
+  # poster (the scan runs when the queue entry changes a dependency or image input).
+  # This stub only covers docs-only PRs; it must NOT fire on merge_group. (Code PRs are
+  # covered by the same gate job, which passes on pull_request while the scan skips.)
   trivy-scan:
     name: trivy-scan
     permissions: {}
