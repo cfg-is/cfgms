@@ -658,6 +658,10 @@ table.tbl {
 .tbl td.wf-trigger-fire {
   white-space: normal;
 }
+.wf-trigger-runs {
+  margin: 4px 0;
+  padding-left: 16px;
+}
 
 /* ── Workspace (list + overlay drawer, no reflow) ──────────────── */
 .workspace {
