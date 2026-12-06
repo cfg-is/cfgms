@@ -757,7 +757,9 @@ no tap.
 
 Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
 
-The controller reads the script once, from the caller's tenant library, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
+**Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant, and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
+
+The controller reads the script once, from the library of the tenant the run acts in, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
 
 `shell`, when present, must be one of `bash`, `sh`, `powershell`, `pwsh` or `cmd`. Any other value is rejected with `400` and error code `UNSUPPORTED_SHELL` before a run is created. The message lists the allowed shells and never echoes control characters from the submitted value.
 
@@ -765,8 +767,12 @@ The controller reads the script once, from the caller's tenant library, before i
 |--------|------|---------|
 | 400 | `MISSING_SCRIPT_ID` | `script_id` is empty |
 | 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
-| 400 | `TENANT_REQUIRED` | The caller has no tenant, so there is no tenant library to read the script from |
-| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, is not in the caller's tenant library; no run is created |
+| 400 | `TENANT_REQUIRED` | The caller is root-scoped and named no tenant with `?tenant=`, so there is no tenant library to read the script from |
+| 401 | | A root-scoped caller named a tenant below the root, or the selector matches a device in one, without an active crossing: the crossing challenge described above; no run is created |
+| 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
+| 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
+| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` or `script_version` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, a drive-letter prefix, or a length that does not fit one 255-byte file name together with the version); no run is created |
+| 500 | `INTERNAL_ERROR` | The library could not be read, for a reason other than the script not existing (for example a stored version that cannot be parsed or fails its integrity check). The message is the generic `Failed to read script`; the cause is logged on the controller only. No run is created |
 | 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller |
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
