@@ -4,7 +4,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -84,22 +83,7 @@ func (s *WorkflowShareStore) Put(ctx context.Context, share *WorkflowShare) erro
 	if err := share.validate(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(share)
-	if err != nil {
-		return fmt.Errorf("failed to encode workflow share: %w", err)
-	}
-	if err := s.configStore.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key:       shareKey(share.OwnerTenant, share.Name),
-		Data:      data,
-		Format:    cfgconfig.ConfigFormatJSON,
-		CreatedBy: share.SharedBy,
-		UpdatedBy: share.SharedBy,
-		Tags:      []string{"workflow-share"},
-		Source:    "workflow-share-store",
-	}); err != nil {
-		return fmt.Errorf("failed to store workflow share: %w", err)
-	}
-	return nil
+	return storeJSONRecord(ctx, s.configStore, shareKey(share.OwnerTenant, share.Name), share, share.SharedBy, "workflow share")
 }
 
 // Get returns the share record of name in ownerTenant. A missing record and a record that
@@ -112,12 +96,12 @@ func (s *WorkflowShareStore) Get(ctx context.Context, ownerTenant, name string) 
 	if !validWorkflowSegment(ownerTenant) || !validWorkflowSegment(name) {
 		return nil, ErrWorkflowShareNotFound
 	}
-	entry, err := s.configStore.GetConfig(ctx, shareKey(ownerTenant, name))
-	if isConfigNotFound(err) || (err == nil && entry == nil) {
+	entry, err := loadRecordEntry(ctx, s.configStore, shareKey(ownerTenant, name), "workflow share")
+	if errors.Is(err, errRecordNotFound) {
 		return nil, ErrWorkflowShareNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to read workflow share: %w", err)
+		return nil, err
 	}
 	share, err := s.decode(entry, ownerTenant)
 	if err != nil {
@@ -172,31 +156,10 @@ func (s *WorkflowShareStore) Delete(ctx context.Context, ownerTenant, name strin
 // and the key with the tenant that was asked for; anything else is refused and logged.
 func (s *WorkflowShareStore) decode(entry *cfgconfig.ConfigEntry, ownerTenant string) (*WorkflowShare, error) {
 	var share WorkflowShare
-	err := json.Unmarshal(entry.Data, &share)
-	if err == nil {
-		err = share.validate()
-	}
-	if err == nil && (entry.Key == nil || entry.Key.TenantID != ownerTenant || share.OwnerTenant != entry.Key.TenantID || share.Name != entry.Key.Name) {
-		err = errors.New("workflow share record does not match its storage key")
-	}
+	err := decodeKeyedRecord(entry, ownerTenant, &share, share.validate, func() (string, string) { return share.OwnerTenant, share.Name })
 	if err != nil {
-		s.logger.Warn("Skipping an unreadable workflow share record",
-			"tenant_id", logging.SanitizeLogValue(ownerTenant),
-			"error", logging.SanitizeLogValue(err.Error()))
+		logUnreadableRecord(s.logger, "workflow share", entry, ownerTenant, err)
 		return nil, err
 	}
 	return &share, nil
-}
-
-// isConfigNotFound reports whether err is the config store's not-found error, as a
-// sentinel or as the validation error some providers wrap it in.
-func isConfigNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-		return true
-	}
-	var ve *cfgconfig.ConfigValidationError
-	return errors.As(err, &ve) && ve.Code == cfgconfig.ErrConfigNotFound.Code
 }

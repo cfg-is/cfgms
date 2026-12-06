@@ -6,13 +6,16 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -55,4 +58,49 @@ func TestInitializeWorkflowHandler_VerifiesPublicationInOwnerTenant(t *testing.T
 	require.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
 
 	assert.Equal(t, []string{"msp-a", "client-1"}, asked)
+}
+
+// TestInitializeWorkflowHandler_AuditsRunFinished: the engine the composition root builds
+// records workflow.run.finished under the run's tenant when a run that carries a run record
+// finishes, through RunAudit; a run with no record is not audited.
+func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
+	sm := pkgtesting.SetupTestStorage(t)
+	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
+	_, triggers, engine, _ := initializeWorkflowHandler(sm, nil, nil, logging.NewNoopLogger(), nil, nil, workflowScriptDeps{RunAudit: auditMgr})
+	require.NotNil(t, engine)
+	t.Cleanup(engine.Shutdown)
+	if triggers != nil {
+		t.Cleanup(func() { _ = triggers.Stop(context.Background()) })
+	}
+
+	wf := workflow.Workflow{Name: "quick", Steps: []workflow.Step{{Name: "wait", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond}}}}
+	clientCtx := context.WithValue(context.Background(), ctxkeys.TenantID, "client-1")
+	recorded := workflow.WithRunRecord(clientCtx, workflow.RunRecord{StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorAPIKey, ID: "key-1"},
+		Authority: workflow.RunAuthorityCaller, Version: "1.0.0"})
+	exec, err := engine.ExecuteWorkflow(recorded, wf, nil)
+	require.NoError(t, err)
+	plain, err := engine.ExecuteWorkflow(clientCtx, wf, nil)
+	require.NoError(t, err)
+	<-exec.Done
+	<-plain.Done
+
+	var finished []*business.AuditEntry
+	require.Eventually(t, func() bool {
+		require.NoError(t, auditMgr.Flush(context.Background()))
+		entries, err := auditMgr.QueryEntries(context.Background(), &business.AuditFilter{TenantID: "client-1"})
+		require.NoError(t, err)
+		finished = nil
+		for _, e := range entries {
+			if e.Action == "workflow.run.finished" {
+				finished = append(finished, e)
+			}
+		}
+		return len(finished) > 0
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Len(t, finished, 1, "only the run with a record is audited")
+	assert.Equal(t, exec.ID, finished[0].Details["execution_id"])
+	assert.Equal(t, "completed", finished[0].Details["status"])
+	assert.Equal(t, "key-1", finished[0].UserID)
 }

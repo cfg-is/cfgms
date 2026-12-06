@@ -2809,7 +2809,7 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Tenant scope:** A tenant-scoped caller's workflows live in its own tenant. A root-scoped caller's workflows live in the deployment's root tenant; it may select another tenant with the `tenant` query parameter (`?tenant=<id>`) on any workflow route, and a client tenant selected that way requires an active tenant crossing (`401` with `WWW-Authenticate: ... required="tenant-crossing"` otherwise; `404` for an unknown tenant). When no root tenant can be resolved, a root-scoped request without `?tenant=` returns `400`. An execution runs under the tenant its workflow was resolved in, so its tenant-scoped steps (script dispatch, config writes) act on that tenant's own devices only. The crossing is checked when the execution starts; an execution already running continues to completion if the crossing expires meanwhile, and later requests for that tenant are challenged again.
 
-**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The write routes (create, update, delete, validate, parse and render, approvals), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant.
+**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The two [approval routes](#workflow-approvals) take `?tenant=` with exactly the same decision, answers and audit (a refusal is a denied `workflow.target_refused`). The write routes (create, update, delete, validate, parse and render), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant. To run one workflow in several tenants at once, see [MSP-wide runs](#post-apiv1workflowsidfanout).
 
 **Name resolution:** a workflow name resolves along a chain of holders. Up to the caller's own tenant, from the target tenant (or the caller's own tenant when no other target is named), a tenant holds a name when it stores any version of it and resolves to its latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). Above the caller's own tenant, up to but not including the root tenant, an ancestor holds a name only when it [shares](#put-apiv1workflowsidshare) it, and then holds exactly the pinned version: never its latest, never another version, nothing it did not share. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only; for them no ancestor holds anything.
 
@@ -3017,7 +3017,7 @@ A run needs an authenticated principal; a request without one is refused with `4
 
 A version an ancestor [shares](#put-apiv1workflowsidshare) runs at the pinned version in the caller's (or target) tenant. Before it starts, its Publication is verified against the owner tenant every time, also when the workflow has no script step, and its content hash must be the one that was shared. When either check fails the run is refused with `409` `{"error":"...","code":"SHARED_VERSION_NOT_VERIFIED"}`, audited as a denied `workflow.run` with that reason, and nothing starts. The run record carries `"shared": true`.
 
-Each run is audited as `workflow.run` under the run tenant, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant.
+Each run is audited as `workflow.run` under the run tenant when it starts, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result of the start. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant. When a run that carries a run record (every run of this route, a fan-out or an automation grant) reaches a terminal state and that state is stored, `workflow.run.finished` is recorded once under the run tenant: the final `status` (`completed`, `failed` or `cancelled`; a run an approval rejection fails is `failed`, a start the engine refused is a `failed` run too), the execution ID, the workflow and version, who started it and on what authority, the owner tenant and `fanout_id` when set. It carries no inputs, variables or error text; the error is in the execution record. Trigger runs carry no run record and record no such event.
 
 **Parameters:**
 
@@ -3063,6 +3063,7 @@ Each run is audited as `workflow.run` under the run tenant, naming the actor, th
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
+- `fanout_id` — the [fan-out](#post-apiv1workflowsidfanout) that started the run, one of its runs per tenant; absent for any other start. A record written before the field existed reads without it, and a reader that predates it ignores it.
 
 The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (triggers, the registration hook) omit the field.
 
@@ -3079,6 +3080,119 @@ input and the rule it broke; the supplied value is never echoed.
   ]
 }
 ```
+
+#### POST /api/v1/workflows/{id}/fanout
+
+Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, with the caller's own permissions, and has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
+
+**Required permission:** `workflow:execute`, through the same gate as execute: strong assurance and a presence tap for a human session, no tap for a scoped API key. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).
+
+**Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
+
+**Request body** (strict: one JSON object, no unknown field):
+
+```json
+{
+  "tenants": ["client-1", "client-2"],
+  "inputs": { "ring": "early" },
+  "variables": { "window": "sat-0200" }
+}
+```
+
+Name the targets with exactly one of `tenants` (tenant IDs, each the caller's own tenant or a descendant) and `"all_clients": true` (every active direct child of the caller's tenant at the time of the request, sorted by tenant ID; not a suspended or otherwise non-active client, not their children). A suspended tenant named in `tenants` is run as a single `?tenant=` run would be. Repeated IDs count once. `inputs` and `variables` are as on execute and go to every run.
+
+**Validation before anything starts:**
+
+- `413` `{"error":"request body too large"}` — the body is larger than 256 KiB (its inputs and variables are copied into every run).
+- `400` `{"error":"invalid JSON payload"}` — the body is not one JSON object with known fields.
+- `400` `INVALID_FANOUT_TARGETS` — neither or both of `tenants` and `all_clients`, `all_clients` not `true`, no target, or more than 200 targets after removing repeats.
+- `409` `FANOUT_UNAVAILABLE` — the caller is root-scoped, or lives in the root tenant (an API key minted with no tenant, an account created in the root tenant). A run set never spans MSPs; such a caller runs a workflow in one tenant at a time with execute and the ADR-025 crossing.
+- `503` `SERVICE_UNAVAILABLE` — whether the caller lives in the root tenant cannot be decided, or the client tenants cannot be listed for `all_clients`.
+- `404` `TENANT_NOT_FOUND` — any named tenant is outside the caller's subtree or does not exist. The whole request is refused with the same body a targeted run gets for one such tenant, so it never says which tenant was refused or whether it exists.
+- `409` `FANOUT_IN_PROGRESS` — a fan-out of the caller's tenant is being started on this controller node; try again when it has answered. At most one fan-out per caller tenant is being started at a time on one node.
+- `400` `{"error":"invalid workflow inputs","fields":[...]}` — the inputs are invalid for the workflow (and so for every run).
+
+Every refusal after the body was read (`400` `INVALID_FANOUT_TARGETS`, the `404`, both `409`s and the invalid-inputs `400`) is audited as a denied `workflow.fanout` under the caller's own tenant (a root-scoped caller's under the root tenant), with a reason (`invalid_targets`, `target_tenant_refused`, `fanout_unavailable`, `fanout_in_progress`, `invalid_inputs`), at most 50 of the requested tenant values, each sanitized and cut to 128 bytes (marked `...(truncated)` when cut), and `requested_count`; the record does not say which of them exist.
+
+**Not idempotent, synchronous:** the runs start inside the request, and the `202` is written once every target was attempted. The route moves its own response write deadline to 5 minutes, past the server-wide 15 seconds. A fan-out is not idempotent: a client that retries after losing the response starts every run again; read `GET /api/v1/workflows/fanouts` first to see whether the first request was taken.
+
+**Starting:** the fan-out record is stored first, with every target `pending`. The runs then start one after another, in the order of the response, each through the same start path as a targeted manual run (the owner tenant's Publication is verified, the run record names `authority: caller`, the acting principal and `owner_tenant` = the caller's tenant when it is not the run tenant, plus `fanout_id`). Right before its start each target is decided again with the same decision: a target the caller can no longer act in (for example a tenant removed after the request was checked) is marked `refused` with reason `target_unavailable`, gets no run and no `workflow.run` event, and the other targets still start. A target whose start the engine refuses is marked `refused` with reason `start_refused` and, when the engine recorded the failed execution, its `execution_id`; the other targets still start. The record is stored again after each attempt and once more when every target was attempted (`state` `complete`).
+
+**Audit:** each started run is a `workflow.run` event under its own tenant, as on execute, with `fanout_id` in the details; each target whose start the engine refused a failed `workflow.run` under its tenant. A target refused as `target_unavailable` gets no `workflow.run`. One `workflow.fanout` event under the caller's tenant names the actor, the workflow, the version, and each target tenant with its start outcome (and execution ID or reason); it is a success when every target started. Each run's final outcome is recorded by its own `workflow.run.finished` under its tenant (see [execute](#post-apiv1workflowsidexecute)) and shown live by the follow route.
+
+**Response:** `202 Accepted`, targets in the order of the request (for `all_clients`, by tenant ID):
+
+```json
+{
+  "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+  "workflow_name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "origin_tenant": "msp-a",
+  "started_at": "2026-12-06T12:00:00Z",
+  "targets": [
+    { "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123" },
+    { "tenant_id": "client-2", "status": "refused", "execution_id": "exec-def456", "reason": "start_refused" }
+  ]
+}
+```
+
+Each run is then read, cancelled and, at an approval step, decided in its tenant with `?tenant=<tenant_id>` on the execution and [approval](#workflow-approvals) routes.
+
+#### GET /api/v1/workflows/fanouts
+
+The caller tenant's fan-out records, newest first, at most 100, without live status. Requires `workflow:read`. A caller without a tenant scope has none.
+
+```json
+{
+  "fanouts": [
+    {
+      "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+      "workflow_name": "patch-linux-fleet",
+      "version": "1.2.0",
+      "origin_tenant": "msp-a",
+      "started_by": { "kind": "user", "id": "operator-account-id" },
+      "started_at": "2026-12-06T12:00:00Z",
+      "state": "complete",
+      "targets": [
+        { "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123" }
+      ]
+    }
+  ],
+  "count": 1
+}
+```
+
+`state` is `starting` while targets are being attempted and `complete` once every target was attempted. If the controller stops midway, the record keeps `starting`, lists the attempted targets with their outcome and the rest as `pending`; pending targets are not resumed.
+
+#### GET /api/v1/workflows/fanouts/{fanout_id}
+
+One fan-out record, as in the list, with each target's live execution state, read from the target tenant, so a failed client run is visible next to the others. Requires `workflow:read`. Only a caller whose own tenant started the fan-out reads it; any other caller, an unknown ID and a malformed ID get the same `404` `{"error":"workflow fan-out not found"}`. The ID shape (`fo_` and 32 lowercase hex characters) is checked before any store read.
+
+```json
+{
+  "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+  "workflow_name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "origin_tenant": "msp-a",
+  "started_by": { "kind": "user", "id": "operator-account-id" },
+  "started_at": "2026-12-06T12:00:00Z",
+  "state": "complete",
+  "targets": [
+    {
+      "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123",
+      "execution": { "status": "completed", "start_time": "2026-12-06T12:00:00Z", "end_time": "2026-12-06T12:03:10Z" }
+    },
+    {
+      "tenant_id": "client-2", "status": "started", "execution_id": "exec-def456",
+      "execution": { "status": "failed", "start_time": "2026-12-06T12:00:01Z", "end_time": "2026-12-06T12:01:00Z", "error": "approval rejected by approver-account-id" }
+    }
+  ]
+}
+```
+
+Each target is decided again, with the decision the fan-out made, before its live state is read: a target the caller can no longer act in shows its stored outcome without `execution`. `execution` is also omitted for a target without an execution, and for one whose execution cannot be read or is not that fan-out's run in that tenant.
+
+The path segment `fanouts` is reserved for reads: `GET /api/v1/workflows/fanouts` and `GET /api/v1/workflows/fanouts/{x}` are the two routes above, so a workflow named `fanouts` cannot be read with the first, nor its executions listed with `GET /api/v1/workflows/fanouts/executions` (that answers the fan-out `404`). Its other routes still reach it: `PUT` and `DELETE /api/v1/workflows/fanouts`, `POST /api/v1/workflows/fanouts/execute`, and `GET /api/v1/workflows/fanouts/executions/{exec_id}`. Workflow create does not refuse the name, as it does not refuse `approvals` or `validate`.
 
 #### GET /api/v1/workflows/{id}/executions
 
@@ -3208,11 +3322,11 @@ The body is workflow JSON (same shape as workflow create). The response is the c
 
 ### Workflow Approvals
 
-An approval step suspends a run until an operator decides it. Both endpoints are scoped to the caller's tenant, resolved as for the workflow endpoints; an approval in another tenant is indistinguishable from an unknown ID and returns `404`.
+An approval step suspends a run until an operator decides it. The approval is filed under the tenant the run executes in. Both endpoints act in the caller's tenant, resolved as for the workflow endpoints, or in the tenant a tenant-scoped caller names with `?tenant=<id>`: its own tenant or a descendant, with exactly the decision, `404` `TENANT_NOT_FOUND` body, root-tenant crossing rule and denied `workflow.target_refused` audit of the [read and run routes](#workflow-engine). This is how the operator who started a run in a client tenant (with `?tenant=` on execute, or by a [fan-out](#post-apiv1workflowsidfanout)) lists and decides its approval. An approval in another tenant is indistinguishable from an unknown ID and returns `404`.
 
 #### GET /api/v1/workflows/approvals
 
-List the caller's tenant's pending approvals, oldest first. Requires `workflow:read`.
+List the pending approvals of the caller's tenant, or of the tenant named with `?tenant=`, oldest first. Requires `workflow:read`.
 
 **Response:** `200 OK`
 
@@ -3237,7 +3351,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `400 Bad Request` — `decision` is not `approve` or `reject`
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
-- `404 Not Found` — no such approval in the caller's tenant
+- `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
 - `409 Conflict` — the approval was already decided or has expired
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.

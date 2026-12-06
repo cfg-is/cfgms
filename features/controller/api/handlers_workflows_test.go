@@ -1162,6 +1162,9 @@ func TestWorkflowHandler_RegisterWorkflowRoutes_NilGate_ReturnsError(t *testing.
 		{"POST", "/workflows/wf-1/executions/exec-1/cancel"},
 		{"PUT", "/workflows/wf-1/share"},
 		{"DELETE", "/workflows/wf-1/share"},
+		{"POST", "/workflows/wf-1/fanout"},
+		{"GET", "/workflows/fanouts"},
+		{"GET", "/workflows/fanouts/fo_1"},
 	} {
 		req := withTenantContext(httptest.NewRequest(tc.method, tc.path, nil), "test-tenant")
 		req = withAdminPrincipal(req)
@@ -1178,7 +1181,7 @@ func TestWorkflowHandler_RegisterWorkflowRoutes_NilGate_ReturnsError(t *testing.
 	gated := mux.NewRouter()
 	gatedSub := gated.PathPrefix("/workflows").Subrouter()
 	require.NoError(t, h.RegisterWorkflowRoutes(gatedSub))
-	assert.Len(t, walkRoutes(t, gatedSub), 16,
+	assert.Len(t, walkRoutes(t, gatedSub), 19,
 		"a wired gate must register every workflow route")
 }
 

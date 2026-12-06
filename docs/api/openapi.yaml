@@ -1165,9 +1165,13 @@ paths:
     get:
       summary: List pending workflow approvals
       description: >
-        Returns the caller's tenant's pending approval gates, oldest first. A
-        root-scoped caller selects a tenant with the tenant query parameter.
-        Requires the workflow:read permission.
+        Returns the pending approval gates of the caller's tenant, or of the
+        tenant named with the tenant query parameter, oldest first. An approval
+        is filed under the tenant its run executes in. A root-scoped caller's
+        tenant passes the ADR-025 crossing; a tenant-scoped caller may name its
+        own tenant or a descendant, decided as on the workflow read and run
+        routes (any other value is the unknown-tenant 404, audited as a denied
+        workflow.target_refused). Requires the workflow:read permission.
       operationId: listWorkflowApprovals
       tags:
         - Workflows
@@ -1175,7 +1179,7 @@ paths:
         - name: tenant
           in: query
           required: false
-          description: Tenant to list, for root-scoped callers only
+          description: Tenant whose approvals are listed (own tenant or a descendant for a tenant-scoped caller)
           schema:
             type: string
       responses:
@@ -1204,8 +1208,10 @@ paths:
         permission at strong assurance; a caller below strong assurance receives
         a 401 CFGMS-StepUp challenge. When the gate names an approver_permission,
         the caller must also hold it. The principal that started the run cannot
-        decide its approval (403, code SELF_APPROVAL). An approval in another
-        tenant is a 404. Each decision is audited.
+        decide its approval (403, code SELF_APPROVAL). The approval is looked
+        up in the caller's tenant, or in the tenant named with the tenant query
+        parameter (decided as on the list); an approval in another tenant is a
+        404. Each decision is audited.
       operationId: decideWorkflowApproval
       tags:
         - Workflows
@@ -1214,6 +1220,12 @@ paths:
           in: path
           required: true
           description: Approval ID
+          schema:
+            type: string
+        - name: tenant
+          in: query
+          required: false
+          description: Tenant the approval is filed under (own tenant or a descendant for a tenant-scoped caller)
           schema:
             type: string
       requestBody:
@@ -3569,6 +3581,158 @@ paths:
         '500':
           description: AUDIT_ERROR (nothing changed)
 
+  /workflows/{id}/fanout:
+    post:
+      summary: Run one workflow across several tenants (one run per tenant)
+      description: >-
+        Starts the caller tenant's latest version of the workflow once per target
+        tenant, each run locked to its tenant and started, recorded and audited as
+        a targeted manual run with the fan-out ID in its run record. Targets are
+        named tenants (the caller's own tenant or descendants) or every active
+        direct child of the caller's tenant. Every target is checked before anything
+        starts; one refused target refuses the whole request with the
+        unknown-tenant 404. The runs start inside the request (the response
+        write deadline is moved to 5 minutes); the route is not idempotent, so
+        a retry after a lost response starts the runs again. Requires workflow:execute (strong assurance and a
+        presence tap for a human session, no tap for a scoped API key). Audit
+        action workflow.run under each target tenant and workflow.fanout under
+        the caller's tenant.
+      operationId: fanoutWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: Exactly one of tenants and all_clients (true)
+              properties:
+                tenants:
+                  type: array
+                  maxItems: 200
+                  items: {type: string}
+                all_clients:
+                  type: boolean
+                  enum: [true]
+                inputs:
+                  type: object
+                  additionalProperties: true
+                variables:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '202':
+          description: Every target attempted; targets in request order (all_clients by tenant ID)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fanout_id: {type: string}
+                  workflow_name: {type: string}
+                  version: {type: string}
+                  origin_tenant: {type: string}
+                  started_at: {type: string, format: date-time}
+                  targets:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WorkflowFanoutTarget'
+        '400':
+          description: Invalid JSON, INVALID_FANOUT_TARGETS (neither or both target fields, no target, more than 200), or invalid workflow inputs
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: TENANT_NOT_FOUND (a target outside the caller's subtree or unknown), or the caller's tenant does not hold the workflow
+        '409':
+          description: FANOUT_UNAVAILABLE (root-scoped caller or a caller in the root tenant), or FANOUT_IN_PROGRESS (a fan-out of the caller's tenant is being started on this node)
+        '413':
+          description: The body is larger than 256 KiB
+        '503':
+          description: SERVICE_UNAVAILABLE (the caller's tenant or the client tenants could not be resolved)
+  /workflows/fanouts:
+    get:
+      summary: List the caller tenant's workflow fan-outs
+      description: >-
+        The fan-out records stored under the caller's own tenant, newest first, at
+        most 100, without live execution status. Requires workflow:read.
+      operationId: listWorkflowFanouts
+      tags:
+        - Workflows
+      responses:
+        '200':
+          description: Fan-out records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fanouts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WorkflowFanout'
+                  count: {type: integer}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: No config store is wired (workflow engine not available)
+  /workflows/fanouts/{fanout_id}:
+    get:
+      summary: Follow one workflow fan-out
+      description: >-
+        One fan-out record of the caller's own tenant with each target's live
+        execution state read from the target tenant. Another tenant's record, an
+        unknown ID and a malformed ID answer the same 404; a target the caller
+        can no longer act in shows its stored outcome without live state.
+        Requires workflow:read.
+      operationId: getWorkflowFanout
+      tags:
+        - Workflows
+      parameters:
+        - name: fanout_id
+          in: path
+          required: true
+          description: Fan-out ID (fo_ and 32 lowercase hex characters)
+          schema:
+            type: string
+            pattern: '^fo_[0-9a-f]{32}$'
+      responses:
+        '200':
+          description: The record with live execution state per target
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/WorkflowFanout'
+                  - type: object
+                    properties:
+                      targets:
+                        type: array
+                        items:
+                          allOf:
+                            - $ref: '#/components/schemas/WorkflowFanoutTarget'
+                            - type: object
+                              properties:
+                                execution:
+                                  type: object
+                                  description: Omitted when the target has no readable execution of this fan-out
+                                  properties:
+                                    status: {type: string}
+                                    start_time: {type: string, format: date-time}
+                                    end_time: {type: string, format: date-time}
+                                    error: {type: string}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: workflow fan-out not found
+        '503':
+          description: No workflow engine or config store is wired (workflow engine not available)
+
 components:
   securitySchemes:
     BearerAuth:
@@ -3802,6 +3966,42 @@ components:
         current:
           type: boolean
           description: True for the credential that last proved the caller's web session; false for non-web callers.
+    WorkflowFanoutTarget:
+      type: object
+      properties:
+        tenant_id: {type: string}
+        status:
+          type: string
+          enum: [pending, started, refused]
+        execution_id:
+          type: string
+          description: The run, or the failed execution the engine recorded for a refused start
+        reason:
+          type: string
+          enum: [start_refused, target_unavailable]
+    WorkflowFanout:
+      type: object
+      properties:
+        fanout_id: {type: string}
+        workflow_name: {type: string}
+        version: {type: string}
+        origin_tenant: {type: string}
+        started_by:
+          type: object
+          properties:
+            kind:
+              type: string
+              enum: [user, api_key]
+            id: {type: string}
+        started_at: {type: string, format: date-time}
+        state:
+          type: string
+          enum: [starting, complete]
+          description: starting until every target was attempted; a controller that stopped midway leaves starting with the rest pending (not resumed)
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkflowFanoutTarget'
     WorkflowApproval:
       type: object
       properties:
