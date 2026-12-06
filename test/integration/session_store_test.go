@@ -7,6 +7,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -25,10 +28,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	controllerConfig "github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/features/controller/initialization"
 	"github.com/cfgis/cfgms/features/controller/server"
 	"github.com/cfgis/cfgms/pkg/cert"
+	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 // sessionCapturingLogger records every log message (all levels) so the test can assert
@@ -101,31 +107,19 @@ type sessionListResponse struct {
 	} `json:"sessions"`
 }
 
-// newTestCertManager initialises a cert.Manager with a fresh CA at certPath.
-func newTestCertManager(t *testing.T, certPath string) *cert.Manager {
-	t.Helper()
-	require.NoError(t, os.MkdirAll(certPath, 0755))
-	mgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: certPath,
-		CAConfig: &cert.CAConfig{
-			Organization: "CFGMS Session Store Integration Test CA",
-			Country:      "US",
-			ValidityDays: 1,
-			KeySize:      2048,
-		},
-		LoadExistingCA:       false,
-		RenewalThresholdDays: 1,
-	})
-	require.NoError(t, err, "cert.NewManager")
-	return mgr
-}
-
 // newTestControllerConfig builds a minimal controller config for integration tests.
 // httpPort must be a specific port (not 0) so GetHTTPListenAddr() returns a usable address.
-func newTestControllerConfig(httpPort int, certPath, storageRoot, sqlitePath string) *controllerConfig.Config {
+func newTestControllerConfig(t *testing.T, httpPort int, certPath, storageRoot, sqlitePath string) *controllerConfig.Config {
 	return &controllerConfig.Config{
 		ListenAddr: fmt.Sprintf("127.0.0.1:%d", httpPort),
-		CertPath:   certPath,
+		// The proof host: a session proof is accepted only for a host the controller answers to.
+		ExternalURL:       fmt.Sprintf("https://127.0.0.1:%d", httpPort),
+		MetricsListenAddr: fmt.Sprintf("127.0.0.1:%d", sessionFreePort(t)),
+		AdminBundlePath:   filepath.Join(storageRoot, "admin.bundle.yaml"),
+		CertPath:          certPath,
+		// The durable audit signing key store needs a data directory; it is shared by
+		// the controllers of a restart test through storageRoot.
+		DataDir: filepath.Join(storageRoot, "data"),
 		Storage: &controllerConfig.StorageConfig{
 			Provider:     "flatfile",
 			FlatfileRoot: storageRoot,
@@ -205,35 +199,85 @@ func waitForHTTPReady(t *testing.T, httpClient *http.Client, base string, timeou
 }
 
 // startController boots a controller, waits for it to be ready, and registers cleanup.
-// Returns the running controller and the HTTPS base URL.
-func startController(t *testing.T, cfg *controllerConfig.Config, logger logging.Logger, httpClient *http.Client) (*server.Server, string) {
+// The admin credential is an admin bundle bound to an administrator account, issued the
+// way bootstrap-admin issues one (an admin certificate with no bound account authorizes
+// nothing); a bundle that already exists at bundlePath (a restart) is reused. Returns
+// the running controller, the HTTPS base URL and a client presenting the admin
+// certificate.
+func startController(t *testing.T, cfg *controllerConfig.Config, logger logging.Logger, bundlePath string) (*server.Server, string, *http.Client) {
 	t.Helper()
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "server.New")
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- ctrl.Start() }()
-
-	base := fmt.Sprintf("https://%s", cfg.ListenAddr)
-	waitForHTTPReady(t, httpClient, base, 30*time.Second)
-
 	t.Cleanup(func() {
 		if err := ctrl.Stop(); err != nil && !strings.Contains(err.Error(), "not running") {
 			t.Logf("controller Stop: %v", err)
 		}
 	})
 
-	return ctrl, base
+	certMgr := ctrl.GetCertificateManager()
+	require.NotNil(t, certMgr, "controller certificate manager")
+	if _, statErr := os.Stat(bundlePath); os.IsNotExist(statErr) {
+		require.NoError(t, initialization.IssueAdminBundle(cfg, logging.NewNoopLogger(), "integ-session-admin", bundlePath, false), "IssueAdminBundle")
+	}
+	adminBundle, err := certbundle.Read(bundlePath)
+	require.NoError(t, err, "read admin bundle")
+	adminTLSCert, err := tls.X509KeyPair([]byte(adminBundle.CertPEM), []byte(adminBundle.KeyPEM))
+	require.NoError(t, err)
+	client := adminHTTPClient(t, certMgr, adminTLSCert)
+
+	base := fmt.Sprintf("https://%s", cfg.ListenAddr)
+	waitForHTTPReady(t, client, base, 30*time.Second)
+	return ctrl, base, client
+}
+
+// initController runs first-run initialization (creates the CA and the init marker
+// server.New requires), as `controller --init` does.
+func initController(t *testing.T, cfg *controllerConfig.Config) {
+	t.Helper()
+	_, err := initialization.Run(cfg, logging.NewNoopLogger())
+	require.NoError(t, err, "initialization.Run")
+}
+
+// sessionDeviceKey is the key a CLI session is bound to: every request of the session
+// carries a DPoP proof made with it.
+type sessionDeviceKey struct{ key *ecdsa.PrivateKey }
+
+func newSessionDeviceKey(t *testing.T) *sessionDeviceKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	return &sessionDeviceKey{key: k}
+}
+
+// prove sets the DPoP header on req; token is the credential the request carries ("" for
+// a request that opens a session). A nil key sends no proof.
+func (k *sessionDeviceKey) prove(t *testing.T, req *http.Request, token string) {
+	t.Helper()
+	if k == nil {
+		return
+	}
+	proof, err := dpop.Sign(k.key, dpop.Request{Method: req.Method, URL: req.URL.String(), Token: token, Time: time.Now()})
+	require.NoError(t, err)
+	req.Header.Set(dpop.HeaderName, proof)
 }
 
 // issueSession calls POST /api/v1/sessions with the given HTTP client (must carry admin
-// mTLS cert) and returns the session token.
-func issueSession(t *testing.T, client *http.Client, base string) string {
+// mTLS cert) and a DPoP proof from a new device key, and returns the session token and
+// the key the session is bound to.
+func issueSession(t *testing.T, client *http.Client, base string) (string, *sessionDeviceKey) {
 	t.Helper()
 	body, err := json.Marshal(map[string]string{"connection_name": "integ-test"})
 	require.NoError(t, err)
 
-	resp, err := client.Post(base+"/api/v1/sessions", "application/json", bytes.NewReader(body))
+	key := newSessionDeviceKey(t)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, base+"/api/v1/sessions", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	key.prove(t, req, "")
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -245,17 +289,18 @@ func issueSession(t *testing.T, client *http.Client, base string) string {
 	var respData sessionCreateResponse
 	require.NoError(t, json.Unmarshal(bodyBytes, &respData))
 	require.NotEmpty(t, respData.Token, "response must contain a token")
-	return respData.Token
+	return respData.Token, key
 }
 
-// validateSession calls GET /api/v1/sessions using the given Bearer token.
-// Returns (statusCode, response body).
-func validateSession(t *testing.T, client *http.Client, base, token string) (int, string) {
+// validateSession calls GET /api/v1/sessions with the session token as a DPoP credential
+// and a proof from key (nil key: no proof). Returns (statusCode, response body).
+func validateSession(t *testing.T, client *http.Client, base, token string, key *sessionDeviceKey) (int, string) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+"/api/v1/sessions", nil)
 	require.NoError(t, err)
-	// Use the session token as a Bearer credential; middleware validates it.
-	req.Header.Set("Authorization", "Bearer "+token)
+	// The session token is a DPoP credential: middleware validates it with the proof.
+	req.Header.Set("Authorization", "DPoP "+token)
+	key.prove(t, req, token)
 
 	resp, err := client.Do(req)
 	require.NoError(t, err)
@@ -281,37 +326,25 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 	sqlitePath := filepath.Join(tempDir, "cfgms.db")
 	storageRoot := filepath.Join(tempDir, "storage")
 
-	certMgr := newTestCertManager(t, certPath)
-
-	// Issue admin mTLS client cert (carries the CFGMS admin marker extension).
-	adminCertBundle, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName:       "integ-session-admin",
-		Organization:     "CFGMS",
-		ValidityDays:     1,
-		KeySize:          2048,
-		TemplateModifier: cert.SetAdminMarker,
-	})
-	require.NoError(t, err, "generate admin cert")
-
-	adminTLSCert, err := tls.X509KeyPair(adminCertBundle.CertificatePEM, adminCertBundle.PrivateKeyPEM)
-	require.NoError(t, err)
-
-	adminClient := adminHTTPClient(t, certMgr, adminTLSCert)
-	healthClient := noAuthHTTPClient(t, certMgr)
+	bundlePath := filepath.Join(tempDir, "integ-session-admin.bundle.yaml")
+	require.NoError(t, os.MkdirAll(certPath, 0755))
 
 	// ── Phase 1: first controller ──────────────────────────────────────────────
 	httpPort1 := sessionFreePort(t)
-	cfg1 := newTestControllerConfig(httpPort1, certPath, storageRoot, sqlitePath)
+	cfg1 := newTestControllerConfig(t, httpPort1, certPath, storageRoot, sqlitePath)
 
 	logger1 := newSessionCapturingLogger()
-	ctrl1, base1 := startController(t, cfg1, logger1, healthClient)
-	_ = ctrl1
+	initController(t, cfg1)
+	ctrl1, base1, adminClient := startController(t, cfg1, logger1, bundlePath)
 
-	token := issueSession(t, adminClient, base1)
+	// A session token is presented without a client certificate (a certificate plus a
+	// token is a credential conflict).
+	plain1 := noAuthHTTPClient(t, ctrl1.GetCertificateManager())
+	token, key := issueSession(t, adminClient, base1)
 	t.Logf("issued session token (length=%d)", len(token))
 
 	// Immediately validate: proves the token works on the issuing controller.
-	code, _ := validateSession(t, adminClient, base1, token)
+	code, _ := validateSession(t, plain1, base1, token, key)
 	assert.Equal(t, http.StatusOK, code, "token must validate on issuing controller")
 
 	// Assert raw token never appears in log output from the issuing controller.
@@ -320,7 +353,7 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 		"raw session token must not appear in controller log output (ADR-014 security invariant)")
 
 	// Stop the first controller (simulates a process restart).
-	err = ctrl1.Stop()
+	err := ctrl1.Stop()
 	if err != nil && !strings.Contains(err.Error(), "not running") {
 		t.Logf("ctrl1.Stop: %v", err)
 	}
@@ -330,17 +363,27 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 
 	// ── Phase 2: second controller against the same SQLite ─────────────────────
 	httpPort2 := sessionFreePort(t)
-	cfg2 := newTestControllerConfig(httpPort2, certPath, storageRoot, sqlitePath)
+	cfg2 := newTestControllerConfig(t, httpPort2, certPath, storageRoot, sqlitePath)
 
 	logger2 := newSessionCapturingLogger()
-	ctrl2, base2 := startController(t, cfg2, logger2, healthClient)
-	_ = ctrl2
+	ctrl2, base2, _ := startController(t, cfg2, logger2, bundlePath)
+	plain2 := noAuthHTTPClient(t, ctrl2.GetCertificateManager())
 
 	// The token issued by controller-1 must still validate on controller-2.
 	// The manager's loadFromStore path queries SQLite to rebuild the in-memory state.
-	code2, body2 := validateSession(t, adminClient, base2, token)
+	code2, body2 := validateSession(t, plain2, base2, token, key)
 	assert.Equal(t, http.StatusOK, code2,
 		"session token must survive controller restart when SQLite is configured; body: %s", body2)
+
+	// A bound session still needs its key after the restart: the token alone is refused.
+	codeNoProof, bodyNoProof := validateSession(t, plain2, base2, token, nil)
+	assert.Equal(t, http.StatusUnauthorized, codeNoProof,
+		"a bound session token without its proof must be refused after restart; body: %s", bodyNoProof)
+	codeOther, bodyOther := validateSession(t, plain2, base2, token, newSessionDeviceKey(t))
+	assert.Equal(t, http.StatusUnauthorized, codeOther,
+		"a bound session token with another key's proof must be refused after restart; body: %s", bodyOther)
+	codeKey, bodyKey := validateSession(t, plain2, base2, token, key)
+	assert.Equal(t, http.StatusOK, codeKey, "the key holder is still accepted after the refusals; body: %s", bodyKey)
 
 	// Assert raw token never appears in log output from the second controller either.
 	log2 := logger2.captured()
@@ -372,38 +415,27 @@ func TestSessionStore_InMemoryFallback_SessionsWorkAndAreNonDurable(t *testing.T
 	certPath := filepath.Join(tempDir, "certs")
 	storageRoot := filepath.Join(tempDir, "storage")
 
-	certMgr := newTestCertManager(t, certPath)
-
-	adminCertBundle, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName:       "integ-session-inmem-admin",
-		Organization:     "CFGMS",
-		ValidityDays:     1,
-		KeySize:          2048,
-		TemplateModifier: cert.SetAdminMarker,
-	})
-	require.NoError(t, err, "generate admin cert")
-
-	adminTLSCert, err := tls.X509KeyPair(adminCertBundle.CertificatePEM, adminCertBundle.PrivateKeyPEM)
-	require.NoError(t, err)
-
-	adminClient := adminHTTPClient(t, certMgr, adminTLSCert)
-	healthClient := noAuthHTTPClient(t, certMgr)
+	bundlePath := filepath.Join(tempDir, "integ-session-admin.bundle.yaml")
+	require.NoError(t, os.MkdirAll(certPath, 0755))
 
 	// ── Phase 1: controller with NO SQLitePath ─────────────────────────────────
 	httpPort1 := sessionFreePort(t)
 	// No SQLitePath — triggers in-memory fallback path in initializeSessionStore.
-	cfg1 := newTestControllerConfig(httpPort1, certPath, storageRoot, "")
+	cfg1 := newTestControllerConfig(t, httpPort1, certPath, storageRoot, "")
 
-	ctrl1, base1 := startController(t, cfg1, logging.NewNoopLogger(), healthClient)
-	_ = ctrl1
+	initController(t, cfg1)
+	ctrl1, base1, adminClient := startController(t, cfg1, logging.NewNoopLogger(), bundlePath)
 
 	// POST /api/v1/sessions must return 201 (not 503 SESSION_UNAVAILABLE).
 	// This is the direct AC for the nil-manager gap at handlers_sessions.go:42.
-	token := issueSession(t, adminClient, base1)
+	// A session token is presented without a client certificate (a certificate plus a
+	// token is a credential conflict).
+	plain1 := noAuthHTTPClient(t, ctrl1.GetCertificateManager())
+	token, key := issueSession(t, adminClient, base1)
 	t.Logf("in-memory session token issued (length=%d)", len(token))
 
 	// Validate it works on the same controller (proves the manager is wired correctly).
-	code, _ := validateSession(t, adminClient, base1, token)
+	code, _ := validateSession(t, plain1, base1, token, key)
 	assert.Equal(t, http.StatusOK, code, "session must validate on issuing in-memory controller")
 
 	// Stop controller-1 (in-memory store is lost).
@@ -413,15 +445,15 @@ func TestSessionStore_InMemoryFallback_SessionsWorkAndAreNonDurable(t *testing.T
 
 	// ── Phase 2: second controller with NO SQLitePath ──────────────────────────
 	httpPort2 := sessionFreePort(t)
-	cfg2 := newTestControllerConfig(httpPort2, certPath, storageRoot, "")
+	cfg2 := newTestControllerConfig(t, httpPort2, certPath, storageRoot, "")
 
-	ctrl2, base2 := startController(t, cfg2, logging.NewNoopLogger(), healthClient)
-	_ = ctrl2
+	ctrl2, base2, _ := startController(t, cfg2, logging.NewNoopLogger(), bundlePath)
+	plain2 := noAuthHTTPClient(t, ctrl2.GetCertificateManager())
 
 	// The token issued by controller-1 must NOT validate on controller-2 (no shared store).
 	// A 401 proves that in-memory sessions are non-durable — the session is genuinely gone
 	// after the restart, ruling out any accidental durable path.
-	code2, body2 := validateSession(t, adminClient, base2, token)
+	code2, body2 := validateSession(t, plain2, base2, token, key)
 	assert.Equal(t, http.StatusUnauthorized, code2,
 		"in-memory session token must not survive restart (non-durable); body: %s", body2)
 }

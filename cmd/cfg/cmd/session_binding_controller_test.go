@@ -205,5 +205,8 @@ func TestRealController_OneClientKeepsWorkingAcrossRotation(t *testing.T) {
 		got := realCall(t, owner)
 		require.Equal(t, http.StatusOK, got.status, "call %d: %s", i, got.body)
 	}
-	assert.Less(t, time.Since(start), 5*time.Second)
+	// The client keeps sending the token it was built with; the controller accepts a
+	// rotated-away token for its 30 s grace window. The calls only have to stay
+	// inside that window, with room for a slow runner.
+	assert.Less(t, time.Since(start), 25*time.Second)
 }

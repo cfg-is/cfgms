@@ -57,19 +57,22 @@ notifications:
 
 Setting `host` requires `from` and `password_secret_key`. The password is **write-only** through the
 credential endpoint. The three endpoints need `notification:configure`, a root-scoped principal and strong
-assurance (API keys are refused):
+assurance. API keys are refused, and each request of a `cfg` session needs a proof signed with its device key, which
+`curl` does not make. Send the admin certificate instead: the certificate, key and CA of the admin bundle, written to PEM
+files, with `--cert`, `--key` and `--cacert`:
 
 ```bash
 # store the password; the body is limited to 4 KiB and the password is never returned
 curl -s -X PUT https://<controller>/api/v1/notifications/email/credential \
-  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  --cacert ca.pem --cert admin.crt --key admin.key -H "Content-Type: application/json" \
   -d '{"password": "<smtp-password>"}'
 
 # read the non-secret settings: check "configured" and "credential_present" are both true
-curl -s https://<controller>/api/v1/notifications/email -H "Authorization: Bearer <token>"
+curl -s https://<controller>/api/v1/notifications/email --cacert ca.pem --cert admin.crt --key admin.key
 
 # send a fixed test message to the configured "from" address (the body must be empty)
-curl -s -X POST https://<controller>/api/v1/notifications/email/test -H "Authorization: Bearer <token>"
+curl -s -X POST https://<controller>/api/v1/notifications/email/test \
+  --cacert ca.pem --cert admin.crt --key admin.key
 ```
 
 `409 EMAIL_NOT_CONFIGURED` means the settings or the credential are missing. A failed test returns
@@ -107,22 +110,10 @@ cfg tenant email-sender remove msp-a    # asks for confirmation; --yes skips the
 
 ### By API
 
-```bash
-# set or replace; the body is limited to 8 KiB and unknown fields are rejected
-curl -s -X PUT https://<controller>/api/v1/tenants/msp-a/email-sender \
-  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
-  -d '{"host": "smtp.example.com", "port": 587, "tls_mode": "starttls",
-       "from": "alerts@msp-a.example.com", "username": "alerts", "password": "<smtp-password>"}'
-
-# read the settings; "configured" and "password_present" must both be true for mail to use it
-curl -s https://<controller>/api/v1/tenants/msp-a/email-sender -H "Authorization: Bearer <token>"
-
-# send one fixed test message (the body must be empty)
-curl -s -X POST https://<controller>/api/v1/tenants/msp-a/email-sender/test -H "Authorization: Bearer <token>"
-
-# remove the sender and its password; mail falls back to the platform sender
-curl -s -X DELETE https://<controller>/api/v1/tenants/msp-a/email-sender -H "Authorization: Bearer <token>"
-```
+The four commands above call `PUT`, `GET`, `POST .../test` and `DELETE` on `/api/v1/tenants/{id}/email-sender`. The
+MSP administrator signs in with `cfg`, whose session sends a signed proof with each request, so the routes are
+used through `cfg tenant email-sender` or the web console. The request bodies and limits are
+in the REST API reference.
 
 The full contract, including every error code, is in [REST API: MSP Email Sender](../api/rest-api.md#msp-email-sender).
 The password is never returned by any route; `password_present` only says whether one is stored.

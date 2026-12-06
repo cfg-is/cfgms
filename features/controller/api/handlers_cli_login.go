@@ -462,7 +462,9 @@ func (s *Server) handleLodgeCliLoginRequest(w http.ResponseWriter, r *http.Reque
 
 // cliLoginLodgeKey reads the device key the cfg process presents when it lodges a login
 // request (ADR-014 Amendment 1, A1.3): the key of a valid DPoP proof, spent here. It
-// returns nil, true for a lodge with no proof. A proof that is invalid or was used
+// returns nil, true for a lodge with no proof on a test server with its own session
+// manager; on production wiring a lodge with no proof is refused (cliIssuanceProof)
+// and nothing is stored. A proof that is invalid or was used
 // before is refused with the 401 already written; so is a proof when this controller
 // has no session manager to bind the key in (503: a keyed request must never be
 // collectable without its key).
@@ -474,7 +476,7 @@ func (s *Server) cliLoginLodgeKey(w http.ResponseWriter, r *http.Request) (*sess
 		}
 		return nil, true
 	}
-	proof, ok := s.issuanceProof(w, r, s.sessionManager)
+	proof, ok := s.cliIssuanceProof(w, r)
 	if !ok || proof == nil {
 		return nil, ok
 	}
@@ -632,10 +634,6 @@ func (s *Server) handleApproveCliLoginRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if s.sessionManager == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Session management not available", "SESSION_UNAVAILABLE")
-		return
-	}
 	// Scope inheritance mirrors handleSessionCreate exactly (ADR-025 Amendment 1
 	// A1.3 / Amendment 4): read from the authenticated principal, never inferred from
 	// an empty TenantID, never staged on the request record in between.
@@ -643,7 +641,7 @@ func (s *Server) handleApproveCliLoginRequest(w http.ResponseWriter, r *http.Req
 	// (Issue #5199), so revoking either passkey ends it. Approval from anything but a
 	// passkey web session (admin certificate, API key) is refused: there is no
 	// credential to bind, and an unbound session would outlive a passkey revocation.
-	approver, ok := s.cliLoginApprover(w, r)
+	approver, ok := s.cliLoginApprovable(w, r, reqRecord)
 	if !ok {
 		return
 	}
@@ -698,6 +696,27 @@ func (s *Server) denyCliLoginRequest(w http.ResponseWriter, r *http.Request, pri
 	s.emitCliLoginAudit(r.Context(), "cli_login.denied", principal.ID, business.AuditUserTypeHuman,
 		reqRecord.ID, business.AuditResultSuccess, business.AuditSeverityMedium, nil)
 	s.writeResponse(w, http.StatusOK, ApproveCliLoginResponse{RequestID: reqRecord.ID, Status: reqRecord.Status})
+}
+
+// cliLoginApprovable checks that this controller can mint the session an approval of
+// reqRecord creates, and returns the approving passkey web session (cliLoginApprover).
+// Otherwise it writes the refusal and returns false, and nothing is minted. A request
+// lodged without a device key cannot be approved on a controller whose cfg sessions
+// must be device-bound (ADR-014 Amendment 1, A1.3; a request lodged before that rule):
+// it gets the answer of a request that can no longer be approved (409
+// REQUEST_NOT_PENDING) and stays pending until it expires; cfg lodges a new one.
+func (s *Server) cliLoginApprovable(w http.ResponseWriter, r *http.Request, reqRecord *pendingCliLoginRequest) (*session.Session, bool) {
+	if s.sessionManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Session management not available", "SESSION_UNAVAILABLE")
+		return nil, false
+	}
+	if s.cliSessionsRequireKey && reqRecord.KeyThumbprint == "" {
+		s.logger.Info("Cli-login request without a device key refused at approval",
+			"request_id", logging.SanitizeLogValue(reqRecord.ID))
+		s.writeErrorResponse(w, http.StatusConflict, "Login request is not pending", "REQUEST_NOT_PENDING")
+		return nil, false
+	}
+	return s.cliLoginApprover(w, r)
 }
 
 // cliLoginApprover returns the passkey web session that approves a login request, or

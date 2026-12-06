@@ -92,13 +92,9 @@ cfg tenant grant msp-a --duration 90m
 `--duration` is a Go duration in whole minutes, between `1m` and `24h`. The command asks for confirmation
 (skip with `--yes`) and for presence verification (step-up).
 
-**API.**
-
-```bash
-curl -s -X POST https://<controller>/api/v1/tenants/msp-a/access-grants \
-  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
-  -d '{"duration_minutes": 90}'
-```
+**API.** The command calls `POST /api/v1/tenants/{id}/access-grants` with `{"duration_minutes": 90}`. A `cfg`
+session sends a signed proof with each request, so the route is used through `cfg` or the web console, not from
+`curl`.
 
 A body with any other field is refused. `principal_id` returns `400 GRANT_PRINCIPAL_NOT_ALLOWED`; a duration
 outside 1-1440 returns `400 INVALID_DURATION`. Grants cannot be issued by a root-scoped caller
@@ -135,11 +131,8 @@ is the live feed behind the banner. Ending a crossing that has already ended or 
 Break-glass email goes to the MSP's **administrator contacts**. In the console, **Support access** shows the
 **Emergency contacts** panel: add or remove addresses and save.
 
-```bash
-curl -s -X PUT https://<controller>/api/v1/tenants/msp-a/admin-contacts \
-  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
-  -d '{"contacts": ["ops@example.com", "security@example.com"]}'
-```
+API: `PUT /api/v1/tenants/{id}/admin-contacts` with the body
+`{"contacts": ["ops@example.com", "security@example.com"]}` replaces the list.
 
 At most 20 bare addresses (no display names); an empty list clears them. Only the MSP edits the list: a
 root-scoped caller gets `403 ROOT_SCOPED_CANNOT_EDIT_CONTACTS`, even during a crossing. Keep at least two

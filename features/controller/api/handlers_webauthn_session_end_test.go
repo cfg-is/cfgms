@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 // Issue #5166: a web session lives only while the passkeys behind it exist. These
@@ -44,8 +46,23 @@ func sessEndServer(t *testing.T) (*Server, string, *account) {
 // login credential), optionally followed by step-ups. It returns the current cookie.
 func sessEndLogin(t *testing.T, mgr session.Manager, acct *account, login []byte, stepUps ...[]byte) *http.Cookie {
 	t.Helper()
+	return sessEndLoginBound(t, mgr, acct, nil, login, stepUps...)
+}
+
+// sessEndLoginBound is sessEndLogin for a session bound to the device key key (none when
+// key is nil), as a login with a proof (cfg --authenticator) opens it.
+func sessEndLoginBound(t *testing.T, mgr session.Manager, acct *account, key *ecdsa.PrivateKey, login []byte, stepUps ...[]byte) *http.Cookie {
+	t.Helper()
 	ctx := context.Background()
-	sess, _, err := mgr.Issue(ctx, acct.ID, "web-login", acct.TenantID)
+	params := session.IssueParams{PrincipalID: acct.ID, ConnectionName: "web-login", TenantID: acct.TenantID}
+	if key != nil {
+		alg, err := dpop.AlgorithmFor(&key.PublicKey)
+		require.NoError(t, err)
+		thumb, err := dpop.Thumbprint(&key.PublicKey)
+		require.NoError(t, err)
+		params.Key = &session.KeyBinding{Thumbprint: thumb, Algorithm: alg}
+	}
+	sess, _, err := mgr.IssueWith(ctx, params)
 	require.NoError(t, err)
 	_, tok, err := mgr.Elevate(ctx, sess.ID, login, sessEndLoginIP)
 	require.NoError(t, err)
@@ -58,8 +75,18 @@ func sessEndLogin(t *testing.T, mgr session.Manager, acct *account, login []byte
 
 func sessEndRequest(t *testing.T, srv *Server, cookie *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil)
+	return sessEndRequestProved(t, srv, cookie, nil)
+}
+
+// sessEndRequestProved is sessEndRequest with a DPoP proof of key covering the cookie
+// (none when key is nil), as cfg --authenticator sends with a device-bound web session.
+func sessEndRequestProved(t *testing.T, srv *Server, cookie *http.Cookie, key *ecdsa.PrivateKey) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, sbHost+"/api/v1/stewards", nil)
 	req.AddCookie(cookie)
+	if key != nil {
+		req.Header.Set(dpop.HeaderName, sbProof(t, key, http.MethodGet, "/api/v1/stewards", cookie.Value))
+	}
 	rec := httptest.NewRecorder()
 	srv.authenticationMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

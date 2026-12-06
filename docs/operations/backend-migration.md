@@ -126,7 +126,7 @@ or per-backend flags:
 | `CFGMS_STORAGE_FLATFILE_ROOT` | storage | `oss` | Flatfile root directory |
 | `CFGMS_STORAGE_SQLITE_PATH` | storage | `oss` | SQLite database file path |
 | `CFGMS_STORAGE_CLUSTER_POSTGRES_DSN` | storage | `database` | Postgres connection string (`host=... port=... dbname=... user=... password=... sslmode=...`) |
-| `CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY` | storage | `database` | HMAC key backing the session store's bearer-token hashing; required, must be a securely-generated random value |
+| `CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY` | storage | `database` | HMAC key backing the session store's session-token hashing; required, must be a securely-generated random value |
 | `CFGMS_BLOB_TENANT_IDS` | blob | both | Comma-separated tenant IDs to migrate (required) |
 | `CFGMS_BLOB_FILESYSTEM_ROOT` | blob | `filesystem` | Root directory for the filesystem backend |
 | `CFGMS_BLOB_S3_BUCKET` | blob | `s3` | S3 bucket name (required for `s3`) |

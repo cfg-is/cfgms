@@ -243,7 +243,7 @@ cfg workflow publish nightly-patch 1.2.0 --authenticator agent-1 --json
 
 **Requires a passkey-authenticated web session.** The controller accepts a publish
 ceremony only over a cookie session established by a passkey login, so an mTLS bundle
-or a bearer session token cannot publish. `--authenticator <name>` (or
+or a `cfg` CLI session cannot publish. `--authenticator <name>` (or
 `CFGMS_AUTHENTICATOR`) is therefore required; without it the command fails before any
 network call. The command uses that authenticator's stored session, logging in when
 there is none, and leaves it in place (see
