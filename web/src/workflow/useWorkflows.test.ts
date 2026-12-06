@@ -10,6 +10,11 @@ import {
   parseExecutionList,
   parseTriggerItem,
   parseTriggerList,
+  parseRunRecord,
+  parseWorkflowShare,
+  entryKey,
+  entryTarget,
+  workflowQuery,
   useWorkflowList,
   useWorkflowExecutions,
   useExecutionStatus,
@@ -467,5 +472,172 @@ describe('parseVersionedWorkflow — list summary fields (Story #4618)', () => {
     expect(w?.trigger_count).toBe(0)
     expect(w?.enabled_trigger_count).toBe(0)
     expect(w?.last_execution).toBeNull()
+  })
+})
+
+describe('parseVersionedWorkflow — origin and share fields (Issue #6490)', () => {
+  it('parses an entry an ancestor shares', () => {
+    const w = parseVersionedWorkflow({
+      name: 'patch',
+      origin_tenant: 'msp-a',
+      inherited: true,
+      shared_version: '1.2.0',
+      read_only: true,
+    })
+    expect(w).toMatchObject({ origin_tenant: 'msp-a', inherited: true, shared_version: '1.2.0', read_only: true })
+    expect(w?.shared).toBeUndefined()
+  })
+
+  it('parses the owner entry with its share', () => {
+    const w = parseVersionedWorkflow({
+      name: 'patch',
+      shared: { version: '1.2.0', shared_by: 'acct-1', shared_at: '2026-12-05T12:00:00Z' },
+    })
+    expect(w?.shared).toEqual({ version: '1.2.0', shared_by: 'acct-1', shared_at: '2026-12-05T12:00:00Z' })
+    expect(w?.read_only).toBe(false)
+    expect(w?.inherited).toBe(false)
+    expect(w?.origin_tenant).toBeUndefined()
+  })
+
+  it('treats malformed origin and share fields as absent', () => {
+    const w = parseVersionedWorkflow({
+      name: 'patch',
+      origin_tenant: 5,
+      inherited: 'yes',
+      read_only: 1,
+      shared_version: {},
+      shared: { shared_by: 'acct-1' },
+    })
+    expect(w).toMatchObject({ inherited: false, read_only: false })
+    expect(w?.origin_tenant).toBeUndefined()
+    expect(w?.shared_version).toBeUndefined()
+    expect(w?.shared).toBeUndefined()
+  })
+
+  it('parseWorkflowShare rejects non-objects and a missing version', () => {
+    expect(parseWorkflowShare(null)).toBeNull()
+    expect(parseWorkflowShare('1.0.0')).toBeNull()
+    expect(parseWorkflowShare({})).toBeNull()
+  })
+})
+
+describe('parseRunRecord and execution run_record', () => {
+  const record = {
+    started_by: { kind: 'user', id: 'acct-1' },
+    authority: 'session',
+    version: '1.2.0',
+    owner_tenant: 'msp-a',
+    shared: true,
+  }
+
+  it('parses a run record', () => {
+    expect(parseRunRecord(record)).toEqual({
+      started_by: { kind: 'user', id: 'acct-1' },
+      authority: 'session',
+      version: '1.2.0',
+      owner_tenant: 'msp-a',
+      shared: true,
+    })
+  })
+
+  it('rejects a record without started_by or kind', () => {
+    expect(parseRunRecord(null)).toBeNull()
+    expect(parseRunRecord('x')).toBeNull()
+    expect(parseRunRecord({ authority: 'session' })).toBeNull()
+    expect(parseRunRecord({ started_by: { id: 'a' } })).toBeNull()
+  })
+
+  it('omits owner_tenant when absent and shared unless true', () => {
+    const r = parseRunRecord({ started_by: { kind: 'api_key', id: 'k' }, shared: 'true' })
+    expect(r?.owner_tenant).toBeUndefined()
+    expect(r?.shared).toBe(false)
+  })
+
+  it('an execution carries its run record and tenant', () => {
+    const e = parseWorkflowExecution({ id: 'e1', tenant_id: 'client-1', run_record: record })
+    expect(e?.tenant_id).toBe('client-1')
+    expect(e?.run_record?.started_by.id).toBe('acct-1')
+    expect(parseWorkflowExecution({ id: 'e1', run_record: 'bad' })?.run_record).toBeUndefined()
+  })
+})
+
+describe('workflowQuery, entryTarget and entryKey', () => {
+  it('encodes tenant and origin and omits empty ones', () => {
+    expect(workflowQuery(undefined)).toBe('')
+    expect(workflowQuery({})).toBe('')
+    expect(workflowQuery({ tenant: '', origin: '' })).toBe('')
+    expect(workflowQuery({ tenant: 'client 1/a', origin: 'msp&a' })).toBe('?tenant=client%201%2Fa&origin=msp%26a')
+    expect(workflowQuery({ origin: 'msp-a' })).toBe('?origin=msp-a')
+  })
+
+  it('an entry names its holder only when it has an origin', () => {
+    expect(entryTarget({ origin_tenant: 'msp-a' })).toEqual({ origin: 'msp-a' })
+    expect(entryTarget({})).toEqual({})
+  })
+
+  it('a name held twice has two keys', () => {
+    expect(entryKey({ name: 'x', origin_tenant: 'a' })).not.toBe(entryKey({ name: 'x', origin_tenant: 'b' }))
+    expect(entryKey({ name: 'x' })).not.toBe(entryKey({ name: 'x', origin_tenant: 'b' }))
+  })
+})
+
+describe('execution hooks — tenant and origin (Issue #6490)', () => {
+  it('useWorkflowExecutions sends tenant and origin and refetches when the tenant changes', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ executions: [] }), { status: 200 })),
+    )
+    const { rerender } = renderHook(
+      ({ tenant }: { tenant: string }) => useWorkflowExecutions('my wf', { tenant, origin: 'msp-a' }),
+      { initialProps: { tenant: '' } },
+    )
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/workflows/my%20wf/executions?origin=msp-a')
+    rerender({ tenant: 'client-1' })
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/v1/workflows/my%20wf/executions?tenant=client-1&origin=msp-a')
+  })
+
+  it('useWorkflowExecutions without a target sends the bare path', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ executions: [] }), { status: 200 })),
+    )
+    renderHook(() => useWorkflowExecutions('wf'))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/workflows/wf/executions')
+  })
+
+  it('useExecutionStatus sends tenant and origin', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ id: 'e 1', status: 'completed' }), { status: 200 })),
+    )
+    const { result } = renderHook(() =>
+      useExecutionStatus('wf', 'e 1', { tenant: 'client-1', origin: 'msp-a' }),
+    )
+    await waitFor(() => expect(result.current.execution?.status).toBe('completed'))
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/workflows/wf/executions/e%201?tenant=client-1&origin=msp-a')
+  })
+
+  it('renders the sentence of a coded refusal, from either error body shape', async () => {
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: { code: 'TENANT_NOT_FOUND', message: 'Tenant not found' } }), { status: 404 }),
+      ),
+    )
+    const { result } = renderHook(() => useWorkflowExecutions('wf', { tenant: 'nope' }))
+    await waitFor(() => expect(result.current.error).toMatch(/not available to you/))
+
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: 'x', code: 'WORKFLOW_NAME_AMBIGUOUS', holders: ['client-1', 'msp-a'] }), { status: 409 }),
+      ),
+    )
+    const status = renderHook(() => useExecutionStatus('wf', 'e1'))
+    await waitFor(() => expect(status.result.current.error).toMatch(/client-1, msp-a/))
+  })
+
+  it('keeps the status line for an uncoded failure', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(new Response('{}', { status: 500 })))
+    const { result } = renderHook(() => useWorkflowExecutions('wf'))
+    await waitFor(() => expect(result.current.error).toBe('GET /api/v1/workflows/wf/executions — 500'))
   })
 })

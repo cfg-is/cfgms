@@ -31,11 +31,14 @@
  * controller content and are rendered as JSX text nodes or controlled input
  * values — never dangerouslySetInnerHTML.
  */
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { apiFetch } from '../api/client.ts'
 import type { VersionedWorkflow, WorkflowExecution, WorkflowStep } from './useWorkflows.ts'
-import { useWorkflowExecutions } from './useWorkflows.ts'
+import { entryTarget, useWorkflowExecutions } from './useWorkflows.ts'
+import { originLabel } from './workflowOrigin.ts'
+import { ownTenantLabel, tenantLabel, tenantsBelow } from './runTenants.ts'
+import { useTenantList } from '../tenants/useTenants.ts'
 import WorkflowExecutionView from './WorkflowExecutionView.tsx'
 import TriggerPanel from './TriggerPanel.tsx'
 import WorkflowGraph from './WorkflowGraph.tsx'
@@ -560,13 +563,25 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
   const [activeTab, setActiveTab] = useState<DrawerTab>('run')
   // Delivered by the Run tab's single poll; the preview only reads it.
   const [activeExecution, setActiveExecution] = useState<WorkflowExecution | null>(null)
-  const { scope } = useTenantScope()
+  const { scope, rootPath } = useTenantScope()
+  // The tenants below the caller's own, for the Run tab's "Run in" select. Fetched
+  // when the Run tab is shown (not on every drawer open), only for a caller that
+  // can have tenants below it (not root-scoped), without the deletion follow-ups.
+  const { tenants, error: tenantsError } = useTenantList({
+    enabled: activeTab === 'run' && rootPath !== '',
+    pendingDeletion: false,
+  })
+  const runTenants = useMemo(() => tenantsBelow(tenants, rootPath), [tenants, rootPath])
+  // A workflow an ancestor shares is pinned: run and run history only.
+  const readOnly = workflow.read_only
+  const origin = originLabel(workflow)
+  const originTenant = workflow.origin_tenant ?? ''
   // Every workflow in a single GET /api/v1/workflows response belongs to the
   // request's scoped tenant (workflowStoreForRequest), so the current scope
   // is the correct tenant path for any workflow in this list.
   const tenantPath = scope || 'root'
   const navigate = useNavigate()
-  const { executions } = useWorkflowExecutions(workflow.name)
+  const { executions } = useWorkflowExecutions(workflow.name, entryTarget(workflow))
   const lastRun = mostRecentExecution(executions)
 
   return (
@@ -579,16 +594,18 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
         <div className="top">
           <h2 data-testid="drawer-name">{workflow.name}</h2>
           <div className="acts">
-            <button
-              type="button"
-              className="wf-btn-sm"
-              data-testid="drawer-open-builder"
-              onClick={() =>
-                navigate(`/workflows/${encodeURIComponent(workflow.name)}/builder`)
-              }
-            >
-              ⤢ Open builder
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                className="wf-btn-sm"
+                data-testid="drawer-open-builder"
+                onClick={() =>
+                  navigate(`/workflows/${encodeURIComponent(workflow.name)}/builder`)
+                }
+              >
+                ⤢ Open builder
+              </button>
+            )}
             <button
               type="button"
               className="icobtn"
@@ -612,6 +629,11 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
             {lastRun ? lastRun.status : 'Never run'}
           </span>
         </div>
+        {origin !== null && (
+          <div className="meta" data-testid="drawer-origin">
+            {origin}
+          </div>
+        )}
       </div>
 
       <div className="dtabs" role="tablist" aria-label="Workflow details tabs">
@@ -625,16 +647,18 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
         >
           Run
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'schedule'}
-          className={activeTab === 'schedule' ? 'on' : ''}
-          onClick={() => setActiveTab('schedule')}
-          data-testid="drawer-tab-schedule"
-        >
-          Schedule
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'schedule'}
+            className={activeTab === 'schedule' ? 'on' : ''}
+            onClick={() => setActiveTab('schedule')}
+            data-testid="drawer-tab-schedule"
+          >
+            Schedule
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -645,16 +669,18 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
         >
           What it does
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'steps'}
-          className={activeTab === 'steps' ? 'on' : ''}
-          onClick={() => setActiveTab('steps')}
-          data-testid="drawer-tab-steps"
-        >
-          Steps
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'steps'}
+            className={activeTab === 'steps' ? 'on' : ''}
+            onClick={() => setActiveTab('steps')}
+            data-testid="drawer-tab-steps"
+          >
+            Steps
+          </button>
+        )}
       </div>
 
       <div className="dbody" role="tabpanel">
@@ -664,13 +690,20 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
           <div data-testid="drawer-pane-run" hidden={activeTab !== 'run'}>
             <WorkflowExecutionView
               workflowName={workflow.name}
+              origin={originTenant}
+              tenantOptions={runTenants}
+              ownTenantLabel={ownTenantLabel(tenants, rootPath)}
+              ownTenantId={rootPath}
+              fanoutAllowed={!readOnly && (originTenant === '' || originTenant === rootPath)}
+              tenantsError={tenantsError}
+              tenantLabel={(id) => tenantLabel(tenants, id)}
               inputs={workflow.inputs}
-              onClose={() => setActiveTab('steps')}
+              onClose={() => setActiveTab(readOnly ? 'preview' : 'steps')}
               onExecutionChange={setActiveExecution}
             />
           </div>
         )}
-        {activeTab === 'schedule' && (
+        {!readOnly && activeTab === 'schedule' && (
           <div data-testid="drawer-pane-schedule">
             <TriggerPanel
               workflowName={workflow.name}
@@ -684,7 +717,11 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
               <div className="notice empty" data-testid="preview-empty">
                 <div className="ic">◍</div>
                 <h3>No steps yet</h3>
-                <p>Add steps on the Steps tab to see what this workflow does.</p>
+                <p>
+                  {readOnly
+                    ? 'This shared workflow has no steps.'
+                    : 'Add steps on the Steps tab to see what this workflow does.'}
+                </p>
               </div>
             ) : (
               <WorkflowGraph
@@ -694,7 +731,7 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
             )}
           </div>
         )}
-        {activeTab === 'steps' && (
+        {!readOnly && activeTab === 'steps' && (
           <StepsPane workflow={workflow} />
         )}
       </div>

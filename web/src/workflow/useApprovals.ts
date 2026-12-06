@@ -14,6 +14,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch, unwrapEnvelope } from '../api/client.ts'
+import { knownErrorSentence, readApiError, workflowErrorMessage } from './workflowErrors.ts'
 
 /** Client-side justification bound; far below the server's 16 KiB body cap. */
 export const MAX_JUSTIFICATION_LENGTH = 4000
@@ -80,15 +81,10 @@ export function parseApprovalList(data: unknown): Approval[] {
   return list
 }
 
-async function failureMessage(response: Response, fallback: string): Promise<string> {
-  const body = (await response.json().catch(() => ({}))) as Record<string, unknown> | null
-  const err = body?.error
-  if (typeof err === 'string' && err) return err
-  if (typeof err === 'object' && err !== null) {
-    const message = (err as Record<string, unknown>).message
-    if (typeof message === 'string' && message) return message
-  }
-  return `${fallback} — ${response.status}`
+/* SELF_APPROVAL and the tenant codes get their sentences; anything else the server's text. */
+async function decisionFailure(response: Response): Promise<string> {
+  const info = await readApiError(response)
+  return knownErrorSentence(info, 'target') ?? (info.message || `Decision failed — ${response.status}`)
 }
 
 export interface UseApprovalsResult {
@@ -105,17 +101,26 @@ interface FetchOutcome {
   error?: string
 }
 
-export function useApprovals(): UseApprovalsResult {
+/*
+ * `tenant` names a tenant below the caller's own (?tenant=): the approvals of runs
+ * the caller started there. Empty or absent is the caller's own tenant.
+ */
+export function useApprovals(tenant = ''): UseApprovalsResult {
+  const query = tenant !== '' ? `?tenant=${encodeURIComponent(tenant)}` : ''
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `workflow-approvals:${attempt}`
+  const key = `workflow-approvals:${tenant}:${attempt}`
 
   useEffect(() => {
     let cancelled = false
-    apiFetch('/api/v1/workflows/approvals')
+    apiFetch(`/api/v1/workflows/approvals${query}`)
       .then(async (response) => {
-        if (!response.ok) throw new Error(`GET /api/v1/workflows/approvals — ${response.status}`)
+        if (!response.ok) {
+          throw new Error(
+            workflowErrorMessage(await readApiError(response), `GET /api/v1/workflows/approvals — ${response.status}`),
+          )
+        }
         const parsed = parseApprovalList(unwrapEnvelope<unknown>(await response.json()))
         if (cancelled) return
         setOutcome({ key, approvals: parsed })
@@ -133,13 +138,13 @@ export function useApprovals(): UseApprovalsResult {
     return () => {
       cancelled = true
     }
-  }, [key])
+  }, [key, query])
 
   const decide = useCallback(
     async (id: string, decision: ApprovalDecision, justification: string): Promise<DecisionResult> => {
       try {
         const response = await apiFetch(
-          `/api/v1/workflows/approvals/${encodeURIComponent(id)}/decision`,
+          `/api/v1/workflows/approvals/${encodeURIComponent(id)}/decision${query}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -147,7 +152,7 @@ export function useApprovals(): UseApprovalsResult {
           },
         )
         if (!response.ok) {
-          return { ok: false, error: await failureMessage(response, 'Decision failed') }
+          return { ok: false, error: await decisionFailure(response) }
         }
         retry()
         return { ok: true }
@@ -158,7 +163,7 @@ export function useApprovals(): UseApprovalsResult {
         }
       }
     },
-    [retry],
+    [retry, query],
   )
 
   const current = outcome?.key === key ? outcome : null
