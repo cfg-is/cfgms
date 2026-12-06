@@ -569,11 +569,14 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
   // The tenants below the caller's own, for the Run tab's "Run in" select. Fetched
   // when the Run tab is shown (not on every drawer open), only for a caller that
   // can have tenants below it (not root-scoped), without the deletion follow-ups.
-  const { tenants, error: tenantsError } = useTenantList({
-    enabled: activeTab === 'run' && rootPath !== '',
+  const { tenants, loading: tenantsLoading, error: tenantsError } = useTenantList({
+    enabled: (activeTab === 'run' || activeTab === 'schedule') && rootPath !== '',
     pendingDeletion: false,
   })
   const runTenants = useMemo(() => tenantsBelow(tenants, rootPath), [tenants, rootPath])
+  // A root-scoped user or a user of the root tenant: a trigger runs only in its own tenant.
+  const ownTenant = tenants.find((t) => t.id === rootPath)
+  const triggerRootOnly = rootPath === '' || (ownTenant !== undefined && ownTenant.parent_id === '')
   // A workflow an ancestor shares is pinned: run and run history only.
   const readOnly = workflow.read_only
   const origin = originLabel(workflow)
@@ -709,6 +712,9 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
           <div data-testid="drawer-pane-schedule">
             <TriggerPanel
               workflowName={workflow.name}
+              tenantOptions={runTenants}
+              tenantsLoading={tenantsLoading}
+              rootOnly={triggerRootOnly}
               onClose={() => setActiveTab('steps')}
             />
           </div>

@@ -48,6 +48,16 @@ type triggerRecord struct {
 	WorkflowName string           `json:"workflow_name"`
 	Ownerless    bool             `json:"ownerless"`
 	Schedule     *triggerSchedule `json:"schedule"`
+
+	Owner           string                `json:"owner"`
+	WorkflowVersion string                `json:"workflow_version"`
+	Scope           *triggerScopeView     `json:"scope"`
+	Authority       *triggerAuthorityView `json:"authority"`
+	AuthorizedBy    string                `json:"authorized_by"`
+	AuthorizedAt    *time.Time            `json:"authorized_at"`
+	Attention       []string              `json:"attention"`
+	Stopped         *triggerStoppedView   `json:"stopped"`
+	LastFire        *triggerLastFireView  `json:"last_fire"`
 }
 
 // triggerListResponse is the JSON shape of GET /api/v1/triggers.
@@ -86,12 +96,18 @@ var workflowTriggerCmd = &cobra.Command{
 var workflowTriggerListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List workflow triggers",
-	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow and
-the next execution time the controller reports for the trigger ("-" when it reports none).
+	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow, the next
+execution time the controller reports for the trigger, the pinned version, the owner, where it runs
+(RUNS IN: own, clients or N tenants), whose authority it runs with (RUNS AS: owner or grant <id>) and
+what needs attention (ATTENTION: owner_unknown, not_pinned, stopped). "-" marks a value the controller
+does not report.
+
+--attention owner_unknown|not_pinned|stopped|any lists only the triggers that need that attention; a
+trigger with no owner or no pinned version does not fire until someone claims it.
 
 Examples:
   cfg workflow trigger list --url=https://controller.example.com
-  cfg workflow trigger list`,
+  cfg workflow trigger list --attention any`,
 	Args: cobra.NoArgs,
 	RunE: runWorkflowTriggerList,
 }
@@ -102,7 +118,10 @@ var workflowTriggerShowCmd = &cobra.Command{
 	Short: "Show one workflow trigger",
 	Long: `Print the id, name, type, status and workflow of a trigger. A trigger with a schedule also
 shows its cron expression, whether the schedule is enabled, and the last and next execution
-times the controller reports ("-" when it reports none).
+times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
+(with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
+attention, why the controller stopped it, and the last time it fired: the outcome and reason, the
+run in each tenant, the tenants dropped and the fan-out id.
 
 Examples:
   cfg workflow trigger show nightly-backup --url=https://controller.example.com
@@ -196,34 +215,57 @@ func workflowTriggerPath(id, suffix string) (string, error) {
 // callWorkflowTrigger sends one request to the controller and decodes a 200 body into out.
 // A non-empty id turns a 404 into a "not found" error naming it.
 func callWorkflowTrigger(ctx context.Context, method, path, id string, out any) error {
+	body, err := callWorkflowTriggerRaw(ctx, method, path, id)
+	if err != nil {
+		return err
+	}
+	return decodeTriggerJSON(body, out)
+}
+
+// callWorkflowTriggerRaw is callWorkflowTrigger returning the 200 body undecoded.
+func callWorkflowTriggerRaw(ctx context.Context, method, path, id string) ([]byte, error) {
 	client, err := getWorkflowClient()
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 	resp, err := client.doRequest(ctx, method, path, nil)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	switch {
 	case resp.StatusCode == http.StatusNotFound && id != "":
-		return fmt.Errorf("trigger %q not found", id)
+		return nil, fmt.Errorf("trigger %q not found", id)
 	case resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(resp.Body, maxTriggerErrorBodyBytes))
+		return nil, fmt.Errorf("controller returned %s: %s", triggerText(resp.Status), readTriggerErrorBody(resp.Body, maxTriggerErrorBodyBytes))
 	}
-	return readTriggerJSON(resp.Body, maxTriggerResponseBytes, out)
+	return readTriggerBody(resp.Body, maxTriggerResponseBytes)
 }
 
 // readTriggerJSON decodes a response body of at most limit bytes into out and refuses a longer one.
 func readTriggerJSON(r io.Reader, limit int64, out any) error {
+	body, err := readTriggerBody(r, limit)
+	if err != nil {
+		return err
+	}
+	return decodeTriggerJSON(body, out)
+}
+
+// readTriggerBody reads a response body of at most limit bytes and refuses a longer one.
+func readTriggerBody(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return fmt.Errorf("failed to read response: %w", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 	if int64(len(body)) > limit {
-		return fmt.Errorf("controller response is larger than %d bytes", limit)
+		return nil, fmt.Errorf("controller response is larger than %d bytes", limit)
 	}
+	return body, nil
+}
+
+// decodeTriggerJSON decodes a response body into out.
+func decodeTriggerJSON(body []byte, out any) error {
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("failed to parse response: %w", err)
 	}
@@ -295,9 +337,23 @@ func writeTriggerLine(out io.Writer, format string, args ...any) error {
 }
 
 func runWorkflowTriggerList(cmd *cobra.Command, _ []string) error {
-	var result triggerListResponse
-	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, triggerListPath, "", &result); err != nil {
+	path := triggerListPath
+	if cmd.Flags().Changed("attention") {
+		if err := validateTriggerAttention(workflowTriggerAttention); err != nil {
+			return err
+		}
+		path += "?attention=" + url.QueryEscape(workflowTriggerAttention)
+	}
+	body, err := callWorkflowTriggerRaw(cmd.Context(), http.MethodGet, path, "")
+	if err != nil {
 		return err
+	}
+	var result triggerListResponse
+	if err := decodeTriggerJSON(body, &result); err != nil {
+		return err
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, body)
 	}
 	if len(result.Triggers) == 0 {
 		return writeTriggerLine(cmd.OutOrStdout(), "No triggers.")
@@ -309,14 +365,15 @@ func runWorkflowTriggerList(cmd *cobra.Command, _ []string) error {
 		}
 		return a.ID < b.ID
 	})
-	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN"}}
+	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN", "VERSION", "OWNER", "RUNS IN", "RUNS AS", "ATTENTION"}}
 	for _, t := range result.Triggers {
 		next := "-"
 		if t.Schedule != nil {
 			next = triggerTime(t.Schedule.NextExecution)
 		}
 		rows = append(rows, []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
-			triggerCell(t.Status), triggerCell(t.WorkflowName), next})
+			triggerCell(t.Status), triggerCell(t.WorkflowName), next, triggerCell(t.WorkflowVersion), triggerCell(t.Owner),
+			triggerRunsIn(t.Scope), triggerRunsAs(t.Authority), triggerAttentionText(t.Attention)})
 	}
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
 }
@@ -327,12 +384,19 @@ func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	body, err := callWorkflowTriggerRaw(cmd.Context(), http.MethodGet, path, id)
+	if err != nil {
+		return err
+	}
 	var t triggerRecord
-	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, path, id, &t); err != nil {
+	if err := decodeTriggerJSON(body, &t); err != nil {
 		return err
 	}
 	if t.ID != id {
 		return fmt.Errorf("controller did not return trigger %q (got id %q)", id, t.ID)
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, body)
 	}
 	rows := [][]string{
 		{"id:", triggerCell(t.ID)}, {"name:", triggerCell(t.Name)}, {"type:", triggerCell(t.Type)},
@@ -348,6 +412,7 @@ func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
 			[]string{"last_run:", triggerTime(s.LastExecution)},
 			[]string{"next_run:", triggerTime(s.NextExecution)})
 	}
+	rows = append(rows, triggerOwnershipRows(t)...)
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
 }
 

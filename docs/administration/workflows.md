@@ -344,24 +344,33 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 
 ### cfg workflow trigger
 
-List workflow triggers, show one, print its executions, and disable or enable it, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
+List workflow triggers, show one, print its executions, disable or enable it, claim it, change its pinned version, scope or authority, and run it now, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
 
 ```bash
-cfg workflow trigger list
+cfg workflow trigger list [--attention owner_unknown|not_pinned|stopped|any]
 cfg workflow trigger show <id>
 cfg workflow trigger executions <id> [--limit N]
 cfg workflow trigger disable <id>
 cfg workflow trigger enable <id>
+cfg workflow trigger claim <id> --version <MAJOR.MINOR.PATCH> [--scope own|clients | --tenants a,b] [--grant <grant-id>]
+cfg workflow trigger set <id> [--version <MAJOR.MINOR.PATCH>] [--scope own|clients | --tenants a,b] [--grant <grant-id> | --owner-authority]
+cfg workflow trigger run <id>
 ```
 
-`<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent.
+`<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set` and `run` also refuse an id that contains control or invisible formatting characters.
 
-**`list`** prints a plain-text table with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, sorted by name. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` for a trigger that has none.
+**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC. VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
+
+`--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped` or `any` is refused before a request is sent.
+
+```bash
+cfg workflow trigger list --attention any
+```
 
 ```
-ID                                            NAME           TYPE      STATUS    WORKFLOW       NEXT RUN
-trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10  nightly-patch  schedule  active    patch-servers  2026-12-02T02:00:00Z
-trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa  ticket-opened  webhook   inactive  triage-ticket  -
+ID                                            NAME           TYPE      STATUS    WORKFLOW       NEXT RUN              VERSION  OWNER  RUNS IN    RUNS AS         ATTENTION
+trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10  nightly-patch  schedule  active    patch-servers  2026-12-02T02:00:00Z  1.2.0    alice  2 tenants  grant grant-7   -
+trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa  ticket-opened  webhook   inactive  triage-ticket  -                     -        -      own        owner           owner_unknown,not_pinned
 ```
 
 When the controller returns no triggers, exits 0 and prints:
@@ -370,7 +379,11 @@ When the controller returns no triggers, exits 0 and prints:
 No triggers.
 ```
 
-**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; and for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `-` for a time the trigger does not have).
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention`, `stopped` (the reason sentence and the time the controller stopped the trigger) and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or failure sentence, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
+
+```bash
+cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
+```
 
 ```
 id:                trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
@@ -382,9 +395,25 @@ cron:              0 2 * * *
 schedule_enabled:  true
 last_run:          2026-12-01T02:00:00Z
 next_run:          2026-12-02T02:00:00Z
+owner:             alice
+version:           1.2.0
+runs_in:           2 tenants (client-1,client-2)
+runs_as:           grant grant-7 (tenant msp-a)
+authorized_by:     alice
+authorized_at:     2026-11-20T10:00:00Z
+attention:         -
+stopped:           -
+last_fire:         2026-12-01T02:00:00Z started
+  run:             client-1 execution exec_1782879897336049056_1
+  run:             client-2 execution exec_1782879897336049056_2
+  fanout:          fan_5d1c (cfg workflow fanout-status fan_5d1c)
 ```
 
 **`executions <id>`** prints the executions that `GET /api/v1/triggers/{id}/executions` returns for the trigger, in the order the controller returns them (newest first), with columns ID, STATUS, STARTED, ENDED, WORKFLOW EXECUTION, ERROR. Times are UTC; `-` stands for a value the execution does not have. `--limit` is sent to the controller as the `limit` query parameter.
+
+```bash
+cfg workflow trigger executions trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --limit 10
+```
 
 ```
 ID                                         STATUS   STARTED               ENDED                 WORKFLOW EXECUTION          ERROR
@@ -411,15 +440,66 @@ Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 disabled (status: inactive)
 Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 enabled (status: active)
 ```
 
-`enable` asks for a presence tap, because its route needs one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` takes no tap.
+Enabling a trigger does not bypass the check the controller makes each time the trigger fires: a trigger with no owner, no pinned version, a disabled owner or a revoked or expired grant stays refused until it is claimed or changed.
 
-For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
+**Finding and claiming triggers that do not run.** A trigger with no known owner or no pinned version does not fire, and the controller stops a trigger whose owner was disabled or whose grant was revoked or expired. List them, then claim each one:
+
+```bash
+cfg workflow trigger list --attention any
+cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0
+```
+
+**`claim <id>`** makes you the owner of the trigger and pins `--version` (required, `MAJOR.MINOR.PATCH` in plain digits). Without `--scope`, `--tenants` or `--grant` the trigger runs in your own tenant with your authority. `--scope clients` runs it in your client tenants; `--tenants a,b` runs it in exactly those tenants; `--grant <grant-id>` runs it with that automation grant. A trigger the controller had stopped becomes active again. It prints the new owner, version, scope, authority and status:
+
+```bash
+cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0 --tenants client-1,client-2 --grant grant-7
+```
+
+```
+Trigger claimed
+id:       trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa
+owner:    alice
+version:  1.2.0
+runs_in:  2 tenants
+runs_as:  grant grant-7
+status:   active
+```
+
+**`set <id>`** changes the pinned version, scope or authority of a trigger you own; at least one flag is required. `cfg` reads the trigger, changes only the fields the flags name and writes the whole trigger back; every other field is sent as the controller returned it. Because the whole object is written, a change someone else made between the read and the write is overwritten, its status included. The controller re-checks the owner, the pinned version, the scope and the grant on every write and again every time the trigger fires. `--owner-authority` runs the trigger with the owner's own authority again. Anyone but the owner is refused with `Only the owner can change this trigger. Take it over with: cfg workflow trigger claim <id> --version <version>`.
+
+```bash
+cfg workflow trigger set trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --version 1.3.0 --scope clients --owner-authority
+```
+
+`--scope` and `--tenants` cannot be given together, nor can `--grant` and `--owner-authority`. `--tenants` names at most 200 tenants, each once; a list that breaks either rule, a `--tenants` or `--grant` value with whitespace (leading, trailing or inside, as in `a, b`) or control characters, a bad version and a `--scope` other than `own` or `clients` are refused before a request is sent, and the error names the malformed value. The same rules apply to `claim`.
+
+**`run <id>`** fires the trigger now: the run starts at once, on the authority of the trigger's owner or of the grant it is bound to, not on the authority of the person who runs the command. It goes through the same check the controller makes each time the trigger fires, and prints the executions it started:
+
+```bash
+cfg workflow trigger run trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
+```
+
+```
+Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (executions: exec_1782879897336049056_1) (runs on the trigger's authority)
+```
+
+`enable`, `claim`, `set` and `run` ask for a presence tap, because their routes need one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request with the same body: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` takes no tap.
+
+When the controller refuses `claim`, `set` or `run`, `cfg` prints one sentence for the refusal code and exits non-zero; an unknown code prints the controller's text. A refusal about a grant does not say whether the grant exists, and a refusal about a tenant of the scope does not say which tenant. For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`; an unknown trigger and a trigger of another tenant answer the same. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
+
+With `--output json`, `list`, `show`, `claim`, `set` and `run` print the controller's answer as it was returned.
 
 **Flags:**
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--attention` | — | Only triggers that need attention: `owner_unknown`, `not_pinned`, `stopped` or `any` (`list` only) |
 | `--limit` | 50 | Maximum number of executions to print (`executions` only; at least 1) |
+| `--version` | — | Workflow version to pin, `MAJOR.MINOR.PATCH` (`claim`, required; `set`) |
+| `--scope` | — | Where the trigger runs: `own` or `clients` (`claim`, `set`) |
+| `--tenants` | — | Run in exactly these tenants, comma list, at most 200 (`claim`, `set`) |
+| `--grant` | — | Run with this automation grant (`claim`, `set`) |
+| `--owner-authority` | false | Run with the owner's own authority (`set` only) |
 | `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
@@ -633,7 +713,7 @@ cfg workflow fanout-list
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
@@ -668,7 +748,7 @@ Each time a trigger fires (schedule, webhook, SIEM or run now), the controller r
 
 ### A trigger across client tenants
 
-By default a trigger runs in its own tenant. Its `scope` can name more tenants; set it through the API when creating, updating or claiming the trigger (the web console and `cfg` do not offer the scope yet):
+By default a trigger runs in its own tenant. Its `scope` can name more tenants; set it when creating, updating or claiming the trigger: in the web console with "Runs in" on the trigger form and in the claim dialog, with `cfg workflow trigger claim` and `cfg workflow trigger set` (`--scope`, `--tenants`), or through the API:
 
 - `{"mode": "tenants", "tenants": ["client-1", "client-2"]}` runs in the named tenants, each the trigger's tenant or one inside its subtree, at most 200. The trigger's own tenant runs only when it is named.
 - `{"mode": "clients"}` runs in every active direct child of the trigger's tenant, worked out again at each fire: a client added later is included, a suspended client is skipped. It is the same set as `"all_clients": true` of a fan-out and never includes the trigger's own tenant.
@@ -683,6 +763,10 @@ Each fire starts one run per tenant, each in its own tenant on the owner's autho
 - **The owner lost `workflow:execute` in the trigger's tenant** (`owner_lost_access`), **the pinned version was deleted** (`version_not_found`) or **its publication no longer verifies** (`version_not_verified`, for example its publisher lost `workflow:publish`): that run is refused and the trigger is not stopped. It tries again at its next fire.
 
 The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed`, reason `start_failed`, when the check allowed the fire but no run could be started), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Another controller node shows a new `last_fire` after it next reloads the trigger. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
+
+### Where these are set
+
+In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and on whose authority ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, and the last fire with one line per tenant. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 
 ### Claiming a trigger
 

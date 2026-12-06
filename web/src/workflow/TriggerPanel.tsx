@@ -22,9 +22,20 @@
  */
 import { useEffect, useId, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
-import { useTriggerList, type TriggerItem } from './useWorkflows.ts'
+import FanoutPanel from './FanoutPanel.tsx'
+import TriggerScopeFields, {
+  DEFAULT_SCOPE_AUTHORITY,
+  effectiveScopeAuthority,
+  type TenantChooser,
+  scopeAuthorityProblem,
+  scopeAuthoritySummary,
+  type ScopeAuthority,
+} from './TriggerScopeFields.tsx'
+import type { RunTenantOption } from './runTenants.ts'
+import { parseTriggerItem, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope } from './useWorkflows.ts'
 import {
   TriggerRequestError,
+  addScopeAndAuthority,
   claimTrigger,
   isPinnableVersion,
   latestPublishedVersion,
@@ -145,6 +156,27 @@ interface TriggerPanelProps {
    * workflow's triggers and a new trigger's workflow field defaults to it.
    */
   workflowName?: string
+  /*
+   * Tenants below the user's own (runTenants.tenantsBelow), offered for "Runs in";
+   * empty (the default) offers only this tenant. The drawer passes the Run tab's list.
+   */
+  tenantOptions?: RunTenantOption[]
+  /** The tenant list behind tenantOptions is still loading. */
+  tenantsLoading?: boolean
+  /** The user is root-scoped or in the root tenant: a trigger runs only in its own tenant. */
+  rootOnly?: boolean
+}
+
+/* The scope and authority a trigger answer carries, as the fields edit them. */
+function scopeAuthorityOf(trigger: Record<string, unknown>): ScopeAuthority {
+  const parsed = parseTriggerItem({ ...trigger, id: 'x' })
+  return {
+    scope: parsed?.scope ?? { mode: 'own' },
+    authority: parsed?.authority?.kind === 'grant'
+      ? { kind: 'grant', grant_id: parsed.authority.grant_id ?? '' }
+      : { kind: 'owner' },
+    storedGrantId: parsed?.authority?.kind === 'grant' ? (parsed.authority.grant_id ?? '') : '',
+  }
 }
 
 interface TriggerForm {
@@ -169,7 +201,22 @@ function defaultForm(workflowName = ''): TriggerForm {
   }
 }
 
-export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProps) {
+export default function TriggerPanel({
+  onClose,
+  workflowName,
+  tenantOptions,
+  tenantsLoading = false,
+  rootOnly = false,
+}: TriggerPanelProps) {
+  // No tenant list here (the builder) or a root-only user: a stored scope is read-only.
+  const chooser: TenantChooser = {
+    options: tenantOptions ?? [],
+    available: tenantOptions !== undefined && !rootOnly,
+    loading: tenantOptions !== undefined && !rootOnly && tenantsLoading,
+  }
+  const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
+  const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
+
   const [attentionOnly, setAttentionOnly] = useState(false)
   const {
     triggers: allTriggers,
@@ -203,6 +250,9 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
   const claimingRef = useRef(false)
 
   const [confirmRun, setConfirmRun] = useState<TriggerItem | null>(null)
+  // The run across tenants of a fire opened in the shared fan-out panel, and a run picked in it.
+  const [fanoutId, setFanoutId] = useState<string | null>(null)
+  const [openRun, setOpenRun] = useState<{ tenant: string; execution: string } | null>(null)
   const [runningId, setRunningId] = useState<string | null>(null)
   const [runResult, setRunResult] = useState<{ ok: boolean; text: string } | null>(null)
   const runningRef = useRef(false)
@@ -293,7 +343,8 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
     const isEdit = formMode === 'edit' && editingTriggerId !== null
     const version = form.workflowVersion.trim()
     // Required on create; an edit may leave it empty (the controller keeps the pin).
-    const problem = !isEdit || version !== '' ? versionProblem(version) : null
+    const sa = effectiveScopeAuthority(formSA, chooser)
+    const problem = (!isEdit || version !== '' ? versionProblem(version) : null) ?? scopeAuthorityProblem(formSA, chooser)
     if (problem !== null) {
       setFormError(problem)
       setFormErrorCode('')
@@ -312,6 +363,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
         description: form.description.trim() || undefined,
       }
       if (version !== '') body.workflow_version = version
+      addScopeAndAuthority(body, sa.scope, sa.authority)
 
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         body.schedule = { cron_expression: form.scheduleExpression.trim() }
@@ -340,6 +392,8 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
     setClaimError(null)
     setClaimVersion(preset)
     setClaimPinned(preset !== '' && preset === trigger.workflow_version ? preset : '')
+    // A claim sets its own scope and authority: never the previous owner's.
+    setClaimSA(DEFAULT_SCOPE_AUTHORITY)
     if (preset === '' && trigger.workflow_name) {
       prefillVersion(trigger.workflow_name, (v) => {
         if (v !== null) setClaimVersion((prev) => (prev === '' ? v : prev))
@@ -351,7 +405,8 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
 
   async function handleConfirmClaim() {
     if (claimingRef.current || claiming === null) return
-    const problem = versionProblem(claimVersion)
+    const sa = effectiveScopeAuthority(claimSA, chooser)
+    const problem = versionProblem(claimVersion) ?? scopeAuthorityProblem(claimSA, chooser)
     if (problem !== null) {
       setClaimError(problem)
       return
@@ -361,7 +416,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
     setClaimBusy(true)
     setClaimError(null)
     try {
-      const answered = await claimTrigger(trigger.id, claimVersion.trim())
+      const answered = await claimTrigger(trigger.id, claimVersion.trim(), sa.scope, sa.authority)
       if (answered !== null && answered.id === trigger.id) replace(answered)
       // The "Needs attention" view reloads so a claimed trigger leaves it.
       if (answered === null || answered.id !== trigger.id || attentionOnly) retry()
@@ -423,6 +478,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
         workflowVersion:
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
       })
+      setFormSA(scopeAuthorityOf(trigger))
       setFormErrorCode('')
       setEditingTriggerId(id)
       setFormMode('edit')
@@ -513,6 +569,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
               setFormMode('create')
               setEditingTriggerId(null)
               setForm(defaultForm(workflowName))
+              setFormSA(DEFAULT_SCOPE_AUTHORITY)
               setFormError(null)
               setFormErrorCode('')
               prefilled.current = ''
@@ -581,6 +638,13 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
               onChange={(v) => setField('workflowVersion', v)}
               testId="trigger-version-input"
             />
+            <TriggerScopeFields
+              value={formSA}
+              onChange={setFormSA}
+              chooser={chooser}
+              rootOnly={rootOnly}
+              testPrefix="trigger"
+            />
             <div className="wf-form-field">
               <span className="wf-form-label">Description</span>
               <input
@@ -623,7 +687,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
             <button
               type="button"
               className="wf-btn"
-              disabled={submitting}
+              disabled={submitting || chooser.loading}
               onClick={handleSubmit}
               data-testid="trigger-create-submit-btn"
             >
@@ -725,6 +789,28 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
           </div>
         ))}
 
+      {fanoutId !== null && (
+        <>
+          <FanoutPanel
+            key={fanoutId}
+            fanoutId={fanoutId}
+            initial={null}
+            tenantLabel={(id) => id}
+            onOpenRun={(tenant, execution) => setOpenRun({ tenant, execution })}
+            onClose={() => {
+              setFanoutId(null)
+              setOpenRun(null)
+            }}
+          />
+          {openRun !== null && (
+            <p className="mut" style={{ padding: '0 14px 8px' }} data-testid="trigger-open-run-note">
+              Run <span className="mono2">{openRun.execution}</span> in{' '}
+              <span className="mono2">{openRun.tenant}</span>: open it from the workflow&apos;s Run tab in that tenant.
+            </p>
+          )}
+        </>
+      )}
+
       <div className="wf-trigger-filter" role="group" aria-label="Which triggers to list">
         <button
           type="button"
@@ -787,6 +873,8 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
               <th>Workflow</th>
               <th>Version</th>
               <th>Owner</th>
+              <th>Runs in</th>
+              <th>Runs as</th>
               <th>Status</th>
               <th>Last fire</th>
               <th>Actions</th>
@@ -801,6 +889,10 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
                 isToggling={togglingId === t.id}
                 isRunning={runningId !== null}
                 onClaim={() => openClaim(t)}
+                onOpenRuns={(id) => {
+                  setOpenRun(null)
+                  setFanoutId(id)
+                }}
                 onRun={() => {
                   setRunResult(null)
                   setConfirmRun(t)
@@ -909,12 +1001,22 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
             </h3>
             <p data-testid="claim-sentence">{CLAIM_SENTENCE}</p>
             <p data-testid="claim-reactivates">{CLAIM_REACTIVATES}</p>
+            <p className="mut" data-testid="claim-summary">
+              {scopeAuthoritySummary(effectiveScopeAuthority(claimSA, chooser))}
+            </p>
             <VersionField value={claimVersion} onChange={setClaimVersion} testId="claim-version-input" />
             {claimPinned !== '' && (
               <p className="mut" data-testid="claim-current-pin">
                 Currently pinned: {claimPinned}. Confirming pins the version in the field.
               </p>
             )}
+            <TriggerScopeFields
+              value={claimSA}
+              onChange={setClaimSA}
+              chooser={chooser}
+              rootOnly={rootOnly}
+              testPrefix="claim"
+            />
             {claimError !== null && (
               <p className="wf-form-error" role="alert" data-testid="claim-error">
                 {claimError}
@@ -932,7 +1034,7 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
               <button
                 type="button"
                 className="wf-btn"
-                disabled={claimBusy}
+                disabled={claimBusy || chooser.loading}
                 onClick={() => {
                   void handleConfirmClaim()
                 }}
@@ -948,8 +1050,42 @@ export default function TriggerPanel({ onClose, workflowName }: TriggerPanelProp
   )
 }
 
+/* Where a trigger runs, in words: "This tenant", "All client tenants" or "N tenants". */
+function scopeWords(scope: TriggerScope | undefined): string {
+  if (scope === undefined) return '—'
+  switch (scope.mode) {
+    case 'own':
+      return 'This tenant'
+    case 'clients':
+      return 'All client tenants'
+    case 'tenants': {
+      const n = scope.tenants?.length ?? 0
+      return `${n} tenant${n === 1 ? '' : 's'}`
+    }
+    default:
+      return scope.mode
+  }
+}
+
+/* On whose authority a trigger runs: "owner" or "grant <id>". */
+function authorityWords(authority: TriggerAuthority | undefined): string {
+  if (authority === undefined) return '—'
+  if (authority.kind === 'grant') return `grant ${authority.grant_id ?? ''}`.trim()
+  return authority.kind
+}
+
+function RunsIn({ scope }: { scope: TriggerScope | undefined }) {
+  const ids = scope?.mode === 'tenants' ? (scope.tenants ?? []) : []
+  return (
+    <span className="mono2" data-testid="trigger-runs-in" title={ids.length > 0 ? ids.join(', ') : undefined}>
+      {scopeWords(scope)}
+      {ids.length > 0 && ids.length <= 3 && <span data-testid="trigger-runs-in-ids">: {ids.join(', ')}</span>}
+    </span>
+  )
+}
+
 /* "started", or "<outcome>: <reason sentence>", with the time and any dropped tenants. */
-function LastFire({ trigger }: { trigger: TriggerItem }) {
+function LastFire({ trigger, onOpenRuns }: { trigger: TriggerItem; onOpenRuns: (fanoutId: string) => void }) {
   const fire = trigger.last_fire
   if (fire === undefined) return <span className="mut">—</span>
   // "started"; any other outcome (refused, failed, or one this console does not know)
@@ -977,6 +1113,30 @@ function LastFire({ trigger }: { trigger: TriggerItem }) {
           ))}
         </div>
       )}
+      {(fire.runs ?? []).length > 0 && (
+        <ul className="mut wf-trigger-runs" data-testid="trigger-last-fire-runs">
+          {(fire.runs ?? []).map((r) => (
+            <li key={r.tenant} data-testid="trigger-last-fire-run">
+              <span className="mono2">{r.tenant}</span>:{' '}
+              {r.execution_id !== undefined ? (
+                <span className="mono2">{r.execution_id}</span>
+              ) : (
+                triggerReasonSentence(r.error_reason ?? '')
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {fire.fanout_id !== undefined && (
+        <button
+          type="button"
+          className="wf-btn-sm"
+          onClick={() => onOpenRuns(fire.fanout_id ?? '')}
+          data-testid="trigger-open-runs"
+        >
+          Open runs
+        </button>
+      )}
     </div>
   )
 }
@@ -986,6 +1146,7 @@ function TriggerRow({
   isToggling,
   isRunning,
   onClaim,
+  onOpenRuns,
   onRun,
   onDelete,
   onEdit,
@@ -995,6 +1156,7 @@ function TriggerRow({
   isToggling: boolean
   isRunning: boolean
   onClaim: () => void
+  onOpenRuns: (fanoutId: string) => void
   onRun: () => void
   onDelete: (id: string, name: string) => void
   onEdit: (id: string) => void
@@ -1030,6 +1192,14 @@ function TriggerRow({
         </span>
       </td>
       <td>
+        <RunsIn scope={trigger.scope} />
+      </td>
+      <td>
+        <span className="mono2" data-testid="trigger-runs-as">
+          {authorityWords(trigger.authority)}
+        </span>
+      </td>
+      <td>
         <div className="wf-trigger-attention">
           <span className={`pill ${triggerStatusTone(trigger.status)}`}>
             <span className="dot" />
@@ -1043,7 +1213,7 @@ function TriggerRow({
         </div>
       </td>
       <td className="wf-trigger-fire">
-        <LastFire trigger={trigger} />
+        <LastFire trigger={trigger} onOpenRuns={onOpenRuns} />
       </td>
       <td>
         <button
