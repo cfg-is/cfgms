@@ -1071,6 +1071,12 @@ it assigned itself: `expired, not run` or `sent, no result reported`. The stewar
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
 
+A library script job whose pinned version the controller can never deliver (it is missing, changed or
+damaged, or the script requires an API scope the run may not use) ends `failed` with `result_code`
+`not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
+the device. `stderr` carries the reason as text for people to read. The retry of an idempotent run
+that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
+
 Audit: each request (accepted or refused) writes `steward_action.request` with the verb,
 target, justification and signing credential id (`signer_id`); the steward's result, or the
 controller closing the action as expired, writes `steward_action_completed` or

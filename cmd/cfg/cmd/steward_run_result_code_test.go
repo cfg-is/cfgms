@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package cmd
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"text/tabwriter"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func runResultOutput(t *testing.T, jobs []map[string]interface{}) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, jobs)
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunResultDevice = ""
+
+	return captureStdout(t, func() {
+		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
+	})
+}
+
+func TestStewardRunResult_PrintsResultColumnForNotDeliveredJob(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": "not_delivered", "stderr": "not delivered: x"},
+		{"job_id": "job-002", "device_id": "device-beta", "status": "completed"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 4)
+	assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID", "RESULT"}, strings.Fields(lines[0]))
+	assert.True(t, strings.HasSuffix(lines[2], "not delivered"), lines[2])
+	assert.True(t, strings.HasSuffix(lines[3], "-"), lines[3])
+	assert.NotContains(t, output, "not delivered: x", "stderr text is not echoed into the table")
+}
+
+func TestStewardRunResult_WithoutResultCodesPrintsNoResultColumn(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"},
+	})
+
+	var legacy bytes.Buffer
+	w := tabwriter.NewWriter(&legacy, 0, 0, 2, ' ', 0)
+	_, _ = w.Write([]byte("DEVICE\tSTATUS\tJOB ID\tEXECUTION ID\n------\t------\t------\t------------\ndevice-alpha\tcompleted\tjob-001\texec-111\n"))
+	require.NoError(t, w.Flush())
+	assert.Equal(t, legacy.String(), output)
+	assert.NotContains(t, output, "RESULT")
+}
+
+func TestStewardRunResult_UnknownResultCodeIsQuoted(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": "<b>x\n</b>"},
+		{"job_id": "job-002", "device_id": "device-beta", "status": "failed", "result_code": "refused"},
+	})
+
+	assert.Contains(t, output, `failed (unrecognised result "<b>x\n</b>")`)
+	assert.Contains(t, output, "refused: locked down")
+}

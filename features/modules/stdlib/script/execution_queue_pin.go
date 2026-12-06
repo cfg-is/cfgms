@@ -9,6 +9,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
 // Reserved QueuedExecution.Metadata keys. They carry the evaluated pin and the
@@ -50,7 +52,50 @@ var (
 	// guarded one, or one whose pin carries no API access) whose script requires
 	// an API scope.
 	ErrAPIScopeNotGrantable = errors.New("pinned script requires an API scope")
+	// ErrStoredScriptDamaged reports a library entry that cannot be decoded or
+	// whose content does not match its stored hash.
+	ErrStoredScriptDamaged = errors.New("stored script is damaged")
+
+	// errScopeLookupFailed marks an ErrAPIScopeNotGrantable that came from a failed
+	// privilege lookup, not from a scope the script really requires. It still fails
+	// closed, but it may clear on the next attempt.
+	errScopeLookupFailed = errors.New("privilege lookup failed")
 )
+
+// Operator-facing reasons for a pinned execution that can never be delivered. They
+// are a closed set of fixed texts: a prepare error is never copied into a record,
+// because it can carry store details.
+const (
+	notDeliveredPrefix = "not delivered: "
+
+	ReasonPinMismatch = notDeliveredPrefix + "the pinned script version is no longer in the library or was changed"
+	ReasonScopeDenied = notDeliveredPrefix + "the script requires an API scope this run may not use"
+
+	retryNotDeliveredPrefix = "retry not delivered: an earlier attempt ran on the device and failed; "
+)
+
+// PrepareFailure classifies an error from PrepareExecutionForDevice of a pinned
+// execution. final is true, with the operator-facing reason, only for a failure
+// that cannot clear by itself: the pinned version is missing, changed or damaged
+// (ErrPinMismatch), or the script definitely requires an API scope the execution
+// may not carry. Every other error, including a failed privilege lookup and a
+// library read error, returns ("", false): it may clear, so the entry is retried.
+func PrepareFailure(err error) (reason string, final bool) {
+	switch {
+	case errors.Is(err, ErrPinMismatch):
+		return ReasonPinMismatch, true
+	case errors.Is(err, ErrAPIScopeNotGrantable) && !errors.Is(err, errScopeLookupFailed):
+		return ReasonScopeDenied, true
+	}
+	return "", false
+}
+
+// RetryNotDeliveredText is the job text for the retry of an idempotent run that
+// can no longer be prepared: the first attempt ran on the device, so the text must
+// not say that nothing was sent. reason is a reason from PrepareFailure.
+func RetryNotDeliveredText(reason string) string {
+	return retryNotDeliveredPrefix + strings.TrimPrefix(reason, notDeliveredPrefix)
+}
 
 // GuardResolver checks that the run a queued command belongs to is live and its
 // grant is neither revoked nor expired. A non-nil error fails the guard.
@@ -75,6 +120,22 @@ type executionGuard struct{ runID, grantID string }
 func (e *QueuedExecution) WithPin(ownerTenant, version, approvalHash string) *QueuedExecution {
 	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash, apiAccess: true}
 	return e
+}
+
+// Pinned reports whether the execution is pinned to a library version.
+func (e *QueuedExecution) Pinned() bool { return e.pin != nil }
+
+// dedupKey is the de-duplication key QueueExecution stores as the entry's
+// ParamHash. An unpinned execution keeps ComputeParamHash, so entries already
+// stored still match. A pinned one also covers the pin's owner tenant, version and
+// approval hash, so two runs pinned to different versions or content are separate
+// executions.
+func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
+	base := ComputeParamHash(scriptRef, deviceID, e.Parameters, e.Kind, e.Action)
+	if e.pin == nil {
+		return base
+	}
+	return ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, e.pin.ownerTenant, e.pin.version, e.pin.approvalHash)
 }
 
 // WithPinNoAPIAccess is WithPin without API access: prepare refuses a script that
@@ -295,9 +356,9 @@ func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef
 	if !ok {
 		return nil, fmt.Errorf("%w: library is not tenant-resolved", ErrPinMismatch)
 	}
-	vs, err := resolver.GetForTenant(p.ownerTenant, scriptRef, p.version)
+	vs, err := readPinnedVersion(resolver, p, scriptRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve pinned script %q: %w", scriptRef, err)
+		return nil, err
 	}
 	if err := p.verify(vs); err != nil {
 		return nil, err
@@ -308,6 +369,20 @@ func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef
 		}
 	}
 	return vs, nil
+}
+
+// readPinnedVersion reads the pinned object. A version that is not in the library
+// or whose stored record is damaged is an ErrPinMismatch (the cause stays
+// wrapped); any other read error is returned as it is, as it may clear.
+func readPinnedVersion(resolver TenantScriptResolver, p *executionPin, scriptRef string) (*VersionedScript, error) {
+	vs, err := resolver.GetForTenant(p.ownerTenant, scriptRef, p.version)
+	if err == nil {
+		return vs, nil
+	}
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) || errors.Is(err, ErrStoredScriptDamaged) {
+		return nil, fmt.Errorf("%w: pinned version is missing or damaged: failed to resolve pinned script %q: %w", ErrPinMismatch, scriptRef, err)
+	}
+	return nil, fmt.Errorf("failed to resolve pinned script %q: %w", scriptRef, err)
 }
 
 // verify checks that the resolved object is exactly the pinned version and that
@@ -337,7 +412,7 @@ func (q *ExecutionQueue) checkPinnedScope(ctx context.Context, tenant, scriptRef
 	}
 	scope, err := lookup(ctx, tenant, scriptRef)
 	if err != nil {
-		return fmt.Errorf("%w: privilege lookup failed", ErrAPIScopeNotGrantable)
+		return fmt.Errorf("%w: %w", ErrAPIScopeNotGrantable, errScopeLookupFailed)
 	}
 	if len(scope) > 0 {
 		return ErrAPIScopeNotGrantable

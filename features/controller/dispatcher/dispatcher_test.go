@@ -2643,3 +2643,33 @@ func TestDispatcher_SignsPerStewardConnectionVersion(t *testing.T) {
 type nopConnSender struct{}
 
 func (nopConnSender) SendMsg(interface{}) error { return nil }
+
+// A pinned execution whose version cannot be prepared ends its job as failed with a
+// fixed reason, is removed from the queue and frees the device slot.
+func TestDispatcher_PinnedVersionNotPreparable_JobFailsWithReason(t *testing.T) {
+	breakers := map[string]func(t *testing.T, e *pinPrepareEnv){
+		"version deleted": func(t *testing.T, e *pinPrepareEnv) {
+			require.NoError(t, e.publisher.Delete("pinned-idem", "1.0.0"))
+		},
+		"content changed": func(t *testing.T, e *pinPrepareEnv) {
+			require.NoError(t, e.publisher.Delete("pinned-idem", "1.0.0"))
+			require.NoError(t, e.publisher.Create(pinnedLibraryScript(&script.Version{Major: 1}, "echo changed\n")))
+		},
+		"damaged stored object": func(t *testing.T, e *pinPrepareEnv) { e.damageStoredVersion(t) },
+	}
+	for name, breakIt := range breakers {
+		t.Run(name, func(t *testing.T) {
+			e := newPinPrepareEnv(t)
+			pin := e.publish(t, "echo v1\n")
+			runID := e.synthesize(t, "device-1", pin)
+			require.Equal(t, 1, e.q.GetQueueDepth("device-1"))
+			breakIt(t, e)
+
+			e.d.dispatchForDevice(context.Background(), "device-1")
+
+			e.requireEnded(t, runID, "device-1", script.ReasonPinMismatch, pin)
+
+			e.requireNotStalled(t, "device-1")
+		})
+	}
+}

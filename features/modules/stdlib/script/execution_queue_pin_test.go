@@ -16,6 +16,7 @@ import (
 
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -642,4 +643,175 @@ func TestQueuePin_StoredPinWithoutAPIAccessRefusesScope(t *testing.T) {
 			assert.Nil(t, prep)
 		})
 	}
+}
+
+func (f *pinFixture) del(t *testing.T, tenant, id, version string) {
+	t.Helper()
+	gr, err := f.repo.ForTenant(tenant)
+	require.NoError(t, err)
+	require.NoError(t, gr.Delete(id, version))
+}
+
+func TestQueuePin_DeletedPinnedVersionFailsPrepareWithPinMismatch(t *testing.T) {
+	f := newPinFixture(t)
+	vs := f.put(t, "msp", "gone", "echo ok\n")
+	q := f.queue(t)
+	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	got := f.dequeueOne(t, q)
+
+	f.del(t, "msp", "gone", "1.0.0")
+
+	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", got)
+	require.ErrorIs(t, err, script.ErrPinMismatch)
+	assert.Nil(t, prep)
+	reason, final := script.PrepareFailure(err)
+	assert.True(t, final)
+	assert.Equal(t, script.ReasonPinMismatch, reason)
+	assert.True(t, got.Pinned())
+}
+
+func TestPrepareFailure_ClassifiesFinalAndRetryable(t *testing.T) {
+	secret := errors.New("store unavailable: dial db-internal-7: connection refused")
+	lookup := func(context.Context, string, string) ([]string, error) { return nil, secret }
+
+	f := newPinFixture(t)
+	vs := f.put(t, "msp", "dmg", "echo ok\n")
+	q := f.queue(t)
+	q.SetPrivilegeScopeLookup(lookup)
+
+	prepare := func(e *script.QueuedExecution) error {
+		require.NoError(t, q.QueueExecution(pinDevice, e))
+		got := f.dequeueOne(t, q)
+		_, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", got)
+		require.NoError(t, q.CancelExecution(pinDevice, got.ExecutionID))
+		return err
+	}
+
+	// A real damaged library entry: the stored record no longer decodes.
+	key := &cfgconfig.ConfigKey{TenantID: "msp", Namespace: "scripts", Name: "dmg", Scope: "1.0.0"}
+	entry, err := f.sm.GetConfigStore().GetConfig(context.Background(), key)
+	require.NoError(t, err)
+	entry.Data = []byte("{not: [valid yaml")
+	require.NoError(t, f.sm.GetConfigStore().StoreConfig(context.Background(), entry))
+	damagedErr := prepare(pinned("d1", "msp", vs))
+	require.ErrorIs(t, damagedErr, script.ErrPinMismatch)
+	require.ErrorIs(t, damagedErr, script.ErrStoredScriptDamaged, "the cause stays wrapped")
+	reason, final := script.PrepareFailure(damagedErr)
+	assert.True(t, final)
+	assert.Equal(t, script.ReasonPinMismatch, reason)
+
+	// A definite scope refusal: the queued metadata names a scope.
+	f2 := newPinFixture(t)
+	vs2 := f2.put(t, "msp", "scoped", "echo ok\n")
+	q2 := f2.queue(t)
+	withScope := pinnedNoAPIAccess("s1", "msp", vs2)
+	withScope.Metadata = map[string]interface{}{"required_api_scope": []string{"workflow:run"}}
+	require.NoError(t, q2.QueueExecution(pinDevice, withScope))
+	_, scopeErr := q2.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f2.dequeueOne(t, q2))
+	require.ErrorIs(t, scopeErr, script.ErrAPIScopeNotGrantable)
+	reason, final = script.PrepareFailure(scopeErr)
+	assert.True(t, final)
+	assert.Equal(t, script.ReasonScopeDenied, reason)
+
+	// A failed privilege lookup still fails closed but is not final.
+	f3 := newPinFixture(t)
+	vs3 := f3.put(t, "msp", "looked", "echo ok\n")
+	q3 := f3.queue(t)
+	q3.SetPrivilegeScopeLookup(lookup)
+	require.NoError(t, q3.QueueExecution(pinDevice, pinnedNoAPIAccess("l1", "msp", vs3)))
+	prep, lookupErr := q3.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f3.dequeueOne(t, q3))
+	require.ErrorIs(t, lookupErr, script.ErrAPIScopeNotGrantable)
+	assert.Nil(t, prep)
+	reason, final = script.PrepareFailure(lookupErr)
+	assert.False(t, final)
+	assert.Empty(t, reason)
+
+	// Plain errors, a guard failure and nil are not final.
+	for _, e := range []error{secret, script.ErrGuardFailed, context.Canceled, nil} {
+		reason, final = script.PrepareFailure(e)
+		assert.False(t, final)
+		assert.Empty(t, reason)
+	}
+	assert.True(t, strings.HasPrefix(script.ReasonPinMismatch, "not delivered: "))
+	assert.True(t, strings.HasPrefix(script.ReasonScopeDenied, "not delivered: "))
+}
+
+func TestRetryNotDeliveredText_SaysAnEarlierAttemptRan(t *testing.T) {
+	for _, reason := range []string{script.ReasonPinMismatch, script.ReasonScopeDenied} {
+		text := script.RetryNotDeliveredText(reason)
+		assert.True(t, strings.HasPrefix(text, "retry not delivered: an earlier attempt ran on the device and failed; "))
+		assert.False(t, strings.HasPrefix(text, "not delivered: "), "no first-attempt claim")
+		assert.NotContains(t, text, "nothing")
+	}
+}
+
+func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("different pinned versions", func(t *testing.T) {
+		f := newPinFixture(t)
+		v1 := f.put(t, "msp", "dup", "echo one\n")
+		gr, err := f.repo.ForTenant("msp")
+		require.NoError(t, err)
+		next := pinScript("dup", "echo two\n")
+		next.Metadata.Version = &script.Version{Major: 1, Minor: 1}
+		require.NoError(t, gr.Update(next))
+		v11, err := gr.Get("dup", "1.1.0")
+		require.NoError(t, err)
+
+		q := f.queue(t)
+		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", v1)))
+		require.NoError(t, q.QueueExecution(pinDevice, pinned("e2", "msp", v11)))
+
+		got, err := q.DequeueForDevice(pinDevice)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		content := map[string]string{}
+		for _, e := range got {
+			prep, err := q.PrepareExecutionForDevice(ctx, pinDevice, "client-1", e)
+			require.NoError(t, err)
+			content[prep.ScriptVersion] = prep.ScriptContent
+		}
+		assert.Equal(t, map[string]string{"1.0.0": "echo one\n", "1.1.0": "echo two\n"}, content)
+	})
+
+	t.Run("same version string, different approval hash", func(t *testing.T) {
+		f := newPinFixture(t)
+		a := f.put(t, "msp-a", "dup", "echo a\n")
+		b := f.put(t, "msp-b", "dup", "echo b\n")
+		q := f.queue(t)
+		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp-a", a)))
+		require.NoError(t, q.QueueExecution(pinDevice, pinned("e2", "msp-b", b)))
+		got, err := q.DequeueForDevice(pinDevice)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		content := map[string]bool{}
+		for _, e := range got {
+			prep, err := q.PrepareExecutionForDevice(ctx, pinDevice, "client-1", e)
+			require.NoError(t, err)
+			content[prep.ScriptContent] = true
+		}
+		assert.Equal(t, map[string]bool{"echo a\n": true, "echo b\n": true}, content)
+	})
+
+	t.Run("identical pin is still a duplicate", func(t *testing.T) {
+		f := newPinFixture(t)
+		vs := f.put(t, "msp", "dup", "echo one\n")
+		q := f.queue(t)
+		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+		require.ErrorIs(t, q.QueueExecution(pinDevice, pinned("e2", "msp", vs)), script.ErrDuplicateExecution)
+		assert.Equal(t, 1, q.GetQueueDepth(pinDevice))
+	})
+
+	t.Run("unpinned key is the plain parameter hash", func(t *testing.T) {
+		f := newPinFixture(t)
+		q := f.queue(t)
+		params := map[string]string{"k": "v"}
+		qe := &script.QueuedExecution{ExecutionID: "u1", ScriptRef: "dup", ScriptID: "dup", Shell: script.ShellBash, Timeout: time.Minute, Parameters: params}
+		require.NoError(t, q.QueueExecution(pinDevice, qe))
+		entries, err := f.store.List(pinDevice)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, script.ComputeParamHash("dup", pinDevice, params, qe.Kind, qe.Action), entries[0].ParamHash)
+	})
 }

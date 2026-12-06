@@ -742,3 +742,46 @@ func TestNewScriptExecution_HalfGuardedPinIsNotAnOperatorRun(t *testing.T) {
 		})
 	}
 }
+
+// Two operator runs of the same script and parameters for one device, pinned to
+// different versions, are separate executions: both stay queued and each job
+// record names the version its own queue entry delivers.
+func TestSynthesizeScriptRunForDevices_DifferentPinnedVersionsAreNotDeduplicated(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	devices := []fleet.StewardResult{{ID: "device-001", TenantID: "tenant-abc"}}
+	params := map[string]string{"env": "prod"}
+
+	pinV1 := ScriptRunPin{OwnerTenant: "tenant-abc", Version: "1.0.0", ApprovalHash: "approval-v1", ContentHash: "content-v1"}
+	pinV2 := ScriptRunPin{OwnerTenant: "tenant-abc", Version: "1.1.0", ApprovalHash: "approval-v2", ContentHash: "content-v2"}
+
+	runs := map[string]ScriptRunPin{}
+	for _, pin := range []ScriptRunPin{pinV1, pinV2} {
+		runID, err := SynthesizeScriptRunForDevices(ctx, manager, queue, devices, "tenant-abc", "alice",
+			fleet.Filter{}, "scripts/deploy.sh", pin, scriptmodule.ShellBash, params, nil, nil, nil)
+		require.NoError(t, err)
+		runs[runID] = pin
+	}
+	require.Len(t, runs, 2)
+	require.Equal(t, 2, queue.GetQueueDepth("device-001"))
+
+	byExecution := map[string]string{}
+	for _, e := range queue.PeekForDevice("device-001") {
+		byExecution[e.ExecutionID], _ = e.Metadata[scriptmodule.MetaPinVersion].(string)
+	}
+	for runID, pin := range runs {
+		jobs, err := manager.ListRunJobs(ctx, runID)
+		require.NoError(t, err)
+		require.Len(t, jobs, 1)
+		assert.Equal(t, pin.Version, jobs[0].ScriptVersion)
+		assert.Equal(t, pin.ContentHash, jobs[0].ScriptHash)
+		assert.Equal(t, pin.Version, byExecution[jobs[0].ExecutionID], "the entry of this job delivers the version the job names")
+	}
+
+	// The identical pin is still de-duplicated: no third entry is queued.
+	_, err := SynthesizeScriptRunForDevices(ctx, manager, queue, devices, "tenant-abc", "alice",
+		fleet.Filter{}, "scripts/deploy.sh", pinV1, scriptmodule.ShellBash, params, nil, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, queue.GetQueueDepth("device-001"))
+}
