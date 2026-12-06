@@ -898,7 +898,13 @@ paths:
         controller's text for an outcome it assigned itself: "expired, not run"
         for an action never delivered before its 2 minute queue TTL, "sent, no
         result reported" for one sent but never reported. The steward's raw
-        error text is never returned. Each job of a library script run carries
+        error text is never returned. A library script job whose pinned version
+        the controller can never deliver ends failed with result_code
+        not_delivered, which only the controller assigns; nothing was sent to the
+        device, and stderr carries the reason as text for people to read. The
+        retry of an idempotent run that cannot be delivered ends failed without
+        that code, because an earlier attempt ran. Each job of
+        a library script run carries
         script_version and script_hash, the pinned version and its content hash;
         for a job that ran they are what its steward received.
       operationId: getRunJobs
@@ -2522,7 +2528,7 @@ paths:
         assurance level may read its own identity, so there is no permission
         requirement. Read-only: the body carries no permission list and no
         session or CSRF identifier. A caller that is not a cookie web session
-        (API key, mTLS certificate, Bearer session) is refused with
+        (API key, mTLS certificate, `cfg` session) is refused with
         `401 SESSION_REQUIRED` rather than answered with a synthesised principal.
       operationId: getWebSession
       tags:
@@ -4113,7 +4119,7 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Credential/session bearer transport where accepted by the route; not an operator-proof bypass.
+      description: Credential bearer transport (an API key) where accepted by the route; not an operator-proof bypass. A `cfg` session is not a bearer credential; it is sent under the DPoP scheme with a `DPoP` proof header.
     BrowserSession:
       type: apiKey
       in: cookie

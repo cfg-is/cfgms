@@ -1647,6 +1647,7 @@ type runJobRecord struct {
 	Status      string `json:"status"`
 	Output      string `json:"output,omitempty"`
 	ExitCode    int    `json:"exit_code,omitempty"`
+	ResultCode  string `json:"result_code,omitempty"`
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
@@ -2174,6 +2175,25 @@ func anyJobHasVersion(jobs []runJobRecord) bool {
 	return false
 }
 
+func anyJobHasResultCode(jobs []runJobRecord) bool {
+	for _, j := range jobs {
+		if j.ResultCode != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// jobResultText words a job's result code: a known code maps to fixed words, and
+// an unknown one is printed quoted by stewardActionResultText. No text a
+// controller or steward supplied is printed.
+func jobResultText(code string) string {
+	if code == "" {
+		return "-"
+	}
+	return stewardActionResultText(code)
+}
+
 func dashIfEmpty(s string) string {
 	if s == "" {
 		return "-"
@@ -2183,12 +2203,17 @@ func dashIfEmpty(s string) string {
 
 func printRunJobsTable(out io.Writer, jobs []runJobRecord) error {
 	versioned := anyJobHasVersion(jobs)
+	coded := anyJobHasResultCode(jobs)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	header := "DEVICE\tSTATUS\tJOB ID\tEXECUTION ID"
 	rule := "------\t------\t------\t------------"
 	if versioned {
 		header += "\tVERSION\tHASH"
 		rule += "\t-------\t----"
+	}
+	if coded {
+		header += "\tRESULT"
+		rule += "\t------"
 	}
 	if _, err := fmt.Fprintln(w, header); err != nil {
 		return err
@@ -2200,6 +2225,9 @@ func printRunJobsTable(out io.Writer, jobs []runJobRecord) error {
 		row := fmt.Sprintf("%s\t%s\t%s\t%s", j.DeviceID, j.Status, j.JobID, j.ExecutionID)
 		if versioned {
 			row += fmt.Sprintf("\t%s\t%s", dashIfEmpty(j.ScriptVersion), dashIfEmpty(j.ScriptHash))
+		}
+		if coded {
+			row += "\t" + jobResultText(j.ResultCode)
 		}
 		if _, err := fmt.Fprintln(w, row); err != nil {
 			return err

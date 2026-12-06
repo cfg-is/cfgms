@@ -30,10 +30,12 @@ import (
 // bindingHost is the host of every request the binding tests build.
 const bindingHost = "localhost:8080"
 
-// bindingClock is a clock the test advances by hand.
+// bindingClock is a clock the test advances by hand, or the real clock when real is set
+// (an environment on production wiring, whose managers use time.Now).
 type bindingClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	real bool
 }
 
 func newBindingClock() *bindingClock {
@@ -41,6 +43,9 @@ func newBindingClock() *bindingClock {
 }
 
 func (c *bindingClock) Now() time.Time {
+	if c.real {
+		return time.Now()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now

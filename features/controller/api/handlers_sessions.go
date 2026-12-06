@@ -80,9 +80,11 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 // choose its own scope. principal.RootScoped is read from an explicit certificate or
 // session marker (see extractAdminPrincipal, authenticationMiddleware), never inferred
 // from an empty TenantID. A request with a valid DPoP proof gets a session bound to the
-// proof's key (ADR-014 Amendment 1); one without gets an unbound session.
+// proof's key (ADR-014 Amendment 1). One without is refused on production wiring
+// (cliIssuanceProof); only a test server with its own session manager issues it an
+// unbound session.
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, principal *Principal, connectionName string) (*session.Session, string, bool) {
-	proof, ok := s.issuanceProof(w, r, s.sessionManager)
+	proof, ok := s.cliIssuanceProof(w, r)
 	if !ok {
 		return nil, "", false
 	}

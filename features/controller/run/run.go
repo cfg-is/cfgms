@@ -95,6 +95,10 @@ const (
 	// ResultCodeRefused is recorded by the controller when the lockdown gate
 	// refused the command: nothing ran, and it is not a steward failure.
 	ResultCodeRefused = "refused"
+	// ResultCodeNotDelivered is recorded by the controller when a pinned library
+	// script can never be prepared for delivery and no attempt had run: nothing
+	// was sent, no script ran. Like "refused" it is never accepted from a steward.
+	ResultCodeNotDelivered = "not_delivered"
 )
 
 // RunRecord is the durable tracking record for a multi-steward script dispatch.
@@ -1104,6 +1108,24 @@ func (m *Manager) RecordJobRefused(ctx context.Context, runID, jobID, executionI
 		return m.alreadyTerminal(runID, jobID)
 	}
 	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", ResultCodeDetail(ResultCodeRefused), 1)
+}
+
+// RecordJobNotDelivered ends a job whose pinned library script the controller can
+// never prepare for delivery, on the first attempt: nothing was sent and no
+// script ran. The job records result code "not_delivered" and reason (a fixed
+// text from script.PrepareFailure) as its stderr, and the run advances as for a
+// failed job. The code is assigned here only: NormalizeResultCode maps a
+// steward-reported "not_delivered" to failed. The retry of an idempotent run
+// follows an attempt that ran and is not recorded here.
+func (m *Manager) RecordJobNotDelivered(ctx context.Context, runID, jobID, executionID, reason string) error {
+	changed, err := m.store.UpdateJobResultCode(jobID, ResultCodeNotDelivered)
+	if err != nil {
+		return fmt.Errorf("record not delivered job: update job %s: %w", jobID, err)
+	}
+	if !changed {
+		return m.alreadyTerminal(runID, jobID)
+	}
+	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", reason, 1)
 }
 
 // RecordJobUnsupported ends a job whose command type the target steward's

@@ -1309,7 +1309,10 @@ func (s *Server) renewSession(ctx context.Context, w http.ResponseWriter, mgr se
 // ignores it. The verified proof is returned (nil when none) so the caller can put it
 // in the request context: the manager spent its one-time ID, and a handler further on
 // (POST /api/v1/sessions) must reuse it rather than spend the same ID again.
-func (s *Server) validateAndRenewSession(w http.ResponseWriter, r *http.Request, mgr session.Manager, token string, withProof bool) (sess *session.Session, newToken string, proof *session.Proof, ok bool) {
+// beforeRenew, when not nil, runs on the validated session before it is renewed: when it
+// returns false it has written the refusal, and the session is neither renewed nor
+// changed in any other way.
+func (s *Server) validateAndRenewSession(w http.ResponseWriter, r *http.Request, mgr session.Manager, token string, withProof bool, beforeRenew func(*session.Session) bool) (sess *session.Session, newToken string, proof *session.Proof, ok bool) {
 	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	ctx := session.WithSourceIP(r.Context(), sourceIP)
 	if withProof {
@@ -1321,6 +1324,9 @@ func (s *Server) validateAndRenewSession(w http.ResponseWriter, r *http.Request,
 	sess, err := mgr.Validate(ctx, token)
 	if err != nil {
 		s.writeSessionValidationError(w, err)
+		return nil, "", nil, false
+	}
+	if beforeRenew != nil && !beforeRenew(sess) {
 		return nil, "", nil, false
 	}
 	newToken, ok = s.renewSession(ctx, w, mgr, token)
@@ -1402,7 +1408,7 @@ func (s *Server) authenticateBearerSession(w http.ResponseWriter, r *http.Reques
 	// issued (empty string = prior-token grace path, no new token to publish). The raw
 	// new token is never logged. Only the DPoP scheme carries a proof: a bound token
 	// sent as Bearer is refused by the manager (A1.4).
-	sess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, bearerToken, dpopScheme)
+	sess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, bearerToken, dpopScheme, nil)
 	if !ok {
 		return r, authSourceRejected
 	}
@@ -1586,8 +1592,13 @@ func (s *Server) authenticateWebCookie(w http.ResponseWriter, r *http.Request) (
 	// Rolling renewal: refresh the cookie so the idle TTL resets on every authenticated
 	// response (ADR-018 §1). When the session is already in the grace window (prior
 	// token), Renew returns newToken == "" — do not overwrite a Set-Cookie the client
-	// already received.
-	webSess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, cookie.Value, true)
+	// already received. The account behind the session is read once, between Validate
+	// and Renew, so a session that must be refused whatever the account says is refused
+	// before it is renewed (webSessionKeyGate).
+	var webAcct *account
+	var webAcctErr error
+	webSess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, cookie.Value, true,
+		s.webSessionKeyGate(w, r, &webAcct, &webAcctErr))
 	if !ok {
 		return r, authSourceRejected
 	}
@@ -1605,7 +1616,6 @@ func (s *Server) authenticateWebCookie(w http.ResponseWriter, r *http.Request) (
 	// account is the proof, so every request resolves it. A lookup error fails closed
 	// with 503 and leaves the session intact (the error may be transient); a missing
 	// account proves no credential and ends the session.
-	webAcct, webAcctErr := s.getAccountByID(r.Context(), webSess.PrincipalID)
 	if webAcctErr != nil {
 		s.logger.Error("Web session account lookup failed",
 			"session_id", logging.SanitizeLogValue(webSess.ID),
@@ -1637,6 +1647,27 @@ func (s *Server) authenticateWebCookie(w http.ResponseWriter, r *http.Request) (
 	ctx = context.WithValue(ctx, authSessionContextKey, authSessionRef{manager: mgr, id: webSess.ID})
 	ctx = context.WithValue(ctx, principalRefreshContextKey, s.sessionPrincipalRefresh(webPrincipal, false))
 	return r.WithContext(ctx), authSourceAuthenticated
+}
+
+// webSessionKeyGate returns the step authenticateWebCookie runs between Validate and
+// Renew. It loads the session's account into *acct and *acctErr (the one account read of
+// the request). A web session with no device key whose login credential is a software
+// authenticator is a cfg --authenticator session opened before such sessions had to be
+// device-bound (ADR-014 Amendment 1, A1.1): it is refused on every request with the
+// answer an unknown cookie gets (A1.9), and is neither renewed nor revoked, so every
+// later request gets that same answer until it expires. A browser session (any other
+// login credential) needs no key. A failed lookup or a missing account is left to the
+// caller, which handles it after the renewal as before.
+func (s *Server) webSessionKeyGate(w http.ResponseWriter, r *http.Request, acct **account, acctErr *error) func(*session.Session) bool {
+	return func(sess *session.Session) bool {
+		*acct, *acctErr = s.getAccountByID(r.Context(), sess.PrincipalID)
+		if *acctErr != nil || *acct == nil || sess.KeyThumbprint != "" ||
+			!softwareCredential(*acct, sess.LoginCredentialID) {
+			return true
+		}
+		s.writeSessionValidationError(w, session.ErrSessionNotFound)
+		return false
+	}
 }
 
 // webSessionRefusal returns why a web session must end, or "" when the bound account

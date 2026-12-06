@@ -185,8 +185,8 @@ authenticator's is `cfgms/authenticator-session/<name>`. All `cfg` processes of
 the same user on the device use the stored session and that one key.
 
 **Lost key.** When the key of the stored session is missing or cannot be used —
-the secret store was wiped, the item was removed, or the session was stored by a
-`cfg` version from before sessions were bound — `cfg` does not use the session. It
+the secret store was wiped, the item was removed, or the stored session names no
+key — `cfg` does not use the session. It
 sends nothing with the session's token, does not fall back to an admin bundle by
 itself, and fails with:
 

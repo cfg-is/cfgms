@@ -18,6 +18,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 	"github.com/cfgis/cfgms/pkg/softauthn"
 	"github.com/cfgis/cfgms/pkg/softauthn/tpmkey"
 	"github.com/cfgis/cfgms/pkg/softauthn/tpmkey/tpmkeytest"
@@ -92,6 +94,9 @@ type tpmtFixture struct {
 	token    string
 	tpm      *tpmkeytest.TPM
 	prepared *tpmkey.Prepared
+	// deviceKey is the device key of the cfg --authenticator process: its software
+	// credential's login must prove it (ADR-014 Amendment 1, A1.1).
+	deviceKey *ecdsa.PrivateKey
 }
 
 func newTPMTFixture(t *testing.T, route tpmtRoute) *tpmtFixture {
@@ -197,7 +202,8 @@ func (f *tpmtFixture) respondAs(b tpmtBegun, r tpmtRespond) ([]byte, *softauthn.
 	return body, a
 }
 
-// login runs the usernameless passkey login with auth and returns the finish response.
+// login runs the usernameless passkey login with auth, as cfg --authenticator does: the
+// finish request carries a proof of the fixture's device key. It returns the finish response.
 func (f *tpmtFixture) login(auth *softauthn.Authenticator) *httptest.ResponseRecorder {
 	f.t.Helper()
 	webCfg := session.Config{IdleTimeout: 60 * time.Minute, AbsoluteTimeout: 12 * time.Hour, GraceWindow: 30 * time.Second}
@@ -221,8 +227,12 @@ func (f *tpmtFixture) login(auth *softauthn.Authenticator) *httptest.ResponseRec
 	require.NotNil(f.t, ceremony)
 	assertion, err := auth.Assert(beginData(f.t, begin))
 	require.NoError(f.t, err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/finish", bytes.NewReader(assertion))
+	req := httptest.NewRequest(http.MethodPost, sbHost+sbLoginPath, bytes.NewReader(assertion))
 	req.AddCookie(ceremony)
+	if f.deviceKey == nil {
+		f.deviceKey = sbNewKey(f.t)
+	}
+	req.Header.Set(dpop.HeaderName, sbProof(f.t, f.deviceKey, http.MethodPost, sbLoginPath, ""))
 	rec := httptest.NewRecorder()
 	f.server.handlePasskeyLoginFinish(rec, req)
 	return rec

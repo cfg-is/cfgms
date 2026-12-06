@@ -19,7 +19,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -270,35 +269,6 @@ func TestSoftwareAuthenticatorAudit_UnidentifiedCredentialIsNotMarked(t *testing
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
 	assert.Empty(t, f.markedEvents(t))
-}
-
-// passkeyLoginWith is passkeyLogin with assertion options (a corrupt signature).
-//
-//duplication:justified features/controller/api/software_authenticator_enforcement_test.go -- enfFixture.passkeyLogin takes no assertion options and lives in a test file this story does not change
-func (f *enfFixture) passkeyLoginWith(t *testing.T, soft bool, opts ...webauthntest.Option) *httptest.ResponseRecorder {
-	t.Helper()
-	const csrf = "pre-session-csrf"
-	beginReq := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/begin", nil)
-	beginReq.AddCookie(&http.Cookie{Name: cookieCSRFPre, Value: csrf})
-	beginReq.Header.Set(headerCSRFToken, csrf)
-	begin := httptest.NewRecorder()
-	f.server.handlePasskeyLoginBegin(begin, beginReq)
-	require.Equal(t, http.StatusOK, begin.Code, begin.Body.String())
-	var ceremonyCookie *http.Cookie
-	for _, c := range begin.Result().Cookies() {
-		if c.Name == cookiePasskeyCeremony {
-			ceremonyCookie = c
-		}
-	}
-	require.NotNil(t, ceremonyCookie)
-
-	opts = append([]webauthntest.Option{webauthntest.WithUserHandle([]byte(f.accountID))}, opts...)
-	body := f.assertion(t, soft, publicKeyChallenge(t, begin), opts...)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/finish", body)
-	req.AddCookie(ceremonyCookie)
-	rec := httptest.NewRecorder()
-	f.server.handlePasskeyLoginFinish(rec, req)
-	return rec
 }
 
 // A step-up elevation with a bad signature records a failure for a software credential

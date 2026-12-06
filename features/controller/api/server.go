@@ -173,6 +173,7 @@ type Server struct {
 	webSessionManager               session.Manager                          // Issue #2492: second session manager for browser cookie auth (ADR-018 §1,2)
 	sessionKeyAlgs                  []string                                 // Issue #6648: device key algorithm allowlist (ADR-014 A1.5); empty = session.DefaultKeyAlgorithms; set once before the listener starts, read without a lock
 	proofClock                      func() time.Time                         // Issue #6648: clock for the age of a session proof; nil = time.Now (tests inject one)
+	cliSessionsRequireKey           bool                                     // Issue #6648: a cfg session is issued only to a request with a device key proof (ADR-014 A1.1, A1.3); true with SetDurableSessionStore; set once before the listener starts, read without a lock
 	publicAPILeaf                   *x509.Certificate                        // Issue #6648: the public API certificate validated at Start; a session proof is accepted only for a host it covers (or the external_url host). Set once before the listener starts
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
@@ -2438,6 +2439,12 @@ func (s *Server) SetWebSessionManager(mgr session.Manager) {
 // Sharing the same store lets sessions survive controller restarts and validate across cluster
 // nodes. Call after New() but before Start(); it overwrites any prior SetSessionManager /
 // SetWebSessionManager wiring.
+//
+// Every cfg session is device-bound (ADR-014 Amendment 1, A1.1, A1.3): the CLI manager
+// refuses to issue a session without a device key and refuses a stored session that has
+// none, and the handlers refuse a session-issuing or login-lodging request that carries
+// no proof. The web manager accepts a session with no key (a browser); the web
+// sessions cfg --authenticator opens are bound by the passkey login handlers instead.
 func (s *Server) SetDurableSessionStore(store session.Store) {
 	webCfg := session.Config{
 		IdleTimeout:     60 * time.Minute,
@@ -2452,7 +2459,9 @@ func (s *Server) SetDurableSessionStore(store session.Store) {
 	cliCfg := s.sessionCfg
 	cliCfg.Channel = "cli"
 	cliCfg.KeyAlgorithms = s.sessionKeyAlgs
+	cliCfg.RequireKeyBinding = true
 	webCfg.KeyAlgorithms = s.sessionKeyAlgs
+	s.cliSessionsRequireKey = true
 	s.sessionManager = session.NewManager(cliCfg, store, time.Now)
 	s.webSessionManager = session.NewManager(webCfg, store, time.Now)
 }

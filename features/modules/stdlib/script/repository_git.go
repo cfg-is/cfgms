@@ -89,13 +89,13 @@ func (r *GitScriptRepository) Get(id string, version string) (*VersionedScript, 
 	// Parse script from YAML
 	var script VersionedScript
 	if err := yaml.Unmarshal(entry.Data, &script); err != nil {
-		return nil, fmt.Errorf("failed to parse script: %w", err)
+		return nil, fmt.Errorf("%w: failed to parse script: %w", ErrStoredScriptDamaged, err)
 	}
 
 	// Verify hash
 	expectedHash := r.calculateHash(script.Content)
 	if script.Hash != expectedHash {
-		return nil, fmt.Errorf("script integrity check failed: hash mismatch")
+		return nil, fmt.Errorf("%w: script integrity check failed: hash mismatch", ErrStoredScriptDamaged)
 	}
 
 	// Apply system default timeout for scripts stored with Timeout == 0.

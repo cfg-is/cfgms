@@ -112,6 +112,13 @@ func (r swaResp) String() string { return fmt.Sprintf("%d %s", r.Status, string(
 
 func swaDo(t *testing.T, c *http.Client, method, target string, body []byte, hdr map[string]string) swaResp {
 	t.Helper()
+	return swaDoKey(t, c, nil, method, target, body, hdr)
+}
+
+// swaDoKey is swaDo with a device key: the request carries a DPoP proof made at send
+// time with it. A nil key sends no proof.
+func swaDoKey(t *testing.T, c *http.Client, key *deviceKey, method, target string, body []byte, hdr map[string]string) swaResp {
+	t.Helper()
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -124,6 +131,7 @@ func swaDo(t *testing.T, c *http.Client, method, target string, body []byte, hdr
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
+	key.prove(t, c, req)
 	resp, err := c.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
@@ -528,6 +536,7 @@ type swaSession struct {
 	e      *swaEnv
 	client *http.Client
 	u      *url.URL
+	key    *deviceKey // the key this session is bound to
 }
 
 func (s *swaSession) cookie(name string) string {
@@ -548,7 +557,7 @@ func (s *swaSession) do(method, path string, body []byte, hdr map[string]string)
 	if method != http.MethodGet {
 		h["X-CSRF-Token"] = s.cookie(swaCookieCSRF)
 	}
-	return swaDo(s.e.t, s.client, method, s.e.base+path, body, h)
+	return swaDoKey(s.e.t, s.client, s.key, method, s.e.base+path, body, h)
 }
 
 // login runs the usernameless passkey login with the software authenticator. The
@@ -559,7 +568,7 @@ func (a *swaAgent) login() (*swaSession, swaResp) {
 	require.NoError(t, err)
 	u, err := url.Parse(a.e.base)
 	require.NoError(t, err)
-	s := &swaSession{e: a.e, client: a.e.plainClient(jar), u: u}
+	s := &swaSession{e: a.e, client: a.e.plainClient(jar), u: u, key: newDeviceKey(t)}
 
 	csrf := swaDo(t, s.client, http.MethodGet, a.e.base+"/api/v1/web/csrf", nil, nil)
 	require.Equal(t, http.StatusOK, csrf.Status, "pre-session csrf: %s", csrf)
@@ -574,7 +583,7 @@ func (a *swaAgent) login() (*swaSession, swaResp) {
 	assertion, err := a.auth.Assert(options)
 	require.NoError(t, err)
 
-	finish := swaDo(t, s.client, http.MethodPost, a.e.base+"/api/v1/web/passkey/login/finish", assertion, nil)
+	finish := swaDoKey(t, s.client, s.key, http.MethodPost, a.e.base+"/api/v1/web/passkey/login/finish", assertion, nil)
 	if finish.Status != http.StatusOK || s.cookie(swaCookieSession) == "" {
 		return nil, finish
 	}
@@ -668,15 +677,16 @@ func (a *swaAgent) publishWorkflow(s *swaSession, name, version string) swaResp 
 // cliLogin runs the CLI login handshake: the CLI lodges a request, the agent's web
 // session approves it, the CLI collects the Bearer token. The token is bound to the
 // credential that approved it.
-func (a *swaAgent) cliLogin(approver *swaSession) string {
+func (a *swaAgent) cliLogin(approver *swaSession) *swaCLI {
 	t := a.e.t
 	verifierRaw := make([]byte, 32)
 	_, err := rand.Read(verifierRaw)
 	require.NoError(t, err)
 	verifier := hex.EncodeToString(verifierRaw)
 	plain := a.e.plainClient(nil)
+	key := newDeviceKey(t) // the key of the cfg process that runs `cfg login`
 
-	lodge := swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/cli-login/lodge",
+	lodge := swaDoKey(t, plain, key, http.MethodPost, a.e.base+"/api/v1/cli-login/lodge",
 		swaJSON(t, map[string]string{"verifier_hash": swaBodyHash([]byte(verifier))}), nil)
 	require.Equal(t, http.StatusCreated, lodge.Status, "cli-login lodge: %s", lodge)
 	var lodged struct {
@@ -689,7 +699,7 @@ func (a *swaAgent) cliLogin(approver *swaSession) string {
 		swaJSON(t, map[string]string{"user_code": lodged.UserCode}), nil)
 	require.Equal(t, http.StatusOK, approve.Status, "cli-login approve: %s", approve)
 
-	collect := swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/cli-login/"+lodged.RequestID+"/collect", nil,
+	collect := swaDoKey(t, plain, key, http.MethodPost, a.e.base+"/api/v1/cli-login/"+lodged.RequestID+"/collect", nil,
 		map[string]string{"Authorization": "Bearer " + verifier})
 	require.Equal(t, http.StatusOK, collect.Status, "cli-login collect: %s", collect)
 	var collected struct {
@@ -699,13 +709,19 @@ func (a *swaAgent) cliLogin(approver *swaSession) string {
 	collect.data(t, &collected)
 	require.Equal(t, "collected", collected.Status)
 	require.NotEmpty(t, collected.Token)
-	return collected.Token
+	return &swaCLI{token: collected.Token, key: key}
 }
 
-// bearerGet issues the same read a session proves itself with, over a CLI Bearer token.
-func (e *swaEnv) bearerGet(token string) swaResp {
-	return swaDo(e.t, e.plainClient(nil), http.MethodGet, e.base+"/api/v1/workflows", nil,
-		map[string]string{"Authorization": "Bearer " + token})
+// swaCLI is a CLI session: the token and the key of the process it is bound to.
+type swaCLI struct {
+	token string
+	key   *deviceKey
+}
+
+// bearerGet issues the same read a session proves itself with, over a CLI session token with a proof from its key.
+func (e *swaEnv) bearerGet(cli *swaCLI) swaResp {
+	return swaDoKey(e.t, e.plainClient(nil), cli.key, http.MethodGet, e.base+"/api/v1/workflows", nil,
+		map[string]string{"Authorization": "DPoP " + cli.token})
 }
 
 // live issues the read a web session proves itself with.
@@ -870,8 +886,15 @@ func TestSoftwareAuthenticator_PolicyOnJourney(t *testing.T) {
 	})
 
 	t.Run("CLI login session", func(t *testing.T) {
-		token := agent.cliLogin(s)
-		assert.Equal(t, http.StatusOK, e.bearerGet(token).Status, "the CLI session works")
+		cli := agent.cliLogin(s)
+		assert.Equal(t, http.StatusOK, e.bearerGet(cli).Status, "the CLI session works")
+
+		// The token alone, or with another key's proof, is refused; the key holder still works.
+		for name, k := range map[string]*deviceKey{"no proof": nil, "another key": newDeviceKey(t)} {
+			stolen := &swaCLI{token: cli.token, key: k}
+			assert.Equal(t, http.StatusUnauthorized, e.bearerGet(stolen).Status, "the CLI token with %s is refused", name)
+		}
+		assert.Equal(t, http.StatusOK, e.bearerGet(cli).Status, "the CLI session works for the holder of its key")
 	})
 
 	t.Run("audit", func(t *testing.T) {
@@ -987,7 +1010,7 @@ var swaPolicyOffModes = []swaPolicyOff{
 type swaTenantSessions struct {
 	sign, publish *swaSession
 	workflow      string
-	cli           string
+	cli           *swaCLI
 }
 
 // openTenantSessions creates the workflow and the sessions the tenant-only steps use.

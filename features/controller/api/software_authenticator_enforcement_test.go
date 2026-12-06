@@ -37,6 +37,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 	"github.com/cfgis/cfgms/pkg/softauthn"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/testutil/webauthntest"
@@ -60,6 +61,15 @@ type enfFixture struct {
 	counter uint32
 	sess    int
 	wfStore *workflow.WorkflowStore
+
+	// deviceKey is the device key of the cfg --authenticator process that holds the
+	// software credential: a login with that credential must prove it (ADR-014
+	// Amendment 1, A1.1), and so must every request with the session it opens.
+	deviceKey *ecdsa.PrivateKey
+	// boundCookies holds the session cookies this fixture opened with a proof (bound to
+	// deviceKey); cookieRequest sends a proof only with one of them, as cfg does, and
+	// none with a browser session's cookie, as a browser does.
+	boundCookies map[string]bool
 }
 
 func newEnfFixture(t *testing.T, withSoft, withHardware bool) *enfFixture {
@@ -98,7 +108,9 @@ func newEnfFixture(t *testing.T, withSoft, withHardware bool) *enfFixture {
 
 	f := &enfFixture{
 		server: server, username: username, rawToken: rawToken,
-		wfStore: workflow.NewWorkflowStore(configStore, enfTenant),
+		wfStore:      workflow.NewWorkflowStore(configStore, enfTenant),
+		deviceKey:    sbNewKey(t),
+		boundCookies: map[string]bool{},
 	}
 	f.edit(t, func(a *account) {
 		f.accountID = a.ID
@@ -252,7 +264,34 @@ type ceremony struct {
 	run  func(t *testing.T, f *enfFixture, soft bool) bool
 }
 
+// passkeyLogin runs a passkey login with the software or the hardware credential, as
+// cfg --authenticator or a browser does: a login with a credential that is a software
+// authenticator carries a proof of the fixture's device key, any other carries none.
 func (f *enfFixture) passkeyLogin(t *testing.T, soft bool) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.passkeyLoginWith(t, soft)
+}
+
+// passkeyLoginWith is passkeyLogin with assertion options (a corrupt signature).
+func (f *enfFixture) passkeyLoginWith(t *testing.T, soft bool, opts ...webauthntest.Option) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.passkeyLoginProved(t, soft, f.loginProof(t, soft), opts...)
+}
+
+// loginProof is the DPoP header a login with the chosen credential carries: a proof of
+// the device key when the stored credential is a software authenticator, else "".
+func (f *enfFixture) loginProof(t *testing.T, soft bool) string {
+	t.Helper()
+	_, id := f.credential(soft)
+	if !softwareCredential(f.storedAccount(t), id) {
+		return ""
+	}
+	return sbProof(t, f.deviceKey, http.MethodPost, sbLoginPath, "")
+}
+
+// passkeyLoginProved runs a passkey login whose finish request carries the DPoP header
+// proof ("" for none).
+func (f *enfFixture) passkeyLoginProved(t *testing.T, soft bool, proof string, opts ...webauthntest.Option) *httptest.ResponseRecorder {
 	t.Helper()
 	const csrf = "pre-session-csrf"
 	beginReq := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/begin", nil)
@@ -269,12 +308,62 @@ func (f *enfFixture) passkeyLogin(t *testing.T, soft bool) *httptest.ResponseRec
 	}
 	require.NotNil(t, ceremonyCookie)
 
-	body := f.assertion(t, soft, publicKeyChallenge(t, begin), webauthntest.WithUserHandle([]byte(f.accountID)))
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/login/finish", body)
+	opts = append([]webauthntest.Option{webauthntest.WithUserHandle([]byte(f.accountID))}, opts...)
+	body := f.assertion(t, soft, publicKeyChallenge(t, begin), opts...)
+	req := httptest.NewRequest(http.MethodPost, sbHost+sbLoginPath, body)
 	req.AddCookie(ceremonyCookie)
+	if proof != "" {
+		req.Header.Set(dpop.HeaderName, proof)
+	}
 	rec := httptest.NewRecorder()
 	f.server.handlePasskeyLoginFinish(rec, req)
+	if cookie := sbSessionCookie(rec); proof != "" && cookie != "" {
+		f.boundCookies[cookie] = true
+	}
 	return rec
+}
+
+// webLogin is sessEndLogin for a session this fixture's login with the credential cred
+// opens: bound to the device key when cred is a software authenticator.
+func (f *enfFixture) webLogin(t *testing.T, acct *account, cred []byte) *http.Cookie {
+	t.Helper()
+	var key *ecdsa.PrivateKey
+	if softwareCredential(acct, cred) {
+		key = f.deviceKey
+	}
+	cookie := sessEndLoginBound(t, f.server.webSessionManager, acct, key, cred)
+	if key != nil {
+		f.boundCookies[cookie.Value] = true
+	}
+	return cookie
+}
+
+// boundWebSessionID returns the ID of the one web session bound to the fixture's device key.
+func (f *enfFixture) boundWebSessionID(t *testing.T) string {
+	t.Helper()
+	list, err := f.server.webSessionManager.List(context.Background())
+	require.NoError(t, err)
+	thumb := sbThumbprint(t, f.deviceKey)
+	var ids []string
+	for _, sess := range list {
+		if sess.KeyThumbprint == thumb {
+			ids = append(ids, sess.ID)
+		}
+	}
+	require.Len(t, ids, 1, "one web session is bound to the device key")
+	return ids[0]
+}
+
+// cookieRequest is sessEndRequest for a session this fixture opened: a session opened
+// with a proof (the software credential, cfg --authenticator) carries a proof of the
+// device key for the cookie; a browser session's cookie is sent alone, with no DPoP
+// header.
+func (f *enfFixture) cookieRequest(t *testing.T, cookie *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	if !f.boundCookies[cookie.Value] {
+		return sessEndRequest(t, f.server, cookie)
+	}
+	return sessEndRequestProved(t, f.server, cookie, f.deviceKey)
 }
 
 func (f *enfFixture) webSessionID(t *testing.T) string {
@@ -460,17 +549,17 @@ func TestSoftwareAuthenticatorEnforcement_UnresolvedRootEndsSoftwareSessions(t *
 	f := newEnfFixture(t, true, true)
 	ctx := context.Background()
 	acct := f.storedAccount(t)
-	softCookie := sessEndLogin(t, f.server.webSessionManager, acct, f.softID)
-	hwCookie := sessEndLogin(t, f.server.webSessionManager, acct, f.hwID)
+	softCookie := f.webLogin(t, acct, f.softID)
+	hwCookie := f.webLogin(t, acct, f.hwID)
 	_, softCLI, err := f.server.sessionManager.IssueBound(ctx, f.accountID, cliLoginConnectionName, enfTenant, false, f.softID, nil)
 	require.NoError(t, err)
 	_, hwCLI, err := f.server.sessionManager.IssueBound(ctx, f.accountID, cliLoginConnectionName, enfTenant, false, f.hwID, nil)
 	require.NoError(t, err)
 	enfRootUnresolved.off(t, f)
 
-	requireSessionRevoked(t, sessEndRequest(t, f.server, softCookie))
+	requireSessionRevoked(t, f.cookieRequest(t, softCookie))
 	requireSessionRevoked(t, cliBindRequest(t, f.server, softCLI))
-	assert.Equal(t, http.StatusOK, sessEndRequest(t, f.server, hwCookie).Code)
+	assert.Equal(t, http.StatusOK, f.cookieRequest(t, hwCookie).Code)
 	assert.Equal(t, http.StatusOK, cliBindRequest(t, f.server, hwCLI).Code)
 }
 
@@ -509,15 +598,18 @@ func TestSoftwareAuthenticatorEnforcement_SessionsEndWhenThePolicyTurnsOff(t *te
 			require.NotNil(t, cookie)
 			acct, err := f.server.getAccountByID(context.Background(), f.accountID)
 			require.NoError(t, err)
-			hwCookie := sessEndLogin(t, f.server.webSessionManager, acct, f.hwID)
-			require.Equal(t, http.StatusOK, sessEndRequest(t, f.server, cookie).Code, "precondition: the session works")
+			hwCookie := f.webLogin(t, acct, f.hwID)
+			require.Equal(t, http.StatusOK, f.cookieRequest(t, cookie).Code, "precondition: the session works")
+			softSessionID := f.boundWebSessionID(t)
 
 			mode.off(t, f)
 
-			requireSessionRevoked(t, sessEndRequest(t, f.server, cookie))
-			_, err = f.server.webSessionManager.Validate(context.Background(), cookie.Value)
+			requireSessionRevoked(t, f.cookieRequest(t, cookie))
+			// The session is device-bound, so Validate without a proof would fail anyway:
+			// look the record up by ID instead.
+			_, err = f.server.webSessionManager.GetByID(context.Background(), softSessionID)
 			assert.Error(t, err, "the refused session must be revoked, not just refused once")
-			assert.Equal(t, http.StatusOK, sessEndRequest(t, f.server, hwCookie).Code,
+			assert.Equal(t, http.StatusOK, f.cookieRequest(t, hwCookie).Code,
 				"a session proved with another credential keeps working")
 		})
 
@@ -647,7 +739,7 @@ func TestSoftwareAuthenticatorEnforcement_AccountShapeChangeEndsUse(t *testing.T
 
 			mode.off(t, f)
 
-			requireSessionRevoked(t, sessEndRequest(t, f.server, cookie))
+			requireSessionRevoked(t, f.cookieRequest(t, cookie))
 			assert.NotEqual(t, http.StatusOK, f.passkeyLogin(t, true).Code, "the credential cannot log in again")
 		})
 	}
@@ -1239,16 +1331,16 @@ func TestRootAgentTPMEnforcement_SessionsOnAnUnattestedCredentialEnd(t *testing.
 	f := newAttestationFixture(t)
 	ctx := context.Background()
 	acct := f.storedAccount(t)
-	attestedWeb := sessEndLogin(t, f.server.webSessionManager, acct, f.softID)
-	unattestedWeb := sessEndLogin(t, f.server.webSessionManager, acct, f.hwID)
+	attestedWeb := f.webLogin(t, acct, f.softID)
+	unattestedWeb := f.webLogin(t, acct, f.hwID)
 	_, attestedCLI, err := f.server.sessionManager.IssueBound(ctx, f.accountID, cliLoginConnectionName, "", false, f.softID, nil)
 	require.NoError(t, err)
 	_, unattestedCLI, err := f.server.sessionManager.IssueBound(ctx, f.accountID, cliLoginConnectionName, "", false, f.hwID, nil)
 	require.NoError(t, err)
 
-	assert.Equal(t, http.StatusOK, sessEndRequest(t, f.server, attestedWeb).Code)
+	assert.Equal(t, http.StatusOK, f.cookieRequest(t, attestedWeb).Code)
 	assert.Equal(t, http.StatusOK, cliBindRequest(t, f.server, attestedCLI).Code)
-	requireSessionRevoked(t, sessEndRequest(t, f.server, unattestedWeb))
+	requireSessionRevoked(t, f.cookieRequest(t, unattestedWeb))
 	requireSessionRevoked(t, cliBindRequest(t, f.server, unattestedCLI))
 }
 
