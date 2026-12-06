@@ -820,3 +820,58 @@ func TestAutomationWorkflowRun_RoutesAreAdmittedAndGuarded(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, f.get(f.runPath(runID, "/executions"), f.cred).Code)
 	assert.Equal(t, http.StatusServiceUnavailable, f.get(f.runPath(runID, "/executions/x"), f.cred).Code)
 }
+
+// A restricted script step's result output records the library version its queued
+// command is pinned to and the library content hash of that object, and the run's
+// execution read returns both.
+func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *testing.T) {
+	f := newWorkflowRunFixture(t)
+	f.setMode(t, runMSP, ApprovalModeApprove)
+	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
+	require.NotEmpty(t, vs.Hash)
+	f.approve(t, runMSP, vs)
+	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, wfRunName, "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0"))))
+	require.NoError(t, f.approvals.SetMode(context.Background(), runMSP, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+
+	// The steward session: dequeue, prepare and acknowledge the one command.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	t.Cleanup(func() { close(stop); <-done })
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			entries, err := f.queue2.DequeueForDevice(f.c1Steward)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				_, _ = f.queue2.PrepareExecutionForDevice(context.Background(), f.c1Steward, runClient1, e)
+				_ = f.queue2.AcknowledgeCompletion(e.ExecutionID, f.c1Steward, script.QueueStateCompleted, &script.ExecutionResult{ExitCode: 0, Stdout: "ok\n"}) //nolint:errcheck // a cancelled entry is already terminal
+			}
+		}
+	}()
+
+	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
+	ex := f.waitStatus(t, resp.ExecutionID, finished)
+	require.Equal(t, workflow.StatusCompleted, ex.Status, ex.Error)
+
+	got := f.get(f.runPath(runID, "/executions/"+resp.ExecutionID), f.cred)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	read := dataOf[map[string]any](t, got)
+	steps, ok := read["step_results"].(map[string]any)
+	require.True(t, ok, got.Body.String())
+	require.Len(t, steps, 1)
+	for _, v := range steps {
+		out, ok := v.(map[string]any)["output"].(map[string]any)
+		require.True(t, ok, got.Body.String())
+		assert.Equal(t, "1.0.0", out["script_version"])
+		assert.Equal(t, vs.Hash, out["script_hash"])
+		assert.NotEqual(t, script.ScriptApprovalHash(runMSP, vs), out["script_hash"])
+	}
+}
