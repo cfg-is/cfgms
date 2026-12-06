@@ -23,7 +23,13 @@
  */
 import { apiFetch } from '../api/client.ts'
 import { publicationFrom } from './publishWorkflow.ts'
-import { parseTriggerItem, parseVersionedWorkflow, type TriggerItem } from './useWorkflows.ts'
+import {
+  parseTriggerItem,
+  parseVersionedWorkflow,
+  type TriggerAuthority,
+  type TriggerItem,
+  type TriggerScope,
+} from './useWorkflows.ts'
 import { readApiError, sessionEndedSentence, type ApiErrorInfo } from './workflowErrors.ts'
 
 /*
@@ -70,6 +76,44 @@ export function triggerReasonSentence(code: string): string {
       return 'This trigger authority is not supported. A trigger runs on its owner’s authority.'
     case 'audit_failed':
       return 'The change could not be written to the audit log, so nothing was changed. Try again shortly.'
+    // Set-up: where a trigger runs and on whose authority
+    case 'scope_mode_invalid':
+      return 'This choice of where the trigger runs is not known to the controller.'
+    case 'scope_tenants_empty':
+      return 'Choose at least one tenant for the trigger to run in.'
+    case 'scope_tenants_too_many':
+      return 'A trigger can run in at most 200 chosen tenants.'
+    case 'scope_tenant_duplicate':
+      return 'A tenant is chosen twice. Choose each tenant once.'
+    case 'scope_tenants_unexpected':
+      return 'Tenants can only be listed when the trigger runs in chosen tenants.'
+    case 'scope_root_unsupported':
+      return 'From the root tenant, or with a root-scoped account, a trigger runs only in its own tenant.'
+    case 'scope_tenant_unavailable':
+      return 'One of the tenants is not available to you. Nothing was changed.'
+    case 'grant_unavailable':
+      return 'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.'
+    case 'version_not_approved':
+      return 'Under an automation grant the pinned version must be approved for automation. Approve it first, or run as the owner.'
+    // Fire-time: runs across tenants and grant runs
+    case 'tenant_unavailable':
+      return 'The tenant is not available to the trigger any more, so it was left out.'
+    case 'over_limit':
+      return 'The trigger would run in more than 200 tenants, so nothing was started.'
+    case 'no_target':
+      return 'There was no tenant to run in, so nothing was started.'
+    case 'record_unavailable':
+      return 'The run across tenants could not be recorded, so nothing was started.'
+    case 'grant_revoked':
+      return 'The automation grant was revoked. Someone must claim the trigger for it to run again.'
+    case 'grant_expired':
+      return 'The automation grant expired. Someone must claim the trigger for it to run again.'
+    case 'outside_grant_reach':
+      return 'The tenant is outside the automation grant’s reach, so it was left out.'
+    case 'event_tenant_outside_scope':
+      return 'The event came from a tenant the trigger does not run in, so nothing was started.'
+    case 'grant_run_refused':
+      return 'The grant run was refused: a grant run can only read and run pre-approved content.'
     default:
       return code
   }
@@ -112,6 +156,29 @@ async function send(url: string, method: string, body: unknown, fallback: string
   return response
 }
 
+/*
+ * Adds scope and authority to a create, update or claim body only when they are not
+ * the defaults (own, owner): a body without them means own and owner.
+ */
+export function addScopeAndAuthority(
+  body: Record<string, unknown>,
+  scope: TriggerScope | undefined,
+  authority: TriggerAuthority | undefined,
+): void {
+  if (scope !== undefined && scope.mode !== 'own') {
+    // clients carries no list; a mode this console does not know is sent as it was read.
+    body.scope =
+      scope.mode === 'tenants'
+        ? { mode: 'tenants', tenants: scope.tenants ?? [] }
+        : scope.mode === 'clients'
+          ? { mode: 'clients' }
+          : { ...scope }
+  }
+  if (authority !== undefined && authority.kind === 'grant' && authority.grant_id) {
+    body.authority = { kind: 'grant', grant_id: authority.grant_id }
+  }
+}
+
 function triggerPath(id: string): string {
   return `/api/v1/triggers/${encodeURIComponent(id)}`
 }
@@ -126,8 +193,15 @@ export async function saveTrigger(id: string | null, body: Record<string, unknow
  * The caller becomes the trigger's owner and pins the version. Answers the trigger
  * the controller returned, or null when its answer carried no trigger.
  */
-export async function claimTrigger(id: string, workflowVersion: string): Promise<TriggerItem | null> {
-  const response = await send(`${triggerPath(id)}/claim`, 'POST', { workflow_version: workflowVersion }, 'Claim failed')
+export async function claimTrigger(
+  id: string,
+  workflowVersion: string,
+  scope?: TriggerScope,
+  authority?: TriggerAuthority,
+): Promise<TriggerItem | null> {
+  const body: Record<string, unknown> = { workflow_version: workflowVersion }
+  addScopeAndAuthority(body, scope, authority)
+  const response = await send(`${triggerPath(id)}/claim`, 'POST', body, 'Claim failed')
   const answer: unknown = await response.json().catch(() => null)
   return parseTriggerItem(answer)
 }

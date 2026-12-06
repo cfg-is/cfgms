@@ -11,6 +11,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { parseTriggerItem, useTriggerList } from './useWorkflows.ts'
 import {
   TriggerRequestError,
+  addScopeAndAuthority,
   claimTrigger,
   isPinnableVersion,
   latestPublishedVersion,
@@ -246,5 +247,105 @@ describe('useTriggerList — attention filter and row replace', () => {
     act(() => result.current.replace({ id: 't2', name: 'b', type: 'manual', status: 'active', owner: 'me' }))
     expect(result.current.triggers[1]!.owner).toBe('me')
     expect(result.current.triggers[0]!.owner).toBeUndefined()
+  })
+})
+
+// ── Scope and authority (Issue #6490) ────────────────────────────────────────
+
+describe('triggerReasonSentence — scope and grant codes', () => {
+  const newCodes = [
+    'scope_mode_invalid',
+    'scope_tenants_empty',
+    'scope_tenants_too_many',
+    'scope_tenant_duplicate',
+    'scope_tenants_unexpected',
+    'scope_root_unsupported',
+    'scope_tenant_unavailable',
+    'grant_unavailable',
+    'version_not_approved',
+    'tenant_unavailable',
+    'over_limit',
+    'no_target',
+    'record_unavailable',
+    'grant_revoked',
+    'grant_expired',
+    'outside_grant_reach',
+    'event_tenant_outside_scope',
+    'grant_run_refused',
+  ]
+
+  it.each(newCodes)('gives %s a sentence of its own', (code) => {
+    expect(triggerReasonSentence(code)).not.toBe(code)
+    expect(triggerReasonSentence(code)).toMatch(/\.$/)
+  })
+
+  it('gives each new code a different sentence', () => {
+    expect(new Set(newCodes.map(triggerReasonSentence)).size).toBe(newCodes.length)
+  })
+
+  it('says neither whether a grant exists nor which tenant is unavailable', () => {
+    expect(triggerReasonSentence('grant_unavailable')).toBe(
+      'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.',
+    )
+    expect(triggerReasonSentence('scope_tenant_unavailable')).toBe(
+      'One of the tenants is not available to you. Nothing was changed.',
+    )
+  })
+})
+
+describe('addScopeAndAuthority', () => {
+  it('omits the defaults', () => {
+    const body: Record<string, unknown> = {}
+    addScopeAndAuthority(body, { mode: 'own' }, { kind: 'owner' })
+    expect(body).toEqual({})
+    addScopeAndAuthority(body, undefined, undefined)
+    expect(body).toEqual({})
+  })
+
+  it('sends clients, chosen tenants and a grant as the contract names them', () => {
+    const a: Record<string, unknown> = {}
+    addScopeAndAuthority(a, { mode: 'clients', tenants: ['x'] }, { kind: 'grant', grant_id: 'g1', grant_tenant: 't' })
+    expect(a).toEqual({ scope: { mode: 'clients' }, authority: { kind: 'grant', grant_id: 'g1' } })
+    const b: Record<string, unknown> = {}
+    addScopeAndAuthority(b, { mode: 'tenants', tenants: ['c1', 'c2'] }, undefined)
+    expect(b).toEqual({ scope: { mode: 'tenants', tenants: ['c1', 'c2'] } })
+  })
+})
+
+describe('claimTrigger — scope and authority', () => {
+  it('sends scope and authority only when chosen', async () => {
+    fetchMock.mockResolvedValue(json(200, { id: 't1' }))
+    await claimTrigger('t1', '1.0.0')
+    await claimTrigger('t1', '1.0.0', { mode: 'clients' }, { kind: 'grant', grant_id: 'g1' })
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toEqual({ workflow_version: '1.0.0' })
+    expect(JSON.parse(String(fetchMock.mock.calls[1]![1]!.body))).toEqual({
+      workflow_version: '1.0.0',
+      scope: { mode: 'clients' },
+      authority: { kind: 'grant', grant_id: 'g1' },
+    })
+  })
+})
+
+describe('parseTriggerItem — scope, grant and fan-out fields', () => {
+  it('reads grant_tenant, fanout_id, since and per-tenant runs', () => {
+    const t = parseTriggerItem({
+      id: 't1',
+      authority: { kind: 'grant', grant_id: 'g1', grant_tenant: 'msp-a' },
+      scope: { mode: 'tenants', tenants: ['c1', 'c2'] },
+      last_fire: {
+        at: 'a',
+        outcome: 'started',
+        fanout_id: 'fo-1',
+        since: 's',
+        runs: [{ tenant: 'c1', execution_id: 'e1' }, { tenant: 'c2', error_reason: 'grant_run_refused' }, { bad: 1 }],
+      },
+    })!
+    expect(t.authority).toEqual({ kind: 'grant', grant_id: 'g1', grant_tenant: 'msp-a' })
+    expect(t.scope).toEqual({ mode: 'tenants', tenants: ['c1', 'c2'] })
+    expect(t.last_fire).toMatchObject({
+      fanout_id: 'fo-1',
+      since: 's',
+      runs: [{ tenant: 'c1', execution_id: 'e1' }, { tenant: 'c2', error_reason: 'grant_run_refused' }],
+    })
   })
 })

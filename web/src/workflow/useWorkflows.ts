@@ -227,8 +227,10 @@ export interface TriggerItem {
   owner?: string
   /** The published version the trigger always runs (MAJOR.MINOR.PATCH); absent = not pinned. */
   workflow_version?: string
-  authority?: { kind: string; grant_id?: string }
-  scope?: { mode: string; tenants?: string[] }
+  /** owner (default) or grant; grant_tenant is the grant's tenant, added by the controller. */
+  authority?: TriggerAuthority
+  /** own (default), tenants (a list, at most 200) or clients (the direct client tenants at each fire). */
+  scope?: TriggerScope
   authorized_by?: string
   authorized_at?: string
   /** Any of owner_unknown, not_pinned, stopped. */
@@ -245,6 +247,22 @@ export interface TriggerLastFire {
   targets?: string[]
   dropped?: { tenant: string; reason: string }[]
   execution_ids?: string[]
+  /** Set when the fire started a run across tenants (GET /api/v1/workflows/fanouts/{id}). */
+  fanout_id?: string
+  since?: string
+  /** One entry per tenant of the fire: its execution, or why it was not started. */
+  runs?: { tenant: string; execution_id?: string; error_reason?: string }[]
+}
+
+export interface TriggerScope {
+  mode: string
+  tenants?: string[]
+}
+
+export interface TriggerAuthority {
+  kind: string
+  grant_id?: string
+  grant_tenant?: string
 }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
@@ -483,6 +501,18 @@ function parseLastFire(value: unknown): TriggerLastFire | null {
     })
   }
   if (Array.isArray(r.execution_ids)) fire.execution_ids = strings(r.execution_ids)
+  if (str(r.fanout_id) !== '') fire.fanout_id = str(r.fanout_id)
+  if (str(r.since) !== '') fire.since = str(r.since)
+  if (Array.isArray(r.runs)) {
+    fire.runs = r.runs.flatMap((x) => {
+      const e = obj(x)
+      if (e === null || str(e.tenant) === '') return []
+      const run: { tenant: string; execution_id?: string; error_reason?: string } = { tenant: str(e.tenant) }
+      if (str(e.execution_id) !== '') run.execution_id = str(e.execution_id)
+      if (str(e.error_reason) !== '') run.error_reason = str(e.error_reason)
+      return [run]
+    })
+  }
   return fire
 }
 
@@ -494,6 +524,7 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   if (authority !== null && str(authority.kind) !== '') {
     t.authority = { kind: str(authority.kind) }
     if (str(authority.grant_id) !== '') t.authority.grant_id = str(authority.grant_id)
+    if (str(authority.grant_tenant) !== '') t.authority.grant_tenant = str(authority.grant_tenant)
   }
   const scope = obj(r.scope)
   if (scope !== null && str(scope.mode) !== '') {

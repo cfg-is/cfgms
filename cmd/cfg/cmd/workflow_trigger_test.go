@@ -23,15 +23,26 @@ import (
 
 var triggerVerbNames = []string{"list", "show", "executions", "disable", "enable"}
 
+// triggerOwnershipVerbNames are the verbs that act on trigger ownership; they take flags and bodies the
+// verbs above do not, so the shared error-status table leaves them out.
+var triggerOwnershipVerbNames = []string{"claim", "set", "run"}
+
 // resetWorkflowTriggerFlags puts the trigger flags and the root flags the presence test sets
 // back to their defaults with Changed cleared; the cobra commands are package singletons.
 func resetWorkflowTriggerFlags() {
 	workflowURL, workflowTLSInsecure, workflowServerName, workflowTriggerLimit = "", false, "", 50
+	workflowTriggerAttention, workflowTriggerOwnVersion, workflowTriggerOwnScope, workflowTriggerOwnGrant = "", "", "", ""
+	workflowTriggerOwnTenants, workflowTriggerOwnOwnerAuthority = nil, false
 	reset := func(f *pflag.Flag) {
-		if f != nil {
-			_ = f.Value.Set(f.DefValue)
-			f.Changed = false
+		if f == nil {
+			return
 		}
+		if sv, ok := f.Value.(pflag.SliceValue); ok {
+			_ = sv.Replace(nil)
+		} else {
+			_ = f.Value.Set(f.DefValue)
+		}
+		f.Changed = false
 	}
 	for _, sub := range workflowTriggerCmd.Commands() {
 		sub.Flags().VisitAll(reset)
@@ -142,10 +153,12 @@ func TestWorkflowTriggerList_PrintsStatusAndNextRun(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers", ""}}, ts.requests())
-	assert.Regexp(t, `^ID\s+NAME\s+TYPE\s+STATUS\s+WORKFLOW\s+NEXT RUN\n`, out)
-	assert.Regexp(t, `trg-sched\s+nightly\s+schedule\s+active\s+backup-wf\s+2030-05-06T06:08:09Z$`, rowWith(t, out, "trg-sched"))
-	assert.Regexp(t, `trg-hook\s+on-alert\s+webhook\s+inactive\s+alert-wf\s+-$`, rowWith(t, out, "trg-hook"))
-	assert.Regexp(t, `trg-nonext\s+paused-sched\s+schedule\s+active\s+backup-wf\s+-$`, rowWith(t, out, "trg-nonext"))
+	assert.Regexp(t, `^ID\s+NAME\s+TYPE\s+STATUS\s+WORKFLOW\s+NEXT RUN\s+VERSION\s+OWNER\s+RUNS IN\s+RUNS AS\s+ATTENTION\n`, out)
+	// An old controller reports no ownership: each new column is "-".
+	const noOwnership = `\s+-\s+-\s+-\s+-\s+-$`
+	assert.Regexp(t, `trg-sched\s+nightly\s+schedule\s+active\s+backup-wf\s+2030-05-06T06:08:09Z`+noOwnership, rowWith(t, out, "trg-sched"))
+	assert.Regexp(t, `trg-hook\s+on-alert\s+webhook\s+inactive\s+alert-wf\s+-`+noOwnership, rowWith(t, out, "trg-hook"))
+	assert.Regexp(t, `trg-nonext\s+paused-sched\s+schedule\s+active\s+backup-wf\s+-`+noOwnership, rowWith(t, out, "trg-nonext"))
 
 	t.Run("empty", func(t *testing.T) {
 		empty := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{}, "count": 0}))
@@ -281,7 +294,10 @@ func TestWorkflowTriggerShow_PrintsFields(t *testing.T) {
 
 		assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1", ""}}, ts.requests())
 		want := []string{`id:\s+trg-1`, `name:\s+nightly`, `type:\s+schedule`, `status:\s+active`, `workflow:\s+backup-wf`,
-			`cron:\s+0 2 \* \* \*`, `schedule_enabled:\s+true`, `last_run:\s+2030-05-05T07:08:09Z`, `next_run:\s+2030-05-06T07:08:09Z`}
+			`cron:\s+0 2 \* \* \*`, `schedule_enabled:\s+true`, `last_run:\s+2030-05-05T07:08:09Z`, `next_run:\s+2030-05-06T07:08:09Z`,
+			// An old controller reports no ownership: each ownership row is "-".
+			`owner:\s+-`, `version:\s+-`, `runs_in:\s+-`, `runs_as:\s+-`, `authorized_by:\s+-`, `authorized_at:\s+-`,
+			`attention:\s+-`, `stopped:\s+-`, `last_fire:\s+-`}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		require.Len(t, lines, len(want))
 		for i, w := range want {
@@ -319,7 +335,7 @@ func TestWorkflowTriggerCmd_HelpListsVerbs(t *testing.T) {
 	for _, line := range strings.Split(block, "\n") {
 		listed = append(listed, strings.Fields(line)[0])
 	}
-	assert.ElementsMatch(t, triggerVerbNames, listed)
+	assert.ElementsMatch(t, append(append([]string{}, triggerVerbNames...), triggerOwnershipVerbNames...), listed)
 
 	for _, helpArgs := range [][]string{{"workflow", "trigger", "--help"}, {"workflow", "trigger", "list", "--help"}} {
 		t.Run("a real run after "+strings.Join(helpArgs, " "), func(t *testing.T) {

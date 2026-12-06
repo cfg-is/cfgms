@@ -1716,3 +1716,440 @@ describe('TriggerPanel — claim dialog details', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument()
   })
 })
+
+// ── Runs in / runs as (Issue #6490) ──────────────────────────────────────────
+
+describe('TriggerPanel — Runs in and Runs as cells', () => {
+  it('shows this tenant, all client tenants, chosen tenants (ids when 3 or fewer) and owner or grant', async () => {
+    routeFetch(() => [
+      makeTrigger({ id: 'a', scope: { mode: 'own' }, authority: { kind: 'owner' } }),
+      makeTrigger({ id: 'b', scope: { mode: 'clients' }, authority: { kind: 'grant', grant_id: 'g-1', grant_tenant: 'msp' } }),
+      makeTrigger({ id: 'c', scope: { mode: 'tenants', tenants: ['c1', 'c2'] } }),
+      makeTrigger({ id: 'd', scope: { mode: 'tenants', tenants: ['c1', 'c2', 'c3', 'c4'] } }),
+    ])
+    renderTriggerPanel()
+    const rows = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement, HTMLElement, HTMLElement]
+    const cell = (r: HTMLElement, id: string) => within(r).getByTestId(id)
+    expect(cell(rows[0], 'trigger-runs-in')).toHaveTextContent('This tenant')
+    expect(cell(rows[0], 'trigger-runs-as')).toHaveTextContent('owner')
+    expect(cell(rows[1], 'trigger-runs-in')).toHaveTextContent('All client tenants')
+    expect(cell(rows[1], 'trigger-runs-as')).toHaveTextContent('grant g-1')
+    expect(cell(rows[2], 'trigger-runs-in')).toHaveTextContent('2 tenants: c1, c2')
+    expect(cell(rows[2], 'trigger-runs-in')).toHaveAttribute('title', 'c1, c2')
+    expect(cell(rows[3], 'trigger-runs-in')).toHaveTextContent(/^4 tenants$/)
+    expect(cell(rows[3], 'trigger-runs-in')).toHaveAttribute('title', 'c1, c2, c3, c4')
+  })
+
+  it('renders a controller without scope or authority as before, with no runs and no Open runs', async () => {
+    routeFetch(() => [makeTrigger({ last_fire: { at: 'a', outcome: 'started' } })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-runs-in')).toHaveTextContent('—')
+    expect(screen.getByTestId('trigger-runs-as')).toHaveTextContent('—')
+    expect(screen.queryByTestId('trigger-last-fire-runs')).toBeNull()
+    expect(screen.queryByTestId('trigger-open-runs')).toBeNull()
+  })
+})
+
+describe('TriggerPanel — last fire across tenants', () => {
+  const fanned = () =>
+    makeTrigger({
+      scope: { mode: 'clients' },
+      last_fire: {
+        at: '2026-12-06T09:00:00Z',
+        outcome: 'started',
+        fanout_id: 'fo-7',
+        runs: [
+          { tenant: 'client-1', execution_id: 'exec-1' },
+          { tenant: 'client-2', error_reason: 'grant_run_refused' },
+        ],
+        dropped: [{ tenant: 'client-3', reason: 'outside_grant_reach' }],
+      },
+    })
+
+  it('shows each tenant with its execution or the reason sentence, and dropped tenants', async () => {
+    routeFetch(() => [fanned()])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const runs = screen.getAllByTestId('trigger-last-fire-run')
+    expect(runs[0]).toHaveTextContent('client-1: exec-1')
+    expect(runs[1]).toHaveTextContent(`client-2: ${triggerReasonSentence('grant_run_refused')}`)
+    expect(screen.getByTestId('trigger-last-fire-dropped')).toHaveTextContent(
+      `client-3 (${triggerReasonSentence('outside_grant_reach')})`,
+    )
+  })
+
+  it('opens the shared fan-out panel for the fire\'s fanout_id', async () => {
+    const sent = routeFetch(() => [fanned()], (method, url) =>
+      method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'
+        ? json(200, {
+            fanout_id: 'fo-7',
+            workflow_name: 'wf-1',
+            version: '1.0.0',
+            state: 'complete',
+            started_at: '2026-12-06T09:00:00Z',
+            targets: [{ tenant_id: 'client-1', status: 'refused', reason: 'TENANT_NOT_FOUND' }],
+          })
+        : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-open-runs'))
+    expect(await screen.findByTestId('fanout-table')).toBeInTheDocument()
+    expect(sent.some((s) => s.url === '/api/v1/workflows/fanouts/fo-7')).toBe(true)
+    expect(screen.getAllByTestId('fanout-row')).toHaveLength(1)
+  })
+})
+
+// ── Runs in / Runs as on the form and in the claim dialog (Issue #6490) ──────
+
+const OPTS = [
+  { id: 'client-1', label: 'Client One (client-1)', parentId: 'msp-a' },
+  { id: 'client-2', label: 'Client Two (client-2)', parentId: 'msp-a' },
+]
+
+function panelWith(props: { tenantOptions?: typeof OPTS; rootOnly?: boolean; tenantsLoading?: boolean; workflowName?: string }) {
+  return (
+    <MemoryRouter>
+      <AuthProvider>
+        <TriggerPanel onClose={vi.fn()} {...props} />
+      </AuthProvider>
+    </MemoryRouter>
+  )
+}
+
+const grantList = (grants: object[]) => json(200, { data: { grants, count: grants.length } })
+const GRANTS = [
+  { id: 'g-ok', name: 'Nightly reads', tenant_id: 'msp-a', expires_at: null, revoked_at: null },
+  { id: 'g-revoked', name: 'Old', tenant_id: 'msp-a', expires_at: null, revoked_at: '2026-01-01T00:00:00Z' },
+  { id: 'g-expired', name: 'Past', tenant_id: 'msp-a', expires_at: '2020-01-01T00:00:00Z', revoked_at: null },
+]
+
+async function openCreate(props: { tenantOptions?: typeof OPTS; rootOnly?: boolean }, grants: () => Response = () => grantList(GRANTS)) {
+  const sent = routeFetch(() => [], (method, url) => {
+    if (method === 'POST' && url === '/api/v1/triggers') return json(201, makeTrigger())
+    if (method === 'GET' && url === '/api/v1/automation/grants') return grants()
+    return undefined
+  })
+  const view = render(panelWith(props))
+  await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+  fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+  fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+  fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+  fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+  return { sent, view }
+}
+
+const createBody = (sent: Sent[]) => posts(sent, '/api/v1/triggers')[0]?.body as Record<string, unknown> | undefined
+const runsInValues = (prefix: string) =>
+  Array.from((screen.getByTestId(`${prefix}-runs-in-select`) as HTMLSelectElement).options).map((o) => o.textContent)
+
+describe('TriggerPanel — Runs in on create', () => {
+  it('sends no scope and no authority for this tenant and the owner', async () => {
+    const { sent } = await openCreate({ tenantOptions: OPTS })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)).not.toHaveProperty('scope')
+    expect(createBody(sent)).not.toHaveProperty('authority')
+  })
+
+  it('sends clients for All client tenants, with the help line', async () => {
+    const { sent } = await openCreate({ tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-runs-in-select'), { target: { value: 'mode:all' } })
+    expect(screen.getByTestId('trigger-runs-in-help')).toHaveTextContent(
+      'The trigger starts one run in each tenant, each on its own. A tenant you can no longer act in is left out of that run.',
+    )
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)!.scope).toEqual({ mode: 'clients' })
+  })
+
+  it('sends the chosen tenants in the order chosen', async () => {
+    const { sent } = await openCreate({ tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-runs-in-select'), { target: { value: 'mode:chosen' } })
+    const boxes = screen.getAllByTestId('trigger-tenant-option')
+    fireEvent.click(boxes[1]!)
+    fireEvent.click(boxes[0]!)
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)!.scope).toEqual({ mode: 'tenants', tenants: ['client-2', 'client-1'] })
+  })
+
+  it('blocks 0 chosen tenants and 201 chosen tenants with nothing sent', async () => {
+    const many = Array.from({ length: 201 }, (_, i) => ({ id: `c-${i}`, label: `c-${i}`, parentId: 'msp-a' }))
+    const { sent } = await openCreate({ tenantOptions: many })
+    fireEvent.change(screen.getByTestId('trigger-runs-in-select'), { target: { value: 'mode:chosen' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('Choose at least one tenant')
+    for (const box of screen.getAllByTestId('trigger-tenant-option')) fireEvent.click(box)
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('Choose at most 200 tenants')
+    expect(posts(sent, '/api/v1/triggers')).toHaveLength(0)
+  })
+
+  it('offers a root-scoped or root-tenant user only This tenant, with the reason', async () => {
+    await openCreate({ tenantOptions: OPTS, rootOnly: true })
+    expect(runsInValues('trigger')).toEqual(['This tenant'])
+    expect(screen.getByTestId('trigger-runs-in-root')).toHaveTextContent(/runs only in its own tenant/)
+  })
+
+  it('names a chosen tenant that leaves the list before saving removes it', async () => {
+    const { sent, view } = await openCreate({ tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-runs-in-select'), { target: { value: 'mode:chosen' } })
+    for (const box of screen.getAllByTestId('trigger-tenant-option')) fireEvent.click(box)
+    view.rerender(panelWith({ tenantOptions: [OPTS[0]!] }))
+    expect(screen.getAllByTestId('trigger-tenant-option')).toHaveLength(1)
+    expect(screen.getByTestId('trigger-tenants-missing')).toHaveTextContent(
+      '1 tenant of this trigger is not in your tenant list: client-2. Saving removes it from where it runs.',
+    )
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)!.scope).toEqual({ mode: 'tenants', tenants: ['client-1'] })
+  })
+})
+
+describe('TriggerPanel — Runs as on create', () => {
+  it('lists only grants that are neither revoked nor expired, and sends the chosen grant', async () => {
+    const { sent } = await openCreate({})
+    fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'grant' } })
+    expect(screen.getByTestId('trigger-grant-help')).toHaveTextContent(
+      'Runs under a grant can only read and run pre-approved scripts and workflows. The grant must reach every tenant the trigger runs in.',
+    )
+    await waitFor(() => expect(screen.getByTestId('trigger-grant-select')).not.toBeDisabled())
+    const labels = Array.from((screen.getByTestId('trigger-grant-select') as HTMLSelectElement).options).map((o) => o.textContent)
+    expect(labels).toEqual(['Choose a grant', 'Nightly reads (g-ok)'])
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('Choose an automation grant')
+    fireEvent.change(screen.getByTestId('trigger-grant-select'), { target: { value: 'g-ok' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)!.authority).toEqual({ kind: 'grant', grant_id: 'g-ok' })
+    expect(createBody(sent)).not.toHaveProperty('scope')
+  })
+
+  it('falls back to Me (the owner) with a notice when the grants cannot be listed', async () => {
+    const { sent } = await openCreate({}, () => json(403, { error: 'forbidden' }))
+    fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'grant' } })
+    expect(await screen.findByTestId('trigger-grants-unavailable')).toHaveTextContent(/could not be listed/)
+    expect(screen.getByTestId('trigger-runs-as-select')).toHaveValue('owner')
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(createBody(sent)).toBeDefined())
+    expect(createBody(sent)).not.toHaveProperty('authority')
+  })
+})
+
+describe('TriggerPanel — set-up refusals for scope and grant', () => {
+  const codes: [number, string][] = [
+    [400, 'scope_mode_invalid'],
+    [400, 'scope_tenants_empty'],
+    [400, 'scope_tenants_too_many'],
+    [400, 'scope_tenant_duplicate'],
+    [400, 'scope_tenants_unexpected'],
+    [400, 'scope_root_unsupported'],
+    [404, 'scope_tenant_unavailable'],
+    [404, 'grant_unavailable'],
+    [400, 'version_not_approved'],
+  ]
+
+  it.each(codes)('shows the sentence of a %i %s in an alert', async (status, code) => {
+    routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers' ? json(status, { error: 'server words', code }) : undefined,
+    )
+    render(panelWith({}))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(triggerReasonSentence(code))
+  })
+})
+
+describe('TriggerPanel — claim sets its own scope and authority', () => {
+  const grantTrigger = () =>
+    makeTrigger({ owner: 'acct-x', workflow_version: '1.0.0', scope: { mode: 'clients' }, authority: { kind: 'grant', grant_id: 'g-prev' } })
+
+  it('defaults to own and owner (not the previous owner\'s), says so, and sends neither', async () => {
+    const sent = routeFetch(() => [grantTrigger()], (method, url) =>
+      method === 'POST' && url.endsWith('/claim') ? json(200, grantTrigger()) : undefined,
+    )
+    render(panelWith({ tenantOptions: OPTS }))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    expect(screen.getByTestId('claim-summary')).toHaveTextContent('Runs in: This tenant · Runs as: Me (the owner)')
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1))
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')[0]!.body).toEqual({ workflow_version: '1.0.0' })
+  })
+
+  it('sends the chosen scope and grant, and the summary names them', async () => {
+    const sent = routeFetch(() => [grantTrigger()], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/automation/grants') return grantList(GRANTS)
+      if (method === 'POST' && url.endsWith('/claim')) return json(200, grantTrigger())
+      return undefined
+    })
+    render(panelWith({ tenantOptions: OPTS }))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-runs-in-select'), { target: { value: 'mode:all' } })
+    fireEvent.change(screen.getByTestId('claim-runs-as-select'), { target: { value: 'grant' } })
+    await waitFor(() => expect(screen.getByTestId('claim-grant-select')).not.toBeDisabled())
+    fireEvent.change(screen.getByTestId('claim-grant-select'), { target: { value: 'g-ok' } })
+    expect(screen.getByTestId('claim-summary')).toHaveTextContent('Runs in: All client tenants · Runs as: grant g-ok')
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1))
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')[0]!.body).toEqual({
+      workflow_version: '1.0.0',
+      scope: { mode: 'clients' },
+      authority: { kind: 'grant', grant_id: 'g-ok' },
+    })
+  })
+})
+
+// ── The form shows exactly the scope and authority it sends (Issue #6490) ────
+
+const putBody = (sent: Sent[]) =>
+  sent.find((x) => x.method === 'PUT' && x.url === '/api/v1/triggers/trig-1')?.body as Record<string, unknown> | undefined
+
+/* Opens the edit form of `stored` (GET /triggers/trig-1 answers it); PUT answers 200. */
+async function openEdit(
+  stored: Record<string, unknown>,
+  props: Parameters<typeof panelWith>[0],
+  grants: () => Response = () => grantList(GRANTS),
+) {
+  const sent = routeFetch(() => [stored], (method, url) => {
+    if (method === 'GET' && url === '/api/v1/triggers/trig-1') return json(200, stored)
+    if (method === 'PUT' && url === '/api/v1/triggers/trig-1') return json(200, stored)
+    if (method === 'GET' && url === '/api/v1/automation/grants') return grants()
+    return undefined
+  })
+  const view = render(panelWith(props))
+  await screen.findAllByTestId('trigger-row')
+  fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+  await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+  return { sent, view }
+}
+
+const base = { owner: 'me', workflow_version: '1.0.0', type: 'manual', description: undefined }
+const expectedPut = (extra: Record<string, unknown>) => ({
+  name: 'Daily sync',
+  type: 'manual',
+  workflow_name: 'wf-1',
+  workflow_version: '1.0.0',
+  ...extra,
+})
+
+async function save(sent: Sent[]) {
+  fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+  await waitFor(() => expect(putBody(sent)).toBeDefined())
+  return putBody(sent)
+}
+
+describe('TriggerPanel — edit sends exactly what it shows', () => {
+  it('a tenants trigger switched to This tenant sends no scope', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'tenants', tenants: ['client-1'] } }), { tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-runs-in-select'), { target: { value: '' } })
+    expect(await save(sent)).toEqual(expectedPut({}))
+  })
+
+  it('a grant trigger switched to the owner sends no authority', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, authority: { kind: 'grant', grant_id: 'g-ok' } }), { tenantOptions: OPTS })
+    await waitFor(() => expect(screen.getByTestId('trigger-grant-select')).toHaveValue('g-ok'))
+    fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'owner' } })
+    expect(await save(sent)).toEqual(expectedPut({}))
+  })
+
+  it('from the builder (no tenant list) shows a clients scope read-only and keeps it', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'clients' } }), {})
+    expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('All client tenants')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(
+      "Where this trigger runs can be changed from the workflow's Schedule tab in the workflow list.",
+    )
+    expect(screen.queryByTestId('trigger-runs-in-select')).toBeNull()
+    expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'clients' } }))
+  })
+
+  it('from the builder a tenants trigger can be renamed and keeps its tenants', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'tenants', tenants: ['c-9', 'c-8'] } }), {})
+    expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('2 tenants: c-9, c-8')
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'Renamed' } })
+    expect(await save(sent)).toEqual({ ...expectedPut({ scope: { mode: 'tenants', tenants: ['c-9', 'c-8'] } }), name: 'Renamed' })
+  })
+
+  it('shows a mode the console does not know as sent, read-only, and sends it unchanged', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'regions' } }), { tenantOptions: OPTS })
+    expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('regions')
+    expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'regions' } }))
+  })
+
+  it('shows a grant that is no longer usable and blocks the save until it is changed', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, authority: { kind: 'grant', grant_id: 'g-revoked' } }), { tenantOptions: OPTS })
+    const select = (await screen.findByTestId('trigger-grant-select')) as HTMLSelectElement
+    await waitFor(() => expect(select).not.toBeDisabled())
+    expect(select).toHaveValue('g-revoked')
+    expect(select.selectedOptions[0]!.textContent).toBe('g-revoked (not usable: revoked, expired or not visible to you)')
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(
+        "This trigger's automation grant can no longer be used. Choose another grant, or Me (the owner).",
+      ),
+    )
+    expect(putBody(sent)).toBeUndefined()
+    fireEvent.change(select, { target: { value: 'g-ok' } })
+    expect(await save(sent)).toEqual(expectedPut({ authority: { kind: 'grant', grant_id: 'g-ok' } }))
+  })
+
+  it('names stored tenants not in the list, then sends the narrower list', async () => {
+    const { sent } = await openEdit(
+      makeTrigger({ ...base, scope: { mode: 'tenants', tenants: ['client-1', 'gone-1', 'gone-2'] } }),
+      { tenantOptions: OPTS },
+    )
+    const notice = screen.getByTestId('trigger-tenants-missing')
+    expect(notice).toHaveAttribute('role', 'status')
+    expect(notice).toHaveTextContent(
+      '2 tenants of this trigger are not in your tenant list: gone-1, gone-2. Saving removes them from where it runs.',
+    )
+    expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'tenants', tenants: ['client-1'] } }))
+  })
+
+  it('when none of the stored tenants is left, names them and blocks the save', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'tenants', tenants: ['gone-1'] } }), { tenantOptions: OPTS })
+    expect(screen.getByTestId('trigger-tenants-missing')).toHaveTextContent('gone-1')
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('Choose at least one tenant')
+    expect(putBody(sent)).toBeUndefined()
+  })
+
+  it('keeps a stored grant when the grant list cannot be read, and sends it unchanged', async () => {
+    const { sent } = await openEdit(
+      makeTrigger({ ...base, authority: { kind: 'grant', grant_id: 'g-ok' } }),
+      { tenantOptions: OPTS },
+      () => json(500, { error: 'down' }),
+    )
+    expect(await screen.findByTestId('trigger-grants-unchecked')).toHaveTextContent(
+      'Automation grants could not be read. The trigger stays bound to its current grant.',
+    )
+    const select = screen.getByTestId('trigger-grant-select') as HTMLSelectElement
+    expect(select.selectedOptions[0]!.textContent).toBe('g-ok (could not be checked)')
+    expect(screen.getByTestId('trigger-runs-as-select')).toHaveValue('grant')
+    expect(await save(sent)).toEqual(expectedPut({ authority: { kind: 'grant', grant_id: 'g-ok' } }))
+  })
+})
+
+describe('TriggerPanel — create while the tenant list is loading', () => {
+  it('disables the scope control and the save, and sends nothing', async () => {
+    const sent = routeFetch(() => [])
+    render(panelWith({ tenantOptions: [], tenantsLoading: true }))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    expect(screen.getByTestId('trigger-runs-in-select')).toBeDisabled()
+    expect(screen.getByTestId('trigger-create-submit-btn')).toBeDisabled()
+    act(() => screen.getByTestId('trigger-create-submit-btn').click())
+    expect(posts(sent, '/api/v1/triggers')).toHaveLength(0)
+  })
+})
