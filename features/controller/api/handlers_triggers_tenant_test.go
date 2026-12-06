@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -51,7 +52,7 @@ func triggerTenantFixtureWithStore(t *testing.T) (*Server, *mux.Router, *trigger
 	h.SetPermissionCheck(server.requestHoldsPermission)
 
 	router := mux.NewRouter()
-	h.RegisterTriggerRoutes(router.PathPrefix("/triggers").Subrouter())
+	h.RegisterTriggerRoutes(router.PathPrefix("/triggers").Subrouter(), allowAllPermFn)
 	return server, router, mgr, triggerStore
 }
 
@@ -109,8 +110,7 @@ func triggerGateFixtureWithRuns(t *testing.T) (*Server, *mux.Router, *trigger.Tr
 
 	router := mux.NewRouter()
 	sub := router.PathPrefix("/api/v1/triggers").Subrouter()
-	sub.Use(server.requirePermission("trigger", "manage"))
-	h.RegisterTriggerRoutes(sub)
+	h.RegisterTriggerRoutes(sub, server.requirePermission)
 	return server, router, mgr, runs
 }
 
@@ -133,7 +133,25 @@ func triggerGateRequest(method, path, body string, p *Principal) *http.Request {
 // tap mints a presence token bound to req and sets it on the request.
 func tapTriggerRequest(t *testing.T, server *Server, req *http.Request, p *Principal) {
 	t.Helper()
-	req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, p.ID, req, "trigger:manage"))
+	req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, p.ID, req, triggerRoutePermission(t, req.Method, req.URL.Path)))
+}
+
+// triggerRoutePermission is the permission a trigger route is gated by: POST on the
+// collection creates, PUT on a trigger updates, every other route is trigger:manage.
+func triggerRoutePermission(t testing.TB, method, path string) string {
+	t.Helper()
+	trimmed := strings.TrimSuffix(path, "/")
+	idx := strings.Index(trimmed, "/triggers")
+	if idx < 0 {
+		t.Fatalf("triggerRoutePermission: %q is not a trigger route path", path)
+	}
+	switch {
+	case method == http.MethodPost && strings.HasSuffix(trimmed, "/triggers"):
+		return "trigger:create"
+	case method == http.MethodPut && strings.Count(trimmed[idx:], "/") == 2:
+		return "trigger:update"
+	}
+	return "trigger:manage"
 }
 
 func storedTriggerIDs(t *testing.T, mgr *trigger.TriggerManagerImpl) []string {
@@ -144,6 +162,8 @@ func storedTriggerIDs(t *testing.T, mgr *trigger.TriggerManagerImpl) []string {
 	for _, tr := range list {
 		ids = append(ids, tr.ID)
 	}
+	// ListTriggers returns map order; callers compare lists.
+	sort.Strings(ids)
 	return ids
 }
 
@@ -300,8 +320,8 @@ func TestTriggers_WebhookCredentialInSecretStore(t *testing.T) {
 func TestTriggers_CreateRequiresWorkflowExecute(t *testing.T) {
 	server, router, mgr, runs := triggerGateFixtureWithRuns(t)
 
-	manageOnly := triggerGatePrincipal("manage-only", session.AssuranceStrong, "trigger:manage")
-	manageAndExecute := triggerGatePrincipal("manage-exec", session.AssuranceStrong, "trigger:manage", "workflow:execute")
+	manageOnly := triggerGatePrincipal("manage-only", session.AssuranceStrong, "trigger:manage", "trigger:create", "trigger:update")
+	manageAndExecute := triggerGatePrincipal("manage-exec", session.AssuranceStrong, "trigger:manage", "trigger:create", "trigger:update", "workflow:execute")
 
 	serve := func(method, path string, body []byte, p *Principal) *httptest.ResponseRecorder {
 		req := triggerGateRequest(method, path, string(body), p)
@@ -372,16 +392,19 @@ func TestTriggers_CreateRequiresWorkflowExecute(t *testing.T) {
 		assert.Equal(t, []string{"allowed"}, runs.started())
 	})
 
-	t.Run("an API key still needs workflow:execute", func(t *testing.T) {
-		keyOnly := triggerGatePrincipal("key-manage", session.AssuranceMachine, "trigger:manage")
-		rec := serve(http.MethodPost, "/api/v1/triggers", scheduleTriggerBody(t, "key-refused"), keyOnly)
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-
-		keyBoth := triggerGatePrincipal("key-both", session.AssuranceMachine, "trigger:manage", "workflow:execute")
-		req := triggerGateRequest(http.MethodPost, "/api/v1/triggers", string(scheduleTriggerBody(t, "key-ok")), keyBoth)
-		rec = httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusCreated, rec.Code, "a machine principal needs no tap: %s", rec.Body.String())
+	t.Run("an API key is refused on create and update, with or without workflow:execute", func(t *testing.T) {
+		before := storedTriggerIDs(t, mgr)
+		for _, perms := range [][]string{
+			{"trigger:manage", "trigger:create", "trigger:update"},
+			{"trigger:manage", "trigger:create", "trigger:update", "workflow:execute"},
+		} {
+			key := triggerGatePrincipal("key", session.AssuranceMachine, perms...)
+			rec := serve(http.MethodPost, "/api/v1/triggers", scheduleTriggerBody(t, "key-refused"), key)
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			rec = serve(http.MethodPut, "/api/v1/triggers/seeded", scheduleTriggerBody(t, "seeded"), key)
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		}
+		assert.Equal(t, before, storedTriggerIDs(t, mgr), "a refused key stores nothing")
 	})
 
 	t.Run("delete and disable need only trigger:manage", func(t *testing.T) {
@@ -402,7 +425,7 @@ func TestTriggers_WorkflowExecuteFailsClosedWithoutPermissionCheck(t *testing.T)
 	// SetPermissionCheck deliberately not called.
 
 	router := mux.NewRouter()
-	h.RegisterTriggerRoutes(router.PathPrefix("/api/v1/triggers").Subrouter())
+	h.RegisterTriggerRoutes(router.PathPrefix("/api/v1/triggers").Subrouter(), allowAllPermFn)
 
 	for _, c := range []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/triggers"},
@@ -412,7 +435,7 @@ func TestTriggers_WorkflowExecuteFailsClosedWithoutPermissionCheck(t *testing.T)
 		rec := httptest.NewRecorder()
 		// Even a principal that holds workflow:execute is refused: with no check
 		// wired there is no way to know, so the route fails closed.
-		holder := triggerGatePrincipal("holder", session.AssuranceStrong, "trigger:manage", "workflow:execute")
+		holder := triggerGatePrincipal("holder", session.AssuranceStrong, "trigger:manage", "trigger:create", "trigger:update", "workflow:execute")
 		router.ServeHTTP(rec, triggerGateRequest(c.method, c.path, `{}`, holder))
 		assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s must fail closed", c.method, c.path)
 	}
@@ -424,8 +447,8 @@ func TestTriggers_WorkflowExecuteFailsClosedWithoutPermissionCheck(t *testing.T)
 // updater, and both survive a restart.
 func TestTriggers_RecordsOwnerThroughAPI(t *testing.T) {
 	server, router, mgr := triggerGateFixture(t)
-	creator := triggerGatePrincipal("alice", session.AssuranceStrong, "trigger:manage", "workflow:execute")
-	updater := triggerGatePrincipal("bob", session.AssuranceStrong, "trigger:manage", "workflow:execute")
+	creator := triggerGatePrincipal("alice", session.AssuranceStrong, "trigger:manage", "trigger:create", "workflow:execute")
+	updater := triggerGatePrincipal("bob", session.AssuranceStrong, "trigger:manage", "trigger:update", "workflow:execute")
 
 	serve := func(method, path string, body []byte, p *Principal) *httptest.ResponseRecorder {
 		req := triggerGateRequest(method, path, string(body), p)

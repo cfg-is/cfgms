@@ -47,10 +47,11 @@ var exemptCases = []exemptCase{
 	{http.MethodPost, "/api/v1/runs/command", "/api/v1/runs/command", "steward:execute-scripts", "steward", "execute-scripts", false},
 	{http.MethodGet, "/api/v1/scripts", "/api/v1/scripts", "script:admin", "script", "admin", false},
 	{http.MethodGet, "/api/v1/scripts/{id}", "/api/v1/scripts/s1", "script:admin", "script", "admin", false},
-	// trigger:manage (Issue #6488): create, update, enable and manual execute take a tap;
-	// delete, disable and the reads do not.
-	{http.MethodPost, "/api/v1/triggers", "/api/v1/triggers", "trigger:manage", "trigger", "manage", true},
-	{http.MethodPut, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:manage", "trigger", "manage", true},
+	// Triggers (Issue #6488): create and update have their own permissions and take a tap;
+	// under trigger:manage enable and manual execute take a tap, delete, disable and the
+	// reads do not.
+	{http.MethodPost, "/api/v1/triggers", "/api/v1/triggers", "trigger:create", "trigger", "create", true},
+	{http.MethodPut, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:update", "trigger", "update", true},
 	{http.MethodPost, "/api/v1/triggers/{id}/enable", "/api/v1/triggers/t1/enable", "trigger:manage", "trigger", "manage", true},
 	{http.MethodPost, "/api/v1/triggers/{id}/execute", "/api/v1/triggers/t1/execute", "trigger:manage", "trigger", "manage", true},
 	{http.MethodDelete, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:manage", "trigger", "manage", false},

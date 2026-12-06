@@ -3141,19 +3141,26 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 
 ### Workflow Triggers
 
-Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`server.go:717`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
+Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`SetWorkflowHandler` in `features/controller/api/server.go`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
-**Permission and assurance (applies to every endpoint below):** every trigger route
-needs `trigger:manage`, and from a human session a Strong session. Four routes also
-take a presence tap from a human session, a fresh `X-Presence-Token` for each request:
-`POST /api/v1/triggers`, `PUT /api/v1/triggers/{id}`,
-`POST /api/v1/triggers/{id}/enable` and `POST /api/v1/triggers/{id}/execute`. The other
-six take no tap: `GET /api/v1/triggers/health`, `GET /api/v1/triggers`,
-`GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`,
-`POST /api/v1/triggers/{id}/disable` and `GET /api/v1/triggers/{id}/executions`. A
-scoped API key that holds `trigger:manage` needs no tap and no Strong session on any
-trigger route. Create, update and manual execute also need `workflow:execute`, checked
-after the tap; a caller without it gets `403`.
+**Permission and assurance (applies to every endpoint below):** creating and changing a
+trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create` and
+`PUT /api/v1/triggers/{id}` needs `trigger:update`. The other eight routes need
+`trigger:manage`. No permission implies another: `trigger:manage` alone cannot create or
+change a trigger, and editing a workflow (`workflow:write`), creating or changing a trigger
+and running a workflow (`workflow:execute`) are granted independently. From a human session
+every trigger route needs a Strong session. Four routes also take a presence tap, a fresh
+`X-Presence-Token` for each request: `POST /api/v1/triggers`,
+`PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/enable` and
+`POST /api/v1/triggers/{id}/execute`. The other six take no tap:
+`GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
+`DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
+`GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
+no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
+`403` on create and update even when it holds `trigger:create`, `trigger:update` and
+`workflow:execute`: only a person with a tap creates or changes a trigger. Create, update
+and manual execute also need `workflow:execute`, checked after the tap; a caller without it
+gets `403`.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
@@ -3199,12 +3206,12 @@ Health status of the trigger subsystem.
 Create a new trigger.
 
 **Authentication:** Required  
-**Required permission:** `trigger:manage` and `workflow:execute`  
-**Assurance:** Strong session and a presence tap from a human session: a fresh
-`X-Presence-Token` for each request. A scoped API key needs no tap.
+**Required permission:** `trigger:create` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403`.
 
-**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="trigger:create"` in the challenge.
 
 **Request Body:**
 
@@ -3283,12 +3290,12 @@ Get a trigger by ID.
 Update a trigger. The `{id}` path value overrides any `id` field in the body.
 
 **Authentication:** Required  
-**Required permission:** `trigger:manage` and `workflow:execute`  
-**Assurance:** Strong session and a presence tap from a human session: a fresh
-`X-Presence-Token` for each request. A scoped API key needs no tap.
+**Required permission:** `trigger:update` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403`.
 
-**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="trigger:update"` in the challenge.
 
 **Parameters:**
 

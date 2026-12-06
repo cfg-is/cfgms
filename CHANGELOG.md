@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Creating and changing a workflow trigger have their own permissions. `POST /api/v1/triggers`
+  needs `trigger:create` and `PUT /api/v1/triggers/{id}` needs `trigger:update`; the other eight
+  trigger routes keep `trigger:manage`. Holders of `trigger:manage` need `trigger:create` and
+  `trigger:update` granted to create or change a trigger; no permission implies another. Both new
+  permissions need a presence tap and API keys can no longer create or change triggers: an API key
+  is refused with `403` on those two routes even when it holds the permission. Create and update
+  still also need `workflow:execute` (Issue #6490).
+
 ## [0.10.6] - Unreleased
 
 ### Removed

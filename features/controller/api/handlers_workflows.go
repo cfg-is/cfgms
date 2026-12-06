@@ -154,15 +154,21 @@ func (h *WorkflowHandler) NewRegistrationApprovalHook(logger logging.Logger) Reg
 }
 
 // RegisterTriggerRoutes registers trigger management routes on the provided subrouter.
+// gate builds the permission check for a route: "create" and "update" for POST and PUT
+// /{id}'s own permissions, "manage" for the other eight.
 // Every trigger route runs behind triggerTenantMiddleware, so the trigger manager
 // scopes to the same tenant the workflow routes resolve (Issue #4640).
-func (h *WorkflowHandler) RegisterTriggerRoutes(router *mux.Router) {
+func (h *WorkflowHandler) RegisterTriggerRoutes(router *mux.Router, gate func(resourceType, action string) func(http.Handler) http.Handler) {
 	if h.triggerAPI == nil {
 		return
 	}
-	router.Use(h.triggerTenantMiddleware)
-	router.Use(h.triggerWorkflowExecuteMiddleware)
-	h.triggerAPI.RegisterRoutes(router)
+	// Each route runs the permission gate for its own action first, then the tenant
+	// resolution, then the workflow:execute check: the order every trigger route has
+	// had since the gate was a subrouter middleware, so a caller without a fresh tap
+	// still meets the step-up challenge before the workflow:execute refusal.
+	h.triggerAPI.RegisterGatedRoutes(router, func(action string, next http.Handler) http.Handler {
+		return gate("trigger", action)(h.triggerTenantMiddleware(h.triggerWorkflowExecuteMiddleware(next)))
+	})
 }
 
 // triggerNeedsWorkflowExecute reports whether a trigger route starts or arms a

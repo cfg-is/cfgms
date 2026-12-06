@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	reportapi "github.com/cfgis/cfgms/features/reports/api"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
 )
@@ -212,6 +213,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// so create/delete are code-execution-equivalent and gated like module:approve.
 	{"POST", "/api/v1/hyperv/profiles", "hyperv-profile:create"},
 	{"DELETE", "/api/v1/hyperv/profiles/test-profile", "hyperv-profile:delete"},
+	// Workflow trigger create and update (ADR-036 Amendment 3): a tap, and no API key.
+	{"POST", "/api/v1/triggers", "trigger:create"},
+	{"PUT", "/api/v1/triggers/test-trigger", "trigger:update"},
 	// Script approval (Issue #5839, Epic #5421): approve is presence-gated, withdrawal is not.
 	{"POST", "/api/v1/automation/approvals/scripts", "content-approval:approve"},
 	{"DELETE", "/api/v1/automation/approvals/scripts/test-script/1.0.0/test-hash", "content-approval:revoke"},
@@ -277,7 +281,7 @@ func allStrongAssurancePermissions() []string {
 func TestF2_AssuranceGate_ParityWithPermissionRegistry(t *testing.T) {
 	server := setupTestServer(t)
 	// The workflow routes only exist once a workflow handler is wired (Issue #4610).
-	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
+	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, trigger.NewControllerTriggerManager(nil, nil), logging.NewNoopLogger()))
 	// The report routes only exist once a reports handler is wired (Issue #5686).
 	server.SetReportsHandler(reportapi.New(nil, nil, nil, nil, logging.NewNoopLogger()))
 
