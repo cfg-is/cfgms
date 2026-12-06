@@ -773,7 +773,7 @@ The controller reads the script once, from the library of the tenant the run act
 | 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
 | 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` or `script_version` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, a drive-letter prefix, or a length that does not fit one 255-byte file name together with the version); no run is created |
 | 500 | `INTERNAL_ERROR` | The library could not be read, for a reason other than the script not existing (for example a stored version that cannot be parsed or fails its integrity check). The message is the generic `Failed to read script`; the cause is logged on the controller only. No run is created |
-| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library could not be read: its store failed the read before it returned a stored version (a stored version that was read and cannot be used is the `500` above). The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 

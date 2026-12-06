@@ -658,10 +658,21 @@ func (s *Server) writeRunScriptReadFailed(w http.ResponseWriter, req *postRunScr
 	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read script", "INTERNAL_ERROR")
 }
 
+// writeRunScriptLibraryUnavailable answers a library whose store failed the read:
+// the same 503 as a controller with no library. The cause is logged once.
+func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *postRunScriptRequest, cause string) {
+	s.logger.Error("Run script refused: the script library store failed the read",
+		"script_id", logging.SanitizeLogValue(req.ScriptID),
+		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
+		"error", logging.SanitizeLogValue(cause))
+	s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
+}
+
 // readRunScript reads the version the run delivers from the tenant's library once.
-// It writes the refusal and returns ok=false when the tenant is empty, the library
-// is unavailable, the script or version does not exist (404) or the library could
-// not be read (500, a generic message).
+// It writes the refusal and returns ok=false when the tenant is empty (400), no
+// library is wired or its store failed the read (503), the script or version does
+// not exist (404, only for ErrScriptNotFound) or the stored record is damaged or
+// incomplete (500). Every message is generic.
 func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
 	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
 		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
@@ -678,11 +689,14 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 	}
 	vs, err := resolver.GetForTenant(tenantID, req.ScriptID, req.ScriptVersion)
 	switch {
-	case errors.Is(err, cfgconfig.ErrConfigNotFound):
+	case errors.Is(err, scriptmodule.ErrScriptNotFound):
 		s.writeRunScriptNotFound(w, req, "no such script or version")
 		return nil, false
-	case err != nil:
+	case errors.Is(err, scriptmodule.ErrStoredScriptDamaged):
 		s.writeRunScriptReadFailed(w, req, err.Error())
+		return nil, false
+	case err != nil:
+		s.writeRunScriptLibraryUnavailable(w, req, err.Error())
 		return nil, false
 	case vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil:
 		s.writeRunScriptReadFailed(w, req, "the library returned an incomplete script")
