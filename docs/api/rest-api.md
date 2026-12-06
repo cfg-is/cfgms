@@ -2813,7 +2813,7 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Name resolution:** a workflow name resolves along a chain of holders. Up to the caller's own tenant, from the target tenant (or the caller's own tenant when no other target is named), a tenant holds a name when it stores any version of it and resolves to its latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). Above the caller's own tenant, up to but not including the root tenant, an ancestor holds a name only when it [shares](#put-apiv1workflowsidshare) it, and then holds exactly the pinned version: never its latest, never another version, nothing it did not share. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only; for them no ancestor holds anything.
 
-- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the holder whose workflow is meant. An origin that is not on the chain, or does not hold the name (an ancestor that stores the name but does not share it included), gets the answer an unknown workflow gets on that route, so the answer says nothing about what an ancestor stores.
+- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the holder whose workflow is meant. An origin that is not on the chain, or does not hold the name (an ancestor that stores the name but does not share it included), gets the answer an unknown workflow gets on that route, so the answer says nothing about what an ancestor stores. On the execution routes that is the visibility answer below: the list is empty, or `403` in the caller's own tenant when runs of that name exist (`404` in a targeted request), and get and cancel answer `403` for a run that exists and `404` for one that does not.
 - In the caller's own tenant without `origin`, the holders are the tenant itself (when it holds the name) and every ancestor that shares the name. A single holder is used: the tenant's own workflow resolves as before when no ancestor shares the name, and the shared pinned version when only ancestors share it. More than one holder, the tenant and a sharing ancestor included, answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, the tenant first and then the ancestors nearest first; neither is preferred, and the caller names which one it means with `origin`. The body names ancestor tenants of the caller. When the tenant tree cannot be read, so that it is not known what the caller's ancestors share, get and execute answer `503` and nothing starts.
 - In a targeted request (another tenant named with `?tenant=`) without `origin`, a share above the caller never changes what the chain from the target up to the caller resolves to: when any tenant of that part holds the name, a single holder is used only when it is the caller's own tenant. Only when no tenant of that part holds the name is a single sharing ancestor used. A name held by more than one tenant of the chain, or only by the target or a tenant between the target and the caller, answers `409` with `{"error":"...","code":"WORKFLOW_NAME_AMBIGUOUS","holders":["<nearest>","..."]}`, nearest first. Nothing starts.
 - Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain. A holder that holds the name only through a share shows only the runs started through that share (run record `shared: true`), never a run its own operators started in the tenant. Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
@@ -3084,6 +3084,8 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
+**Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran. `500` for any other start failure.
+
 #### POST /api/v1/workflows/{id}/fanout
 
 Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, with the caller's own permissions, and has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
@@ -3211,6 +3213,8 @@ List all execution records for a workflow in the caller's tenant, or in the tena
 
 Each execution carries `tenant_id` and, when one was recorded, `run_record` (see [execute](#post-apiv1workflowsidexecute)).
 
+The list holds the runs of the name the request may see. When the name does not resolve for the request: in a targeted request (`?tenant=` another tenant) the answer is `404`; in the caller's own tenant it is an empty list, or `403` `{"error":"access denied"}` when runs of that name exist and none is visible.
+
 **Response:**
 
 ```json
@@ -3235,14 +3239,14 @@ Each execution carries `tenant_id` and, when one was recorded, `run_record` (see
 Get the status and details of a specific workflow execution.
 
 **Authentication:** Required  
-The workflow name must resolve for the request tenant (its own workflow or one inherited along the chain to the caller's tenant) — otherwise `403 Forbidden`.
+The execution is looked up in the request tenant first: an unknown ID, an ID of another workflow name and another tenant's run are `404`. A run that exists there but whose definition owner is not a holder of the name for the request (its own workflow or one inherited along the chain to the caller's tenant, as `origin` narrows it) is `403 Forbidden` `{"error":"access denied"}`, also in a targeted request.
 
 **Parameters:**
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
 - `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
-- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
+- `origin` (query, optional): holder tenant on the chain; a run whose definition owner is not a holder the request names is `403`
 
 **Response:** `200 OK`
 
@@ -3258,24 +3262,26 @@ The workflow name must resolve for the request tenant (its own workflow or one i
 }
 ```
 
+Error details of an execution carry no Go stack frames and no variable snapshots, in this read, the list above and a [fan-out](#get-apiv1workflowsfanoutsfanout_id) follow.
+
 **Error responses:**
 
-- `404 Not Found` — execution ID does not exist or does not belong to the named workflow
-- `403 Forbidden` — workflow is not visible in the calling tenant's namespace
+- `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
+- `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 
 #### POST /api/v1/workflows/{id}/executions/{exec_id}/cancel
 
 Cancel a running or pending workflow execution.
 
 **Authentication:** Required  
-Cross-tenant cancellations return `403 Forbidden`. Already-terminal executions return `409 Conflict`.
+A run another tenant started is `404`, as it is not in the request tenant; a run in the request tenant whose definition owner is not a holder of the name for the request is `403 Forbidden`. Already-terminal executions return `409 Conflict`.
 
 **Parameters:**
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
 - `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
-- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
+- `origin` (query, optional): holder tenant on the chain; a run whose definition owner is not a holder the request names is `403`
 
 **Response:** `200 OK`
 
@@ -3287,8 +3293,8 @@ Cross-tenant cancellations return `403 Forbidden`. Already-terminal executions r
 
 **Error responses:**
 
-- `404 Not Found` — execution ID does not exist or does not belong to the named workflow
-- `403 Forbidden` — workflow is not visible in the calling tenant's namespace
+- `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
+- `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
 
 ### Validate a Workflow
@@ -3535,14 +3541,7 @@ Delete a trigger.
 
 - `id` (path): Trigger ID
 
-**Response:** `204 No Content`
-
-```json
-{
-  "message": "Trigger deleted successfully",
-  "trigger_id": "trigger-xyz789"
-}
-```
+**Response:** `204 No Content`, with no body.
 
 #### POST /api/v1/triggers/{id}/enable
 
