@@ -85,3 +85,20 @@ func AggregateRoot(manifest []*commonpb.ManifestEntry) (string, error) {
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
+
+// FragmentsAggregateRoot returns the aggregate root of a fragment set: the
+// AggregateRoot of the manifest (fragment_id, FragmentHash(canonical_bytes)).
+//
+// Leaf hashes are derived from canonical_bytes, never copied from the
+// fragment_hash field. That field is asserted by the sender, so a root built
+// from it would bind to the claim instead of the content.
+func FragmentsAggregateRoot(fragments []*commonpb.Fragment) (string, error) {
+	manifest := make([]*commonpb.ManifestEntry, 0, len(fragments))
+	for _, f := range fragments {
+		manifest = append(manifest, &commonpb.ManifestEntry{
+			FragmentId:   f.GetFragmentId(),
+			FragmentHash: FragmentHash(f.GetCanonicalBytes()),
+		})
+	}
+	return AggregateRoot(manifest)
+}

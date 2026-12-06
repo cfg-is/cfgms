@@ -43,6 +43,7 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/testutil"
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 	"github.com/cfgis/cfgms/pkg/transport/tenantqueue"
 )
 
@@ -67,6 +68,11 @@ func requiredModuleBytes(t *testing.T) []byte {
 		moduleBinPath = filepath.Join(dir, "yaml_module")
 		if goruntime.GOOS == "windows" {
 			moduleBinPath += ".exe"
+		}
+		// Built in a subprocess; Track makes the test cache key on its sources.
+		if err := buildinputs.Track("./testdata/yaml_module"); err != nil {
+			moduleBuildErr = err
+			return
 		}
 		if out, err := exec.Command("go", "build", "-o", moduleBinPath, "./testdata/yaml_module").CombinedOutput(); err != nil {
 			moduleBuildErr = fmt.Errorf("build yaml_module: %s: %w", out, err)

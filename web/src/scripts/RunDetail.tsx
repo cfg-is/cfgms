@@ -13,6 +13,7 @@
  * a React key.
  */
 import { useEffect, useRef, useState } from 'react'
+import ConfirmCancelDialog from './ConfirmCancelDialog.tsx'
 import { cancelRun, RUN_TERMINAL, useRunJobs, useRunStatus } from './useScripts.ts'
 
 function runStatusTone(status: string): string {
@@ -225,41 +226,24 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
       )}
 
       {confirming && (
-        <div
-          className="cfg-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="run-cancel-confirm-title"
+        <ConfirmCancelDialog
+          titleId="run-cancel-confirm-title"
+          title="Cancel this run?"
+          dismissLabel="Keep running"
+          confirmLabel="Confirm cancel"
+          dismissTestId="run-cancel-dismiss-btn"
+          confirmTestId="run-cancel-confirm-btn"
+          onDismiss={() => setConfirming(false)}
+          onConfirm={handleConfirmCancel}
         >
-          <div className="cfg-modal">
-            <h3 id="run-cancel-confirm-title">Cancel this run?</h3>
-            <p>
-              Run <code>{runId}</code>
-            </p>
-            <p>
-              Jobs that are pending or running are marked cancelled and queued work is
-              withdrawn. A script that has already started on a device may still finish.
-            </p>
-            <div className="cfg-modal-actions">
-              <button
-                type="button"
-                className="cfg-btn-secondary"
-                onClick={() => setConfirming(false)}
-                data-testid="run-cancel-dismiss-btn"
-              >
-                Keep running
-              </button>
-              <button
-                type="button"
-                className="cfg-btn-danger"
-                onClick={handleConfirmCancel}
-                data-testid="run-cancel-confirm-btn"
-              >
-                Confirm cancel
-              </button>
-            </div>
-          </div>
-        </div>
+          <p>
+            Run <code>{runId}</code>
+          </p>
+          <p>
+            Jobs that are pending or running are marked cancelled and queued work is
+            withdrawn. A script that has already started on a device may still finish.
+          </p>
+        </ConfirmCancelDialog>
       )}
     </div>
   )

@@ -72,6 +72,7 @@ func buildMockTrampoline(t *testing.T) string {
 			mockTrampolineErr = writeErr
 			return
 		}
+		//buildinputs:not-needed -- the source is windowsMockTrampolineSource, a constant compiled into this test binary
 		cmd := exec.Command("go", "build", "-o", mockTrampolinePath, srcPath)
 		if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
 			mockTrampolineErr = fmt.Errorf("build mock trampoline: %v: %s", buildErr, out)

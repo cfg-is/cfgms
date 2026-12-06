@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -26,13 +27,16 @@ var (
 
 	jobSelector  string
 	jobBatchSize int
+	jobYes       bool
 )
 
 // jobCmd is the parent command for job subcommands.
 var jobCmd = &cobra.Command{
 	Use:   "job",
-	Short: "Submit and monitor rolling-batch jobs",
-	Long:  `Commands for submitting and monitoring fleet-wide rolling batch update jobs.`,
+	Short: "Submit, monitor, pause, resume and cancel rolling-batch jobs",
+	Long: `Commands for submitting and monitoring fleet-wide rolling batch update jobs
+('submit', 'status') and for controlling a job that is in flight: 'pause' holds the
+next wave, 'resume' releases it, and 'cancel' stops the job for good.`,
 }
 
 // jobSubmitCmd submits a new rolling-batch job to the controller.
@@ -62,6 +66,44 @@ Examples:
 	RunE: runJobStatus,
 }
 
+// jobPauseCmd pauses a running batch job.
+var jobPauseCmd = &cobra.Command{
+	Use:   "pause <job-id>",
+	Short: "Pause a running batch job",
+	Long: `Hold a running batch job before its next wave. Waves already dispatched finish.
+
+Examples:
+  cfg job pause <job-id> --url https://controller.example.com`,
+	Args: cobra.ExactArgs(1),
+	RunE: jobControlRunE("pause"),
+}
+
+// jobResumeCmd resumes a paused batch job.
+var jobResumeCmd = &cobra.Command{
+	Use:   "resume <job-id>",
+	Short: "Resume a paused batch job",
+	Long: `Release a paused batch job so it dispatches its next wave.
+
+Examples:
+  cfg job resume <job-id> --url https://controller.example.com`,
+	Args: cobra.ExactArgs(1),
+	RunE: jobControlRunE("resume"),
+}
+
+// jobCancelCmd cancels a batch job.
+var jobCancelCmd = &cobra.Command{
+	Use:   "cancel <job-id>",
+	Short: "Cancel a batch job",
+	Long: `Stop a batch job. A cancelled job cannot be resumed, so the command asks for
+confirmation first; --yes skips the question.
+
+Examples:
+  cfg job cancel <job-id> --url https://controller.example.com
+  cfg job cancel <job-id> --yes --url https://controller.example.com`,
+	Args: cobra.ExactArgs(1),
+	RunE: jobControlRunE("cancel"),
+}
+
 func init() {
 	jobSubmitCmd.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 	jobSubmitCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
@@ -74,7 +116,14 @@ func init() {
 	jobStatusCmd.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	jobStatusCmd.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
 
-	jobCmd.AddCommand(jobSubmitCmd, jobStatusCmd)
+	for _, c := range []*cobra.Command{jobPauseCmd, jobResumeCmd, jobCancelCmd} {
+		c.Flags().StringVar(&jobURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
+		c.Flags().BoolVar(&jobTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
+		c.Flags().StringVar(&jobServerName, "server-name", "", "Override TLS server name for certificate verification")
+		c.Flags().BoolVarP(&jobYes, "yes", "y", false, "Skip the confirmation prompt (only cancel asks)")
+	}
+
+	jobCmd.AddCommand(jobSubmitCmd, jobStatusCmd, jobPauseCmd, jobResumeCmd, jobCancelCmd)
 }
 
 // getJobClient creates an API client using an active session or an admin mTLS bundle.
@@ -119,6 +168,16 @@ type jobStatusBody struct {
 	Steps     []jobStatusStep `json:"Steps"`
 	CreatedAt time.Time       `json:"CreatedAt"`
 	UpdatedAt time.Time       `json:"UpdatedAt"`
+
+	PauseReason    string                 `json:"PauseReason"`
+	ControlActions []jobStatusControlItem `json:"ControlActions"`
+}
+
+// jobStatusControlItem is one pause, resume or cancel recorded on a job.
+type jobStatusControlItem struct {
+	Action string    `json:"Action"`
+	Actor  string    `json:"Actor"`
+	At     time.Time `json:"At"`
 }
 
 func runJobSubmit(_ *cobra.Command, _ []string) error {
@@ -203,16 +262,32 @@ func runJobStatus(_ *cobra.Command, args []string) error {
 	fmt.Printf("Status:  %s\n", job.Status)
 	fmt.Printf("Tenant:  %s\n", job.TenantID)
 	fmt.Printf("Selector: %s\n", job.Selector)
+	if job.Status == "paused" {
+		fmt.Printf("Pause reason: %s\n", pauseReasonText(job.PauseReason))
+	}
 	fmt.Println()
 
-	if len(job.Steps) == 0 {
+	printJobSteps(job.Steps)
+	printJobControlActions(job.ControlActions)
+	return nil
+}
+
+func pauseReasonText(reason string) string {
+	if reason == "" {
+		return "-"
+	}
+	return escapeControl(reason)
+}
+
+func printJobSteps(steps []jobStatusStep) {
+	if len(steps) == 0 {
 		fmt.Println("No steps yet.")
-		return nil
+		return
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tSTEWARDS\tFAILED IDS\tROLLBACK JOB")
-	for _, step := range job.Steps {
+	for _, step := range steps {
 		failedStr := strings.Join(step.FailedIDs, ",")
 		if failedStr == "" {
 			failedStr = "-"
@@ -230,5 +305,74 @@ func runJobStatus(_ *cobra.Command, args []string) error {
 		)
 	}
 	_ = tw.Flush()
+}
+
+func printJobControlActions(actions []jobStatusControlItem) {
+	if len(actions) == 0 {
+		return
+	}
+	fmt.Println()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ACTION\tACTOR\tTIME")
+	for _, a := range actions {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", escapeControl(a.Action), escapeControl(a.Actor), a.At.UTC().Format(time.RFC3339))
+	}
+	_ = tw.Flush()
+}
+
+// jobControlRunE returns the run function of the verb that POSTs /api/v1/jobs/{id}/<action>.
+func jobControlRunE(action string) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		return runJobControl(cmd, action, args[0])
+	}
+}
+
+func runJobControl(cmd *cobra.Command, action, jobID string) error {
+	if action == "cancel" && !jobYes {
+		if !confirmJobCancel(cmd, jobID) {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Nothing was cancelled.")
+			return fmt.Errorf("aborted")
+		}
+	}
+
+	client, err := commandGroupClient(jobURL, jobTLSInsecure, jobServerName)
+	if err != nil {
+		return err
+	}
+
+	// url.PathEscape prevents path-injection via the job ID.
+	path := "/api/v1/jobs/" + url.PathEscape(jobID) + "/" + action
+	raw, err := envelopeCall(client, http.MethodPost, path, nil, func(resp *http.Response) error {
+		return jobControlError(action, resp)
+	})
+	if err != nil {
+		return err
+	}
+	var job jobStatusBody
+	if err := json.Unmarshal(raw, &job); err != nil {
+		return fmt.Errorf("job %s: failed to parse response", action)
+	}
+
+	fmt.Printf("Job ID:  %s\n", escapeControl(job.ID))
+	fmt.Printf("Status:  %s\n", escapeControl(job.Status))
+	if job.Status == "paused" {
+		fmt.Printf("Pause reason: %s\n", pauseReasonText(job.PauseReason))
+	}
 	return nil
+}
+
+// confirmJobCancel asks on stderr whether to cancel and reads one line from
+// cmd.InOrStdin(); anything but y or yes, a bare Enter included, declines.
+func confirmJobCancel(cmd *cobra.Command, jobID string) bool {
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Cancel job %s? A cancelled job cannot be resumed. [y/N]: ", escapeControl(jobID))
+	line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes"
+}
+
+// jobControlError renders a non-2xx job control answer: the server's message when the
+// body is the error envelope, the HTTP status text otherwise.
+func jobControlError(action string, resp *http.Response) error {
+	status := fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	return fmt.Errorf("job %s failed (%s)%s", action, status, serverMessageSuffix(resp))
 }

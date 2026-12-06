@@ -178,6 +178,7 @@ func buildStewardForStatus(dir, ldflags string) (string, error) {
 		args = append(args, "-ldflags", ldflags)
 	}
 	args = append(args, ".")
+	//buildinputs:not-needed -- it builds this test's own package (.), which the test binary already compiles, so the test cache keys on every input
 	out, err := exec.Command("go", args...).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("go build: %w: %s", err, out)

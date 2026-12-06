@@ -16,6 +16,9 @@ import type { InputSpec, InputType } from './useWorkflows.ts'
 interface SchedulePanelProps {
   inputs: InputSpec[]
   onInputsChange: (inputs: InputSpec[]) => void
+  /** Whether the version asks for automation grants to be able to run it. */
+  automationOptIn: boolean
+  onAutomationOptInChange: (optIn: boolean) => void
   /** Saved workflow name; null for an unsaved new workflow (triggers need one). */
   workflowName: string | null
   onClose: () => void
@@ -157,7 +160,14 @@ function InputRow({
   )
 }
 
-export default function SchedulePanel({ inputs, onInputsChange, workflowName, onClose }: SchedulePanelProps) {
+export default function SchedulePanel({
+  inputs,
+  onInputsChange,
+  automationOptIn,
+  onAutomationOptInChange,
+  workflowName,
+  onClose,
+}: SchedulePanelProps) {
   const nextId = useRef(inputs.length)
   const [rows, setRows] = useState<Row[]>(() =>
     inputs.map((spec, i) => ({ id: i, spec, optionsText: (spec.options ?? []).join(', ') })),
@@ -198,6 +208,22 @@ export default function SchedulePanel({ inputs, onInputsChange, workflowName, on
             />
           ))
         )}
+      </section>
+      <section>
+        <h3>Automation</h3>
+        <label>
+          <input
+            type="checkbox"
+            checked={automationOptIn}
+            onChange={(e) => onAutomationOptInChange(e.target.checked)}
+            data-testid="automation-optin"
+          />{' '}
+          Request automation use
+        </label>
+        <p className="mut" data-testid="automation-optin-help">
+          Automation grants may run a version of this workflow only after it is published or approved. Changing this
+          setting changes the version&apos;s content, so it must be published again.
+        </p>
       </section>
       <section>
         {workflowName === null ? (

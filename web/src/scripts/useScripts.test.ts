@@ -321,6 +321,50 @@ describe('parseBatchJob', () => {
     expect(parseBatchJob({ Selector: 'all' })).toBeNull()
   })
 
+  it('reads PauseReason and ControlActions in the Go field names', () => {
+    const j = parseBatchJob(
+      makeBatchJob({
+        Status: 'paused',
+        PauseReason: 'operator',
+        ControlActions: [
+          { Action: 'pause', Actor: 'admin', At: '2026-01-01T00:02:00Z' },
+          { Action: 'resume', Actor: 'ops-2', At: '2026-01-01T00:03:00Z' },
+        ],
+      }),
+    )
+    expect(j!.pause_reason).toBe('operator')
+    expect(j!.control_actions).toEqual([
+      { action: 'pause', actor: 'admin', at: '2026-01-01T00:02:00Z' },
+      { action: 'resume', actor: 'ops-2', at: '2026-01-01T00:03:00Z' },
+    ])
+  })
+
+  it('gives an empty reason and list for null or missing ControlActions', () => {
+    const withNull = parseBatchJob(makeBatchJob({ PauseReason: '', ControlActions: null }))
+    expect(withNull!.pause_reason).toBe('')
+    expect(withNull!.control_actions).toEqual([])
+    const missing = parseBatchJob(makeBatchJob())
+    expect(missing!.pause_reason).toBe('')
+    expect(missing!.control_actions).toEqual([])
+  })
+
+  it('drops a control action entry without an Action string', () => {
+    const j = parseBatchJob(
+      makeBatchJob({
+        ControlActions: [
+          null,
+          'cancel',
+          { Actor: 'admin', At: '2026-01-01T00:02:00Z' },
+          { Action: 7, Actor: 'admin' },
+          { Action: 'cancel', Actor: 'admin', At: '2026-01-01T00:04:00Z' },
+        ],
+      }),
+    )
+    expect(j!.control_actions).toEqual([
+      { action: 'cancel', actor: 'admin', at: '2026-01-01T00:04:00Z' },
+    ])
+  })
+
   it('coerces non-array targets to empty array', () => {
     const j = parseBatchJob({ ID: 'j-1', Targets: 'not-an-array' })
     expect(j!.targets).toEqual([])

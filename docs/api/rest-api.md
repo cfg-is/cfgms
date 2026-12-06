@@ -638,7 +638,12 @@ Get details of a specific script execution.
 Retry a failed script execution.
 
 **Authentication:** Required  
-**Required permission:** `steward:execute-scripts`
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge.
 
 **Parameters:**
 
@@ -739,7 +744,14 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 Runs a library script on the stewards the `target` selector matches.
 
-**Required permission:** `steward:execute-scripts` (strong assurance)
+**Required permission:** `steward:execute-scripts`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="steward:execute-scripts"` in the challenge. `POST /api/v1/runs/command` and
+`DELETE /api/v1/runs/{run_id}` share the permission and need a Strong session, but take
+no tap.
 
 Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
 
@@ -764,6 +776,145 @@ A run of a library script carries the version it was pinned to. The run record r
 - `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named. It is absent when the caller named none and the latest version at that time was pinned, and on a run started under an automation grant.
 
 Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
+
+### Batch Jobs
+
+A batch job sends a `sync_config` command to a set of stewards, wave by wave: the selector is resolved once, when the job is submitted, to the steward IDs the job targets, and those targets are split into waves of `batch_size` stewards. The next wave starts when every steward of the current wave has completed and the job is still running. All six job routes require `jobs:write`, and none has an assurance or user-presence requirement, so a cancel is as reachable as a submit. Every response is wrapped as described under [Response Format](#response-format).
+
+The job record is serialised with the Go field names as keys:
+
+```json
+{
+  "data": {
+    "ID": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11",
+    "TenantID": "acme-corp",
+    "Selector": "tag:web",
+    "Config": { "BatchSize": 2, "PreviousConfigRef": "cfg-v1" },
+    "Targets": ["steward-a", "steward-b", "steward-c"],
+    "Status": "paused",
+    "PauseReason": "operator",
+    "ControlActions": [
+      { "Action": "pause", "Actor": "operator-1", "At": "2025-01-12T10:31:00Z" }
+    ],
+    "Steps": [
+      {
+        "Index": 0,
+        "StewardIDs": ["steward-a", "steward-b"],
+        "Status": "completed",
+        "StartedAt": "2025-01-12T10:30:01Z",
+        "CompletedAt": "2025-01-12T10:30:40Z",
+        "FailedIDs": [],
+        "RollbackJobID": ""
+      }
+    ],
+    "CreatedAt": "2025-01-12T10:30:00Z",
+    "UpdatedAt": "2025-01-12T10:31:00Z",
+    "InitiatedBy": "operator-1"
+  },
+  "timestamp": "2025-01-12T10:31:00Z"
+}
+```
+
+`Status` is one of `pending`, `running`, `paused`, `completed`, `failed`, `rolled_back` and `cancelled`; the last four are final. `PauseReason` is set while the job is `paused` and empty otherwise: `operator` for a job an operator paused, `step_failed` for a job the controller paused after a wave failed in a job that has no `previous_config_ref`. `ControlActions` lists the pause, resume and cancel actions on the job, oldest first, each with the action, the ID of the principal that took it and the time.
+
+A job carries the tenant of the caller that submitted it. A job a root caller submitted carries no tenant, whatever tenant its selector names. A caller outside the job's tenant subtree gets the same `404 NOT_FOUND` as for an ID that does not exist, on every route that takes an ID; a job that carries no tenant can be read, paused and cancelled by a root caller only. A root caller subject to the tenant-crossing boundary gets the crossing challenge described under [Tenant Scope](#tenant-scope) for a job that carries a client tenant. A resume makes the controller send, so it additionally needs the caller to be allowed, at the time of the resume, to write to the tenant of every steward the job targets (for a root caller subject to the boundary, a crossing for each client tenant among them). Otherwise it answers the crossing challenge or `404 STEWARD_NOT_FOUND`, also when a target is no longer in the fleet.
+
+#### GET /api/v1/jobs
+
+Lists the caller's batch jobs.
+
+**Required permission:** `jobs:write`
+
+Query parameters: `limit` (default 50, clamped to 1-500) and `offset` (default 0; a negative or non-numeric value is ignored). A `tenant_id` parameter is ignored: a tenant-scoped caller lists its own tenant's jobs and a root caller lists across tenants, subject to the crossing boundary above. The response is `200` with an array of job records, `[]` when there are none.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 403 | `FORBIDDEN` | The request carries no tenant scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs
+
+Submits a batch job and starts it.
+
+**Required permission:** `jobs:write`
+
+Body fields: `selector` (required; a fleet selector such as `all`, `tag:web` or `os:linux`, with an optional leading tenant path), `batch_size` (optional; a value of 0 or less means 10) and `previous_config_ref` (optional; the config version to return to). When a wave fails in a job that has a `previous_config_ref`, the controller sends the baseline to the stewards of every completed wave and the job ends `rolled_back` or `failed`. In a job without one, the job is paused with `PauseReason` `step_failed`.
+
+The response is `202` with the ID the job is polled under:
+
+```json
+{
+  "data": { "job_id": "5b0f5a62-8d54-4a52-9d3c-0c7b0f6f4e11", "status": "pending", "target_count": 3 },
+  "timestamp": "2025-01-12T10:30:00Z"
+}
+```
+
+The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. Every matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 400 | `INVALID_JSON` | The body is not valid JSON |
+| 400 | `MISSING_SELECTOR` | `selector` is empty |
+| 400 | `INVALID_SELECTOR` | The selector does not parse |
+| 403 | `CROSS_TENANT` | The selector names a tenant outside the caller's subtree |
+| 404 | `STEWARD_NOT_FOUND` | A matched steward has no tenant or its tenant is outside the caller's scope |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store, or no command publisher to run jobs with; nothing is stored |
+
+#### GET /api/v1/jobs/{id}
+
+Returns one job record, with `200`.
+
+**Required permission:** `jobs:write`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store |
+
+#### POST /api/v1/jobs/{id}/pause, POST /api/v1/jobs/{id}/resume and POST /api/v1/jobs/{id}/cancel
+
+Pause stops the job from starting further waves. Resume continues a job an operator paused. Cancel ends a job for good.
+
+**Required permission:** `jobs:write`
+
+The requests take no body. Each answers `200` with the job record as the action left it, carrying the new `Status`, the `PauseReason` and the action appended to `ControlActions`. Each successful action writes one audit event (`batch_job.paused`, `batch_job.resumed` or `batch_job.cancelled`, severity high) with the job ID, the acting principal's ID and the job's status after the action. A refused request writes none.
+
+Which states allow each action:
+
+| Action | Allowed when the job is | Result |
+|--------|-------------------------|--------|
+| pause | `pending` or `running` | `paused`, `PauseReason` `operator` |
+| resume | `paused` with `PauseReason` `operator`, and no wave of the job still `running` or failed | `running` |
+| cancel | `pending`, `running` or `paused` (any `PauseReason`) | `cancelled` |
+
+A job in any other state answers `409 JOB_STATE_CONFLICT`, and nothing changes. In particular: a final job cannot be paused, resumed or cancelled; a job paused with `step_failed` can only be cancelled; a job paused while a wave is in flight cannot be resumed until that wave has settled; a cancelled job cannot be resumed.
+
+What an action does:
+
+- Pause and cancel stop new sends only. A command a steward has already received runs to its end. A wave in flight settles and its result is kept on its step.
+- After a cancel no forward command and no rollback command is sent.
+- A resume sends only to the targets that no wave has started for, as new waves after the existing ones, and completes the job when none is left. It starts a new run of the job.
+- A job paused before its first wave starts sends nothing until it is resumed.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 401 | `tenant_crossing_required` (challenge) | A root caller subject to the tenant-crossing boundary needs a crossing for the job's tenant or, for a resume, for the tenant of a target; see [Tenant Scope](#tenant-scope) |
+| 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `jobs:write` |
+| 404 | `NOT_FOUND` | No job has this ID, or the job belongs to a tenant outside the caller's scope (same answer) |
+| 404 | `STEWARD_NOT_FOUND` | Resume only: a target is no longer in the fleet, has no tenant, or is in a tenant the caller may not write to |
+| 409 | `JOB_STATE_CONFLICT` | The job's current state does not allow the action, or the job changed state while the action was applied (send the request again) |
+| 500 | `INTERNAL_ERROR` | The request could not be served |
+| 503 | `SERVICE_UNAVAILABLE` | The controller has no batch job store. For a resume, also no command publisher to run the job with, or no fleet query; the job is left unchanged |
 
 ### Fleet Query
 
@@ -1250,7 +1401,12 @@ ECDSA P-256 keypair locally and submits only the public key here. The CA never s
 a private key for this credential.
 
 **Authentication:** Required (mTLS admin certificate, `AssuranceStrong`)  
-**Required permission:** `signing-credential:request`
+**Required permission:** `signing-credential:request`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="signing-credential:request"` in the challenge.
 
 **Tenant scope:** the issued credential is bound exclusively to the caller's own
 identity (`CommonName`/`ClientID` are always the authenticated principal's own, never
@@ -1416,7 +1572,12 @@ confirm that it exists).
 Update an existing role owned by the authenticated caller's tenant.
 
 **Authentication:** Required  
-**Required permission:** `rbac:update-role`
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
 
 **Parameters:**
 
@@ -2136,7 +2297,12 @@ The same report for the subtree of one tenant, with real client names and IDs.
 Invoke a justified, 30-minute break-glass elevation into a tenant. Only a root-scoped caller subject to the tenant-crossing boundary may call it (`403 NOT_ROOT_SCOPED` otherwise), and not on the root tenant (`403 ROOT_TENANT_NOT_CROSSABLE`).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-break-glass`
+**Required permission:** `tenant:crossing-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-break-glass"` in the challenge.
 
 **Request body:**
 
@@ -2164,7 +2330,12 @@ No crossing is created on any `400`.
 Approve a pending break-glass crossing. The caller must be a root-scoped principal other than the invoker. The crossing becomes `approved` and its 30-minute window restarts at approval time. The audit entry is `tenant.crossing_break_glass_approved` (critical severity).
 
 **Authentication:** Required  
-**Required permission:** `tenant:crossing-approve-break-glass` (Strong assurance with user presence)
+**Required permission:** `tenant:crossing-approve-break-glass`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="tenant:crossing-approve-break-glass"` in the challenge.
 
 **Response (`200 OK`):** the approved crossing record, in the crossing response shape (see [Crossing response](#crossing-response)), with `approval_state: "approved"`.
 
@@ -2638,13 +2809,31 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Tenant scope:** A tenant-scoped caller's workflows live in its own tenant. A root-scoped caller's workflows live in the deployment's root tenant; it may select another tenant with the `tenant` query parameter (`?tenant=<id>`) on any workflow route, and a client tenant selected that way requires an active tenant crossing (`401` with `WWW-Authenticate: ... required="tenant-crossing"` otherwise; `404` for an unknown tenant). When no root tenant can be resolved, a root-scoped request without `?tenant=` returns `400`. An execution runs under the tenant its workflow was resolved in, so its tenant-scoped steps (script dispatch, config writes) act on that tenant's own devices only. The crossing is checked when the execution starts; an execution already running continues to completion if the crossing expires meanwhile, and later requests for that tenant are challenged again.
 
-**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the executing tenant — never another tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
+**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The two [approval routes](#workflow-approvals) take `?tenant=` with exactly the same decision, answers and audit (a refusal is a denied `workflow.target_refused`). The write routes (create, update, delete, validate, parse and render), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant. To run one workflow in several tenants at once, see [MSP-wide runs](#post-apiv1workflowsidfanout).
+
+**Name resolution:** a workflow name resolves along a chain of holders. Up to the caller's own tenant, from the target tenant (or the caller's own tenant when no other target is named), a tenant holds a name when it stores any version of it and resolves to its latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). Above the caller's own tenant, up to but not including the root tenant, an ancestor holds a name only when it [shares](#put-apiv1workflowsidshare) it, and then holds exactly the pinned version: never its latest, never another version, nothing it did not share. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only; for them no ancestor holds anything.
+
+- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the holder whose workflow is meant. An origin that is not on the chain, or does not hold the name (an ancestor that stores the name but does not share it included), gets the answer an unknown workflow gets on that route, so the answer says nothing about what an ancestor stores.
+- In the caller's own tenant without `origin`, the holders are the tenant itself (when it holds the name) and every ancestor that shares the name. A single holder is used: the tenant's own workflow resolves as before when no ancestor shares the name, and the shared pinned version when only ancestors share it. More than one holder, the tenant and a sharing ancestor included, answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, the tenant first and then the ancestors nearest first; neither is preferred, and the caller names which one it means with `origin`. The body names ancestor tenants of the caller. When the tenant tree cannot be read, so that it is not known what the caller's ancestors share, get and execute answer `503` and nothing starts.
+- In a targeted request (another tenant named with `?tenant=`) without `origin`, a share above the caller never changes what the chain from the target up to the caller resolves to: when any tenant of that part holds the name, a single holder is used only when it is the caller's own tenant. Only when no tenant of that part holds the name is a single sharing ancestor used. A name held by more than one tenant of the chain, or only by the target or a tenant between the target and the caller, answers `409` with `{"error":"...","code":"WORKFLOW_NAME_AMBIGUOUS","holders":["<nearest>","..."]}`, nearest first. Nothing starts.
+- Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain. A holder that holds the name only through a share shows only the runs started through that share (run record `shared: true`), never a run its own operators started in the tenant. Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
+- A run started through a share stays readable, and cancellable while it runs, after its owner withdraws the share: in the caller's own tenant, when the request names that owner with `origin`, or names no origin and no tenant holds the name. A targeted request does not see it once the share is gone.
+
+**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the tenant that owns the running definition: the executing tenant for its own workflow, and the owner tenant for a workflow inherited from an ancestor. A run tenant therefore cannot substitute a workflow of its own for a step of a definition it does not own, and a name never resolves to an unrelated tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
 
 #### GET /api/v1/workflows
 
-List workflow definitions for the calling tenant.
+List workflow definitions for the calling tenant, or for the tenant named with `?tenant=` (see [target tenant](#workflow-engine)).
 
 **Authentication:** Required
+
+**Parameters:**
+
+- `tenant` (query, optional): target tenant in the caller's subtree.
+
+For a target tenant other than the caller's own, the list holds every holder's entry: a name held by several tenants of the chain is listed once per holder. Each entry carries `"origin_tenant": "<holder tenant ID>"`, and an entry held by an ancestor of the target also carries `"inherited": true`. In the caller's own tenant neither field appears on the tenant's own entries.
+
+Every request also lists one entry per workflow each ancestor of the caller shares, at the pinned version, marked `"origin_tenant": "<owner>"`, `"inherited": true`, `"shared_version": "<pinned version>"` and `"read_only": true`. A shared entry, here and on get, carries the definition without the owner's publication record, signature, changelog, deprecation note and version tags. A name the tenant holds and an ancestor shares appears twice; the tenant's own entry then also carries `"origin_tenant": "<own tenant>"` so the two can be told apart. Nothing an ancestor stores without sharing is listed. In the tenant that shares a workflow, its own entry carries `"shared": {"version": "...", "shared_by": "<principal id>", "shared_at": "..."}`.
 
 
 The `workflows` key is always a JSON array — never `null`. When the tenant has no
@@ -2655,8 +2844,9 @@ execution scan per request and scoped to the calling tenant:
 
 - `trigger_count` — triggers that start this workflow.
 - `enabled_trigger_count` — those triggers whose status is `active`.
-- `last_execution` — `{id, status, start_time}` of the most recently started run,
-  or `null` when the workflow has never run.
+- `last_execution` — `{id, status, start_time}` of the most recently started run
+  of that entry's definition in the tenant (for a shared entry, of the runs started
+  through the share), or `null` when it has never run.
 
 A workflow with no triggers or runs returns `0`, `0` and `null`.
 
@@ -2667,7 +2857,14 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Create a new workflow definition.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Request Body:**
 
@@ -2679,9 +2876,12 @@ Create a new workflow definition.
   "steps": [
     { "name": "run-patch", "type": "task", "module": "patch" }
   ],
-  "variables": { "target_group": "linux-servers" }
+  "variables": { "target_group": "linux-servers" },
+  "preapproved_for_automation": false
 }
 ```
+
+`preapproved_for_automation` (boolean, optional, default `false`) is the request for [automation grants](../security/automation-grants.md) to run this version. It only asks: whether a grant may run the version is still decided by a verified publication or the owner tenant's library mode. The field is part of the version's content, so changing it changes the content hash and an existing publication or approval of the version no longer applies.
 
 **Response:** `201 Created` — returns the created `VersionedWorkflow` object (same shape as the list entry above).
 
@@ -2689,13 +2889,18 @@ A definition with a `script` step, at any depth, whose `config` sets `generate_a
 
 #### GET /api/v1/workflows/{id}
 
-Get the latest version of a workflow by name.
+Get the latest version of a workflow by name, resolved as described in [name resolution](#workflow-engine).
 
 **Authentication:** Required
 
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+
+- `origin` (query, optional): holder tenant on the chain (see [name resolution](#workflow-engine))
+
+In a target tenant the response carries `"origin_tenant"`, and `"inherited": true` when the holder is an ancestor. A workflow an ancestor shares returns the pinned version's definition with `"origin_tenant"`, `"inherited": true`, `"shared_version"` and `"read_only": true`, in any request. In the tenant that shares it, its own workflow carries `"shared"` as in the list. A name ambiguous without `origin` (see [name resolution](#workflow-engine)) is `409` `WORKFLOW_NAME_AMBIGUOUS`.
 
 **Response:** `200 OK`
 
@@ -2712,13 +2917,20 @@ Get the latest version of a workflow by name.
 
 Replace a workflow definition. Creates a new stored version; the `name` field in the body is ignored — the path `{id}` sets the workflow name.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
 - `id` (path): Workflow name
 
-**Request Body:** Same shape as `POST /api/v1/workflows`.
+**Request Body:** Same shape as `POST /api/v1/workflows`. The body replaces the whole definition, so a body that omits `preapproved_for_automation` clears it.
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
 
@@ -2728,7 +2940,14 @@ A definition whose `script` step sets `generate_api_key` or `api_key_ttl` is ref
 
 Delete all stored versions of a workflow.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `workflow:write`  
+**Assurance:** `workflow:write` takes a Strong session and a presence tap from a human
+session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:write"` in the challenge.
 
 **Parameters:**
 
@@ -2743,6 +2962,52 @@ Delete all stored versions of a workflow.
 }
 ```
 
+#### PUT /api/v1/workflows/{id}/share
+
+Make one published version of the caller's own workflow available to every descendant of the caller's tenant, or move the pin of an existing share to another version. A descendant then sees and runs exactly that version in its own tenant (see [name resolution](#workflow-engine)); it cannot change the workflow, its versions or the share. The route acts in the caller's own resolved tenant, as `PUT /api/v1/workflows/{id}` does: `?tenant=` is ignored for a tenant-scoped caller, and a root-scoped caller's `?tenant=` passes the ADR-025 crossing.
+
+**Authentication:** Required  
+**Required permission:** `workflow:share` (`workflow:write` alone is not enough)  
+**Assurance:** Strong and a presence tap (`X-Presence-Token`, `permission="workflow:share"` in the challenge). An API key is refused with `403` even when it holds the permission.
+
+**Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
+
+**Response:** `200 OK` with the share record:
+
+```json
+{
+  "owner_tenant": "msp-a",
+  "name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "content_hash": "<content hash of the version's Publication>",
+  "shared_by": "operator-account-id",
+  "shared_at": "2026-12-05T12:00:00Z"
+}
+```
+
+**Refusals:**
+
+- `404` `WORKFLOW_VERSION_NOT_FOUND` — the caller's tenant stores no such version of the workflow.
+- `409` `WORKFLOW_VERSION_NOT_PUBLISHED` — the version has no [Publication](#workflow-publication).
+- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (the signer is disabled or no longer holds `workflow:publish` there, or the content changed).
+- `409` `WORKFLOW_NOT_SHAREABLE` — the version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a called workflow would resolve at the owner's latest version, so a shared workflow must not call other workflows. A run through a share record of such a version is refused with the same code, audited as a denied `workflow.run`, and nothing starts.
+- `409` `WORKFLOW_SHARE_UNAVAILABLE` — the caller's tenant is the root tenant. The root tenant is not a sharing ancestor, so nothing it shares would reach an MSP or a client.
+- `500` `AUDIT_ERROR` — the audit event could not be recorded; nothing changed.
+
+The share record is stored durably in the config store, one per owner tenant and workflow name. Sharing again replaces it. Audit event `workflow.share` under the owner tenant, naming the actor, the workflow, the version and the version it replaced; it is recorded before the record is written.
+
+#### DELETE /api/v1/workflows/{id}/share
+
+Withdraw the share of the caller's own workflow. A descendant can no longer see or start it (a run request answers as for an unknown workflow); a run already started continues, and its execution stays readable in the tenant it ran in (see [name resolution](#workflow-engine)). The stored versions are not touched.
+
+**Authentication:** Required  
+**Required permission:** `workflow:share`  
+**Assurance:** Strong, no presence tap (withdrawing a share is a de-escalation). An API key is refused with `403`.
+
+**Response:** `200 OK` `{"unshared": "patch-linux-fleet", "version": "1.2.0"}`; `404` when the caller's tenant does not share the workflow; `500` `AUDIT_ERROR` when the audit event could not be recorded (nothing changed). Audit event `workflow.unshare` under the owner tenant, recorded before the record is removed.
+
+An automation-grant credential reaches neither share route.
+
 #### POST /api/v1/workflows/{id}/execute
 
 Trigger immediate execution of a workflow.
@@ -2751,9 +3016,17 @@ Trigger immediate execution of a workflow.
 
 **Required permission:** `workflow:execute`, strong assurance with a presence tap for a human session. Saving a workflow (`POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, permission `workflow:write`) takes the same tap. Scoped API keys and triggers need no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
+A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the version the [name resolution](#workflow-engine) picks (a holder's latest version, or the version an ancestor shares); an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
+
+A version an ancestor [shares](#put-apiv1workflowsidshare) runs at the pinned version in the caller's (or target) tenant. Before it starts, its Publication is verified against the owner tenant every time, also when the workflow has no script step, and its content hash must be the one that was shared. When either check fails the run is refused with `409` `{"error":"...","code":"SHARED_VERSION_NOT_VERIFIED"}`, audited as a denied `workflow.run` with that reason, and nothing starts. The run record carries `"shared": true`.
+
+Each run is audited as `workflow.run` under the run tenant when it starts, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result of the start. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant. When a run that carries a run record (every run of this route, a fan-out or an automation grant) reaches a terminal state and that state is stored, `workflow.run.finished` is recorded once under the run tenant: the final `status` (`completed`, `failed` or `cancelled`; a run an approval rejection fails is `failed`, a start the engine refused is a `failed` run too), the execution ID, the workflow and version, who started it and on what authority, the owner tenant and `fanout_id` when set. It carries no inputs, variables or error text; the error is in the execution record. Trigger runs carry no run record and record no such event.
+
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+- `origin` (query, optional): holder tenant on the chain
 
 **Request Body (optional):**
 
@@ -2775,9 +3048,27 @@ Trigger immediate execution of a workflow.
   "execution_id": "exec-abc123",
   "workflow_name": "patch-linux-fleet",
   "status": "running",
-  "start_time": "2026-07-07T12:00:00Z"
+  "start_time": "2026-07-07T12:00:00Z",
+  "tenant_id": "client-1",
+  "run_record": {
+    "started_by": { "kind": "user", "id": "operator-account-id" },
+    "authority": "caller",
+    "version": "1.2.0",
+    "owner_tenant": "msp-a"
+  }
 }
 ```
+
+**Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
+
+- `started_by.kind` — `user` (a person's session), `api_key`, `automation_grant`, or `trigger` (reserved; schedules and triggers do not set a record yet). `started_by.id` is the account, API key or grant ID.
+- `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run. `owner` is reserved for schedule and trigger runs.
+- `version` — the semantic version that ran.
+- `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
+- `shared` — `true` when the version ran through its owner's share; absent otherwise.
+- `fanout_id` — the [fan-out](#post-apiv1workflowsidfanout) that started the run, one of its runs per tenant; absent for any other start. A record written before the field existed reads without it, and a reader that predates it ignores it.
+
+The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (triggers, the registration hook) omit the field.
 
 **Response:** `400 Bad Request` when the supplied inputs violate the workflow's
 declared inputs. No execution is started. Each entry in `fields` names the
@@ -2793,15 +3084,132 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
+#### POST /api/v1/workflows/{id}/fanout
+
+Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, with the caller's own permissions, and has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
+
+**Required permission:** `workflow:execute`, through the same gate as execute: strong assurance and a presence tap for a human session, no tap for a scoped API key. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).
+
+**Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
+
+**Request body** (strict: one JSON object, no unknown field):
+
+```json
+{
+  "tenants": ["client-1", "client-2"],
+  "inputs": { "ring": "early" },
+  "variables": { "window": "sat-0200" }
+}
+```
+
+Name the targets with exactly one of `tenants` (tenant IDs, each the caller's own tenant or a descendant) and `"all_clients": true` (every active direct child of the caller's tenant at the time of the request, sorted by tenant ID; not a suspended or otherwise non-active client, not their children). A suspended tenant named in `tenants` is run as a single `?tenant=` run would be. Repeated IDs count once. `inputs` and `variables` are as on execute and go to every run.
+
+**Validation before anything starts:**
+
+- `413` `{"error":"request body too large"}` — the body is larger than 256 KiB (its inputs and variables are copied into every run).
+- `400` `{"error":"invalid JSON payload"}` — the body is not one JSON object with known fields.
+- `400` `INVALID_FANOUT_TARGETS` — neither or both of `tenants` and `all_clients`, `all_clients` not `true`, no target, or more than 200 targets after removing repeats.
+- `409` `FANOUT_UNAVAILABLE` — the caller is root-scoped, or lives in the root tenant (an API key minted with no tenant, an account created in the root tenant). A run set never spans MSPs; such a caller runs a workflow in one tenant at a time with execute and the ADR-025 crossing.
+- `503` `SERVICE_UNAVAILABLE` — whether the caller lives in the root tenant cannot be decided, or the client tenants cannot be listed for `all_clients`.
+- `404` `TENANT_NOT_FOUND` — any named tenant is outside the caller's subtree or does not exist. The whole request is refused with the same body a targeted run gets for one such tenant, so it never says which tenant was refused or whether it exists.
+- `409` `FANOUT_IN_PROGRESS` — a fan-out of the caller's tenant is being started on this controller node; try again when it has answered. At most one fan-out per caller tenant is being started at a time on one node.
+- `400` `{"error":"invalid workflow inputs","fields":[...]}` — the inputs are invalid for the workflow (and so for every run).
+
+Every refusal after the body was read (`400` `INVALID_FANOUT_TARGETS`, the `404`, both `409`s and the invalid-inputs `400`) is audited as a denied `workflow.fanout` under the caller's own tenant (a root-scoped caller's under the root tenant), with a reason (`invalid_targets`, `target_tenant_refused`, `fanout_unavailable`, `fanout_in_progress`, `invalid_inputs`), at most 50 of the requested tenant values, each sanitized and cut to 128 bytes (marked `...(truncated)` when cut), and `requested_count`; the record does not say which of them exist.
+
+**Not idempotent, synchronous:** the runs start inside the request, and the `202` is written once every target was attempted. The route moves its own response write deadline to 5 minutes, past the server-wide 15 seconds. A fan-out is not idempotent: a client that retries after losing the response starts every run again; read `GET /api/v1/workflows/fanouts` first to see whether the first request was taken.
+
+**Starting:** the fan-out record is stored first, with every target `pending`. The runs then start one after another, in the order of the response, each through the same start path as a targeted manual run (the owner tenant's Publication is verified, the run record names `authority: caller`, the acting principal and `owner_tenant` = the caller's tenant when it is not the run tenant, plus `fanout_id`). Right before its start each target is decided again with the same decision: a target the caller can no longer act in (for example a tenant removed after the request was checked) is marked `refused` with reason `target_unavailable`, gets no run and no `workflow.run` event, and the other targets still start. A target whose start the engine refuses is marked `refused` with reason `start_refused` and, when the engine recorded the failed execution, its `execution_id`; the other targets still start. The record is stored again after each attempt and once more when every target was attempted (`state` `complete`).
+
+**Audit:** each started run is a `workflow.run` event under its own tenant, as on execute, with `fanout_id` in the details; each target whose start the engine refused a failed `workflow.run` under its tenant. A target refused as `target_unavailable` gets no `workflow.run`. One `workflow.fanout` event under the caller's tenant names the actor, the workflow, the version, and each target tenant with its start outcome (and execution ID or reason); it is a success when every target started. Each run's final outcome is recorded by its own `workflow.run.finished` under its tenant (see [execute](#post-apiv1workflowsidexecute)) and shown live by the follow route.
+
+**Response:** `202 Accepted`, targets in the order of the request (for `all_clients`, by tenant ID):
+
+```json
+{
+  "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+  "workflow_name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "origin_tenant": "msp-a",
+  "started_at": "2026-12-06T12:00:00Z",
+  "targets": [
+    { "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123" },
+    { "tenant_id": "client-2", "status": "refused", "execution_id": "exec-def456", "reason": "start_refused" }
+  ]
+}
+```
+
+Each run is then read, cancelled and, at an approval step, decided in its tenant with `?tenant=<tenant_id>` on the execution and [approval](#workflow-approvals) routes.
+
+#### GET /api/v1/workflows/fanouts
+
+The caller tenant's fan-out records, newest first, at most 100, without live status. Requires `workflow:read`. A caller without a tenant scope has none.
+
+```json
+{
+  "fanouts": [
+    {
+      "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+      "workflow_name": "patch-linux-fleet",
+      "version": "1.2.0",
+      "origin_tenant": "msp-a",
+      "started_by": { "kind": "user", "id": "operator-account-id" },
+      "started_at": "2026-12-06T12:00:00Z",
+      "state": "complete",
+      "targets": [
+        { "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123" }
+      ]
+    }
+  ],
+  "count": 1
+}
+```
+
+`state` is `starting` while targets are being attempted and `complete` once every target was attempted. If the controller stops midway, the record keeps `starting`, lists the attempted targets with their outcome and the rest as `pending`; pending targets are not resumed.
+
+#### GET /api/v1/workflows/fanouts/{fanout_id}
+
+One fan-out record, as in the list, with each target's live execution state, read from the target tenant, so a failed client run is visible next to the others. Requires `workflow:read`. Only a caller whose own tenant started the fan-out reads it; any other caller, an unknown ID and a malformed ID get the same `404` `{"error":"workflow fan-out not found"}`. The ID shape (`fo_` and 32 lowercase hex characters) is checked before any store read.
+
+```json
+{
+  "fanout_id": "fo_3f2a9c0d4b1e8f7a6c5d4e3f2a1b0c9d",
+  "workflow_name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "origin_tenant": "msp-a",
+  "started_by": { "kind": "user", "id": "operator-account-id" },
+  "started_at": "2026-12-06T12:00:00Z",
+  "state": "complete",
+  "targets": [
+    {
+      "tenant_id": "client-1", "status": "started", "execution_id": "exec-abc123",
+      "execution": { "status": "completed", "start_time": "2026-12-06T12:00:00Z", "end_time": "2026-12-06T12:03:10Z" }
+    },
+    {
+      "tenant_id": "client-2", "status": "started", "execution_id": "exec-def456",
+      "execution": { "status": "failed", "start_time": "2026-12-06T12:00:01Z", "end_time": "2026-12-06T12:01:00Z", "error": "approval rejected by approver-account-id" }
+    }
+  ]
+}
+```
+
+Each target is decided again, with the decision the fan-out made, before its live state is read: a target the caller can no longer act in shows its stored outcome without `execution`. `execution` is also omitted for a target without an execution, and for one whose execution cannot be read or is not that fan-out's run in that tenant.
+
+The path segment `fanouts` is reserved for reads: `GET /api/v1/workflows/fanouts` and `GET /api/v1/workflows/fanouts/{x}` are the two routes above, so a workflow named `fanouts` cannot be read with the first, nor its executions listed with `GET /api/v1/workflows/fanouts/executions` (that answers the fan-out `404`). Its other routes still reach it: `PUT` and `DELETE /api/v1/workflows/fanouts`, `POST /api/v1/workflows/fanouts/execute`, and `GET /api/v1/workflows/fanouts/executions/{exec_id}`. Workflow create does not refuse the name, as it does not refuse `approvals` or `validate`.
+
 #### GET /api/v1/workflows/{id}/executions
 
-List all execution records for a workflow.
+List all execution records for a workflow in the caller's tenant, or in the tenant named with `?tenant=`.
 
 **Authentication:** Required
 
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+- `origin` (query, optional): keep only runs of the workflow this holder tenant owns
+
+Each execution carries `tenant_id` and, when one was recorded, `run_record` (see [execute](#post-apiv1workflowsidexecute)).
 
 **Response:**
 
@@ -2827,12 +3235,14 @@ List all execution records for a workflow.
 Get the status and details of a specific workflow execution.
 
 **Authentication:** Required  
-The requesting tenant must own the workflow — cross-tenant lookups return `403 Forbidden`.
+The workflow name must resolve for the request tenant (its own workflow or one inherited along the chain to the caller's tenant) — otherwise `403 Forbidden`.
 
 **Parameters:**
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
+- `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
+- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
 
 **Response:** `200 OK`
 
@@ -2864,6 +3274,8 @@ Cross-tenant cancellations return `403 Forbidden`. Already-terminal executions r
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
+- `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
+- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
 
 **Response:** `200 OK`
 
@@ -2898,7 +3310,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/parse-yaml
 
-The body is a YAML workflow document (`Content-Type: application/yaml` or `text/plain`). The response carries the parsed workflow as JSON plus every validation issue, in the same shape as the validate endpoint.
+The body is a YAML workflow document (`Content-Type: application/yaml` or `text/plain`). The response carries the parsed workflow as JSON plus every validation issue, in the same shape as the validate endpoint. A document with `preapproved_for_automation: true` returns it as a top-level `preapproved_for_automation` field beside `workflow`.
 
 **Response:** `200 OK`
 
@@ -2909,15 +3321,15 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/render-yaml
 
-The body is workflow JSON (same shape as workflow create). The response is the canonical YAML text (`Content-Type: application/yaml`), which parse-yaml reads back to an equal workflow. A body that is not valid JSON, or a workflow that uses fields the YAML format cannot express, returns `400 Bad Request`.
+The body is workflow JSON (same shape as workflow create). The response is the canonical YAML text (`Content-Type: application/yaml`), which parse-yaml reads back to an equal workflow. `preapproved_for_automation` in the body is written to the YAML document. A body that is not valid JSON, or a workflow that uses fields the YAML format cannot express, returns `400 Bad Request`.
 
 ### Workflow Approvals
 
-An approval step suspends a run until an operator decides it. Both endpoints are scoped to the caller's tenant, resolved as for the workflow endpoints; an approval in another tenant is indistinguishable from an unknown ID and returns `404`.
+An approval step suspends a run until an operator decides it. The approval is filed under the tenant the run executes in. Both endpoints act in the caller's tenant, resolved as for the workflow endpoints, or in the tenant a tenant-scoped caller names with `?tenant=<id>`: its own tenant or a descendant, with exactly the decision, `404` `TENANT_NOT_FOUND` body, root-tenant crossing rule and denied `workflow.target_refused` audit of the [read and run routes](#workflow-engine). This is how the operator who started a run in a client tenant (with `?tenant=` on execute, or by a [fan-out](#post-apiv1workflowsidfanout)) lists and decides its approval. An approval in another tenant is indistinguishable from an unknown ID and returns `404`.
 
 #### GET /api/v1/workflows/approvals
 
-List the caller's tenant's pending approvals, oldest first. Requires `workflow:read`.
+List the pending approvals of the caller's tenant, or of the tenant named with `?tenant=`, oldest first. Requires `workflow:read`.
 
 **Response:** `200 OK`
 
@@ -2942,14 +3354,33 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `400 Bad Request` — `decision` is not `approve` or `reject`
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
-- `404 Not Found` — no such approval in the caller's tenant
+- `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
 - `409 Conflict` — the approval was already decided or has expired
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 
 ### Workflow Triggers
 
-Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`server.go:717`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
+Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`SetWorkflowHandler` in `features/controller/api/server.go`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
+
+**Permission and assurance (applies to every endpoint below):** creating and changing a
+trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create` and
+`PUT /api/v1/triggers/{id}` needs `trigger:update`. The other eight routes need
+`trigger:manage`. No permission implies another: `trigger:manage` alone cannot create or
+change a trigger, and editing a workflow (`workflow:write`), creating or changing a trigger
+and running a workflow (`workflow:execute`) are granted independently. From a human session
+every trigger route needs a Strong session. Four routes also take a presence tap, a fresh
+`X-Presence-Token` for each request: `POST /api/v1/triggers`,
+`PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/enable` and
+`POST /api/v1/triggers/{id}/execute`. The other six take no tap:
+`GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
+`DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
+`GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
+no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
+`403` on create and update even when it holds `trigger:create`, `trigger:update` and
+`workflow:execute`: only a person with a tap creates or changes a trigger. Create, update
+and manual execute also need `workflow:execute`, checked after the tap; a caller without it
+gets `403`.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
@@ -2994,7 +3425,13 @@ Health status of the trigger subsystem.
 
 Create a new trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:create` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403`.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="trigger:create"` in the challenge.
 
 **Request Body:**
 
@@ -3072,7 +3509,13 @@ Get a trigger by ID.
 
 Update a trigger. The `{id}` path value overrides any `id` field in the body.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:update` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403`.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="trigger:update"` in the challenge.
 
 **Parameters:**
 
@@ -3105,7 +3548,13 @@ Delete a trigger.
 
 Enable a previously disabled trigger.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3145,7 +3594,13 @@ Disable an active trigger without deleting it.
 
 Manually fire a trigger immediately, bypassing its schedule or conditions.
 
-**Authentication:** Required
+**Authentication:** Required  
+**Required permission:** `trigger:manage` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key needs no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="trigger:manage"` in the challenge.
 
 **Parameters:**
 
@@ -3247,6 +3702,59 @@ Lists the grants inside the caller's tenant subtree: `{ "grants": [...], "count"
 
 Revokes a grant and ends its open runs: `{ "grant": {...}, "runs_ended": N }`. `404` `GRANT_NOT_FOUND` for an unknown grant or one outside the caller's subtree. A grant with no expiry has no `expires_at` field. The audit event `automation_grant.revoke` is written first; if it cannot be recorded the grant is left unchanged (`503` `AUDIT_UNAVAILABLE`). Repeating the request on a revoked grant keeps the original revocation record and ends any run still open.
 
+#### Notify channels
+
+The notify channels of a tenant are the destinations the notify steps of its grant-started workflow runs may reach (see [Restricted workflow runs](../architecture/controller-operating-model.md#restricted-workflow-runs)). A channel is registered for exactly one tenant and counts only for runs in that tenant. The registry keeps the name, the SHA-256 of the exact URL and the scheme and host. It does not store, log, audit or return the URL, and no response returns the hash either. The workflow definition that names a channel holds the URL exactly as written, and anyone who can read the workflow can read it. A restricted run follows no redirect from a channel, and a failed delivery reports the scheme and host and a short fixed reason (for example name resolution failed, connection refused, TLS verification failed, timed out or redirect not followed), never the server's own text.
+
+| Method and path | Permission | Assurance |
+|---|---|---|
+| `POST /api/v1/automation/notify-channels` | `notify-channel:create` | strong, presence tap, no API key |
+| `GET /api/v1/automation/notify-channels` | `notify-channel:read` | none beyond the permission |
+| `DELETE /api/v1/automation/notify-channels/{id}` | `notify-channel:delete` | strong, no tap, no API key |
+
+A caller that is not root-scoped but belongs to the root tenant (an API key minted with no tenant, or an account created in the root tenant) is held to the root crossing rule on these routes: for any tenant other than the root tenant it gets the tenant-crossing challenge or a `404`, and its list covers the one tenant it selects with `?tenant=` (default the root tenant). Every other caller acts inside its own tenant subtree. When the root tenant cannot be resolved, a caller that is not root-scoped gets `503` `SERVICE_UNAVAILABLE` and nothing is read or changed.
+
+A grant credential is refused on all three (`403` `AUTOMATION_ROUTE_DENIED`).
+
+##### POST /api/v1/automation/notify-channels
+
+**Required permission:** `notify-channel:create`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. An API key is refused.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="notify-channel:create"` in the challenge. `DELETE` and `GET` take no tap.
+
+Registers a channel. Body: `name` (required, at most 128 bytes, unique in the tenant), `url` (required, `https`, a host, no user information, no `{{`, no `"`, `\`, space, control or non-ASCII character (percent-encode them), at most 2048 bytes) and `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule). Unknown fields are refused.
+
+`201 Created`:
+
+```json
+{
+  "data": {
+    "id": "7d1e...",
+    "tenant_id": "msp-a",
+    "name": "ops-alerts",
+    "display": "https://hooks.acme-corp.example",
+    "created_by": "acct-123",
+    "created_at": "2026-12-05T10:00:00Z"
+  }
+}
+```
+
+Errors: `400` `INVALID_NOTIFY_CHANNEL`, `INVALID_REQUEST` or `TENANT_REQUIRED`; `404` `TENANT_NOT_FOUND` (a tenant outside the caller's subtree is indistinguishable from an unknown one); `409` `NOTIFY_CHANNEL_EXISTS` (the tenant already has a channel with this name or this URL) or `NOTIFY_CHANNEL_LIMIT` (50 channels per tenant); `503` `SERVICE_UNAVAILABLE` or `AUDIT_UNAVAILABLE` (the create event could not be recorded; nothing is written). Audit event `notify_channel.create` (high), filed under the channel's tenant, with the channel id, name and display host and the actor, never the URL; it is recorded before the channel is written, and a write that then fails records a failure event. Names are free of control and Unicode formatting characters. Name and URL uniqueness and the 50-channel cap hold inside one controller process; two controller nodes registering at the same moment can each pass them.
+
+##### GET /api/v1/automation/notify-channels
+
+**Required permission:** `notify-channel:read`
+
+Lists the channels inside the caller's tenant subtree: `{ "channels": [...], "count": N }`. A root-scoped caller lists one tenant with `?tenant=` (default the root tenant) through the tenant-crossing rule.
+
+##### DELETE /api/v1/automation/notify-channels/{id}
+
+**Required permission:** `notify-channel:delete`  
+**Assurance:** Strong session, no presence tap. An API key is refused.
+
+Removes a channel: `{ "deleted": "<id>" }`. `404` `NOTIFY_CHANNEL_NOT_FOUND` for an unknown channel, one outside the caller's subtree and an id that is not 32 hexadecimal characters. No tap is needed because removing a channel only removes power. A registry record that cannot be read is removed the same way, found by its storage key. The audit event `notify_channel.delete` is written first; if it cannot be recorded the channel is left unchanged (`503` `AUDIT_UNAVAILABLE`). The next notify step that names the channel is refused.
+
 #### Authenticating as a grant
 
 Send the credential as `Authorization: Bearer cfgag_<id>_<secret>`. Sending `X-API-Key` as well is refused with `400` `CONFLICTING_CREDENTIALS`. A revoked, expired, unknown or wrong credential is `401` `INVALID_AUTOMATION_GRANT` with no detail; repeated failures from one source address are throttled (`429` `THROTTLED`). The grant principal has no permissions.
@@ -3338,7 +3846,7 @@ Every queued command carries the owner tenant, version and approval hash that we
 
 Starts one pinned workflow version as a restricted execution under the run tenant. Body: `version` (required, an exact semantic version; there is no latest) and `inputs` (values for the workflow's declared inputs, at most 64, each at most 4096 encoded bytes). The restricted mode, the run, the grant and the ceiling are never request fields.
 
-`202 Accepted`: `execution_id`, `tenant_id`, `owner_tenant`, `workflow_name`, `version`, `approval_hash` and `status`. Read it with `/executions/{exec_id}`.
+`202 Accepted`: `execution_id`, `tenant_id`, `owner_tenant`, `workflow_name`, `version`, `approval_hash` and `status`. Read it with `/executions/{exec_id}`. The execution's `run_record` names `started_by` `{"kind": "automation_grant", "id": "<grant ID>"}`, `authority` `grant`, the `version` and, for an inherited version, `owner_tenant` (see [run record](#post-apiv1workflowsidexecute)).
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -3346,7 +3854,7 @@ Starts one pinned workflow version as a restricted execution under the run tenan
 | 400 | `INPUT_REFUSED`, `INVALID_INPUTS` | An input is undeclared, too large, too many, or fails the declared type, options or required rule (the message names the field, never the value) |
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
-| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` |
+| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
 | 422 | `WORKFLOW_NOT_RESTRICTED_SAFE` | A step type is not allowed in restricted automation; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The workflow engine is not wired or authorization data is unavailable |
 
@@ -3391,7 +3899,14 @@ One setting for the whole cell, off by default. `GET` returns `{ "enabled": fals
 
 #### Start a rollout
 
-`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute. The start is refused, and no rollout record is created, in these cases:
+`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+**Required permission:** `installer:dispatch:steward`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="installer:dispatch:steward"` in the challenge. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` share the permission but take no tap.
+
+The start is refused, and no rollout record is created, in these cases:
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -3419,7 +3934,7 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
 
-Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
+Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results. A published run reads, pins and dispatches the script version from the library of the tenant that owns the workflow version: the run tenant for its own workflow, the owner tenant for an ancestor's version run in a descendant. A same-id script in the run tenant's library is never used for an ancestor's version, and a script only the run tenant holds is not found for it.
 
 #### cfg commands
 
@@ -3437,8 +3952,13 @@ Step `config` keys in both places: `script_id` (required), `script_version` (req
 | `cfg automation pending [--kind script\|workflow] [--show-diff]` | `GET /api/v1/automation/approvals/scripts/pending`, or the workflow approvals list with `--kind workflow` |
 | `cfg automation mode get [--kind script\|workflow]` | `GET /api/v1/automation/libraries/{kind}/mode` |
 | `cfg automation mode set <signed\|approve\|comment> [--kind script\|workflow]` | `PUT /api/v1/automation/libraries/{kind}/mode` |
+| `cfg automation notify-channel add --name <name> --channel-url <url> [--tenant <id>]` | `POST /api/v1/automation/notify-channels` |
+| `cfg automation notify-channel list [--tenant <id>]` | `GET /api/v1/automation/notify-channels` |
+| `cfg automation notify-channel remove <id>` | `DELETE /api/v1/automation/notify-channels/{id}` |
 
-Workflow publication is a web ceremony; `cfg` has no publish command.
+The `add` command never prints the channel URL back, and removes it from any error text.
+
+Workflow publication is a passkey ceremony over a web session. `cfg workflow publish <id> <version> --authenticator <name>` drives it with a software authenticator (see [Workflow Operations](../administration/workflows.md#cfg-workflow-publish)).
 
 ### Cluster Management
 

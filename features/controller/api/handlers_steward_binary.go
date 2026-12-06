@@ -663,8 +663,9 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 // handleGetStewardBinaryPublic handles GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=<tenantID>.
 // No authentication is required — the binary's Ed25519 signature authenticates the content
 // at the steward side. The required tenant parameter identifies which namespace to serve from.
-// Stewards that self-fetch a desired_version request it; a pushed upgrade's download_url
-// names handleGetStewardBinaryAuthenticated instead. (Issue #1948)
+// Stewards of older releases self-fetch from it, and a steward of this release falls back
+// to it when handleGetStewardBinaryAuthenticated's route answers 404 under every tenant.
+// (Issue #1948)
 //
 // Intentionally pre-authentication: there is no caller identity to scope by
 // (unauthenticated steward download path, upgrade flow), and the binary's

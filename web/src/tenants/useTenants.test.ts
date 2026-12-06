@@ -2,7 +2,9 @@
 // Copyright 2026 Jordan Ritz
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { renderHook, waitFor } from '@testing-library/react'
 import {
+  useTenantList,
   parseTenantInfo,
   parseTenantList,
   parsePendingDeletion,
@@ -482,5 +484,35 @@ describe('approveTenantDeletion', () => {
     await expect(approveTenantDeletion('client-4')).rejects.toThrow(
       'hold period has not yet elapsed',
     )
+  })
+})
+
+describe('useTenantList options', () => {
+  const suspended = { id: 'c1', name: 'C', parent_id: 'p', status: 'suspended', directly_suspended: true }
+
+  it('fetches nothing while disabled, then fetches once enabled', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, { data: [suspended] })))
+    const { result, rerender } = renderHook(({ on }: { on: boolean }) => useTenantList({ enabled: on }), {
+      initialProps: { on: false },
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(result.current.loading).toBe(false)
+    expect(result.current.tenants).toEqual([])
+    rerender({ on: true })
+    await waitFor(() => expect(result.current.tenants).toHaveLength(1))
+  })
+
+  it('skips the per-suspended-tenant deletion requests when asked, and makes them by default', async () => {
+    fetchMock.mockImplementation((input) =>
+      Promise.resolve(String(input) === '/api/v1/tenants' ? jsonResponse(200, { data: [suspended] }) : jsonResponse(404, {})),
+    )
+    const lite = renderHook(() => useTenantList({ pendingDeletion: false }))
+    await waitFor(() => expect(lite.result.current.tenants).toHaveLength(1))
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual(['/api/v1/tenants'])
+
+    fetchMock.mockClear()
+    const full = renderHook(() => useTenantList())
+    await waitFor(() => expect(full.result.current.tenants).toHaveLength(1))
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual(['/api/v1/tenants', '/api/v1/tenants/c1/delete'])
   })
 })

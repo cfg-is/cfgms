@@ -34,6 +34,7 @@
  *   /installer       → AppShell layout → InstallerPage
  *   /api-keys        → AppShell layout → ApiKeysView (Issue #5441)
  *   /automation/grants → AppShell layout → AutomationGrantsView (Issue #5855)
+ *   /automation/notify-channels → AppShell layout → NotifyChannelsView (Epic #6490)
  *   /directory/users, /directory/groups → AppShell layout → UsersPage / GroupsPage (Issue #5565)
  *   /directory/credentials → AppShell layout → CredentialsPage (Issue #5566)
  *   /osquery         → AppShell layout → OsqueryView (Issue #5460)
@@ -96,6 +97,7 @@ import EmailDeliveryView from './tenants/EmailDeliveryView.tsx'
 import InstallerPage from './installer/InstallerPage.tsx'
 import ApiKeysView from './apikeys/ApiKeysView.tsx'
 import AutomationGrantsView from './automation/AutomationGrantsView.tsx'
+import NotifyChannelsView from './automation/NotifyChannelsView.tsx'
 import OsqueryView from './osquery/OsqueryView.tsx'
 import ProfilesView from './hyperv/ProfilesView.tsx'
 import CockpitView from './cockpit/CockpitView.tsx'
@@ -152,6 +154,7 @@ function App() {
                   <Route path="installer" element={<InstallerPage />} />
                   <Route path="api-keys" element={<ApiKeysView />} />
                   <Route path="automation/grants" element={<AutomationGrantsView />} />
+                  <Route path="automation/notify-channels" element={<NotifyChannelsView />} />
                   <Route path="directory/users" element={<UsersPage />} />
                   <Route path="directory/groups" element={<GroupsPage />} />
                   <Route path="directory/credentials" element={<CredentialsPage />} />

@@ -11,6 +11,10 @@ services:
       POSTGRES_USER: cfgms_test
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_INITDB_ARGS: "--auth-host=md5"
+    # The data volume (postgres_test_data) is a 512m tmpfs. The default
+    # max_wal_size (1GB) does not fit in it, so the WAL is capped at a quarter
+    # of the volume.
+    command: ["postgres", "-c", "max_wal_size=128MB", "-c", "min_wal_size=32MB"]
     ports:
       - "5433:5432"  # Use non-standard port to avoid conflicts
     volumes:

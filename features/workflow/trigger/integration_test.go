@@ -302,7 +302,7 @@ func setupIntegrationTest(t *testing.T) *IntegrationTestSuite {
 	// features/controller/api/handlers_workflows.go.
 	router.Use(testTenantHeaderMiddleware)
 	sub := router.PathPrefix("/triggers").Subrouter()
-	apiHandler.RegisterRoutes(sub)
+	apiHandler.RegisterGatedRoutes(sub, passThroughGate)
 
 	// Create test server
 	server := httptest.NewServer(router)

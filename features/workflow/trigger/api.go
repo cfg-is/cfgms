@@ -31,27 +31,42 @@ func NewAPIHandler(triggerManager TriggerManager) *APIHandler {
 	}
 }
 
-// RegisterRoutes registers all trigger API routes with the router.
-// Expects router to be a subrouter already scoped to the /triggers prefix
-// (e.g. api.PathPrefix("/triggers").Subrouter()), so all paths here are relative.
-func (api *APIHandler) RegisterRoutes(router *mux.Router) {
+// Gate actions RegisterGatedRoutes passes to its wrap function. Creating and
+// updating a trigger are separate from the rest of the management routes so a
+// caller can hold one without the other (ADR-036 Amendment 3).
+const (
+	ActionManage = "manage"
+	ActionCreate = "create"
+	ActionUpdate = "update"
+)
+
+// RegisterGatedRoutes registers all ten trigger API routes on router, which must be a
+// subrouter already scoped to the /triggers prefix (api.PathPrefix("/triggers").Subrouter()),
+// so all paths here are relative. Every handler passes through wrap with the action that
+// route needs: ActionCreate for POST
+// "", ActionUpdate for PUT /{id} and ActionManage for the other eight. The
+// caller decides what each action means, so this package names no permission.
+func (api *APIHandler) RegisterGatedRoutes(router *mux.Router, wrap func(action string, h http.Handler) http.Handler) {
+	handle := func(path, action string, fn http.HandlerFunc, method string) {
+		router.Handle(path, wrap(action, fn)).Methods(method)
+	}
 	// Health check (must be before {id} routes to avoid conflicts)
-	router.HandleFunc("/health", api.handleHealthCheck).Methods("GET")
+	handle("/health", ActionManage, api.handleHealthCheck, "GET")
 
 	// Trigger management endpoints
-	router.HandleFunc("", api.handleCreateTrigger).Methods("POST")
-	router.HandleFunc("", api.handleListTriggers).Methods("GET")
-	router.HandleFunc("/{id}", api.handleGetTrigger).Methods("GET")
-	router.HandleFunc("/{id}", api.handleUpdateTrigger).Methods("PUT")
-	router.HandleFunc("/{id}", api.handleDeleteTrigger).Methods("DELETE")
+	handle("", ActionCreate, api.handleCreateTrigger, "POST")
+	handle("", ActionManage, api.handleListTriggers, "GET")
+	handle("/{id}", ActionManage, api.handleGetTrigger, "GET")
+	handle("/{id}", ActionUpdate, api.handleUpdateTrigger, "PUT")
+	handle("/{id}", ActionManage, api.handleDeleteTrigger, "DELETE")
 
 	// Trigger control endpoints
-	router.HandleFunc("/{id}/enable", api.handleEnableTrigger).Methods("POST")
-	router.HandleFunc("/{id}/disable", api.handleDisableTrigger).Methods("POST")
-	router.HandleFunc("/{id}/execute", api.handleExecuteTrigger).Methods("POST")
+	handle("/{id}/enable", ActionManage, api.handleEnableTrigger, "POST")
+	handle("/{id}/disable", ActionManage, api.handleDisableTrigger, "POST")
+	handle("/{id}/execute", ActionManage, api.handleExecuteTrigger, "POST")
 
 	// Trigger execution history
-	router.HandleFunc("/{id}/executions", api.handleGetTriggerExecutions).Methods("GET")
+	handle("/{id}/executions", ActionManage, api.handleGetTriggerExecutions, "GET")
 }
 
 // handleCreateTrigger creates a new trigger

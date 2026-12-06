@@ -17,7 +17,7 @@ Submits a workflow definition file to the controller and starts an execution, pr
 cfg workflow run features/workflow/examples/simple-file-deployment.yaml --url=https://controller.example.com
 ```
 
-The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. The files in `features/workflow/examples/` are valid inputs.
+The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. A file may set `preapproved_for_automation: true` to request that [automation grants](../security/automation-grants.md#how-a-workflow-opts-in) may run the saved version; the flag is sent to the controller with the definition and stored on the version. The files in `features/workflow/examples/` are valid inputs.
 
 ### cfg workflow list
 
@@ -28,15 +28,21 @@ cfg workflow list --url=https://controller.example.com
 cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml
 ```
 
-Prints a plain-text table with columns: NAME, VERSION, STEPS.
+Prints a plain-text table with columns: NAME, VERSION, STEPS, ORIGIN, NOTE.
+
+- ORIGIN is the tenant that holds the entry; `-` is the listed tenant's own entry in its own list. When the tenant also holds a workflow of the same name that a parent shares, its own entry shows its own tenant as ORIGIN, so the two can be told apart.
+- NOTE says how the entry is held. `inherited` is an entry held by an ancestor of the listed tenant. The version a parent tenant shares prints as `inherited, shared <version>, read-only`: the tenant runs exactly that version and cannot change it from here. `shared: <version>` is an entry of the listed tenant's own that it shares with its descendants. `-` is none of these.
 
 Example output:
 
 ```
-NAME         VERSION  STEPS
-deploy-ring  1.2.0    4
-sync-entra   2.0.0    7
+NAME               VERSION  STEPS  ORIGIN  NOTE
+deploy-ring        1.2.0    4      -       shared: 1.2.0
+sync-entra         2.0.0    7      -       -
+patch-linux-fleet  1.2.0    3      msp-a   inherited, shared 1.2.0, read-only
 ```
+
+`--tenant <id>` lists a client tenant below yours; the list then holds every holder's entry for that tenant, each naming its origin. `--output json` prints the controller's response unchanged, including `origin_tenant`, `inherited`, `shared_version`, `read_only` and `shared`.
 
 When no workflows are registered, exits 0 and prints:
 
@@ -48,6 +54,7 @@ No workflows registered.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--tenant` | own tenant | List this tenant below yours (a client tenant) |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
@@ -57,7 +64,65 @@ No workflows registered.
 authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
 the session. A `cfg login` session holds no CA and is checked against the system trust
 store. The `cfg workflow` verbs that require `--url` name a URL, so the saved session does
-not apply to them.
+not apply to them. `execute`, `share`, `unshare`, `fanout`, `fanout-status`, `fanout-list` and the `trigger` verbs do not require it.
+
+`--tenant` and `--origin` values are sent URL-escaped as query parameters. An error that quotes text from the controller prints it with control characters and invisible formatting characters shown as escapes (`\x1b`, `\u202e`).
+
+### cfg workflow execute
+
+Run a workflow that is already stored on the controller, by name. (`cfg workflow run` submits a file and runs it.)
+
+```bash
+cfg workflow execute <name> [--tenant <id>] [--origin <id>] [--input key=value]...
+```
+
+The controller asks a person for a presence tap to run a workflow, and `cfg` answers the challenge through its normal step-up path (a scoped API key needs none). Prints the execution ID, the status the controller returns and the tenant it runs in, then from the run record the version that runs and, when the version belongs to another tenant, the owner tenant, and whether it ran through a share:
+
+```
+Workflow execution started
+Execution ID:  exec_1782879897336049056_1
+Workflow:      patch-linux-fleet
+Status:        running
+Tenant:        client-1
+Version:       1.2.0
+Owner tenant:  msp-a
+Shared:        yes (runs exactly the version its owner shares)
+```
+
+Run in a client tenant below yours (the run acts there with your own permissions; a root-scoped caller needs an active tenant crossing):
+
+```bash
+cfg workflow execute nightly-report --tenant client-1
+```
+
+Run the workflow a parent tenant shares, when the name is held by more than one tenant. A name held by several tenants (your own and a sharing ancestor, or several holders seen from a target tenant) is refused with `WORKFLOW_NAME_AMBIGUOUS` and nothing starts; the error lists the holders and the exact flag to add:
+
+```
+run workflow: workflow "patch-linux-fleet" is held by more than one tenant and nothing started.
+Holders: client-1, msp-a
+Name the one you mean and run it again, with one of:
+  --origin client-1
+  --origin msp-a
+```
+
+```bash
+cfg workflow execute patch-linux-fleet --tenant client-1 --origin msp-a
+```
+
+`--input key=value` gives a value to a declared input and may be repeated (a key given twice is refused). The values go in the request's `inputs` object. A value that is exactly `true` or `false` is sent as a boolean; a value in double quotes (`"true"`, `"hello world"`) is sent as the quoted text; anything else is sent as typed, so `42` and `null` arrive as the strings `"42"` and `"null"`. The controller checks the values against the declared inputs (string, enum, bool) and names each refused one.
+
+Refusals map to one sentence each: `TENANT_NOT_FOUND` (the tenant does not exist or is not inside your tenant subtree; the API gives one answer for both), `SHARED_VERSION_NOT_VERIFIED` (the shared version is no longer published by its owner), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `START_REFUSED` (nothing ran). `--output json` prints the controller's response unchanged.
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--tenant` | own tenant | Run in this tenant below yours |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
+| `--input` | — | Value for a declared input as `key=value` (repeatable) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
 
 ### cfg workflow status
 
@@ -67,24 +132,34 @@ Show the status of a single workflow execution.
 cfg workflow status <execution-id> --workflow <name> --url=https://controller.example.com
 ```
 
-The `<execution-id>` is returned by `cfg workflow run`.
+The `<execution-id>` is returned by `cfg workflow run` and `cfg workflow execute`. For an execution in a client tenant, pass `--tenant`; `--origin` names the holder when the workflow name is held by several tenants.
 
 Example output:
 
 ```
 execution_id:  exec_1782879897336049056_1
 workflow:      deploy-ring
+tenant:        client-1
 status:        running
 current_step:  step-canary
 started_at:    2026-07-01T10:00:00Z
 error:         -
+started_by:    user acct-1
+authority:     caller
+version:       1.2.0
+owner_tenant:  msp-a
+shared:        yes (runs exactly the version its owner shares)
 ```
+
+`started_by` is the kind (`user` or `api_key`) and id of who started the run, `authority` is what it ran with, `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
 
 **Flags:**
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
+| `--tenant` | own tenant | Read the execution in this tenant below yours |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
@@ -94,7 +169,7 @@ error:         -
 Cancel a running workflow execution.
 
 ```bash
-cfg workflow cancel <execution-id> --workflow <name> --url=https://controller.example.com
+cfg workflow cancel <execution-id> --workflow <name> [--tenant <id>] [--origin <id>] --url=https://controller.example.com
 ```
 
 Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
@@ -110,9 +185,49 @@ Cancelled execution exec_1782879897336049056_1
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
+| `--tenant` | own tenant | Cancel the execution in this tenant below yours (the cancel acts there) |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow share
+
+Share one published version of a workflow of your own tenant with every tenant below it.
+
+```bash
+cfg workflow share patch-linux-fleet --version 1.2.0 --authenticator agent-1
+```
+
+Sends `PUT /api/v1/workflows/{name}/share` with `{"version":"1.2.0"}`. The controller asks for a presence tap, and `cfg` answers it through its normal step-up path. Prints what was shared and who now runs it:
+
+```
+Workflow shared
+Name:          patch-linux-fleet
+Version:       1.2.0
+Owner tenant:  msp-a
+Content hash:  sha256:...
+Tenants below msp-a now run exactly version 1.2.0 of patch-linux-fleet in their own tenant.
+```
+
+Descendants run exactly this version, not a later one; sharing again with another version moves the pin. Each refusal prints one sentence with its code: `WORKFLOW_VERSION_NOT_FOUND` (your tenant stores no such version), `WORKFLOW_VERSION_NOT_PUBLISHED` (publish it first), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the publication no longer verifies; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `WORKFLOW_SHARE_UNAVAILABLE` (the root tenant cannot share). `--version` takes only `MAJOR.MINOR.PATCH` in plain digits, with no leading zeros and no pre-release or build suffix, and is sent as typed; anything else is refused before anything is sent.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--version` | — | Published version to share, `MAJOR.MINOR.PATCH` (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow unshare
+
+Withdraw the share of a workflow of your own tenant; no presence tap.
+
+```bash
+cfg workflow unshare patch-linux-fleet
+```
+
+Prints `Workflow patch-linux-fleet is no longer shared (was version 1.2.0). Runs already started continue.` The command takes the same connection flags as `share`. A workflow your tenant does not share is refused with the controller's `404` text.
 
 ### cfg workflow publish
 
@@ -311,26 +426,246 @@ For every verb that takes an id, a `404` from the controller ends with the error
 
 ---
 
+## Sharing a workflow with client tenants
+
+An MSP can make one published version of a workflow it owns available to all of its
+descendant tenants (its clients and their sites).
+
+**What the MSP does.** Store the workflow in the MSP tenant, publish the version
+(`cfg workflow publish`, above), then share that version with
+[`cfg workflow share <name> --version 1.2.0`](#cfg-workflow-share) (`PUT /api/v1/workflows/{id}/share`). Sharing needs the
+`workflow:share` permission and a passkey tap; `workflow:write` alone is not enough, and
+an API key cannot share. Only a version whose publication still verifies can be shared,
+and a version that calls other workflows (a workflow, error_workflow or composite step,
+or a workflow-level error workflow) cannot be shared at all (`WORKFLOW_NOT_SHAREABLE`).
+Sharing again with another version moves the pin; storing or publishing a newer version
+does not. [`cfg workflow unshare <name>`](#cfg-workflow-unshare) (`DELETE /api/v1/workflows/{id}/share`) withdraws the share (no tap). The MSP's
+own workflow list shows the share on its entry (`shared`: version, who shared it, when).
+The root tenant cannot share (`WORKFLOW_SHARE_UNAVAILABLE`); sharing starts at the MSP
+tenant.
+Both actions are audited under the MSP tenant (`workflow.share`, `workflow.unshare`). See the
+[REST API](../api/rest-api.md#put-apiv1workflowsidshare) for the routes.
+
+**What a client user sees and can do.** A user in a client tenant who holds
+`workflow:read` sees the shared workflow in the workflow list, marked with the MSP as
+`origin_tenant`, `shared_version` and `read_only`, and can read the pinned version. With
+`workflow:execute` the user runs it in their own tenant, at the pinned version, against
+their own tenant's devices. Every run first checks that the version is still published
+by the MSP; when the publisher was disabled or lost `workflow:publish`, or the content
+changed, the run is refused (`SHARED_VERSION_NOT_VERIFIED`). The user sees and cancels
+the runs they started this way, not runs the MSP's operators started in the tenant.
+
+**What a client cannot do.** A client cannot edit the shared workflow, its versions or the
+share: every write and share route acts in the client's own tenant. A client that saves a
+workflow under the same name creates its own workflow; both then appear in its list, each
+naming its holder, and a request by name alone is refused as ambiguous
+(`WORKFLOW_NAME_AMBIGUOUS`): the client names which one it means with
+`?origin=<client tenant>` or `?origin=<MSP tenant>`
+(`cfg workflow execute <name> --origin <tenant>`). A
+client never sees a workflow the MSP has not shared, and one MSP's shares never reach
+another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
+runs already started finish and stay readable in the client's tenant.
+
+### In the web console
+
+**Sharing from the web console.** In the workflow builder, next to Publish, a published
+version has "Share with tenants below" (the passkey tap is asked for centrally), and a shared
+workflow shows the pinned version with "Stop sharing" (after a confirm step) and, when the
+stored published version is a different one, or was saved over after it was shared, "Share this
+version" to move or refresh the pin. The list marks such an entry "Shared with tenants below".
+
+In the web console the shared workflow has an Origin column entry, "Shared by <tenant> ·
+v<version> · read-only", and its drawer offers the Run tab (with the run history) and the
+Preview tab: no builder link and no Schedule or Steps tab. Its list row has no trigger switch and no delete. The console passes
+`?origin=<holder tenant>` on every call for an entry that names an origin (get, run, history,
+status, cancel), so it never has to guess which holder of a name held twice is meant.
+
+**Running in a client tenant from the console.** The Run tab of a workflow has a "Run in"
+select, labelled "name (id)", for a user who is not root-scoped, whose own tenant has a parent
+(is not the root tenant), and who has active tenants below their own that they can open. It
+lists the user's own tenant (the default, labelled "name (id) — your tenant") and those tenants,
+active ones the user can open at any depth below, sorted by name and then ID. A root-scoped user
+and a user whose own tenant is the root tenant get no select and run in their own tenant: for
+them the API resolves a name in the target tenant only and needs a tenant crossing per MSP. The
+tenant list is read when the Run tab is shown; if it cannot be read, a one-line notice takes the
+select's place and the workflow still runs in the user's own tenant.
+
+The choice is sent as `?tenant=<tenant id>` on the execute call and on the history, status and
+cancel calls of that tab, so the history shown is that tenant's. A call for another tenant also
+names its holder: `?origin=` is the entry's origin when it has one, else the user's own tenant, so
+a workflow of the same name in the target tenant or a tenant in between cannot make the name
+ambiguous. The select is a choice on the run itself, not the shell's tenant scope switcher. A run
+being followed keeps the tenant it started in when the select is changed.
+
+The run detail shows the run record: who started it (kind and ID), the authority, the version,
+the owner tenant when the version is an ancestor's, "shared" for a run through a share, and the
+tenant it ran in. A refused tenant, an ambiguous name, a share whose publication no longer
+verifies, a tenant that cannot be resolved (start, history and status), a run that could not be
+cancelled and a share or Stop sharing the controller cannot process each show their own sentence.
+
+## Running a workflow across client tenants
+
+An MSP operator runs one of the MSP tenant's workflows in all or chosen client tenants at
+once with `POST /api/v1/workflows/{id}/fanout`: `{"all_clients": true}` for every active
+direct client of the MSP tenant (a suspended client gets no run), or `{"tenants": ["client-1", "client-2"]}` for chosen tenants of
+the MSP's subtree, plus optional `inputs` and `variables` as on a single run. It needs
+`workflow:execute` and the same passkey tap as a single run; a scoped API key needs no tap.
+The controller starts one run per client tenant. Each run acts only in its tenant, with the
+operator's permissions, and is recorded and audited there with its own outcome, so one
+failed client never hides the others. The latest version of the MSP's own workflow runs;
+a client's workflow or a workflow shared from above cannot be run this way.
+
+Every target is checked before anything starts. If any named tenant is outside the MSP's
+subtree, or does not exist, the whole request is refused with the same `TENANT_NOT_FOUND`
+answer a single run gets, and nothing runs anywhere. At most 200 tenants can be named. An
+operator or API key of the root tenant cannot fan out (`FANOUT_UNAVAILABLE`); it runs a
+workflow in one tenant at a time.
+
+**In the web console.** On the Run tab of a workflow of the user's own tenant, the "Run in"
+select (see "Running in a client tenant from the console" above) gains "All client tenants" (the active direct client tenants) and "Chosen
+tenants…" (a checklist of the tenants below the user's own) when tenants lie below the user's
+own. They are not offered for a shared (read-only) workflow, for a workflow of another tenant,
+or to a user who gets no "Run in" select (root-scoped, or in the root tenant). The run button
+then reads "Run in N tenants", and the confirm step names the tenants, says that one run starts
+in each tenant and that sending it again starts the runs again, and the console sends exactly
+the tenants it named (`{"tenants": [...]}`, for "All client tenants" too, never `all_clients`).
+More than 200 tenants are not sent: the run button is disabled and a line says that a run across
+tenants takes at most 200 tenants and to send them in groups with "Chosen tenants…". When a
+"Run in" select is shown, the confirm step of a single run names the tenant it runs in, the
+user's own included. If the tenant list changes and a selected tenant is no longer in it, the
+console drops it from the selection (a single tenant falls back to the user's own), says so in
+a notice that stays until the selection is changed or a run is started, and closes an open
+confirm step whose target changed, so the user confirms again. The confirm button sends a start
+once: a second press while the request is open sends nothing.
+
+The result replaces the single-run status: one row per tenant with the outcome (started,
+refused with its reason, or pending), the live status of the run (running, completed, failed,
+cancelled, awaiting approval), its end time and error, and an "Open run" button that opens that
+run's detail in its tenant. The view polls every 3 seconds (every 10 seconds once nothing has
+changed for 30 seconds), one read at a time, until no tenant is pending and every started run
+has ended. A read with no answer in 20 seconds counts as failed; the view stops after a `404` or
+five failed reads in a row and offers Retry. A record still `starting` with tenants pending that
+was started more than 6 minutes ago (by the controller's clock, from the `Date` header of the
+answer) and unchanged for a minute while the view watched it is shown as "These tenants were not
+attempted and will not be resumed."; the view keeps reading it and drops that line if the record
+changes. "Runs across tenants" under the Run tab lists this workflow's earlier fan-outs (with a
+Refresh button, and the read error when the list cannot be read) and opens one in the same view.
+A run that waits at an approval step shows its approval in the run detail, listed and decided
+with `?tenant=<client tenant>`; the operator who started the run is told "Someone else must
+decide this approval." If the answer to the start is lost, the console says the runs may have
+started, points to "Runs across tenants" instead of offering a retry, and reloads that list
+every 5 seconds for up to 5 minutes (it stops earlier in the two cases below). The console cannot tell who started an entry (it does not
+know the signed-in account's ID), so it never claims to have found the run. It compares with
+the list only when that list was read, with no read still open, after the previous run across
+tenants this view sent; when an entry appears that was not in it, it says "The list below was
+read after your request. A run across tenants started around <time> may be the one you sent."
+Without such an earlier list it names no entry and no time: after the first successful read it
+says "The list below was read after your request, so the console cannot tell which run is new.
+Check it before sending again." and stops reloading. If neither happens in 5 minutes it says
+that no new run appeared and asks the user to check the list with Refresh before sending again.
+
+The answer lists each client with `started` (and its execution ID) or `refused` (and a
+reason). `GET /api/v1/workflows/fanouts` lists the MSP tenant's fan-outs, and
+`GET /api/v1/workflows/fanouts/{fanout_id}` shows each client's run with its live status.
+Each run is read, cancelled and, when it stops at an approval step, approved or rejected
+with `?tenant=<client tenant>` on the execution and approval routes. If the controller
+stops while starting the runs, the fan-out record shows which clients were attempted; the
+rest stay `pending` and are not started later. The runs start while the request is
+answered, so a large fan-out takes a moment to answer. A fan-out is not repeated safely:
+if the answer is lost, check `GET /api/v1/workflows/fanouts` before sending it again, or
+every run starts a second time. One fan-out per MSP tenant can be starting at a time
+(`FANOUT_IN_PROGRESS` otherwise). See the
+[REST API](../api/rest-api.md#post-apiv1workflowsidfanout) for the routes. `cfg` offers the
+start, the status and the list, below. `cfg` has no workflow approval verbs; approve or
+reject a run that stopped at an approval step through the API routes named above.
+
+### cfg workflow fanout
+
+Run a workflow stored in your own tenant in every client tenant, or in chosen ones. Give exactly one of
+`--tenants` (comma-separated, repeatable) and `--all-clients`; both or neither is refused before anything is sent.
+
+```bash
+# Every active direct client of your tenant (a suspended client gets no run)
+cfg workflow fanout patch-linux-fleet --all-clients --authenticator agent-1
+
+# Chosen client tenants, with an input given to every run
+cfg workflow fanout patch-linux-fleet --tenants client-1,client-2 --input ring=canary --authenticator agent-1
+```
+
+The controller asks for a presence tap, which `cfg` answers through its normal step-up path. `--input key=value` follows the rule of [`cfg workflow execute`](#cfg-workflow-execute). Output:
+
+```
+Fan-out ID:  fo_0123456789abcdef0123456789abcdef
+Workflow:    patch-linux-fleet
+Version:     1.2.0
+TENANT    STATUS   EXECUTION    REASON
+client-1  started  exec_17_1    -
+client-2  refused  -            target_unavailable
+1 started, 1 refused
+```
+
+**A non-zero exit after the table means some runs did start.** The command exits non-zero when any tenant was refused, but the controller has already accepted the request and started the others; running the command again would start those a second time. Read the table first. The same holds when the answer never arrives (the connection drops or the 300-second request timeout passes) or cannot be read: the controller starts every target inside the request and goes on if `cfg` leaves, so the runs may have started; `cfg` says so and points to `cfg workflow fanout-list`. Check it before running the command again. A refused request (nothing started) prints one error and no table: `TENANT_NOT_FOUND` says at least one named tenant is not available to you (unknown or outside your tenant subtree; the answer does not say which) and nothing was started, `FANOUT_UNAVAILABLE` says a caller of the root tenant cannot fan out, and `INVALID_FANOUT_TARGETS` says the fan-out needs between 1 and 200 target tenants (also the answer when `--all-clients` finds no client tenant, or more than 200). `--output json` prints the controller's response unchanged.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--tenants` | — | Client tenants to run in, comma-separated (repeatable) |
+| `--all-clients` | false | Run in every active direct client tenant (a suspended client gets no run) |
+| `--input` | — | Value for a declared input as `key=value` (repeatable) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow fanout-status and fanout-list
+
+Follow a fan-out with its id (`fo_` and 32 hex digits; any other shape is refused locally):
+
+```bash
+cfg workflow fanout-status fo_0123456789abcdef0123456789abcdef
+cfg workflow fanout-list
+```
+
+`fanout-status` prints the fan-out and one row per tenant with the live state of its run: TENANT, STATUS (`pending`, `started` or `refused`), EXECUTION, RUN STATUS, ENDED, ERROR. When tenants are `pending` it says so: they were not attempted and are not resumed. It exits non-zero when any tenant was refused or is pending, or any run failed. `fanout-list` prints your tenant's fan-outs, newest first (at most 100): ID, WORKFLOW, VERSION, STARTED, STATE, TARGETS (the number of tenants). Both take the connection flags of `fanout` and `--output json`. The flat verb names keep a workflow called `list` or `status` addressable as `cfg workflow fanout <name>`.
+
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which require the `trigger:manage` permission. `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
-| Action | Route | Presence tap | `workflow:execute` |
-|---|---|---|---|
-| Create | `POST /api/v1/triggers` | Required | Required |
-| Update (re-target or re-schedule) | `PUT /api/v1/triggers/{id}` | Required | Required |
-| Enable | `POST /api/v1/triggers/{id}/enable` | Required | Not checked |
-| Run now | `POST /api/v1/triggers/{id}/execute` | Required | Required |
-| Disable | `POST /api/v1/triggers/{id}/disable` | Not required | Not checked |
-| Delete | `DELETE /api/v1/triggers/{id}` | Not required | Not checked |
-| Read (list, get, executions, health) | `GET` | Not required | Not checked |
+| Action | Route | Permission | Presence tap | `workflow:execute` |
+|---|---|---|---|---|
+| Create | `POST /api/v1/triggers` | `trigger:create` | Required | Required |
+| Update (re-target or re-schedule) | `PUT /api/v1/triggers/{id}` | `trigger:update` | Required | Required |
+| Enable | `POST /api/v1/triggers/{id}/enable` | `trigger:manage` | Required | Not checked |
+| Run now | `POST /api/v1/triggers/{id}/execute` | `trigger:manage` | Required | Required |
+| Disable | `POST /api/v1/triggers/{id}/disable` | `trigger:manage` | Not required | Not checked |
+| Delete | `DELETE /api/v1/triggers/{id}` | `trigger:manage` | Not required | Not checked |
+| Read (list, get, executions, health) | `GET` | `trigger:manage` | Not required | Not checked |
 
 - A human session needs strong assurance for every trigger route. The presence tap is a passkey assertion, asked for through the same step-up prompt as other tapped actions. Disable, delete and reads take no tap because stopping or removing automation is a de-escalation and a read changes nothing; they still need a strong session.
-- `trigger:manage` alone is not enough to create, update or run a trigger: the caller must also hold `workflow:execute`. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
-- A scoped API key is never asked for a tap, as for `workflow:execute`, and still needs both permissions.
+- Editing a workflow (`workflow:write`), creating a trigger (`trigger:create`), changing a trigger (`trigger:update`) and running a workflow (`workflow:execute`) are granted independently, and no permission implies another. `trigger:manage` alone cannot create or update a trigger. Creating, updating or running a trigger also needs `workflow:execute`: the caller must hold both. Holders of `trigger:manage` who used to create or update triggers need `trigger:create` and `trigger:update` granted. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
+- A scoped API key is never asked for a tap on enable, run now, disable, delete and reads, and needs `workflow:execute` for run now. An API key is refused with `403` on create and update, even when it holds `trigger:create`, `trigger:update` and `workflow:execute`: only a person with a presence tap creates or changes a trigger.
 - Every trigger records the principal that created it (`created_by`) and the principal that last updated it (`updated_by`; an update, enable or disable sets it). Both come from the authenticated caller; a `created_by` in a request body is ignored and an update keeps the original creator.
 - Triggers created before the owner was recorded have no `created_by`. They keep firing, and `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}` report them with `"ownerless": true`. The flag is computed on read and is not stored. Updating an ownerless trigger does not assign it an owner.
 
 A trigger fires the latest saved version of its workflow by name. Checking the owner's permission each time a trigger fires and pinning a trigger to a published version are not implemented.
+
+## Notify Channels for Automated Runs
+
+A notify step of a workflow started by an automation grant can send only to a channel registered in the run tenant. Any other destination, including a channel of a parent or sibling tenant, refuses the step. A step must name the registered URL exactly and must not build it from inputs or variables. The registry does not store or return the URL, but the workflow that names a channel holds it as written, so keep a secret out of the URL where the workflow is widely readable. A restricted run follows no redirect from a channel, and a failed delivery reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-steps-in-restricted-runs) for the security properties.
+
+```bash
+# Register a channel (needs a presence tap). The URL is read from a variable so it
+# stays out of shell history; cfg never prints it back.
+cfg automation notify-channel add --name ops-alerts --channel-url "$OPS_ALERTS_URL" [--tenant <id>]
+
+# List the channels of your tenant subtree (name and scheme + host; the registry returns neither the URL nor its hash)
+cfg automation notify-channel list [--tenant <id>]
+
+# Remove a channel (strong session, no tap); the next notify step naming it is refused
+cfg automation notify-channel remove <id>
+```
+
+`--tenant` is optional; a root-scoped caller must name the tenant. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
+
+In the web console the same three actions are on the **Notify channels** screen (`/automation/notify-channels`, listed in the navigation after **Automation grants**). The table shows each channel's name, destination (scheme and host), tenant, creator and creation time, with a **Remove** action behind a confirmation; removing takes effect on the next run. The register form takes a name, an address and a tenant, and saving needs the same presence tap. The form checks the registration rules above before it sends anything (limits counted in bytes); when it refuses, nothing is sent and the address stays in the field so it can be corrected. Once the request is sent the field is cleared, whatever the outcome, and the address is never shown again; while the passkey prompt is open, the pending request is held by the shared step-up handler. The screen says that a grant-started run may notify only a channel registered for the run's own tenant, that a failed delivery reports only the host, and that removing a channel takes effect on the next run. A dismissed or refused passkey step reads "The passkey step was not completed. Nothing was saved." A success answer is treated as saved even when its body cannot be read.

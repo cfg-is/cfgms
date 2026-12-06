@@ -8,6 +8,10 @@
       "Bash(./.claude/tooling/scripts/po-act.sh preflight *)",
       "Bash(./.claude/tooling/scripts/po-act.sh state *)",
       "Bash(./.claude/tooling/scripts/po-act.sh dispatch *)",
+      "Bash(./.claude/tooling/scripts/po-act.sh run-failure *)",
+      "Bash(./.claude/tooling/scripts/po-act.sh escalate *)",
+      "Bash(./.claude/tooling/scripts/po-act.sh retry-wait *)",
+      "Bash(./.claude/tooling/scripts/po-act.sh flake-note *)",
       "Bash(./.claude/tooling/scripts/po-act.sh dispatch-fix *)",
       "Bash(./.claude/tooling/scripts/po-act.sh enqueue *)",
       "Bash(./.claude/tooling/scripts/po-act.sh dequeue *)",
@@ -100,6 +104,10 @@
       "Bash(/home/jrdn/git/cfg.is/cfgms/.claude/tooling/scripts/pipeline-watch.sh watch)",
       "Bash(/home/jrdn/git/cfg.is/cfgms/.claude/tooling/scripts/pipeline-watch.sh state)",
       "Bash(/home/jrdn/git/cfg.is/cfgms/.claude/tooling/scripts/pipeline-watch.sh record-cycle *)"
+    ],
+    "ask": [
+      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start)",
+      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)"
     ]
   },
   "hooks": {

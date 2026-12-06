@@ -560,6 +560,7 @@ func (h *Handler) stepOuterSignature(c *lockedCall) (string, error) {
 	if err := c.lc.verifySignature(c.signed.Signature, data); err != nil {
 		return "unsigned", err
 	}
+	restoreOperatorProofParams(c.signed)
 	return "", nil
 }
 

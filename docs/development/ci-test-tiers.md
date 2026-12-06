@@ -51,6 +51,101 @@ budget reset mid-audit, at `reset: 1789767975`), never forcing a partial-data cu
 section below carries its own literal commands; raw JSON/JSONL is retained in
 `/tmp/ci-audit/` for anyone re-verifying a number (not committed — scratch only).
 
+## Current state: queue stubs and path gates (CI trim phase 1b, 2026-12-05)
+
+Founder decision A (2026-12-05). The inventory below is the 2026-09-18 measurement and
+still names the removed `*-pr-stub` jobs; the posters of each required context are now
+the gate jobs described in
+[the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b),
+and `scripts/test-scripts.sh` pins them per event.
+
+"Pull request now" is a pull request to develop. A pull request to main (a release; main
+has no merge queue) runs the real `integration-tests`, `security-deployment-gate`,
+`trivy-scan`, Controller Integration and `zizmor` jobs, and their gates require success.
+Those gates alone do not hold it: the develop head it merges is the commit the merge
+queue tested, which already carries the queue's passing `integration-tests`,
+`security-deployment-gate`, `unit-tests` and `Build Gate` runs. Four `release-gate-*`
+contexts, posted only by a pull request to main and passing only when the real jobs
+they need succeeded on it, are therefore required on main (ruleset 11647678; added
+right after the change that introduced them merges). See
+[Release pull requests](../../.github/workflows/README.md#release-pull-requests).
+
+| Context | Merge queue now | Pull request now | Full run |
+|---|---|---|---|
+| `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, push to main, pull request to main |
+| `steward-compat-e2e` | passing stub | stub (`fleet-e2e-pr-stub.yml`) | daily 05:00 UTC, `release/**` and `v*` pushes, dispatch |
+| `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main/develop touching `.github/**`, pull request to main |
+| `trivy-scan`, `security-deployment-gate` | scan only when a dependency, image or Trivy config input changed (`deps`); `trivy-scan` also needs `secret-scan`, which runs on every event | stub (`trivy-scan` still needs `secret-scan`) | daily 06:30 / 05:30 UTC, push to main, `v*` tags, dispatch, pull request to main |
+| `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
+| `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
+| `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch, pull request to main |
+| Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
+
+**Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their
+context on any PR that touched a doc or a workflow file, so on a code PR the stub
+passed before the real check (PR #6712: `Build Gate` 10.5 minutes early). They now
+post only when a `docs-only` job, using the base branch's filter (suite `nondocs`),
+says every file is documentation (a renamed file's old name counts, and a head that
+moved while the files were listed is not docs-only). On any other PR a stub is skipped, and a job skipped
+by its `if:` posts the raw `${{ ... }}` text of its name expression (measured on PR
+#6774), never the context. The `integration-tests` stub is gone because
+`test-suite.yml`'s gate posts that context on every PR.
+
+**Catch rates behind the decision** (45-day window of queue runs, pulled 2026-12-04 for the
+CI trim plan):
+
+- Queue `integration-tests`: 0 failures in 834 runs.
+- `steward-compat-e2e`: 13 failures, all on 2026-11-18, the day the suite was introduced
+  (bring-up); none caught a regression.
+- `zizmor` in the queue: failures were infrastructure only; workflow files rarely interact
+  across PRs, and the PR audit still runs on every `.github/**` change.
+- `trivy-scan`, `security-deployment-gate`, `nancy-scan`, `docker-security`: every failure was a
+  newly published CVE against an unchanged input, or infrastructure — the kind a daily run
+  on develop catches without blocking an unrelated PR.
+- `Controller Integration Tests (Linux)`: 1 catch in 45 days, at about 1,550 runner-min/wk.
+- Postgres: 2 unique catches, both on PRs that changed database or storage code — inside
+  the `postgres` closure, so the filter would have run the suite on both.
+
+**Accepted coverage loss.**
+
+- trivy's `misconfig` scanner no longer runs on every queue entry; a misconfiguration
+  added in a PR that touches no dependency or image input is found by the daily run. The
+  `secret` scanner still reads every pull request and queue entry: `secret-scan` in
+  `security-scan.yml` runs on every event, and the `trivy-scan` gate fails without it.
+- A regression that only `integration-tests` or `steward-compat-e2e` would catch lands, and
+  is found by the next daily run (up to 24 hours later).
+- Controller Integration and Postgres: a change outside the closure that still breaks the
+  suite (a runtime file read the marker scan does not find, a service change outside the
+  listed extras) lands and is found by the daily run. So is a flake, which now surfaces
+  later.
+- `pkg/cert`'s repository-wide architecture scanner runs in the Postgres suite but is not
+  a trigger for it; the same scanner runs in the PR unit legs on every code PR.
+- The filter script and the gate rule come from the PR's own tree (the merge-group
+  tree), as the macOS and Windows filters do, so a PR is judged by the filter it
+  ships. Today's filter lists itself, the gate scripts and every workflow as
+  always-run, but a PR can drop that rule in the same change and skip the suites.
+  The controls are review of `.github/**` and `scripts/ci-*` changes and the daily
+  runs, which use the develop tree. The same trust applies to every workflow file a
+  PR edits.
+- Nothing notifies anyone of a failed scheduled run yet (same gap as the daily Windows
+  run).
+
+**Filter on real queue entries.** `scripts/ci-path-filter.sh` was run over the last 100
+first-parent develop commits (2026-11-29 to 2026-12-05; each squash commit's
+`parent..commit` diff, with the tree checked out at the commit). Suites that would have
+run: `zizmor` 7/100, `deps` 9/100, `nancy` 7/100, `controller_integration` 68/100,
+`postgres` 49/100; 31/100 ran neither Docker suite; no entry hit a fail-closed defect.
+
+**Savings (estimate, not measured).** From the CI trim plan's per-run figures (78.5
+queue entries/wk) and the sample fractions above, net of the new daily runs: Postgres +
+schema-compat ~490 runner-min/wk (1,169 × 0.51 − 7 × 15.3), Controller Integration
+~210 (908 × 0.32 − 7 × 11.4), `steward-compat-e2e` ~290 (323 − 7 × 4.9),
+`integration-tests` ~215 (236 − 7 × 3.0), `trivy-scan` and `security-deployment-gate`
+~60, `zizmor` ~60 (27 queue + ~35 PR), nancy in the queue and daily costs ~3 more. Net ~1,320
+runner-min/wk. Queue wall clock: on the ~51% of entries that skip Postgres, the long
+pole falls from the `Build Gate` chain (Postgres 15.3 min p50) to `fleet-e2e-tests`
+(12.4 min p50), about 3 minutes per such entry.
+
 ---
 
 ## AC1: Inventory
@@ -70,7 +165,7 @@ PR sample: n=50, `2026-09-17T04:45:33Z`→`2026-09-18T21:22:01Z`. Queue sample: 
 | `unit-tests` | **PR real** (also push-main, workflow_dispatch) | ubuntu-latest | ✅ `unit-tests` | 50 | 831s / 13.85m | 899s / 14.98m |
 | `unit-tests-mq-stub` | queue (posts `unit-tests`) | ubuntu-latest | stub for ✅ above | 50 | ~instant | ~instant |
 | `integration-tests` | **queue real** (also push-main, workflow_dispatch) | ubuntu-latest | ✅ `integration-tests` | 50 | 203s / 3.38m | 217s / 3.62m |
-| `integration-tests-pr-stub` | PR (posts `integration-tests`) | ubuntu-latest | stub for ✅ above | 50 | ~instant | ~instant |
+| `integration-tests-pr-stub` (removed in CI trim phase 1b; `integration-tests-gate` posts the context) | PR (posts `integration-tests`) | ubuntu-latest | stub for ✅ above | 50 | ~instant | ~instant |
 | `cross-feature-tests` | `workflow_dispatch(test_level∈{all,full})` / push-main only | ubuntu-latest | not required | **0/50 on PR, 0/50 on queue** — never executes on either | — | — |
 | `production-readiness` | push-main / `workflow_dispatch(test_level=full)` only | ubuntu-latest | not required | 0/50 queue; 9 push-main runs found (0/9 succeeded) | — | — |
 | `synthetic-monitoring` | needs `production-readiness` | ubuntu-latest | not required | 0 executions found anywhere in history sampled | — | — |
@@ -88,9 +183,9 @@ Query: `gh run list --workflow production-gates.yml --event merge_group --limit 
 
 | Job | Trigger | Runner | Required | n | Median | P90 |
 |---|---|---|---|---|---|---|
-| `security-deployment-gate-pr-stub` | PR (posts `security-deployment-gate`) | ubuntu-latest | stub for ✅ below | 50 | ~instant | ~instant |
+| `security-deployment-gate-pr-stub` (removed in CI trim phase 1b; `security-deployment-gate-result` posts the context) | PR (posts `security-deployment-gate`) | ubuntu-latest | stub for ✅ below | 50 | ~instant | ~instant |
 | `security-deployment-gate` | **queue real** (also push-main, workflow_dispatch) | ubuntu-latest | ✅ `security-deployment-gate` | 50 | 34s / 0.56m | 38s / 0.63m |
-| `integration-tests-controller-pr-stub` | PR (posts `Controller Integration Tests (Linux)`) | ubuntu-latest | stub for ✅ below | 50 | ~instant | ~instant |
+| `integration-tests-controller-pr-stub` (removed in CI trim phase 1b; `integration-tests-controller-gate` posts the context) | PR (posts `Controller Integration Tests (Linux)`) | ubuntu-latest | stub for ✅ below | 50 | ~instant | ~instant |
 | `integration-tests-controller` | **queue real** | ubuntu-latest | ✅ `Controller Integration Tests (Linux)` | 50 | 610s / 10.17m | 645s / 10.75m |
 | `comprehensive-e2e-tests` | queue real, `needs: [integration-tests-controller]` | ubuntu-latest | not required | 50 | 170s / 2.83m | 181s / 3.02m |
 | `integration-tests-steward` (ubuntu-latest leg) | queue real, matrix | ubuntu-latest | not required | 50 | 274s / 4.57m | 301s / 5.02m |
@@ -191,7 +286,8 @@ four name shards of `cmd/steward`). Every one of them runs `go test -short -time
 
 **macOS legs run only when the PR touches the macOS package closure (PR side, current state).** The `changes` job in
 `cross-platform-build-pr.yml` emits a second output, `macos` (`true` or `false`), next to `code`; the eight macOS legs run when
-`macos == 'true'` and are skipped otherwise. The Windows legs, the e2e leg and the `code` output are unchanged. `macos` comes
+`macos == 'true'` and are skipped otherwise. The e2e leg and the `code` output are unchanged; the Windows legs have their own
+per-leg filter (below). `macos` comes
 from `scripts/macos-pr-filter.sh`, which runs `GOOS=darwin go list` on the PR merge ref. The closure is (1) the in-module
 packages in the dependency closure of the three macOS binaries (`MACOS_SHIPPED_ROOTS` in the `Makefile`, shared with
 `MACOS_SHIPPED_PKGS`), with no test-file predicate; (2) plus the in-module packages from `go list -deps -test` of those, except
@@ -215,6 +311,28 @@ A skipped macOS leg would also skip the darwin test build of closure-reachable c
 `macos-test-compile` (`make test-macos-compile`) compiles and links every macOS-shipped test binary for `darwin/arm64`
 without running it, on every code PR. `build-gate-pr-stub` needs it and accepts `skipped` only on a docs-only PR.
 
+**Windows legs run only when the PR touches that leg's closure (PR side, current state, CI trim 2026-12-04, founder decision
+F1 = A).** `changes` emits one output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`
+for the four `cmd/steward` shards, `win_rest`) from `scripts/windows-pr-filter.sh`, and each leg runs only when its output is
+`true`. A leg's test packages come from its own `make test-go-group-windows-*` target with `CFGMS_TEST_GROUP_LIST_ONLY=1` and
+`GOOS=windows`, so the filter cannot drift from what the leg runs; its closure is every in-module package of
+`GOOS=windows go list -deps -test` of those packages, with each package's directory, `testdata/` tree and embedded files, as
+for macOS. A leg also runs on its extra paths (for example `scripts/cmd-steward-shard-budget.sh` for the `cmd/steward` shards,
+`examples/ci-runners/` for `windows-rest`) and, on any `.go` change, when it holds a `GOOS=windows` test that scans the
+repository's Go source (the smoke rule: the import graph cannot see those reads). The marker is the addendum's repo-root names
+plus the relative-path reads a grep of every `GOOS=windows` test file found (`filepath.Join("..", ...)`, `"../../../docs/..."`,
+`os.ReadFile("../...")` and the like). Every test package with the marker is classified in the script as a scanner or as reviewed
+(its reads are covered by the closure or by a per-leg extra path, a temporary directory, or an untracked file); an unclassified
+one counts as a scanner. `go.mod`, `go.sum`, `Makefile`,
+`cross-platform-build-pr.yml`, `scripts/go-fetch-retry.sh` and the filter run every leg. The filter fails closed like the
+macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges each Windows leg with
+`scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
+filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
+is skipped there, and a job skipped by its `if:` posts the raw `${{ ... }}` text of its name expression, not the evaluated
+name, measured on PR #6774), because a skipped required check name on the develop head would count for
+a develop -> main pull request with the same head SHA, and a failed one would read as not green to the test cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
+`scripts/test-scripts.sh` cover the filter and the wiring.
+
 **Live root-to-owner job (PR side, current state, Issue #6464).** The eight macOS legs run as the non-root runner user, so the
 `package` module's switch from root to the Homebrew prefix owner (Issue #6459) never executes in them. The separate job
 `macos-brew-live` is not a unit-test leg and is not part of the count of eight. It runs on `macos-latest` under the same
@@ -229,12 +347,18 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 `scripts/test-scripts.sh` asserts the wiring.
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
-on `merge_group` and `workflow_dispatch`: `make build`, `make test-framework-api-sharded` and
-`make test-go-group-controller-core` against the merge commit. It no longer runs `make test-go-group-heavy-providers`
-or `make test-go-group-rest`; those groups run on every code pull request in `test-suite.yml`
-(`unit-tests-heavy-providers`, `unit-tests-rest`). `build-gate` `needs:` both `native-builds` and `postgres-integration`
-and fails unless both results are `success`. `scripts/test-scripts.sh` (`test_queue_native_build_runs_only_shard_1_content`)
-asserts all three properties. The Linux row in the table above measures the former two-shard layout.
+on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
+(api, controller-core, heavy-providers, rest) run on every code pull request in `test-suite.yml` with the same make targets and
+flags, but on the PR head only. The CI trim (2026-12-04, plan Q3, founder plan A) dropped the api and controller-core rerun on
+the merge commit, and that is a real loss of coverage, accepted for its cost: a test that passes on its PR and fails only in
+combination with what merged ahead of it now lands. Queue run 44442929275 caught
+`TestWorkflowExecute_EditedVersionNeedsPublishingAgain` that way. The same trim removed the three `TestE2EScenarios`
+scenarios from `Controller Integration Tests (Linux)` (`production-gates.yml`); the PR still runs every scenario, so that too
+is lost only on the merge commit. `build-gate` `needs:` both
+`native-builds` and `postgres-integration` and fails unless native is `success`; since CI trim phase 1b a `skipped` Postgres
+leg passes when the queue path filter printed `postgres=false` (see [Current state](#current-state-queue-stubs-and-path-gates-ci-trim-phase-1b-2026-12-05)). `scripts/test-scripts.sh`
+(`test_queue_native_build_runs_only_shard_1_content`) asserts all three properties. The Linux row in the table above measures
+the former two-shard layout.
 
 ### `security-scan.yml`
 
@@ -243,7 +367,7 @@ Queries per event, n=50 run-level each; job-level timing sampled at n=15 (PR/que
 | Job | Trigger | Runner | Required | n (sampled) | Median | P90 |
 |---|---|---|---|---|---|---|
 | `source-security-contract` | both real | ubuntu-latest | not itself required (feeds `security-validation`) | 15/15 | PR 107s/1.78m; queue 106s/1.77m | PR 110s; queue 109s |
-| `trivy-scan-pr-stub` | PR (posts `trivy-scan`) | ubuntu-latest | stub for ✅ below | 15 | 4s | 5s |
+| `trivy-scan-pr-stub` (removed in CI trim phase 1b; `trivy-scan-gate` posts the context) | PR (posts `trivy-scan`) | ubuntu-latest | stub for ✅ below | 15 | 4s | 5s |
 | `trivy-scan` | **queue real** (also push-main, tags) | ubuntu-latest | ✅ `trivy-scan` | 15 | 26s / 0.43m | 31s / 0.52m |
 | `nancy-scan` | **PR real** (confirmed running, not credential-skipping — see AC3) | ubuntu-latest | advisory | 15 | 25s | 30s |
 | `gosec-scan` | **PR real** | ubuntu-latest | advisory | 15 | 239s / 3.98m | 260s / 4.33m |
@@ -267,6 +391,10 @@ days — the path filters match often in practice (Dockerfile/go.mod/go.sum chur
 | `Weekly Dependency CVE Scan` / `Check Pinned Tool Versions` | **schedule only** | ubuntu-latest | not required | 3/3 (full population) | 23-27s / 13-19s | — |
 
 ### `codeql-analysis.yml` / `codeql-stub.yml`
+
+**Current state (CI trim, founder decision 2026-12-02):** the real analysis runs on pull requests (path-filtered), on a daily
+schedule on develop and on pushes to main. On `merge_group` the `analyze` job does not run and the `CodeQL` job posts the
+required context as a stub. The measurements below are from when the queue ran the real analysis.
 
 Query per side, n=50 run-level, n=20 job-level sample. PR (path-filtered to Go/module-graph/`.github/codeql/**`/`web/**`): `2026-09-09T14:15:34Z`→`2026-09-18T20:22:21Z` (spans 9.24 days — this workflow fires less often than the daily-active ones below). Queue (unfiltered): `2026-09-16T14:09:48Z`→`2026-09-18T21:38:23Z`.
 

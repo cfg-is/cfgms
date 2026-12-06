@@ -29,7 +29,7 @@ func TestWorkflowExecute_OutlivesRequest(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := context.WithValue(r.Context(), ctxkeys.TenantID, "tenant-a")
 		ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope("tenant-a"))
-		router.ServeHTTP(w, r.WithContext(ctx))
+		router.ServeHTTP(w, asRunner(r.WithContext(ctx)))
 	}))
 	t.Cleanup(srv.Close)
 

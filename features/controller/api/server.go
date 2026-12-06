@@ -190,6 +190,7 @@ type Server struct {
 	closeOnce                       sync.Once                                // idempotent Close
 	roleConfigStore                 cfgconfig.ConfigStore                    // Issue #2543: role-config storage under role-policies namespace
 	hypervProfileConfigStore        cfgconfig.ConfigStore                    // Issue #3785: hyperv profile storage under hyperv-profiles namespace
+	notifyChannelStore              *NotifyChannelStore                      // ADR-036 section 3: tenant notify channels for restricted workflow runs (nil: no channel is registered and every restricted notify step is refused)
 	automationGrantStore            *AutomationGrantStore                    // ADR-036 section 3: authenticates cfgag_ grant credentials (nil: every grant credential is refused)
 	contentApprovalStore            *ContentApprovalStore                    // Issue #5840: library approval modes (sole writer of the mode namespace)
 	unattendedRolloutStore          *UnattendedRolloutStore                  // Issue #6065: unattended rollout cell setting (sole writer of its namespace)
@@ -941,6 +942,7 @@ func (s *Server) setupRouter() {
 	//   POST /api/v1/stewards/{device_id}/refresh/complete    (PoP-auth in handler)
 	//   GET  /api/v1/installer/download/{platform}/{arch}
 	//   GET  /api/v1/public/steward-binaries/{version}/{platform}/{arch}
+	//   GET  /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
 
 	// Health check (no auth required) — liveness / object-presence.
 	s.router.HandleFunc("/api/v1/health", s.handleHealth).Methods("GET", "OPTIONS")
@@ -1058,8 +1060,9 @@ func (s *Server) setupRouter() {
 
 	// Steward binary public download — no auth required (Issue #1948).
 	// The binary's Ed25519 signature authenticates content at the steward side.
-	// push_steward_binary download URLs use the steward-authenticated route below; this
-	// anonymous route stays for stewards that self-fetch from it.
+	// Stewards of this release download from the steward-authenticated route below, for a
+	// pushed upgrade and for a self-fetch. This anonymous route stays for stewards of older
+	// releases, and for the self-fetch fallback when that route answers 404 under every tenant.
 	s.router.Handle(
 		"/api/v1/public/steward-binaries/{version}/{platform}/{arch}",
 		s.publicDownloadGuard.middleware(s.trustedProxies, http.HandlerFunc(s.handleGetStewardBinaryPublic)),
@@ -1069,6 +1072,7 @@ func (s *Server) setupRouter() {
 	// (stewardTenantFromPeerCertificate); the public prefix only keeps it on the base
 	// router. Budgets: 1 download in flight per steward and steward_binary_download.max_concurrent
 	// per controller node, not the anonymous guard's per-IP budgets.
+	// push_steward_binary download URLs name this route and a self-fetch requests it first.
 	s.router.HandleFunc(
 		"/api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
 		s.handleGetStewardBinaryAuthenticated,
@@ -1823,7 +1827,7 @@ func (s *Server) requestHoldsPermission(r *http.Request, permissionID string) bo
 // SetWorkflowHandler sets the workflow handler and registers workflow and trigger API routes
 // (Issue #414). Propagates the server's fleet query so that script dispatch targeting is wired
 // at setup time (Issue #609). Wires requirePermission into the handler so every workflow route
-// is RBAC-gated and the trigger subrouter carries a coarse-grained trigger:manage gate (Issue #2725).
+// is RBAC-gated and the trigger routes are gated per route: trigger:create, trigger:update and trigger:manage (Issue #2725).
 // Call this after New() returns but before Start() is called.
 func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	s.mu.Lock()
@@ -1842,8 +1846,11 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}
 	h.SetRequirePermFn(s.requirePermission)
 	h.SetTenantResolution(s.rootTenantID, s.selectAuthorizedTenant)
+	h.SetTargetTenantResolution(s.selectWorkflowTargetTenant, s.workflowLibraryChain)
 	h.SetAuditManager(s.auditManager)
 	h.SetPermissionCheck(s.requestHoldsPermission)
+	h.SetWorkflowSharing(s.workflowAncestors, s.VerifyWorkflowPublication)
+	h.SetFanoutTargetResolution(s.selectFanoutTargets, s.fanoutTargetStillAllowed)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
 	if err := h.RegisterWorkflowRoutes(workflowRouter); err != nil {
 		// SetRequirePermFn was just called above with a non-nil gate, so this is
@@ -1853,16 +1860,16 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
 	triggerRouter := s.apiRouter.PathPrefix("/triggers").Subrouter()
-	triggerRouter.Use(s.requirePermission("trigger", "manage"))
-	h.RegisterTriggerRoutes(triggerRouter)
-	if h.triggerAPI != nil {
-		// New() validated every presence exemption except the ones whose routes are
-		// registered here (latePresenceExemptPermissions); a stale trigger exemption
-		// must still fail loudly rather than silently leave a route untapped or gated
-		// by a name that no longer exists (Issue #6488).
-		if err := s.validateLatePresenceExemptRoutes(); err != nil {
-			panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
-		}
+	h.RegisterTriggerRoutes(triggerRouter, s.requirePermission)
+	// New() validated every presence exemption except the ones whose routes are
+	// registered here (latePresenceExemptPermissions); a stale exemption must still fail
+	// loudly rather than silently leave a route untapped or gated by a name that no
+	// longer exists (Issue #6488). The workflow routes are always registered; the
+	// trigger routes only with a trigger manager.
+	if err := s.validatePresenceExemptRoutesFor(func(perm string) bool {
+		return latePresenceExemptPermissions[perm] && (perm != "trigger:manage" || h.triggerAPI != nil)
+	}); err != nil {
+		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
 	s.logger.Info("Workflow and trigger API routes registered")
 }
@@ -2031,6 +2038,22 @@ func (s *Server) SetAutomationGrantStore(st *AutomationGrantStore) {
 // wired.
 func (s *Server) AutomationGrantStore() *AutomationGrantStore {
 	return s.grantStoreOrNil()
+}
+
+// SetNotifyChannelStore wires the store that holds the tenants' notify channels.
+// Until it is set the notify channel routes answer 503 and no restricted workflow
+// run can deliver a notify step.
+func (s *Server) SetNotifyChannelStore(st *NotifyChannelStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifyChannelStore = st
+}
+
+// NotifyChannelStore returns the wired notify channel store, or nil when none is wired.
+func (s *Server) NotifyChannelStore() *NotifyChannelStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.notifyChannelStore
 }
 
 // SetRegistry wires the active-steward connection registry so that

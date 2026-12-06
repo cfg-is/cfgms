@@ -13,6 +13,7 @@ import (
 
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,11 @@ func newTestService(t *testing.T, opts ...func(*Config)) (*Service, *testControl
 	return svc, cp
 }
 
+// testRoot returns a well-formed aggregate root (64 lowercase hex) derived from seed.
+func testRoot(seed string) string {
+	return sdna.FragmentHash([]byte(seed))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -150,35 +156,37 @@ func TestHeartbeatService_HashMismatchCallback(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// First heartbeat — no previous hash, callback must NOT fire.
+	initial := testRoot("initial")
+
+	// First heartbeat — no expected hash yet, callback must NOT fire.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-3",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-initial",
+		StewardID:        "steward-3",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: initial,
 	}))
 	assert.False(t, mismatchCalled, "callback must not fire on initial heartbeat")
 
 	// Simulate controller acknowledging a full sync by updating the expected hash.
-	svc.SetExpectedDNAHash("steward-3", "hash-initial")
+	svc.SetExpectedDNAHash("steward-3", initial)
 
-	// Second heartbeat with same hash — no mismatch.
+	// Second heartbeat with same root — no mismatch.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-3",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-initial",
+		StewardID:        "steward-3",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: initial,
 	}))
-	assert.False(t, mismatchCalled, "callback must not fire when hash matches expected")
+	assert.False(t, mismatchCalled, "callback must not fire when root matches expected")
 
-	// Third heartbeat with unexpected hash change — mismatch.
+	// Third heartbeat with unexpected root change — mismatch.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-3",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-unexpected",
+		StewardID:        "steward-3",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: testRoot("unexpected"),
 	}))
-	assert.True(t, mismatchCalled, "callback must fire when heartbeat hash differs from expected")
+	assert.True(t, mismatchCalled, "callback must fire when heartbeat root differs from expected")
 	assert.Equal(t, "steward-3", mismatchStewardID)
 }
 
@@ -188,16 +196,76 @@ func TestHeartbeatService_NoCallbackOnEmptyHash(t *testing.T) {
 		cfg.OnDNAHashMismatch = func(_ string) { mismatchCalled = true }
 	})
 
-	// Steward sends heartbeat without a DNA hash (older steward version).
-	svc.SetExpectedDNAHash("steward-4", "some-hash")
+	// Steward sends heartbeat with neither a DNA hash nor a root (older steward version).
+	svc.SetExpectedDNAHash("steward-4", testRoot("expected"))
 	require.NoError(t, cp.sendHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
-		StewardID: "steward-4",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "", // no hash sent
+		StewardID:        "steward-4",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAHash:          "",
+		DNAAggregateRoot: "",
 	}))
 	assert.False(t, mismatchCalled,
-		"callback must not fire when heartbeat carries no DNA hash (backward compat)")
+		"callback must not fire when heartbeat carries no DNA hash or root (backward compat)")
+}
+
+// TestHeartbeatService_NoRootNeverMismatches verifies that only a well-formed
+// DNAAggregateRoot is compared with the expected hash: an empty or malformed
+// root never reports a mismatch, whatever DNAHash carries.
+func TestHeartbeatService_NoRootNeverMismatches(t *testing.T) {
+	var calls []string
+	svc, cp := newTestService(t)
+	svc.SetOnDNAHashMismatch(func(stewardID string) { calls = append(calls, stewardID) })
+	ctx := context.Background()
+
+	const id = "steward-noroot"
+	expected := testRoot("expected")
+	svc.SetExpectedDNAHash(id, expected)
+
+	for i, flatHash := range []string{"flat-hash-1", "flat-hash-2", testRoot("flat")} {
+		require.NotEqual(t, expected, flatHash)
+		require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAHash: flatHash,
+		}))
+		assert.Empty(t, calls, "heartbeat %d with empty root must not mismatch", i)
+		status, ok := svc.GetStatus(id)
+		require.True(t, ok)
+		assert.Equal(t, flatHash, status.DNAHash, "status.DNAHash must record the heartbeat's DNAHash")
+	}
+
+	valid := testRoot("other")
+	malformed := []struct {
+		name string
+		root string
+	}{
+		{"too short", valid[:63]},
+		{"uppercase hex", strings.ToUpper(valid)},
+		{"non-hex char", valid[:63] + "g"},
+		{"65 chars", valid + "0"},
+		{"newline", valid[:32] + "\n" + valid[33:]},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, sdna.IsValidAggregateRoot(tc.root), "fixture must be malformed")
+			flatHash := "flat-" + tc.name
+			require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+				StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+				DNAHash: flatHash, DNAAggregateRoot: tc.root,
+			}))
+			assert.Empty(t, calls, "malformed root must not mismatch")
+			status, ok := svc.GetStatus(id)
+			require.True(t, ok)
+			assert.Equal(t, flatHash, status.DNAHash)
+		})
+	}
+
+	// Positive control: a valid differing root does mismatch, exactly once.
+	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+		DNAHash: "flat-final", DNAAggregateRoot: valid,
+	}))
+	assert.Equal(t, []string{id}, calls, "a valid differing root must call the mismatch callback exactly once")
 }
 
 func TestHeartbeatService_GetAllStatusesDNAHash(t *testing.T) {
@@ -260,7 +328,7 @@ func TestSetExpectedDNAHash_UnknownSteward(t *testing.T) {
 
 // TestHeartbeatService_SetOnDNAHashMismatch_WorksAfterConstruction verifies that
 // SetOnDNAHashMismatch can be called after construction (late-wiring) and that
-// the registered callback fires on subsequent hash mismatches (Issue #2524).
+// the registered callback fires on subsequent root mismatches (Issue #2524).
 func TestHeartbeatService_SetOnDNAHashMismatch_WorksAfterConstruction(t *testing.T) {
 	// Create service WITHOUT a mismatch callback in the Config.
 	svc, cp := newTestService(t)
@@ -273,32 +341,33 @@ func TestHeartbeatService_SetOnDNAHashMismatch_WorksAfterConstruction(t *testing
 	})
 
 	// Prime the expected hash so mismatch detection is active.
-	svc.SetExpectedDNAHash("steward-latewire", "hash-expected")
+	expected := testRoot("expected")
+	svc.SetExpectedDNAHash("steward-latewire", expected)
 
-	// Heartbeat with matching hash — no trigger.
+	// Heartbeat with matching root — no trigger.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-latewire",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-expected",
+		StewardID:        "steward-latewire",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: expected,
 	}))
-	assert.Empty(t, called, "late-wired callback must not fire on matching hash")
+	assert.Empty(t, called, "late-wired callback must not fire on matching root")
 
-	// Heartbeat with different hash — must trigger the late-wired callback.
+	// Heartbeat with different root — must trigger the late-wired callback.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-latewire",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-diverged",
+		StewardID:        "steward-latewire",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: testRoot("diverged"),
 	}))
 	require.Len(t, called, 1, "late-wired callback must fire exactly once on mismatch")
 	assert.Equal(t, "steward-latewire", called[0], "callback must receive the correct steward ID")
 }
 
 // TestHeartbeatService_SetOnDNAHashMismatch_ExactlyOnce is the REQUIRED TEST:
-// a heartbeat carrying a DNA hash that differs from the expected hash triggers
-// exactly one callback invocation for that steward ID; a heartbeat with a
-// matching hash triggers none (Issue #2524).
+// a heartbeat carrying an aggregate root that differs from the expected hash
+// triggers exactly one callback invocation for that steward ID; a heartbeat with
+// a matching root triggers none (Issue #2524).
 func TestHeartbeatService_SetOnDNAHashMismatch_ExactlyOnce(t *testing.T) {
 	var callCount int
 	var lastStewardID string
@@ -310,25 +379,26 @@ func TestHeartbeatService_SetOnDNAHashMismatch_ExactlyOnce(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	svc.SetExpectedDNAHash("steward-exact", "good-hash")
+	good := testRoot("good")
+	svc.SetExpectedDNAHash("steward-exact", good)
 
 	// Matching heartbeat — zero callbacks.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-exact",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "good-hash",
+		StewardID:        "steward-exact",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: good,
 	}))
-	assert.Equal(t, 0, callCount, "matching hash must not trigger callback")
+	assert.Equal(t, 0, callCount, "matching root must not trigger callback")
 
 	// Mismatching heartbeat — exactly one callback with the right steward ID.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-exact",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "diverged-hash",
+		StewardID:        "steward-exact",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: testRoot("diverged"),
 	}))
-	assert.Equal(t, 1, callCount, "mismatching hash must trigger exactly one callback")
+	assert.Equal(t, 1, callCount, "mismatching root must trigger exactly one callback")
 	assert.Equal(t, "steward-exact", lastStewardID, "callback must receive the correct steward ID")
 }
 
@@ -347,12 +417,12 @@ func TestHeartbeatService_SetOnDNAHashMismatch_ReplacesConfigCallback(t *testing
 	// Replace the Config-time callback with a different one.
 	svc.SetOnDNAHashMismatch(func(_ string) { laterCalls++ })
 
-	svc.SetExpectedDNAHash("steward-replace", "hash-A")
+	svc.SetExpectedDNAHash("steward-replace", testRoot("A"))
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "steward-replace",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-B", // mismatch
+		StewardID:        "steward-replace",
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: testRoot("B"), // mismatch
 	}))
 
 	assert.Equal(t, 0, configCalls, "Config-time callback must be replaced, not appended")
@@ -519,16 +589,17 @@ func TestHeartbeatService_LogSanitization_HashMismatchWarn(t *testing.T) {
 	id := "steward\nforged"
 
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(), DNAHash: "hash-a",
+		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(), DNAAggregateRoot: testRoot("a"),
 	}))
-	svc.SetExpectedDNAHash(id, "hash-expected")
+	// SetExpectedDNAHash accepts any string; a newline here covers sanitization of expected_hash.
+	svc.SetExpectedDNAHash(id, "expected\nhash")
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(), DNAHash: "bad\nhash",
+		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(), DNAAggregateRoot: testRoot("b"),
 	}))
 
 	entry, ok := logger.FindWarn("DNA hash mismatch detected — requesting full sync")
 	require.True(t, ok)
-	requireNoNewline(t, entry, "heartbeat_hash", "steward_id", "expected_hash")
+	requireNoNewline(t, entry, "heartbeat_root", "steward_id", "expected_hash")
 	assert.Equal(t, id, <-mismatches, "callback must receive the unsanitized steward ID")
 }
 

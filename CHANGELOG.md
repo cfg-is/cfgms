@@ -7,7 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
+  (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
+  `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as
+  execute). The controller starts one run per tenant, each locked to its tenant with its own run
+  record (new `fanout_id` field), outcome and `workflow.run` audit event; one `workflow.fanout`
+  event under the caller's tenant lists every target and its outcome. Every target is checked first:
+  a tenant outside the caller's subtree or unknown refuses the whole request with the same `404`
+  `TENANT_NOT_FOUND` and nothing starts; root-scope and root-tenant callers get `409`
+  `FANOUT_UNAVAILABLE`. A durable fan-out record (`workflow-fanouts`) is written before the first
+  run and after each target; `GET /api/v1/workflows/fanouts` lists them and
+  `GET /api/v1/workflows/fanouts/{fanout_id}` shows each run's live status. Each target is decided
+  again before its start (`target_unavailable` otherwise). The runs start inside the request, which
+  is not idempotent; the body is capped at 256 KiB and one fan-out per tenant can be starting at a
+  time on a node (`409` `FANOUT_IN_PROGRESS`) (Issue #6490).
+- `workflow.run.finished` is audited under the run tenant when a run that carries a run record
+  (manual, fan-out or automation-grant run) reaches a terminal state: the final status, execution
+  ID, who started it and the fan-out ID when set (Issue #6490).
+- A tenant can register the notify channels it owns (`POST`, `GET` and `DELETE
+  /api/v1/automation/notify-channels`; `cfg automation notify-channel add|list|remove`;
+  permissions `notify-channel:create` with a presence tap, `notify-channel:delete` and
+  `notify-channel:read`). A notify step of a grant-started workflow run is now delivered to a
+  channel registered in the run tenant and refused for every other destination; before, every
+  such step was refused. The registry stores a hash and the scheme and host of a channel URL and returns neither the
+  URL nor the hash; the workflow that names a channel holds the URL as written. A restricted
+  run follows no redirect from a channel, and a failed notify delivery reports the scheme and
+  host only (Issue #6490).
+- The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
+  navigation after Automation grants) to list, register and remove a tenant's notify channels. The
+  address is sent once and is not shown again (Issue #6490).
+
+### Changed
+
+- Creating and changing a workflow trigger have their own permissions. `POST /api/v1/triggers`
+  needs `trigger:create` and `PUT /api/v1/triggers/{id}` needs `trigger:update`; the other eight
+  trigger routes keep `trigger:manage`. Holders of `trigger:manage` need `trigger:create` and
+  `trigger:update` granted to create or change a trigger; no permission implies another. Both new
+  permissions need a presence tap and API keys can no longer create or change triggers: an API key
+  is refused with `403` on those two routes even when it holds the permission. Create and update
+  still also need `workflow:execute` (Issue #6490).
+- `GET /api/v1/workflows/approvals` and `POST /api/v1/workflows/approvals/{approval_id}/decision`
+  take `?tenant=` for a tenant-scoped caller, decided as on the workflow read and run routes, so the
+  operator who started a run in a client tenant lists and decides its approval. Before, the
+  parameter was ignored for such a caller; a value outside its subtree now answers `404`
+  `TENANT_NOT_FOUND` (Issue #6490).
+- The path segment `fanouts` is reserved for reads: `GET /api/v1/workflows/fanouts` lists fan-outs and
+  `GET /api/v1/workflows/fanouts/{x}` reads a fan-out record, so a workflow named `fanouts` can no
+  longer be read or have its executions listed through them. Create, update, delete and execute of
+  such a workflow are unchanged (Issue #6490).
+
 ## [0.10.6] - Unreleased
+
+### Added
+
+- A tenant-scoped caller can name one tenant in its own subtree with `?tenant=<id>` on the
+  workflow list, get, execute, execution list, execution get and cancel routes, and acts there with
+  its own permissions. A workflow name resolves from that tenant up to the caller's own tenant,
+  nearest holder first; list and get mark entries inherited from an ancestor with `origin_tenant`
+  and `inherited: true`. A tenant outside the caller's subtree, or unknown, answers the same `404`
+  `TENANT_NOT_FOUND`; a caller whose own tenant is the root tenant needs an ADR-025 crossing for any
+  tenant below the root. In a targeted request a name held by more than one tenant of the chain
+  answers `409` `WORKFLOW_NAME_AMBIGUOUS` until `?origin=<tenant>` names the holder (a single holder
+  is used without `origin` only when it is the caller's own tenant), and the list shows every
+  holder's entry. Execution reads and cancel show a run only to requests for which its definition
+  owner holds the name; a root-tenant caller is refused with `503` when its root-tenant membership
+  cannot be confirmed. A refused target is audited. The write and trigger routes ignore the
+  parameter for such a caller (Issue #6490).
+- Manual and automation-grant workflow executions carry a durable `run_record`: who started the run
+  (`user`, `api_key` or `automation_grant`, with the ID), the authority (`caller` or `grant`), the
+  version that ran and the owner tenant when it differs from the run tenant. A manual run is audited
+  as `workflow.run` (Issue #6490).
+- An MSP (any tenant below the root) can share one published version of a workflow it owns with all of its
+  descendant tenants: `PUT /api/v1/workflows/{id}/share` with `{"version":"<semver>"}` and
+  `DELETE /api/v1/workflows/{id}/share`, under the new permission `workflow:share` (Strong with a
+  presence tap to share, no tap to withdraw, never an API key). Only a version whose Publication
+  verifies in the owner tenant can be shared; sharing again moves the pin. The share record is
+  stored durably in the config store (`workflow-shares`). A descendant's user lists and reads the
+  pinned version (`origin_tenant`, `inherited`, `shared_version`, `read_only`) and, with
+  `workflow:execute`, runs it in their own tenant; the Publication is verified again in the owner
+  tenant before every run, and a version that no longer verifies is refused with `409`
+  `SHARED_VERSION_NOT_VERIFIED`. A descendant cannot edit the workflow or the share, a name it
+  holds itself and an ancestor shares, or two sharing ancestors, are `409`
+  `WORKFLOW_NAME_AMBIGUOUS` without `?origin=`, and an unshared workflow is indistinguishable from an unknown one.
+  The run record of such a run carries `shared: true`; `workflow.share` and `workflow.unshare` are
+  audited under the owner tenant. A version that calls other workflows cannot be shared or run
+  through a share (`409` `WORKFLOW_NOT_SHAREABLE`). The root tenant is not a sharing ancestor and
+  cannot share (`409` `WORKFLOW_SHARE_UNAVAILABLE`) (Issue #6490).
+
+### Changed
+
+- `POST /api/v1/workflows/{id}/execute` refuses a request with no authenticated principal with
+  `401` `AUTHENTICATION_REQUIRED`, and its `202` body gains `tenant_id` and `run_record`
+  (Issue #6490).
+- For a run whose workflow version is owned by another tenant (an ancestor's version run in a
+  descendant), nested workflow references resolve in the owner tenant's store, and published script
+  steps read, pin and dispatch their scripts from the owner tenant's library. Automation-grant runs
+  are unaffected: restricted runs refuse nested workflow steps (Issue #6490).
+- A client's name-only request (no `?origin=`) answers `409` `WORKFLOW_NAME_AMBIGUOUS` from the
+  moment an ancestor shares a workflow with a name the client already uses; the client names which
+  one it means with `?origin=`, and its own list entry carries `origin_tenant` (Issue #6490).
+- Workflow execution reads show a run of a workflow a tenant reaches only through a share only
+  when the run was started through that share, and the workflow list's `last_execution` of an
+  entry counts only runs of that entry's definition, so a same-named workflow of another holder
+  no longer appears there (Issue #6490).
 
 ### Removed
 
@@ -22,6 +126,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys from the step `config`. The script environment no longer carries `CFGMS_API_KEY`,
   `CFGMS_EXECUTION_ID`, `CFGMS_DEVICE_ID`, `CFGMS_TENANT_ID` or `CFGMS_CONTROLLER_URL`
   (Issue #6621).
+
+### Fixed
+
+- `POST /api/v1/workflows` and `PUT /api/v1/workflows/{id}` now accept and store
+  `preapproved_for_automation`. It was dropped on save, so no workflow could opt in to automation
+  grants and every grant start answered `409 APPROVAL_PENDING`. `cfg workflow run` sends the flag from
+  a workflow file, the YAML parse and render routes keep it, and the workflow builder has a "Request
+  automation use" checkbox and sends the stored value back on save. A save that changes the flag
+  changes the version's content hash, so an existing publication or approval no longer applies
+  (Issue #6490).
+- Execution reads no longer return Go stack traces. A running or just-finished execution served by
+  `GET /api/v1/workflows/{id}/executions`, `.../executions/{exec_id}` and the automation-run
+  execution reads carried `error_details.stack_trace` (function names and source paths of the build
+  host) and `variable_state`; only stored records were scrubbed. A live read now returns errors
+  without stack frames or variable snapshots, including errors anywhere in the returned
+  `variables` (fan-out `<step>_errors`, an error workflow's `error_details`, composite component
+  results and values copied through output and data-flow mappings), and the engine log keeps the full error. A
+  live read still returns the run's `variables`; a stored read returns none (Issue #6490).
 
 ## [0.10.5] - 2026-10-07
 

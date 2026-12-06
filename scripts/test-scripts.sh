@@ -468,6 +468,10 @@ test_executable_permissions() {
         "scripts/tier1-bootstrap_test.sh"
         "scripts/check-binary-artifacts.sh"
         "scripts/check-binary-artifacts_test.sh"
+        "scripts/changed-files.sh"
+        "scripts/changed-files_test.sh"
+        "scripts/security-precommit_test.sh"
+        "scripts/gitleaks-scan-change.sh"
         "scripts/go-fetch-retry.sh"
         "scripts/go-fetch-retry_test.sh"
         "scripts/check-docs-boundary.sh"
@@ -1192,7 +1196,14 @@ codeql_merge_group_context_ok() {
             /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
             top == "on" && /^  merge_group:/ { mg = 1; next }
             top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
-            top == "jobs" && /^    name:/ { jname[job] = val($0); next }
+            top == "jobs" && /^    name:/ {
+                jname[job] = val($0)
+                # The conditional name (CI trim phase 1b) posts CodeQL only on
+                # the listed events; count it when merge_group is one of them.
+                if (jname[job] ~ /^\$\{\{ contains\(fromJSON\(\047\[[^]]*"merge_group"[^]]*\]\047\), github\.event_name\) && \047CodeQL\047 \|\| format\(\047CodeQL \(\{0\}\)\047, github\.event_name\) \}\}$/)
+                    jname[job] = "CodeQL"
+                next
+            }
             top == "jobs" && /^    if:/ { jif[job] = val($0); hasif[job] = 1; next }
             END {
                 ok = 0
@@ -1207,6 +1218,107 @@ codeql_merge_group_context_ok() {
         [[ "$verdict" == "ok" ]] && return 0
     done
     return 1
+}
+
+# codeql_stub_behaviour_ok <codeql-analysis.yml>: the analyze job is skipped on
+# merge_group (job-level if:), and the CodeQL summary job's script exits 0 on
+# merge_group only when analyze was skipped, and off merge_group only when it
+# succeeded. The summary script is extracted and run for each case.
+codeql_stub_behaviour_ok() {
+    local wf="$1" tmp rc ev res want
+    awk '$0 == "  analyze:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: github.event_name != 'merge_group'" || return 1
+    tmp=$(mktemp -d)
+    awk '$0 == "  codeql-summary:" { on = 1; next }
+         on && /^  [a-z0-9-]+:$/ { exit }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/summary.sh"
+    if [[ ! -s "$tmp/summary.sh" ]]; then rm -rf "$tmp"; return 1; fi
+    for row in merge_group:skipped:0 merge_group:success:1 merge_group:failure:1 merge_group:cancelled:1 \
+               pull_request:success:0 pull_request:skipped:1 pull_request:failure:1 \
+               schedule:success:0 schedule:skipped:1 push:success:0 push:cancelled:1; do
+        IFS=: read -r ev res want <<< "$row"
+        rc=0
+        EVENT_NAME="$ev" ANALYZE_RESULT="$res" bash "$tmp/summary.sh" >/dev/null 2>&1 || rc=$?
+        [[ "$rc" -ne 0 ]] && rc=1
+        if [[ "$rc" != "$want" ]]; then rm -rf "$tmp"; return 1; fi
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+# The CI trim keeps two push runs that something outside these workflows
+# reads: develop-sanity's `Post-merge build check` (the cfgms-tooling test cell
+# requires that check name on the commit it deploys) and zizmor's push run on
+# .github/** (its SARIF is the code-scanning baseline GitHub's own zizmor PR
+# check compares against).
+test_post_merge_check_and_zizmor_push_kept() {
+    log_test "Testing develop-sanity keeps the Post-merge build check on push and zizmor keeps its push trigger..."
+
+    local sanity="${1:-.github/workflows/develop-sanity.yml}" zz="${2:-.github/workflows/zizmor.yml}"
+    if [[ ! -f "$sanity" || ! -f "$zz" ]]; then
+        log_fail "$sanity or $zz not found"
+        return
+    fi
+    local on_block job
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$sanity")
+    if ! grep -qE '^  push:' <<< "$on_block" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || grep -A3 -E '^  push:' <<< "$on_block" | grep -qE '^    paths'; then
+        log_fail "$sanity does not trigger on every push to main and develop (push with branches [main, develop] and no paths filter)"
+        return
+    fi
+    job=$(awk '$0 == "  build-sanity:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$sanity")
+    if ! grep -qxF '    name: Post-merge build check' <<< "$job"; then
+        log_fail "$sanity has no build-sanity job named 'Post-merge build check'"
+        return
+    fi
+    if grep -E '^    if:' <<< "$job" | grep -qvxF "    if: github.event_name == 'push'"; then
+        log_fail "build-sanity in $sanity has a job-level if: other than github.event_name == 'push'"
+        return
+    fi
+    on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$zz")
+    if ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    paths: \[ *'\.github/\*\*' *\]"; then
+        log_fail "$zz has no push trigger with branches [main, develop] and paths ['.github/**']"
+        return
+    fi
+    log_pass "develop-sanity runs 'Post-merge build check' on every push to main/develop; zizmor runs on pushes to main/develop that touch .github/**"
+}
+
+test_codeql_merge_group_stub_behaviour() {
+    log_test "Testing CodeQL skips analyze on merge_group and the CodeQL gate passes there only on a skipped analyze..."
+
+    local analysis="${1:-.github/workflows/codeql-analysis.yml}"
+    if [[ ! -f "$analysis" ]]; then
+        log_fail "CodeQL stub behaviour: $analysis not found"
+        return
+    fi
+    if ! codeql_stub_behaviour_ok "$analysis"; then
+        log_fail "CodeQL stub behaviour: analyze is not skipped on merge_group, or the CodeQL gate's exit code is wrong for an event/result pair (merge_group passes only on skipped; other events only on success)"
+        return
+    fi
+
+    # Each mutation must be rejected, or the check above proves nothing.
+    local tmp_dir label
+    tmp_dir="$(mktemp -d)"
+    sed "/^    if: github.event_name != 'merge_group'\$/d" "$analysis" > "$tmp_dir/m1.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "skipped" \]; then/if true; then/' "$analysis" > "$tmp_dir/m2.yml"
+    sed 's/if \[ "${EVENT_NAME}" = "merge_group" \]; then/if [ "${EVENT_NAME}" != "pull_request" ]; then/' "$analysis" > "$tmp_dir/m3.yml"
+    sed 's/if \[ "${ANALYZE_RESULT}" = "success" \]; then/if [ "${ANALYZE_RESULT}" != "failure" ]; then/' "$analysis" > "$tmp_dir/m4.yml"
+    for label in "m1:analyze if: removed" "m2:merge_group branch passes any result" "m3:stub branch taken off pull_request" "m4:non-merge_group passes a skipped analyze"; do
+        local m="${label%%:*}"
+        if cmp -s "$analysis" "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour mutation (${label#*:}) changed nothing in $analysis (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if codeql_stub_behaviour_ok "$tmp_dir/$m.yml"; then
+            log_fail "CodeQL stub behaviour check accepted a mutation: ${label#*:}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "CodeQL analyze is skipped on merge_group; the CodeQL gate exits 0 there only on a skipped analyze and elsewhere only on success; four mutations are rejected"
 }
 
 test_codeql_context_present_on_merge_group() {
@@ -1261,6 +1373,1284 @@ test_codeql_context_present_on_merge_group() {
     fi
 
     rm -rf "$tmp_dir"
+}
+
+# ---- CI trim phase 1b (founder decision A, 2026-12-05) ----------------------
+# Path-gated and stubbed required contexts: scripts/ci-gate-rule.sh decides a
+# gate job's verdict, scripts/ci-path-filter.sh decides which merge-queue (and
+# zizmor/nancy pull-request) suites run, and every required context has a
+# fixed set of posting jobs per event (CLAUDE.md "Stub exclusivity").
+
+# ci_gate_rule_ok <ci-gate-rule.sh>: runs the rule over event/result pairs
+# and returns 0 only when every exit code is the expected one.
+ci_gate_rule_ok() {
+    local rule="$1" row ev res stub filt chg out base want rc
+    # event|run_result|stub_events|filter_events|changes_result|filter_output|base_ref|exit
+    local -a table=(
+        "merge_group|skipped|merge_group|none||||0"
+        "merge_group|success|merge_group|none||||1"
+        "merge_group|failure|merge_group|none||||1"
+        "merge_group|cancelled|merge_group|none||||1"
+        "merge_group|skipped|pull_request,merge_group|none||||0"
+        "pull_request|skipped|pull_request,merge_group|none||||0"
+        "pull_request|success|pull_request,merge_group|none||||1"
+        "pull_request|failure|pull_request,merge_group|none||||1"
+        "push|success|merge_group|none||||0"
+        "push|skipped|merge_group|none||||1"
+        "schedule|success|pull_request,merge_group|none||||0"
+        "schedule|skipped|pull_request,merge_group|none||||1"
+        "schedule|failure|merge_group|none||||1"
+        "workflow_dispatch|cancelled|merge_group|none||||1"
+        "merge_group|skipped|pull_request|merge_group|success|false||0"
+        "merge_group|success|pull_request|merge_group|success|true||0"
+        "merge_group|success|pull_request|merge_group|success|false||0"
+        "merge_group|success|pull_request|merge_group|failure|||0"
+        "merge_group|skipped|pull_request|merge_group|success|true||1"
+        "merge_group|skipped|pull_request|merge_group|success|||1"
+        "merge_group|skipped|pull_request|merge_group|success|maybe||1"
+        "merge_group|skipped|pull_request|merge_group|failure|false||1"
+        "merge_group|skipped|pull_request|merge_group|skipped|false||1"
+        "merge_group|skipped|pull_request|merge_group|cancelled|||1"
+        "merge_group|failure|pull_request|merge_group|success|true||1"
+        "merge_group|cancelled|pull_request|merge_group|success|false||1"
+        "pull_request|skipped|pull_request|merge_group||||0"
+        "pull_request|success|pull_request|merge_group||||1"
+        "schedule|skipped|pull_request|merge_group|success|false||1"
+        "pull_request|skipped|merge_group|pull_request|success|false||0"
+        "pull_request|skipped|merge_group|pull_request|failure|||1"
+        "push|skipped|merge_group|pull_request|success|false||1"
+        "merge_group|skipped|merge_group|merge_group|success|false||2"
+        "|success|none|none||||2"
+        "pull_request|skipped|pull_request,merge_group|none|||develop|0"
+        "pull_request|success|pull_request,merge_group|none|||develop|1"
+        "pull_request|skipped|pull_request,merge_group|none|||main|1"
+        "pull_request|success|pull_request,merge_group|none|||main|0"
+        "pull_request|failure|pull_request,merge_group|none|||main|1"
+        "pull_request|skipped|pull_request|merge_group|||main|1"
+        "pull_request|success|pull_request|merge_group|||main|0"
+        "pull_request|skipped|merge_group|pull_request|success|false|main|1"
+        "pull_request|success|merge_group|pull_request|success|false|main|0"
+        "pull_request|cancelled|merge_group|pull_request|success|true|main|1"
+        "push|success|merge_group|none|||main|0"
+        "merge_group|skipped|merge_group|none|||main|0"
+    )
+    for row in "${table[@]}"; do
+        IFS='|' read -r ev res stub filt chg out base want <<< "$row"
+        rc=0
+        bash "$rule" "$ev" "$res" "$stub" "$filt" "$chg" "$out" label "$base" >/dev/null 2>&1 || rc=$?
+        if [[ "$rc" != "$want" ]]; then
+            echo "ci-gate-rule: event='${ev}' result='${res}' stub='${stub}' filter='${filt}' changes='${chg}' output='${out}' base='${base}': want exit ${want}, got ${rc}" >&2
+            return 1
+        fi
+    done
+    rc=0
+    bash "$rule" merge_group skipped merge_group none "" "" label >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -ne 2 ]]; then
+        echo "ci-gate-rule: seven arguments (no base_ref) must be a usage error (exit 2), got ${rc}" >&2
+        return 1
+    fi
+    return 0
+}
+
+test_ci_gate_rule() {
+    log_test "Testing ci-gate-rule.sh: a stub event passes only on a skipped real job, a filter event follows macos-gate-rule.sh, any other event needs success..."
+
+    local rule=scripts/ci-gate-rule.sh
+    if [[ ! -f "$rule" || ! -f scripts/macos-gate-rule.sh ]]; then
+        log_fail "$rule or scripts/macos-gate-rule.sh is missing"
+        return
+    fi
+    local err
+    if ! err=$(ci_gate_rule_ok "$rule" 2>&1 >/dev/null); then
+        log_fail "ci-gate-rule.sh: $err"
+        return
+    fi
+
+    # Each mutation must be rejected, or the table above proves nothing. The
+    # copy sits beside a copy of macos-gate-rule.sh, which it calls by path.
+    local tmp_dir label m
+    tmp_dir="$(mktemp -d)"
+    mkmut() {
+        mkdir -p "$tmp_dir/$1"
+        cp scripts/macos-gate-rule.sh "$tmp_dir/$1/"
+        sed "$2" "$rule" > "$tmp_dir/$1/ci-gate-rule.sh"
+    }
+    mkmut m1 's/    if \[ "\$run_result" = "skipped" \]; then/    if true; then/'
+    mkmut m2 's/^if \[ "\$run_result" = "success" \]; then/if [ "$run_result" != "failure" ]; then/'
+    mkmut m3 's/    if bash "\$rule" "\$changes_result"/    if true || bash "$rule" "$changes_result"/'
+    mkmut m4 's/^in_list "\$event" "\$stub_events" && is_stub=true$/:/'
+    mkmut m5 's/^in_list "\$event" "\$filter_events" && is_filter=true$/:/'
+    mkmut m6 's/^if \[ "\$event" = "pull_request" \] \&\& \[ "\$base_ref" = "main" \]; then$/if false; then/'
+    for label in "m1:stub event passes any result" "m2:other events pass a skipped real job" \
+                 "m3:filter event ignores the macos-gate-rule verdict" "m4:stub events not recognised" \
+                 "m5:filter events not recognised" "m6:a pull request to main is stubbed like one to develop"; do
+        m="${label%%:*}"
+        if cmp -s "$rule" "$tmp_dir/$m/ci-gate-rule.sh"; then
+            log_fail "ci-gate-rule mutation (${label#*:}) changed nothing in $rule (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_gate_rule_ok "$tmp_dir/$m/ci-gate-rule.sh" 2>/dev/null; then
+            log_fail "ci-gate-rule check accepted a mutation: ${label#*:}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "ci-gate-rule.sh: every event/result pair gives the expected exit code, a pull request to main needs the real job's success; six mutations are rejected"
+}
+
+# wf_job_block <workflow> <job id>: the job's lines (2-space job keys).
+wf_job_block() {
+    awk -v id="  $2:" '
+        $0 == id { on = 1; next }
+        on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }
+        on && /^[A-Za-z]/ { exit }
+        on { print }' "$1"
+}
+
+# job_if_expr: the job-level `if:` of a job block on stdin, with its
+# continuation lines (`if: >-`), without comments.
+job_if_expr() {
+    awk '/^    if:/ { on = 1; print; next }
+         on && /^      / { print; next }
+         on { exit }'
+}
+
+# ci_eval_job_name <raw name> <event>: the check-run name a job posts on
+# <event>. A required-context job outside the PR/queue events is named
+#   ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'X' || format('X ({0})', github.event_name) }}
+# so a scheduled, manual or push run on the develop head posts `X (schedule)`,
+# never a skipped `X` that a develop -> main pull request (same head SHA) would
+# count. Any other `${{` in a name, or a malformed form, is an error (exit 1).
+#
+# documentation.yml's docs-only stubs use a second form,
+#   ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'X' || 'X (not a docs-only pull request)' }}
+# which posts X only on a docs-only pull request. CI_PR_SCENARIO picks the
+# pull request being modelled: `docs` (docs-only), `code` (code beside docs)
+# or empty (either: the job may post X).
+#
+# The release gates use a third form,
+#   ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}
+# which posts X only on a pull request to main (CI_PR_BASE).
+CI_PR_SCENARIO=""
+ci_eval_job_name() {
+    ci_eval_job_name_v "$@" || return 1
+    printf '%s\n' "$CI_EVAL_NAME"
+}
+
+# ci_eval_job_name_v: ci_eval_job_name into CI_EVAL_NAME, without a
+# subshell (the posters test evaluates thousands of names).
+CI_EVAL_NAME=""
+ci_eval_job_name_v() {
+    local raw="$1" ev="$2" list ctx alt
+    CI_EVAL_NAME=""
+    local head='${{ contains(fromJSON('"'"'['
+    local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
+    local rhead="\${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '"
+    if [[ "$raw" == "$rhead"* ]]; then
+        ctx=${raw#"$rhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${rhead}${ctx}' || '${ctx} (not a release pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == main ]]; then
+            CI_EVAL_NAME="$ctx"
+        else
+            CI_EVAL_NAME="$ctx (not a release pull request)"
+        fi
+        return 0
+    fi
+    if [[ "$raw" == "$dhead"* ]]; then
+        ctx=${raw#"$dhead"}; ctx=${ctx%%"' || '"*}
+        if [[ "$raw" != "${dhead}${ctx}' || '${ctx} (not a docs-only pull request)' }}" ]]; then
+            return 1
+        fi
+        if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" != code ]]; then
+            CI_EVAL_NAME="$ctx"
+        else
+            CI_EVAL_NAME="$ctx (not a docs-only pull request)"
+        fi
+        return 0
+    fi
+    if [[ "$raw" == "$head"* ]]; then
+        list=${raw#"$head"}; list=${list%%"]')"*}
+        ctx=${raw#*"&& '"}; ctx=${ctx%%"' ||"*}
+        alt=${raw#*"|| format('"}; alt=${alt%%" ({0})', github.event_name) }}"}
+        if [[ "$alt" != "$ctx" || "$raw" != *" ({0})', github.event_name) }}" || "$raw" != *"]'), github.event_name) && '"* ]]; then
+            return 1
+        fi
+        if [[ ",$list," == *",\"$ev\","* ]]; then CI_EVAL_NAME="$ctx"; else CI_EVAL_NAME="$ctx ($ev)"; fi
+        return 0
+    fi
+    [[ "$raw" == *'${{'* ]] && return 1
+    CI_EVAL_NAME="$raw"
+}
+
+# ci_job_runs <if> <event>: whether a job with that `if:` runs on <event>.
+# Returns 0 when it runs, 1 when it is skipped and 2 when the expression
+# uses a form this evaluator does not know. The pull-request scenario comes
+# from CI_PR_SCENARIO: `docs` (every path filter output is false and the
+# docs-only classifier prints nondocs=false), `code` (nondocs=true; other
+# filter outputs may be either) or empty (any pull request). A filter output
+# that may be either counts as true: the job may run. A pull request is
+# assumed ready for review (not a draft), as every merged one is. An empty
+# `if:` runs. CI_PR_FILTERS=false models every path filter output as false
+# (a job that must run whatever the filter says). CI_PR_BASE is the pull
+# request's target branch (develop unless set).
+ci_job_runs() {
+    local e="$1" ev="$2" list atom val
+    e=${e#'${{'}; e=${e%'}}'}
+    while [[ "$e" =~ contains\(fromJSON\(\'\[([^]]*)\]\'\),\ github\.event_name\) ]]; do
+        list=${BASH_REMATCH[1]}
+        if [[ ",$list," == *",\"$ev\","* ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ github\.event_name\ (==|!=)\ \'([a-z_]+)\' ]]; do
+        if [[ "$ev" == "${BASH_REMATCH[2]}" ]]; then val=1; else val=0; fi
+        [[ "${BASH_REMATCH[1]}" == '!=' ]] && val=$(( 1 - val ))
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ needs\.([a-z0-9_-]+)\.outputs\.([a-z0-9_]+)\ (==|!=)\ \'(true|false)\' ]]; do
+        atom=${BASH_REMATCH[0]}
+        if [[ "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" == docs-only.nondocs && "$CI_PR_SCENARIO" == code ]]; then
+            [[ "${BASH_REMATCH[4]}" == true ]] && val=1 || val=0
+        elif [[ "$CI_PR_SCENARIO" == docs || "${CI_PR_FILTERS:-}" == false ]]; then
+            [[ "${BASH_REMATCH[4]}" == false ]] && val=1 || val=0
+        else
+            val=2
+        fi
+        if [[ "$val" == 2 ]]; then
+            val=1
+        elif [[ "${BASH_REMATCH[3]}" == '!=' ]]; then
+            val=$(( 1 - val ))
+        fi
+        e=${e/"$atom"/$val}
+    done
+    # CI_PR_BASE is the modelled pull request's target branch (develop unless
+    # set); github.base_ref is empty on every other event.
+    while [[ "$e" =~ github\.base_ref\ (==|!=)\ \'([a-z_/-]+)\' ]]; do
+        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == "${BASH_REMATCH[2]}" ]]; then val=1; else val=0; fi
+        [[ "${BASH_REMATCH[1]}" == '!=' ]] && val=$(( 1 - val ))
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    # The default branch is develop: github.ref is refs/heads/main only on a
+    # push to main or a dispatch run on main.
+    while [[ "$e" =~ github\.ref\ ==\ \'refs/heads/main\' ]]; do
+        if [[ "$ev" == push || "$ev" == workflow_dispatch ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    while [[ "$e" =~ startsWith\(github\.ref,\ \'refs/tags/[A-Za-z0-9._-]*\'\) ]]; do
+        if [[ "$ev" == push ]]; then val=1; else val=0; fi
+        e=${e/"${BASH_REMATCH[0]}"/$val}
+    done
+    e=${e//'always()'/1}
+    e=${e//'!cancelled()'/1}
+    e=${e//'!github.event.pull_request.draft'/1}
+    [[ -z "${e//[[:space:]]/}" ]] && return 0
+    [[ "$e" =~ ^[01\(\)\&\|\!\ ]+$ ]] || return 2
+    if (( e )); then return 0; fi
+    return 1
+}
+
+# job_raw_name: the `name:` value of a job block on stdin (the job id if none).
+job_raw_name() {
+    awk 'NR == 1 && !/^    / { next } /^    name:/ { v = $0; sub(/^    name:[[:space:]]*/, "", v); print v; exit }'
+}
+
+# ci_gate_wiring_ok <dir>: every path-gated or stubbed required context in the
+# workflows under <dir> is posted by its gate job, wired to its real job with
+# the agreed stub and filter events. Prints the first problem on stderr.
+#
+# Rows: workflow|gate job|context|real job|stub events|filter events|filter output
+# The clause that runs a real job on a pull request to main (a release; main
+# has no merge queue).
+CI_PR_TO_MAIN="(github.event_name == 'pull_request' && github.base_ref == 'main')"
+CI_GATE_ROWS=(
+    "test-suite.yml|integration-tests-gate|integration-tests|integration-tests|pull_request,merge_group|none|"
+    "steward-compat-e2e.yml|steward-compat-e2e-gate|steward-compat-e2e|steward-compat-e2e|merge_group|none|"
+    "zizmor.yml|zizmor-gate|zizmor|zizmor|merge_group|pull_request|zizmor"
+    "security-scan.yml|trivy-scan-gate|trivy-scan|trivy-scan|pull_request|merge_group|deps"
+    "production-gates.yml|security-deployment-gate-result|security-deployment-gate|security-deployment-gate|pull_request|merge_group|deps"
+    "production-gates.yml|integration-tests-controller-gate|Controller Integration Tests (Linux)|integration-tests-controller|pull_request|merge_group|controller_integration"
+)
+ci_gate_wiring_ok() {
+    local dir="$1" row wf gate ctx real stub filt key block rblock runline ev
+    for row in "${CI_GATE_ROWS[@]}"; do
+        IFS='|' read -r wf gate ctx real stub filt key <<< "$row"
+        block=$(wf_job_block "$dir/$wf" "$gate")
+        rblock=$(wf_job_block "$dir/$wf" "$real")
+        if [[ -z "$block" || -z "$rblock" ]]; then
+            echo "$wf: job $gate or $real not found" >&2; return 1
+        fi
+        local graw rraw nm
+        graw=$(job_raw_name <<< "$block")
+        rraw=$(job_raw_name <<< "$rblock")
+        for ev in ${stub//,/ } ${filt//,/ }; do
+            [[ "$ev" == none ]] && continue
+            nm=$(ci_eval_job_name "$graw" "$ev") || { echo "$wf: $gate has an unparsed name: $graw" >&2; return 1; }
+            if [[ "$nm" != "$ctx" ]]; then
+                echo "$wf: $gate is not named '$ctx' on $ev (got '$nm')" >&2; return 1
+            fi
+        done
+        for ev in pull_request merge_group schedule workflow_dispatch push; do
+            nm=$(ci_eval_job_name "$rraw" "$ev") || { echo "$wf: $real has an unparsed name: $rraw" >&2; return 1; }
+            if [[ "$nm" == "$ctx" ]]; then
+                echo "$wf: the real job $real carries the context name '$ctx' on $ev" >&2; return 1
+            fi
+        done
+        if ! grep -qE "^    if: always\(\)( |\$)" <<< "$block"; then
+            echo "$wf: $gate has no 'if: always()...' (a skipped real job would skip the gate)" >&2; return 1
+        fi
+        if ! grep -E '^    needs:' <<< "$block" | grep -qE "[[ ,]${real}[],]"; then
+            echo "$wf: $gate does not need $real, so it could report before the real job" >&2; return 1
+        fi
+        if ! grep -qF "RUN_RESULT: \${{ needs.${real}.result }}" <<< "$block"; then
+            echo "$wf: $gate does not read needs.${real}.result" >&2; return 1
+        fi
+        runline=$(grep -E '^        run: bash scripts/ci-gate-rule\.sh ' <<< "$block") || runline=""
+        # A pull request to main is a must-succeed event: the gate passes
+        # github.base_ref, and the real job runs on it.
+        if [[ "$runline" != *' "$BASE_REF"' ]] || ! grep -qxF '          BASE_REF: ${{ github.base_ref }}' <<< "$block"; then
+            echo "$wf: $gate does not pass github.base_ref to ci-gate-rule.sh" >&2; return 1
+        fi
+        if [[ ",$stub,$filt," == *",pull_request,"* ]] && ! job_if_expr <<< "$rblock" | grep -qF "$CI_PR_TO_MAIN"; then
+            echo "$wf: $real does not run on a pull request to main ($CI_PR_TO_MAIN)" >&2; return 1
+        fi
+        if [[ "$filt" == none ]]; then
+            if [[ "$runline" != "        run: bash scripts/ci-gate-rule.sh \"\$EVENT_NAME\" \"\$RUN_RESULT\" $stub none \"\" \"\" "* ]]; then
+                echo "$wf: $gate does not call ci-gate-rule.sh with stub events '$stub' and no filter events" >&2; return 1
+            fi
+        else
+            if [[ "$runline" != "        run: bash scripts/ci-gate-rule.sh \"\$EVENT_NAME\" \"\$RUN_RESULT\" $stub $filt \"\$CHANGES_RESULT\" \"\$FILTER_OUTPUT\" "* ]]; then
+                echo "$wf: $gate does not call ci-gate-rule.sh with stub events '$stub' and filter events '$filt'" >&2; return 1
+            fi
+            if ! grep -qF "FILTER_OUTPUT: \${{ needs.changes.outputs.${key} }}" <<< "$block" \
+                || ! grep -E '^    needs:' <<< "$block" | grep -qE '[[ ,]changes[],]'; then
+                echo "$wf: $gate does not need changes or read needs.changes.outputs.${key}" >&2; return 1
+            fi
+            # Fail closed: the real job runs unless the filter said exactly false,
+            # and a failed `changes` job does not skip it.
+            if ! job_if_expr <<< "$rblock" | grep -qF "needs.changes.outputs.${key} != 'false'" \
+                || ! job_if_expr <<< "$rblock" | grep -qF '!cancelled() && ('; then
+                echo "$wf: $real does not run on '!cancelled() && ... needs.changes.outputs.${key} != 'false''" >&2; return 1
+            fi
+        fi
+        # The real job never runs on a stub event: its if: must not name one
+        # (other than to exclude it with !=).
+        for ev in ${stub//,/ }; do
+            if job_if_expr <<< "$rblock" | sed "s/$(sed 's/[][\.*^$/]/\\&/g' <<< "$CI_PR_TO_MAIN")//" | grep -E "event_name == '${ev}'" >/dev/null; then
+                echo "$wf: $real's if: can be true on its stub event $ev" >&2; return 1
+            fi
+            if [[ "$ev" == merge_group ]] && ! job_if_expr <<< "$rblock" | grep -qE "^    if:.*event_name != 'merge_group'|^    if: (github|>-)"; then
+                echo "$wf: $real has no job-level if: (it would run on $ev)" >&2; return 1
+            fi
+        done
+    done
+    # Build Gate (cross-platform-build.yml): the Postgres leg is filtered on
+    # merge_group by the same rule.
+    block=$(wf_job_block "$dir/cross-platform-build.yml" build-gate)
+    if ! grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres ""' <<< "$block" \
+        || ! grep -qF 'POSTGRES_CHANGES: ${{ needs.changes.outputs.postgres }}' <<< "$block" \
+        || ! grep -qE '^    needs: \[changes, native-builds, postgres-integration\]$' <<< "$block"; then
+        echo "cross-platform-build.yml: build-gate does not apply ci-gate-rule.sh (filter event merge_group) to the Postgres leg" >&2; return 1
+    fi
+    if ! grep -qF '[[ "$NATIVE_RESULT" != "success" ]]' <<< "$block"; then
+        echo "cross-platform-build.yml: build-gate does not require a successful native build" >&2; return 1
+    fi
+    rblock=$(wf_job_block "$dir/cross-platform-build.yml" postgres-integration)
+    if ! job_if_expr <<< "$rblock" | grep -qF "needs.changes.outputs.postgres != 'false'" \
+        || ! job_if_expr <<< "$rblock" | grep -qF '!cancelled() && ('; then
+        echo "cross-platform-build.yml: postgres-integration does not run on '!cancelled() && ... postgres != 'false''" >&2; return 1
+    fi
+    return 0
+}
+
+test_ci_gate_jobs_wiring() {
+    log_test "Testing each stubbed or path-gated required context is posted by a gate that needs its real job, with the agreed stub and filter events..."
+
+    local dir=.github/workflows err
+    err=$(ci_gate_wiring_ok "$dir" 2>&1 >/dev/null) || {
+        log_fail "gate wiring: $err"
+        return
+    }
+
+    local tmp_dir label m src expr
+    tmp_dir="$(mktemp -d)"
+    # mutation|workflow|sed expression
+    local -a muts=(
+        "stub list widened (zizmor gate stubs pull_request too)|zizmor.yml|s/\"\$RUN_RESULT\" merge_group pull_request/\"\$RUN_RESULT\" merge_group,pull_request none/"
+        "gate no longer needs the real job|security-scan.yml|s/^    needs: \[changes, trivy-scan, secret-scan\]\$/    needs: [changes, secret-scan]/"
+        "gate if: always() dropped|production-gates.yml|/^  integration-tests-controller-gate:\$/,/^    if: always()\$/{/^    if: always()\$/d}"
+        "real job fails open on a failed changes job|cross-platform-build.yml|s/      !cancelled() \&\& (/      (/"
+        "real compat job runs in the merge queue|steward-compat-e2e.yml|/^    name: steward-compat-e2e (run)\$/{n;s/^    if: .*/    if: always()/}"
+        "real integration-tests job runs in the merge queue|test-suite.yml|s/^    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'/    if: github.event_name == 'merge_group' || github.event_name == 'schedule'/"
+        "filter output key swapped|production-gates.yml|s/FILTER_OUTPUT: \${{ needs.changes.outputs.controller_integration }}/FILTER_OUTPUT: \${{ needs.changes.outputs.deps }}/"
+        "gate no longer passes github.base_ref (a pull request to main is stubbed)|security-scan.yml|s/ trivy-scan \"\$BASE_REF\"\$/ trivy-scan \"\"/"
+        "real Controller Integration job no longer runs on a pull request to main|production-gates.yml|/^  integration-tests-controller:\$/,/^    steps:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label src expr <<< "$m"
+        rm -rf "$tmp_dir/wf"; mkdir -p "$tmp_dir/wf"
+        cp "$dir"/*.yml "$tmp_dir/wf/"
+        sed "$expr" "$dir/$src" > "$tmp_dir/wf/$src"
+        if cmp -s "$dir/$src" "$tmp_dir/wf/$src"; then
+            log_fail "gate wiring mutation (${label}) changed nothing in $src (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_gate_wiring_ok "$tmp_dir/wf" 2>/dev/null; then
+            log_fail "gate wiring check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "six gates and the queue Build Gate's Postgres leg are wired to their real jobs with the agreed events; ${#muts[@]} mutations are rejected"
+}
+
+# ci_context_posters <event> <workflow>...: "<check name>|<workflow>|<job id>"
+# for every job in a workflow whose `on:` lists <event> (paths filters are
+# ignored: a filtered workflow may still post), with the job name evaluated
+# for <event> (ci_eval_job_name; an unparsed name prints UNPARSED). A job
+# whose `if:` is false still posts a `skipped` run, so every job counts.
+#
+# With CI_PR_SCENARIO=docs and <event> pull_request, a workflow whose
+# pull_request trigger has `paths:` without docs/** or `paths-ignore:` with
+# docs/** does not run (a docs-only PR); with `code` every pull_request
+# workflow runs (a PR changing code and docs matches every filter here).
+ci_context_posters() {
+    local ev="$1" raw wf job cond nm mode hasdocs skip=0
+    shift
+        # One awk reads every workflow: a TRIGGER line per workflow the event
+        # triggers, then its jobs.
+        while IFS=$'\t' read -r raw wf job cond; do
+            if [[ "$raw" == TRIGGER ]]; then
+                mode="$wf"; hasdocs="$job"; skip=0
+                if [[ "$ev" == pull_request && "$CI_PR_SCENARIO" == docs ]]; then
+                    if [[ "$mode" == paths && "$hasdocs" != 1 ]] || [[ "$mode" == ignore && "$hasdocs" == 1 ]]; then
+                        skip=1
+                    fi
+                fi
+                continue
+            fi
+            [[ "$skip" == 1 ]] && continue
+            if ci_eval_job_name_v "$raw" "$ev"; then nm="$CI_EVAL_NAME"; else nm="UNPARSED ${raw}"; fi
+            ci_job_runs "$cond" "$ev"
+            case $? in
+                0) printf '%s|%s|%s\n' "$nm" "$wf" "$job" ;;
+                # A job skipped by its `if:` posts its raw name text, not
+                # the evaluated name (measured on PR #6774). A plain name is
+                # still the context, so the line is marked: no table lists
+                # a skipped poster.
+                1) printf '%s|%s|%s|skipped\n' "$raw" "$wf" "$job" ;;
+                *) printf 'UNPARSED-IF %s|%s|%s|if: %s\n' "$nm" "$wf" "$job" "$cond" ;;
+            esac
+        done < <(
+        awk -v ev="$ev" '
+            function flush(   i) {
+                if (hit) {
+                    print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
+                    for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] "\t" jif[order[i]]
+                }
+                hit = 0; inev = 0; mode = ""; hasdocs = 0; n = 0; top = ""; inif = 0
+                split("", order); split("", jname); split("", jif)
+            }
+            FNR == 1 { if (NR > 1) flush(); wf = FILENAME; sub(/.*\//, "", wf) }
+            function val(line,    v) {
+                v = line
+                sub(/^[^:]*:[[:space:]]*/, "", v)
+                sub(/[[:space:]]+#.*$/, "", v)
+                sub(/[[:space:]]+$/, "", v)
+                gsub(/^["\047]|["\047]$/, "", v)
+                return v
+            }
+            /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
+            top == "on" && $0 ~ ("^  " ev ":") { hit = 1; inev = 1; next }
+            top == "on" && /^  [A-Za-z_]+:/ { inev = 0; next }
+            top == "on" && inev && /^    paths:/ { mode = "paths"; next }
+            top == "on" && inev && /^    paths-ignore:/ { mode = "ignore"; next }
+            top == "on" && inev && /^    [A-Za-z_-]+:/ { inlist = 0 }
+            top == "on" && inev && mode != "" && /^      - [\047"]?docs\/\*\*[\047"]?/ { hasdocs = 1; next }
+            top == "jobs" && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); order[++n] = job; jname[job] = job; jif[job] = ""; inif = 0; next }
+            top == "jobs" && /^    name:/ { jname[job] = val($0); inif = 0; next }
+            top == "jobs" && /^    if:/ {
+                v = $0; sub(/^    if:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+                if (v ~ /^[>|]-?$/) { inif = 1; jif[job] = "" } else { inif = 0; jif[job] = v }
+                next
+            }
+            top == "jobs" && inif && /^      / { v = $0; sub(/^[[:space:]]+/, "", v); jif[job] = jif[job] (jif[job] == "" ? "" : " ") v; next }
+            top == "jobs" && /^    [^ ]/ { inif = 0 }
+            END { flush() }
+        ' "$@")
+}
+
+# The posting jobs per required context and event. Each line is
+# context|workflow|job; a context's lines are every job that may post it.
+#
+# merge_group: exactly one poster per context. A job skipped by its `if:`
+# posts its raw name text, so test-suite.yml's PR aggregator (skipped in the
+# queue) does not post `unit-tests` beside unit-tests-queue-stub.yml's stub.
+CI_POSTERS_MERGE_GROUP='Build Gate|cross-platform-build.yml|build-gate
+CLA signature check|cla-check.yml|cla-check
+CodeQL|codeql-analysis.yml|codeql-summary
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+fleet-e2e-tests|fleet-e2e.yml|fleet-e2e-tests
+frontend-checks|frontend-ci.yml|frontend-checks
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+steward-compat-e2e|steward-compat-e2e.yml|steward-compat-e2e-gate
+trivy-scan|security-scan.yml|trivy-scan-gate
+unit-tests|unit-tests-queue-stub.yml|unit-tests-mq-stub
+zizmor|zizmor.yml|zizmor-gate'
+# pull_request (and pull_request_target): every job that may post, across
+# all pull requests. The second poster of a context is documentation.yml's
+# docs-only stub (it posts only on a docs-only PR, checked by the tables
+# below) or codeql-stub.yml (non-Go PRs).
+CI_POSTERS_PULL_REQUEST='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+Build Gate|documentation.yml|build-gate
+CLA signature check|cla-check.yml|cla-check
+CodeQL|codeql-analysis.yml|codeql-summary
+CodeQL|codeql-stub.yml|CodeQL
+Controller Integration Tests (Linux)|documentation.yml|integration-tests-controller
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+fleet-e2e-tests|fleet-e2e-pr-stub.yml|fleet-e2e-pr-stub
+frontend-checks|frontend-ci.yml|frontend-checks
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|documentation.yml|security-deployment-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+steward-compat-e2e|fleet-e2e-pr-stub.yml|steward-compat-e2e-pr-stub
+trivy-scan|documentation.yml|trivy-scan
+trivy-scan|security-scan.yml|trivy-scan-gate
+unit-tests|test-suite.yml|unit-tests
+zizmor|zizmor.yml|zizmor-gate'
+
+# The five contexts documentation.yml used to stub: exactly one poster on a
+# docs-only PR and exactly one, the real workflow's, on a PR that changes
+# code beside docs (PR #6712: the docs stub's `Build Gate` passed 10.5
+# minutes before the real one).
+CI_POSTERS_DOCS_ONLY_PR='Build Gate|documentation.yml|build-gate
+Controller Integration Tests (Linux)|documentation.yml|integration-tests-controller
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|documentation.yml|security-deployment-gate
+trivy-scan|documentation.yml|trivy-scan'
+CI_POSTERS_CODE_AND_DOCS_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+Controller Integration Tests (Linux)|production-gates.yml|integration-tests-controller-gate
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+trivy-scan|security-scan.yml|trivy-scan-gate'
+
+# A pull request to main (a release): main requires these four contexts and
+# has no merge queue, so each must come from a job that runs the check, and
+# the real job behind every gate whose pull-request side is a stub or a
+# path filter must run.
+CI_POSTERS_MAIN_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
+integration-tests|test-suite.yml|integration-tests-gate
+security-deployment-gate|production-gates.yml|security-deployment-gate-result
+unit-tests|test-suite.yml|unit-tests'
+CI_MAIN_PR_REAL_JOBS='production-gates.yml|integration-tests-controller
+production-gates.yml|security-deployment-gate
+security-scan.yml|secret-scan
+security-scan.yml|trivy-scan
+test-suite.yml|integration-tests
+zizmor.yml|zizmor'
+
+# The release gates (main's ruleset requires each). The merge queue's runs on
+# the develop head make main's four contexts green on a develop -> main pull
+# request before its own jobs post, so each of these is posted only by a pull
+# request to main, from one job that needs the real jobs listed and passes
+# only when every one succeeded. No other event or pull request posts the
+# plain name. One per workflow: `needs:` cannot cross workflows.
+# context|workflow|job|needs (in order)
+CI_RELEASE_GATES='release-gate-production|production-gates.yml|release-gate-production|security-deployment-gate,integration-tests-controller
+release-gate-security|security-scan.yml|release-gate-security|trivy-scan,secret-scan
+release-gate-tests|test-suite.yml|release-gate-tests|unit-tests,integration-tests
+release-gate-zizmor|zizmor.yml|release-gate-zizmor|zizmor'
+
+# release_gate_jobs_ok <dir>: each release gate needs exactly its listed jobs,
+# runs whatever they returned (`if: always() && ...`) and its step passes only
+# when every needed job succeeded (its jq program, run here on sample needs).
+release_gate_jobs_ok() {
+    local dir="$1" ctx wf job needs block prog rc sample want
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "release gates: jq is not on PATH (their check is run with it)" >&2; return 1
+    fi
+    while IFS='|' read -r ctx wf job needs; do
+        block=$(wf_job_block "$dir/$wf" "$job")
+        [[ -n "$block" ]] || { echo "$wf: release gate $job not found" >&2; return 1; }
+        grep -qxF "    needs: [${needs//,/, }]" <<< "$block" \
+            || { echo "$wf: $job does not need exactly [${needs//,/, }]" >&2; return 1; }
+        grep -qxF "    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'" <<< "$block" \
+            || { echo "$wf: $job does not run with always() on a pull request to main only" >&2; return 1; }
+        grep -qxF '          NEEDS_JSON: ${{ toJSON(needs) }}' <<< "$block" \
+            || { echo "$wf: $job does not read every need's result" >&2; return 1; }
+        prog=$(sed -n 's/^          jq -e '"'"'\(.*\)'"'"' <<< "$NEEDS_JSON" > \/dev\/null$/\1/p' <<< "$block")
+        [[ -n "$prog" && $(grep -c '^          jq -e ' <<< "$block") -eq 1 ]] \
+            || { echo "$wf: $job has no single jq -e check of the needs" >&2; return 1; }
+        for sample in 'pass|{"a":{"result":"success"},"b":{"result":"success"}}' \
+                      'fail|{"a":{"result":"success"},"b":{"result":"skipped"}}' \
+                      'fail|{"a":{"result":"failure"}}' 'fail|{"a":{"result":"cancelled"}}' 'fail|{}'; do
+            want=${sample%%|*}
+            rc=0; jq -e "$prog" <<< "${sample#*|}" > /dev/null 2>&1 || rc=$?
+            if [[ "$want" == pass && "$rc" -ne 0 ]] || [[ "$want" == fail && "$rc" -eq 0 ]]; then
+                echo "$wf: $job's check gives exit $rc on needs ${sample#*|} (want $want)" >&2; return 1
+            fi
+        done
+    done <<< "$CI_RELEASE_GATES"
+}
+
+# docs_only_job_ok <documentation.yml>: the docs-only classifier fails closed
+# (nondocs=true unless the base branch's filter printed exactly false).
+docs_only_job_ok() {
+    local block
+    block=$(wf_job_block "$1" docs-only)
+    [[ -n "$block" ]] || { echo "docs-only job not found" >&2; return 1; }
+    grep -qxF '          ref: ${{ github.event.pull_request.base.sha }}' <<< "$block" \
+        || { echo "docs-only does not check out the base branch's filter" >&2; return 1; }
+    grep -qxF '          result="nondocs=true"' <<< "$block" \
+        || { echo "docs-only does not start from nondocs=true" >&2; return 1; }
+    [[ $(grep -c 'result="nondocs=false"' <<< "$block") -eq 1 ]] \
+        && grep -qF 'if [ "$status" -eq 0 ] && [ "$out" = "nondocs=false" ]; then' <<< "$block" \
+        || { echo "docs-only sets nondocs=false other than on the filter's exact false" >&2; return 1; }
+    grep -qF '[ "$listed" -eq "$CHANGED_FILES" ]' <<< "$block" \
+        || { echo "docs-only does not check the files API listed every file" >&2; return 1; }
+    grep -qF -- "--jq '.[] | [.filename, (.previous_filename // empty)] | @tsv'" <<< "$block" \
+        && grep -qF "tr '\\t' '\\n' < \"\$RUNNER_TEMP/pr-files.tsv\" > \"\$RUNNER_TEMP/pr-files.txt\"" <<< "$block" \
+        || { echo "docs-only does not classify a renamed file's old name" >&2; return 1; }
+    grep -qxF '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}' <<< "$block" \
+        && grep -qF 'if [ "$head_before" != "$HEAD_SHA" ] || [ "$head_after" != "$HEAD_SHA" ]; then' <<< "$block" \
+        || { echo "docs-only does not fail closed when the pull request head moved" >&2; return 1; }
+    # The head is read before the files are listed and again after.
+    local order
+    order=$(awk -v h="head_before=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" \
+                -v a="head_after=\$(gh api \"repos/\${REPO}/pulls/\${PR_NUMBER}\" --jq '.head.sha')" '
+        index($0, h) { print "before" } index($0, "gh api --paginate \"repos/${REPO}/pulls/${PR_NUMBER}/files\"") { print "files" }
+        index($0, a) { print "after" }' <<< "$block" | tr '\n' ' ')
+    [[ "$order" == "before files after " ]] \
+        || { echo "docs-only does not read the pull request head before and after listing its files (got: ${order})" >&2; return 1; }
+    # The jq program itself, run over a files-API page holding a rename from
+    # code into docs/: the old name reaches the filter, which says nondocs.
+    local jqprog tmp out
+    jqprog=$(sed -n "s/.*--jq '\(\.\[\] | \[.filename[^']*\)' > .*/\1/p" <<< "$block")
+    [[ -n "$jqprog" ]] || { echo "docs-only: cannot read the files-API jq program" >&2; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "docs-only: jq is not on PATH (the files-API program is checked with it)" >&2; return 1
+    fi
+    tmp=$(mktemp -d)
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"cmd/cfg/main.go"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/renamed.txt"
+    printf '%s' '[{"filename":"docs/moved.md","previous_filename":"docs/old.md"},{"filename":"docs/b.md"}]' \
+        | jq -r "$jqprog" | tr '\t' '\n' > "$tmp/docs.txt"
+    out="$(bash scripts/ci-path-filter.sh --files "$tmp/renamed.txt" nondocs 2>/dev/null) $(bash scripts/ci-path-filter.sh --files "$tmp/docs.txt" nondocs 2>/dev/null)"
+    rm -rf "$tmp"
+    [[ "$out" == "nondocs=true nondocs=false" ]] \
+        || { echo "docs-only: a rename from code into docs/ and a docs-only rename gave '${out}', want 'nondocs=true nondocs=false'" >&2; return 1; }
+}
+
+# ci_posters_ok <dir>: the posters of every required context match the
+# tables above, and no workflow defines two jobs with the same required
+# context name (a same-file sibling posts `skipped` while a needs:-delayed
+# gate is still waiting).
+# ci_posters_for <dir> <event> [scenario] [base]: ci_context_posters of every
+# workflow in <dir> into CI_POSTERS_CACHE[<event>/<scenario>], computed once
+# per ci_posters_ok call (it is the slow part).
+declare -A CI_POSTERS_CACHE=()
+ci_posters_for() {
+    local key="$2/${3:-}/${4:-develop}"
+    if [[ -z "${CI_POSTERS_CACHE[$key]+set}" ]]; then
+        # A pull request to main is modelled with every path filter output
+        # false: its real jobs must run whatever the filter says.
+        CI_POSTERS_CACHE[$key]=$(CI_PR_SCENARIO="${3:-}" CI_PR_BASE="${4:-develop}" \
+            CI_PR_FILTERS="$([[ "${4:-develop}" == main ]] && echo false)" ci_context_posters "$2" "$1"/*.yml)
+    fi
+    CI_POSTERS="${CI_POSTERS_CACHE[$key]}"
+}
+
+ci_posters_ok() {
+    local dir="$1" contexts got want f dup all
+    CI_POSTERS_CACHE=()
+    contexts=$(cut -d'|' -f1 <<< "$CI_POSTERS_MERGE_GROUP" | sort -u)
+    ci_posters_for "$dir" merge_group
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS" | sort)
+    want=$(sort <<< "$CI_POSTERS_MERGE_GROUP")
+    if [[ "$got" != "$want" ]]; then
+        echo "merge_group posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    ci_posters_for "$dir" pull_request; all="$CI_POSTERS"
+    ci_posters_for "$dir" pull_request_target
+    got=$(printf '%s\n%s\n' "$all" "$CI_POSTERS" \
+        | awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - | sort -u)
+    want=$(sort <<< "$CI_POSTERS_PULL_REQUEST")
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    local scen table five
+    five=$(cut -d'|' -f1 <<< "$CI_POSTERS_DOCS_ONLY_PR" | sort -u)
+    for scen in docs code; do
+        if [[ "$scen" == docs ]]; then table="$CI_POSTERS_DOCS_ONLY_PR"; else table="$CI_POSTERS_CODE_AND_DOCS_PR"; fi
+        ci_posters_for "$dir" pull_request "$scen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$five") - <<< "$CI_POSTERS" | sort)
+        want=$(sort <<< "$table")
+        if [[ "$got" != "$want" ]]; then
+            echo "pull_request ($scen PR) posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+            return 1
+        fi
+    done
+    # A pull request to main that changes code.
+    local mainctx wfj
+    mainctx=$(cut -d'|' -f1 <<< "$CI_POSTERS_MAIN_PR" | sort -u)
+    ci_posters_for "$dir" pull_request code main
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$mainctx") - <<< "$CI_POSTERS" | sort)
+    want=$(sort <<< "$CI_POSTERS_MAIN_PR")
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request to main posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    while IFS= read -r wfj; do
+        if ! awk -F'|' -v wf="${wfj%%|*}" -v job="${wfj#*|}" '$(NF - 1) == wf && $NF == job { ok = 1 } END { exit !ok }' <<< "$CI_POSTERS"; then
+            echo "pull_request to main: the real job ${wfj#*|} in ${wfj%%|*} does not run" >&2
+            return 1
+        fi
+    done <<< "$CI_MAIN_PR_REAL_JOBS"
+    # The release gates: on a pull request to main exactly the listed jobs
+    # post them, and run; on every other event and pull request none does.
+    local relctx
+    relctx=$(cut -d'|' -f1 <<< "$CI_RELEASE_GATES" | sort -u)
+    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS" | sort)
+    want=$(cut -d'|' -f1-3 <<< "$CI_RELEASE_GATES" | sort)
+    if [[ "$got" != "$want" ]]; then
+        echo "pull_request to main: release-gate posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+        return 1
+    fi
+    local key rev rscen
+    for key in merge_group/ pull_request/ pull_request/docs pull_request/code pull_request_target/; do
+        rev=${key%%/*}; rscen=${key#*/}
+        ci_posters_for "$dir" "$rev" "$rscen"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS")
+        if [[ -n "$got" ]]; then
+            echo "$rev${rscen:+ ($rscen PR)}, not a pull request to main, posts a release gate: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    release_gate_jobs_ok "$dir" || return 1
+    docs_only_job_ok "$dir/documentation.yml" || return 1
+    # Outside the pull-request and queue events no job may post a required
+    # context at all: the develop head is also a develop -> main PR head.
+    local ev bad
+    contexts=$(printf '%s\n%s\n' "$contexts" "$relctx")
+    for ev in schedule workflow_dispatch push; do
+        ci_posters_for "$dir" "$ev"
+        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS")
+        if [[ -n "$got" ]]; then
+            echo "$ev posts required contexts: $(tr '\n' ' ' <<< "$got")" >&2
+            return 1
+        fi
+    done
+    for ev in merge_group pull_request pull_request_target schedule workflow_dispatch push; do
+        ci_posters_for "$dir" "$ev"; all="$CI_POSTERS"
+        # An expression name other than the form above (a matrix name, say)
+        # is an error only if it could produce a required context; an `if:`
+        # the evaluator does not know is an error on a job named like one.
+        bad=$( { grep '^UNPARSED ' <<< "$all" | cut -d'|' -f1 | grep -F -f <(echo "$contexts")
+                 grep '^UNPARSED-IF ' <<< "$all" | cut -d'|' -f1 | sed 's/^UNPARSED-IF //' \
+                     | awk 'NR == FNR { c[$0] = 1; next } ($0 in c) || /^UNPARSED /' <(echo "$contexts") - \
+                     | grep -F -f <(echo "$contexts"); } || true)
+        if [[ -n "$bad" ]]; then
+            echo "$ev: a job name that may post a required context could not be evaluated: $(head -1 <<< "$bad")" >&2
+            return 1
+        fi
+        # No workflow has two jobs posting the same required context on one
+        # event (a same-file sibling posts `skipped` while a needs:-delayed
+        # gate is still waiting).
+        dup=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c) { print $1 "|" $2 }' <(echo "$contexts") - <<< "$all" | sort | uniq -d)
+        if [[ -n "$dup" ]]; then
+            echo "$ev: a workflow has more than one job posting: $(tr '\n' ' ' <<< "$dup")" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+test_ci_required_context_posters() {
+    log_test "Testing which workflow jobs post each required context on merge_group, pull_request (docs-only and code PRs) and none on schedule, workflow_dispatch or push (stub exclusivity)..."
+
+    local dir=.github/workflows err
+    err=$(ci_posters_ok "$dir" 2>&1 >/dev/null) || {
+        log_fail "required-context posters: $err"
+        return
+    }
+
+    local tmp_dir label m src expr
+    tmp_dir="$(mktemp -d)"
+    local -a muts=(
+        "integration-tests PR stub restored beside the gate|test-suite.yml|s/^  integration-tests:\$/  integration-tests-pr-stub:\n    name: integration-tests\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests:/"
+        "merge_group added to the fleet-e2e PR stub|fleet-e2e-pr-stub.yml|s/^  pull_request:\$/  merge_group:\n  pull_request:/"
+        "real Controller Integration job named like the context|production-gates.yml|s/^    name: Controller Integration Tests (Linux) (run)\$/    name: Controller Integration Tests (Linux)/"
+        "merge_group added to documentation.yml with its trivy-scan stub named and run for merge_group|documentation.yml|s/^  workflow_dispatch:\$/  merge_group:\n  workflow_dispatch:/;/^  trivy-scan:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\",\"merge_group\"]'), github.event_name) \&\& 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'merge_group' || needs.docs-only.outputs.nondocs == 'false'/}"
+        "the real trivy-scan named like the context and the gate removed (a skipped real job posts its plain name)|security-scan.yml|/^  trivy-scan:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan/};/^  trivy-scan-gate:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan gate/}"
+        "test-suite integration-tests gate skips docs-only pull requests again (bricks every docs-only PR)|test-suite.yml|/^  integration-tests-gate:\$/,/^    if:/{s/^    needs: \[integration-tests\]\$/    needs: [changes, integration-tests]/;s/^    if: always()\$/    if: always() \&\& (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')/}"
+        "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
+        "unit-tests aggregator names its scheduled run like the context|test-suite.yml|s/format('unit-tests ({0})', github.event_name)/'unit-tests'/"
+        "docs Build Gate stub posts on every pull request again|documentation.yml|/^  build-gate:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'Build Gate' || format('Build Gate ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'pull_request'/}"
+        "integration-tests real job no longer runs on a pull request to main|test-suite.yml|s/ || (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$//"
+        "security-deployment-gate scan no longer runs on a pull request to main|production-gates.yml|/^  security-deployment-gate:\$/,/^    outputs:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
+        "zizmor audit no longer runs on a pull request to main|zizmor.yml|s/^        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false') ||\$/        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false')/;/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$/d"
+        "the plain-named CLA check skipped on pull requests (it still posts the context, as skipped)|cla-check.yml|s/^    if: .*/    if: github.event_name == 'merge_group'/"
+        "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
+        "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
+        "docs-only classifier ignores a renamed file's old name|documentation.yml|s/ | \\[.filename, (.previous_filename \\/\\/ empty)\\] | @tsv'/ | [.filename] | @tsv'/"
+        "docs-only classifier does not compare the head read after the listing|documentation.yml|s/ || \\[ \"\\\$head_after\" != \"\\\$HEAD_SHA\" \\]; then\$/; then/"
+        "docs-only classifier reads the head only after the listing|documentation.yml|s/^          if head_before=\\\$(gh api \"repos\\/\\\${REPO}\\/pulls\\/\\\${PR_NUMBER}\" --jq '.head.sha') \\\\\$/          if true \\\\/"
+        "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
+        "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
+        "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
+        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|s/^    needs: \[unit-tests, integration-tests\]\$/    needs: [unit-tests]/"
+        "release-gate-security no longer needs secret-scan|security-scan.yml|s/^    needs: \[trivy-scan, secret-scan\]\$/    needs: [trivy-scan]/"
+        "release-gate-zizmor named plainly (posts the plain name, skipped, on every other event)|zizmor.yml|/^  release-gate-zizmor:\$/,/^    name:/{s/^    name: .*/    name: release-gate-zizmor/}"
+        "release-gate-production without always() (skipped, not failed, when a needed job fails)|production-gates.yml|s/^    if: always() \&\& github.event_name == 'pull_request' \&\& github.base_ref == 'main'\$/    if: github.event_name == 'pull_request' \&\& github.base_ref == 'main'/"
+        "release-gate-security passes a skipped need|security-scan.yml|s/all(.\[\]; .result == \"success\")/all(.[]; .result != \"failure\")/"
+        "release-gate-tests posted on every pull request|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'release-gate-tests' || format('release-gate-tests ({0})', github.event_name) }}/;s/^    if: .*/    if: always() \&\& github.event_name == 'pull_request'/}"
+        "release-gate-zizmor job removed|zizmor.yml|/^  release-gate-zizmor:\$/,\$d"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label src expr <<< "$m"
+        rm -rf "$tmp_dir/wf"; mkdir -p "$tmp_dir/wf"
+        cp "$dir"/*.yml "$tmp_dir/wf/"
+        sed "$expr" "$dir/$src" > "$tmp_dir/wf/$src"
+        if cmp -s "$dir/$src" "$tmp_dir/wf/$src"; then
+            log_fail "posters mutation (${label}) changed nothing in $src (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_posters_ok "$tmp_dir/wf" 2>/dev/null; then
+            log_fail "posters check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's four contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
+}
+
+# ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and
+# replays its recorded stdout, stderr and exit status when `go list` is
+# called again with the same arguments, working directory and GOOS,
+# CGO_ENABLED and GOFLAGS. Every other go command runs the real go. The
+# path-filter test runs the filter some 200 times against one unchanged
+# tree; its closure `go list -deps -test` calls repeat verbatim, so the
+# recorded output is exactly what the real go prints. A mutation that
+# changes a go list call (a package spec, a tag) misses and runs the real
+# one. Use <dir> for one test run only: the tree must not change under it.
+ci_go_list_memo() {
+    local dir="$1" real
+    real=$(command -v go) || return 1
+    mkdir -p "$dir/rec" || return 1
+    cat > "$dir/go" <<EOF
+#!/usr/bin/env bash
+[ "\${1:-}" = list ] || exec "$real" "\$@"
+rec="$dir/rec/\$(printf '%s\\0' "\$PWD" "\${GOOS:-}" "\${CGO_ENABLED:-}" "\${GOFLAGS:-}" "\$@" | sha256sum | cut -c1-64)"
+if [ ! -f "\$rec.rc" ]; then
+    "$real" "\$@" > "\$rec.out.\$\$" 2> "\$rec.err.\$\$"
+    echo "\$?" > "\$rec.rc.\$\$"
+    mv "\$rec.out.\$\$" "\$rec.out" && mv "\$rec.err.\$\$" "\$rec.err" && mv "\$rec.rc.\$\$" "\$rec.rc"
+fi
+cat "\$rec.out"
+cat "\$rec.err" >&2
+exit "\$(cat "\$rec.rc")"
+EOF
+    chmod +x "$dir/go"
+}
+
+# The path filter's fixture cases, verdicts in suite order: zizmor deps
+# nancy controller_integration postgres.
+# label|verdicts|files (comma separated; all must exist in the tree)
+CI_PF_CASES=(
+    "database provider|false false false true true|pkg/storage/providers/database/alert_store.go"
+    "package outside both closures|false false false false false|OTHER_GO"
+    "a workflow|true false false true true|.github/workflows/zizmor.yml"
+    "docs only|false false false false false|docs/development/ci-test-tiers.md,README.md"
+    "go.mod|false true true true true|go.mod"
+    "the filter itself|true true true true true|scripts/ci-path-filter.sh"
+    "npm lockfile|false true false false false|web/package-lock.json"
+    "frontend source|false false false false false|web/src/main.tsx"
+    "Dockerfile|false true false true true|cmd/controller/Dockerfile"
+    "migration|false false false false true|PG_MIGRATION"
+    "controller server|false false false true true|features/controller/server/server.go"
+    "unrelated scripts and tooling|false false false false false|scripts/test-scripts.sh,.claude/agents/techlead.md"
+    "Postgres init SQL|false false false true true|PG_INIT_SQL"
+    "nancy ignore list|false false true false false|.nancy-ignore"
+    "golangci config|false false false false false|.golangci.yml"
+    "cfg binary built at test time (module_distribution_test.go)|false false false true false|cmd/cfg/main.go"
+    "package only the test-time cfg build reaches|false false false true false|pkg/credential/unlocker.go"
+    "package only the test-time cfg build reaches (migrate)|false false false true false|pkg/migrate/migrate.go"
+    "yaml_module test binary (testdata package)|false false false true false|features/steward/execution/testdata/yaml_module/main.go"
+    "embedded non-Go file outside any test package|false false false true true|features/modules/stdlib/file/module.yaml"
+    "non-Go file deleted from a closure package|false false false true true|!pkg/storage/providers/database/removed-fixture.json"
+    "a path starting -v/ beside a new directory|false false false true true|!-v/a.txt,!zzz-newdir/b.txt"
+    "nested trivy.yaml|false true false false false|!docs/sub/trivy.yaml"
+    "nested trivy-secret.yaml|false true false false false|!docs/trivy-secret.yaml"
+    "nested .trivyignore|false true false false false|!docs/sub/.trivyignore"
+    "nested .trivyignore.yaml|false true false false false|!docs/.trivyignore.yaml"
+    "a path starting with a dash beside a new directory|false false false true true|!-q,!zzz-newdir/b.txt"
+)
+
+# ci_path_filter_ok <filter> <root> [only]: fail-closed defects, then fixture
+# cases against the real package graph (cheap checks first, so a mutation
+# fails fast). Prints the first wrong verdict on stderr. [only] is a comma
+# list of the checks to run: `defects` and case labels from CI_PF_CASES
+# (each mutation runs the checks that catch it).
+ci_path_filter_ok() {
+    local filter="$1" root="$2" only="${3:-}" tmp out want label
+    tmp=$(mktemp -d)
+    local suites="zizmor deps nancy controller_integration postgres"
+
+    # Fail closed: every defect is `true` for every suite asked for.
+    if [[ -z "$only" || ",$only," == *",defects,"* ]]; then
+    local all_true='zizmor=true deps=true nancy=true controller_integration=true postgres=true '
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --files "$tmp/missing.txt" $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "unreadable list: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    : > "$tmp/empty.txt"
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --files "$tmp/empty.txt" $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "empty list: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --base 'not-a-sha' --head 0123456 $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "bad --base: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    # shellcheck disable=SC2086
+    out=$(bash "$filter" --root "$root" --base 0000000 --head 1111111 $suites 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "$all_true" ]] || { echo "unknown commits (git diff fails): got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    printf 'docs/x.md\n' > "$tmp/doc.txt"
+    out=$(bash "$filter" --root "$root" --files "$tmp/doc.txt" zizmor nosuchsuite 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "zizmor=true nosuchsuite=true " ]] || { echo "unknown suite: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    out=$(bash "$filter" --root "$tmp" --files "$tmp/doc.txt" postgres 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "postgres=true " ]] || { echo "go list failure (root without a module): got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    printf 'newtopdir/config.yaml\n' > "$tmp/unknown.txt"
+    out=$(bash "$filter" --root "$root" --files "$tmp/unknown.txt" controller_integration postgres 2>/dev/null | tr '\n' ' ')
+    [[ "$out" == "controller_integration=true postgres=true " ]] || { echo "unknown path: got '${out}'" >&2; rm -rf "$tmp"; return 1; }
+    fi
+
+    # Facts about today's graph the cases rely on; fail loud if they stop
+    # holding, so a case does not silently test nothing.
+    local pg_mig pg_sql other_go pgc cic dir
+    pg_mig=$(cd "$root" && ls pkg/storage/providers/database/migrations/*.sql 2>/dev/null | head -1)
+    pg_sql=$(cd "$root" && ls test/sql/*.sql 2>/dev/null | head -1)
+    pgc=$(bash "$filter" --root "$root" --print-closure postgres 2>/dev/null)
+    cic=$(bash "$filter" --root "$root" --print-closure controller_integration 2>/dev/null)
+    other_go=""
+    # A Go file in a package outside both closures.
+    for dir in cmd/cert-manager features/modules/conformance features/workflow/modules/m365/intune_policy features/modules/stdlib/time features/workflow/modules/m365/entra_user; do
+        if ! grep -qxF "$dir" <<< "$pgc" && ! grep -qxF "$dir" <<< "$cic"; then
+            other_go=$(cd "$root" && ls "$dir"/*.go 2>/dev/null | grep -v '_test\.go$' | head -1)
+            [[ -n "$other_go" ]] && break
+        fi
+    done
+    if [[ -z "$pg_mig" || -z "$pg_sql" || -z "$other_go" || -z "$pgc" || -z "$cic" ]]; then
+        echo "fixture facts no longer hold (migration '${pg_mig}', init sql '${pg_sql}', package outside both closures '${other_go}', closures printed: postgres=$([[ -n $pgc ]] && echo y || echo n) controller_integration=$([[ -n $cic ]] && echo y || echo n))" >&2
+        rm -rf "$tmp"; return 1
+    fi
+
+    local row files verdicts f
+    for row in "${CI_PF_CASES[@]}"; do
+        IFS='|' read -r label verdicts files <<< "$row"
+        [[ -z "$only" || ",$only," == *",$label,"* ]] || continue
+        files=${files//PG_MIGRATION/$pg_mig}
+        files=${files//PG_INIT_SQL/$pg_sql}
+        files=${files//OTHER_GO/$other_go}
+        # A leading `!` marks a file the case treats as deleted: it must not
+        # exist in the tree.
+        tr ',' '\n' <<< "$files" > "$tmp/files.raw"
+        : > "$tmp/files.txt"
+        while IFS= read -r f; do
+            if [[ "$f" == '!'* ]]; then
+                f="${f#!}"
+                if [[ -e "$root/$f" ]]; then
+                    echo "case '${label}': fixture file $f must not exist" >&2
+                    rm -rf "$tmp"; return 1
+                fi
+            elif [[ ! -e "$root/$f" ]]; then
+                echo "case '${label}': fixture file $f does not exist" >&2
+                rm -rf "$tmp"; return 1
+            fi
+            printf '%s\n' "$f" >> "$tmp/files.txt"
+        done < "$tmp/files.raw"
+        # shellcheck disable=SC2086
+        out=$(bash "$filter" --root "$root" --files "$tmp/files.txt" $suites 2>/dev/null | sed 's/^[a-z_]*=//' | tr '\n' ' ')
+        want="$verdicts "
+        if [[ "$out" != "$want" ]]; then
+            echo "case '${label}' ($files): want '${verdicts}', got '${out}'" >&2
+            rm -rf "$tmp"; return 1
+        fi
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+test_ci_path_filter() {
+    log_test "Testing ci-path-filter.sh against the real package graph: suite verdicts, fail-closed defects and mutations..."
+
+    local filter=scripts/ci-path-filter.sh err
+    if [[ ! -f "$filter" ]]; then
+        log_fail "$filter is missing"
+        return
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        log_fail "ci-path-filter: go is not on PATH (the closure suites need go list)"
+        return
+    fi
+    local memo
+    memo=$(mktemp -d)
+    if ! ci_go_list_memo "$memo"; then
+        log_fail "ci-path-filter: cannot set up the go list recorder"
+        rm -rf "$memo"; return
+    fi
+    PATH="$memo:$PATH" ci_path_filter_checks "$filter"
+    rm -rf "$memo"
+}
+
+# ci_path_filter_checks <filter>: the body of test_ci_path_filter, run with
+# the go list recorder first on PATH.
+ci_path_filter_checks() {
+    local filter="$1" err
+    err=$(ci_path_filter_ok "$filter" "$PWD" 2>&1 >/dev/null) || {
+        log_fail "ci-path-filter: $err"
+        return
+    }
+
+    # Repository readers (rule 4): every marker package is classified, so no
+    # suite runs on every .go change.
+    local suite markers reviewed
+    for suite in controller_integration postgres; do
+        if bash "$filter" --print-markers "$suite" 2>&1 >/dev/null | grep -q 'not classified'; then
+            log_fail "ci-path-filter: $suite has an unclassified repository-reading test package"
+            return
+        fi
+    done
+
+    # Mutations: the copy runs from a scratch scripts/ directory against the
+    # real tree (--root), so each one changes only the filter. Each runs only
+    # the checks that catch it (label|checks|sed expression; checks are
+    # `defects` and CI_PF_CASES labels), so a mutation costs a few filter
+    # runs, not a full pass.
+    local tmp_dir label m expr checks c known row
+    tmp_dir="$(mktemp -d)"
+    local -a muts=(
+        'fail_closed prints false|defects|s/do echo "${s}=true"; done/do echo "${s}=false"; done/'
+        'unknown paths do not run|defects|s/echo "an unclassified path changed: $f"; return 0/continue/'
+        "workflows dropped from the shared always list|a workflow|s|^    '\\.github/workflows/\\*' '\\.github/scripts/\\*'\$|    'none/*'|"
+        'Go sources in non-test closure packages ignored|database provider,controller server|s/\\.(go|s|S|/\\.(nomatch|s|S|/'
+        'repository readers unclassified|package outside both closures|s/^            printf .%s\\n. features\/controller\/server pkg\/cert ;;$/            : ;;/'
+        'embedded files ignored (F3)|embedded non-Go file outside any test package|s/^            if (f in F) { print f; found = 1; exit 0 }$/            if (0) { }/'
+        'deleted files in closure packages ignored (F8)|non-Go file deleted from a closure package|s/^                if grep -qxF -- "$d" "$base.dirs" \&\& \[ ! -e "$root\/$f" \]; then$/                if false; then/'
+        'test-time go build packages dropped from the spec (B1)|cfg binary built at test time (module_distribution_test.go),package only the test-time cfg build reaches|/^            echo "build||.\/cmd\/cfg .\/features\/steward\/execution\/testdata\/yaml_module" ;;$/s/.*/            ;;/'
+        'a changed path can act as a grep option and the rule 5 loop reads its list on stdin|a path starting -v/ beside a new directory|/^exec < \/dev\/null$/d;s/grep -qxF -- "\$d"/grep -qxF "$d"/g;s/^    while IFS= read -r f <\&3; do$/    while IFS= read -r f; do/;s/^    done 3< "\$work\/changed.txt"$/    done < "$work\/changed.txt"/'
+        "Trivy config files dropped from deps|nested trivy.yaml,nested trivy-secret.yaml,nested .trivyignore.yaml|/^                'trivy.yaml' '\\*\\/trivy.yaml'/d;s/ '\\*\\/.trivyignore' '.trivyignore.yaml' '\\*\\/.trivyignore.yaml'//"
+        'go build test files unclassified (rule 4b)|package outside both closures|s/^            printf .%s\\n. test\/integration\/transport\/module_distribution_test.go ;;$/            : ;;/'
+    )
+    for m in "${muts[@]}"; do
+        label="${m%%|*}"; m="${m#*|}"; checks="${m%%|*}"; expr="${m#*|}"
+        # Every named check must exist, or the mutation would run nothing.
+        IFS=',' read -ra known <<< "$checks"
+        for c in "${known[@]}"; do
+            [[ "$c" == defects ]] && continue
+            for row in "${CI_PF_CASES[@]}"; do [[ "${row%%|*}" == "$c" ]] && continue 2; done
+            log_fail "ci-path-filter mutation (${label}) names no such case: ${c}"
+            rm -rf "$tmp_dir"; return
+        done
+        rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts"
+        sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
+        if cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"; then
+            log_fail "ci-path-filter mutation (${label}) changed nothing (test is vacuous)"
+            rm -rf "$tmp_dir"; return
+        fi
+        if ci_path_filter_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$PWD" "$checks" 2>/dev/null; then
+            log_fail "ci-path-filter check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "ci-path-filter.sh: fixture verdicts for five suites hold on the real graph, every defect fails closed, readers are classified; ${#muts[@]} mutations are rejected"
+}
+
+# ci_trim_details_ok <ci-path-filter.sh> <workflows dir>: the nondocs suite,
+# the NUL-separated diff (non-ASCII names match; a name holding a newline
+# fails closed), the daily schema-compat base and the nancy no-token notice.
+ci_trim_details_ok() {
+    local filter="$1" dir="$2" tmp out row want files
+    tmp=$(mktemp -d)
+    # nondocs: want|files (comma separated)
+    local -a cases=(
+        "false|docs/a.md,README.md,.claude/agents/x.md,LICENSE,.gitignore,.editorconfig"
+        "true|docs/a.md,web/README.md"
+        "true|docs/a.md,.claude/settings.json"
+        "true|docs/a.md,.github/workflows/documentation.yml"
+        "true|docs/a.md,cmd/cfg/main.go"
+        "true|README.txt"
+    )
+    for row in "${cases[@]}"; do
+        want="${row%%|*}"; files="${row#*|}"
+        tr ',' '\n' <<< "$files" > "$tmp/files.txt"
+        out=$(bash "$filter" --files "$tmp/files.txt" nondocs 2>/dev/null)
+        if [[ "$out" != "nondocs=$want" ]]; then
+            echo "nondocs for ${files}: want ${want}, got '${out}'" >&2; rm -rf "$tmp"; return 1
+        fi
+    done
+
+    # A throwaway repository: a non-ASCII docs name must be read verbatim
+    # (docs-only), and a name holding a newline must fail closed even when
+    # both halves look like docs.
+    local repo="$tmp/repo" g b1 b2
+    mkdir -p "$repo/docs"
+    g=(git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+    "${g[@]}" init -q || { rm -rf "$tmp"; return 1; }
+    echo base > "$repo/README.md"
+    "${g[@]}" add README.md && "${g[@]}" commit -q -m base || { rm -rf "$tmp"; return 1; }
+    b1=$("${g[@]}" rev-parse HEAD)
+    echo doc > "$repo/docs/$(printf 'caf\xc3\xa9').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m utf8 || { rm -rf "$tmp"; return 1; }
+    b2=$("${g[@]}" rev-parse HEAD)
+    out=$(bash "$filter" --root "$repo" --base "$b1" --head "$b2" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=false" ]]; then
+        echo "a non-ASCII docs file name was not read verbatim (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    echo doc > "$repo/docs/$(printf 'a\nb').md"
+    "${g[@]}" add docs && "${g[@]}" commit -q -m newline || { rm -rf "$tmp"; return 1; }
+    out=$(bash "$filter" --root "$repo" --base "$b2" --head "$("${g[@]}" rev-parse HEAD)" nondocs 2>/dev/null)
+    if [[ "$out" != "nondocs=true" ]]; then
+        echo "a file name holding a newline did not fail closed (got '${out}')" >&2; rm -rf "$tmp"; return 1
+    fi
+    rm -rf "$tmp"
+
+    # The daily schema-compat base is the develop head's first parent.
+    if ! grep -qxF '          CFGMS_SCHEMA_COMPAT_BASE_SHA="$(git rev-list -1 --first-parent --skip=1 HEAD)"' "$dir/cross-platform-build.yml" \
+        || grep -qF -- "--before=" "$dir/cross-platform-build.yml"; then
+        echo "cross-platform-build.yml: the scheduled schema-compat base is not the first parent of HEAD" >&2; return 1
+    fi
+    # A fork or bot PR's missing-token skip is announced.
+    if ! grep -qF 'echo "::notice title=nancy-scan skipped::' "$dir/security-scan.yml" \
+        || ! grep -qF '} >> "$GITHUB_STEP_SUMMARY"' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: the nancy no-token skip has no ::notice:: and step-summary line" >&2; return 1
+    fi
+    # Every pull request and queue entry gets a secret scan that blocks: the
+    # secret-scan job runs on every event (no job-level if:), and the
+    # trivy-scan gate needs it and fails unless it succeeded.
+    local sblock gblock
+    sblock=$(wf_job_block "$dir/security-scan.yml" secret-scan)
+    gblock=$(wf_job_block "$dir/security-scan.yml" trivy-scan-gate)
+    if [[ -z "$sblock" ]] || grep -qE '^    if:' <<< "$sblock" \
+        || ! grep -qF 'trivy fs . --scanners secret --exit-code 1 ' <<< "$sblock"; then
+        echo "security-scan.yml: no secret-scan job running trivy --scanners secret --exit-code 1 on every event" >&2; return 1
+    fi
+    # Its canary, before the scan: a token generated at run time (none is in
+    # the repository), scanned with the same flags, must make Trivy exit 1.
+    local canary
+    canary=$(awk '/^    - name: Prove the secret scan finds a secret$/ { p = 1 } /^    - name: Scan for secrets$/ { exit } p' <<< "$sblock")
+    if ! grep -qF "printf 'token = \"ghp_%s\"\\n' \"\$(openssl rand -hex 18)\" > \"\$canary/credentials.txt\"" <<< "$canary" \
+        || ! grep -qF 'trivy fs "$canary" --scanners secret --exit-code 1 --skip-dirs .git "${TRIVY_PINNED_CONFIG[@]}" || rc=$?' <<< "$canary" \
+        || ! grep -A1 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qF '::error::' \
+        || ! grep -A2 -F 'if [ "$rc" -ne 1 ]; then' <<< "$canary" | grep -qxF '          exit 1'; then
+        echo "security-scan.yml: secret-scan has no canary before the scan that fails unless a generated token makes the same scan exit 1" >&2; return 1
+    fi
+    if grep -qE 'ghp_[0-9A-Za-z]{36}' "$dir/security-scan.yml"; then
+        echo "security-scan.yml: a literal GitHub token is in the workflow" >&2; return 1
+    fi
+    if ! grep -E '^    needs:' <<< "$gblock" | grep -qE '[[ ,]secret-scan[],]' \
+        || ! grep -qF 'SECRET_RESULT: ${{ needs.secret-scan.result }}' <<< "$gblock" \
+        || ! grep -qF 'if [ "$SECRET_RESULT" != "success" ]; then' <<< "$gblock"; then
+        echo "security-scan.yml: trivy-scan-gate does not need secret-scan and require its success" >&2; return 1
+    fi
+    # Every Trivy run passes the pinned configuration, so a trivy.yaml or
+    # trivy-secret.yaml a pull request adds cannot change the scan.
+    local wf bad
+    for wf in security-scan.yml production-gates.yml; do
+        bad=$(grep -E '^\s+(if |[a-z_]+=\$\()?trivy fs ' "$dir/$wf" | grep -vF '"${TRIVY_PINNED_CONFIG[@]}"' || true)
+        if [[ -n "$bad" ]] || ! grep -qF 'TRIVY_PINNED_CONFIG=(--config "$RUNNER_TEMP/trivy-empty.yaml" --secret-config "$RUNNER_TEMP/no-trivy-secret.yaml" --ignorefile .trivyignore)' "$dir/$wf"; then
+            echo "$wf: a trivy fs run without the pinned configuration: ${bad:-TRIVY_PINNED_CONFIG not defined}" >&2; return 1
+        fi
+    done
+    return 0
+}
+
+test_ci_trim_details() {
+    log_test "Testing the nondocs suite, the NUL-separated diff, the daily schema-compat base, the nancy no-token notice, the per-entry secret scan and the pinned Trivy config..."
+
+    local filter=scripts/ci-path-filter.sh dir=.github/workflows err
+    err=$(ci_trim_details_ok "$filter" "$dir" 2>&1 >/dev/null) || {
+        log_fail "CI trim details: $err"
+        return
+    }
+    local tmp_dir label m target expr
+    tmp_dir="$(mktemp -d)"
+    # label|file (filter or a workflow)|sed expression
+    local -a muts=(
+        "workflow files count as docs|filter|s/^        docs\\/\\*) return 0 ;;\$/        docs\\/*|.github\\/*) return 0 ;;/"
+        "the newline guard dropped (N1)|filter|s/^        if \\[ \"\$(tr -cd '\\\\n' < \"\$work\\/changed.z\" | wc -c)\" -ne 0 \\]; then\$/        if false; then/"
+        "the diff is read quoted, not NUL-separated (N1)|filter|s/git -C \"\$root\" -c core.quotePath=false diff -z --name-only/git -C \"\$root\" diff --name-only/"
+        "the daily schema-compat base goes back to a date (S3)|cross-platform-build.yml|s/git rev-list -1 --first-parent --skip=1 HEAD/git rev-list -1 --before='24 hours ago' HEAD/"
+        "the nancy no-token notice dropped (N2)|security-scan.yml|/::notice title=nancy-scan skipped::/d"
+        "the trivy-scan gate no longer needs secret-scan|security-scan.yml|s/^    needs: \\[changes, trivy-scan, secret-scan\\]\$/    needs: [changes, trivy-scan]/"
+        "secret-scan runs only on schedule|security-scan.yml|/^  secret-scan:\$/,/^    runs-on:/{s/^    runs-on: ubuntu-latest\$/    if: github.event_name == 'schedule'\n    runs-on: ubuntu-latest/}"
+        "the security-deployment-gate scan reads the repository's trivy.yaml|production-gates.yml|s/--format table \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\"/--format table/"
+        "the secret-scan canary removed|security-scan.yml|/^    - name: Prove the secret scan finds a secret\$/,/^        echo \"the secret scan found the generated canary token\"\$/d"
+        "the secret-scan canary passes when the scan finds nothing|security-scan.yml|s/^        if \\[ \"\\\$rc\" -ne 1 \\]; then\$/        if [ \"\$rc\" -gt 1 ]; then/"
+        "the secret-scan canary scans without the pinned config|security-scan.yml|s/--skip-dirs .git \"\\\${TRIVY_PINNED_CONFIG\\[@\\]}\" || rc=\\\$?\$/--skip-dirs .git || rc=\$?/"
+        "the secret-scan canary token is a literal in the workflow|security-scan.yml|s/\"\\\$(openssl rand -hex 18)\"/'0123456789abcdef0123456789abcdef0123'/"
+    )
+    for m in "${muts[@]}"; do
+        IFS='|' read -r label target expr <<< "$m"
+        rm -rf "$tmp_dir/s"; mkdir -p "$tmp_dir/s/scripts" "$tmp_dir/s/wf"
+        cp "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh"
+        cp "$dir"/*.yml "$tmp_dir/s/wf/"
+        if [[ "$target" == filter ]]; then
+            sed "$expr" "$filter" > "$tmp_dir/s/scripts/ci-path-filter.sh"
+            cmp -s "$filter" "$tmp_dir/s/scripts/ci-path-filter.sh" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        else
+            sed "$expr" "$dir/$target" > "$tmp_dir/s/wf/$target"
+            cmp -s "$dir/$target" "$tmp_dir/s/wf/$target" && { log_fail "CI trim details mutation (${label}) changed nothing (test is vacuous)"; rm -rf "$tmp_dir"; return; }
+        fi
+        if ci_trim_details_ok "$tmp_dir/s/scripts/ci-path-filter.sh" "$tmp_dir/s/wf" 2>/dev/null; then
+            log_fail "CI trim details check accepted a mutation: ${label}"
+            rm -rf "$tmp_dir"; return
+        fi
+    done
+    rm -rf "$tmp_dir"
+    log_pass "nondocs classifies the documentation set, non-ASCII names match, a newline name fails closed, schema-compat's daily base is the first parent, the nancy skip leaves a notice, every event gets a blocking secret scan whose canary proves it finds a generated token, every Trivy run uses the pinned config; ${#muts[@]} mutations are rejected"
+}
+
+# The closure suites' package patterns must be the workflows' own go test
+# patterns, or the filter evaluates a different set from the one that runs.
+test_ci_path_filter_matches_workflows() {
+    log_test "Testing ci-path-filter.sh's package patterns match the go test lines of the Postgres and Controller Integration jobs..."
+
+    local filter=scripts/ci-path-filter.sh
+    local xpb=.github/workflows/cross-platform-build.yml pg=.github/workflows/production-gates.yml
+    local -a wfs=("$xpb" "$xpb" "$pg")
+    local -a lines=(
+        '        go test -race -timeout=10m ./pkg/testing/storage/... ./features/controller/server/...'
+        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        '            go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")'
+    )
+    local -a specs=(
+        'test||./pkg/testing/storage/... ./features/controller/server/...'
+        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        'test||CI_TEST_PACKAGES'
+    )
+    local i
+    for i in 0 1 2; do
+        if ! grep -qxF -- "${lines[$i]}" "${wfs[$i]}"; then
+            log_fail "${wfs[$i]} no longer has the go test line the filter mirrors: ${lines[$i]}"
+            return
+        fi
+        if ! grep -qF "echo \"${specs[$i]}\"" "$filter"; then
+            log_fail "$filter has no suite_specs line '${specs[$i]}' for ${wfs[$i]}"
+            return
+        fi
+    done
+    if ! grep -qF 'grep -v '"'"'test/integration$'"'"' "$work/ci-pkgs.raw" | grep -v '"'"'test/integration/ha$'"'"'' "$filter"; then
+        log_fail "$filter does not drop test/integration and test/integration/ha from CI_TEST_PACKAGES as the workflow does"
+        return
+    fi
+    if ! grep -qF 'GO_BUILD_TAGS: cfgms_test_endpoints' docker-compose.test.yml \
+        || ! grep -qF 'echo "build|cfgms_test_endpoints|./cmd/controller"' "$filter"; then
+        log_fail "the controller image build tag in docker-compose.test.yml and the filter's build spec disagree"
+        return
+    fi
+    log_pass "the filter's Postgres and Controller Integration package specs match the workflows' go test lines and the compose build tag"
 }
 
 # Fixture suite for scripts/install-git-hooks.sh (Issue #4150). A pre-push hook run
@@ -2007,13 +3397,13 @@ test_api_shard_chunks_respect_pattern_cap() {
     log_pass "test-framework-api-sharded: every -test.run chunk is within ${cap} bytes and covers each test exactly once"
 }
 
-# test-fast must not run features/controller/api in its bulk `go test` call: the
-# package needs ~540s under -race alone and trips the 10m hang detector under
-# load. It must go through test-framework-api-sharded, as `make test` does.
-# `make -n` prints the recipe without running tests; the sharded sub-make is
-# expanded inline, so its presence is asserted via the shard recipe text.
-test_test_fast_shards_api_package() {
-    log_test "Testing test-fast excludes features/controller/api from the bulk run and shards it..."
+# test-fast runs only the build-tagged vet. Its unit-test run was a subset of
+# `make test` (a test-commit prerequisite, which runs before test-fast in
+# test-agent-complete) and is gone; the `go vet -tags cfgms_test_endpoints`
+# line is the one thing no other target does and must stay. `make -n` prints
+# the recipe without running anything.
+test_test_fast_runs_only_tagged_vet() {
+    log_test "Testing test-fast runs the cfgms_test_endpoints vet and no go test..."
 
     local recipe rc
     recipe=$(make --no-print-directory -n test-fast 2>&1)
@@ -2024,19 +3414,293 @@ test_test_fast_shards_api_package() {
         return
     fi
 
-    if ! echo "$recipe" | grep -qF "grep -v '/features/controller/api\$'"; then
-        log_fail "test-fast bulk run does not exclude '/features/controller/api\$' via grep -v"
+    if ! echo "$recipe" | grep -qF 'go vet -tags cfgms_test_endpoints ./features/controller/api/...'; then
+        log_fail "test-fast no longer vets the cfgms_test_endpoints build-tagged sources"
         return
     fi
-    if ! echo "$recipe" | grep -qE 'CFGMS_TEST_SHORT=1 (make|\$\(MAKE\)) .*test-framework-api-sharded'; then
-        log_fail "test-fast does not invoke test-framework-api-sharded with CFGMS_TEST_SHORT=1"
+    if echo "$recipe" | grep -qE '(^|[^a-z])go test |test-framework-api-sharded'; then
+        log_fail "test-fast runs go test again (make test already runs those packages)"
         return
     fi
-    if echo "$recipe" | grep -E 'go test .*\./features/\.\.\.' >/dev/null; then
-        log_fail "test-fast still passes ./features/... to go test unsharded"
+    log_pass "test-fast runs only the build-tagged vet"
+}
+
+# The Makefile half of the validator gate (CI trim Phase 2):
+#   * test-agent-complete runs lint-windows, test-macos-compile, test-install-sh
+#     and test-e2e-nodocker, the no-Docker checks that only CI ran before;
+#   * the architecture `go test` runs are skipped inside test-commit (make test
+#     already ran them) except under CFGMS_VALIDATOR=1, and run in a standalone
+#     `make check-architecture`; all of them use -count=1;
+#   * `make test` keeps the test cache under CFGMS_VALIDATOR=1;
+#   * security-scan no longer depends on security-staticcheck (golangci-lint
+#     runs staticcheck under make lint);
+#   * security-precommit and check-architecture read scripts/changed-files.sh.
+# All of it is read from `make -n` output or make's database, so nothing runs.
+test_validator_gate_makefile_contract() {
+    log_test "Testing the validator gate's Makefile contract..."
+
+    local prereqs t
+    prereqs=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -m1 -E '^test-agent-complete:' || true)
+    for t in test-commit test-fast test-production-critical build-cross-validate test-frontend \
+        lint-windows test-macos-compile test-install-sh test-e2e-nodocker; do
+        if ! grep -qE "[: ]${t}( |$)" <<< "$prereqs"; then
+            log_fail "test-agent-complete does not depend on ${t} (prerequisites: ${prereqs})"
+            return
+        fi
+    done
+
+    local lw ln
+    lw=$(make --no-print-directory -n lint-windows 2>&1)
+    ln=$(make --no-print-directory -n lint 2>&1)
+    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run --timeout 15m' <<< "$lw"; then
+        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64 and --timeout 15m"
         return
     fi
-    log_pass "test-fast shards features/controller/api and excludes it from the bulk run"
+    if grep -qF 'GOOS=' <<< "$ln"; then
+        log_fail "plain make lint sets GOOS; it must lint the host platform"
+        return
+    fi
+    if ! grep -qE '^[[:space:]]*"\$LINTER" run --timeout 15m$' <<< "$ln"; then
+        log_fail "make lint does not pass --timeout 15m to golangci-lint (the CI lint step does)"
+        return
+    fi
+
+    # make test runs its four Go groups with CFGMS_TEST_INTEGRATION=0, as the
+    # CI unit legs do.
+    local grp
+    for grp in test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded; do
+        if ! sed -n '/^test: fix-git-bare$/,/^$/p' Makefile | grep -qxF "	@CFGMS_TEST_INTEGRATION=0 \$(MAKE) ${grp}"; then
+            log_fail "make test does not run ${grp} with CFGMS_TEST_INTEGRATION=0"
+            return
+        fi
+    done
+
+    local e2e
+    e2e=$(make --no-print-directory -n test-e2e-nodocker 2>&1)
+    if ! grep -qF 'CI=true GITHUB_ACTIONS=true go test -v -race -timeout=20m ./test/e2e/... -run TestE2EScenarios' <<< "$e2e"; then
+        log_fail "test-e2e-nodocker does not run the full TestE2EScenarios suite with CI=true GITHUB_ACTIONS=true"
+        return
+    fi
+
+    local standalone in_commit
+    standalone=$(CFGMS_IN_TEST_COMMIT=1 make --no-print-directory -n check-architecture 2>&1)
+    if ! grep -qF 'if [ "" = "1" ] && [ "${CFGMS_VALIDATOR:-}" != "1" ]; then' <<< "$standalone" \
+        || ! grep -qF 'go test ./pkg/ha/... -run TestNoRawLeaderPrimitiveOutsidePkgHA' <<< "$standalone"; then
+        log_fail "standalone check-architecture does not run its architecture go tests (an inherited CFGMS_IN_TEST_COMMIT must not skip them)"
+        return
+    fi
+    # Inside test-commit the skip must not apply in the validator, whose test
+    # cache candidate code can write to; every architecture go test is -count=1.
+    in_commit=$(make --no-print-directory -n check-architecture CFGMS_IN_TEST_COMMIT=1 2>&1)
+    if ! grep -qF 'if [ "1" = "1" ] && [ "${CFGMS_VALIDATOR:-}" != "1" ]; then' <<< "$in_commit"; then
+        log_fail "check-architecture skips its architecture go tests inside test-commit under CFGMS_VALIDATOR=1"
+        return
+    fi
+    if grep -E '^[[:space:]]*go test ' <<< "$in_commit" | grep -vqF -- '-count=1'; then
+        log_fail "an architecture go test in check-architecture runs without -count=1 (it could answer from the test cache)"
+        return
+    fi
+    in_commit=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -E '^test-commit: CFGMS_IN_TEST_COMMIT := 1$' || true)
+    if [[ -z "$in_commit" ]]; then
+        log_fail "test-commit does not set CFGMS_IN_TEST_COMMIT := 1 for its prerequisites"
+        return
+    fi
+
+    # Makefile source text: the recipe's $$ is make's escape for a shell $.
+    if ! grep -qF '[ "$${CFGMS_VALIDATOR:-}" != "1" ]; then go clean -testcache; fi' Makefile; then
+        log_fail "make test clears the test cache under CFGMS_VALIDATOR=1"
+        return
+    fi
+
+    if grep -E '^security-scan:' Makefile | grep -qF 'security-staticcheck'; then
+        log_fail "security-scan still depends on security-staticcheck"
+        return
+    fi
+
+    local sp ca
+    sp=$(make --no-print-directory -n security-precommit 2>&1)
+    ca=$(make --no-print-directory -n check-architecture 2>&1)
+    if grep -qF 'git diff --cached' <<< "$sp" || grep -qF 'git diff --cached' <<< "$ca"; then
+        log_fail "security-precommit or check-architecture still reads git diff --cached directly (staged-only scans miss a committed head)"
+        return
+    fi
+
+    # security-precommit: a changed-files.sh failure fails the target.
+    if ! grep -qF 'changed=$(bash scripts/changed-files.sh) || {' <<< "$sp" \
+        || ! grep -qF 'merge_base=$(bash scripts/changed-files.sh --merge-base) || {' <<< "$sp" \
+        || ! grep -qE 'refusing to report a secret-scan pass"; exit 1; }' <<< "$sp"; then
+        log_fail "security-precommit does not fail when scripts/changed-files.sh fails"
+        return
+    fi
+    # The gitleaks scans (staged index and merge-base..HEAD) run through
+    # scripts/gitleaks-scan-change.sh as their own step, never under the
+    # changed-file list check; scripts/security-precommit_test.sh exercises them.
+    if ! grep -qxE '[[:space:]]*bash scripts/gitleaks-scan-change.sh "\$merge_base" \|\| leaks=1; \\' <<< "$sp"; then
+        log_fail "security-precommit does not run scripts/gitleaks-scan-change.sh on the merge base as its own step"
+        return
+    fi
+    if grep -B2 -F 'scripts/gitleaks-scan-change.sh' <<< "$sp" | grep -qF 'if [ -n "$changed" ]'; then
+        log_fail "security-precommit gates the gitleaks scans on a non-empty change list (a rename- or deletion-only change would skip them)"
+        return
+    fi
+    # Both scans read stored content as text, whatever .gitattributes says.
+    if ! grep -qxF 'LOG_OPTS="--text --no-textconv --no-ext-diff --diff-merges=first-parent"' scripts/gitleaks-scan-change.sh \
+        || grep -qE '^[^#]*gitleaks protect' scripts/gitleaks-scan-change.sh; then
+        log_fail "scripts/gitleaks-scan-change.sh does not scan with --text --no-textconv --no-ext-diff (or still uses gitleaks protect)"
+        return
+    fi
+    # truffleHog: skipped plainly in the validator; elsewhere a non-0, non-183
+    # exit fails.
+    if ! grep -qF 'if [ "${CFGMS_VALIDATOR:-}" = "1" ]; then' <<< "$sp" \
+        || ! grep -qF 'truffleHog: NOT RUN in the validator' <<< "$sp" \
+        || ! grep -qF 'truffleHog could not complete (exit $th_rc) - this is not a pass"; \' <<< "$sp"; then
+        log_fail "security-precommit does not skip truffleHog in the validator or treats a failed truffleHog run as a pass"
+        return
+    fi
+
+    # check-architecture: the NUL-separated list, no hidden grep errors.
+    if ! grep -qF 'bash scripts/changed-files.sh -z >"$listfile" || {' <<< "$ca" \
+        || ! grep -qF 'xargs -0 -r grep -l -- "tls\.Config{" <"$gofiles"' <<< "$ca"; then
+        log_fail "check-architecture does not read the NUL-separated change list (scripts/changed-files.sh -z, xargs -0)"
+        return
+    fi
+    if grep -E 'xargs .*grep' <<< "$ca" | grep -qF '2>/dev/null'; then
+        log_fail "check-architecture hides grep errors with 2>/dev/null"
+        return
+    fi
+    # A grep pipeline's status is its last stage's: an error in an earlier grep
+    # would read as "no Go files". Each filter stage is its own checked command.
+    if grep -qE 'grep -z[v]? [^|]*\| *grep -z' <<< "$ca"; then
+        log_fail "check-architecture filters the change list through a grep pipeline (an earlier stage's error is lost)"
+        return
+    fi
+    # Every check reads the NUL list: each rule's grep runs through xargs -0 on
+    # the list file, and no xargs call reads a newline-split list.
+    local pat
+    for pat in 'tls\.Config{' 'tls\.LoadX509KeyPair' 'x509\.NewCertPool' 'x509\.Certificate{' \
+        'sql\.Open' 'logrus\.New' 'smtp\.SendMail' 'type.*Cache.*struct' 'type.*L1.*struct' \
+        'func.*NewCache' 'cfgms_test_password'; do
+        if ! grep -F -- "$pat" <<< "$ca" | grep -qE 'xargs -0 -r grep -(l|Hn) -- .*<"\$(gofiles|featfiles)"'; then
+            log_fail "check-architecture rule '${pat}' does not read the NUL-separated list through xargs -0"
+            return
+        fi
+    done
+    if grep -E '(^|[^0-9a-z-])xargs ' <<< "$ca" | grep -vE 'xargs -0 ' | grep -q .; then
+        log_fail "check-architecture has an xargs call without -0"
+        return
+    fi
+
+    log_pass "test-agent-complete, check-architecture, test, security-scan and the changed-file gates match the validator contract"
+}
+
+# Every *_test.go that runs `go build` through exec.Command must reference
+# pkg/testutil/buildinputs, or say at each `go` call site why it does not need
+# to with a `//buildinputs:not-needed -- <reason>` comment on or directly above
+# the call. go test's result cache does not see files a subprocess reads, so a
+# helper built that way can change without rerunning the test. Tracked files
+# are listed by git. CFGMS_BUILDINPUTS_GUARD_ROOT points it at another tree.
+test_go_build_in_tests_tracks_inputs() {
+    log_test "Testing every go-build-running test file tracks its build inputs..."
+
+    local guard_root="${CFGMS_BUILDINPUTS_GUARD_ROOT:-.}"
+    local files f offenders=()
+    files=$(cd "$guard_root" && git ls-files -z -- '*_test.go' | xargs -0 -r grep -lE 'exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"' -- 2>/dev/null || true)
+    files=$(cd "$guard_root" && printf '%s\n' "$files" | while IFS= read -r f; do
+        [[ -n "$f" ]] && grep -qF '"build"' -- "$f" && printf '%s\n' "$f"
+    done)
+    if [[ -z "$files" ]]; then
+        log_fail "no test file runs go build through exec.Command - the guard's search is broken"
+        return
+    fi
+    # A file that tracks its inputs passes as a whole. Otherwise the exemption
+    # is per call site: every exec.Command(…"go"…) line in the file needs a
+    # `//buildinputs:not-needed -- <reason>` comment on that line or the line
+    # directly above it, so one exempted call does not exempt another.
+    local unmarked
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if grep -qE 'buildinputs\.(Track|NewTracker)\(' -- "$guard_root/$f"; then
+            continue
+        fi
+        unmarked=$(awk '
+            /exec\.Command(Context)?\(([a-zA-Z_]+, )?"go"/ {
+                if ($0 !~ /\/\/buildinputs:not-needed -- [^ ]/ && prev !~ /\/\/buildinputs:not-needed -- [^ ]/) print FNR
+            }
+            { prev = $0 }
+        ' "$guard_root/$f")
+        if [[ -n "$unmarked" ]]; then
+            offenders+=("${f}:$(paste -sd, <<< "$unmarked")")
+        fi
+    done <<< "$files"
+    if [[ ${#offenders[@]} -gt 0 ]]; then
+        log_fail "go build call sites in test files without buildinputs tracking or a //buildinputs:not-needed -- <reason> comment on or above the call: ${offenders[*]}"
+        return
+    fi
+    log_pass "every test file that runs go build ($(wc -l <<< "$files" | tr -d ' ') files) tracks its build inputs or says why not"
+}
+
+# Fixture suite for security-precommit — runs the real target against throwaway
+# repositories with a fake credential generated at run time: a secret added and
+# removed within the range, one added to a renamed file, one introduced only by
+# a merge commit, a staged one, a clean change, a changed-files.sh failure,
+# secrets git would not diff as text (-diff, NUL bytes, textconv), and a change
+# that configures its own gate under CFGMS_VALIDATOR=1.
+# Needs gitleaks: the suite reports a skip without it (exit 3), except under
+# CFGMS_VALIDATOR=1, where it fails.
+test_security_precommit() {
+    log_test "Testing security-precommit fixtures..."
+
+    local test_script="scripts/security-precommit_test.sh"
+    if [[ ! -x "$test_script" ]]; then
+        log_fail "security-precommit_test.sh: Not found or not executable"
+        return
+    fi
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    case $rc in
+        0) log_pass "security-precommit_test.sh: All fixture tests passed" ;;
+        3) log_skip "security-precommit_test.sh: gitleaks not installed - fixtures NOT run" ;;
+        *)
+            log_fail "security-precommit_test.sh: Fixture tests failed (exit $rc)"
+            sed 's/^/    /' "$out_file" >&2
+            ;;
+    esac
+    rm -f "$out_file"
+}
+
+# Fixture suite for scripts/changed-files.sh — the change list behind
+# security-precommit and check-architecture's first block. Delegates to
+# scripts/changed-files_test.sh, which builds throwaway origin/clone pairs in
+# both validator clone shapes (HEAD at the base with the change staged; the
+# change committed on HEAD) and asserts the fail-closed paths.
+test_changed_files() {
+    log_test "Testing changed-files.sh..."
+
+    local script="scripts/changed-files.sh"
+    local test_script="scripts/changed-files_test.sh"
+    local f
+    for f in "$script" "$test_script"; do
+        if [[ ! -f "$f" ]]; then
+            log_fail "$(basename "$f"): Not found"
+            return
+        fi
+        if [[ ! -x "$f" ]]; then
+            log_fail "$(basename "$f"): Not executable (chmod +x needed)"
+            return
+        fi
+    done
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    bash "$test_script" >"$out_file" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_pass "changed-files_test.sh: All fixture tests passed"
+    else
+        log_fail "changed-files_test.sh: Fixture tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
 }
 
 # Regression guard for the Makefile's test-go-group-controller-core /
@@ -2589,7 +4253,20 @@ test_macos_gate_rule() {
             log_fail "macos-gate-rule.sh changes='${changes}' macos='${macos}' leg='${leg}': want ${want}, exit ${rc}"
             return
         fi
+        # The optional label (used for the Windows legs) changes only messages.
+        rc=0
+        bash "$rule" "$changes" "$macos" "$leg" Windows >/dev/null 2>&1 || rc=$?
+        if [[ "$want" == "pass" && $rc -ne 0 ]] || [[ "$want" == "fail" && $rc -eq 0 ]]; then
+            log_fail "macos-gate-rule.sh changes='${changes}' output='${macos}' leg='${leg}' label=Windows: want ${want}, exit ${rc}"
+            return
+        fi
     done
+    rc=0
+    bash "$rule" success false skipped Windows extra >/dev/null 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log_fail "macos-gate-rule.sh accepted five arguments"
+        return
+    fi
 
     local wf=.github/workflows/cross-platform-build-pr.yml run_block
     run_block=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
@@ -2645,15 +4322,18 @@ test_macos_gate_rule() {
             fi
         done
     done
+    # The Windows cmd/steward shards are judged by the gate rule with the
+    # win_cmd_steward output (CI trim, F1 = A); test_build_gate_windows_legs
+    # covers the other Windows legs.
     for shard_n in 1 2 3 4; do
-        if ! grep -E '^[[:space:]]*for result in ' <<< "$run_block" | grep -qF "\"\$WINDOWS_CMD_STEWARD_${shard_n}_RESULT\""; then
-            log_fail "WINDOWS_CMD_STEWARD_${shard_n}_RESULT is not in the Windows result loop of build-gate-pr-stub"
+        if ! grep -qF "bash scripts/macos-gate-rule.sh \"\$CHANGES_RESULT\" \"\$WIN_CMD_STEWARD_CHANGES\" \"\$WINDOWS_CMD_STEWARD_${shard_n}_RESULT\" Windows || fail=1" <<< "$run_block"; then
+            log_fail "WINDOWS_CMD_STEWARD_${shard_n}_RESULT is not passed to macos-gate-rule.sh with WIN_CMD_STEWARD_CHANGES in build-gate-pr-stub"
             return
         fi
     done
 
-    # The eight legs themselves are gated on the macos output; the Windows and
-    # e2e legs still on code.
+    # The eight legs themselves are gated on the macos output; the e2e leg
+    # still on code. The Windows legs are covered by test_build_gate_windows_legs.
     local leg
     for leg in macos-providers macos-steward macos-cmd-steward-1 macos-cmd-steward-2 macos-cmd-steward-3 macos-cmd-steward-4 macos-rest-1 macos-rest-2; do
         if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
@@ -2662,7 +4342,7 @@ test_macos_gate_rule() {
             return
         fi
     done
-    for leg in windows-api windows-controller windows-steward windows-cmd windows-cmd-steward-1 windows-cmd-steward-2 windows-cmd-steward-3 windows-cmd-steward-4 windows-rest e2e; do
+    for leg in e2e; do
         if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
             | grep -qF "needs.changes.outputs.code == 'true'"; then
             log_fail "$leg is no longer gated on needs.changes.outputs.code == 'true'"
@@ -2670,7 +4350,7 @@ test_macos_gate_rule() {
         fi
     done
 
-    log_pass "macos-gate-rule.sh: 11-row table holds; build-gate-pr-stub calls it for all eight macOS legs and the legs are gated on the macos output"
+    log_pass "macos-gate-rule.sh: 11-row table holds (with and without the Windows label); build-gate-pr-stub calls it for all eight macOS legs and the legs are gated on the macos output"
 }
 
 # The macOS legs are skipped on a PR outside the macOS package closure, so the
@@ -2795,6 +4475,391 @@ test_build_gate_requires_macos_brew_live() {
     fi
 
     log_pass "build-gate-pr-stub needs macos-brew-live, passes its result to macos-gate-rule.sh in its own call, and the job runs only the live test under sudo"
+}
+
+# The nine Windows legs at the PR-side Build Gate (CI trim, founder decision
+# F1 = A). Each leg is gated on its own win_* output from `changes`, judged by
+# macos-gate-rule.sh with that output (never by a for-result loop that accepts
+# skipped on a docs-only PR), and the schedule trigger runs all of them.
+test_build_gate_windows_legs() {
+    log_test "Testing build-gate-pr-stub judges each Windows leg with macos-gate-rule.sh and its own win_* output..."
+
+    local wf="${1:-.github/workflows/cross-platform-build-pr.yml}"
+    local gate changes
+    gate=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
+    changes=$(awk '$0 == "  changes:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$wf")
+    if [[ -z "$gate" || -z "$changes" ]]; then
+        log_fail "build-gate-pr-stub or changes not found in $wf"
+        return
+    fi
+
+    # job|result var|output name
+    local -a legs=(
+        "windows-api|WINDOWS_API_RESULT|win_api"
+        "windows-controller|WINDOWS_CONTROLLER_RESULT|win_controller"
+        "windows-steward|WINDOWS_STEWARD_RESULT|win_steward"
+        "windows-cmd|WINDOWS_CMD_RESULT|win_cmd"
+        "windows-cmd-steward-1|WINDOWS_CMD_STEWARD_1_RESULT|win_cmd_steward"
+        "windows-cmd-steward-2|WINDOWS_CMD_STEWARD_2_RESULT|win_cmd_steward"
+        "windows-cmd-steward-3|WINDOWS_CMD_STEWARD_3_RESULT|win_cmd_steward"
+        "windows-cmd-steward-4|WINDOWS_CMD_STEWARD_4_RESULT|win_cmd_steward"
+        "windows-rest|WINDOWS_REST_RESULT|win_rest"
+    )
+    local row job var out out_var
+    for row in "${legs[@]}"; do
+        IFS='|' read -r job var out <<< "$row"
+        out_var="$(tr '[:lower:]' '[:upper:]' <<< "${out}")_CHANGES"
+        if ! grep -qxF "      - ${job}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub needs does not list ${job}"
+            return
+        fi
+        if ! grep -qF "${var}: \${{ needs.${job}.result }}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub env does not pass needs.${job}.result as ${var}"
+            return
+        fi
+        if ! grep -qF "${out_var}: \${{ needs.changes.outputs.${out} }}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub env does not pass needs.changes.outputs.${out} as ${out_var}"
+            return
+        fi
+        if ! grep -qF "bash scripts/macos-gate-rule.sh \"\$CHANGES_RESULT\" \"\$${out_var}\" \"\$${var}\" Windows || fail=1" <<< "$gate"; then
+            log_fail "build-gate-pr-stub does not pass ${var} to macos-gate-rule.sh with ${out_var}"
+            return
+        fi
+        if grep -E '^[[:space:]]*for result in ' <<< "$gate" | grep -qF "\"\$${var}\""; then
+            log_fail "${var} is also in a for-result loop of build-gate-pr-stub (a docs-only skip would bypass the rule)"
+            return
+        fi
+        if ! awk -v j="  ${job}:" '$0 == j { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+            | grep -qxF "    if: always() && needs.changes.outputs.${out} == 'true'"; then
+            log_fail "${job} is not gated on exactly: always() && needs.changes.outputs.${out} == 'true'"
+            return
+        fi
+        if ! grep -qF "      ${out}: \${{ steps.windows.outputs.${out} }}" <<< "$changes"; then
+            log_fail "changes does not export ${out} from the windows step"
+            return
+        fi
+    done
+
+    # The windows step: runs the filter, every leg true off pull_request, and
+    # every leg false only on a docs-only PR.
+    local step
+    step=$(awk '/- name: Detect Windows package closure changes/ { on = 1 } on && /^      - name: / && !/Detect Windows/ { exit } on' <<< "$changes")
+    if ! grep -qF 'bash scripts/windows-pr-filter.sh --files changed_files.txt --renamed win_renamed_files.txt' <<< "$step"; then
+        log_fail "the windows step does not run scripts/windows-pr-filter.sh over the PR file list"
+        return
+    fi
+    if ! grep -A3 -F 'if [ "$EVENT_NAME" != "pull_request" ]; then' <<< "$step" | grep -qF 'emit_all true'; then
+        log_fail "the windows step does not run every Windows leg off pull_request"
+        return
+    fi
+    if [[ $(grep -c 'emit_all false' <<< "$step") -ne 1 ]] \
+        || ! grep -B2 -F 'emit_all false' <<< "$step" | grep -qF 'if [ "$CODE" = "false" ]; then'; then
+        log_fail "the windows step emits false for every leg somewhere other than the docs-only branch"
+        return
+    fi
+
+    # The windows step accepts the filter's output only when it is exactly
+    # the six legs in order, each true or false; anything else runs every leg.
+    # Run the step's own script against a stand-in filter.
+    local tmp
+    tmp=$(mktemp -d)
+    awk '/- name: Detect Windows package closure changes/ { on = 1 }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' "$wf" > "$tmp/step.sh"
+    mkdir -p "$tmp/ws/scripts" "$tmp/bin"
+    printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/gh"
+    chmod +x "$tmp/bin/gh"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$FAKE_OUT"\nexit "${FAKE_RC:-0}"\n' > "$tmp/ws/scripts/windows-pr-filter.sh"
+    local six=$'win_api=false\nwin_controller=true\nwin_steward=false\nwin_cmd=false\nwin_cmd_steward=true\nwin_rest=false'
+    local every=$'win_api=true\nwin_controller=true\nwin_steward=true\nwin_cmd=true\nwin_cmd_steward=true\nwin_rest=true'
+    # step_out <filter stdout> <filter exit>: the step's GITHUB_OUTPUT.
+    step_out() {
+        : > "$tmp/out"
+        (cd "$tmp/ws" && PATH="$tmp/bin:$PATH" FAKE_OUT="$1" FAKE_RC="$2" EVENT_NAME=pull_request CODE=true CODE_DEFECT=false \
+            PR_NUMBER=1 GITHUB_REPOSITORY=acme-corp/zz GH_TOKEN=zz GITHUB_OUTPUT="$tmp/out" bash "$tmp/step.sh" >/dev/null 2>&1)
+        cat "$tmp/out"
+    }
+    local got case_label case_out case_rc case_want
+    for row in "six valid lines|${six}|0|${six}" \
+               "a seventh line|${six}"$'\nwin_extra=false'"|0|${every}" \
+               "five lines|$(head -5 <<< "$six")|0|${every}" \
+               "legs out of order|$(sed -n 2p <<< "$six"; sed -n 1p <<< "$six"; sed -n 3,6p <<< "$six")|0|${every}" \
+               "a bad value|${six/win_rest=false/win_rest=maybe}|0|${every}" \
+               "a non-zero filter exit|${six}|1|${every}"; do
+        IFS='|' read -r -d '' case_label case_out case_rc case_want <<< "$row" || true
+        case_want="${case_want%$'\n'}"
+        got=$(step_out "$case_out" "$case_rc")
+        if [[ "$got" != "$case_want" ]]; then
+            log_fail "the windows step, filter output with ${case_label}: want '$(tr '\n' ' ' <<< "$case_want")', got '$(tr '\n' ' ' <<< "$got")'"
+            rm -rf "$tmp"; return
+        fi
+    done
+    rm -rf "$tmp"
+
+    # Build Gate posts only on pull requests: a schedule or manual run on the
+    # default branch must not put a `Build Gate` check on the branch head.
+    if ! awk '$0 == "  build-gate-pr-stub:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
+        | grep -qxF "    if: always() && github.event_name == 'pull_request'"; then
+        log_fail "build-gate-pr-stub is not gated on exactly: always() && github.event_name == 'pull_request' (a schedule run would post Build Gate on the default branch)"
+        return
+    fi
+
+    # The daily full run on the default branch.
+    if ! awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$wf" | grep -qE "^    - cron: '[^']+'"; then
+        log_fail "$wf has no schedule trigger for the daily full Windows run"
+        return
+    fi
+    if awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$wf" | grep -qE '^  merge_group:'; then
+        log_fail "$wf lists merge_group (the queue-side Build Gate must come only from cross-platform-build.yml)"
+        return
+    fi
+
+    log_pass "build-gate-pr-stub judges all nine Windows legs with macos-gate-rule.sh and their own win_* outputs; legs are gated per output; the windows step accepts only six well-formed lines; a daily schedule runs every leg and posts no Build Gate"
+}
+
+# scripts/windows-pr-filter.sh against the real repository (CI trim, F1 = A):
+# a Windows leg may be skipped only when no changed file is in its closure,
+# its extras or (for a .go change) its smoke packages. Every defect fails
+# closed to true for all six legs.
+test_windows_pr_filter() {
+    log_test "Testing windows-pr-filter.sh against the real GOOS=windows package closures..."
+
+    local filter=scripts/windows-pr-filter.sh
+    if [[ ! -f "$filter" ]]; then
+        log_fail "$filter is missing"
+        return
+    fi
+
+    local tmp
+    tmp=$(mktemp -d)
+    local all_true all_false
+    all_true=$'win_api=true\nwin_controller=true\nwin_steward=true\nwin_cmd=true\nwin_cmd_steward=true\nwin_rest=true'
+    all_false=$'win_api=false\nwin_controller=false\nwin_steward=false\nwin_cmd=false\nwin_cmd_steward=false\nwin_rest=false'
+
+    decide() {
+        printf '%s\n' "$@" > "$tmp/files.txt"
+        bash "$filter" --files "$tmp/files.txt" 2>/dev/null
+    }
+    # verdict_of <output> <leg>
+    verdict_of() { sed -n "s/^$2=//p" <<< "$1"; }
+
+    local out
+    check_all() {
+        local want="$1" label="$2"
+        shift 2
+        out=$(decide "$@") || out="<filter error>"
+        local expect="$all_true"
+        [[ "$want" == false ]] && expect="$all_false"
+        if [[ "$out" != "$expect" ]]; then
+            log_fail "windows-pr-filter: ${label}: want every leg ${want}, got '$(tr '\n' ' ' <<< "$out")'"
+            return 1
+        fi
+    }
+    # check_legs <label> <leg=want,...> <file>...
+    check_legs() {
+        local label="$1" wants="$2" pair leg want got
+        shift 2
+        out=$(decide "$@") || out="<filter error>"
+        for pair in ${wants//,/ }; do
+            leg="${pair%%=*}"; want="${pair##*=}"
+            got=$(verdict_of "$out" "$leg")
+            if [[ "$got" != "$want" ]]; then
+                log_fail "windows-pr-filter: ${label}: want ${leg}=${want}, got '${got:-<none>}' (full: $(tr '\n' ' ' <<< "$out"))"
+                return 1
+            fi
+        done
+    }
+
+    # The cases below rely on these facts about today's graph; fail loud if
+    # they stop holding so a case does not silently test nothing.
+    local api_closure cmd_closure
+    api_closure=$(bash "$filter" --print-closure win_api 2>/dev/null) || api_closure=""
+    cmd_closure=$(bash "$filter" --print-closure win_cmd 2>/dev/null) || cmd_closure=""
+    if [[ -z "$api_closure" || -z "$cmd_closure" ]]; then
+        log_fail "the filter printed no closure for win_api or win_cmd"
+        rm -rf "$tmp"; return
+    fi
+    # A package in the win_api closure that is not in the win_cmd closure.
+    local api_only
+    api_only=$(comm -23 <(sort -u <<< "$api_closure") <(sort -u <<< "$cmd_closure") | head -1)
+    if [[ -z "$api_only" ]]; then
+        log_fail "every win_api closure package is also in the win_cmd closure; the per-leg case has nothing to test"
+        rm -rf "$tmp"; return
+    fi
+    # Rule 4: every package whose GOOS=windows tests carry the repo-read
+    # marker is classified (a scanner or reviewed), and the scanner sets are
+    # what the cases below expect. An unclassified one makes its leg run on
+    # every .go change and must be classified here.
+    local leg smoke smoke_err want_smoke
+    for leg in win_api win_controller win_steward win_cmd win_cmd_steward win_rest; do
+        smoke=$(bash "$filter" --print-smoke "$leg" 2>"$tmp/smoke.err") || smoke="<error>"
+        smoke_err=$(cat "$tmp/smoke.err")
+        if grep -q "is not classified" <<< "$smoke_err"; then
+            log_fail "windows-pr-filter: ${leg} has unclassified repo-reading test packages: $(grep -o '[^ ]* has a test' <<< "$smoke_err" | tr '\n' ' ')"
+            rm -rf "$tmp"; return
+        fi
+        case "$leg" in
+            win_api) want_smoke="features/controller/api" ;;
+            win_controller) want_smoke=$'features/controller/commands\nfeatures/controller/server' ;;
+            win_steward) want_smoke="features/steward/factory" ;;
+            win_rest) want_smoke="pkg/secrets/providers/oskeychain" ;;
+            *) want_smoke="" ;;
+        esac
+        if [[ "$smoke" != "$want_smoke" ]]; then
+            log_fail "windows-pr-filter: ${leg} scanner packages are '$(tr '\n' ' ' <<< "$smoke")', want '${want_smoke}' (update this case if the classification changed on purpose)"
+            rm -rf "$tmp"; return
+        fi
+    done
+
+    check_all false "docs-only change" docs/development/ci-test-tiers.md docs/product/vision.md || { rm -rf "$tmp"; return; }
+    check_all false "a .claude/ shell script (no Go package)" .claude/zz/none.sh || { rm -rf "$tmp"; return; }
+    check_all true "go.mod" go.mod || { rm -rf "$tmp"; return; }
+    check_all true "go.sum" go.sum || { rm -rf "$tmp"; return; }
+    check_all true "Makefile" Makefile || { rm -rf "$tmp"; return; }
+    check_all true "the PR workflow" .github/workflows/cross-platform-build-pr.yml || { rm -rf "$tmp"; return; }
+    check_all true "the filter script itself" scripts/windows-pr-filter.sh || { rm -rf "$tmp"; return; }
+    check_all true "scripts/go-fetch-retry.sh" scripts/go-fetch-retry.sh || { rm -rf "$tmp"; return; }
+    check_all true "go.mod with a leading ./" ./go.mod || { rm -rf "$tmp"; return; }
+
+    # Closure: a non-Go file in a win_api-only package reaches win_api but not
+    # win_cmd (whose closure does not hold that package).
+    check_legs "non-Go file in ${api_only}" "win_api=true,win_cmd=false" "${api_only}/zz_changed.txt" || { rm -rf "$tmp"; return; }
+    # Rule 4: any .go file runs the legs that hold a repository Go scanner,
+    # and only those, when no closure holds the file.
+    check_legs "a .go file outside every closure" "win_api=true,win_controller=true,win_steward=true,win_cmd=false,win_cmd_steward=false,win_rest=true" zz_unmapped_dir/zz.go || { rm -rf "$tmp"; return; }
+    check_legs "a non-Go file outside every closure" "win_api=false,win_controller=false,win_rest=false" zz_unmapped_dir/zz.txt || { rm -rf "$tmp"; return; }
+    # Testdata of a closure package.
+    local td="" d
+    for d in $cmd_closure; do
+        if [[ -d "$d/testdata" ]]; then td="$d"; break; fi
+    done
+    if [[ -n "$td" ]]; then
+        check_legs "file under ${td}/testdata/" "win_cmd=true" "${td}/testdata/zz/nested.json" || { rm -rf "$tmp"; return; }
+    fi
+    # Per-leg extras.
+    check_legs "the cmd/steward shard budget wrapper" "win_cmd_steward=true,win_cmd=false,win_api=false" scripts/cmd-steward-shard-budget.sh || { rm -rf "$tmp"; return; }
+    check_legs "an examples/ci-runners/ config" "win_rest=true,win_cmd=false,win_api=false" examples/ci-runners/zz.yaml || { rm -rf "$tmp"; return; }
+    check_legs "a stdlib module.yaml" "win_steward=true,win_cmd=false" features/modules/stdlib/zz_new_module/module.yaml || { rm -rf "$tmp"; return; }
+    # Files read through relative paths (rule 3; rule 4 found the readers).
+    check_legs "a workflow example (cmd/cfg/cmd globs them)" "win_cmd=true,win_api=false,win_rest=false" features/workflow/examples/zz-example.yaml || { rm -rf "$tmp"; return; }
+    check_legs "a workflow template (features/controller/api parses one; the templates package is in the win_rest closure)" "win_api=true,win_cmd=false,win_rest=true" features/workflow/templates/promote-hv-role.yaml || { rm -rf "$tmp"; return; }
+    check_legs "an HA test fixture (features/controller/server loads it)" "win_controller=true,win_api=false,win_rest=false" test/fixtures/ha/controller-ha.cfg || { rm -rf "$tmp"; return; }
+    check_legs "docker-compose.test.yml (controller/server and pkg/migrate/blob read it)" "win_controller=true,win_rest=true,win_api=false,win_cmd=false" docker-compose.test.yml || { rm -rf "$tmp"; return; }
+    check_legs "a docs/examples/ role config (stdlib/time reads one)" "win_rest=true,win_api=false,win_cmd=false" docs/examples/role-configs/time-sync.cfg || { rm -rf "$tmp"; return; }
+    check_legs "any .cfg under docs/ (stdlib/file walks them)" "win_rest=true,win_cmd=false" docs/zz_new_area/zz.cfg || { rm -rf "$tmp"; return; }
+    check_legs "a .md beside the docs .cfg files" "win_rest=false" docs/zz_new_area/zz.md || { rm -rf "$tmp"; return; }
+    check_legs "the controller Dockerfile (controller/config reads it)" "win_controller=true,win_api=false" cmd/controller/Dockerfile || { rm -rf "$tmp"; return; }
+    check_legs "the dna snapshot fixture (cmd/steward and dnasnapshot read it)" "win_cmd_steward=true,win_rest=true" features/steward/dna/testdata/dna_snapshot.json || { rm -rf "$tmp"; return; }
+
+    # Rule 2 embed: a file a closure package embeds from a subdirectory that is
+    # neither a package directory nor testdata/ matches only through
+    # EmbedFiles. cmd/cfg/cmd embeds templates/promote-hv-role.yaml.
+    local embed_pkg=cmd/cfg/cmd embed_rel=templates/promote-hv-role.yaml
+    if ! grep -qxF "$embed_pkg" <<< "$cmd_closure" \
+        || grep -qxF "$embed_pkg/${embed_rel%/*}" <<< "$cmd_closure" \
+        || ! GOOS=windows go list -f '{{range .EmbedFiles}}{{.}}{{"\n"}}{{end}}' "./$embed_pkg" 2>/dev/null | grep -qxF "$embed_rel"; then
+        log_fail "windows-pr-filter: the embed case's facts no longer hold ($embed_pkg in the win_cmd closure, embedding $embed_rel from a non-package directory); pick another embedded file"
+        rm -rf "$tmp"; return
+    fi
+    check_legs "a file ${embed_pkg} embeds" "win_cmd=true,win_api=false" "$embed_pkg/$embed_rel" || { rm -rf "$tmp"; return; }
+
+    # Renamed files: the pre-rename name counts.
+    printf 'docs/moved.md\n' > "$tmp/files.txt"
+    printf 'go.mod\n' > "$tmp/renamed.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/renamed.txt" 2>/dev/null) || out="<filter error>"
+    if [[ "$out" != "$all_true" ]]; then
+        log_fail "windows-pr-filter: a rename away from go.mod: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"
+        rm -rf "$tmp"; return
+    fi
+
+    # The marker itself: relative-path reads match (a nested call before the
+    # path included); traversal test inputs do not.
+    local marker sample
+    marker=$(sed -n "s/^SMOKE_MARKER='\(.*\)'\$/\1/p" "$filter")
+    if [[ -z "$marker" ]]; then
+        log_fail "windows-pr-filter: SMOKE_MARKER not found in $filter"
+        rm -rf "$tmp"; return
+    fi
+    while IFS= read -r sample; do
+        if ! grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER misses a relative-path read: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	file, err := parser.ParseFile(token.NewFileSet(), "../../types/messages.go", nil, 0)
+	data, err := os.ReadFile("../api/server.go")
+	out, err := exec.Command(makePath, "-n", "-C", "../../..", "build-steward").Output()
+	m, err := LoadModuleMetadata(filepath.Join("..", "workflow", "modules", "m365", name, "module.yaml"))
+	pkgCredDir := filepath.Join(wd, "..", "..", "..", "pkg", "credential")
+	const signalDocPath = "../../../docs/operations/service-level-signals.md"
+	root := ".."
+SAMPLES
+    while IFS= read -r sample; do
+        if grep -qE "$marker" <<< "$sample"; then
+            log_fail "windows-pr-filter: SMOKE_MARKER matches a traversal test input: $sample"
+            rm -rf "$tmp"; return
+        fi
+    done <<'SAMPLES'
+	_, err := SecureReadFile(tempDir, "../../../etc/passwd")
+	for _, bad := range []string{"", "a/b", "..", "a..b", `a\b`} {
+	{"path traversal realm", "../..", "msp-a"},
+	b := filepath.Join(dir, ".", "sub", "..", "k.lock")
+SAMPLES
+
+    # Fail-closed defects: every one must resolve to true for every leg.
+    : > "$tmp/empty.txt"
+    out=$(bash "$filter" --files "$tmp/empty.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an empty input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    printf '\n  \n' > "$tmp/blank.txt"
+    out=$(bash "$filter" --files "$tmp/blank.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a whitespace-only input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --files "$tmp/does-not-exist.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unreadable input list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: no --files argument: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --bogus 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unknown argument: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    printf 'docs/a.md\n' > "$tmp/files.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/does-not-exist.txt" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: an unreadable renamed list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A module root with the Makefile but no go.mod: go list itself errors.
+    mkdir -p "$tmp/nomod"
+    cp Makefile "$tmp/nomod/Makefile"
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/nomod" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: go list failure (no go.mod): want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A module whose Makefile has no Windows group targets: make fails.
+    mkdir -p "$tmp/nomake"
+    printf 'module example.com/zz\n\ngo 1.22\n' > "$tmp/nomake/go.mod"
+    printf 'all:\n\t@true\n' > "$tmp/nomake/Makefile"
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/nomake" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: missing make targets: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    out=$(bash "$filter" --files "$tmp/files.txt" --root "$tmp/does-not-exist" 2>/dev/null) || out="<filter error>"
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a missing module root: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # Fault injection: the go list of the legs' test files fails (the closure
+    # go list before it succeeds). The marker scan must not be dropped
+    # silently: a .go file outside every closure would then skip win_api.
+    local real_go
+    real_go=$(command -v go)
+    mkdir -p "$tmp/fakebin"
+    printf '#!/bin/bash\nfor a in "$@"; do case "$a" in *TestGoFiles*) echo "injected test-file list failure" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$real_go" > "$tmp/fakebin/go"
+    chmod +x "$tmp/fakebin/go"
+    printf 'zz_unmapped_dir/zz.go\n' > "$tmp/files.txt"
+    out=$(PATH="$tmp/fakebin:$PATH" bash "$filter" --files "$tmp/files.txt" 2>"$tmp/fault.err") || out="<filter error>"
+    if ! grep -qF "test files failed" "$tmp/fault.err"; then
+        log_fail "windows-pr-filter: the injected test-file go list failure did not fire (stderr: $(head -c 300 "$tmp/fault.err"))"
+        rm -rf "$tmp"; return
+    fi
+    [[ "$out" == "$all_true" ]] || { log_fail "windows-pr-filter: a failing test-file go list: want every leg true, got '$(tr '\n' ' ' <<< "$out")'"; rm -rf "$tmp"; return; }
+    # A PR file name with `::` is squeezed in the log line that echoes it.
+    printf 'docs/zz::warning::x.cfg\n' > "$tmp/files.txt"
+    bash "$filter" --files "$tmp/files.txt" >/dev/null 2>"$tmp/log.err"
+    if grep -F 'runs:' "$tmp/log.err" | grep -qF '::'; then
+        log_fail "windows-pr-filter: a '::' in a changed file name reached the 'runs:' log unsanitized: $(grep -F 'runs:' "$tmp/log.err" | head -1)"
+        rm -rf "$tmp"; return
+    fi
+
+    rm -rf "$tmp"
+    log_pass "windows-pr-filter.sh: per-leg closure, embed, extras, scanner and always-trigger rules hold; every repo-reading test is classified; every defect (an injected test-file go list failure included) fails closed to all six legs"
 }
 
 # scripts/macos-pr-filter.sh against the real repository (Issue #5974): the
@@ -3827,16 +5892,18 @@ test_tier1_bootstrap() {
     rm -f "$out_file"
 }
 
-# Regression test (Issue #5972): the merge queue's Linux native build is one job
-# that runs `make build` plus the api and controller-core groups. The
-# heavy-providers and rest groups already run on every pull request
-# (test-suite.yml), so a second shard rerunning them in the queue is cost with
-# no coverage. `build-gate` must still `needs:` both the native build and the
-# Postgres job and require both to be `success`, or a failure in either would
-# stop failing the required `Build Gate` context. The workflow path is an
-# optional argument so the test can be pointed at a fixture.
+# Regression test (Issue #5972, CI trim 2026-12-04): the merge queue's Linux
+# native build is one job that runs `make build` only. Every unit group
+# (api, controller-core, heavy-providers, rest) already runs on every pull
+# request with the same make targets and flags (test-suite.yml), so rerunning
+# any of them in the queue is cost with no coverage. `build-gate` must still
+# `needs:` both the native build and the Postgres job, require the native
+# build to be `success` and judge the Postgres job with ci-gate-rule.sh (a
+# skipped Postgres leg passes only when the queue path filter said skip), or a
+# failure in either would stop failing the required `Build Gate` context. The workflow path is an optional argument so the test can be
+# pointed at a fixture.
 test_queue_native_build_runs_only_shard_1_content() {
-    log_test "Testing queue native build runs only the build + api + controller-core content (Issue #5972)..."
+    log_test "Testing queue native build runs only make build (Issue #5972, CI trim)..."
 
     local workflow="${1:-.github/workflows/cross-platform-build.yml}"
     if [[ ! -f "$workflow" ]]; then
@@ -3871,24 +5938,21 @@ test_queue_native_build_runs_only_shard_1_content() {
     local native_code
     native_code="$(echo "$native" | sed -E 's/^[[:space:]]*#.*$//')"
 
-    # (a) neither group the PR legs already cover runs in the queue job.
+    # (a) no unit group the PR legs already cover runs in the queue job.
     local group ok=true
-    for group in test-go-group-heavy-providers test-go-group-rest; do
+    for group in test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded test-go-group-controller-core; do
         if echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${group}([^A-Za-z0-9-]|\$)"; then
             log_fail "queue native-builds runs ${group}, which every pull request already runs (test-suite.yml)"
             ok=false
         fi
     done
 
-    # (b) the combined-revision check is still there, and the job is not
+    # (b) the combined-revision build is still there, and the job is not
     # sharded (a matrix could reintroduce a second shard).
-    local target
-    for target in "make build" "test-framework-api-sharded" "test-go-group-controller-core"; do
-        if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${target}([^A-Za-z0-9-]|\$)"; then
-            log_fail "queue native-builds no longer runs '${target}'"
-            ok=false
-        fi
-    done
+    if ! echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])make build([^A-Za-z0-9-]|\$)"; then
+        log_fail "queue native-builds no longer runs 'make build'"
+        ok=false
+    fi
     if echo "$native_code" | grep -qE '^[[:space:]]+(matrix|shard):'; then
         log_fail "queue native-builds is sharded again (matrix/shard key present)"
         ok=false
@@ -3907,13 +5971,17 @@ test_queue_native_build_runs_only_shard_1_content() {
     gate_code="$(echo "$gate" | sed -E 's/^[[:space:]]*#.*$//')"
     if ! echo "$gate_code" | grep -qE 'NATIVE_RESULT: \$\{\{ needs\.native-builds\.result \}\}' \
         || ! echo "$gate_code" | grep -qE 'POSTGRES_RESULT: \$\{\{ needs\.postgres-integration\.result \}\}' \
-        || ! echo "$gate_code" | grep -qF '[[ "$NATIVE_RESULT" == "success" && "$POSTGRES_RESULT" == "success" ]]'; then
-        log_fail "build-gate's result check must require both native-builds and postgres-integration to be success"
+        || ! echo "$gate_code" | grep -qF '[[ "$NATIVE_RESULT" != "success" ]]' \
+        || ! echo "$gate_code" | grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres'; then
+        # CI trim phase 1b: native-builds must succeed; the Postgres leg is
+        # path-gated in the queue, so a skipped result passes only through
+        # ci-gate-rule.sh (filter succeeded and printed postgres=false).
+        log_fail "build-gate's result check must require native-builds success and judge postgres-integration with ci-gate-rule.sh (filter event merge_group)"
         ok=false
     fi
 
     if [[ "$ok" == true ]]; then
-        log_pass "queue native-builds: build + api + controller-core only, one job; build-gate needs and requires both native-builds and postgres-integration"
+        log_pass "queue native-builds: make build only, one job; build-gate needs both, requires native success and applies the filter rule to postgres-integration"
     fi
 }
 
@@ -3968,6 +6036,9 @@ DISPATCH_TABLE=(
     "test_executable_permissions:core"
     "test_check_providers:core"
     "test_check_binary_artifacts:core"
+    "test_changed_files:core"
+    "test_security_precommit:core"
+    "test_go_build_in_tests_tracks_inputs:core"
     "test_go_fetch_retry:core"
     "test_check_docs_boundary:core"
     "test_check_no_python_in_core:core"
@@ -3977,6 +6048,14 @@ DISPATCH_TABLE=(
     "test_check_dead_packages:core"
     "test_unit_tests_aggregator_no_python_gate:core"
     "test_codeql_context_present_on_merge_group:core"
+    "test_codeql_merge_group_stub_behaviour:core"
+    "test_post_merge_check_and_zizmor_push_kept:core"
+    "test_ci_gate_rule:core"
+    "test_ci_gate_jobs_wiring:core"
+    "test_ci_required_context_posters:core"
+    "test_ci_path_filter:core"
+    "test_ci_path_filter_matches_workflows:core"
+    "test_ci_trim_details:core"
     "test_install_git_hooks:core"
     "test_verify_nancy_ignore_scope:core"
     "test_npm_audit_gate:core"
@@ -3996,7 +6075,8 @@ DISPATCH_TABLE=(
     "test_api_shard_partition_covers_all_tests:core"
     "test_api_shard_chunks_respect_pattern_cap:core"
     "test_go_group_split_partition_covers_all_packages:core"
-    "test_test_fast_shards_api_package:core"
+    "test_test_fast_runs_only_tagged_vet:core"
+    "test_validator_gate_makefile_contract:core"
     "test_go_group_rest_propagates_early_failure:core"
     "test_all_modules_covers_module_yaml_tree:core"
     "test_api_shard_aggregation_fails_closed:core"
@@ -4004,6 +6084,8 @@ DISPATCH_TABLE=(
     "test_macos_groups_cover_exactly_shipped_packages:core"
     "test_macos_gate_rule:core"
     "test_macos_pr_filter:core"
+    "test_windows_pr_filter:core"
+    "test_build_gate_windows_legs:core"
     "test_agent_image_filter:core"
     "test_build_gate_requires_macos_test_compile:core"
     "test_build_gate_requires_macos_brew_live:core"

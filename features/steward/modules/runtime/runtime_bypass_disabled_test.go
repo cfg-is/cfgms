@@ -21,7 +21,7 @@ import (
 func TestBypassModeRefusedInReleaseBuild(t *testing.T) {
 	dir := shortBaseDir(t)
 	rt := runtime.NewModuleRuntime(dir)
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeBypass, nil)
 	require.Error(t, err)

@@ -11,9 +11,10 @@
 #   - touches Go / codeql config / web sources  -> real CodeQL runs, this stub does not
 #   - touches neither                           -> this stub runs, real CodeQL does not
 #
-# This stub deliberately does NOT trigger on merge_group. The real analysis
-# runs on merge_group (unfiltered) and is the authoritative gate in the merge
-# queue; a stub there would false-green a Go PR's real findings.
+# This stub does not trigger on merge_group. On merge_group the `CodeQL` job in
+# codeql-analysis.yml posts the context itself, as a stub (CI trim, founder
+# decision 2026-12-02); two workflows posting the same context there would be
+# redundant.
 
 name: CodeQL Stub
 
@@ -40,5 +41,4 @@ jobs:
           echo "This PR touches no Go source, CodeQL config, or web sources."
           echo "The real CodeQL analysis is path-filtered out; reporting the"
           echo "CodeQL required-check context as success. Any Go or web PR runs the"
-          echo "real analysis (codeql-analysis.yml) instead of this stub, and"
-          echo "the merge queue always runs the real analysis on merge_group."
+          echo "real analysis (codeql-analysis.yml) instead of this stub."

@@ -158,4 +158,61 @@ describe('SchedulePanel in the builder', () => {
     await waitFor(() => expect(executeBodies).toHaveLength(1))
     expect(executeBodies.at(0)).toEqual({ variables: {}, inputs: { target: 'srv1' } })
   })
+
+  describe('automation opt-in', () => {
+    it('shows the checkbox and its help text, unchecked for a workflow that does not opt in', async () => {
+      stored.set('wf', { name: 'wf', version: '1.0.0', steps: [STEP] })
+      mount('/workflows/wf/builder')
+      await screen.findByTestId('workflow-builder')
+      fireEvent.click(screen.getByTestId('builder-schedule-toggle'))
+      expect(screen.getByLabelText('Request automation use')).not.toBeChecked()
+      expect(screen.getByTestId('automation-optin-help')).toHaveTextContent(
+        'Automation grants may run a version of this workflow only after it is published or approved. Changing this setting changes the version',
+      )
+    })
+
+    it('a save of a loaded opt-in workflow sends the flag back, and a reload keeps it', async () => {
+      stored.set('wf', { name: 'wf', version: '1.0.0', steps: [STEP], preapproved_for_automation: true })
+      const first = mount('/workflows/wf/builder')
+      await screen.findByTestId('workflow-builder')
+      // Edit something unrelated so the save is enabled.
+      fireEvent.click(screen.getByTestId('builder-schedule-toggle'))
+      expect(screen.getByTestId('automation-optin')).toBeChecked()
+      fireEvent.click(screen.getByTestId('add-input'))
+      fireEvent.change(screen.getByTestId('input-name'), { target: { value: 'ring' } })
+      fireEvent.click(screen.getByTestId('builder-save'))
+      await screen.findByTestId('builder-save-success')
+      expect(writes.at(0)?.preapproved_for_automation).toBe(true)
+
+      first.unmount()
+      mount('/workflows/wf/builder')
+      await screen.findByTestId('workflow-builder')
+      fireEvent.click(screen.getByTestId('builder-schedule-toggle'))
+      expect(screen.getByTestId('automation-optin')).toBeChecked()
+    })
+
+    it('toggling the checkbox marks the draft changed and sends the new value; clearing it omits the flag', async () => {
+      stored.set('wf', { name: 'wf', version: '1.0.0', steps: [STEP] })
+      mount('/workflows/wf/builder')
+      await screen.findByTestId('workflow-builder')
+      fireEvent.click(screen.getByTestId('builder-schedule-toggle'))
+      fireEvent.click(screen.getByTestId('automation-optin'))
+      fireEvent.click(screen.getByTestId('builder-save'))
+      await screen.findByTestId('builder-save-success')
+      expect(writes.at(0)?.preapproved_for_automation).toBe(true)
+
+      fireEvent.click(screen.getByTestId('automation-optin'))
+      expect(screen.queryByTestId('builder-save-success')).toBeNull()
+      fireEvent.click(screen.getByTestId('builder-save'))
+      await waitFor(() => expect(writes).toHaveLength(2))
+      expect(writes.at(1)).not.toHaveProperty('preapproved_for_automation')
+    })
+
+    it('a new workflow is created with the flag when it is requested', async () => {
+      mount('/workflows/new/builder')
+      fireEvent.click(screen.getByTestId('builder-schedule-toggle'))
+      fireEvent.click(screen.getByTestId('automation-optin'))
+      expect(screen.getByTestId('automation-optin')).toBeChecked()
+    })
+  })
 })

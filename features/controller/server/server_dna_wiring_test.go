@@ -11,10 +11,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/controller/commands"
+	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/heartbeat"
+	"github.com/cfgis/cfgms/features/controller/service"
+	stewarddna "github.com/cfgis/cfgms/features/steward/dna"
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -89,14 +95,29 @@ func (p *testDNAWiringControlPlane) syncDNAStewardIDs() []string {
 	return ids
 }
 
-// TestServerWiring_DNAHashMismatch_TriggersDNASync is the REQUIRED TEST for AC5
-// (Issue #2524): wires SetOnDNAHashMismatch → commandPublisher.TriggerDNASync
-// using the exact same closure pattern from server.go:838-848, then verifies that
-// a heartbeat with a differing hash triggers exactly one sync_dna command for the
-// correct steward, while a heartbeat with a matching hash triggers none.
-func TestServerWiring_DNAHashMismatch_TriggersDNASync(t *testing.T) {
-	cp := &testDNAWiringControlPlane{}
+// newDurableFleetStorage returns a durable fleet storage manager in t.TempDir().
+func newDurableFleetStorage(t *testing.T, logger logging.Logger) *fleetStorage.Manager {
+	t.Helper()
+	fleetCfg := fleetStorage.DefaultConfig()
+	fleetCfg.DataDir = t.TempDir()
+	fleetCfg.EnableDeduplication = false
+	mgr, err := fleetStorage.NewManager(fleetCfg, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mgr.Close() })
+	return mgr
+}
 
+// newDurableControllerService returns a ControllerService backed by its own
+// durable fleet storage manager.
+func newDurableControllerService(t *testing.T, logger logging.Logger) *service.ControllerService {
+	t.Helper()
+	return service.NewControllerServiceWithStorage(logger, newDurableFleetStorage(t, logger))
+}
+
+// newDNAWiringServices returns a started heartbeat service and a command
+// publisher, both on cp.
+func newDNAWiringServices(t *testing.T, cp *testDNAWiringControlPlane) (*heartbeat.Service, *commands.Publisher) {
+	t.Helper()
 	pub, err := commands.New(&commands.Config{
 		ControlPlane: cp,
 		Logger:       logging.NewNoopLogger(),
@@ -111,45 +132,243 @@ func TestServerWiring_DNAHashMismatch_TriggersDNASync(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, heartbeatSvc.Start(context.Background()))
+	t.Cleanup(func() { _ = heartbeatSvc.Stop(context.Background()) })
+	return heartbeatSvc, pub
+}
 
-	// Apply the exact wiring from server.go:838-848.
-	logger := logging.NewNoopLogger()
-	if heartbeatSvc != nil && pub != nil {
-		heartbeatSvc.SetOnDNAHashMismatch(func(stewardID string) {
-			if _, err := pub.TriggerDNASync(context.Background(), stewardID); err != nil {
-				logger.Warn("Failed to trigger DNA sync after hash mismatch",
-					"steward_id", stewardID, "error", err)
-			}
+// stewardRoot is the aggregate root a steward puts in Heartbeat.DNAAggregateRoot:
+// AggregateRoot over (fragment_id, fragment_hash field) of its host fragments.
+func stewardRoot(t *testing.T, frags []*commonpb.Fragment) string {
+	t.Helper()
+	manifest := make([]*commonpb.ManifestEntry, 0, len(frags))
+	for _, f := range frags {
+		manifest = append(manifest, &commonpb.ManifestEntry{
+			FragmentId:   f.GetFragmentId(),
+			FragmentHash: f.GetFragmentHash(),
 		})
 	}
+	root, err := sdna.AggregateRoot(manifest)
+	require.NoError(t, err)
+	require.True(t, sdna.IsValidAggregateRoot(root))
+	return root
+}
+
+// decodedDNA returns DNA in the shape the transport decoder hands to SyncDNA:
+// Id, Fragments and AttributeCount only.
+func decodedDNA(stewardID string, frags []*commonpb.Fragment) *commonpb.DNA {
+	return &commonpb.DNA{
+		Id:             stewardID,
+		Fragments:      frags,
+		AttributeCount: int32(len(sdna.FlattenFragments(frags))),
+	}
+}
+
+// requireFullSync runs SyncDNA and requires the success path (not the
+// integrity-rejection path).
+func requireFullSync(t *testing.T, svc *service.ControllerService, dna *commonpb.DNA) {
+	t.Helper()
+	status, err := svc.SyncDNA(context.Background(), dna)
+	require.NoError(t, err)
+	require.Equal(t, commonpb.Status_OK, status.Code)
+	require.Equal(t, "DNA synchronized", status.Message)
+}
+
+// sendStewardHeartbeat injects a heartbeat carrying the steward-computed root
+// of frags and the flat-attribute hash of the same facts.
+func sendStewardHeartbeat(t *testing.T, cp *testDNAWiringControlPlane, stewardID string, frags []*commonpb.Fragment) {
+	t.Helper()
+	require.NoError(t, cp.injectHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
+		StewardID:        stewardID,
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAHash:          stewarddna.ComputeHash(sdna.FlattenFragments(frags)),
+		DNAAggregateRoot: stewardRoot(t, frags),
+	}))
+}
+
+// postSyncFixture is a controller wired as server.go wires it: the real
+// mismatch trigger and post-DNA-sync hook on a durable ControllerService.
+type postSyncFixture struct {
+	cp        *testDNAWiringControlPlane
+	svc       *service.ControllerService
+	stewardID string
+	frags     []*commonpb.Fragment
+}
+
+// newPostSyncFixture wires the fixture, registers one steward and completes
+// one full sync of its fragments.
+func newPostSyncFixture(t *testing.T) *postSyncFixture {
+	t.Helper()
+	logger := logging.NewNoopLogger()
+	cp := &testDNAWiringControlPlane{}
+	heartbeatSvc, pub := newDNAWiringServices(t, cp)
+	svc := newDurableControllerService(t, logger)
+
+	wireDNAHashMismatchTrigger(logger, heartbeatSvc, pub)
+	wirePostDNASyncExpectedHash(logger, svc, heartbeatSvc)
+
+	const stewardID = "steward-post-sync"
+	require.NoError(t, svc.RegisterSteward(stewardID, "tenant-1", "", "active"))
+
+	frags := validDNA(stewardID, 1).GetFragments()
+	requireFullSync(t, svc, decodedDNA(stewardID, frags))
+	return &postSyncFixture{cp: cp, svc: svc, stewardID: stewardID, frags: frags}
+}
+
+// TestServerWiring_DNAHashMismatch_TriggersDNASync is the REQUIRED TEST for AC5
+// (Issue #2524): with the real wireDNAHashMismatchTrigger, a heartbeat whose
+// aggregate root differs from the expected hash publishes exactly one sync_dna
+// command for that steward, and a matching root publishes none.
+func TestServerWiring_DNAHashMismatch_TriggersDNASync(t *testing.T) {
+	cp := &testDNAWiringControlPlane{}
+	heartbeatSvc, pub := newDNAWiringServices(t, cp)
+	wireDNAHashMismatchTrigger(logging.NewNoopLogger(), heartbeatSvc, pub)
 
 	const stewardID = "steward-wiring-ac5"
-	const expectedHash = "hash-v1"
+	expectedRoot := sdna.FragmentHash([]byte("expected"))
 
-	heartbeatSvc.SetExpectedDNAHash(stewardID, expectedHash)
+	heartbeatSvc.SetExpectedDNAHash(stewardID, expectedRoot)
 
 	// Matching heartbeat — wiring must NOT publish a sync_dna command.
 	require.NoError(t, cp.injectHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
-		StewardID: stewardID,
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   expectedHash,
+		StewardID:        stewardID,
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: expectedRoot,
 	}))
 	assert.Empty(t, cp.syncDNAStewardIDs(),
-		"matching DNA hash must not trigger TriggerDNASync through server.go wiring")
+		"matching DNA root must not trigger TriggerDNASync through server.go wiring")
 
 	// Mismatching heartbeat — wiring must publish exactly one sync_dna command
 	// addressed to the correct steward ID.
 	require.NoError(t, cp.injectHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
-		StewardID: stewardID,
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   "hash-diverged",
+		StewardID:        stewardID,
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: sdna.FragmentHash([]byte("diverged")),
 	}))
 
 	ids := cp.syncDNAStewardIDs()
 	require.Len(t, ids, 1,
-		"mismatching DNA hash must trigger exactly one TriggerDNASync call through server.go wiring")
+		"mismatching DNA root must trigger exactly one TriggerDNASync call through server.go wiring")
 	assert.Equal(t, stewardID, ids[0],
-		"TriggerDNASync must target the steward whose hash diverged")
+		"TriggerDNASync must target the steward whose root diverged")
+}
+
+// TestServerWiring_PostFullSyncHeartbeat_NoResync verifies that after a full
+// sync of decoder-shaped DNA, heartbeats carrying the steward-computed root of
+// the same fragments do not request another full sync.
+func TestServerWiring_PostFullSyncHeartbeat_NoResync(t *testing.T) {
+	f := newPostSyncFixture(t)
+
+	for i := 0; i < 3; i++ {
+		sendStewardHeartbeat(t, f.cp, f.stewardID, f.frags)
+		assert.Empty(t, f.cp.syncDNAStewardIDs(),
+			"heartbeat %d after a full sync of the same fragments must not request another sync", i)
+	}
+}
+
+// TestServerWiring_ChangedRoot_TriggersOneSync verifies that a heartbeat whose
+// root reflects changed fragments requests exactly one full sync, and that
+// syncing the changed fragments closes the loop.
+func TestServerWiring_ChangedRoot_TriggersOneSync(t *testing.T) {
+	f := newPostSyncFixture(t)
+
+	changed := validDNA(f.stewardID, 2).GetFragments()
+	require.NotEqual(t, stewardRoot(t, f.frags), stewardRoot(t, changed))
+
+	sendStewardHeartbeat(t, f.cp, f.stewardID, changed)
+	ids := f.cp.syncDNAStewardIDs()
+	require.Len(t, ids, 1, "a changed root must request exactly one full sync")
+	assert.Equal(t, f.stewardID, ids[0])
+
+	requireFullSync(t, f.svc, decodedDNA(f.stewardID, changed))
+	sendStewardHeartbeat(t, f.cp, f.stewardID, changed)
+	assert.Len(t, f.cp.syncDNAStewardIDs(), 1,
+		"after syncing the changed fragments, their root must not request another sync")
+}
+
+func TestExpectedDNAHash(t *testing.T) {
+	frags := validDNA("steward-expected", 1).GetFragments()
+	fragRoot, err := sdna.FragmentsAggregateRoot(frags)
+	require.NoError(t, err)
+
+	t.Run("fragments win over claimed manifest and root", func(t *testing.T) {
+		otherRoot := sdna.FragmentHash([]byte("claimed"))
+		dna := &commonpb.DNA{
+			Id:            "steward-expected",
+			Fragments:     frags,
+			AggregateRoot: otherRoot,
+			Manifest: []*commonpb.ManifestEntry{
+				{FragmentId: "hostname", FragmentHash: sdna.FragmentHash([]byte("forged"))},
+			},
+		}
+		contentHash, err := fleetStorage.ContentHash(dna)
+		require.NoError(t, err)
+		require.NotEqual(t, fragRoot, contentHash, "fixture must make ContentHash differ from the fragment root")
+
+		got, err := expectedDNAHash(dna)
+		require.NoError(t, err)
+		assert.Equal(t, fragRoot, got)
+	})
+
+	t.Run("decoder-shaped DNA", func(t *testing.T) {
+		got, err := expectedDNAHash(decodedDNA("steward-expected", frags))
+		require.NoError(t, err)
+		assert.Equal(t, fragRoot, got)
+		assert.Equal(t, stewardRoot(t, frags), got, "must equal the root the steward computes")
+	})
+
+	t.Run("no fragments falls back to ContentHash", func(t *testing.T) {
+		dna := &commonpb.DNA{Id: "steward-legacy", ConfigHash: "cfg", SyncFingerprint: "fp"}
+		want, err := fleetStorage.ContentHash(dna)
+		require.NoError(t, err)
+		got, err := expectedDNAHash(dna)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+}
+
+// TestWarmExpectedDNAHashes_UsesFragmentRoot models a controller restart: the
+// full sync is stored by one ControllerService, and a second one on the same
+// durable storage, which never saw the steward, warms the expected hashes. The
+// steward-computed root must match the warmed value, and a different root must
+// request one sync.
+func TestWarmExpectedDNAHashes_UsesFragmentRoot(t *testing.T) {
+	logger := logging.NewNoopLogger()
+	cp := &testDNAWiringControlPlane{}
+	heartbeatSvc, pub := newDNAWiringServices(t, cp)
+	mgr := newDurableFleetStorage(t, logger)
+
+	const stewardID = "steward-warm"
+	beforeRestart := service.NewControllerServiceWithStorage(logger, mgr)
+	require.NoError(t, beforeRestart.RegisterSteward(stewardID, "tenant-1", "", "active"))
+	frags := validDNA(stewardID, 1).GetFragments()
+	requireFullSync(t, beforeRestart, decodedDNA(stewardID, frags))
+
+	afterRestart := service.NewControllerServiceWithStorage(logger, mgr)
+	var stored *commonpb.DNA
+	for _, st := range afterRestart.ListFleetStewards(ctxkeys.WithSystem(context.Background())) {
+		if st.ID == stewardID {
+			stored = st.DNA
+		}
+	}
+	require.Len(t, stored.GetFragments(), len(frags),
+		"the restarted controller must read the synced fragments back from durable storage")
+
+	warmExpectedDNAHashes(logger, afterRestart, heartbeatSvc)
+	wireDNAHashMismatchTrigger(logger, heartbeatSvc, pub)
+
+	sendStewardHeartbeat(t, cp, stewardID, frags)
+	assert.Empty(t, cp.syncDNAStewardIDs(), "the steward-computed root must match the warmed expected hash")
+
+	require.NoError(t, cp.injectHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
+		StewardID:        stewardID,
+		Status:           controlplaneTypes.StatusHealthy,
+		Timestamp:        time.Now(),
+		DNAAggregateRoot: sdna.FragmentHash([]byte("different")),
+	}))
+	ids := cp.syncDNAStewardIDs()
+	require.Len(t, ids, 1, "a different valid root must request exactly one sync")
+	assert.Equal(t, stewardID, ids[0])
 }

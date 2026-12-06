@@ -55,6 +55,7 @@ is proof that a check passed.
 |---|---|---|
 | `/workspace` | The `cfgms` code you edit | read, write |
 | `/fsm/context/spec.md` | Your epic: goal, success criteria, non-goals, constraints, area, founder notes | read |
+| `/fsm/context/retry-note.md` | Only in a retry run after a failed run: orc's note on what failed and what to do differently. Your first turn also gives its text, with orc's diagnosis and change. Follow it. When it and canon disagree, canon decides: ask the judge. | read |
 | `/fsm/context/slices/<n>/` | What the supervisor did with each slice you submitted: `status.json` (always current), `submitted.json`, `rejected.md`, `validate.log` | read |
 | `/fsm/out/` | What you tell the supervisor: `done.md`, `blocked.md`, `followups.json` | read, write |
 | GitHub, repo `cfgms` | `git fetch` any branch (the repo is public). `gh` works without a login, at GitHub's low rate limit for anonymous reads: use it for your pull requests, checks and reviews, and do not poll it in a loop. | read |

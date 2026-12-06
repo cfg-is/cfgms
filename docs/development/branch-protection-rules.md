@@ -10,7 +10,7 @@ CFGMS uses GitHub Rulesets to protect branches in a GitFlow-style branching mode
 
 | Branch | Purpose | Required checks | Ruleset ID |
 |--------|---------|-----------------|------------|
-| `main` | Production-ready releases | 4 | 11647678 |
+| `main` | Production-ready releases | 8 | 11647678 |
 | `develop` | Integration branch | **11** | 11647684 |
 | `release/*` | Release candidates | 0 | 11647689 |
 
@@ -48,12 +48,15 @@ cleared those ten.
 | Require conversation resolution | ✅ Yes | All PR comments must be resolved |
 | Status checks required | ✅ Yes | All CI checks must pass |
 
-### Required Status Checks (4 total)
+### Required Status Checks (8 total)
 
 - `unit-tests` - Core functionality validation
 - `integration-tests` - Fast comprehensive + production-critical tests
 - `Build Gate` - Cross-platform compilation + Docker integration tests
 - `security-deployment-gate` - Security vulnerability blocking
+- `release-gate-tests`, `release-gate-production`, `release-gate-security`,
+  `release-gate-zizmor` - posted only by a pull request to main; each passes
+  only when the real jobs it needs ran on that pull request and succeeded
 
 Read the list from the ruleset rather than trusting this page:
 
@@ -62,9 +65,22 @@ gh api repos/cfg-is/cfgms/rulesets/11647678 \
   --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context'
 ```
 
+**Adding the release gates:** the four `release-gate-*` contexts are added to
+this ruleset right after the change that introduces their jobs merges to
+develop (they do not exist before it). Until then the ruleset lists the first
+four only.
+
+**Why the release gates exist:** the merge queue advances develop to the
+commit it tested, and that commit already carries the queue's passing
+`integration-tests`, `security-deployment-gate`, `unit-tests` and `Build Gate`
+check runs. A `develop → main` pull request has that commit as its head, so
+the first four contexts can show green from the queue's runs before the pull
+request's own jobs post. No merge-queue run posts a `release-gate-*` context,
+so they hold the pull request until its own real jobs finish. See
+[.github/workflows/README.md](../../.github/workflows/README.md#release-pull-requests).
+
 **Note**: `main` is reached only by a `develop → main` release PR, so the content
-has already cleared develop's eleven checks. These four re-validate the merge
-commit; they are not the whole of what gated the change.
+has already cleared develop's checks.
 
 ---
 
@@ -88,7 +104,7 @@ commit; they are not the whole of what gated the change.
 | Status checks required | ✅ Yes | CI checks must pass |
 | Merge queue | ✅ Enabled | Serialized merge with post-rebase validation (replaces strict mode) |
 
-### Required Status Checks (11 total)
+### Required Status Checks (12 total)
 
 - `unit-tests` - Core functionality validation
 - `integration-tests` - Fast comprehensive + production-critical tests
@@ -101,6 +117,7 @@ commit; they are not the whole of what gated the change.
 - `frontend-checks` - `web/` typecheck, lint and tests
 - `CLA signature check` - Contributor licence agreement
 - `fleet-e2e-tests` - Docker fleet end-to-end suite (merge queue; PR-side stub)
+- `steward-compat-e2e` - Support-floor steward against the current controller (daily and on release refs; stub on PRs and in the queue)
 
 Read the list from the ruleset rather than trusting this page:
 
@@ -127,7 +144,7 @@ Enabled in Story #801. The merge queue replaces the previous `strict_required_st
 **How it works:**
 1. A PR marked for merge enters a serial queue
 2. GitHub creates a temporary merge-queue branch: current develop tip + the PR's changes
-3. All 11 required checks run against that combined (post-rebase) state
+3. All 12 required contexts report against that combined (post-rebase) state; some are stubs or path-gated there (see the table above)
 4. If checks pass, the PR is squash-merged into develop
 5. If checks fail, the PR is ejected from the queue and the author is notified
 
@@ -195,21 +212,24 @@ required context whose workflow never runs blocks the branch permanently.
 The context name is the job's `name:`, not its key — these were measured by
 grepping `name: <context>` across `.github/workflows/`.
 
-**Required on `develop`** (all eleven):
+**Required on `develop`** (all twelve). Since CI trim phase 1b several contexts are
+posted by a gate job that stubs on one event and path-gates on another; see
+[the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b):
 
 | Context name | Real run | Stub |
 |---|---|---|
-| `unit-tests` | `test-suite.yml` | `documentation.yml` |
-| `integration-tests` | `test-suite.yml` | `documentation.yml` |
-| `Build Gate` | `cross-platform-build.yml` | `documentation.yml` |
-| `security-deployment-gate` | `production-gates.yml` | `documentation.yml` |
-| `Controller Integration Tests (Linux)` | `production-gates.yml` | `documentation.yml` |
-| `trivy-scan` | `security-scan.yml` | `documentation.yml` |
+| `unit-tests` | `test-suite.yml` | none |
+| `integration-tests` | `test-suite.yml` (daily, dispatch, push to main) | `test-suite.yml` gate (every PR and the queue) |
+| `Build Gate` | `cross-platform-build.yml` (Postgres leg path-gated in the queue) | `documentation.yml` (docs-only PRs only) |
+| `security-deployment-gate` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
+| `Controller Integration Tests (Linux)` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
+| `trivy-scan` | `security-scan.yml` (queue, path-gated) | `security-scan.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
 | `CodeQL` | `codeql-analysis.yml` | `codeql-stub.yml` |
-| `zizmor` | `zizmor.yml` | none |
+| `zizmor` | `zizmor.yml` (PR, path-gated to `.github/**`) | `zizmor.yml` gate (queue) |
 | `frontend-checks` | `frontend-ci.yml` | none |
 | `CLA signature check` | `cla-check.yml` | none |
 | `fleet-e2e-tests` | `fleet-e2e.yml` (`merge_group` only) | `fleet-e2e-pr-stub.yml` (`pull_request` only) |
+| `steward-compat-e2e` | `steward-compat-e2e.yml` (daily, `release/**`, `v*` tags, dispatch) | `steward-compat-e2e.yml` gate (queue); `fleet-e2e-pr-stub.yml` (PR) |
 
 **Advisory, not required** — these fail on findings but do not block a merge:
 

@@ -43,7 +43,7 @@ function ApprovalsEmpty() {
   )
 }
 
-function ApprovalRow({
+export function ApprovalRow({
   approval,
   onDecide,
 }: {

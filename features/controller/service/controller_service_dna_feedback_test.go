@@ -12,10 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
-	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/heartbeat"
+	stewarddna "github.com/cfgis/cfgms/features/steward/dna"
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -71,18 +72,10 @@ func (p *testFeedbackControlPlane) injectHeartbeat(ctx context.Context, hb *cont
 }
 
 // TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch is the REQUIRED TEST for
-// the Issue #3329 restoration of the Issue #2524 feedback loop: after SyncDNA
-// fires the postDNASyncHook and heartbeatService.SetExpectedDNAHash is updated
-// to the newly-synced hash (now computed via fleetStorage.ContentHash, the
-// aggregate-root-first hash — Issue #2906 — rather than the retired
-// stewarddna.ComputeHash(dna.Attributes)), a subsequent heartbeat carrying that
-// hash must NOT trigger a mismatch.
-//
-// This closes the gap left when the PR that retired ComputeHash(dna.Attributes)
-// deleted this file's predecessor without restoring production wiring: with no
-// call site setting expectedDNAHash, heartbeat.Service's mismatch detection
-// (and the SetOnDNAHashMismatch → commandPublisher.TriggerDNASync path server.go
-// wires at startup) was permanently inert.
+// the Issue #2524 feedback loop: SyncDNA fires the post-sync hook, which sets
+// the expected hash to the aggregate root of the synced fragments (as server.go's
+// expectedDNAHash does). A heartbeat whose DNAAggregateRoot is the steward-style
+// root of those fragments must then not count a mismatch; DNAHash is not compared.
 func TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch(t *testing.T) {
 	ctx := context.Background()
 	cp := &testFeedbackControlPlane{}
@@ -96,6 +89,7 @@ func TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, heartbeatSvc.Start(ctx))
+	t.Cleanup(func() { _ = heartbeatSvc.Stop(context.Background()) })
 
 	// Wire the mismatch callback so we can count triggers.
 	var mu sync.Mutex
@@ -105,46 +99,65 @@ func TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch(t *testing.T) {
 		mismatchCount++
 		mu.Unlock()
 	})
+	mismatches := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return mismatchCount
+	}
 
 	// Real controller service with storage.
 	controllerSvc := NewControllerServiceWithStorage(logging.NewNoopLogger(), newTestFleetStorage(t))
 	require.NoError(t, controllerSvc.RegisterSteward("dev-feedback", "tenant-fb", "", "active"))
 
-	// Wire the post-DNA-sync hook using the same closure as server.go's
-	// SetPostDNASyncHook wiring so every SyncDNA call updates the expected hash
-	// in the heartbeat service.
+	// Same definition as server.go's expectedDNAHash for DNA with fragments
+	// (this package cannot import features/controller/server).
 	controllerSvc.SetPostDNASyncHook(func(stewardID string, dna *commonpb.DNA) {
-		hash, hashErr := fleetStorage.ContentHash(dna)
-		require.NoError(t, hashErr)
-		heartbeatSvc.SetExpectedDNAHash(stewardID, hash)
+		root, rootErr := sdna.FragmentsAggregateRoot(dna.GetFragments())
+		require.NoError(t, rootErr)
+		heartbeatSvc.SetExpectedDNAHash(stewardID, root)
 	})
 
-	// Define the DNA that will be synced. Fragments are required by Issue #3319.
 	attrs := map[string]string{"os": "linux", "hostname": "fb-host", "version": "1.0"}
 	dna := makeTestDNA("dev-feedback", attrs)
-	syncedHash, err := fleetStorage.ContentHash(dna)
+	require.NotEmpty(t, dna.GetFragments())
+
+	// Steward-style root: AggregateRoot over (fragment_id, fragment_hash field).
+	manifest := make([]*commonpb.ManifestEntry, 0, len(dna.GetFragments()))
+	for _, f := range dna.GetFragments() {
+		manifest = append(manifest, &commonpb.ManifestEntry{FragmentId: f.GetFragmentId(), FragmentHash: f.GetFragmentHash()})
+	}
+	stewardRoot, err := sdna.AggregateRoot(manifest)
 	require.NoError(t, err)
+	flatHash := stewarddna.ComputeHash(sdna.FlattenFragments(dna.GetFragments()))
+	require.NotEqual(t, stewardRoot, flatHash)
 
-	// Set a diverged expected hash to confirm the hook actually updates it.
-	heartbeatSvc.SetExpectedDNAHash("dev-feedback", "old-stale-hash")
+	heartbeatWithRoot := func(root string) {
+		t.Helper()
+		require.NoError(t, cp.injectHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID:        "dev-feedback",
+			Status:           controlplaneTypes.StatusHealthy,
+			Timestamp:        time.Now(),
+			DNAHash:          flatHash,
+			DNAAggregateRoot: root,
+		}))
+	}
 
-	// SyncDNA fires the hook → heartbeatSvc.SetExpectedDNAHash("dev-feedback", syncedHash).
+	// A stale, well-formed expected value: the synced root mismatches it.
+	staleRoot := sdna.FragmentHash([]byte("old-stale-root"))
+	require.NotEqual(t, stewardRoot, staleRoot)
+	heartbeatSvc.SetExpectedDNAHash("dev-feedback", staleRoot)
+
+	// Positive control: before the sync the steward's root counts a mismatch.
+	heartbeatWithRoot(stewardRoot)
+	require.Equal(t, 1, mismatches(), "a root differing from the stale expected value must count a mismatch")
+
 	resp, err := controllerSvc.SyncDNA(ctx, dna)
 	require.NoError(t, err)
 	require.Equal(t, commonpb.Status_OK, resp.Code)
+	require.Equal(t, "DNA synchronized", resp.Message)
 
-	// A heartbeat carrying the newly-synced hash must NOT trigger a mismatch.
-	require.NoError(t, cp.injectHeartbeat(ctx, &controlplaneTypes.Heartbeat{
-		StewardID: "dev-feedback",
-		Status:    controlplaneTypes.StatusHealthy,
-		Timestamp: time.Now(),
-		DNAHash:   syncedHash,
-	}))
-
-	mu.Lock()
-	count := mismatchCount
-	mu.Unlock()
-
-	assert.Equal(t, 0, count,
-		"heartbeat carrying the newly-synced hash must NOT trigger a mismatch after SyncDNA updates the expected hash")
+	// After the sync the hook has moved the expected value to the synced root.
+	heartbeatWithRoot(stewardRoot)
+	assert.Equal(t, 1, mismatches(),
+		"heartbeat carrying the synced root must NOT trigger a mismatch after SyncDNA updates the expected hash")
 }

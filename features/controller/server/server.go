@@ -90,6 +90,7 @@ import (
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc" // Register gRPC data plane provider; exported for ServerOptions
 	directoryif "github.com/cfgis/cfgms/pkg/directory/interfaces"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	eginterfaces "github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	egdatabase "github.com/cfgis/cfgms/pkg/entitygraph/providers/database"
 	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
@@ -711,6 +712,11 @@ func wireHTTPConfigNamespaceStores(httpServer *api.Server, cs cfgconfig.ConfigSt
 		return fmt.Errorf("failed to create automation grant store: %w", err)
 	}
 	httpServer.SetAutomationGrantStore(grantStore)
+	notifyChannelStore, err := api.NewNotifyChannelStore(cs)
+	if err != nil {
+		return fmt.Errorf("failed to create notify channel store: %w", err)
+	}
+	httpServer.SetNotifyChannelStore(notifyChannelStore)
 	return nil
 }
 
@@ -2680,6 +2686,8 @@ func (w *apiWiring) wireWorkflow() error {
 
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
+		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
+		RunAudit:          s.auditManager,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3200,6 +3208,21 @@ type workflowScriptDeps struct {
 	// (api.Server.AutomationScriptApprover). When nil it stays nil on the executor, so
 	// the engine's fail-closed refusal still applies.
 	ScriptApprover workflow.ScriptApprover
+	// NotifyChannels resolves the notify channels a tenant registered
+	// (api.Server.NotifyChannelResolver). A notify step of a restricted
+	// (grant-started) execution is delivered only to a channel of the run tenant. When
+	// nil the engine refuses every restricted notify step.
+	NotifyChannels workflow.NotifyChannelResolver
+	// RunAudit records workflow.run.finished for every run that reached a terminal state
+	// (api.RunFinishedAuditHook, through the engine's run-finished hook). When nil no
+	// such event is recorded.
+	RunAudit *audit.Manager
+}
+
+// restrictedRunEngineOptions are the engine options that serve restricted
+// (grant-started) executions and come from collaborators the controller wires.
+func restrictedRunEngineOptions(deps workflowScriptDeps) []workflow.EngineOption {
+	return []workflow.EngineOption{workflow.WithNotifyChannels(deps.NotifyChannels)}
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3214,6 +3237,17 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	return executor
+}
+
+// enginePublicationVerifier adapts the controller's Publication check to the engine's
+// verifier. It verifies in workflow.PublicationTenant: the tenant that owns the version
+// when the caller named one (a manual run in a descendant of the owner), otherwise the
+// execution's tenant (ctxkeys.TenantID). A Publication binds the owner tenant, so a
+// version run in a client tenant is never checked against the client tenant.
+func enginePublicationVerifier(verify func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error) workflow.PublicationVerifier {
+	return func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+		return verify(ctx, workflow.PublicationTenant(ctx), vw)
+	}
 }
 
 // initializeWorkflowHandler creates the workflow engine, trigger manager, and API handler.
@@ -3265,15 +3299,18 @@ func initializeWorkflowHandler(
 	// store lazily at each decision and denies when any is missing.
 	scriptExecutor := newWorkflowScriptExecutor(scriptDeps)
 	engineOpts = append(engineOpts, workflow.WithScriptStepExecutor(scriptExecutor))
+	engineOpts = append(engineOpts, restrictedRunEngineOptions(scriptDeps)...)
 	// A script step runs outside an automation grant only from a version a human
 	// published with a tap: the engine verifies the Publication at each start through
-	// the controller's account and permission lookups, in the tenant the caller put on
-	// the context.
+	// the controller's account and permission lookups, in the tenant that owns the
+	// version (enginePublicationVerifier).
 	if verify := scriptDeps.VerifyPublication; verify != nil {
-		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
-			tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
-			return verify(ctx, tenantID, vw)
-		}))
+		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(enginePublicationVerifier(verify)))
+	}
+	// A run that carries a run record (manual, fan-out and automation-grant runs) is
+	// audited when it finishes, under its tenant, after its terminal state is stored.
+	if scriptDeps.RunAudit != nil {
+		engineOpts = append(engineOpts, workflow.WithRunFinishedHook(api.RunFinishedAuditHook(scriptDeps.RunAudit, logger)))
 	}
 	workflowEngine := workflow.NewEngine(moduleFactory, logger, secrets, nil, nil, setHARoleExecutor, moveResourceToClusterExecutor, engineOpts...)
 	// Composed workflows (nested steps, error workflows, components) resolve by
@@ -5505,9 +5542,10 @@ func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfac
 	return rejectionRecorder
 }
 
-// wireDNAHashMismatchTrigger makes a heartbeat carrying an unexpected DNA hash
-// trigger a full sync (Issue #2524). Guard on both non-nil: transport can be
-// disabled at runtime, so commandPublisher may be nil in degraded configurations.
+// wireDNAHashMismatchTrigger makes a heartbeat carrying an unexpected DNA
+// aggregate root trigger a full sync (Issue #2524). Guard on both non-nil:
+// transport can be disabled at runtime, so commandPublisher may be nil in
+// degraded configurations.
 func wireDNAHashMismatchTrigger(logger logging.Logger, heartbeatService *heartbeat.Service, commandPublisher *commands.Publisher) {
 	if heartbeatService == nil || commandPublisher == nil {
 		return
@@ -5515,27 +5553,41 @@ func wireDNAHashMismatchTrigger(logger logging.Logger, heartbeatService *heartbe
 	heartbeatService.SetOnDNAHashMismatch(func(stewardID string) {
 		if _, err := commandPublisher.TriggerDNASync(context.Background(), stewardID); err != nil {
 			logger.Warn("Failed to trigger DNA sync after hash mismatch",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", err)
+				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	})
 	logger.Info("DNA hash mismatch detection wired (Issue #2524)")
 }
 
+// expectedDNAHash returns the value a steward's heartbeat must carry in
+// Heartbeat.DNAAggregateRoot for the controller to treat its DNA as current.
+//
+// For DNA with fragments it is the aggregate root of those fragments, the same
+// definition the steward applies to its host fragments. A full sync delivers
+// fragments only, with no manifest and no claimed root, so the root is derived
+// here from the canonical bytes that were received.
+//
+// DNA without fragments has no root to compare. It gets the storage content
+// hash, which no heartbeat root equals: the first heartbeat that carries a
+// root then requests the full sync the controller is missing.
+func expectedDNAHash(dna *common.DNA) (string, error) {
+	if fragments := dna.GetFragments(); len(fragments) > 0 {
+		return sdna.FragmentsAggregateRoot(fragments)
+	}
+	return dnaStorage.ContentHash(dna)
+}
+
 // wirePostDNASyncExpectedHash makes each successful full sync update the
 // expected hash in the heartbeat service, suppressing repeated mismatch
 // triggers once the steward's DNA is in sync (Issue #2524).
-// Issue #3329: uses the aggregate-root-first dnaStorage.ContentHash in
-// place of the retired stewarddna.ComputeHash(dna.Attributes) — the
-// mismatch-detection wiring depends on expectedDNAHash actually
-// being set, or it can never fire (see dna_handler.go HandleHeartbeatRoot).
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
 	}
 	controllerService.SetPostDNASyncHook(func(stewardID string, dna *common.DNA) {
-		hash, hashErr := dnaStorage.ContentHash(dna)
+		hash, hashErr := expectedDNAHash(dna)
 		if hashErr != nil {
-			logger.Warn("Failed to compute DNA content hash for expected-hash wiring",
+			logger.Warn("Failed to compute expected DNA hash after full sync",
 				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(hashErr.Error()))
 			return
 		}
@@ -5559,9 +5611,9 @@ func warmExpectedDNAHashes(logger logging.Logger, controllerService *service.Con
 		if steward.DNA == nil {
 			continue
 		}
-		hash, hashErr := dnaStorage.ContentHash(steward.DNA)
+		hash, hashErr := expectedDNAHash(steward.DNA)
 		if hashErr != nil {
-			logger.Warn("Failed to compute DNA content hash while warming expected hashes",
+			logger.Warn("Failed to compute expected DNA hash while warming expected hashes",
 				"steward_id", logging.SanitizeLogValue(steward.ID), "error", logging.SanitizeLogValue(hashErr.Error()))
 			continue
 		}

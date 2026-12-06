@@ -58,6 +58,24 @@ describe('ImportYamlDialog', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ name: 'deploy', steps: [{ name: 's', type: 'task' }] })
   })
 
+  it('forwards the automation opt-in the parser reports', async () => {
+    fetchMock.mockImplementation((url) =>
+      Promise.resolve(
+        String(url).endsWith('/parse-yaml')
+          ? json({ workflow: { name: 'deploy', steps: [{ name: 's', type: 'task' }] }, preapproved_for_automation: true, valid: true, issues: [] })
+          : json({}, 201),
+      ),
+    )
+    const { onCreated } = renderDialog()
+    fireEvent.change(screen.getByTestId('import-yaml-text'), { target: { value: 'name: deploy' } })
+    fireEvent.click(screen.getByTestId('import-yaml-submit'))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith('deploy'))
+    const init = fetchMock.mock.calls[1]![1]
+    expect(JSON.parse(String(init?.body))).toEqual({
+      name: 'deploy', steps: [{ name: 's', type: 'task' }], preapproved_for_automation: true,
+    })
+  })
+
   it('shows server issues and creates nothing for an invalid document', async () => {
     fetchMock.mockResolvedValue(
       json({ workflow: { name: '' }, valid: false, issues: [{ path: 'steps[0].module', message: 'module is required' }] }),

@@ -24,8 +24,13 @@ on:
   # CodeQL config + extension pack + workflow file are also included so config
   # tweaks (sanitizer models, query suite changes) trigger a re-scan; without
   # this, a config-only commit silently ran against the previous SARIF.
+  #
+  # The real analysis runs once per change, on the pull request (CI trim,
+  # founder decision 2026-12-02). develop pushes no longer re-analyze the tree
+  # the pull request already analyzed: the daily schedule below keeps the
+  # develop baseline that code scanning compares pull requests against.
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths:
       - '**.go'
       - 'go.mod'
@@ -42,18 +47,21 @@ on:
       - '.github/codeql/**'
       - '.github/workflows/codeql-analysis.yml'
       - 'web/**'
-  # Merge queue. merge_group events ignore `paths` filters, so CodeQL runs on
-  # EVERY merge group regardless of what changed. This is REQUIRED, not
-  # optional: with `CodeQL` a required check, the merge-group evaluation must
-  # run the REAL analysis — a stub on merge_group would false-green a Go PR's
-  # findings straight through the queue. codeql-stub.yml therefore never runs
-  # on merge_group. Cost: ~5 min of CodeQL per merge, in parallel with the
-  # other merge-group checks (near-zero added wall-clock).
+  # Merge queue: STUB ONLY (founder decision Q1, 2026-12-02, CI trim). The
+  # `analyze` job does not run on merge_group; the `CodeQL` job below posts the
+  # required `CodeQL` context as success so the queue does not wait for ever.
+  # Findings gate on the pull request: the real analysis runs there (or
+  # codeql-stub.yml reports for a PR with no Go/web change), and code scanning
+  # reports its findings on the PR merge ref, which is also what
+  # scripts/pr-security-findings.sh reads. What this gives up: a data flow that
+  # only exists once two PRs combine is not scanned until the next daily run
+  # on develop.
   merge_group:
     branches: [ main, develop ]
   schedule:
-    # Run weekly security scan on Wednesdays at 3 AM UTC
-    - cron: '0 3 * * 3'
+    # Daily analysis of the default branch (develop), 3 AM UTC. This replaces
+    # the per-push develop run and keeps the code-scanning baseline current.
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 env:
@@ -64,6 +72,8 @@ permissions: {}
 jobs:
   analyze:
     name: CodeQL Analysis
+    # Never on merge_group: see the merge_group trigger comment above.
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -191,8 +201,11 @@ jobs:
         echo "- ✅ Code quality issues" >> $GITHUB_STEP_SUMMARY
 
   # ── CodeQL gate (Issue #2609 / Epic #2586) ────────────────────────────────
-  # A single stable `CodeQL` status context, emitted on the SAME events as the
-  # analysis above (PR with Go changes, merge_group, push, schedule). This
+  # A single stable `CodeQL` status context, emitted on every event of this
+  # workflow (PR with Go changes, merge_group, push, schedule). On merge_group
+  # it is a stub: `analyze` is skipped there by design, and the gate passes
+  # only when that result is `skipped` (CI trim, founder decision 2026-12-02).
+  # On every other event it passes only when `analyze` succeeded. This
   # closes the gap that bricked the merge queue: the real analysis reports as
   # `CodeQL Analysis (go)` (job name × matrix language), and NOTHING emitted a
   # plain `CodeQL` context on merge_group (codeql-stub.yml is pull_request-only
@@ -207,7 +220,7 @@ jobs:
   # non-Go pull requests this workflow is path-filtered out entirely and
   # codeql-stub.yml owns the `CodeQL` context (exact-complement paths).
   codeql-summary:
-    name: CodeQL
+    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'CodeQL' || format('CodeQL ({0})', github.event_name) }}
     runs-on: ubuntu-latest
     needs: [analyze]
     if: always()
@@ -218,8 +231,17 @@ jobs:
           # cancelled/skipped), not user input — but pass it via env to keep
           # ${{ }} out of the run: script (zizmor template-injection lint).
           ANALYZE_RESULT: ${{ needs.analyze.result }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           echo "CodeQL analyze matrix result: ${ANALYZE_RESULT}"
+          if [ "${EVENT_NAME}" = "merge_group" ]; then
+            if [ "${ANALYZE_RESULT}" = "skipped" ]; then
+              echo "CodeQL gate: merge_group stub — the real analysis ran on the pull request"
+              exit 0
+            fi
+            echo "CodeQL gate: FAIL — analyze was expected to be skipped on merge_group, got '${ANALYZE_RESULT}'"
+            exit 1
+          fi
           if [ "${ANALYZE_RESULT}" = "success" ]; then
             echo "CodeQL gate: PASS — all analyzed languages clean"
             exit 0

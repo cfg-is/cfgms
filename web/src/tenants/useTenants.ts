@@ -164,13 +164,26 @@ export interface UseTenantListResult {
  * pending-deletion state (GET /api/v1/tenants/{id}/delete). 404 from the
  * deletion endpoint means no pending deletion for that subtree root.
  */
-export function useTenantList(): UseTenantListResult {
+export interface UseTenantListOptions {
+  /** False fetches nothing (loading is false, the list empty). Default true. */
+  enabled?: boolean
+  /**
+   * False skips the per-suspended-tenant GET /api/v1/tenants/{id}/delete follow-ups
+   * and leaves `pending_deletion` unset, for a caller that only needs the tree. Default true.
+   */
+  pendingDeletion?: boolean
+}
+
+export function useTenantList(options: UseTenantListOptions = {}): UseTenantListResult {
+  const enabled = options.enabled ?? true
+  const withPendingDeletion = options.pendingDeletion ?? true
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<TenantInfo[]> | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
   const key = `tenants:${attempt}`
 
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
 
     async function load() {
@@ -185,7 +198,7 @@ export function useTenantList(): UseTenantListResult {
       // These tenants may be subtree roots with an in-progress deletion pipeline.
       // 404 means no pending deletion; any other error is silently ignored (the
       // tenant will render without deletion state rather than blocking the entire view).
-      const suspended = tenants.filter((t) => t.directly_suspended)
+      const suspended = withPendingDeletion ? tenants.filter((t) => t.directly_suspended) : []
       if (suspended.length > 0) {
         const deletionResults = await Promise.allSettled(
           suspended.map(async (t) => {
@@ -236,12 +249,12 @@ export function useTenantList(): UseTenantListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, attempt, enabled, withPendingDeletion])
 
   const current = outcome?.key === key ? outcome : null
   return {
     tenants: current?.data ?? [],
-    loading: current === null,
+    loading: enabled && current === null,
     error: current?.error ?? null,
     retry,
   }

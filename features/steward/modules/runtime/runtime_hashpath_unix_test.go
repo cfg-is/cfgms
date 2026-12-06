@@ -48,7 +48,7 @@ func TestEchoModuleLifecycleWithHashFallbackRuntimeDir(t *testing.T) {
 	require.NoError(t, os.MkdirAll(long, 0o755))
 
 	rt := runtime.NewModuleRuntime(long)
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 
 	handle, err := rt.Start(b, stewardtypes.ModuleTrustModeController, nil)
 	require.NoError(t, err)
