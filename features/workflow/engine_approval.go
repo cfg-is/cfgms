@@ -93,6 +93,9 @@ type approvalCheckpoint struct {
 	StepResults      map[string]StepResult `json:"step_results"`
 	CompletedStepIDs []string              `json:"completed_step_ids"`
 	StartTime        time.Time             `json:"start_time"`
+	// RunRecord is the record of the suspended run, restored on resume. A checkpoint
+	// written before the field existed resumes with no record.
+	RunRecord *RunRecord `json:"run_record,omitempty"`
 }
 
 func approvalID(executionID, stepID string) string {
@@ -135,20 +138,25 @@ func (e *Engine) suspendAtApprovalGate(execution *WorkflowExecution, workflow Wo
 		"workflow", logging.SanitizeLogValue(workflow.Name))
 }
 
+// topLevelApprovalGate returns the index of the top-level approval step gateStepID
+// in workflow, or an error when it is not one.
+func topLevelApprovalGate(workflow Workflow, gateStepID string) (int, error) {
+	for i := range workflow.Steps {
+		if workflow.Steps[i].ID == gateStepID && workflow.Steps[i].Approval != nil {
+			return i, nil
+		}
+	}
+	return -1, fmt.Errorf("approval gate %q is not a top-level step", gateStepID)
+}
+
 func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Workflow) error {
 	if execution.TenantID == "" {
 		return fmt.Errorf("approval steps require a tenant context")
 	}
 	gateStepID := execution.GetCurrentStep()
-	gateIndex := -1
-	for i := range workflow.Steps {
-		if workflow.Steps[i].ID == gateStepID {
-			gateIndex = i
-			break
-		}
-	}
-	if gateIndex < 0 || workflow.Steps[gateIndex].Approval == nil {
-		return fmt.Errorf("approval gate %q is not a top-level step", gateStepID)
+	gateIndex, err := topLevelApprovalGate(workflow, gateStepID)
+	if err != nil {
+		return err
 	}
 	gate := workflow.Steps[gateIndex]
 
@@ -168,6 +176,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		StepResults:      results,
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
+		RunRecord:        execution.Record,
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint could not be encoded: %w", err)
@@ -284,30 +293,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		return nil, fmt.Errorf("checkpoint cannot be restored: %w", err)
 	}
 
-	runCtx, cancel := context.WithCancel(e.baseCtx)
-	runCtx = context.WithValue(runCtx, ctxkeys.TenantID, rec.TenantID)
-	runCtx = withComposedWorkflowBudget(runCtx)
-
-	// Tenant comes from the approval record. Checkpointed variables never decide it.
-	execution := &WorkflowExecution{
-		ID:           rec.ExecutionID,
-		WorkflowName: cp.Workflow.Name,
-		TenantID:     rec.TenantID,
-		Status:       StatusPending,
-		StartTime:    cp.StartTime,
-		StepResults:  cp.StepResults,
-		Variables:    cp.Variables,
-		Context:      runCtx,
-		Cancel:       cancel,
-		Done:         make(chan struct{}),
-	}
-	if execution.StepResults == nil {
-		execution.StepResults = make(map[string]StepResult)
-	}
-	if execution.Variables == nil {
-		execution.Variables = make(map[string]any)
-	}
-	execution.SetCurrentStep(cp.GateStepID)
+	execution := e.restoredExecution(rec, cp)
 
 	workflow := cp.Workflow
 	AssignStepIDs(workflow.Steps)
@@ -325,7 +311,7 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 	if failure != nil {
 		e.failExecution(execution, failure)
 		close(execution.Done)
-		cancel()
+		execution.Cancel()
 		e.finishResume(rec, release, true)
 		return execution, nil
 	}
@@ -340,6 +326,39 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		})
 	}()
 	return execution, nil
+}
+
+// restoredExecution rebuilds the suspended run behind rec from its checkpoint, under
+// the same ExecutionID, with a context derived from the engine so it outlives the
+// caller's request. Tenant comes from the approval record; checkpointed variables
+// never decide it. The run record comes back from the checkpoint, and the nested runs
+// of the tail inherit it as the original run's did.
+func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalCheckpoint) *WorkflowExecution {
+	runCtx, cancel := context.WithCancel(e.baseCtx)
+	runCtx = context.WithValue(runCtx, ctxkeys.TenantID, rec.TenantID)
+	runCtx = withNestedRunRecord(withComposedWorkflowBudget(runCtx), cp.RunRecord)
+
+	execution := &WorkflowExecution{
+		ID:           rec.ExecutionID,
+		WorkflowName: cp.Workflow.Name,
+		TenantID:     rec.TenantID,
+		Record:       copyRunRecord(cp.RunRecord),
+		Status:       StatusPending,
+		StartTime:    cp.StartTime,
+		StepResults:  cp.StepResults,
+		Variables:    cp.Variables,
+		Context:      runCtx,
+		Cancel:       cancel,
+		Done:         make(chan struct{}),
+	}
+	if execution.StepResults == nil {
+		execution.StepResults = make(map[string]StepResult)
+	}
+	if execution.Variables == nil {
+		execution.Variables = make(map[string]any)
+	}
+	execution.SetCurrentStep(cp.GateStepID)
+	return execution
 }
 
 // decideGateResult records the approval decision on the gate step's result. It
@@ -467,12 +486,24 @@ func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string
 	e.mutex.Unlock()
 
 	if !exists {
+		// The rebuilt execution replaces the stored one, so it must carry the stored
+		// run record. When that record cannot be read the run is not rewritten: a
+		// write without it would make a run another tenant owns look owned by the run
+		// tenant for good.
+		record, err := e.storedRunRecord(rec.TenantID, rec.ExecutionID)
+		if err != nil {
+			e.logger.Warn("Run of an approval not marked failed: its stored record could not be read",
+				"execution_id", logging.SanitizeLogValue(rec.ExecutionID),
+				"error", logging.SanitizeLogValue(err.Error()))
+			return
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		execution = &WorkflowExecution{
 			ID:           rec.ExecutionID,
 			WorkflowName: rec.WorkflowName,
 			TenantID:     rec.TenantID,
+			Record:       record,
 			StartTime:    rec.RequestedAt,
 			StepResults:  make(map[string]StepResult),
 			Variables:    make(map[string]any),

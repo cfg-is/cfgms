@@ -226,7 +226,11 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	elevatedSess, ok := s.issuePasskeyLoginSession(w, r, mgr, acct, credential.ID, sourceIP)
+	proof, ok := s.passkeyLoginProof(w, r, mgr, acct, credential.ID, ipKey)
+	if !ok {
+		return
+	}
+	elevatedSess, ok := s.issuePasskeyLoginSession(w, r, mgr, acct, credential.ID, sourceIP, proof)
 	if !ok {
 		return
 	}
@@ -235,12 +239,47 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 	s.creditPasskeyLoginSuccess(pending)
 
 	s.emitWebLoginAudit(r.Context(), acct.Username, acct.TenantID, "web.passkey.login.success", business.AuditResultSuccess,
-		softwareAuthenticatorAuditDetails(acct, credential.ID))
+		withDeviceBoundDetail(softwareAuthenticatorAuditDetails(acct, credential.ID), elevatedSess))
 	s.logger.Info("Passkey login successful",
 		"username", logging.SanitizeLogValue(acct.Username),
 		"source_ip", logging.SanitizeLogValue(sourceIP))
 
 	s.writeResponse(w, http.StatusOK, s.webPrincipalResponse(r.Context(), acct, elevatedSess.AbsoluteExpiresAt))
+}
+
+const (
+	// auditKeyDeviceBound marks a login-success event whose session carries a device key.
+	auditKeyDeviceBound = "device_bound"
+	// auditReasonInvalidProof is the failure reason of a login whose DPoP proof was refused.
+	auditReasonInvalidProof = "invalid_dpop_proof"
+)
+
+// withDeviceBoundDetail adds the device_bound detail (the session carries a device key,
+// ADR-014 Amendment 1) to the details of a login-success event. details may be nil.
+func withDeviceBoundDetail(details map[string]interface{}, sess *session.Session) map[string]interface{} {
+	if details == nil {
+		details = map[string]interface{}{}
+	}
+	details[auditKeyDeviceBound] = sess.KeyThumbprint != ""
+	return details
+}
+
+// passkeyLoginProof verifies and spends the DPoP proof of a login finish whose assertion
+// verified. It returns nil, true for a login that carries no proof (a browser). A
+// proof that is invalid or was used before is refused with the 401 already written; the
+// login counts as failed in the throttles and the audit log, as any late refusal does.
+func (s *Server) passkeyLoginProof(w http.ResponseWriter, r *http.Request, mgr session.Manager, acct *account, credID []byte, ipKey string) (*session.Proof, bool) {
+	proof, ok := s.issuanceProof(w, r, mgr)
+	if ok {
+		return proof, true
+	}
+	if ipKey != "" {
+		s.recordPasskeyLoginFailure("ip:" + ipKey)
+	}
+	s.recordPasskeyLoginFailure("account:" + acct.Username)
+	s.emitWebLoginAudit(r.Context(), acct.Username, acct.TenantID, "web.passkey.login.failure", business.AuditResultFailure,
+		mergePasskeyLoginFailureDetails(softwareAuthenticatorAuditDetails(acct, credID), auditReasonInvalidProof, ipKey))
+	return nil, false
 }
 
 // webPrincipalResponse builds the body that tells the web console who the signed-in
@@ -487,24 +526,14 @@ func (s *Server) verifyPasskeyLoginAccount(w http.ResponseWriter, r *http.Reques
 // mints the CSRF token and binds its hash to the session, elevates it to Strong and sets
 // the response cookies. On failure it revokes the issued session, writes the error and
 // returns false. It returns the elevated session.
-func (s *Server) issuePasskeyLoginSession(w http.ResponseWriter, r *http.Request, mgr session.Manager, acct *account, credID []byte, sourceIP string) (*session.Session, bool) {
-	// Session-fixation defence: revoke any pre-existing session cookie before
-	// issuing a new one. Best-effort — a revocation failure does not abort the login.
-	if sessionCookie, cErr := r.Cookie(cookieWebSession); cErr == nil && sessionCookie.Value != "" {
-		if sess, valErr := mgr.Validate(r.Context(), sessionCookie.Value); valErr == nil {
-			_ = mgr.Revoke(r.Context(), sess.ID)
-		}
-	}
+func (s *Server) issuePasskeyLoginSession(w http.ResponseWriter, r *http.Request, mgr session.Manager, acct *account, credID []byte, sourceIP string, proof *session.Proof) (*session.Session, bool) {
+	revokeFixatedSession(r, mgr, proof)
 
 	// Issue a Basic session, then immediately elevate to Strong (ADR-021 Decision 3).
 	// A login-time passkey assertion is phishing-resistant and earns Strong directly.
-	issuedSess, _, issueErr := mgr.Issue(r.Context(), acct.ID, "web", s.accountPrincipalTenant(r.Context(), acct))
+	issuedSess, issueErr := s.issueLoginSession(r.Context(), mgr, acct, proof)
 	if issueErr != nil {
-		s.logger.Error("Passkey login finish: failed to issue session",
-			"username", logging.SanitizeLogValue(acct.Username),
-			"error", logging.SanitizeLogValue(issueErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError,
-			"Failed to issue session", "SESSION_ERROR")
+		s.refuseLoginIssue(w, acct, issueErr)
 		return nil, false
 	}
 
@@ -541,6 +570,54 @@ func (s *Server) issuePasskeyLoginSession(w http.ResponseWriter, r *http.Request
 
 	setPasskeyLoginCookies(w, newToken, csrfToken)
 	return elevatedSess, true
+}
+
+// revokeFixatedSession is the session-fixation defence: it revokes any pre-existing
+// session cookie before a new session is issued. Best-effort — a revocation failure does
+// not abort the login. A session with a device key is found only with a proof from that
+// key; one the caller cannot prove is left alone, as an invalid cookie is.
+func revokeFixatedSession(r *http.Request, mgr session.Manager, proof *session.Proof) {
+	sessionCookie, cErr := r.Cookie(cookieWebSession)
+	if cErr != nil || sessionCookie.Value == "" {
+		return
+	}
+	ctx := r.Context()
+	if proof != nil {
+		ctx = session.WithProof(ctx, proof)
+	}
+	if sess, valErr := mgr.Validate(ctx, sessionCookie.Value); valErr == nil {
+		_ = mgr.Revoke(r.Context(), sess.ID)
+	}
+}
+
+// issueLoginSession issues the Basic web session of a passkey login, bound to the device
+// key of proof when there is one.
+func (s *Server) issueLoginSession(ctx context.Context, mgr session.Manager, acct *account, proof *session.Proof) (*session.Session, error) {
+	params := session.IssueParams{
+		PrincipalID:    acct.ID,
+		ConnectionName: "web",
+		TenantID:       s.accountPrincipalTenant(ctx, acct),
+	}
+	if proof != nil {
+		key := proof.Key()
+		params.Key = &key
+	}
+	sess, _, err := mgr.IssueWith(ctx, params)
+	return sess, err
+}
+
+// refuseLoginIssue writes the refusal for a session that could not be issued: the proof
+// refusal when the device key is not accepted, else the session error.
+func (s *Server) refuseLoginIssue(w http.ResponseWriter, acct *account, issueErr error) {
+	if errors.Is(issueErr, session.ErrKeyAlgorithmNotAllowed) || errors.Is(issueErr, session.ErrSessionProofInvalid) {
+		s.writeProofRefusal(w)
+		return
+	}
+	s.logger.Error("Passkey login finish: failed to issue session",
+		"username", logging.SanitizeLogValue(acct.Username),
+		"error", logging.SanitizeLogValue(issueErr.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError,
+		"Failed to issue session", "SESSION_ERROR")
 }
 
 // setPasskeyLoginCookies sets the session and CSRF cookies and clears the single-use

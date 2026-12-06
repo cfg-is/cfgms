@@ -56,6 +56,7 @@ const NAV_ITEMS = [
   { label: 'Installer', to: '/installer', soon: false },
   { label: 'API keys', to: '/api-keys', soon: false },
   { label: 'Automation grants', to: '/automation/grants', soon: false },
+  { label: 'Notify channels', to: '/automation/notify-channels', soon: false },
   { label: 'Tenants', to: '/tenants', soon: false },
   { label: 'Support access', to: '/support-access', soon: false },
   { label: 'Email delivery', to: '/email-delivery', soon: false },

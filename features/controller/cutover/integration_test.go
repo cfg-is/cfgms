@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // buildControllerOnce caches the controller-binary build across tests.
@@ -58,6 +60,11 @@ func buildControllerBinary(t *testing.T) string {
 		exe := filepath.Join(dir, "cfgms-controller")
 		if isWindowsBuild() {
 			exe += ".exe"
+		}
+		// Built in a subprocess; Track makes the test cache key on the
+		// controller's sources, most of which this test binary does not compile.
+		if controllerExeErr = buildinputs.Track("../../../cmd/controller"); controllerExeErr != nil {
+			return
 		}
 		cmd := exec.Command("go", "build", "-o", exe, "../../..//cmd/controller") //nolint:gosec // test infra
 		cmd.Dir = "."

@@ -317,9 +317,11 @@ var permissionAssurance = map[string]Requirement{
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same
-	// tap as running the workflow (Issue #6488). Classification is per permission ID, so every
-	// route under /api/v1/triggers shares this entry: delete, disable and the reads are the
-	// only routes exempt from the tap (stopping or removing automation is a de-escalation, and
+	// tap as running the workflow (Issue #6488). Creating and updating a trigger have their own
+	// permissions, trigger:create and trigger:update, registered in trigger_permissions.go with
+	// a tap and no machine allowance (ADR-036 Amendment 3). Classification is per permission ID,
+	// so the eight other routes under /api/v1/triggers share this entry: delete, disable and the
+	// reads are the only routes exempt from the tap (stopping or removing automation is a de-escalation, and
 	// reads change nothing) but still need a Strong session. Machine principals are treated as
 	// for workflow:execute. The routes are registered by SetWorkflowHandler after New() has
 	// validated the exemptions, so this permission is validated there
@@ -368,6 +370,13 @@ var permissionAssurance = map[string]Requirement{
 	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true},
 	"workflow:publish":         {Min: session.AssuranceStrong},
 	"content-approval:revoke":  {Min: session.AssuranceStrong},
+
+	// notify-channel:create registers a destination restricted workflow runs may
+	// notify: a tap, no machine access, as for content-library:set-mode. Removing a
+	// channel only takes power away, so delete needs Strong and no tap. The read is
+	// outside this table.
+	"notify-channel:create": {Min: session.AssuranceStrong, RequireUserPresence: true},
+	"notify-channel:delete": {Min: session.AssuranceStrong},
 
 	// rollout-automation:set gates PUT /rollout-settings/unattended (Issue #6065): turning
 	// machine-initiated rollouts on is a tap-gated human decision, so no API key may use it.
@@ -435,6 +444,7 @@ func overrideAppliesTo(storedID, permissionID string) bool {
 // yet and a stale exemption is still caught.
 var latePresenceExemptPermissions = map[string]bool{
 	"trigger:manage": true, // routes registered by SetWorkflowHandler (Issue #6488)
+	"workflow:share": true, // routes registered by SetWorkflowHandler (Epic #6490)
 }
 
 // validatePresenceExemptRoutes walks the router and returns an error naming every
@@ -446,9 +456,10 @@ func (s *Server) validatePresenceExemptRoutes() error {
 	return s.validatePresenceExemptRoutesFor(func(perm string) bool { return !latePresenceExemptPermissions[perm] })
 }
 
-// validateLatePresenceExemptRoutes validates the exemptions of the permissions in
-// latePresenceExemptPermissions. SetWorkflowHandler calls it after
-// RegisterTriggerRoutes when the trigger routes were registered.
+// validateLatePresenceExemptRoutes validates the exemptions of every permission in
+// latePresenceExemptPermissions. SetWorkflowHandler validates the subset whose routes it
+// registered (the workflow share routes always, the trigger routes only with a trigger
+// manager) through validatePresenceExemptRoutesFor.
 func (s *Server) validateLatePresenceExemptRoutes() error {
 	return s.validatePresenceExemptRoutesFor(func(perm string) bool { return latePresenceExemptPermissions[perm] })
 }

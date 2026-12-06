@@ -17,6 +17,8 @@ import (
 	"github.com/cfgis/cfgms/features/workflow/modules/m365/auth"
 	"github.com/cfgis/cfgms/features/workflow/runtime"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // [REQUIRED TEST] Issue #4325: with the m365-entra-user bundle published and
@@ -36,6 +38,9 @@ import (
 func TestWorkflowModuleFactory_IntegrationWithEntraUserModule(t *testing.T) {
 	binDir := t.TempDir()
 	bin := binDir + "/cfgms-module-m365-entra-user" + exeSuffix()
+	// Built in a subprocess; Track makes the test cache key on its sources (the
+	// module's main package is not part of this test binary).
+	require.NoError(t, buildinputs.Track("./modules/m365/entra_user/cmd"))
 	// Path is relative to the features/workflow/ package directory where tests run.
 	buildCmd := exec.Command("go", "build", "-o", bin, "./modules/m365/entra_user/cmd")
 	if out, err := buildCmd.CombinedOutput(); err != nil {

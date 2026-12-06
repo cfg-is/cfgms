@@ -177,9 +177,13 @@ func (e *Engine) executeNotifyStep(ctx context.Context, step Step, execution *Wo
 		ExpectedStatus: []int{200, 201, 202, 204},
 	}
 
+	// A channel is an exact URL: a restricted run follows no redirect from it.
+	if execution.Restricted != nil {
+		ctx = withNoRedirects(ctx)
+	}
 	response, err := e.httpClient.ExecuteRequest(ctx, httpConfig)
 	if err != nil {
-		return fmt.Errorf("notify request failed: %w", err)
+		return sanitizeNotifyError(fmt.Errorf("notify request failed: %w", err), rendered.URL)
 	}
 
 	e.mutex.Lock()

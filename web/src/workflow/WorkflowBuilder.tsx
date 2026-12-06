@@ -40,6 +40,8 @@ import '@xyflow/react/dist/style.css'
 import Dagre from '@dagrejs/dagre'
 import { apiFetch } from '../api/client.ts'
 import {
+  entryKey,
+  entryTarget,
   useExecutionStatus,
   useValidateWorkflow,
   useWorkflowList,
@@ -47,8 +49,10 @@ import {
   type ValidationIssue,
   type VersionedWorkflow,
   type WorkflowExecution,
+  type WorkflowShare,
 } from './useWorkflows.ts'
 import PublishButton from './PublishButton.tsx'
+import ShareControl from './ShareControl.tsx'
 import RunBar from './RunBar.tsx'
 import RunInputsForm from './RunInputsForm.tsx'
 import SchedulePanel from './SchedulePanel.tsx'
@@ -406,18 +410,24 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
   // A save replaces the stored version and drops its publication, so it starts from
   // the loaded workflow and is cleared by a successful save.
   const [publication, setPublication] = useState<PublicationInfo | null>(() => publicationFrom(workflow.raw?.publication))
+  const [share, setShare] = useState<WorkflowShare | null>(() => workflow.shared ?? null)
+  // A save over the shared version leaves the share pointing at content it no longer matches.
+  const [shareStale, setShareStale] = useState(() => workflow.shared !== undefined && publicationFrom(workflow.raw?.publication) === null)
   const [newName, setNewName] = useState('')
   const validation = useValidateWorkflow()
   const [execId, setExecId] = useState<string | null>(null)
   const [runStartError, setRunStartError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const [inputs, setInputs] = useState<InputSpec[]>(() => workflow.inputs ?? [])
+  const [automationOptIn, setAutomationOptIn] = useState<boolean>(() => workflow.preapproved_for_automation === true)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [runFormOpen, setRunFormOpen] = useState(false)
   const [runValues, setRunValues] = useState<InputValues>({})
   const [runErrors, setRunErrors] = useState<FieldErrors>({})
   const runName = isNew ? newName.trim() : workflow.name
-  const run = useExecutionStatus(execId !== null ? runName : null, execId)
+  // A name held twice names its holder, so the run and its polls never meet the ambiguity answer.
+  const target = entryTarget(workflow)
+  const run = useExecutionStatus(execId !== null ? runName : null, execId, target)
   const blocked = unsaveableFields(workflow.raw)
 
   // Unsaved-changes guard for tab close / reload; in-app exits go through leave().
@@ -484,6 +494,9 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
     // PUT rebuilds the workflow from the body; omitting timeout would turn a
     // bounded workflow into an unbounded one.
     if (typeof workflow.timeout === 'number') body.timeout = workflow.timeout
+    // The automation opt-in is part of the saved version; PUT replaces the whole
+    // workflow, so leaving it out would clear a flag that is set.
+    if (automationOptIn) body.preapproved_for_automation = true
     return body
   }
 
@@ -511,7 +524,7 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
     setRunStartError(null)
     setExecId(null)
     try {
-      const id = await startWorkflowRun(workflow.name, payload)
+      const id = await startWorkflowRun(workflow.name, payload, {}, target)
       if (id === null) throw new Error('Run failed — no execution id returned')
       setRunFormOpen(false)
       setExecId(id)
@@ -575,6 +588,7 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
       setDirty(false)
       setSaved(true)
       setPublication(null)
+      if (share !== null && share.version === workflow.version) setShareStale(true)
       if (isNew) navigate(`/workflows/${encodeURIComponent(name)}/builder`, { replace: true })
     } catch (cause: unknown) {
       setSaveError(cause instanceof Error && cause.message ? cause.message : 'Save failed')
@@ -698,6 +712,19 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
           publication={publication}
           onPublished={setPublication}
         />
+        {!isNew && (
+          <ShareControl
+            name={workflow.name}
+            version={workflow.version}
+            published={publication !== null}
+            share={share}
+            stale={shareStale}
+            onChanged={(next) => {
+              setShare(next)
+              setShareStale(false)
+            }}
+          />
+        )}
         <button
           type="button"
           className="wf-btn"
@@ -746,6 +773,14 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
             setNotice(null)
             validationReset()
           }}
+          automationOptIn={automationOptIn}
+          onAutomationOptInChange={(next) => {
+            setAutomationOptIn(next)
+            setDirty(true)
+            setSaved(false)
+            setNotice(null)
+            validationReset()
+          }}
           workflowName={isNew ? null : workflow.name}
           onClose={() => setDrawerOpen(false)}
         />
@@ -772,6 +807,7 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
       {(starting || execId !== null || runStartError !== null) && (
         <RunBar
           workflowName={runName}
+          target={target}
           executionId={execId}
           execution={run.execution}
           error={runStartError ?? run.error}
@@ -880,6 +916,8 @@ const BLANK_WORKFLOW: VersionedWorkflow = {
   trigger_count: 0,
   enabled_trigger_count: 0,
   last_execution: null,
+  inherited: false,
+  read_only: false,
 }
 
 export default function WorkflowBuilder() {
@@ -908,7 +946,21 @@ export default function WorkflowBuilder() {
       </div>
     )
   }
-  const workflow = workflows.find((w) => w.name === name)
+  // A name can be listed twice (the tenant's own and an ancestor's share); only the own entry is editable.
+  const workflow = workflows.find((w) => w.name === name && !w.read_only)
+  if (workflow === undefined && workflows.some((w) => w.name === name && w.read_only)) {
+    return (
+      <div className="bld-root bld-state" data-testid="builder-read-only">
+        <div className="notice empty">
+          <h3>Shared workflow, read-only</h3>
+          <p>“{name}” is shared by a parent tenant and cannot be edited here. You can run it from the workflow list.</p>
+          <button type="button" className="wf-btn-secondary" onClick={() => navigate('/workflows')}>
+            Back to workflows
+          </button>
+        </div>
+      </div>
+    )
+  }
   if (workflow === undefined) {
     return (
       <div className="bld-root bld-state" data-testid="builder-not-found">
@@ -922,5 +974,5 @@ export default function WorkflowBuilder() {
       </div>
     )
   }
-  return <BuilderEditor key={workflow.name} workflow={workflow} isNew={false} />
+  return <BuilderEditor key={entryKey(workflow)} workflow={workflow} isNew={false} />
 }

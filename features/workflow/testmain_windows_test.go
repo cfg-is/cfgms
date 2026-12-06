@@ -15,6 +15,13 @@ import (
 // are skipped automatically when this is the empty string.
 var integrationEchoModuleBin string
 
+// integrationEchoModule returns the empty integrationEchoModuleBin: nothing is
+// built on Windows, so there are no helper sources to record.
+func integrationEchoModule(t testing.TB) string {
+	t.Helper()
+	return integrationEchoModuleBin
+}
+
 func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }

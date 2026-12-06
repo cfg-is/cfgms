@@ -155,6 +155,14 @@ describe('AppShell', () => {
     )
   })
 
+  it('renders the Notify channels entry as a link to /automation/notify-channels (Epic #6490)', async () => {
+    await renderShell()
+    expect(screen.getByRole('link', { name: /^notify channels$/i })).toHaveAttribute(
+      'href',
+      '/automation/notify-channels',
+    )
+  })
+
   it('renders the Cluster nodes entry as a link to /cluster (Issue #5462)', async () => {
     await renderShell()
     expect(screen.getByRole('link', { name: /^cluster nodes$/i })).toHaveAttribute('href', '/cluster')

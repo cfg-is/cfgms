@@ -31,6 +31,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 // contextKey is a custom type for context keys to avoid collisions
@@ -1083,12 +1084,14 @@ func (s *Server) writeUnboundAdminCertError(w http.ResponseWriter) {
 	s.writeErrorResponse(w, http.StatusForbidden, unboundAdminCertMessage, "ADMIN_CERT_UNBOUND")
 }
 
-// hasHeaderCredentials reports whether the request carries an API key or Bearer token header.
+// hasHeaderCredentials reports whether the request carries an API key, a Bearer token
+// or a DPoP-scheme session token header.
 func hasHeaderCredentials(r *http.Request) bool {
 	if r.Header.Get("X-API-Key") != "" {
 		return true
 	}
-	return strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
+	authorization := r.Header.Get("Authorization")
+	return strings.HasPrefix(authorization, "Bearer ") || isDPoPScheme(authorization)
 }
 
 // accountHoldsCredential reports whether id is a non-empty credential ID present
@@ -1248,19 +1251,26 @@ func (s *Server) authenticateAdminCert(w http.ResponseWriter, r *http.Request) (
 // base64url with padding: 44 chars.
 const sessionTokenLen = 43
 
-// sessionBearerToken returns the Bearer token of the request and whether it has the
-// length of a session token.
-func sessionBearerToken(r *http.Request) (string, bool) {
+// sessionBearerToken returns the session credential of the Authorization header, the
+// scheme it came with, and whether the request presents one. A DPoP-scheme header is
+// always a session credential (ADR-014 Amendment 1, A1.4), whatever its length; a
+// Bearer one only when it has the length of a session token, so API keys fall through.
+func sessionBearerToken(r *http.Request) (token string, dpopScheme, present bool) {
 	authHeader := r.Header.Get("Authorization")
-	if !strings.HasPrefix(authHeader, "Bearer ") {
-		return "", false
+	if rest, ok := hasAuthScheme(authHeader, dpop.AuthScheme); ok {
+		return rest, true, true
 	}
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	return token, len(token) == sessionTokenLen
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return "", false, false
+	}
+	token = strings.TrimPrefix(authHeader, "Bearer ")
+	return token, false, len(token) == sessionTokenLen
 }
 
 // writeSessionValidationError answers a failed session Validate with a 401 whose code
-// distinguishes a revoked from an expired from an otherwise invalid token.
+// distinguishes a revoked from an expired from an otherwise invalid token. A refused
+// device key proof (session.ErrSessionProofInvalid) takes the default branch on
+// purpose: it must be indistinguishable from an unknown token.
 func (s *Server) writeSessionValidationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, session.ErrSessionRevoked):
@@ -1275,11 +1285,13 @@ func (s *Server) writeSessionValidationError(w http.ResponseWriter, err error) {
 // renewSession renews the session behind token to reset its idle TTL. It returns the
 // new token to publish, or "" when none is issued (prior-token grace path, or a Renew
 // error that stays soft: the next request is re-validated). A session revoked between
-// Validate and Renew (on any node) must not proceed: ok is false and the same 401 as an
+// Validate and Renew (on any node), or whose device key proof Renew refuses, must not
+// proceed: ok is false and the same 401 as an
 // invalid token has been written.
 func (s *Server) renewSession(ctx context.Context, w http.ResponseWriter, mgr session.Manager, token string) (newToken string, ok bool) {
 	_, newToken, renewErr := mgr.Renew(ctx, token)
-	if errors.Is(renewErr, session.ErrSessionRevoked) || errors.Is(renewErr, session.ErrSessionNotFound) {
+	if errors.Is(renewErr, session.ErrSessionRevoked) || errors.Is(renewErr, session.ErrSessionNotFound) ||
+		errors.Is(renewErr, session.ErrSessionProofInvalid) {
 		s.writeErrorResponse(w, http.StatusUnauthorized, "Invalid session token", "INVALID_SESSION_TOKEN")
 		return "", false
 	}
@@ -1287,6 +1299,32 @@ func (s *Server) renewSession(ctx context.Context, w http.ResponseWriter, mgr se
 		return "", true
 	}
 	return newToken, true
+}
+
+// validateAndRenewSession validates the session behind token and renews it, writing the
+// 401 itself when either step refuses. The source IP is passed for IP-change detection
+// (ADR-021 Decision 5; SplitHostPort errors are ignored, an empty host disables the
+// detection). withProof attaches the request's verified DPoP proof (ADR-014 Amendment 1):
+// a session with a device key is refused without a matching one, and a session with none
+// ignores it. The verified proof is returned (nil when none) so the caller can put it
+// in the request context: the manager spent its one-time ID, and a handler further on
+// (POST /api/v1/sessions) must reuse it rather than spend the same ID again.
+func (s *Server) validateAndRenewSession(w http.ResponseWriter, r *http.Request, mgr session.Manager, token string, withProof bool) (sess *session.Session, newToken string, proof *session.Proof, ok bool) {
+	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ctx := session.WithSourceIP(r.Context(), sourceIP)
+	if withProof {
+		proof, _ = s.requestProof(r, token)
+		if proof != nil {
+			ctx = session.WithProof(ctx, proof)
+		}
+	}
+	sess, err := mgr.Validate(ctx, token)
+	if err != nil {
+		s.writeSessionValidationError(w, err)
+		return nil, "", nil, false
+	}
+	newToken, ok = s.renewSession(ctx, w, mgr, token)
+	return sess, newToken, proof, ok
 }
 
 // sessionPrincipalScope is the tenant scope and permissions a session principal
@@ -1350,23 +1388,21 @@ func (s *Server) authenticateBearerSession(w http.ResponseWriter, r *http.Reques
 	if mgr == nil {
 		return r, authSourceSkipped
 	}
-	bearerToken, ok := sessionBearerToken(r)
+	bearerToken, dpopScheme, ok := sessionBearerToken(r)
 	if !ok {
 		return r, authSourceSkipped
 	}
-	// Pass source IP to Validate for IP-change detection (ADR-021 Decision 5).
-	// SplitHostPort extracts just the host; errors are ignored (empty host → no detection).
-	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	validateCtx := session.WithSourceIP(r.Context(), sourceIP)
-	sess, err := mgr.Validate(validateCtx, bearerToken)
-	if err != nil {
-		s.writeSessionValidationError(w, err)
+	if dpopScheme && len(bearerToken) != sessionTokenLen {
+		// A DPoP-scheme credential never reaches the API-key path; one that cannot be a
+		// session token is refused like an unknown one, without asking the manager.
+		s.writeSessionValidationError(w, session.ErrSessionNotFound)
 		return r, authSourceRejected
 	}
 	// Renew the session to reset idle TTL; set X-Session-Token when a new token is
 	// issued (empty string = prior-token grace path, no new token to publish). The raw
-	// new token is never logged.
-	newToken, ok := s.renewSession(validateCtx, w, mgr, bearerToken)
+	// new token is never logged. Only the DPoP scheme carries a proof: a bound token
+	// sent as Bearer is refused by the manager (A1.4).
+	sess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, bearerToken, dpopScheme)
 	if !ok {
 		return r, authSourceRejected
 	}
@@ -1391,7 +1427,7 @@ func (s *Server) authenticateBearerSession(w http.ResponseWriter, r *http.Reques
 	if s.refuseUnscopedPrincipal(w, sessionPrincipal) {
 		return r, authSourceRejected
 	}
-	ctx := context.WithValue(r.Context(), principalContextKey, sessionPrincipal)
+	ctx := session.WithProof(context.WithValue(r.Context(), principalContextKey, sessionPrincipal), proof)
 	ctx = context.WithValue(ctx, ctxkeys.UserIDKey, logging.SanitizeLogValue(sess.PrincipalID))
 	ctx = context.WithValue(ctx, ctxkeys.TenantID, scope.tenantID)
 	ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, principalTenantScope(sessionPrincipal))
@@ -1547,19 +1583,11 @@ func (s *Server) authenticateWebCookie(w http.ResponseWriter, r *http.Request) (
 	if cookieErr != nil {
 		return r, authSourceSkipped
 	}
-	// Pass source IP to Validate for IP-change detection (ADR-021 Decision 5).
-	webSourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
-	webValidateCtx := session.WithSourceIP(r.Context(), webSourceIP)
-	webSess, webErr := mgr.Validate(webValidateCtx, cookie.Value)
-	if webErr != nil {
-		s.writeSessionValidationError(w, webErr)
-		return r, authSourceRejected
-	}
 	// Rolling renewal: refresh the cookie so the idle TTL resets on every authenticated
 	// response (ADR-018 §1). When the session is already in the grace window (prior
 	// token), Renew returns newToken == "" — do not overwrite a Set-Cookie the client
 	// already received.
-	newToken, ok := s.renewSession(webValidateCtx, w, mgr, cookie.Value)
+	webSess, newToken, proof, ok := s.validateAndRenewSession(w, r, mgr, cookie.Value, true)
 	if !ok {
 		return r, authSourceRejected
 	}
@@ -1598,7 +1626,7 @@ func (s *Server) authenticateWebCookie(w http.ResponseWriter, r *http.Request) (
 	if s.refuseUnscopedPrincipal(w, webPrincipal) {
 		return r, authSourceRejected
 	}
-	ctx := context.WithValue(r.Context(), principalContextKey, webPrincipal)
+	ctx := session.WithProof(context.WithValue(r.Context(), principalContextKey, webPrincipal), proof)
 	ctx = context.WithValue(ctx, ctxkeys.UserIDKey, logging.SanitizeLogValue(webSess.PrincipalID))
 	ctx = context.WithValue(ctx, ctxkeys.TenantID, scope.tenantID)
 	ctx = context.WithValue(ctx, ctxkeys.TenantScopeKey, principalTenantScope(webPrincipal))

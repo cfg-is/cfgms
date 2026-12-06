@@ -55,6 +55,9 @@ type executionPayload struct {
 	ExecutionTrace []ExecutionStep       `json:"execution_trace,omitempty"`
 	Error          string                `json:"error,omitempty"`
 	ErrorDetails   *WorkflowError        `json:"error_details,omitempty"`
+	// RunRecord is additive: a payload written before it existed loads with no
+	// record, and a reader that predates it ignores the field.
+	RunRecord *RunRecord `json:"run_record,omitempty"`
 }
 
 // scrubErrorDetails returns a copy of err without variable state or stack frames,
@@ -81,6 +84,7 @@ func scrubStepResult(r StepResult) StepResult {
 		attempts := make([]RetryAttempt, len(r.RetryAttempts))
 		for i, a := range r.RetryAttempts {
 			a.Error = scrubErrorDetails(a.Error)
+			a.Variables = nil
 			attempts[i] = a
 		}
 		r.RetryAttempts = attempts
@@ -88,22 +92,37 @@ func scrubStepResult(r StepResult) StepResult {
 	return r
 }
 
-// buildExecutionRecord snapshots execution through its thread-safe getters.
-func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
-	results := execution.GetStepResults()
-	for k, r := range results {
-		results[k] = scrubStepResult(r)
+// scrubStepResults returns a copy of results with every error scrubbed.
+func scrubStepResults(results map[string]StepResult) map[string]StepResult {
+	if results == nil {
+		return nil
 	}
-	trace := execution.GetExecutionTrace()
+	out := make(map[string]StepResult, len(results))
+	for k, r := range results {
+		out[k] = scrubStepResult(r)
+	}
+	return out
+}
+
+// scrubTrace clears the variable snapshots of a trace the caller owns.
+func scrubTrace(trace []ExecutionStep) []ExecutionStep {
 	for i := range trace {
 		trace[i].Variables = nil
 	}
+	return trace
+}
+
+// buildExecutionRecord snapshots execution through its thread-safe getters.
+func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
+	results := scrubStepResults(execution.GetStepResults())
+	trace := scrubTrace(execution.GetExecutionTrace())
 	payload, err := json.Marshal(executionPayload{
 		CurrentStep:    execution.GetCurrentStep(),
 		StepResults:    results,
 		ExecutionTrace: trace,
 		Error:          execution.GetError(),
 		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
+		RunRecord:      execution.Record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -132,17 +151,20 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		}
 	}
 	ex := &WorkflowExecution{
-		ID:             rec.ExecutionID,
-		WorkflowName:   rec.WorkflowName,
-		TenantID:       rec.TenantID,
-		Status:         ExecutionStatus(rec.Status),
-		StartTime:      rec.StartTime,
-		CurrentStep:    p.CurrentStep,
-		StepResults:    p.StepResults,
+		ID:           rec.ExecutionID,
+		WorkflowName: rec.WorkflowName,
+		TenantID:     rec.TenantID,
+		Status:       ExecutionStatus(rec.Status),
+		StartTime:    rec.StartTime,
+		CurrentStep:  p.CurrentStep,
+		// A stored record is scrubbed on write; scrubbing again keeps a read of an
+		// older or hand-written record to the same shape as a live read.
+		StepResults:    scrubStepResults(p.StepResults),
 		Variables:      make(map[string]interface{}),
-		ExecutionTrace: p.ExecutionTrace,
+		ExecutionTrace: scrubTrace(p.ExecutionTrace),
 		Error:          p.Error,
-		ErrorDetails:   p.ErrorDetails,
+		ErrorDetails:   scrubErrorDetails(p.ErrorDetails),
+		Record:         p.RunRecord,
 	}
 	if ex.StepResults == nil {
 		ex.StepResults = make(map[string]StepResult)
@@ -167,8 +189,19 @@ func (e *Engine) persistExecution(execution *WorkflowExecution) {
 
 // saveExecution writes the execution's current snapshot through to the store and
 // reports whether it stored a terminal snapshot, so the caller can prune. It is the
-// only part of a terminal write a Done waiter depends on.
+// only part of a terminal write a Done waiter depends on. Every terminal snapshot of an
+// execution passes here (a finished or failed run, a cancelled one, a run resumed after
+// an approval, a refused start), so the run-finished hook is called here, once.
 func (e *Engine) saveExecution(execution *WorkflowExecution) bool {
+	terminal := e.writeExecution(execution)
+	if terminal {
+		e.reportRunFinished(execution)
+	}
+	return terminal
+}
+
+// writeExecution stores the snapshot and reports whether it was a terminal one.
+func (e *Engine) writeExecution(execution *WorkflowExecution) bool {
 	if e.executionStore == nil || execution == nil {
 		return false
 	}
@@ -237,6 +270,30 @@ func (e *Engine) GetExecution(ctx context.Context, tenantID, executionID string)
 	return executionFromRecord(rec)
 }
 
+// storedRunRecord returns the run record the durable store holds for the execution.
+// No store, no such execution and a stored execution without a record are (nil, nil).
+// A failed read or an undecodable payload is an error: the caller must then not write
+// the execution, or the write would replace a record it could not see.
+func (e *Engine) storedRunRecord(tenantID, executionID string) (*RunRecord, error) {
+	if e.executionStore == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
+	defer cancel()
+	rec, err := e.executionStore.Get(ctx, tenantID, executionID)
+	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read execution: %w", err)
+	}
+	stored, err := executionFromRecord(rec)
+	if err != nil {
+		return nil, err
+	}
+	return stored.Record, nil
+}
+
 // ListExecutions returns tenantID's executions, newest first: the durable history
 // plus any run this node owns, the live state winning for a run in both.
 func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*WorkflowExecution, error) {
@@ -279,6 +336,11 @@ func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*Workfl
 
 // copyExecution returns a copy of execution built from its thread-safe getters; status, end time
 // and error fields come from one locked snapshot so a copy is never torn.
+//
+// The copy is what leaves the engine for readers (the REST handlers), so its errors and
+// trace carry the same shape the durable store holds: no Go stack frames (function names and
+// build-host source paths) and no variable snapshots. The engine's own execution keeps
+// both, and its logging still reads them (WorkflowError.FullError).
 func copyExecution(execution *WorkflowExecution) *WorkflowExecution {
 	terminal := execution.snapshotTerminal()
 	c := &WorkflowExecution{
@@ -289,11 +351,12 @@ func copyExecution(execution *WorkflowExecution) *WorkflowExecution {
 		StartTime:      execution.StartTime,
 		EndTime:        terminal.EndTime,
 		CurrentStep:    execution.GetCurrentStep(),
-		StepResults:    execution.GetStepResults(),
-		Variables:      execution.GetVariables(),
-		ExecutionTrace: execution.GetExecutionTrace(),
+		StepResults:    scrubStepResults(execution.GetStepResults()),
+		Variables:      scrubVariables(execution.GetVariables()),
+		ExecutionTrace: scrubTrace(execution.GetExecutionTrace()),
 		Error:          terminal.Error,
-		ErrorDetails:   terminal.ErrorDetails,
+		ErrorDetails:   scrubErrorDetails(terminal.ErrorDetails),
+		Record:         copyRunRecord(execution.Record),
 		Context:        execution.Context,
 		Cancel:         execution.Cancel,
 	}

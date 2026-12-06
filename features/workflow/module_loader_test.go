@@ -112,7 +112,7 @@ func TestWorkflowModuleFactory_NilRuntime(t *testing.T) {
 //
 // The echo_module binary is compiled once per test run by TestMain.
 func TestWorkflowModuleFactory_IntegrationWithEchoModule(t *testing.T) {
-	if integrationEchoModuleBin == "" {
+	if integrationEchoModule(t) == "" {
 		t.Skip("echo_module binary not available — integration test skipped")
 	}
 
@@ -121,7 +121,7 @@ func TestWorkflowModuleFactory_IntegrationWithEchoModule(t *testing.T) {
 	c, err := cache.New(cacheDir)
 	require.NoError(t, err)
 
-	b := newControllerBundle(t, "echo", "test", "0.1.0", integrationEchoModuleBin, nil)
+	b := newControllerBundle(t, "echo", "test", "0.1.0", integrationEchoModule(t), nil)
 	require.NoError(t, c.Put(b))
 	require.NoError(t, c.SetApprovalStatus(b.ContentAddress(), cache.ApprovalStatusApproved))
 

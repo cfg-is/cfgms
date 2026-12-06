@@ -344,17 +344,19 @@ type Heartbeat struct {
 	Version string `json:"version,omitempty"`
 
 	// DNAHash is a deterministic SHA-256 hash of the steward's current DNA attributes.
-	// The controller uses this to detect drift without transmitting the full DNA dataset.
-	// When the controller sees a hash it did not expect (e.g. after missed deltas) it
-	// sends a CommandSyncDNA to request a full sync over the data plane.
-	// Empty for older stewards that do not support hash-based sync.
+	// The controller records it for status output. It is not what the controller
+	// compares to decide a full sync: see DNAAggregateRoot.
+	// Empty for older stewards that do not send it.
 	DNAHash string `json:"dna_hash,omitempty"`
 
 	// DNAAggregateRoot is the Merkle-style aggregate root over the steward's current
-	// fragment manifest (ADR-017 §6). Non-empty when the steward supports the
-	// partial-sync protocol. The controller compares this to its stored root and
-	// sends SYNC_DNA with fragment_ids on mismatch (ADR-017 §7).
-	// Empty for stewards without a fragment-capable collector.
+	// host fragment manifest (ADR-017 §6). The controller compares it with the
+	// aggregate root of the host fragments it last received in a full sync and
+	// sends CommandSyncDNA to request a full sync when the two differ. It is also
+	// the root the partial-sync protocol checks against the stored manifest
+	// (ADR-017 §7).
+	// Empty for stewards without a fragment-capable collector; a heartbeat with
+	// an empty or malformed root never requests a full sync.
 	DNAAggregateRoot string `json:"dna_aggregate_root,omitempty"`
 
 	// DNABulkRoot is the aggregate root over the steward's per-object (bulk-lane)

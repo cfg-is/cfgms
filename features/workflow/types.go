@@ -43,6 +43,7 @@ package workflow
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -416,6 +417,12 @@ type WorkflowExecution struct {
 	// runs outside a grant only when it is true.
 	PublicationVerified bool `json:"-"`
 
+	// Record says who started this execution, on what authority, which version ran and
+	// which tenant owns that version when it is not TenantID. The engine sets it at
+	// start from the caller's WithRunRecord and never from Variables or a step's
+	// Config; it is persisted with the execution. Nil for a start path that names none.
+	Record *RunRecord `json:"run_record,omitempty"`
+
 	// Status is the current execution status
 	Status ExecutionStatus `json:"status"`
 
@@ -455,6 +462,10 @@ type WorkflowExecution struct {
 	// persistMu serializes snapshot-and-write to the durable execution store so an
 	// older snapshot cannot land after a newer one.
 	persistMu sync.Mutex `json:"-"`
+
+	// finishReported is set once the run-finished hook was called for this execution
+	// (reportRunFinished), so a terminal snapshot stored twice reports once.
+	finishReported atomic.Bool `json:"-"`
 
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
@@ -1072,7 +1083,7 @@ type WorkflowError struct {
 	ExecutionPath []string `json:"execution_path"`
 
 	// VariableState captures the variable state at the time of error
-	VariableState map[string]interface{} `json:"variable_state"`
+	VariableState map[string]interface{} `json:"variable_state,omitempty"`
 
 	// StackTrace provides the Go stack trace for debugging
 	StackTrace []StackFrame `json:"stack_trace,omitempty"`

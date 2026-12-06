@@ -3,10 +3,12 @@
 package dna
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 )
@@ -124,4 +126,70 @@ func TestAggregateRoot_FullDigest(t *testing.T) {
 	root, err := AggregateRoot(entries)
 	require.NoError(t, err)
 	assert.Len(t, root, 64, "AggregateRoot must return full 32-byte SHA-256 hex (64 chars — no truncation)")
+}
+
+// --- FragmentsAggregateRoot tests ---
+
+func TestFragmentsAggregateRoot(t *testing.T) {
+	newFrag := func(id string, state map[string]interface{}) *commonpb.Fragment {
+		t.Helper()
+		f, err := NewFragment(id, "gatherer", MapState(state))
+		require.NoError(t, err)
+		return f
+	}
+	frags := []*commonpb.Fragment{
+		newFrag("host:os", map[string]interface{}{"os": "linux"}),
+		newFrag("hostname", map[string]interface{}{"hostname": "host-a"}),
+		newFrag("host:cpu", map[string]interface{}{"cpu_count": "4"}),
+	}
+
+	manifest := make([]*commonpb.ManifestEntry, 0, len(frags))
+	for _, f := range frags {
+		manifest = append(manifest, &commonpb.ManifestEntry{
+			FragmentId:   f.GetFragmentId(),
+			FragmentHash: FragmentHash(f.GetCanonicalBytes()),
+		})
+	}
+	want, err := AggregateRoot(manifest)
+	require.NoError(t, err)
+
+	got, err := FragmentsAggregateRoot(frags)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "root must equal AggregateRoot over (fragment_id, FragmentHash(canonical_bytes))")
+	assert.True(t, IsValidAggregateRoot(got))
+
+	t.Run("order independent", func(t *testing.T) {
+		reversed := []*commonpb.Fragment{frags[2], frags[0], frags[1]}
+		r, err := FragmentsAggregateRoot(reversed)
+		require.NoError(t, err)
+		assert.Equal(t, want, r)
+	})
+
+	t.Run("fragment_hash field is ignored", func(t *testing.T) {
+		forged := proto.Clone(frags[1]).(*commonpb.Fragment)
+		forged.FragmentHash = strings.Repeat("0", AggregateRootHexLen)
+		r, err := FragmentsAggregateRoot([]*commonpb.Fragment{frags[0], forged, frags[2]})
+		require.NoError(t, err)
+		assert.Equal(t, want, r, "a fragment_hash that disagrees with canonical bytes must not change the root")
+	})
+
+	t.Run("canonical bytes change the root", func(t *testing.T) {
+		changed := newFrag("hostname", map[string]interface{}{"hostname": "host-b"})
+		r, err := FragmentsAggregateRoot([]*commonpb.Fragment{frags[0], changed, frags[2]})
+		require.NoError(t, err)
+		assert.NotEqual(t, want, r)
+	})
+
+	t.Run("empty input", func(t *testing.T) {
+		emptyRoot, err := AggregateRoot(nil)
+		require.NoError(t, err)
+
+		r, err := FragmentsAggregateRoot(nil)
+		require.NoError(t, err)
+		assert.Equal(t, emptyRoot, r)
+
+		r, err = FragmentsAggregateRoot([]*commonpb.Fragment{})
+		require.NoError(t, err)
+		assert.Equal(t, emptyRoot, r)
+	})
 }

@@ -23,6 +23,8 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	"github.com/cfgis/cfgms/pkg/modules/contract"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 var (
@@ -41,6 +43,10 @@ func buildEnvModule(t *testing.T) string {
 			return
 		}
 		envModulePath = filepath.Join(envModuleDir, "env_module"+exeSuffix())
+		// Built in a subprocess; Track makes the test cache key on its sources.
+		if envModuleErr = buildinputs.Track("./testdata/env_module"); envModuleErr != nil {
+			return
+		}
 		if out, err := exec.Command("go", "build", "-o", envModulePath, "./testdata/env_module").CombinedOutput(); err != nil {
 			envModuleErr = fmt.Errorf("build env_module: %s: %w", out, err)
 		}

@@ -2,13 +2,12 @@ name: OpenSSF Scorecard
 
 # Scorecard analyzes supply-chain security posture of the default branch.
 # Results publish to the OSSF dashboard and the GitHub Security tab.
-# NOT a required PR check — runs post-merge on main/develop and weekly to track posture
-# over time. Scorecard measures the *default branch* state regardless of where
-# this workflow executes.
+# NOT a required PR check — runs weekly (and on demand) to track posture over
+# time. Scorecard measures the *default branch* state regardless of where this
+# workflow executes. It no longer runs on every push (CI trim, 2026-12-04): an
+# advisory weekly score does not need a run per merge.
 
 on:
-  push:
-    branches: [ main, develop ]
   schedule:
     - cron: '41 5 * * 6'  # Weekly Saturday 05:41 UTC (staggered to avoid GH rate limits)
   workflow_dispatch:

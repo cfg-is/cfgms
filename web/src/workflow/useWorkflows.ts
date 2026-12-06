@@ -24,8 +24,9 @@
  * pattern as usePushStatus in useConfigs.ts) and stops when status reaches
  * a terminal value ("completed", "failed", "cancelled").
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
+import { knownErrorSentence, readApiError, type TenantLabeler } from './workflowErrors.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -103,6 +104,52 @@ export interface WorkflowLastExecution {
   start_time: string
 }
 
+/* The owner's share of a workflow (GET /api/v1/workflows, on the owner's own entry). */
+export interface WorkflowShare {
+  version: string
+  shared_by: string
+  shared_at: string
+}
+
+/*
+ * Which holder and which tenant a workflow call means (Issue #6490). `tenant`
+ * is the tenant the call acts in (a tenant below the caller's); `origin` names
+ * the holder of the name when more than one tenant holds it. Either is omitted
+ * when empty, so a call for an entry without an origin carries no parameter.
+ */
+export interface WorkflowTarget {
+  tenant?: string
+  origin?: string
+}
+
+/* "?tenant=..&origin=.." (URL-encoded), or "" when the target names neither. */
+export function workflowQuery(target: WorkflowTarget | undefined, params: Record<string, string> = {}): string {
+  const parts: string[] = []
+  for (const [k, v] of Object.entries(params)) parts.push(`${k}=${encodeURIComponent(v)}`)
+  if (target?.tenant) parts.push(`tenant=${encodeURIComponent(target.tenant)}`)
+  if (target?.origin) parts.push(`origin=${encodeURIComponent(target.origin)}`)
+  return parts.length > 0 ? `?${parts.join('&')}` : ''
+}
+
+/* The target a list entry stands for: its holder, so a name held twice is never ambiguous. */
+export function entryTarget(w: Pick<VersionedWorkflow, 'origin_tenant'>): WorkflowTarget {
+  return w.origin_tenant ? { origin: w.origin_tenant } : {}
+}
+
+/* Key of a list entry: a name can be listed twice (own and shared), told apart by its holder. */
+export function entryKey(w: Pick<VersionedWorkflow, 'name' | 'origin_tenant'>): string {
+  return `${w.origin_tenant ?? ''}\u0000${w.name}`
+}
+
+/* Who started an execution and on what authority (features/workflow/run_record.go). */
+export interface WorkflowRunRecord {
+  started_by: { kind: string; id: string }
+  authority: string
+  version: string
+  owner_tenant?: string
+  shared: boolean
+}
+
 export interface VersionedWorkflow {
   name: string
   description: string
@@ -116,10 +163,25 @@ export interface VersionedWorkflow {
   version_tags?: string[]
   deprecated?: boolean
   deprecation_note?: string
+  /*
+   * The request for automation grants to run this version. It is part of the
+   * version's content, so every save that rebuilds the workflow must send it back.
+   */
+  preapproved_for_automation?: boolean
   /* List summary fields (Issue #4614); zero/null when the server omits them. */
   trigger_count: number
   enabled_trigger_count: number
   last_execution: WorkflowLastExecution | null
+  /* Holder tenant of this entry; set on inherited entries and on a name held twice. */
+  origin_tenant?: string
+  /* True when an ancestor holds the entry. */
+  inherited: boolean
+  /* The version an ancestor shares (the entry is pinned to it). */
+  shared_version?: string
+  /* A workflow an ancestor shares: pinned, not editable here. */
+  read_only: boolean
+  /* Set on the owner's own entry while it shares a version with the tenants below. */
+  shared?: WorkflowShare
   /*
    * Verbatim workflow JSON as the controller sent it — same contract as
    * WorkflowStep.raw. Editors consult it to detect stored fields that
@@ -140,6 +202,9 @@ export interface WorkflowExecution {
   step_results?: Record<string, unknown>
   variables?: Record<string, unknown>
   error?: string
+  /* The tenant the execution ran in. */
+  tenant_id?: string
+  run_record?: WorkflowRunRecord
 }
 
 export interface TriggerItem {
@@ -250,6 +315,30 @@ function parseLastExecution(value: unknown): WorkflowLastExecution | null {
   return { id: str(r.id), status, start_time: str(r.start_time) }
 }
 
+export function parseWorkflowShare(value: unknown): WorkflowShare | null {
+  if (typeof value !== 'object' || value === null) return null
+  const r = value as Record<string, unknown>
+  const version = str(r.version)
+  if (!version) return null
+  return { version, shared_by: str(r.shared_by), shared_at: str(r.shared_at) }
+}
+
+export function parseRunRecord(value: unknown): WorkflowRunRecord | null {
+  if (typeof value !== 'object' || value === null) return null
+  const r = value as Record<string, unknown>
+  if (typeof r.started_by !== 'object' || r.started_by === null) return null
+  const by = r.started_by as Record<string, unknown>
+  const kind = str(by.kind)
+  if (!kind) return null
+  return {
+    started_by: { kind, id: str(by.id) },
+    authority: str(r.authority),
+    version: str(r.version),
+    owner_tenant: r.owner_tenant !== undefined && str(r.owner_tenant) !== '' ? str(r.owner_tenant) : undefined,
+    shared: r.shared === true,
+  }
+}
+
 export function parseVersionedWorkflow(value: unknown): VersionedWorkflow | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
@@ -284,9 +373,16 @@ export function parseVersionedWorkflow(value: unknown): VersionedWorkflow | null
     deprecated: r.deprecated !== undefined ? bool(r.deprecated) : undefined,
     deprecation_note:
       r.deprecation_note !== undefined ? str(r.deprecation_note) : undefined,
+    preapproved_for_automation:
+      r.preapproved_for_automation !== undefined ? bool(r.preapproved_for_automation) : undefined,
     trigger_count: num(r.trigger_count),
     enabled_trigger_count: num(r.enabled_trigger_count),
     last_execution: parseLastExecution(r.last_execution),
+    origin_tenant: str(r.origin_tenant) !== '' ? str(r.origin_tenant) : undefined,
+    inherited: r.inherited === true,
+    shared_version: str(r.shared_version) !== '' ? str(r.shared_version) : undefined,
+    read_only: r.read_only === true,
+    shared: parseWorkflowShare(r.shared) ?? undefined,
     raw: { ...r },
   }
 }
@@ -323,6 +419,8 @@ export function parseWorkflowExecution(value: unknown): WorkflowExecution | null
         ? (r.variables as Record<string, unknown>)
         : undefined,
     error: r.error !== undefined ? str(r.error) : undefined,
+    tenant_id: r.tenant_id !== undefined && str(r.tenant_id) !== '' ? str(r.tenant_id) : undefined,
+    run_record: parseRunRecord(r.run_record) ?? undefined,
   }
 }
 
@@ -451,23 +549,36 @@ export interface UseWorkflowExecutionsResult {
 
 export function useWorkflowExecutions(
   name: string | null,
+  target?: WorkflowTarget,
+  label?: TenantLabeler,
 ): UseWorkflowExecutionsResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<WorkflowExecution[]> | null>(
     null,
   )
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `workflow-executions:${name ?? ''}:${attempt}`
+  const tenant = target?.tenant ?? ''
+  const origin = target?.origin ?? ''
+  const key = `workflow-executions:${name ?? ''}:${tenant}:${origin}:${attempt}`
+  // Only the wording of an error reads it; a new function identity must not refetch.
+  const labelRef = useRef(label)
+  useEffect(() => {
+    labelRef.current = label
+  })
 
   useEffect(() => {
     if (!name) return
     let cancelled = false
-    apiFetch(`/api/v1/workflows/${encodeURIComponent(name)}/executions`)
+    const path = `/api/v1/workflows/${encodeURIComponent(name)}/executions${workflowQuery({ tenant, origin })}`
+    apiFetch(path)
       .then(async (response) => {
-        if (!response.ok)
+        if (!response.ok) {
+          const info = await readApiError(response)
           throw new Error(
-            `GET /api/v1/workflows/${name}/executions — ${response.status}`,
+            knownErrorSentence(info, 'target', labelRef.current) ??
+              `GET /api/v1/workflows/${name}/executions — ${response.status}`,
           )
+        }
         const body: unknown = await response.json()
         const parsed = parseExecutionList(
           (body as Record<string, unknown> | null)?.executions,
@@ -489,7 +600,7 @@ export function useWorkflowExecutions(
     return () => {
       cancelled = true
     }
-  }, [key, name, attempt])
+  }, [key, name, tenant, origin, attempt])
 
   const current = outcome?.key === key ? outcome : null
   return {
@@ -502,7 +613,7 @@ export function useWorkflowExecutions(
 
 // ── useExecutionStatus (polls until terminal) ─────────────────────────────────
 
-const EXEC_POLL_INTERVAL = 3000
+export const EXEC_POLL_INTERVAL = 3000
 const EXEC_TERMINAL = new Set(['completed', 'failed', 'cancelled'])
 
 export interface UseExecutionStatusResult {
@@ -514,12 +625,20 @@ export interface UseExecutionStatusResult {
 export function useExecutionStatus(
   name: string | null,
   execId: string | null,
+  target?: WorkflowTarget,
+  label?: TenantLabeler,
 ): UseExecutionStatusResult {
   const [outcome, setOutcome] = useState<FetchOutcome<WorkflowExecution> | null>(
     null,
   )
   const [pollTick, setPollTick] = useState(0)
-  const key = `exec-status:${name ?? ''}:${execId ?? ''}:${pollTick}`
+  const tenant = target?.tenant ?? ''
+  const origin = target?.origin ?? ''
+  const key = `exec-status:${name ?? ''}:${execId ?? ''}:${tenant}:${origin}:${pollTick}`
+  const labelRef = useRef(label)
+  useEffect(() => {
+    labelRef.current = label
+  })
 
   const current = outcome?.key === key ? outcome : null
   const isTerminal =
@@ -540,13 +659,16 @@ export function useExecutionStatus(
     if (!name || !execId) return
     let cancelled = false
     apiFetch(
-      `/api/v1/workflows/${encodeURIComponent(name)}/executions/${encodeURIComponent(execId)}`,
+      `/api/v1/workflows/${encodeURIComponent(name)}/executions/${encodeURIComponent(execId)}${workflowQuery({ tenant, origin })}`,
     )
       .then(async (response) => {
-        if (!response.ok)
+        if (!response.ok) {
+          const info = await readApiError(response)
           throw new Error(
-            `GET /api/v1/workflows/${name}/executions/${execId} — ${response.status}`,
+            knownErrorSentence(info, 'target', labelRef.current) ??
+              `GET /api/v1/workflows/${name}/executions/${execId} — ${response.status}`,
           )
+        }
         const body: unknown = await response.json()
         const parsed = parseWorkflowExecution(body)
         if (cancelled) return
@@ -568,7 +690,7 @@ export function useExecutionStatus(
     return () => {
       cancelled = true
     }
-  }, [key, name, execId, pollTick])
+  }, [key, name, execId, tenant, origin, pollTick])
 
   return {
     execution: name && execId ? (current?.data ?? null) : null,

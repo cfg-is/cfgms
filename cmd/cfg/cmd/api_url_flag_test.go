@@ -18,6 +18,9 @@ import (
 var nonControllerURLFlags = map[string]bool{
 	// Transport address stewards connect to, not the REST API endpoint.
 	"controller-url": true,
+	// Notify channel destination registered with the controller ("cfg automation
+	// notify-channel add"), not the REST API endpoint.
+	"channel-url": true,
 }
 
 // apiCallingCommands lists command paths (relative to the root, space separated)

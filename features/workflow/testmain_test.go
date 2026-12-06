@@ -11,12 +11,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
 // integrationEchoModuleBin is the path to the compiled workflow echo_module
 // binary used by integration tests. Set by TestMain before any tests run;
 // empty string means the binary could not be compiled.
 var integrationEchoModuleBin string
+
+// echoModuleInputs reads the echo_module sources inside a running test, so go
+// test's cache keys on them (TestMain's `go build` subprocess reads are not seen).
+var echoModuleInputs = buildinputs.NewTracker("./runtime/testdata/echo_module")
+
+// integrationEchoModule returns integrationEchoModuleBin (empty when the build
+// failed) after recording the helper sources.
+func integrationEchoModule(t testing.TB) string {
+	t.Helper()
+	echoModuleInputs.Track(t)
+	return integrationEchoModuleBin
+}
 
 // integrationBinaryCleanupDir is cleaned up after all tests complete.
 var integrationBinaryCleanupDir string

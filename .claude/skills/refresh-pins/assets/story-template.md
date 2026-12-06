@@ -1,3 +1,5 @@
+Protected files this bump changes: {{PROTECTED_FILES}}
+
 ## Summary
 
 Bump `{{NAME}}` from `{{FROM}}` to `{{TO}}`.
@@ -16,7 +18,7 @@ Bump `{{NAME}}` from `{{FROM}}` to `{{TO}}`.
 2. **Verification — old version absent**: `python3 .claude/tooling/refresh-pins/verify_pin_clean.py --pattern "{{FROM_PATTERN}}" --scope "{{SCOPE_PATHS}}"` exits **0**. This classifies every grep hit as an executing reference (a live pin, an install command, a dependency declaration) or as prose (a comment, an echoed help string, changelog narrative) — see `SKILL.md` Phase 4 "Per-story mechanics" for the classification rules. A hit inside a comment or a printed message does not fail this check; a real pin left at the old version does.
 3. **Verification — new version present**: `grep -rE "{{TO_PATTERN}}" {{SCOPE_PATHS}}` returns **{{LOCATION_COUNT}} matches**.
 4. `make test-agent-complete` passes on the change (the dispatch harness validates the candidate with this target before it publishes the PR).
-5. CI required checks all pass — all ten contexts required by the `develop` ruleset, not just `unit-tests`, `integration-tests`, `Build Gate` and `security-deployment-gate`. Verified by the acceptance reviewer from the PR's checks, against the full set read from the ruleset rather than a copy of it (the dev agent has no GitHub access and does not run this): `gh api repos/cfg-is/cfgms/rulesets/11647684 --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context'`.
+5. CI required checks all pass — every context required by the `develop` ruleset, not just `unit-tests`, `integration-tests`, `Build Gate` and `security-deployment-gate`. Verified by the acceptance reviewer from the PR's checks, against the full set read from the ruleset rather than a copy of it (the dev agent has no GitHub access and does not run this): `gh api repos/cfg-is/cfgms/rulesets/11647684 --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context'`.
 6. If this pin appears in any Docker image (FROM golang:..., FROM ...), the rebuilt image's Trivy scan reports the new version, not the old. The acceptance reviewer must verify by fetching the latest docker-security workflow run for this PR and grepping the Trivy SARIF for `"Installed Version"` lines.
 
 ## Cooldown decision

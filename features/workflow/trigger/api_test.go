@@ -25,6 +25,10 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file" // registers the "file" provider used by TestAPIHandler_SanitizesTriggerIDInLogFile
 )
 
+// passThroughGate registers a route with no permission gate: these tests exercise the
+// handlers, and the controller wires the real gates (features/controller/api).
+func passThroughGate(_ string, h http.Handler) http.Handler { return h }
+
 // testTenantID is the tenant every request in this file is authenticated as. This
 // test router carries no auth middleware (Issue #4326), so withTestTenant injects the
 // tenant directly onto the request context to simulate what production middleware sets.
@@ -40,7 +44,7 @@ func withTestTenant(req *http.Request) *http.Request {
 func newTestTriggerRouter(handler *APIHandler) *mux.Router {
 	router := mux.NewRouter()
 	sub := router.PathPrefix("/triggers").Subrouter()
-	handler.RegisterRoutes(sub)
+	handler.RegisterGatedRoutes(sub, passThroughGate)
 	return router
 }
 
@@ -79,7 +83,7 @@ func TestAPIHandler_NewAPIHandler(t *testing.T) {
 	assert.NotNil(t, handler.logger)
 }
 
-func TestAPIHandler_RegisterRoutes(t *testing.T) {
+func TestAPIHandler_RegisterGatedRoutes(t *testing.T) {
 	handler := NewAPIHandler(newRealTriggerManager())
 	router := newTestTriggerRouter(handler)
 

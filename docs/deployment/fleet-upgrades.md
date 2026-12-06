@@ -100,7 +100,7 @@ Until a binary is approved, every path that hands it to a steward refuses it:
 |------|-------------------|
 | `POST /api/v1/stewards/upgrade` and its rollback | 403 `NOT_APPROVED` |
 | `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version. |
-| steward self-fetch (`GET /api/v1/public/steward-binaries/...`) | 404 |
+| steward binary download, pushed or self-fetched (`GET /api/v1/public/steward-binaries-authenticated/...`, and the anonymous `GET /api/v1/public/steward-binaries/...` a self-fetch falls back to) | 404 |
 
 If the approval store is not configured or cannot be read, these paths refuse with 503
 `APPROVAL_UNAVAILABLE` rather than treating the binary as approved.
@@ -168,8 +168,9 @@ steward-3901879957445270929           committed
 
 Exit code is 1 if any steward reaches `failed` or `rolled_back` state.
 
-The controller limits how many binary downloads one source address may run and answers a
-refused download with `429 Too Many Requests` and a `Retry-After` header. A steward that
+The controller answers a binary download that is over a download budget (see
+[How a steward downloads the binary](#how-a-steward-downloads-the-binary)) with
+`429 Too Many Requests` and a `Retry-After` header. A steward that
 receives 429 for a pushed upgrade retries the download, up to 5 attempts in total, waiting
 the `Retry-After` value (capped at 10 s) plus up to 1 s of random jitter before each retry.
 Any other non-200 status fails that steward's upgrade at once.
@@ -182,10 +183,12 @@ release-to-prerelease rollback) and rejects opaque candidates after
 semantic-version migration. A direct privileged downgrade requires the
 launcher's explicit `--allow-downgrade` flag.
 
-### How a pushed upgrade downloads the binary
+### How a steward downloads the binary
 
-A pushed upgrade carries a `download_url` on the steward-authenticated route of the
-controller's HTTPS endpoint:
+A steward downloads its binary from the steward-authenticated route of the controller's
+HTTPS endpoint. A pushed upgrade carries a `download_url` on that route, and a steward
+converging to a `desired_version` that is not staged requests the same route itself
+(self-fetch):
 
 ```
 GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=<namespace>
@@ -204,12 +207,21 @@ answers 403 unless all four conditions hold:
 `/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
 served; an unapproved binary returns 404.
 
+A self-fetch requests the steward's own tenant first and then `default`; a 404 under one
+tenant moves on to the next. When the route answers 404 under every tenant, the steward
+runs the same tenant order once more against the anonymous
+`GET /api/v1/public/steward-binaries/{version}/{platform}/{arch}?tenant=<namespace>`.
+A controller of an older release does not have the steward-authenticated route and
+answers 404 for it, so a newer steward still converges against it. Any other answer from
+the steward-authenticated route (403, 429, a 5xx or a network error) ends the attempt
+without a fallback, and the steward tries again on its next convergence cycle.
+
 Two budgets limit downloads on this route. At most 1 download per steward is in flight
 at a time (fixed, not configurable), and at most `steward_binary_download.max_concurrent`
 downloads are in flight on one controller node. A request over either budget is answered
 `429` with a `Retry-After` header. The anonymous route keeps its own limits (2 concurrent
 per source IP, 8 per controller and 120 requests per IP per minute), which the installer
-download also uses.
+download and the self-fetch fallback also use.
 
 ### Sizing `steward_binary_download.max_concurrent`
 
@@ -233,7 +245,8 @@ in a full wave takes. For example, 256 concurrent downloads on a 1 Gbit/s link (
 A download has to fit in two time limits:
 
 - Up to 5 minutes for one download: the route sets a response write deadline of 5
-  minutes, and the steward's download client gives up after the same time.
+  minutes, and the steward's download client gives up after the same time. A self-fetch
+  download has no other limit.
 - For a pushed upgrade, the steward's command timeout of 30 seconds, which covers the
   download, the verification and the launcher swap together.
 

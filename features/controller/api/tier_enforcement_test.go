@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	reportapi "github.com/cfgis/cfgms/features/reports/api"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
 )
@@ -212,6 +213,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// so create/delete are code-execution-equivalent and gated like module:approve.
 	{"POST", "/api/v1/hyperv/profiles", "hyperv-profile:create"},
 	{"DELETE", "/api/v1/hyperv/profiles/test-profile", "hyperv-profile:delete"},
+	// Workflow trigger create and update (ADR-036 Amendment 3): a tap, and no API key.
+	{"POST", "/api/v1/triggers", "trigger:create"},
+	{"PUT", "/api/v1/triggers/test-trigger", "trigger:update"},
 	// Script approval (Issue #5839, Epic #5421): approve is presence-gated, withdrawal is not.
 	{"POST", "/api/v1/automation/approvals/scripts", "content-approval:approve"},
 	{"DELETE", "/api/v1/automation/approvals/scripts/test-script/1.0.0/test-hash", "content-approval:revoke"},
@@ -221,8 +225,15 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/installer/steward-binaries/v1.0.0/linux/amd64/approve", "installer:approve:steward"},
 	// Rollout credential mint (Issue #6066): presence-gated, no machine access.
 	{"POST", "/api/v1/rollout-credentials", "rollout-credential:create"},
+	// Tenant notify channels (ADR-036 section 3): create is presence-gated, delete needs Strong and no tap.
+	{"POST", "/api/v1/automation/notify-channels", "notify-channel:create"},
+	{"DELETE", "/api/v1/automation/notify-channels/test-channel-id", "notify-channel:delete"},
 	// Software-authenticator account flag (Issue #6141): presence-gated, no machine access.
 	{"PUT", "/api/v1/accounts/test-username/software-authenticator", "account:set-software-authenticator"},
+	// Sharing a workflow with descendant tenants (Epic #6490): presence-gated, no machine
+	// access; withdrawing a share is exempt from the tap but keeps the floor.
+	{"PUT", "/api/v1/workflows/test-workflow/share", "workflow:share"},
+	{"DELETE", "/api/v1/workflows/test-workflow/share", "workflow:share"},
 }
 
 // knownFuturePermissions lists permissionAssurance entries with Min > Machine
@@ -277,7 +288,7 @@ func allStrongAssurancePermissions() []string {
 func TestF2_AssuranceGate_ParityWithPermissionRegistry(t *testing.T) {
 	server := setupTestServer(t)
 	// The workflow routes only exist once a workflow handler is wired (Issue #4610).
-	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
+	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, trigger.NewControllerTriggerManager(nil, nil), logging.NewNoopLogger()))
 	// The report routes only exist once a reports handler is wired (Issue #5686).
 	server.SetReportsHandler(reportapi.New(nil, nil, nil, nil, logging.NewNoopLogger()))
 

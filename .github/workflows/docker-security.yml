@@ -8,10 +8,18 @@
 # - Embedded secrets
 #
 # Scans trigger on:
-# - PRs that modify cmd/**/Dockerfile*, go.mod, or go.sum — in practice this
-#   fires on most PRs: measured at 15 of 50 sampled PR-side runs for
-#   scan-controller (14 of 50 for scan-steward), filling a full 50-run sample
-#   page within 34-40 days. See docs/development/ci-test-tiers.md §AC1.
+# - PRs that change an image input: the scanned Dockerfiles, their build
+#   context ignore file, the module graph the binaries are built from
+#   (go.mod, go.sum), the mirrored base-image list (.github/ci-images.yml,
+#   which the pin-diff/mirror-pins jobs below read), the mirror script, the
+#   Trivy installer, or this workflow. It is not a required context, so a
+#   workflow-level `paths:` filter is safe here. Before the CI trim phase 1b
+#   (2026-12-05) it fired on 15 of 50 sampled PR-side runs for scan-controller
+#   (14 of 50 for scan-steward). See docs/development/ci-test-tiers.md §AC1.
+# - A daily full scan of the default branch (CI trim phase 1b, founder
+#   decision A): base-image and module CVEs are published without a code
+#   change, and every docker-security failure in the 45-day window was a newly
+#   published CVE or infrastructure, none caused by the PR.
 # - Manual workflow dispatch
 #
 # Trivy binary is installed once per job and cached across runs.
@@ -26,9 +34,15 @@ on:
     branches: [ main, develop ]
     paths:
       - 'cmd/**/Dockerfile*'
+      - '.dockerignore'
       - 'go.mod'
       - 'go.sum'
+      - '.github/ci-images.yml'
+      - '.github/scripts/install-trivy.sh'
+      - 'scripts/mirror-ci-images.sh'
       - '.github/workflows/docker-security.yml'
+  schedule:
+    - cron: '0 7 * * *'
   workflow_dispatch:
 
 env:

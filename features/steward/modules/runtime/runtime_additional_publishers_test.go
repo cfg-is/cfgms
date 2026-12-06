@@ -59,7 +59,7 @@ func TestStrictModeAcceptsBundleSignedByResolvedAdditionalPublisher(t *testing.T
 	vendorPub, vendorPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	b, _ := installTestBundle(t, echoModuleBin, installOpts{publisher: "vendor-a", key: vendorPriv})
+	b, _ := installTestBundle(t, echoModule(t), installOpts{publisher: "vendor-a", key: vendorPriv})
 
 	rt := testEnforcerRuntimeWithKnownPublishers(t, cfgmsPub, map[string]pkgtrust.PublisherIdentity{
 		"vendor-a": {Name: "vendor-a", PublicKey: []byte(vendorPub), Algorithm: "ed25519"},
@@ -87,7 +87,7 @@ func TestStrictModeRejectsUnresolvableAdditionalPublisher(t *testing.T) {
 	cfgmsPub, cfgmsPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	b, _ := installTestBundle(t, echoModuleBin, installOpts{publisher: "cfgms", key: cfgmsPriv})
+	b, _ := installTestBundle(t, echoModule(t), installOpts{publisher: "cfgms", key: cfgmsPriv})
 
 	// Registry holds a different name, so "vendor-missing" cannot be resolved.
 	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -114,7 +114,7 @@ func TestStrictModeUnresolvableAdditionalPublisherPrecedesPublisherNotTrusted(t 
 	_, unknownPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	b, _ := installTestBundle(t, echoModuleBin, installOpts{publisher: "unknown-vendor", key: unknownPriv})
+	b, _ := installTestBundle(t, echoModule(t), installOpts{publisher: "unknown-vendor", key: unknownPriv})
 
 	rt := testEnforcerRuntimeWithKnownPublishers(t, cfgmsPub, nil)
 
@@ -133,7 +133,7 @@ func TestWrongModuleKindPrecedesUnresolvableAdditionalPublisher(t *testing.T) {
 	cfgmsPub, _, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	b := makeUnsignedBundle(t, echoModuleBin)
+	b := makeUnsignedBundle(t, echoModule(t))
 	b.Manifest.Kind = "outpost"
 
 	rt := testEnforcerRuntimeWithKnownPublishers(t, cfgmsPub, nil)
@@ -164,7 +164,7 @@ func TestNonStrictModesIgnoreUnresolvableAdditionalPublishers(t *testing.T) {
 			require.NoError(t, err)
 
 			rt := testEnforcerRuntimeWithKnownPublishers(t, cfgmsPub, nil)
-			b := makeUnsignedBundle(t, echoModuleBin)
+			b := makeUnsignedBundle(t, echoModule(t))
 
 			handle, err := rt.Start(b, tc.mode, []string{"vendor-missing"})
 			require.NoError(t, err,
