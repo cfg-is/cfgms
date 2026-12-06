@@ -311,6 +311,46 @@ For every verb that takes an id, a `404` from the controller ends with the error
 
 ---
 
+## Sharing a workflow with client tenants
+
+An MSP can make one published version of a workflow it owns available to all of its
+descendant tenants (its clients and their sites).
+
+**What the MSP does.** Store the workflow in the MSP tenant, publish the version
+(`cfg workflow publish`, above), then share that version with
+`PUT /api/v1/workflows/{id}/share` and the body `{"version":"1.2.0"}`. Sharing needs the
+`workflow:share` permission and a passkey tap; `workflow:write` alone is not enough, and
+an API key cannot share. Only a version whose publication still verifies can be shared,
+and a version that calls other workflows (a workflow, error_workflow or composite step,
+or a workflow-level error workflow) cannot be shared at all (`WORKFLOW_NOT_SHAREABLE`).
+Sharing again with another version moves the pin; storing or publishing a newer version
+does not. `DELETE /api/v1/workflows/{id}/share` withdraws the share (no tap). The MSP's
+own workflow list shows the share on its entry (`shared`: version, who shared it, when).
+The root tenant cannot share (`WORKFLOW_SHARE_UNAVAILABLE`); sharing starts at the MSP
+tenant.
+Both actions are audited under the MSP tenant (`workflow.share`, `workflow.unshare`). The
+web console and `cfg` do not offer these two routes yet; see the
+[REST API](../api/rest-api.md#put-apiv1workflowsidshare).
+
+**What a client user sees and can do.** A user in a client tenant who holds
+`workflow:read` sees the shared workflow in the workflow list, marked with the MSP as
+`origin_tenant`, `shared_version` and `read_only`, and can read the pinned version. With
+`workflow:execute` the user runs it in their own tenant, at the pinned version, against
+their own tenant's devices. Every run first checks that the version is still published
+by the MSP; when the publisher was disabled or lost `workflow:publish`, or the content
+changed, the run is refused (`SHARED_VERSION_NOT_VERIFIED`). The user sees and cancels
+the runs they started this way, not runs the MSP's operators started in the tenant.
+
+**What a client cannot do.** A client cannot edit the shared workflow, its versions or the
+share: every write and share route acts in the client's own tenant. A client that saves a
+workflow under the same name creates its own workflow; both then appear in its list, each
+naming its holder, and a request by name alone is refused as ambiguous
+(`WORKFLOW_NAME_AMBIGUOUS`): the client names which one it means with
+`?origin=<client tenant>` or `?origin=<MSP tenant>`. A
+client never sees a workflow the MSP has not shared, and one MSP's shares never reach
+another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
+runs already started finish and stay readable in the client's tenant.
+
 ## Workflow Triggers
 
 A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.

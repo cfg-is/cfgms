@@ -384,6 +384,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
 | `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |
 | `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | — | passes |
+| `workflow:share` | `PUT /api/v1/workflows/{id}/share` | `DELETE /api/v1/workflows/{id}/share` | `403` |
 | `trigger:create` | `POST /api/v1/triggers` | — | `403` |
 | `trigger:update` | `PUT /api/v1/triggers/{id}` | — | `403` |
 | `trigger:manage` | `POST /api/v1/triggers/{id}/enable`, `POST /api/v1/triggers/{id}/execute` | `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable`, `GET /api/v1/triggers/{id}/executions` | passes |
@@ -404,8 +405,9 @@ What the tap protects:
 - **Code that runs on managed endpoints:** an approved module bundle is code that executes on every managed endpoint (`publisher-trust:add` is in the registry for the same reason); the same reach holds for a script run, a script's privilege, a Hyper-V provisioning profile, a workflow and its triggers, and installer artifacts, steward binaries and their rollout. An ad-hoc `osquery:execute` query dispatches SQL to fleet endpoints, and catalog templates may expose sensitive host state (process lists, open files, listening sockets).
 - **Trust boundaries:** `registration:approve-by-cidr` admits every pending steward in an IP range in a single call; RFC1918 ranges collide across tenants, so the match set is a trust-boundary decision, not a convenience filter. A break-glass session, and its approval by a second root-scope operator, open a client tenant to a root-scope operator. `refresh:set-policy` sets a tenant's steward refresh policy. Approving a tenant deletion is irreversible — the subtree and all its resources are permanently removed.
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode, a tenant notify channel and the unattended-rollout setting each let automation act later with no person present.
+- **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
 
-The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature.
+The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role, withdraw a workflow share). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature.
 
 The read-only dry run for the CIDR match set — `GET /api/v1/registration/approve-by-cidr/preview` — is *not* in this set. It mutates nothing and is gated on `registration:list-pending` (Machine assurance), so an operator can inspect exactly which entries a call would approve before spending a presence gesture on the mutation.
 

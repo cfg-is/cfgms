@@ -230,6 +230,10 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"DELETE", "/api/v1/automation/notify-channels/test-channel-id", "notify-channel:delete"},
 	// Software-authenticator account flag (Issue #6141): presence-gated, no machine access.
 	{"PUT", "/api/v1/accounts/test-username/software-authenticator", "account:set-software-authenticator"},
+	// Sharing a workflow with descendant tenants (Epic #6490): presence-gated, no machine
+	// access; withdrawing a share is exempt from the tap but keeps the floor.
+	{"PUT", "/api/v1/workflows/test-workflow/share", "workflow:share"},
+	{"DELETE", "/api/v1/workflows/test-workflow/share", "workflow:share"},
 }
 
 // knownFuturePermissions lists permissionAssurance entries with Min > Machine

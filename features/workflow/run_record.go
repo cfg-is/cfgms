@@ -59,6 +59,11 @@ type RunRecord struct {
 	// not the execution's own tenant. Nested workflow references of the execution
 	// resolve in this tenant's store.
 	OwnerTenant string `json:"owner_tenant,omitempty"`
+	// Shared is true when the version was run through its owner tenant's share record
+	// (WorkflowShareStore): a descendant of the owner ran the version the owner shares.
+	// A run of a workflow the run tenant reaches only through a share is readable there
+	// only when it was started that way.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // runRecordKey keys the record a caller names for the execution it starts.

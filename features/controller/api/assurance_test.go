@@ -410,6 +410,7 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"trigger:manage":                      true, // Issue #6488: a trigger runs a workflow later, so enable and manual run take the tap; delete, disable and reads are exempt
 		"trigger:create":                      true, // ADR-036 Amendment 3: a tap to create a trigger
 		"trigger:update":                      true, // ADR-036 Amendment 3: a tap to change a trigger
+		"workflow:share":                      true, // Epic #6490: a tap to share a workflow with descendant tenants; unshare is exempt
 		// Issue #6408 (ADR-021 Amendment 13): credential creation, authenticator and
 		// certificate binding, permission widening, account changes and break-glass.
 		"account:create":              true,

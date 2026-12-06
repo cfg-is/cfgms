@@ -48,6 +48,13 @@ type WorkflowHandler struct {
 	// SetWorkflowHandler.
 	selectTargetTenantFn func(w http.ResponseWriter, r *http.Request, requested string) (target, ceiling string, ok bool)
 	libraryChainFn       func(ctx context.Context, runTenant, ceilingTenant string) ([]string, error)
+	// ancestorsFn returns a tenant's ancestors nearest first, and verifyPublicationFn
+	// re-verifies a version's Publication in the tenant that owns it. Both serve shared
+	// workflows (handlers_workflows_share.go) and are wired from the Server in
+	// SetWorkflowHandler. While ancestorsFn is unset nothing is shared with a request;
+	// while verifyPublicationFn is unset nothing can be shared or run through a share.
+	ancestorsFn         func(ctx context.Context, tenantID string) ([]string, error)
+	verifyPublicationFn func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error
 	// auditManager records approval decisions (Issue #4610); nil disables auditing.
 	auditManager *audit.Manager
 	// holdsPermissionFn reports whether the request's principal holds a permission.
@@ -127,6 +134,7 @@ func (h *WorkflowHandler) RegisterWorkflowRoutes(router *mux.Router) error {
 	if gate == nil {
 		return fmt.Errorf("workflow routes: no permission gate wired; call SetRequirePermFn before RegisterWorkflowRoutes")
 	}
+	h.registerShareRoutes(router, gate)
 	wrap := func(action string, fn http.HandlerFunc) http.Handler {
 		return gate("workflow", action)(fn)
 	}
@@ -294,13 +302,17 @@ func (h *WorkflowHandler) runScopeForRequest(w http.ResponseWriter, r *http.Requ
 		if !ok {
 			return workflowRunScope{}, false
 		}
-		return workflowRunScope{tenant: store.TenantID(), ceiling: store.TenantID(), origin: origin}, true
+		rs := workflowRunScope{tenant: store.TenantID(), ceiling: store.TenantID(), origin: origin}
+		if scope.IsTenant() {
+			rs.caller = scope.Path()
+		}
+		return rs, true
 	}
 	target, ceiling, ok := h.selectRunTarget(w, r, scope.Path(), values, refusedAction)
 	if !ok {
 		return workflowRunScope{}, false
 	}
-	return workflowRunScope{tenant: target, ceiling: ceiling, origin: origin, targeted: target != scope.Path()}, true
+	return workflowRunScope{tenant: target, ceiling: ceiling, origin: origin, targeted: target != scope.Path(), caller: scope.Path()}, true
 }
 
 // selectRunTarget resolves a tenant-scoped caller's ?tenant= (values) against its own
@@ -469,24 +481,51 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 	// never counted.
 	triggerCounts, enabledCounts := h.triggerCountsByWorkflow(r.Context(), rs.tenant)
 	lastRuns := h.lastExecutionsByWorkflow(r.Context(), rs.tenant)
-
-	items := make([]workflowListItem, 0, len(workflows))
-	for _, entry := range workflows {
-		wf := entry.Workflow
-		workflow.AssignStepIDs(wf.Steps)
-		items = append(items, workflowListItem{
-			VersionedWorkflow:   wf,
-			workflowOrigin:      originOf(rs, entry.OwnerTenant),
-			TriggerCount:        triggerCounts[wf.Name],
-			EnabledTriggerCount: enabledCounts[wf.Name],
-			LastExecution:       lastRuns[wf.Name],
-		})
+	ownShares, ok := h.ownSharesForList(r.Context(), w, rs)
+	if !ok {
+		return
 	}
+
+	items := workflowListItems(rs, workflows, ownShares, func(entry workflow.InheritedWorkflow) workflowListItem {
+		name := entry.Workflow.Name
+		return workflowListItem{
+			TriggerCount:        triggerCounts[name],
+			EnabledTriggerCount: enabledCounts[name],
+			LastExecution:       lastRuns.of(entry),
+		}
+	})
 
 	h.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"workflows": items,
 		"count":     len(items),
 	})
+}
+
+// workflowListItems builds the list rows: each entry's definition as the caller may see
+// it, its origin, and the summary counts summarize returns for it. The tenant's own entry
+// next to a shared one of the same name names its holder, so the two can be told apart.
+func workflowListItems(rs workflowRunScope, workflows []workflow.InheritedWorkflow, ownShares map[string]*workflow.WorkflowShare,
+	summarize func(workflow.InheritedWorkflow) workflowListItem) []workflowListItem {
+	sharedNames := map[string]bool{}
+	for _, entry := range workflows {
+		if entry.Share != nil {
+			sharedNames[entry.Workflow.Name] = true
+		}
+	}
+	items := make([]workflowListItem, 0, len(workflows))
+	for _, entry := range workflows {
+		wf := entry.Workflow
+		workflow.AssignStepIDs(wf.Steps)
+		origin := originOf(rs, entry, ownShares)
+		if entry.Share == nil && origin.OriginTenant == "" && sharedNames[wf.Name] {
+			origin.OriginTenant = entry.OwnerTenant
+		}
+		item := summarize(entry)
+		item.VersionedWorkflow = sharedDefinitionView(entry)
+		item.workflowOrigin = origin
+		items = append(items, item)
+	}
+	return items
 }
 
 // triggerCountsByWorkflow returns per-workflow trigger totals and enabled
@@ -515,10 +554,37 @@ func (h *WorkflowHandler) triggerCountsByWorkflow(ctx context.Context, tenantID 
 	return total, enabled
 }
 
+// lastRunKey groups a tenant's runs by the workflow they ran: the name, the tenant that
+// owns the definition, and whether it was run through that tenant's share.
+type lastRunKey struct {
+	name     string
+	owner    string
+	viaShare bool
+}
+
+// lastRuns is the most recently started run per lastRunKey.
+type lastRuns map[lastRunKey]*workflowLastExecution
+
+// of returns the latest run of the workflow entry is: for an entry held through a share
+// only the runs started through it, otherwise every run of its owner's definition. A run
+// of another holder's workflow of the same name never shows on the entry.
+func (l lastRuns) of(entry workflow.InheritedWorkflow) *workflowLastExecution {
+	key := lastRunKey{name: entry.Workflow.Name, owner: entry.OwnerTenant, viaShare: true}
+	latest := l[key]
+	if entry.Share != nil {
+		return latest
+	}
+	key.viaShare = false
+	if own := l[key]; own != nil && (latest == nil || own.StartTime.After(latest.StartTime)) {
+		latest = own
+	}
+	return latest
+}
+
 // lastExecutionsByWorkflow scans the tenant's executions once and returns the
-// most recently started run per workflow name.
-func (h *WorkflowHandler) lastExecutionsByWorkflow(ctx context.Context, tenantID string) map[string]*workflowLastExecution {
-	last := map[string]*workflowLastExecution{}
+// most recently started run per workflow (lastRunKey).
+func (h *WorkflowHandler) lastExecutionsByWorkflow(ctx context.Context, tenantID string) lastRuns {
+	last := lastRuns{}
 	all, err := h.engine.ListExecutions(ctx, tenantID)
 	if err != nil {
 		h.logger.Warn("Failed to list executions for workflow summary", "error", logging.SanitizeLogValue(err.Error()))
@@ -528,10 +594,11 @@ func (h *WorkflowHandler) lastExecutionsByWorkflow(ctx context.Context, tenantID
 		if ex.TenantID != tenantID {
 			continue
 		}
-		if cur, ok := last[ex.WorkflowName]; ok && !ex.StartTime.After(cur.StartTime) {
+		key := lastRunKey{name: ex.WorkflowName, owner: ex.DefinitionTenant(), viaShare: ex.Record != nil && ex.Record.Shared}
+		if cur, ok := last[key]; ok && !ex.StartTime.After(cur.StartTime) {
 			continue
 		}
-		last[ex.WorkflowName] = &workflowLastExecution{ID: ex.ID, Status: ex.GetStatus(), StartTime: ex.StartTime}
+		last[key] = &workflowLastExecution{ID: ex.ID, Status: ex.GetStatus(), StartTime: ex.StartTime}
 	}
 	return last
 }
@@ -757,15 +824,15 @@ func (h *WorkflowHandler) handleGetWorkflow(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	vw, owner, err := h.resolveWorkflow(r.Context(), rs, name)
+	found, err := h.resolveWorkflow(r.Context(), rs, name)
 	if err != nil {
 		h.logger.Error("Failed to get workflow", "name", nameForLog, "error", logging.SanitizeLogValue(err.Error()))
 		h.sendResolveError(w, name, err)
 		return
 	}
 
-	workflow.AssignStepIDs(vw.Steps)
-	h.sendJSON(w, http.StatusOK, workflowView{VersionedWorkflow: vw, workflowOrigin: originOf(rs, owner)})
+	workflow.AssignStepIDs(found.Workflow.Steps)
+	h.sendJSON(w, http.StatusOK, workflowView{VersionedWorkflow: sharedDefinitionView(*found), workflowOrigin: originOf(rs, *found, h.ownShareOf(r.Context(), rs, found))})
 }
 
 // handleUpdateWorkflow handles PUT /api/v1/workflows/{id}
@@ -908,8 +975,10 @@ func (req ExecuteWorkflowRequest) suppliedValues() map[string]interface{} {
 
 // handleExecuteWorkflow handles POST /api/v1/workflows/{id}/execute. The run acts in
 // the tenant the request resolves (runScopeForRequest) with the caller's permissions,
-// runs the latest version of the nearest holder of the name in that tenant's chain, and
-// records who started it. A run with no acting principal is refused.
+// runs the version the request resolves (resolveWorkflow: a holder's latest version, or
+// the version an ancestor shares), and records who started it. A run with no acting
+// principal is refused, and so is a shared version whose Publication no longer verifies
+// in its owner tenant.
 func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if h.engine == nil || h.configStore == nil {
 		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")
@@ -936,12 +1005,16 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	vw, owner, err := h.resolveWorkflow(r.Context(), rs, name)
+	found, err := h.resolveWorkflow(r.Context(), rs, name)
 	if err != nil {
 		h.sendResolveError(w, name, err)
 		return
 	}
-	h.startManualRun(w, r, principal, manualRun{scope: rs, vw: vw, owner: owner}, req.suppliedValues())
+	run := manualRun{scope: rs, vw: found.Workflow, owner: found.OwnerTenant, share: found.Share}
+	if !h.admitSharedRun(w, r, principal, run) {
+		return
+	}
+	h.startManualRun(w, r, principal, run, req.suppliedValues())
 }
 
 // handleGetWorkflowExecutions handles GET /api/v1/workflows/{id}/executions
@@ -980,17 +1053,18 @@ func (h *WorkflowHandler) handleGetWorkflowExecutions(w http.ResponseWriter, r *
 	})
 }
 
-// visibleExecutions filters all to the runs of name the request may read: runs whose
-// definition owner is a holder of the name for the request (executionHolders).
+// visibleExecutions filters all to the runs of name the request may read
+// (executionVisible): runs whose definition owner is a holder of the name for the
+// request, and the runs started through a share its owner has since withdrawn.
 //
 // Tenant isolation (Issue #4316): in the caller's own tenant a name the request cannot
-// resolve is refused with 403 when runs of that name exist, and answers an empty list
-// when none do, as before. In a targeted request both cases answer the 404 an unknown
+// resolve is refused with 403 when runs of that name exist and none of them is visible,
+// and answers an empty list when none exist, as before. In a targeted request both cases answer the 404 an unknown
 // workflow gets, so the answer says nothing about runs in the target tenant. It writes
 // the response and returns false when the request is refused.
 func (h *WorkflowHandler) visibleExecutions(w http.ResponseWriter, r *http.Request, rs workflowRunScope, name string, all []*workflow.WorkflowExecution) ([]*workflow.WorkflowExecution, bool) {
-	holders, checked := h.executionHolders(r.Context(), rs, name)
-	unresolved := checked && len(holders) == 0
+	holders := h.executionHolders(r.Context(), rs, name)
+	unresolved := holders.checked && len(holders.tenants) == 0
 	if unresolved && rs.targeted {
 		h.sendError(w, http.StatusNotFound, fmt.Sprintf("workflow %q not found", name))
 		return nil, false
@@ -999,11 +1073,11 @@ func (h *WorkflowHandler) visibleExecutions(w http.ResponseWriter, r *http.Reque
 	named := false
 	for _, ex := range all {
 		named = named || ex.WorkflowName == name
-		if executionVisible(ex, name, holders, checked) {
+		if executionVisible(ex, name, holders, rs) {
 			visible = append(visible, ex)
 		}
 	}
-	if unresolved && named {
+	if unresolved && named && len(visible) == 0 {
 		h.logger.Error("Tenant isolation check failed for workflow executions list", "name", logging.SanitizeLogValue(name))
 		h.sendError(w, http.StatusForbidden, "access denied")
 		return nil, false
@@ -1064,7 +1138,7 @@ func (h *WorkflowHandler) lookupRouteExecution(w http.ResponseWriter, r *http.Re
 
 	// Tenant isolation: the run's definition owner must be a holder of the name for
 	// this request, so a same-named workflow of another tenant does not reach it.
-	if holders, checked := h.executionHolders(r.Context(), rs, name); !executionVisible(execution, name, holders, checked) {
+	if !executionVisible(execution, name, h.executionHolders(r.Context(), rs, name), rs) {
 		h.logger.Error(isolationLog, "name", nameForLog, "exec_id", execIDForLog)
 		h.sendError(w, http.StatusForbidden, "access denied")
 		return nil, false

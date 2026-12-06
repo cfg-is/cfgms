@@ -2809,15 +2809,15 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Tenant scope:** A tenant-scoped caller's workflows live in its own tenant. A root-scoped caller's workflows live in the deployment's root tenant; it may select another tenant with the `tenant` query parameter (`?tenant=<id>`) on any workflow route, and a client tenant selected that way requires an active tenant crossing (`401` with `WWW-Authenticate: ... required="tenant-crossing"` otherwise; `404` for an unknown tenant). When no root tenant can be resolved, a root-scoped request without `?tenant=` returns `400`. An execution runs under the tenant its workflow was resolved in, so its tenant-scoped steps (script dispatch, config writes) act on that tenant's own devices only. The crossing is checked when the execution starts; an execution already running continues to completion if the crossing expires meanwhile, and later requests for that tenant are challenged again.
 
-**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The write routes (create, update, delete, validate, parse and render, approvals) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant.
+**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The write routes (create, update, delete, validate, parse and render, approvals), the [share routes](#put-apiv1workflowsidshare) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant.
 
-**Name resolution in a target tenant:** a workflow name resolves along the chain from the target tenant up to the caller's own tenant. Nothing above the caller's own tenant is consulted. When the target differs from the caller's own tenant, a name is never resolved silently between holders:
+**Name resolution:** a workflow name resolves along a chain of holders. Up to the caller's own tenant, from the target tenant (or the caller's own tenant when no other target is named), a tenant holds a name when it stores any version of it and resolves to its latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). Above the caller's own tenant, up to but not including the root tenant, an ancestor holds a name only when it [shares](#put-apiv1workflowsidshare) it, and then holds exactly the pinned version: never its latest, never another version, nothing it did not share. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only; for them no ancestor holds anything.
 
-- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the tenant of the chain whose workflow is meant. An origin that is not on the chain, or does not hold the name, gets the answer an unknown workflow gets on that route.
-- Without `origin`, a name held only by the caller's own tenant resolves to that tenant's latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). A name held by more than one tenant of the chain, or only by the target or a tenant between the target and the caller, answers `409` with `{"error":"...","code":"WORKFLOW_NAME_AMBIGUOUS","holders":["<nearest>","..."]}`; every holder is inside the caller's subtree. Nothing starts.
-- Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain (in the caller's own tenant, that tenant). Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
-
-For a caller acting in its own tenant the chain is that tenant alone and nothing changes. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only.
+- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the holder whose workflow is meant. An origin that is not on the chain, or does not hold the name (an ancestor that stores the name but does not share it included), gets the answer an unknown workflow gets on that route, so the answer says nothing about what an ancestor stores.
+- In the caller's own tenant without `origin`, the holders are the tenant itself (when it holds the name) and every ancestor that shares the name. A single holder is used: the tenant's own workflow resolves as before when no ancestor shares the name, and the shared pinned version when only ancestors share it. More than one holder, the tenant and a sharing ancestor included, answers `409` `WORKFLOW_NAME_AMBIGUOUS` with the holders, the tenant first and then the ancestors nearest first; neither is preferred, and the caller names which one it means with `origin`. The body names ancestor tenants of the caller. When the tenant tree cannot be read, so that it is not known what the caller's ancestors share, get and execute answer `503` and nothing starts.
+- In a targeted request (another tenant named with `?tenant=`) without `origin`, a share above the caller never changes what the chain from the target up to the caller resolves to: when any tenant of that part holds the name, a single holder is used only when it is the caller's own tenant. Only when no tenant of that part holds the name is a single sharing ancestor used. A name held by more than one tenant of the chain, or only by the target or a tenant between the target and the caller, answers `409` with `{"error":"...","code":"WORKFLOW_NAME_AMBIGUOUS","holders":["<nearest>","..."]}`, nearest first. Nothing starts.
+- Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain. A holder that holds the name only through a share shows only the runs started through that share (run record `shared: true`), never a run its own operators started in the tenant. Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
+- A run started through a share stays readable, and cancellable while it runs, after its owner withdraws the share: in the caller's own tenant, when the request names that owner with `origin`, or names no origin and no tenant holds the name. A targeted request does not see it once the share is gone.
 
 **Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the tenant that owns the running definition: the executing tenant for its own workflow, and the owner tenant for a workflow inherited from an ancestor. A run tenant therefore cannot substitute a workflow of its own for a step of a definition it does not own, and a name never resolves to an unrelated tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
 
@@ -2831,7 +2831,9 @@ List workflow definitions for the calling tenant, or for the tenant named with `
 
 - `tenant` (query, optional): target tenant in the caller's subtree.
 
-For a target tenant other than the caller's own, the list holds every holder's entry: a name held by several tenants of the chain is listed once per holder. Each entry carries `"origin_tenant": "<holder tenant ID>"`, and an entry held by an ancestor of the target also carries `"inherited": true`. In the caller's own tenant neither field appears.
+For a target tenant other than the caller's own, the list holds every holder's entry: a name held by several tenants of the chain is listed once per holder. Each entry carries `"origin_tenant": "<holder tenant ID>"`, and an entry held by an ancestor of the target also carries `"inherited": true`. In the caller's own tenant neither field appears on the tenant's own entries.
+
+Every request also lists one entry per workflow each ancestor of the caller shares, at the pinned version, marked `"origin_tenant": "<owner>"`, `"inherited": true`, `"shared_version": "<pinned version>"` and `"read_only": true`. A shared entry, here and on get, carries the definition without the owner's publication record, signature, changelog, deprecation note and version tags. A name the tenant holds and an ancestor shares appears twice; the tenant's own entry then also carries `"origin_tenant": "<own tenant>"` so the two can be told apart. Nothing an ancestor stores without sharing is listed. In the tenant that shares a workflow, its own entry carries `"shared": {"version": "...", "shared_by": "<principal id>", "shared_at": "..."}`.
 
 
 The `workflows` key is always a JSON array — never `null`. When the tenant has no
@@ -2842,8 +2844,9 @@ execution scan per request and scoped to the calling tenant:
 
 - `trigger_count` — triggers that start this workflow.
 - `enabled_trigger_count` — those triggers whose status is `active`.
-- `last_execution` — `{id, status, start_time}` of the most recently started run,
-  or `null` when the workflow has never run.
+- `last_execution` — `{id, status, start_time}` of the most recently started run
+  of that entry's definition in the tenant (for a shared entry, of the runs started
+  through the share), or `null` when it has never run.
 
 A workflow with no triggers or runs returns `0`, `0` and `null`.
 
@@ -2894,7 +2897,7 @@ Get the latest version of a workflow by name, resolved as described in [name res
 
 - `origin` (query, optional): holder tenant on the chain (see [name resolution](#workflow-engine))
 
-In a target tenant the response carries `"origin_tenant"`, and `"inherited": true` when the holder is an ancestor. A name held by more than one tenant of the chain without `origin` is `409` `WORKFLOW_NAME_AMBIGUOUS`.
+In a target tenant the response carries `"origin_tenant"`, and `"inherited": true` when the holder is an ancestor. A workflow an ancestor shares returns the pinned version's definition with `"origin_tenant"`, `"inherited": true`, `"shared_version"` and `"read_only": true`, in any request. In the tenant that shares it, its own workflow carries `"shared"` as in the list. A name ambiguous without `origin` (see [name resolution](#workflow-engine)) is `409` `WORKFLOW_NAME_AMBIGUOUS`.
 
 **Response:** `200 OK`
 
@@ -2956,6 +2959,52 @@ with `permission="workflow:write"` in the challenge.
 }
 ```
 
+#### PUT /api/v1/workflows/{id}/share
+
+Make one published version of the caller's own workflow available to every descendant of the caller's tenant, or move the pin of an existing share to another version. A descendant then sees and runs exactly that version in its own tenant (see [name resolution](#workflow-engine)); it cannot change the workflow, its versions or the share. The route acts in the caller's own resolved tenant, as `PUT /api/v1/workflows/{id}` does: `?tenant=` is ignored for a tenant-scoped caller, and a root-scoped caller's `?tenant=` passes the ADR-025 crossing.
+
+**Authentication:** Required  
+**Required permission:** `workflow:share` (`workflow:write` alone is not enough)  
+**Assurance:** Strong and a presence tap (`X-Presence-Token`, `permission="workflow:share"` in the challenge). An API key is refused with `403` even when it holds the permission.
+
+**Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
+
+**Response:** `200 OK` with the share record:
+
+```json
+{
+  "owner_tenant": "msp-a",
+  "name": "patch-linux-fleet",
+  "version": "1.2.0",
+  "content_hash": "<content hash of the version's Publication>",
+  "shared_by": "operator-account-id",
+  "shared_at": "2026-12-05T12:00:00Z"
+}
+```
+
+**Refusals:**
+
+- `404` `WORKFLOW_VERSION_NOT_FOUND` — the caller's tenant stores no such version of the workflow.
+- `409` `WORKFLOW_VERSION_NOT_PUBLISHED` — the version has no [Publication](#workflow-publication).
+- `409` `WORKFLOW_PUBLICATION_NOT_VERIFIED` — the Publication no longer verifies in the caller's tenant (the signer is disabled or no longer holds `workflow:publish` there, or the content changed).
+- `409` `WORKFLOW_NOT_SHAREABLE` — the version calls other workflows (a `workflow`, `error_workflow` or `composite` step, or a workflow-level error workflow, at any depth); a called workflow would resolve at the owner's latest version, so a shared workflow must not call other workflows. A run through a share record of such a version is refused with the same code, audited as a denied `workflow.run`, and nothing starts.
+- `409` `WORKFLOW_SHARE_UNAVAILABLE` — the caller's tenant is the root tenant. The root tenant is not a sharing ancestor, so nothing it shares would reach an MSP or a client.
+- `500` `AUDIT_ERROR` — the audit event could not be recorded; nothing changed.
+
+The share record is stored durably in the config store, one per owner tenant and workflow name. Sharing again replaces it. Audit event `workflow.share` under the owner tenant, naming the actor, the workflow, the version and the version it replaced; it is recorded before the record is written.
+
+#### DELETE /api/v1/workflows/{id}/share
+
+Withdraw the share of the caller's own workflow. A descendant can no longer see or start it (a run request answers as for an unknown workflow); a run already started continues, and its execution stays readable in the tenant it ran in (see [name resolution](#workflow-engine)). The stored versions are not touched.
+
+**Authentication:** Required  
+**Required permission:** `workflow:share`  
+**Assurance:** Strong, no presence tap (withdrawing a share is a de-escalation). An API key is refused with `403`.
+
+**Response:** `200 OK` `{"unshared": "patch-linux-fleet", "version": "1.2.0"}`; `404` when the caller's tenant does not share the workflow; `500` `AUDIT_ERROR` when the audit event could not be recorded (nothing changed). Audit event `workflow.unshare` under the owner tenant, recorded before the record is removed.
+
+An automation-grant credential reaches neither share route.
+
 #### POST /api/v1/workflows/{id}/execute
 
 Trigger immediate execution of a workflow.
@@ -2964,9 +3013,11 @@ Trigger immediate execution of a workflow.
 
 **Required permission:** `workflow:execute`, strong assurance with a presence tap for a human session. Saving a workflow (`POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, permission `workflow:write`) takes the same tap. Scoped API keys and triggers need no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
-A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the latest version of the holder the [name resolution](#workflow-engine) picks; an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
+A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the version the [name resolution](#workflow-engine) picks (a holder's latest version, or the version an ancestor shares); an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
 
-Each run is audited as `workflow.run` under the run tenant, naming the actor, the workflow, the version, the owner tenant when inherited, the execution ID and the result. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant.
+A version an ancestor [shares](#put-apiv1workflowsidshare) runs at the pinned version in the caller's (or target) tenant. Before it starts, its Publication is verified against the owner tenant every time, also when the workflow has no script step, and its content hash must be the one that was shared. When either check fails the run is refused with `409` `{"error":"...","code":"SHARED_VERSION_NOT_VERIFIED"}`, audited as a denied `workflow.run` with that reason, and nothing starts. The run record carries `"shared": true`.
+
+Each run is audited as `workflow.run` under the run tenant, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant.
 
 **Parameters:**
 
@@ -3011,6 +3062,7 @@ Each run is audited as `workflow.run` under the run tenant, naming the actor, th
 - `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run. `owner` is reserved for schedule and trigger runs.
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
+- `shared` — `true` when the version ran through its owner's share; absent otherwise.
 
 The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (triggers, the registration hook) omit the field.
 
