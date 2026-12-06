@@ -20,9 +20,8 @@
  * { data: ... } envelope), matching sendJSON usage in handlers_workflows.go.
  *
  * Polling: handleGetExecution is plain request/response (no SSE). The
- * useExecutionStatus hook uses a fixed EXEC_POLL_INTERVAL ticker (same
- * pattern as usePushStatus in useConfigs.ts) and stops when status reaches
- * a terminal value ("completed", "failed", "cancelled").
+ * useExecutionStatus hook uses a fixed EXEC_POLL_INTERVAL ticker and stops
+ * when status reaches a terminal value ("completed", "failed", "cancelled").
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'

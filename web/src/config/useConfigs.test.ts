@@ -13,6 +13,7 @@ import {
   useConfigList,
   useStewardConfig,
   usePushStatus,
+  PUSH_POLL_INTERVAL,
   useStewardHostnameMap,
   useConfigDeployments,
 } from './useConfigs.ts'
@@ -26,6 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 function makeEnvelope(data: unknown, status = 200) {
@@ -324,6 +326,170 @@ describe('usePushStatus', () => {
     const { result } = renderHook(() => usePushStatus('push-bad'))
     await waitFor(() => expect(result.current.loading).toBe(false))
     expect(result.current.error).toContain('404')
+  })
+
+  function makePushBody(pushId: string, status: string) {
+    return {
+      push_id: pushId,
+      config_id: 'sw-1',
+      tenant_id: 'root',
+      version: '1',
+      status,
+      initiated_by: '',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:01Z',
+    }
+  }
+
+  function heldResponse() {
+    let answer: (response: Response) => void = () => {}
+    const promise = new Promise<Response>((resolve) => {
+      answer = resolve
+    })
+    return { promise, answer: (response: Response) => answer(response) }
+  }
+
+  it('uses an answer that is slower than the poll interval', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'in_progress')))
+    const { result } = renderHook(() => usePushStatus('push-1'))
+    await waitFor(() => expect(result.current.status?.status).toBe('in_progress'))
+
+    const second = heldResponse()
+    fetchMock.mockReturnValueOnce(second.promise)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL * 2 + 500)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      second.answer(makeDirectResponse(makePushBody('push-1', 'completed')))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.status?.status).toBe('completed'))
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the last status while the next poll is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'in_progress')))
+    const { result } = renderHook(() => usePushStatus('push-1'))
+    await waitFor(() => expect(result.current.status?.status).toBe('in_progress'))
+
+    fetchMock.mockReturnValueOnce(heldResponse().promise)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(result.current.status?.status).toBe('in_progress')
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('keeps the last status and reports the error when a poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'in_progress')))
+    const { result } = renderHook(() => usePushStatus('push-1'))
+    await waitFor(() => expect(result.current.status?.status).toBe('in_progress'))
+
+    fetchMock.mockResolvedValueOnce(makeDirectResponse({}, 502))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    expect(result.current.status?.status).toBe('in_progress')
+
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'completed')))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.status?.status).toBe('completed'))
+    expect(result.current.error).toBeNull()
+  })
+
+  it('polls again after a failed first request', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse({}, 503))
+    const { result } = renderHook(() => usePushStatus('push-1'))
+    await waitFor(() => expect(result.current.error).toContain('503'))
+
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'completed')))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.status?.status).toBe('completed'))
+    expect(result.current.error).toBeNull()
+  })
+
+  it('stops polling when unmounted with a poll pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-1', 'in_progress')))
+    const { result, unmount } = renderHook(() => usePushStatus('push-1'))
+    await waitFor(() => expect(result.current.status?.status).toBe('in_progress'))
+    unmount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows nothing of the previous push after the push ID changes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-a', 'in_progress')))
+    const { result, rerender } = renderHook(({ id }) => usePushStatus(id), {
+      initialProps: { id: 'push-a' },
+    })
+    await waitFor(() => expect(result.current.status?.push_id).toBe('push-a'))
+
+    const lateForA = heldResponse()
+    fetchMock.mockReturnValueOnce(lateForA.promise)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PUSH_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    const forB = heldResponse()
+    fetchMock.mockReturnValueOnce(forB.promise)
+    rerender({ id: 'push-b' })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(result.current.status).toBeNull()
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      lateForA.answer(makeDirectResponse(makePushBody('push-a', 'completed')))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(result.current.status).toBeNull()
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      forB.answer(makeDirectResponse(makePushBody('push-b', 'completed')))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.status?.push_id).toBe('push-b'))
+    expect(fetchMock.mock.calls[2]![0]).toBe('/api/v1/config/push/push-b')
+  })
+
+  it('does not show the previous push when the first request of the next one fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeDirectResponse(makePushBody('push-a', 'in_progress')))
+    const { result, rerender } = renderHook(({ id }) => usePushStatus(id), {
+      initialProps: { id: 'push-a' },
+    })
+    await waitFor(() => expect(result.current.status?.push_id).toBe('push-a'))
+
+    fetchMock.mockResolvedValueOnce(makeDirectResponse({}, 503))
+    rerender({ id: 'push-b' })
+    await waitFor(() => expect(result.current.error).toContain('503'))
+    expect(result.current.status).toBeNull()
+    expect(result.current.loading).toBe(false)
   })
 })
 
