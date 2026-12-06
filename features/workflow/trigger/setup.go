@@ -56,6 +56,10 @@ const (
 type TriggerAuthority struct {
 	Kind    TriggerAuthorityKind `json:"kind" yaml:"kind"`
 	GrantID string               `json:"grant_id,omitempty" yaml:"grant_id,omitempty"`
+	// GrantTenant is the tenant the bound grant belongs to, found by the set-up check
+	// and stored so each fire reads the grant directly. Server-set: never taken from a
+	// request body.
+	GrantTenant string `json:"grant_tenant,omitempty" yaml:"grant_tenant,omitempty"`
 }
 
 // Attention markers computed on returned triggers (never stored).
@@ -83,6 +87,7 @@ var (
 	ErrSetupInvalid            = errors.New("trigger set-up is invalid")
 	ErrSetupForbidden          = errors.New("trigger set-up is not allowed")
 	ErrScopeTenantUnavailable  = errors.New("a scope tenant is not available")
+	ErrGrantUnavailable        = errors.New("the automation grant is not available")
 	ErrNotTriggerOwner         = errors.New("caller is not the trigger owner")
 	ErrSetupAuditUnavailable   = errors.New("trigger set-up could not be audited")
 	errSetupAuthorizerRequired = "this set-up requires a set-up authorizer"
@@ -470,6 +475,7 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next := *existing
 	next.Scope, next.Authority, next.WorkflowHash = nil, nil, ""
 	applyClaimRequest(&next, req)
+	clearServerSetAuthority(&next)
 	next.Owner = principal
 	next.AuthorizedBy = principal
 	next.AuthorizedAt = now
@@ -484,6 +490,16 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	}
 	next.Stopped = nil
 	return &next
+}
+
+// clearServerSetAuthority drops a grant tenant a request named: only the set-up
+// authorizer sets it. The authority is copied, never changed in place.
+func clearServerSetAuthority(t *Trigger) {
+	if t.Authority != nil && t.Authority.GrantTenant != "" {
+		a := *t.Authority
+		a.GrantTenant = ""
+		t.Authority = &a
+	}
 }
 
 // applyClaimRequest copies each set field of req over next.

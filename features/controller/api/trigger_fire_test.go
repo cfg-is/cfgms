@@ -51,6 +51,9 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)))
 	t.Cleanup(engine.Shutdown)
+	// One engine, as in the composition root: the trigger's default start and a grant
+	// run start through the handler's engine.
+	f.server.workflowHandler.engine = engine
 	firer := &trigger.Firer{Authorizer: f.server, Engine: engine, Auditor: f.server,
 		Fanouts: workflow.NewRunFanoutStore(f.server.workflowHandler.configStore, logger)}
 	f.mgr = f.newFiringManager(firer)

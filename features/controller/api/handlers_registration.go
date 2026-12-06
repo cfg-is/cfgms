@@ -860,7 +860,7 @@ func (s *Server) handleApproveAllRegistrations(w http.ResponseWriter, r *http.Re
 		map[string]interface{}{"approved_count": approved})
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(approveAllResponse{Approved: approved}); err != nil {
-		s.logger.Error("Failed to encode approve-all response", "error", err)
+		s.logger.Error("Failed to encode approve-all response", "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 

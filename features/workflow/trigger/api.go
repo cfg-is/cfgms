@@ -257,7 +257,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrSetupForbidden):
 		status = http.StatusForbidden
-	case errors.Is(err, ErrScopeTenantUnavailable):
+	case errors.Is(err, ErrScopeTenantUnavailable), errors.Is(err, ErrGrantUnavailable):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrNotTriggerOwner):
 		status = http.StatusConflict

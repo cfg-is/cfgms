@@ -341,36 +341,20 @@ func inputFieldNames(e *workflow.InputsError) string {
 // routes show it, and answers. The workflow handed to the engine is res.vw.Workflow, the
 // very object that was evaluated: there is no second load between the two.
 func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, res *workflowResolved, decision Decision, inputs map[string]interface{}, ev *workflowRunEvidence) {
-	if s.runExecutionQueue != nil {
-		s.registerAutomationQueueGuards()
-	}
-	// The engine is asynchronous and derives the execution's context from this one,
-	// and the server cancels the request context when the handler returns: the
-	// execution keeps the request's values but not its cancellation, and always runs
-	// under the run tenant (Issue #4658), never a tenant taken from the request.
-	execCtx := context.WithValue(context.WithoutCancel(r.Context()), ctxkeys.TenantID, run.TenantID)
 	// The run record names the grant, the pinned version and the owner tenant of an
 	// inherited version; the engine drops the owner when it is the run tenant.
-	execCtx = workflow.WithRunRecord(execCtx, workflow.RunRecord{
+	exec, err := s.startGrantRun(r.Context(), env.handler.engine, run, res.vw.Workflow, workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     res.vw.SemanticVersion.String(),
 		OwnerTenant: res.owner,
-	})
-	exec, err := env.handler.engine.ExecuteRestrictedWorkflowWithOptions(execCtx, res.vw.Workflow, inputs,
-		workflow.RestrictedRun{RunID: run.ID, GrantID: run.GrantID, Ceiling: run.GrantTenantID},
-		workflow.RestrictedOptions{RunGuard: s.workflowRunGuard(run)})
-	if err != nil {
-		s.refuseWorkflowStart(w, r, run, ev, err)
+	}, inputs)
+	if errors.Is(err, errGrantArtifactRecord) {
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusInternalServerError, "Failed to start workflow", "INTERNAL_ERROR", "artifact_record_failed")
 		return
 	}
-	if err := s.automationRunStore().RecordArtifact(r.Context(), run.ID, automationArtifactKindExecution, exec.ID); err != nil {
-		s.logger.Error("Automation workflow run: artifact record failed", "error", logging.SanitizeLogValue(err.Error()))
-		// An execution the grant cannot read back must not run: stop it.
-		if cerr := env.handler.engine.CancelExecution(exec.ID); cerr != nil {
-			s.logger.Error("Automation workflow run: cancel after artifact failure failed", "error", logging.SanitizeLogValue(cerr.Error()))
-		}
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusInternalServerError, "Failed to start workflow", "INTERNAL_ERROR", "artifact_record_failed")
+	if err != nil {
+		s.refuseWorkflowStart(w, r, run, ev, err)
 		return
 	}
 	s.auditWorkflowCall(r.Context(), run, business.AuditResultSuccess, ev,
@@ -380,6 +364,40 @@ func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run 
 		ExecutionID: exec.ID, TenantID: run.TenantID, OwnerTenant: res.owner, WorkflowName: ev.name,
 		Version: ev.version, ApprovalHash: decision.ApprovalHash, Status: string(exec.GetStatus()),
 	})
+}
+
+// errGrantArtifactRecord is a grant run whose execution could not be recorded on the
+// run binding; the execution was cancelled.
+var errGrantArtifactRecord = errors.New("grant run artifact record failed")
+
+// startGrantRun is the one start of a restricted workflow run under a grant run binding,
+// shared by the grant workflow route and a grant-bound trigger. The execution keeps
+// ctx's values but not its cancellation and always runs under the run binding's tenant
+// (Issue #4658), never a tenant taken from a request or payload. It runs restricted
+// (read plus pre-approved content, the grant tenant as ceiling) with the run guard, and
+// is recorded as an artifact of the binding; an execution that cannot be recorded is
+// cancelled (errGrantArtifactRecord).
+func (s *Server) startGrantRun(ctx context.Context, engine *workflow.Engine, run *RunBinding, wf workflow.Workflow, record workflow.RunRecord, inputs map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	if s.runExecutionQueue != nil {
+		s.registerAutomationQueueGuards()
+	}
+	execCtx := context.WithValue(context.WithoutCancel(ctx), ctxkeys.TenantID, run.TenantID)
+	execCtx = workflow.WithRunRecord(execCtx, record)
+	exec, err := engine.ExecuteRestrictedWorkflowWithOptions(execCtx, wf, inputs,
+		workflow.RestrictedRun{RunID: run.ID, GrantID: run.GrantID, Ceiling: run.GrantTenantID},
+		workflow.RestrictedOptions{RunGuard: s.workflowRunGuard(run)})
+	if err != nil {
+		return exec, err
+	}
+	if err := s.automationRunStore().RecordArtifact(ctx, run.ID, automationArtifactKindExecution, exec.ID); err != nil {
+		s.logger.Error("Automation workflow run: artifact record failed", "error", logging.SanitizeLogValue(err.Error()))
+		// An execution the grant cannot read back must not run: stop it.
+		if cerr := engine.CancelExecution(exec.ID); cerr != nil {
+			s.logger.Error("Automation workflow run: cancel after artifact failure failed", "error", logging.SanitizeLogValue(cerr.Error()))
+		}
+		return nil, errGrantArtifactRecord
+	}
+	return exec, nil
 }
 
 // refuseWorkflowStart answers a start the engine refused. A workflow that fails the

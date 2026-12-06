@@ -94,3 +94,31 @@ func TestFirerStartRun_TriggerVariablesAreCopiedPerRun(t *testing.T) {
 	a["k"] = "changed in one run's copy"
 	assert.Equal(t, "original", b["k"], "two runs never share a nested map")
 }
+
+// planOnlyAuthorizer allows every fire with a fixed plan: it builds a plan without a
+// starter, which a grant-authority trigger must never run with.
+type planOnlyAuthorizer struct{ plan *FirePlan }
+
+func (a planOnlyAuthorizer) AuthorizeTriggerFire(context.Context, *Trigger) (*FirePlan, *FireRefusal) {
+	return a.plan, nil
+}
+
+// TestFirer_GrantTriggerWithoutStarterIsRefused: a grant-authority trigger whose plan has
+// no starter is refused and nothing starts through the plain engine start.
+func TestFirer_GrantTriggerWithoutStarterIsRefused(t *testing.T) {
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
+	t.Cleanup(engine.Shutdown)
+	plan := &FirePlan{Version: delayVersion(t, "w", time.Millisecond), OwnerTenant: "msp-a", Targets: []string{"msp-a"}}
+	f := &Firer{Authorizer: planOnlyAuthorizer{plan: plan}, Engine: engine}
+	trig := &Trigger{ID: "g", TenantID: "msp-a", WorkflowName: "w",
+		Authority: &TriggerAuthority{Kind: AuthorityGrant, GrantID: "g1", GrantTenant: "msp-a"}}
+	_, err := f.Fire(context.Background(), trig, nil)
+	assert.Equal(t, FireReasonAuthorizationUnavailable, FireRefusalReason(err))
+	execs, lerr := engine.ListExecutions(context.Background(), "msp-a")
+	require.NoError(t, lerr)
+	assert.Empty(t, execs, "nothing started")
+
+	owner := &Trigger{ID: "o", TenantID: "msp-a", WorkflowName: "w"}
+	_, err = f.Fire(context.Background(), owner, nil)
+	require.NoError(t, err, "the same plan starts an owner-authority trigger")
+}

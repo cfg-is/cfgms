@@ -284,7 +284,19 @@ func (f *triggerSetupFixture) rootPublisher(t *testing.T) *rootPublishFixture {
 		priv: priv, credID: credID, store: workflow.NewWorkflowStore(f.server.workflowHandler.configStore, testRootTenantID)}}
 }
 
-type rootPublishFixture struct{ *publishFixture }
+// rootPublishFixture publishes versions of the fixture workflow into tenant (the root
+// tenant unless set).
+type rootPublishFixture struct {
+	*publishFixture
+	tenant string
+}
+
+func (p *rootPublishFixture) publishTenant() string {
+	if p.tenant == "" {
+		return testRootTenantID
+	}
+	return p.tenant
+}
 
 func (p *rootPublishFixture) publish(t *testing.T, vw *workflow.VersionedWorkflow) {
 	t.Helper()
@@ -292,14 +304,14 @@ func (p *rootPublishFixture) publish(t *testing.T, vw *workflow.VersionedWorkflo
 	require.NoError(t, p.store.StoreWorkflow(context.Background(), vw))
 	p.nextSess++
 	sess := fmt.Sprintf("ts-root-sess-%d", p.nextSess)
-	rec := p.call(t, "begin", version, sess, testRootTenantID, nil)
+	rec := p.call(t, "begin", version, sess, p.publishTenant(), nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var begun struct {
 		Data WorkflowPublishBeginResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &begun))
 	challenge := begun.Data.Assertion.Response.Challenge.String()
-	rec = p.call(t, "finish", version, sess, testRootTenantID, p.assertion(t, challenge, 0x05))
+	rec = p.call(t, "finish", version, sess, p.publishTenant(), p.assertion(t, challenge, 0x05))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
