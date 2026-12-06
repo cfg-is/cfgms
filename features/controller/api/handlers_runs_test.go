@@ -2336,6 +2336,44 @@ func TestPostRunScript_NoLibraryWired_ServiceUnavailable(t *testing.T) {
 	assertQueueEmpty(t, queue, "steward-pin")
 }
 
+// TestPostRunScript_LibraryReadFails_ServiceUnavailable: a store that cannot be read
+// is not a missing script. The route answers 503 without the store's error text and
+// creates nothing.
+func TestPostRunScript_LibraryReadFails_ServiceUnavailable(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	library, err := scriptmodule.NewTenantScriptRepository(namespaceFailStore{
+		ConfigStore: pkgtesting.SetupTestStorage(t).GetConfigStore(),
+		namespace:   "scripts",
+	})
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+
+	_, err = library.GetForTenant(pinTenant, "deploy", "")
+	require.ErrorContains(t, err, "backend unavailable")
+	assert.NotErrorIs(t, err, scriptmodule.ErrScriptNotFound)
+	assert.NotErrorIs(t, err, cfgconfig.ErrConfigNotFound)
+
+	for name, body := range map[string]map[string]interface{}{
+		"latest":        {"target": "id:steward-pin", "script_id": "deploy"},
+		"named version": {"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := postRunScript(t, server, pinCaller(), body)
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, "SERVICE_UNAVAILABLE", resp.Error.Code)
+			assert.Equal(t, "Script library not available", resp.Error.Message)
+			for _, leaked := range []string{"backend unavailable", "failed to read script", pinTenant} {
+				assert.NotContains(t, rec.Body.String(), leaked)
+			}
+			assertNoRunCreated(t, manager)
+			assertQueueEmpty(t, queue, "steward-pin")
+		})
+	}
+}
+
 func TestPostRunScript_ParametersResolveByPinnedVersionSchema(t *testing.T) {
 	server, _, queue := setupRunServer(t, pinStewards())
 	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n", scriptmodule.ScriptParameter{Name: "p", Type: "string", Default: "from-1.0.0"})

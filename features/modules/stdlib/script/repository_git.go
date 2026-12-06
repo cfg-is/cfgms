@@ -68,7 +68,9 @@ func (r *GitScriptRepository) Create(script *VersionedScript) error {
 	return r.storeScript(context.Background(), script)
 }
 
-// Get retrieves a script by ID and version (empty version = latest)
+// Get retrieves a script by ID and version (empty version = latest). An id or
+// version the library does not hold matches ErrScriptNotFound and keeps the store's
+// ErrConfigNotFound in the chain; any other failed read matches neither.
 func (r *GitScriptRepository) Get(id string, version string) (*VersionedScript, error) {
 	if version == "" {
 		version = "latest"
@@ -82,8 +84,11 @@ func (r *GitScriptRepository) Get(id string, version string) (*VersionedScript, 
 	}
 
 	entry, err := r.configStore.GetConfig(context.Background(), key)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, fmt.Errorf("%w: %s (version %s): %w", ErrScriptNotFound, id, version, err)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("script not found: %s (version %s): %w", id, version, err)
+		return nil, fmt.Errorf("failed to read script %s (version %s): %w", id, version, err)
 	}
 
 	// Parse script from YAML
