@@ -437,6 +437,49 @@ func TestRunRecord_VersionOwnerMustMatchRecordOwner(t *testing.T) {
 	}
 }
 
+// previousRunRecord is RunRecord as it was before Shared (N-1).
+type previousRunRecord struct {
+	StartedBy   RunInitiator `json:"started_by"`
+	Authority   RunAuthority `json:"authority"`
+	Version     string       `json:"version,omitempty"`
+	OwnerTenant string       `json:"owner_tenant,omitempty"`
+}
+
+// Schema evolution (N/N-1) of RunRecord.Shared, on every OSS execution store: a run of a
+// shared version persists the marker and reads it back on a new engine; a record written
+// without it reads as not shared; the record this code writes decodes in the previous
+// shape.
+func TestRunRecord_SharedMarkerSchemaEvolution(t *testing.T) {
+	shared := manualRunRecord
+	shared.Shared = true
+	for name, open := range executionStoreProviders() {
+		t.Run(name, func(t *testing.T) {
+			store := open(t)
+			exec := runToCompletion(t, newExecutionStoreEngine(t, store), runRecordCtx("client-1", shared), twoStepWorkflow("shared-wf"))
+			reread, err := newExecutionStoreEngine(t, store).GetExecution(context.Background(), "client-1", exec.ID)
+			require.NoError(t, err)
+			require.NotNil(t, reread.Record)
+			assert.Equal(t, shared, *reread.Record)
+		})
+	}
+
+	raw, err := json.Marshal(shared)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"shared":true`)
+	var previous previousRunRecord
+	require.NoError(t, json.Unmarshal(raw, &previous), "the previous reader decodes the new record")
+	assert.Equal(t, "msp-a", previous.OwnerTenant)
+
+	old, err := json.Marshal(previousRunRecord{StartedBy: manualRunRecord.StartedBy, Authority: manualRunRecord.Authority, Version: "1.2.0", OwnerTenant: "msp-a"})
+	require.NoError(t, err)
+	var current RunRecord
+	require.NoError(t, json.Unmarshal(old, &current))
+	assert.Equal(t, manualRunRecord, current, "a record written without the marker is not shared")
+	plain, err := json.Marshal(manualRunRecord)
+	require.NoError(t, err)
+	assert.NotContains(t, string(plain), "shared", "a run not started through a share writes no marker")
+}
+
 // fanOutCalling is a workflow whose fan-out worker template is step.
 func fanOutCalling(step Step) Workflow {
 	return Workflow{Name: "outer",

@@ -410,6 +410,7 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"trigger:manage":                      true, // Issue #6488: a trigger runs a workflow later, so enable and manual run take the tap; delete, disable and reads are exempt
 		"trigger:create":                      true, // ADR-036 Amendment 3: a tap to create a trigger
 		"trigger:update":                      true, // ADR-036 Amendment 3: a tap to change a trigger
+		"workflow:share":                      true, // Epic #6490: a tap to share a workflow with descendant tenants; unshare is exempt
 		// Issue #6408 (ADR-021 Amendment 13): credential creation, authenticator and
 		// certificate binding, permission widening, account changes and break-glass.
 		"account:create":              true,
@@ -505,6 +506,8 @@ func TestPermissionAssurance_WorkflowWriteExecute_FloorEnforced(t *testing.T) {
 		{http.MethodPut, "/api/v1/workflows/{id}", "/api/v1/workflows/wf-1", "workflow:write"},
 		{http.MethodDelete, "/api/v1/workflows/{id}", "/api/v1/workflows/wf-1", "workflow:write"},
 		{http.MethodPost, "/api/v1/workflows/{id}/execute", "/api/v1/workflows/wf-1/execute", "workflow:execute"},
+		// A fan-out (Epic #6490) starts runs exactly as execute does: the same gate.
+		{http.MethodPost, "/api/v1/workflows/{id}/fanout", "/api/v1/workflows/wf-1/fanout", "workflow:execute"},
 	}
 
 	for _, perm := range []string{"workflow:write", "workflow:execute"} {

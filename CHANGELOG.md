@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
+  (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
+  `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as
+  execute). The controller starts one run per tenant, each locked to its tenant with its own run
+  record (new `fanout_id` field), outcome and `workflow.run` audit event; one `workflow.fanout`
+  event under the caller's tenant lists every target and its outcome. Every target is checked first:
+  a tenant outside the caller's subtree or unknown refuses the whole request with the same `404`
+  `TENANT_NOT_FOUND` and nothing starts; root-scope and root-tenant callers get `409`
+  `FANOUT_UNAVAILABLE`. A durable fan-out record (`workflow-fanouts`) is written before the first
+  run and after each target; `GET /api/v1/workflows/fanouts` lists them and
+  `GET /api/v1/workflows/fanouts/{fanout_id}` shows each run's live status. Each target is decided
+  again before its start (`target_unavailable` otherwise). The runs start inside the request, which
+  is not idempotent; the body is capped at 256 KiB and one fan-out per tenant can be starting at a
+  time on a node (`409` `FANOUT_IN_PROGRESS`) (Issue #6490).
+- `workflow.run.finished` is audited under the run tenant when a run that carries a run record
+  (manual, fan-out or automation-grant run) reaches a terminal state: the final status, execution
+  ID, who started it and the fan-out ID when set (Issue #6490).
 - A tenant can register the notify channels it owns (`POST`, `GET` and `DELETE
   /api/v1/automation/notify-channels`; `cfg automation notify-channel add|list|remove`;
   permissions `notify-channel:create` with a presence tap, `notify-channel:delete` and
@@ -18,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   URL nor the hash; the workflow that names a channel holds the URL as written. A restricted
   run follows no redirect from a channel, and a failed notify delivery reports the scheme and
   host only (Issue #6490).
+- The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
+  navigation after Automation grants) to list, register and remove a tenant's notify channels. The
+  address is sent once and is not shown again (Issue #6490).
 
 ### Changed
 
@@ -28,6 +48,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permissions need a presence tap and API keys can no longer create or change triggers: an API key
   is refused with `403` on those two routes even when it holds the permission. Create and update
   still also need `workflow:execute` (Issue #6490).
+- `GET /api/v1/workflows/approvals` and `POST /api/v1/workflows/approvals/{approval_id}/decision`
+  take `?tenant=` for a tenant-scoped caller, decided as on the workflow read and run routes, so the
+  operator who started a run in a client tenant lists and decides its approval. Before, the
+  parameter was ignored for such a caller; a value outside its subtree now answers `404`
+  `TENANT_NOT_FOUND` (Issue #6490).
+- The path segment `fanouts` is reserved for reads: `GET /api/v1/workflows/fanouts` lists fan-outs and
+  `GET /api/v1/workflows/fanouts/{x}` reads a fan-out record, so a workflow named `fanouts` can no
+  longer be read or have its executions listed through them. Create, update, delete and execute of
+  such a workflow are unchanged (Issue #6490).
 
 ## [0.10.6] - Unreleased
 
@@ -50,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`user`, `api_key` or `automation_grant`, with the ID), the authority (`caller` or `grant`), the
   version that ran and the owner tenant when it differs from the run tenant. A manual run is audited
   as `workflow.run` (Issue #6490).
+- An MSP (any tenant below the root) can share one published version of a workflow it owns with all of its
+  descendant tenants: `PUT /api/v1/workflows/{id}/share` with `{"version":"<semver>"}` and
+  `DELETE /api/v1/workflows/{id}/share`, under the new permission `workflow:share` (Strong with a
+  presence tap to share, no tap to withdraw, never an API key). Only a version whose Publication
+  verifies in the owner tenant can be shared; sharing again moves the pin. The share record is
+  stored durably in the config store (`workflow-shares`). A descendant's user lists and reads the
+  pinned version (`origin_tenant`, `inherited`, `shared_version`, `read_only`) and, with
+  `workflow:execute`, runs it in their own tenant; the Publication is verified again in the owner
+  tenant before every run, and a version that no longer verifies is refused with `409`
+  `SHARED_VERSION_NOT_VERIFIED`. A descendant cannot edit the workflow or the share, a name it
+  holds itself and an ancestor shares, or two sharing ancestors, are `409`
+  `WORKFLOW_NAME_AMBIGUOUS` without `?origin=`, and an unshared workflow is indistinguishable from an unknown one.
+  The run record of such a run carries `shared: true`; `workflow.share` and `workflow.unshare` are
+  audited under the owner tenant. A version that calls other workflows cannot be shared or run
+  through a share (`409` `WORKFLOW_NOT_SHAREABLE`). The root tenant is not a sharing ancestor and
+  cannot share (`409` `WORKFLOW_SHARE_UNAVAILABLE`) (Issue #6490).
 
 ### Changed
 
@@ -60,6 +105,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   descendant), nested workflow references resolve in the owner tenant's store, and published script
   steps read, pin and dispatch their scripts from the owner tenant's library. Automation-grant runs
   are unaffected: restricted runs refuse nested workflow steps (Issue #6490).
+- A client's name-only request (no `?origin=`) answers `409` `WORKFLOW_NAME_AMBIGUOUS` from the
+  moment an ancestor shares a workflow with a name the client already uses; the client names which
+  one it means with `?origin=`, and its own list entry carries `origin_tenant` (Issue #6490).
+- Workflow execution reads show a run of a workflow a tenant reaches only through a share only
+  when the run was started through that share, and the workflow list's `last_execution` of an
+  entry counts only runs of that entry's definition, so a same-named workflow of another holder
+  no longer appears there (Issue #6490).
 
 ### Removed
 

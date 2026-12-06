@@ -60,6 +60,9 @@ var exemptCases = []exemptCase{
 	{http.MethodGet, "/api/v1/triggers/health", "/api/v1/triggers/health", "trigger:manage", "trigger", "manage", false},
 	{http.MethodGet, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:manage", "trigger", "manage", false},
 	{http.MethodGet, "/api/v1/triggers/{id}/executions", "/api/v1/triggers/t1/executions", "trigger:manage", "trigger", "manage", false},
+	// workflow:share (Epic #6490): sharing takes a tap; withdrawing a share does not.
+	{http.MethodPut, "/api/v1/workflows/{id}/share", "/api/v1/workflows/wf-1/share", "workflow:share", "workflow", "share", true},
+	{http.MethodDelete, "/api/v1/workflows/{id}/share", "/api/v1/workflows/wf-1/share", "workflow:share", "workflow", "share", false},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {

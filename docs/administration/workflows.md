@@ -311,6 +311,77 @@ For every verb that takes an id, a `404` from the controller ends with the error
 
 ---
 
+## Sharing a workflow with client tenants
+
+An MSP can make one published version of a workflow it owns available to all of its
+descendant tenants (its clients and their sites).
+
+**What the MSP does.** Store the workflow in the MSP tenant, publish the version
+(`cfg workflow publish`, above), then share that version with
+`PUT /api/v1/workflows/{id}/share` and the body `{"version":"1.2.0"}`. Sharing needs the
+`workflow:share` permission and a passkey tap; `workflow:write` alone is not enough, and
+an API key cannot share. Only a version whose publication still verifies can be shared,
+and a version that calls other workflows (a workflow, error_workflow or composite step,
+or a workflow-level error workflow) cannot be shared at all (`WORKFLOW_NOT_SHAREABLE`).
+Sharing again with another version moves the pin; storing or publishing a newer version
+does not. `DELETE /api/v1/workflows/{id}/share` withdraws the share (no tap). The MSP's
+own workflow list shows the share on its entry (`shared`: version, who shared it, when).
+The root tenant cannot share (`WORKFLOW_SHARE_UNAVAILABLE`); sharing starts at the MSP
+tenant.
+Both actions are audited under the MSP tenant (`workflow.share`, `workflow.unshare`). The
+web console and `cfg` do not offer these two routes yet; see the
+[REST API](../api/rest-api.md#put-apiv1workflowsidshare).
+
+**What a client user sees and can do.** A user in a client tenant who holds
+`workflow:read` sees the shared workflow in the workflow list, marked with the MSP as
+`origin_tenant`, `shared_version` and `read_only`, and can read the pinned version. With
+`workflow:execute` the user runs it in their own tenant, at the pinned version, against
+their own tenant's devices. Every run first checks that the version is still published
+by the MSP; when the publisher was disabled or lost `workflow:publish`, or the content
+changed, the run is refused (`SHARED_VERSION_NOT_VERIFIED`). The user sees and cancels
+the runs they started this way, not runs the MSP's operators started in the tenant.
+
+**What a client cannot do.** A client cannot edit the shared workflow, its versions or the
+share: every write and share route acts in the client's own tenant. A client that saves a
+workflow under the same name creates its own workflow; both then appear in its list, each
+naming its holder, and a request by name alone is refused as ambiguous
+(`WORKFLOW_NAME_AMBIGUOUS`): the client names which one it means with
+`?origin=<client tenant>` or `?origin=<MSP tenant>`. A
+client never sees a workflow the MSP has not shared, and one MSP's shares never reach
+another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
+runs already started finish and stay readable in the client's tenant.
+
+## Running a workflow across client tenants
+
+An MSP operator runs one of the MSP tenant's workflows in all or chosen client tenants at
+once with `POST /api/v1/workflows/{id}/fanout`: `{"all_clients": true}` for every active
+direct client of the MSP tenant (a suspended client gets no run), or `{"tenants": ["client-1", "client-2"]}` for chosen tenants of
+the MSP's subtree, plus optional `inputs` and `variables` as on a single run. It needs
+`workflow:execute` and the same passkey tap as a single run; a scoped API key needs no tap.
+The controller starts one run per client tenant. Each run acts only in its tenant, with the
+operator's permissions, and is recorded and audited there with its own outcome, so one
+failed client never hides the others. The latest version of the MSP's own workflow runs;
+a client's workflow or a workflow shared from above cannot be run this way.
+
+Every target is checked before anything starts. If any named tenant is outside the MSP's
+subtree, or does not exist, the whole request is refused with the same `TENANT_NOT_FOUND`
+answer a single run gets, and nothing runs anywhere. At most 200 tenants can be named. An
+operator or API key of the root tenant cannot fan out (`FANOUT_UNAVAILABLE`); it runs a
+workflow in one tenant at a time.
+
+The answer lists each client with `started` (and its execution ID) or `refused` (and a
+reason). `GET /api/v1/workflows/fanouts` lists the MSP tenant's fan-outs, and
+`GET /api/v1/workflows/fanouts/{fanout_id}` shows each client's run with its live status.
+Each run is read, cancelled and, when it stops at an approval step, approved or rejected
+with `?tenant=<client tenant>` on the execution and approval routes. If the controller
+stops while starting the runs, the fan-out record shows which clients were attempted; the
+rest stay `pending` and are not started later. The runs start while the request is
+answered, so a large fan-out takes a moment to answer. A fan-out is not repeated safely:
+if the answer is lost, check `GET /api/v1/workflows/fanouts` before sending it again, or
+every run starts a second time. One fan-out per MSP tenant can be starting at a time
+(`FANOUT_IN_PROGRESS` otherwise). The web console and `cfg` do not offer these
+routes yet; see the [REST API](../api/rest-api.md#post-apiv1workflowsidfanout).
+
 ## Workflow Triggers
 
 A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
@@ -352,3 +423,5 @@ cfg automation notify-channel remove <id>
 ```
 
 `--tenant` is optional; a root-scoped caller must name the tenant. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
+
+In the web console the same three actions are on the **Notify channels** screen (`/automation/notify-channels`, listed in the navigation after **Automation grants**). The table shows each channel's name, destination (scheme and host), tenant, creator and creation time, with a **Remove** action behind a confirmation; removing takes effect on the next run. The register form takes a name, an address and a tenant, and saving needs the same presence tap. The form checks the registration rules above before it sends anything (limits counted in bytes); when it refuses, nothing is sent and the address stays in the field so it can be corrected. Once the request is sent the field is cleared, whatever the outcome, and the address is never shown again; while the passkey prompt is open, the pending request is held by the shared step-up handler. The screen says that a grant-started run may notify only a channel registered for the run's own tenant, that a failed delivery reports only the host, and that removing a channel takes effect on the next run. A dismissed or refused passkey step reads "The passkey step was not completed. Nothing was saved." A success answer is treated as saved even when its body cannot be read.

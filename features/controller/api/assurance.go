@@ -444,6 +444,7 @@ func overrideAppliesTo(storedID, permissionID string) bool {
 // yet and a stale exemption is still caught.
 var latePresenceExemptPermissions = map[string]bool{
 	"trigger:manage": true, // routes registered by SetWorkflowHandler (Issue #6488)
+	"workflow:share": true, // routes registered by SetWorkflowHandler (Epic #6490)
 }
 
 // validatePresenceExemptRoutes walks the router and returns an error naming every
@@ -455,9 +456,10 @@ func (s *Server) validatePresenceExemptRoutes() error {
 	return s.validatePresenceExemptRoutesFor(func(perm string) bool { return !latePresenceExemptPermissions[perm] })
 }
 
-// validateLatePresenceExemptRoutes validates the exemptions of the permissions in
-// latePresenceExemptPermissions. SetWorkflowHandler calls it after
-// RegisterTriggerRoutes when the trigger routes were registered.
+// validateLatePresenceExemptRoutes validates the exemptions of every permission in
+// latePresenceExemptPermissions. SetWorkflowHandler validates the subset whose routes it
+// registered (the workflow share routes always, the trigger routes only with a trigger
+// manager) through validatePresenceExemptRoutesFor.
 func (s *Server) validateLatePresenceExemptRoutes() error {
 	return s.validatePresenceExemptRoutesFor(func(perm string) bool { return latePresenceExemptPermissions[perm] })
 }

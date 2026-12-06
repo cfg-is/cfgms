@@ -23,6 +23,7 @@ import (
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
@@ -56,6 +57,9 @@ type manualRunFixture struct {
 	engine    *workflow.Engine
 	execStore business.WorkflowExecutionStore
 	approvals business.ApprovalStore
+	// secrets is the engine's secret store; approval gates need one. Nil unless the
+	// fixture was built with newManualRunFixtureWithSecrets.
+	secrets secretsif.SecretStore
 }
 
 // newManualRunFixture builds a real server with a real tenant tree and audit manager, a
@@ -63,6 +67,13 @@ type manualRunFixture struct {
 // the workflow handler through SetWorkflowHandler as production does. Only the route
 // permission gate is replaced by an always-allow gate: these tests are about tenants.
 func newManualRunFixture(t *testing.T) *manualRunFixture {
+	t.Helper()
+	return newManualRunFixtureWithSecrets(t, nil)
+}
+
+// newManualRunFixtureWithSecrets is newManualRunFixture whose engine uses secrets, so
+// runs can stop at an approval gate.
+func newManualRunFixtureWithSecrets(t *testing.T, secrets secretsif.SecretStore) *manualRunFixture {
 	t.Helper()
 	srv := setupTestServer(t)
 	ctx := context.Background()
@@ -82,7 +93,7 @@ func newManualRunFixture(t *testing.T) *manualRunFixture {
 	wireCrossingStore(t, srv)
 
 	sm := pkgtesting.SetupTestStorage(t)
-	f := &manualRunFixture{srv: srv, cs: sm.GetConfigStore(), execStore: sm.GetWorkflowExecutionStore(), approvals: sm.GetApprovalStore()}
+	f := &manualRunFixture{srv: srv, cs: sm.GetConfigStore(), execStore: sm.GetWorkflowExecutionStore(), approvals: sm.GetApprovalStore(), secrets: secrets}
 	require.NotNil(t, f.execStore, "the test storage provides a durable execution store")
 	f.engine = f.newEngine(t)
 	f.handler = NewWorkflowHandler(f.engine, f.cs, nil, logging.NewNoopLogger())
@@ -96,8 +107,9 @@ func newManualRunFixture(t *testing.T) *manualRunFixture {
 // store, as the controller does: nested references resolve through the store.
 func (f *manualRunFixture) newEngine(t *testing.T) *workflow.Engine {
 	t.Helper()
-	e := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithExecutionStore(f.execStore), workflow.WithApprovalStore(f.approvals))
+	e := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), f.secrets, nil, nil, nil, nil,
+		workflow.WithExecutionStore(f.execStore), workflow.WithApprovalStore(f.approvals),
+		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.srv.auditManager, logging.NewNoopLogger())))
 	e.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(f.cs))
 	t.Cleanup(e.Shutdown)
 	return e
@@ -141,10 +153,12 @@ func (f *manualRunFixture) held(t *testing.T, tenantID, name string) bool {
 	return err == nil
 }
 
-// TestManualRun_WriteRoutesIgnoreTenantParameter pins the behaviour of the write routes
-// for a tenant-scoped caller: ?tenant= is ignored and they act in the caller's own
-// tenant, exactly as before tenant targeting existed for the read and run routes.
-func TestManualRun_WriteRoutesIgnoreTenantParameter(t *testing.T) {
+// TestManualRun_WriteRoutesIgnoreTenantParameterApprovalRoutesDecideIt pins the behaviour
+// of the write routes for a tenant-scoped caller: ?tenant= is ignored and they act in the
+// caller's own tenant, exactly as before tenant targeting existed for the read and run
+// routes. The approval routes are not write routes in this sense: they decide ?tenant=
+// like the read and run routes, so another MSP's tenant is refused.
+func TestManualRun_WriteRoutesIgnoreTenantParameterApprovalRoutesDecideIt(t *testing.T) {
 	f := newManualRunFixture(t)
 	op := mrOperator("msp-operator", mrMSP)
 
@@ -164,8 +178,10 @@ func TestManualRun_WriteRoutesIgnoreTenantParameter(t *testing.T) {
 
 	rec = f.do(t, http.MethodPost, "/workflows/validate?tenant=no-such-tenant", op, minimalWorkflowBody("v"))
 	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	// The approval routes take ?tenant= like the read and run routes (a run in a client
+	// tenant files its approval there): another MSP's tenant is refused.
 	rec = f.do(t, http.MethodGet, "/workflows/approvals?tenant="+mrOtherMSP, op, nil)
-	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 
 	f.store(t, mrClient1, "client-owned", "1.0.0")
 	rec = f.do(t, http.MethodDelete, "/workflows/client-owned?tenant="+mrClient1, op, nil)
@@ -548,7 +564,7 @@ func TestManualRun_DeprecatedOnlyHolderIsAHolder(t *testing.T) {
 	assert.Equal(t, "3.0.0", ex.Record.Version)
 }
 
-// A client-scoped caller never reaches a workflow of its parent in this slice.
+// A client-scoped caller never reaches a workflow its parent has not shared.
 func TestManualRun_ClientCallerNeverReachesParentWorkflow(t *testing.T) {
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "msp-only", "1.0.0")
@@ -849,6 +865,14 @@ type failingTenantStore struct {
 	tenant.Store
 	failList bool
 	failGet  string
+	failPath bool
+}
+
+func (s *failingTenantStore) GetTenantPath(ctx context.Context, tenantID string) ([]string, error) {
+	if s.failPath {
+		return nil, errors.New("tenant path unavailable")
+	}
+	return s.Store.GetTenantPath(ctx, tenantID)
 }
 
 func (s *failingTenantStore) ListTenants(ctx context.Context, filter *business.TenantFilter) ([]*business.TenantData, error) {

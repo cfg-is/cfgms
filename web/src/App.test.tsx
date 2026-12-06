@@ -161,6 +161,17 @@ describe('App', () => {
     expect(screen.getByRole('navigation')).toBeInTheDocument()
   })
 
+  it('the notify-channels route is reachable when signed in (Epic #6490)', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, { data: { channels: [], count: 0 } })))
+    render(
+      <MemoryRouter initialEntries={['/automation/notify-channels']}>
+        <App />
+      </MemoryRouter>,
+    )
+    expect(await screen.findByRole('heading', { name: 'Notify channels', level: 1 })).toBeInTheDocument()
+    expect(await screen.findByTestId('channels-empty')).toBeInTheDocument()
+  })
+
   it('the cluster route is reachable when signed in', async () => {
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, { nodes: [], count: 0 })))
     render(

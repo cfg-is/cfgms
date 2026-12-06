@@ -130,7 +130,10 @@ type Engine struct {
 
 	// Durable execution history (engine_execution_store.go). A nil store keeps
 	// executions node-local.
-	executionStore     business.WorkflowExecutionStore
+	executionStore business.WorkflowExecutionStore
+	// runFinished is called once per execution that carries a run record, after its
+	// terminal snapshot is stored (WithRunFinishedHook).
+	runFinished        func(FinishedRun)
 	executionRetention int
 
 	// Approval gate state (engine_approval.go). secrets holds encrypted

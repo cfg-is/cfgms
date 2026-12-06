@@ -43,6 +43,7 @@ package workflow
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -461,6 +462,10 @@ type WorkflowExecution struct {
 	// persistMu serializes snapshot-and-write to the durable execution store so an
 	// older snapshot cannot land after a newer one.
 	persistMu sync.Mutex `json:"-"`
+
+	// finishReported is set once the run-finished hook was called for this execution
+	// (reportRunFinished), so a terminal snapshot stored twice reports once.
+	finishReported atomic.Bool `json:"-"`
 
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
