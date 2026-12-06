@@ -190,6 +190,7 @@ type Server struct {
 	closeOnce                       sync.Once                                // idempotent Close
 	roleConfigStore                 cfgconfig.ConfigStore                    // Issue #2543: role-config storage under role-policies namespace
 	hypervProfileConfigStore        cfgconfig.ConfigStore                    // Issue #3785: hyperv profile storage under hyperv-profiles namespace
+	notifyChannelStore              *NotifyChannelStore                      // ADR-036 section 3: tenant notify channels for restricted workflow runs (nil: no channel is registered and every restricted notify step is refused)
 	automationGrantStore            *AutomationGrantStore                    // ADR-036 section 3: authenticates cfgag_ grant credentials (nil: every grant credential is refused)
 	contentApprovalStore            *ContentApprovalStore                    // Issue #5840: library approval modes (sole writer of the mode namespace)
 	unattendedRolloutStore          *UnattendedRolloutStore                  // Issue #6065: unattended rollout cell setting (sole writer of its namespace)
@@ -2032,6 +2033,22 @@ func (s *Server) SetAutomationGrantStore(st *AutomationGrantStore) {
 // wired.
 func (s *Server) AutomationGrantStore() *AutomationGrantStore {
 	return s.grantStoreOrNil()
+}
+
+// SetNotifyChannelStore wires the store that holds the tenants' notify channels.
+// Until it is set the notify channel routes answer 503 and no restricted workflow
+// run can deliver a notify step.
+func (s *Server) SetNotifyChannelStore(st *NotifyChannelStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifyChannelStore = st
+}
+
+// NotifyChannelStore returns the wired notify channel store, or nil when none is wired.
+func (s *Server) NotifyChannelStore() *NotifyChannelStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.notifyChannelStore
 }
 
 // SetRegistry wires the active-steward connection registry so that

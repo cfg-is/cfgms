@@ -2365,6 +2365,147 @@ paths:
         '503':
           description: Automation grants or the audit trail are not available
 
+  /automation/notify-channels:
+    post:
+      summary: Register a tenant notify channel
+      description: >-
+        Registers a destination the notify steps of the tenant's grant-started
+        workflow runs may reach. Requires notify-channel:create at strong
+        assurance with a presence tap; an API key is refused. The URL must be
+        https, name a host, carry no user information, contain no template and be
+        at most 2048 bytes. The name is required, at most 128 bytes and unique in
+        the tenant; a tenant holds at most 50 channels. The controller stores the
+        SHA-256 of the exact URL and its scheme and host. The registry does not store
+        the URL and no response returns it or the hash (the workflow that names
+        the channel holds the URL as written). The create event is audited before
+        the channel is written; if it cannot be recorded nothing is written and
+        503 AUDIT_UNAVAILABLE is returned. A tenant outside the caller's subtree is a
+        404 TENANT_NOT_FOUND. A root-scoped caller must supply tenant_id.
+      operationId: createNotifyChannel
+      tags:
+        - Automation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotifyChannelCreateRequest'
+      responses:
+        '201':
+          description: Channel registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/NotifyChannel'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The tenant already has a channel with this name or URL (NOTIFY_CHANNEL_EXISTS) or is at its limit of 50 (NOTIFY_CHANNEL_LIMIT)
+        '503':
+          description: Notify channels or the audit trail are not available (SERVICE_UNAVAILABLE, AUDIT_UNAVAILABLE)
+    get:
+      summary: List tenant notify channels
+      description: >-
+        Lists the channels inside the caller's tenant subtree. A channel record
+        never contains the URL. A root-scoped caller lists one tenant with the
+        tenant query parameter (default the root tenant). Requires
+        notify-channel:read.
+      operationId: listNotifyChannels
+      tags:
+        - Automation
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: Tenant to list, for root-scoped callers only
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Channels
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      channels:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/NotifyChannel'
+                      count:
+                        type: integer
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: Notify channels are not available
+
+  /automation/notify-channels/{id}:
+    delete:
+      summary: Remove a tenant notify channel
+      description: >-
+        Removes the channel; the next notify step that names it is refused.
+        Requires notify-channel:delete at strong assurance with no presence tap;
+        an API key is refused. The delete event is audited before it is applied;
+        if it cannot be recorded the channel is left unchanged (503
+        AUDIT_UNAVAILABLE). A channel outside the caller's subtree is a 404
+        NOTIFY_CHANNEL_NOT_FOUND, as is an id that is not 32 hexadecimal characters.
+        An unreadable registry record is removed the same way, by its storage key.
+      operationId: deleteNotifyChannel
+      tags:
+        - Automation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Channel removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          description: The channel could not be removed
+        '503':
+          description: Notify channels or the audit trail are not available
+
   /automation/runs:
     post:
       summary: Begin an automation run
@@ -3712,6 +3853,31 @@ components:
           description: End date of the grant; absent for a grant with no expiry
         revoked_at: {type: string, format: date-time}
         revoked_by: {type: string}
+    NotifyChannel:
+      type: object
+      properties:
+        id: {type: string}
+        tenant_id: {type: string}
+        name: {type: string}
+        display:
+          type: string
+          description: Scheme and host of the URL only
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+    NotifyChannelCreateRequest:
+      type: object
+      required: [name, url]
+      properties:
+        name:
+          type: string
+          maxLength: 128
+        url:
+          type: string
+          maxLength: 2048
+          description: https only, a host, no user information, no template
+        tenant_id:
+          type: string
+          description: Defaults to the caller's tenant; required for a root-scoped caller
     AutomationGrantCreateRequest:
       type: object
       required: [name]

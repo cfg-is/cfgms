@@ -4,7 +4,7 @@ This guide covers the security properties of automation grants and pre-approved 
 
 Every script runs as SYSTEM on the endpoint. The question this design answers is which approval a script or workflow needs before it runs with no human tap. A pre-approved version can be run by an automation grant. Nothing else is available to a grant: it reads, and it runs pre-approved content.
 
-**Wiring status.** The controller composition root installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver for restricted workflow runs, on every controller node. A grant-started run of a pinned, approved workflow queues a script step whose exact version is approved for the run tenant, and refuses one that is pending, changed or not approved; each refusal is recorded on the run with its reason. A missing approval store, script library or tenant manager makes the approver deny, so a script step fails closed. The tenant notify channel resolver is not installed: no tenant notify-channel registry exists yet, so a notify step of a grant-started workflow still refuses to run.
+**Wiring status.** The controller composition root installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver and the tenant notify channel resolver for restricted workflow runs, on every controller node. A grant-started run of a pinned, approved workflow queues a script step whose exact version is approved for the run tenant, and refuses one that is pending, changed or not approved; each refusal is recorded on the run with its reason. A missing approval store, script library or tenant manager makes the approver deny, so a script step fails closed. A notify step of a grant-started workflow is delivered only to a channel registered in the run tenant and is refused for every other destination; with no notify channel store wired, every notify step is refused.
 
 ## What a grant can and cannot do
 
@@ -17,6 +17,22 @@ Every script runs as SYSTEM on the endpoint. The question this design answers is
 | Tenant | Each run is locked to one tenant, which must be the grant tenant or a descendant. Devices must be in exactly the run tenant. |
 | Content | Only content that passes the evaluator for the exact version: the header declaration or `preapproved_for_automation` must be present in every mode, and the owner tenant's library mode decides the rest. Scripts that require API scopes are never run by a grant. |
 | Endpoint | The steward verifies the library script signature against its own trusted keys. |
+
+## Notify steps in restricted runs
+
+A notify step of a grant-started workflow can reach only a channel the run tenant registered. The checks are:
+
+| Property | Behavior |
+|---|---|
+| Registration | `notify-channel:create`: strong assurance and a presence tap, no API key, audited as `notify_channel.create`. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); it is at most 2048 bytes. A name is required, at most 128 bytes, free of control and Unicode formatting characters, and unique in the tenant. A tenant holds at most 50 channels, and the same URL twice in one tenant is refused with `409`. The audit event is recorded before the channel is written; if it cannot be recorded nothing is written. Name and URL uniqueness and the cap are checked under a lock inside one controller process; two controller nodes registering at the same moment can each pass the checks. |
+| Removal | `notify-channel:delete`: strong assurance, no tap, because removing a channel only removes power. It is audited as `notify_channel.delete`, recorded before the removal. The next notify step naming the channel is refused, because every check reads the registry. An unreadable registry record can be removed the same way, by its storage key. |
+| Storage | The channel registry does not store, log, audit or return the URL: webhook URLs often carry a token. The stored record holds the SHA-256 of the exact URL, the scheme and host for display, the name, the creator and the creation time. The API and `cfg` show everything but the hash, so a holder of `notify-channel:read` cannot test guesses of a URL against it. **The workflow definition that names the channel holds the URL exactly as written** (a templated destination is refused), so anyone who can read the workflow can read the URL, and a token in it is as readable as the workflow is. Keep a secret out of a notify URL where the workflow is widely readable. |
+| Match | The step's URL must equal the registered URL exactly, byte for byte; a different path, query, case or trailing slash is a different destination. A URL built from inputs or variables (it contains a template) is refused. |
+| Scope | A channel counts only for the tenant it is registered in, which is the run tenant. A channel of a parent, child or sibling tenant does not count. A registry read error refuses the step. The routes that manage channels hold a caller that is not root-scoped but belongs to the root tenant to the ADR-025 crossing rule for every other tenant. |
+| Delivery | The engine sends the notification through its HTTP client, which verifies the server certificate and refuses loopback, private, link-local and other non-public destinations. A restricted run follows no redirect: a channel is an exact URL, so a redirect answer fails the step and its target is never requested. A failed delivery reports the scheme and host and a short fixed reason (name resolution failed, connection refused, TLS verification failed, timed out, redirect not followed, protocol error), never the server's own text, in the step result, the execution error, the log and every read of the execution, including the one a grant can make. |
+| Reach | A grant credential cannot register, list or remove channels: these routes are not in the grant route table. |
+
+A registered channel receives the step's title, message, severity, the workflow name, the execution id and the step name. Registering a channel is therefore a decision about where run output may go, and it takes a tap for that reason. A workflow approved for automation names its channel by URL, so the approval hash covers the destination; changing the URL needs a new version and a new approval. The registry never returns the URL, but that approved workflow holds it.
 
 ## Script steps outside a grant
 
@@ -118,6 +134,7 @@ Records of automation calls are filed under the run tenant with the grant id, ru
 | Event | What to look for |
 |---|---|
 | `automation_grant.create`, `automation_grant.revoke` | A grant you did not expect, a grant with no end date where one was expected, a grant at a broad tenant. The `expires_at` detail is the end date or `none`. |
+| `notify_channel.create`, `notify_channel.delete` | A channel you did not expect, and its display host (scheme and host only; the audit event never carries the URL). Filed under the channel's tenant. |
 | `content_library.mode_change` | Any change to `comment` or `approve`, especially for a client tenant's library. |
 | `content_approval.approve`, `content_approval.revoke` | Approvals outside the normal change window, and the actor. |
 | `workflow.publish` | A publication of a workflow that opts in to automation. |

@@ -35,7 +35,9 @@ package workflow
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -46,6 +48,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"github.com/cfgis/cfgms/pkg/cert"
 )
 
 // HTTPClient provides HTTP request capabilities for workflow engine
@@ -84,6 +88,13 @@ type HTTPClientConfig struct {
 	// AllowPrivateNetworks disables SSRF network filtering. It is intended only
 	// for isolated tests; production workflow clients must leave it false.
 	AllowPrivateNetworks bool
+
+	// RootCAPEM replaces the system roots as the set of authorities a server
+	// certificate is verified against (PEM). Certificate verification stays on; nil
+	// keeps the system roots. A value that is not valid PEM makes every TLS
+	// connection fail. It exists so a test can trust the certificate of a local
+	// server it generated, and no production composition sets it.
+	RootCAPEM []byte
 }
 
 const defaultHTTPBodyLimit int64 = 10 << 20
@@ -101,6 +112,90 @@ type HTTPResponse struct {
 
 	// Duration is how long the request took
 	Duration time.Duration
+}
+
+// applyRootCAPEM gives the transport a TLS configuration built by pkg/cert that
+// trusts only caPEM. If the PEM cannot be loaded, every TLS dial fails: a bad trust
+// anchor never falls back to the system roots.
+func applyRootCAPEM(transport *http.Transport, caPEM []byte) {
+	tlsConfig, err := cert.CreateClientTLSConfig(nil, nil, caPEM, "", tls.VersionTLS12)
+	if err != nil {
+		transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, fmt.Errorf("workflow client root CA is not usable: %w", err)
+		}
+		return
+	}
+	transport.TLSClientConfig = tlsConfig
+}
+
+type noRedirectsKey struct{}
+
+// errRedirectNotFollowed is the error of a request that was answered with a redirect
+// while its context forbids redirects. It names no location.
+var errRedirectNotFollowed = errors.New("redirects are not followed")
+
+// withNoRedirects returns a context under which a request made through the client
+// follows no redirect: the destination is exactly the URL named, as for a notify
+// step of a restricted run. Requests under any other context keep redirectPolicy.
+func withNoRedirects(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRedirectsKey{}, true)
+}
+
+// redirectPolicy is the client's CheckRedirect: none at all under withNoRedirects,
+// otherwise at most 5, each to a permitted URL on the origin of the first request.
+func redirectPolicy(allowPrivate bool) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if forbidden, _ := req.Context().Value(noRedirectsKey{}).(bool); forbidden {
+			return errRedirectNotFollowed
+		}
+		if err := checkRedirect(req, via, allowPrivate); err != nil {
+			return &redirectRefusedError{err: err}
+		}
+		return nil
+	}
+}
+
+// redirectRefusedError marks a redirect the policy refused. Its text is the policy's
+// own, unchanged, so callers that print it see what they always saw; the type lets a
+// caller that must not print free text classify it.
+type redirectRefusedError struct{ err error }
+
+func (e *redirectRefusedError) Error() string { return e.err.Error() }
+func (e *redirectRefusedError) Unwrap() error { return e.err }
+
+func checkRedirect(req *http.Request, via []*http.Request, allowPrivate bool) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("stopped after 5 redirects")
+	}
+	if err := validateWorkflowURL(req.URL, allowPrivate); err != nil {
+		return err
+	}
+	if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+		return fmt.Errorf("cross-origin redirects are not permitted")
+	}
+	return nil
+}
+
+// newWorkflowTransport builds the transport of a workflow HTTP client: connections
+// are checked against the SSRF filter unless the config allows private networks, and
+// server certificates are verified against the system roots or config.RootCAPEM.
+func newWorkflowTransport(config HTTPClientConfig) *http.Transport {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		MaxIdleConns:        config.MaxIdleConns,
+		MaxIdleConnsPerHost: config.MaxIdleConnsPerHost,
+		IdleConnTimeout:     90 * time.Second,
+		Proxy:               nil,
+	}
+	if config.RootCAPEM != nil {
+		applyRootCAPEM(transport, config.RootCAPEM)
+	}
+	if config.AllowPrivateNetworks {
+		transport.DialContext = dialer.DialContext
+	} else {
+		transport.DialContext = secureDialContext(dialer)
+	}
+	return transport
 }
 
 // NewHTTPClient creates a new HTTP client with the specified configuration
@@ -125,35 +220,12 @@ func NewHTTPClient(config HTTPClientConfig) *HTTPClient {
 		config.MaxResponseBodyBytes = defaultHTTPBodyLimit
 	}
 
-	// Create HTTP client with custom transport
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		MaxIdleConns:        config.MaxIdleConns,
-		MaxIdleConnsPerHost: config.MaxIdleConnsPerHost,
-		IdleConnTimeout:     90 * time.Second,
-		Proxy:               nil,
-	}
-	if config.AllowPrivateNetworks {
-		transport.DialContext = dialer.DialContext
-	} else {
-		transport.DialContext = secureDialContext(dialer)
-	}
+	transport := newWorkflowTransport(config)
 
 	httpClient := &http.Client{
-		Timeout:   config.Timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("stopped after 5 redirects")
-			}
-			if err := validateWorkflowURL(req.URL, config.AllowPrivateNetworks); err != nil {
-				return err
-			}
-			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
-				return fmt.Errorf("cross-origin redirects are not permitted")
-			}
-			return nil
-		},
+		Timeout:       config.Timeout,
+		Transport:     transport,
+		CheckRedirect: redirectPolicy(config.AllowPrivateNetworks),
 	}
 
 	// Create rate limiter if configured

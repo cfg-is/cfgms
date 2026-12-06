@@ -334,3 +334,21 @@ A trigger is a persistent way to run a workflow, so the controller holds trigger
 - Triggers created before the owner was recorded have no `created_by`. They keep firing, and `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}` report them with `"ownerless": true`. The flag is computed on read and is not stored. Updating an ownerless trigger does not assign it an owner.
 
 A trigger fires the latest saved version of its workflow by name. Checking the owner's permission each time a trigger fires and pinning a trigger to a published version are not implemented.
+
+## Notify Channels for Automated Runs
+
+A notify step of a workflow started by an automation grant can send only to a channel registered in the run tenant. Any other destination, including a channel of a parent or sibling tenant, refuses the step. A step must name the registered URL exactly and must not build it from inputs or variables. The registry does not store or return the URL, but the workflow that names a channel holds it as written, so keep a secret out of the URL where the workflow is widely readable. A restricted run follows no redirect from a channel, and a failed delivery reports the scheme and host only. See [automation grants](../security/automation-grants.md#notify-steps-in-restricted-runs) for the security properties.
+
+```bash
+# Register a channel (needs a presence tap). The URL is read from a variable so it
+# stays out of shell history; cfg never prints it back.
+cfg automation notify-channel add --name ops-alerts --channel-url "$OPS_ALERTS_URL" [--tenant <id>]
+
+# List the channels of your tenant subtree (name and scheme + host; the registry returns neither the URL nor its hash)
+cfg automation notify-channel list [--tenant <id>]
+
+# Remove a channel (strong session, no tap); the next notify step naming it is refused
+cfg automation notify-channel remove <id>
+```
+
+`--tenant` is optional; a root-scoped caller must name the tenant. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
