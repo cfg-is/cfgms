@@ -158,10 +158,12 @@ func storeIssuedSession(rec *sessionRecord, key *deviceKey, offset time.Duration
 }
 
 // revokeAfterFailure revokes the session rec describes, best effort, after cause kept
-// the command from storing or using it, and returns cause, with the failed revoke added
-// when there was one.
+// the command from storing or using it, then releases key, which no stored item names,
+// and returns cause, with the failed revoke added when there was one.
 func revokeAfterFailure(rec *sessionRecord, key *deviceKey, tlsInsecure bool, serverName string, cause error) error {
-	if revokeErr := revokeIssuedSession(rec, key, tlsInsecure, serverName); revokeErr != nil {
+	revokeErr := revokeIssuedSession(rec, key, tlsInsecure, serverName)
+	releaseDeviceKey(key)
+	if revokeErr != nil {
 		return fmt.Errorf("%w (the session just issued could not be revoked and ends at its expiry: %s)",
 			cause, logging.SanitizeLogValue(revokeErr.Error()))
 	}
