@@ -27,8 +27,7 @@ const triggerSetupPermission = "workflow:execute"
 
 // errScopeUnavailable is the one answer for a scope tenant that is unknown, outside the
 // trigger's tenant or outside the caller's reach: it never says which.
-var errScopeUnavailable = trigger.NewSetupError(trigger.ErrScopeTenantUnavailable, "scope_tenant_unavailable",
-	"a tenant in the scope is not available")
+var errScopeUnavailable = trigger.ErrScopeUnavailable
 
 // triggerSetupAuthorizer implements trigger.SetupAuthorizer over the server's
 // accounts, tenant tree, automation grants and workflow store.
@@ -56,17 +55,9 @@ func (a *triggerSetupAuthorizer) AuthorizeTriggerSetup(ctx context.Context, acti
 	return a.authorizeSetup(ctx, action, proposed, stored)
 }
 
-// supportedSetup refuses what the fire path does not run yet: a scope other than the
-// trigger's own tenant, and a grant authority.
+// supportedSetup refuses what the fire path does not run yet: a grant authority.
 func supportedSetup(t *trigger.Trigger) error {
-	// The next slice of Epic #6490 lifts this guard together with the fire path: until
-	// the fire-time check targets more than the trigger's own tenant, no other scope
-	// may be set up.
-	if t.EffectiveScopeMode() != trigger.ScopeModeOwn {
-		return trigger.NewSetupError(trigger.ErrSetupInvalid, "scope_unsupported",
-			"only scope mode own is supported")
-	}
-	// The next slice of Epic #6490 lifts this guard together with the fire path: until
+	// A later slice of Epic #6490 lifts this guard together with the fire path: until
 	// the fire-time check runs under an automation grant, a trigger runs on its owner's
 	// authority only.
 	if t.EffectiveAuthorityKind() != trigger.AuthorityOwner {
@@ -136,9 +127,18 @@ func (a *triggerSetupAuthorizer) person(ctx context.Context) (*Principal, *accou
 	return p, acct, nil
 }
 
-// checkScope applies the scope rules: every named tenant is the trigger's tenant or a
-// descendant, exists, and is inside the caller's reach, and the caller holds
-// workflow:execute. A scope never spans MSPs.
+// errScopeRootUnsupported refuses a scope beyond the trigger's own tenant for a
+// root-scope owner, an owner whose account lives in the root tenant, or a trigger in the
+// root tenant: a run set never spans MSPs (as the manual fan-out's FANOUT_UNAVAILABLE).
+var errScopeRootUnsupported = trigger.NewSetupError(trigger.ErrSetupInvalid, "scope_root_unsupported",
+	"a trigger of the root tenant, or owned by a root account, runs in its own tenant only")
+
+// checkScope applies the scope rules. The caller holds workflow:execute; the trigger's
+// own tenant and every tenant the scope names (for clients: every current active direct
+// child of the trigger's tenant) exists, lies in the trigger tenant's subtree and passes
+// ownerMayRunIn for the caller's account. Any tenant that fails refuses the whole set-up
+// with the one errScopeUnavailable, which never says which tenant or why. A scope beyond
+// the own tenant is refused for root owners and root-tenant triggers.
 func (a *triggerSetupAuthorizer) checkScope(ctx context.Context, p *Principal, acct *account, t *trigger.Trigger) error {
 	if !a.s.hasPermission(p, triggerSetupPermission) {
 		return setupForbidden("permission_missing", "workflow:execute is required in every tenant a trigger names")
@@ -146,53 +146,48 @@ func (a *triggerSetupAuthorizer) checkScope(ctx context.Context, p *Principal, a
 	if a.s.tenantManager == nil {
 		return setupForbidden("tenants_unavailable", "tenant data is not available")
 	}
-	mode := t.EffectiveScopeMode()
-	if acct.RootScope && mode == trigger.ScopeModeDescendants {
-		return setupForbidden("scope_root_descendants", "a root-scope account cannot use scope mode descendants; a scope never spans MSPs")
-	}
-	root := a.s.rootTenantID(ctx)
-	// The trigger's own tenant must be inside the caller's reach too, whatever the
-	// scope names (its runs act there for own and descendants scopes).
-	if err := a.checkScopeTenant(ctx, p, acct, t.TenantID, t.TenantID, root); err != nil {
+	if err := a.checkTriggerTenantReach(ctx, acct, t.TenantID); err != nil {
 		return err
 	}
-	return a.checkScopeList(ctx, p, acct, t, root)
+	if t.EffectiveScopeMode() == trigger.ScopeModeOwn {
+		return nil
+	}
+	return a.checkWideScope(ctx, acct, t)
 }
 
-// checkScopeList checks every tenant the scope names and that together they sit under
-// at most one MSP; a root-scope account may not name an MSP tenant itself.
-func (a *triggerSetupAuthorizer) checkScopeList(ctx context.Context, p *Principal, acct *account, t *trigger.Trigger, root string) error {
-	explicit := t.EffectiveScopeMode() == trigger.ScopeModeTenants
-	msps := map[string]struct{}{}
-	for _, id := range t.ScopeTenants() {
-		if err := a.checkScopeTenant(ctx, p, acct, t.TenantID, id, root); err != nil {
+// checkWideScope checks a scope beyond the trigger's own tenant: not for root owners or a
+// root-tenant trigger, and every tenant it names passes checkScopeTenant.
+func (a *triggerSetupAuthorizer) checkWideScope(ctx context.Context, acct *account, t *trigger.Trigger) error {
+	root := a.s.rootTenantID(ctx)
+	if root == "" {
+		return setupForbidden("tenants_unavailable", "tenant data is not available")
+	}
+	if acct.RootScope || acct.TenantID == root || t.TenantID == root {
+		return errScopeRootUnsupported
+	}
+	candidates, _, err := a.s.scopeCandidates(ctx, t)
+	if err != nil {
+		return setupForbidden("tenants_unavailable", "tenant data is not available")
+	}
+	for _, id := range candidates {
+		if err := a.checkScopeTenant(ctx, acct, t.TenantID, id); err != nil {
 			return err
 		}
-		msp, isMSP := a.mspOf(ctx, root, id)
-		if acct.RootScope && isMSP && explicit {
-			return setupForbidden("scope_names_msp", "a scope cannot name an MSP tenant; a scope never spans MSPs")
-		}
-		if msp != "" {
-			msps[msp] = struct{}{}
-		}
-	}
-	if len(msps) > 1 {
-		return setupForbidden("scope_spans_msps", "a scope never spans MSPs")
 	}
 	return nil
 }
 
-// checkScopeTenant checks one scope tenant id against the trigger's tenant and the
-// caller's reach. Every failure is the same errScopeUnavailable.
-func (a *triggerSetupAuthorizer) checkScopeTenant(ctx context.Context, p *Principal, acct *account, triggerTenant, id, root string) error {
+// checkTriggerTenantReach checks that the trigger's own tenant exists and is inside the
+// caller's reach: its account tenant's subtree, or for a root-scope account or an account
+// of the root tenant, the root tenant itself or a tenant under an active ADR-025
+// crossing. The owner's permission there is checkOwner's (permission_missing).
+func (a *triggerSetupAuthorizer) checkTriggerTenantReach(ctx context.Context, acct *account, id string) error {
 	if _, err := a.s.tenantManager.GetTenant(ctx, id); err != nil {
 		return errScopeUnavailable
 	}
-	if !a.s.tenantSubtreeContains(ctx, triggerTenant, id) {
-		return errScopeUnavailable
-	}
-	if acct.RootScope {
-		if a.s.authorizeRootScopedTenantAccess(ctx, p.ID, id) != tenantAuthAllowed {
+	root := a.s.rootTenantID(ctx)
+	if acct.RootScope || (root != "" && acct.TenantID == root && id != root) {
+		if a.s.authorizeRootScopedTenantAccess(ctx, acct.ID, id) != tenantAuthAllowed {
 			return errScopeUnavailable
 		}
 		return nil
@@ -200,26 +195,24 @@ func (a *triggerSetupAuthorizer) checkScopeTenant(ctx context.Context, p *Princi
 	if !a.s.tenantSubtreeContains(ctx, acct.TenantID, id) {
 		return errScopeUnavailable
 	}
-	// An account of the root tenant that is not root-scope names a tenant other than
-	// the root tenant only through an active ADR-025 crossing.
-	if root != "" && acct.TenantID == root && id != root &&
-		a.s.authorizeRootScopedTenantAccess(ctx, p.ID, id) != tenantAuthAllowed {
-		return errScopeUnavailable
-	}
 	return nil
 }
 
-// mspOf returns the MSP tenant (a direct child of root) id lies under, and whether id
-// is itself that MSP tenant. It returns "" for the root tenant and outside a rooted tree.
-func (a *triggerSetupAuthorizer) mspOf(ctx context.Context, root, id string) (string, bool) {
-	if root == "" || id == root {
-		return "", false
+// checkScopeTenant checks one tenant a scope names against the trigger's tenant and the
+// caller's account. Every failure is the same errScopeUnavailable.
+func (a *triggerSetupAuthorizer) checkScopeTenant(ctx context.Context, acct *account, triggerTenant, id string) error {
+	// The stored tenant's id must equal the given string exactly: no case, space, path or
+	// realm variant of an id is accepted.
+	if data, err := a.s.tenantManager.GetTenant(ctx, id); err != nil || data == nil || data.ID != id {
+		return errScopeUnavailable
 	}
-	path, err := a.s.tenantManager.GetTenantPath(ctx, id)
-	if err != nil || len(path) < 2 || path[0] != root {
-		return "", false
+	if !a.s.tenantSubtreeContains(ctx, triggerTenant, id) {
+		return errScopeUnavailable
 	}
-	return path[1], path[1] == id
+	if ok, err := a.s.ownerMayRunIn(ctx, acct, id); err != nil || !ok {
+		return errScopeUnavailable
+	}
+	return nil
 }
 
 // checkAuthority applies the grant rules: the named grant exists in the trigger's
@@ -358,8 +351,18 @@ func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger
 	if ev.Result != trigger.SetupAuditSuccess {
 		result = business.AuditResultDenied
 	}
-	details := triggerAuditDetails(t, ev.Reason)
+	full := triggerAuditDetails(t, ev.Reason)
 	for _, tenantID := range tenants {
+		details := full
+		if tenantID != t.TenantID {
+			// The copy under a scope tenant says only that this tenant is in the scope of
+			// that trigger: never the other tenants of the scope.
+			details = map[string]interface{}{
+				"trigger_id": logging.SanitizeLogValue(t.ID),
+				"owner":      logging.SanitizeLogValue(t.Owner),
+				"in_scope":   true,
+			}
+		}
 		b := audit.NewEventBuilder().
 			Tenant(logging.SanitizeLogValue(tenantID)).
 			Type(business.AuditEventConfiguration).

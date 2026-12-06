@@ -5,12 +5,14 @@ package trigger
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -128,7 +130,7 @@ func TestClaim_InheritsNothingAndReactivatesOnlyAStop(t *testing.T) {
 	alice := contextWithTenantAndPrincipal("tenant-c", "alice")
 	bob := contextWithTenantAndPrincipal("tenant-c", "bob")
 	tr := scheduleTrigger("c-1")
-	tr.Scope = &TriggerScope{Mode: ScopeModeDescendants}
+	tr.Scope = &TriggerScope{Mode: ScopeModeClients}
 	require.NoError(t, mgr.CreateTrigger(alice, tr))
 
 	_, err := mgr.ClaimTrigger(bob, "c-1", nil)
@@ -206,4 +208,49 @@ func TestLoadTriggerForFire_ReturnsAPrivateCopy(t *testing.T) {
 	assert.Equal(t, TriggerStatusActive, got.Status)
 	_, err = mgr.LoadTriggerForFire(context.Background(), "no-such")
 	assert.True(t, errors.Is(err, ErrTriggerGone))
+}
+
+// TestScope_SurvivesReopenAndOldPayloadIsOwn: a stored scope comes back after the manager
+// and the store are re-opened over the same files, and a payload written before scopes
+// existed loads as own.
+func TestScope_SurvivesReopenAndOldPayloadIsOwn(t *testing.T) {
+	dir, db := t.TempDir(), filepath.Join(t.TempDir(), "triggers.db")
+	open := func() (business.TriggerStore, func()) {
+		sm, err := interfaces.CreateOSSStorageManager(dir, db)
+		require.NoError(t, err)
+		return sm.GetTriggerStore(), func() { _ = sm.Close() }
+	}
+	ts, closeStore := open()
+	mgr := restartedManager(t, ts)
+	mgr.SetSetupAuthorizer(allowAllAuthorizer{})
+	ctx := contextWithTenantAndPrincipal("tenant-z", "alice")
+	named := manualTrigger("z-1")
+	named.WorkflowVersion = "1.0.0"
+	named.Scope = &TriggerScope{Mode: ScopeModeTenants, Tenants: []string{"client-a", "client-b"}}
+	require.NoError(t, mgr.CreateTrigger(ctx, named))
+	clients := manualTrigger("z-2")
+	clients.WorkflowVersion = "1.0.0"
+	clients.Scope = &TriggerScope{Mode: ScopeModeClients}
+	require.NoError(t, mgr.CreateTrigger(ctx, clients))
+	now := time.Now().UTC()
+	require.NoError(t, ts.StoreTrigger(ctx, &business.TriggerRecord{ID: "z-old", TenantID: "tenant-z", Name: "z-old", Type: "manual",
+		Status: "active", WorkflowName: "wf", CreatedAt: now, UpdatedAt: now,
+		ConfigPayload: []byte(`{"v":2,"trigger":{"id":"z-old","name":"z-old","type":"manual","workflow_name":"wf","owner":"alice","workflow_version":"1.0.0"}}`)}))
+	require.NoError(t, mgr.Stop(context.Background()))
+	closeStore()
+
+	ts, closeStore = open()
+	t.Cleanup(closeStore)
+	re := restartedManager(t, ts)
+	got, err := re.GetTrigger(ctx, "z-1")
+	require.NoError(t, err)
+	assert.Equal(t, ScopeModeTenants, got.Scope.Mode)
+	assert.Equal(t, []string{"client-a", "client-b"}, got.Scope.Tenants)
+	got, err = re.GetTrigger(ctx, "z-2")
+	require.NoError(t, err)
+	assert.Equal(t, ScopeModeClients, got.Scope.Mode)
+	got, err = re.GetTrigger(ctx, "z-old")
+	require.NoError(t, err)
+	assert.Equal(t, ScopeModeOwn, got.Scope.Mode)
+	assert.Equal(t, []string{"tenant-z"}, got.ScopeTenants())
 }

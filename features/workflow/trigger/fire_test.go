@@ -216,3 +216,49 @@ func jsonBody(t *testing.T, v interface{}) *bytes.Reader {
 	require.NoError(t, err)
 	return bytes.NewReader(b)
 }
+
+// TestTriggerRoutes_UnknownAndForeignIDsAnswerTheSame: on every route that resolves a
+// trigger id, an id that does not exist and a trigger of another tenant get the same
+// status and body, and the body says nothing about the id.
+func TestTriggerRoutes_UnknownAndForeignIDsAnswerTheSame(t *testing.T) {
+	mgr, _ := sqliteSetupManager(t)
+	require.NoError(t, mgr.CreateTrigger(contextWithTenantAndPrincipal("tenant-owner", "alice"), scheduleTrigger("foreign-1")))
+	router := mux.NewRouter()
+	NewAPIHandler(mgr).RegisterGatedRoutes(router.PathPrefix("/triggers").Subrouter(), func(_ string, h http.Handler) http.Handler { return h })
+	caller := contextWithTenantAndPrincipal("tenant-other", "mallory")
+
+	serve := func(method, path string, body []byte) (int, string) {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body)).WithContext(caller)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var m map[string]interface{}
+		if json.Unmarshal(rec.Body.Bytes(), &m) == nil {
+			delete(m, "timestamp")
+			out, _ := json.Marshal(m)
+			return rec.Code, string(out)
+		}
+		return rec.Code, rec.Body.String()
+	}
+	update, _ := json.Marshal(scheduleTrigger("x"))
+	claim := []byte(`{"workflow_version":"1.0.0"}`)
+	for _, route := range []struct {
+		method, suffix string
+		body           []byte
+	}{
+		{http.MethodGet, "", nil}, {http.MethodGet, "/executions", nil}, {http.MethodPut, "", update},
+		{http.MethodDelete, "", nil}, {http.MethodPost, "/enable", nil}, {http.MethodPost, "/disable", nil},
+		{http.MethodPost, "/execute", nil}, {http.MethodPost, "/claim", claim},
+	} {
+		unknownCode, unknownBody := serve(route.method, "/triggers/no-such-trigger"+route.suffix, route.body)
+		foreignCode, foreignBody := serve(route.method, "/triggers/foreign-1"+route.suffix, route.body)
+		name := route.method + " " + route.suffix
+		assert.Equal(t, http.StatusNotFound, unknownCode, name)
+		assert.Equal(t, unknownCode, foreignCode, name)
+		assert.Equal(t, unknownBody, foreignBody, name)
+		assert.NotContains(t, foreignBody, "foreign-1", name)
+		assert.NotContains(t, foreignBody, "details", name)
+	}
+	got, err := mgr.GetTrigger(contextWithTenant("tenant-owner"), "foreign-1")
+	require.NoError(t, err, "the foreign trigger was not touched")
+	assert.Equal(t, TriggerStatusActive, got.Status)
+}

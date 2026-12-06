@@ -3075,7 +3075,7 @@ Each run is audited as `workflow.run` under the run tenant when it starts, namin
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
-- `fanout_id` — the [fan-out](#post-apiv1workflowsidfanout) that started the run, one of its runs per tenant; absent for any other start. A record written before the field existed reads without it, and a reader that predates it ignores it.
+- `fanout_id` — the [fan-out](#post-apiv1workflowsidfanout) that started the run, one of its runs per tenant (a person's fan-out, or a trigger fire across several tenants); absent for any other start. A record written before the field existed reads without it, and a reader that predates it ignores it.
 
 The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (the registration hook) omit the field.
 
@@ -3418,8 +3418,17 @@ first. Set-up refuses an owner the fire-time check would refuse at once (`403`
 - `workflow_version` — the pinned semantic version (required on create and on claim).
 - `workflow_hash` — the canonical content hash of the pinned version when it was pinned
   (the hash its publication covers).
-- `scope` — `{"mode": "own"}`: runs target the trigger's own tenant. Other modes are
-  refused at set-up (below).
+- `scope` — the tenants the trigger's runs target, set only at set-up (create, update,
+  claim) and never from workflow inputs, variables or an event payload:
+  - `{"mode": "own"}` (the default): the trigger's own tenant.
+  - `{"mode": "tenants", "tenants": ["client-1", "client-2"]}`: the named tenants, each
+    the trigger's tenant itself or inside its subtree, at most 200, no repeats. The
+    trigger's own tenant runs only when it is named.
+  - `{"mode": "clients"}`: the active direct child tenants of the trigger's tenant,
+    resolved at each fire (a client added later is included, a suspended one is not),
+    the same set as `"all_clients": true` of a fan-out. Never the trigger's own tenant.
+
+  Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
 - `authority` — `{"kind": "owner"}`. A grant authority is refused at set-up (below).
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
@@ -3430,8 +3439,10 @@ first. Set-up refuses an owner the fire-time check would refuse at once (`403`
   again, and a disable makes the admin's disable the reason it is inactive.
 - `last_fire` — the outcome of the last fire: `at`, `outcome` (`started`, `refused`, or
   `failed` when the check allowed the fire but the engine started no run), `reason`,
-  `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` and `since`
-  (when the current run of fires with this same outcome and reason began).
+  `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` (the runs
+  that started), `runs` (every target in order: `{"tenant", "execution_id", "error_reason"}`,
+  `error_reason` `start_failed` for a start that failed), `fanout_id` (for a fan-out) and
+  `since` (when the current run of fires with this same outcome and reason began).
 
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
 `attention`, `stopped` or `last_fire` is ignored for those fields.
@@ -3455,25 +3466,66 @@ refuses with the first reason that applies, in this order:
    store that cannot read a record may list it as missing for a moment, and a stop needs a
    person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the
    reason, and it does not fire again until it is enabled or claimed.
-5. `owner_lost_access` — the owner no longer holds `workflow:execute` in the trigger's
-   tenant. A root-scope owner, and an owner account that lives in the root tenant without
-   being root-scope, holds it only in the root tenant itself, or in another tenant while
-   it has an active tenant crossing there; when the root tenant cannot be resolved the
-   fire is refused with `authorization_unavailable`. The tenant is listed in
-   `last_fire.dropped`; the trigger is not stopped.
+5. The targets: the scope is resolved now (`own`: the trigger's tenant; `tenants`: the
+   stored list; `clients`: the active direct children read now, a suspended child is
+   dropped). A listing error, a stored scope mode this release does not know, or a scope
+   beyond the own tenant for a root owner or a root-tenant trigger refuses with
+   `authorization_unavailable`. Each candidate tenant is dropped, with the reason in
+   `last_fire.dropped`, when it no longer exists, is not active or is no longer inside the
+   trigger tenant's subtree (`tenant_unavailable`; a tenant-tree read error is not a
+   drop, it refuses the whole fire with `authorization_unavailable`), or when the owner no
+   longer holds
+   `workflow:execute` there (`owner_lost_access`); under `clients` the candidates after
+   the first 200 by tenant ID are dropped (`over_limit`). A root-scope owner, and an owner
+   account that lives in the root tenant without being root-scope, holds the permission
+   only in the root tenant itself, or in another tenant while it has an active tenant
+   crossing there; when the root tenant cannot be resolved the fire is refused with
+   `authorization_unavailable`. With no target left the fire is refused with
+   `owner_lost_access` when every drop had that reason, else `no_target`. A drop never
+   stops the trigger.
 6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
    has no publication, its publication no longer verifies (for example its publisher lost
    `workflow:publish` or was disabled), or its content is not the content pinned in
    `workflow_hash`. The trigger is not stopped.
 
-A stored trigger with a scope other than `own` or a grant authority is refused with
-`authorization_unavailable`. The run's tenant comes only from the trigger, never from
-the event payload, the request body of a run-now or the trigger's `variables`. Every
-fire is recorded in `last_fire` and audited as `trigger.fire` under the trigger's tenant:
-a started fire as a success naming `trigger_id`, `owner`, `authority`, `workflow_name`,
-`workflow_version`, `targets`, `dropped` and `execution_ids`; a refused one as denied with
-`reason`, and `stopped: true` when it stopped the trigger. Runs missed while a trigger
-did not fire are never replayed.
+A stored trigger with a grant authority is refused with `authorization_unavailable`. The
+run's tenants come only from the trigger, never from the event payload, the request body
+of a run-now or the trigger's `variables`.
+
+**One run per target:** an allowed fire starts the pinned version once in each target,
+each run locked to its tenant with its own run record (`started_by` the trigger,
+authority `owner`, the version, `owner_tenant` when the target is not the trigger's
+tenant). A start that fails in one target does not stop the others; the fire's outcome is
+`started` when at least one run started. A fire whose scope is not `own`, or that has more
+than one target, is a fan-out: every run record carries one `fanout_id`, and a fan-out
+record is stored under the trigger's tenant (written before the first start, after each
+target and when complete; `started_by` is the trigger, each target `started` with its
+execution or `refused` with `start_failed`), read through
+[`GET /api/v1/workflows/fanouts/{fanout_id}`](#get-apiv1workflowsfanoutsfanout_id) and
+the fan-out list. Dropped tenants are not targets of that record; they are in
+`last_fire.dropped`. A fan-out fire whose record cannot be created or first stored is
+refused with `record_unavailable` (not a stop) and starts nothing; later updates of the
+record are best effort. A start that fails or panics in one target is that target's
+`start_failed`; the other targets, the fan-out record, the fire record and the audit
+still complete. Each run gets its own deep copy of the trigger's variables and the event
+data.
+
+**Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
+trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `authority`,
+`workflow_name`, `workflow_version`, `targets`, `dropped`, `failed_targets`,
+`execution_ids` and `fanout_id`; a refused one as denied with `reason`, and
+`stopped: true` when it stopped the trigger. Each target tenant other than the trigger's
+gets its own `trigger.fire` naming only `trigger_id`, the trigger's tenant,
+`workflow_name`, `workflow_version`, `fanout_id`, that tenant's own `execution_id` and
+`outcome` (`failed` with `reason` for a failed start), and nothing about any other tenant.
+These copies also carry the trigger's name as their resource name and the owner as the
+acting user; the name is free text its owner writes, so do not put another client's name in
+the name of a trigger that runs across clients.
+The set-up copy under a tenant a `tenants` scope names says only that the tenant is in
+that trigger's scope (`trigger_id`, the trigger's tenant, the owner). Each dropped tenant also gets a
+denied `trigger.fire` under the trigger's tenant only, naming `tenant` and `reason`; nothing
+is filed under a tenant that was dropped. Runs missed while a trigger did not fire are
+never replayed.
 
 The fire record is a read-modify-write of the stored trigger: it re-reads the record and
 writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored
@@ -3494,10 +3546,19 @@ next reloads that trigger.
 `not_pinned` and `version_invalid` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
-`not_owner` (`409`) and `audit_failed` (`503`). Scope beyond the trigger's own tenant and
-grant-bound triggers are not built yet: a `scope.mode` other than `own` is refused with
-`400` `scope_unsupported`, and an `authority.kind` of `grant` with `400`
-`authority_unsupported`.
+`not_owner` (`409`) and `audit_failed` (`503`). A scope is checked at set-up: the caller
+must hold `workflow:execute` (`403` `permission_missing`) and, for every tenant the scope
+names (for `clients`: every current active direct child; none is allowed), the tenant must
+exist under exactly the given id (no case, space or path variant), lie inside the
+trigger tenant's subtree and be one the caller may run in. Any tenant that fails, and a
+malformed id, refuses the whole set-up with one identical answer, `404`
+`scope_tenant_unavailable`, that does not say which tenant or why, so it does not reveal
+whether a tenant exists. A list with more than 200 tenants is `400`
+`scope_tenants_too_many`, a repeated tenant `400` `scope_tenant_duplicate`, an unknown mode
+`400` `scope_mode_invalid`. A root-scope caller, a caller whose account lives in the root
+tenant, and a trigger of the root tenant can only use scope `own` (`400`
+`scope_root_unsupported`): a run set never spans MSPs. Grant-bound triggers are not built
+yet: an `authority.kind` of `grant` is refused with `400` `authority_unsupported`.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow

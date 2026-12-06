@@ -21,6 +21,10 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
+// ErrTriggerNotFound is the one answer for a trigger id that does not exist and for a
+// trigger of another tenant: the two are never told apart.
+var ErrTriggerNotFound = errors.New("trigger not found")
+
 // extractTenantFromContext reads the authenticated tenant from ctxkeys.TenantID,
 // the single canonical context key the authentication middleware sets (Issue
 // #4326). Every trigger authorization decision (CreateTrigger, ListTriggers,
@@ -394,7 +398,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// Check if trigger exists
 	existingTrigger, exists := tm.triggers[trigger.ID]
 	if !exists {
-		return fmt.Errorf("trigger %s not found", trigger.ID)
+		return ErrTriggerNotFound
 	}
 
 	// Ensure tenant ID matches (security check)
@@ -403,7 +407,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"existing_tenant", existingTrigger.TenantID,
 			"request_tenant", tenantID)
-		return fmt.Errorf("trigger not found")
+		return ErrTriggerNotFound
 	}
 
 	// Preserve creation timestamp and update modification timestamp
@@ -522,7 +526,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	// Check if trigger exists
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return fmt.Errorf("trigger %s not found", triggerID)
+		return ErrTriggerNotFound
 	}
 
 	// Ensure tenant ID matches (security check)
@@ -531,7 +535,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"trigger_tenant", trigger.TenantID,
 			"request_tenant", tenantID)
-		return fmt.Errorf("trigger not found")
+		return ErrTriggerNotFound
 	}
 
 	// Unregister from handler
@@ -571,12 +575,12 @@ func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) 
 
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return nil, fmt.Errorf("trigger %s not found", triggerID)
+		return nil, ErrTriggerNotFound
 	}
 
 	// Ensure tenant ID matches (security check)
 	if trigger.TenantID != tenantID {
-		return nil, fmt.Errorf("trigger not found")
+		return nil, ErrTriggerNotFound
 	}
 
 	// Return a copy to prevent external modification
@@ -658,7 +662,7 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	tm.mutex.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("trigger %s not found", triggerID)
+		return nil, ErrTriggerNotFound
 	}
 
 	tenantID := extractTenantFromContext(ctx)
@@ -667,7 +671,7 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 
 	// Ensure tenant ID matches (security check)
 	if trigger.TenantID != tenantID {
-		return nil, fmt.Errorf("trigger not found")
+		return nil, ErrTriggerNotFound
 	}
 
 	logger.InfoCtx(ctx, "Manually executing trigger",
@@ -759,11 +763,11 @@ func (tm *TriggerManagerImpl) GetTriggerExecutions(ctx context.Context, triggerI
 	// Check if trigger exists and tenant has access
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return nil, fmt.Errorf("trigger %s not found", triggerID)
+		return nil, ErrTriggerNotFound
 	}
 
 	if trigger.TenantID != tenantID {
-		return nil, fmt.Errorf("trigger not found")
+		return nil, ErrTriggerNotFound
 	}
 
 	var executions []*TriggerExecution
@@ -937,12 +941,12 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return fmt.Errorf("trigger %s not found", triggerID)
+		return ErrTriggerNotFound
 	}
 
 	// Ensure tenant ID matches (security check)
 	if trigger.TenantID != tenantID {
-		return fmt.Errorf("trigger not found")
+		return ErrTriggerNotFound
 	}
 
 	// Copy-on-write: scheduler, webhook and fire goroutines may hold the old object.

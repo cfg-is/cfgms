@@ -4,8 +4,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -148,15 +146,6 @@ func (h *WorkflowHandler) registerFanoutRoutes(router *mux.Router, wrap func(act
 // fanoutStore is the fan-out record store over the handler's config store.
 func (h *WorkflowHandler) fanoutStore() *workflow.RunFanoutStore {
 	return workflow.NewRunFanoutStore(h.configStore, h.logger)
-}
-
-// newFanoutID returns a random fan-out ID: "fo_" and 128 random bits in hex.
-func newFanoutID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return "fo_" + hex.EncodeToString(b[:]), nil
 }
 
 // handleFanoutWorkflow handles POST /api/v1/workflows/{id}/fanout.
@@ -331,7 +320,7 @@ func (h *WorkflowHandler) planFanout(w http.ResponseWriter, r *http.Request, pri
 		h.refuseManualRunStart(w, name, err)
 		return nil, false
 	}
-	id, err := newFanoutID()
+	id, err := workflow.NewRunFanoutID()
 	if err != nil {
 		h.logger.Error("Failed to generate a workflow fan-out id", "error", logging.SanitizeLogValue(err.Error()))
 		h.sendError(w, http.StatusInternalServerError, "failed to start workflow fan-out")
@@ -380,8 +369,8 @@ func (h *WorkflowHandler) runFanout(r *http.Request, plan *fanoutPlan, start fan
 				targeted: target.TenantID != plan.caller, caller: plan.caller},
 			vw: plan.vw, owner: plan.caller, fanoutID: plan.record.ID,
 		}
-		execution, err := start(ctx, plan.principal, run, deepCopyValues(plan.values))
-		recordFanoutOutcome(target, execution, err)
+		execution, err := start(ctx, plan.principal, run, workflow.DeepCopyValues(plan.values))
+		target.RecordStart(execution, err, fanoutReasonStartRefused)
 		if err != nil {
 			h.logger.Warn("Workflow fan-out target start refused",
 				"fanout_id", logging.RedactedID(plan.record.ID),
@@ -393,32 +382,6 @@ func (h *WorkflowHandler) runFanout(r *http.Request, plan *fanoutPlan, start fan
 	plan.record.State = workflow.RunFanoutComplete
 	h.storeFanoutProgress(ctx, store, plan.record)
 	h.auditFanout(ctx, plan)
-}
-
-// deepCopyValues copies values down to every nested object and array (the shapes a
-// decoded JSON body holds), so no run shares any map or slice with another run running
-// at the same time.
-func deepCopyValues(values map[string]interface{}) map[string]interface{} {
-	out := make(map[string]interface{}, len(values))
-	for k, v := range values {
-		out[k] = deepCopyValue(v)
-	}
-	return out
-}
-
-// deepCopyValue copies one decoded JSON value; scalars are returned as they are.
-func deepCopyValue(v interface{}) interface{} {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		return deepCopyValues(t)
-	case []interface{}:
-		out := make([]interface{}, len(t))
-		for i, e := range t {
-			out[i] = deepCopyValue(e)
-		}
-		return out
-	}
-	return v
 }
 
 // claimFanoutSlot lets one fan-out at a time be started per caller tenant in this
@@ -435,20 +398,6 @@ func (h *WorkflowHandler) claimFanoutSlot(w http.ResponseWriter, r *http.Request
 		return nil, false
 	}
 	return func() { h.fanoutsStarting.Delete(caller) }, true
-}
-
-// recordFanoutOutcome sets target's outcome from its start: started with the execution,
-// or refused with a reason code and the failed execution the engine recorded, if any.
-func recordFanoutOutcome(target *workflow.RunFanoutTarget, execution *workflow.WorkflowExecution, err error) {
-	if execution != nil {
-		target.ExecutionID = execution.ID
-	}
-	if err == nil {
-		target.Status = workflow.RunFanoutTargetStarted
-		return
-	}
-	target.Status = workflow.RunFanoutTargetRefused
-	target.Reason = fanoutReasonStartRefused
 }
 
 // storeFanoutProgress stores record, logging a failure.
@@ -681,23 +630,35 @@ func (s *Server) fanoutCandidates(ctx context.Context, own string, req fanoutTar
 	if !req.allClients {
 		return dedupe(req.tenants), nil
 	}
+	active, _, err := s.directChildren(ctx, own)
+	return active, err
+}
+
+// directChildren returns the direct child tenants of parent, each sorted by ID: the
+// active ones (the clients of an MSP tenant) and the others (suspended or otherwise not
+// active), which get no run. The manual fan-out's all_clients and a trigger's clients
+// scope both use it.
+func (s *Server) directChildren(ctx context.Context, parent string) (active, inactive []string, err error) {
 	if s.tenantManager == nil {
-		return nil, errors.New("tenant manager is not wired")
+		return nil, nil, errors.New("tenant manager is not wired")
 	}
-	children, err := s.tenantManager.ListTenants(ctx, &business.TenantFilter{ParentID: own})
+	children, err := s.tenantManager.ListTenants(ctx, &business.TenantFilter{ParentID: parent})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	ids := make([]string, 0, len(children))
+	active = make([]string, 0, len(children))
 	for _, child := range children {
-		// Only an active client is a target of all_clients: a suspended (or otherwise
-		// non-active) client gets no run and is not listed.
-		if child != nil && child.ID != "" && child.Status == business.TenantStatusActive {
-			ids = append(ids, child.ID)
+		switch {
+		case child == nil || child.ID == "":
+		case child.Status == business.TenantStatusActive:
+			active = append(active, child.ID)
+		default:
+			inactive = append(inactive, child.ID)
 		}
 	}
-	sort.Strings(ids)
-	return dedupe(ids), nil
+	sort.Strings(active)
+	sort.Strings(inactive)
+	return dedupe(active), dedupe(inactive), nil
 }
 
 // decideFanoutTargets decides every candidate for a caller scoped to own that does not

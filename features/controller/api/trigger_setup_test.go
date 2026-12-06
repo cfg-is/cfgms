@@ -183,9 +183,9 @@ func (f *triggerSetupFixture) parkedWith(a *triggerSetupAuthorizer, ctx context.
 	return a.authorizeSetup(ctx, trigger.SetupActionCreate, tr, nil)
 }
 
-// TestTriggerSetup_SliceGuard: until the fire path runs them, a scope other than own
-// and a grant authority are refused for create, update and claim with 400 and a code.
-func TestTriggerSetup_SliceGuard(t *testing.T) {
+// TestTriggerSetup_GrantAuthorityStillRefused: a grant authority is refused for create,
+// update and claim with 400 authority_unsupported until the fire path runs it.
+func TestTriggerSetup_GrantAuthorityStillRefused(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -196,77 +196,15 @@ func TestTriggerSetup_SliceGuard(t *testing.T) {
 		assert.ErrorIs(t, err, trigger.ErrSetupInvalid)
 		return se.Reason
 	}
-	for _, scope := range []*trigger.TriggerScope{tenantsScope(tsMSPA), tenantsScope(tsClient1), {Mode: trigger.ScopeModeDescendants}} {
-		assert.Equal(t, "scope_unsupported", reason(f.mgr.CreateTrigger(ctx, setupTrigger("g", "1.0.0", scope))))
-	}
 	grant := setupTrigger("g", "1.0.0", nil)
 	grant.Authority = &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: "some-grant"}
 	assert.Equal(t, "authority_unsupported", reason(f.mgr.CreateTrigger(ctx, grant)))
-
-	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("own", "1.0.0", &trigger.TriggerScope{Mode: trigger.ScopeModeOwn})))
-	assert.Equal(t, "scope_unsupported", reason(f.mgr.UpdateTrigger(ctx, setupTrigger("own", "1.0.0", tenantsScope(tsClient1)))))
-	_, err := f.mgr.ClaimTrigger(ctx, "own", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Scope: &trigger.TriggerScope{Mode: trigger.ScopeModeDescendants}})
-	assert.Equal(t, "scope_unsupported", reason(err))
-	_, err = f.mgr.ClaimTrigger(ctx, "own", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Authority: &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: "g"}})
+	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("own", "1.0.0", nil)))
+	_, err := f.mgr.ClaimTrigger(ctx, "own", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Authority: &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: "g"}})
 	assert.Equal(t, "authority_unsupported", reason(err))
-
-	rec := f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("h", "1.0.0", tenantsScope(tsClient1)))
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	var body map[string]interface{}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	assert.Equal(t, "scope_unsupported", body["code"])
-}
-
-func TestTriggerSetup_ScopeMatrix(t *testing.T) {
-	f := newTriggerSetupFixture(t)
-	f.publish(t, "1.0.0", false)
-	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
-	ctx := ctxFor(alice, tsMSPA)
-
-	allowed := map[string]*trigger.TriggerScope{
-		"own default":    nil,
-		"own explicit":   {Mode: trigger.ScopeModeOwn},
-		"self listed":    tenantsScope(tsMSPA),
-		"child":          tenantsScope(tsClient1),
-		"grandchild":     tenantsScope(tsSite1),
-		"child and more": tenantsScope(tsClient1, "ts-client-1b", tsSite1),
-		"descendants":    {Mode: trigger.ScopeModeDescendants},
-	}
-	i := 0
-	for name, scope := range allowed {
-		i++
-		err := f.parked(ctx, setupTrigger(fmt.Sprintf("ok-%d", i), "1.0.0", scope))
-		assert.NoError(t, err, name)
-	}
-
-	var unavailable []string
-	for name, scope := range map[string]*trigger.TriggerScope{
-		"sibling MSP's client": tenantsScope(tsClient2),
-		"sibling MSP":          tenantsScope(tsMSPB),
-		"parent":               tenantsScope(testRootTenantID),
-		"unknown":              tenantsScope("ts-no-such-tenant"),
-		"mixed known/unknown":  tenantsScope(tsClient1, "ts-no-such-tenant"),
-	} {
-		err := f.parked(ctx, setupTrigger("refused", "1.0.0", scope))
-		require.Error(t, err, name)
-		assert.ErrorIs(t, err, trigger.ErrScopeTenantUnavailable, name)
-		unavailable = append(unavailable, err.Error())
-	}
-	for _, msg := range unavailable {
-		assert.Equal(t, unavailable[0], msg, "unknown and outside tenants get the identical answer")
-	}
-
-	many := make([]string, trigger.MaxScopeTenants+1)
-	for j := range many {
-		many[j] = fmt.Sprintf("ts-x-%d", j)
-	}
-	for name, scope := range map[string]*trigger.TriggerScope{
-		"duplicate": tenantsScope(tsClient1, tsClient1),
-		"empty":     {Mode: trigger.ScopeModeTenants},
-		"501 ids":   tenantsScope(many...),
-	} {
-		assert.ErrorIs(t, f.mgr.CreateTrigger(ctx, setupTrigger("refused", "1.0.0", scope)), trigger.ErrSetupInvalid, name)
-	}
+	upd := setupTrigger("own", "1.0.0", nil)
+	upd.Authority = grant.Authority
+	assert.Equal(t, "authority_unsupported", reason(f.mgr.UpdateTrigger(ctx, upd)))
 }
 
 func TestTriggerSetup_CallerRules(t *testing.T) {
@@ -292,18 +230,17 @@ func TestTriggerSetup_CallerRules(t *testing.T) {
 	assert.ErrorIs(t, f.mgr.CreateTrigger(ctxFor(&unbound, tsMSPA), setupTrigger("t", "1.0.0", nil)), trigger.ErrSetupForbidden,
 		"a certificate without an account is refused")
 
-	// An account of the root tenant that is not root-scope names only the root tenant
-	// without an ADR-025 crossing.
+	// A root-tenant account and a root-scope account set up only scope own: a run set
+	// never spans MSPs.
 	rooted := f.person(t, "ts-rooted", testRootTenantID, false, setupPerms...)
-	err := f.parked(ctxFor(rooted, testRootTenantID), setupTrigger("r1", "1.0.0", tenantsScope(tsMSPA)))
-	assert.ErrorIs(t, err, trigger.ErrScopeTenantUnavailable)
-
-	// A root-scope account may not use descendants or name an MSP tenant.
 	operator := f.person(t, "ts-operator", "", true, setupPerms...)
-	err = f.parked(ctxFor(operator, testRootTenantID), setupTrigger("r2", "1.0.0", &trigger.TriggerScope{Mode: trigger.ScopeModeDescendants}))
-	assert.ErrorIs(t, err, trigger.ErrSetupForbidden)
-	err = f.parked(ctxFor(operator, testRootTenantID), setupTrigger("r3", "1.0.0", tenantsScope(tsMSPA)))
-	assert.Error(t, err, "a root-scope account cannot name an MSP tenant")
+	for _, p := range []*Principal{rooted, operator} {
+		for _, scope := range []*trigger.TriggerScope{tenantsScope(tsMSPA), {Mode: trigger.ScopeModeClients}} {
+			var se *trigger.SetupError
+			require.ErrorAs(t, f.parked(ctxFor(p, testRootTenantID), setupTrigger("r", "1.0.0", scope)), &se)
+			assert.Equal(t, "scope_root_unsupported", se.Reason)
+		}
+	}
 }
 
 func TestTriggerSetup_VersionRules(t *testing.T) {
@@ -441,8 +378,8 @@ func TestTriggerSetup_ClaimOwnerlessResetsStoredScope(t *testing.T) {
 	require.Len(t, listed, 1)
 	assert.Equal(t, []string{trigger.AttentionOwnerUnknown, trigger.AttentionNotPinned}, listed[0].Attention)
 
-	_, err = f.mgr.ClaimTrigger(ctx, "legacy", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Scope: tenantsScope(tsClient1)})
-	assert.ErrorIs(t, err, trigger.ErrSetupInvalid, "a claim naming another scope is checked like a create")
+	_, err = f.mgr.ClaimTrigger(ctx, "legacy", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Scope: tenantsScope(tsClient2)})
+	assert.ErrorIs(t, err, trigger.ErrScopeTenantUnavailable, "a claim naming a scope is checked like a create")
 	got, err := f.mgr.ClaimTrigger(ctx, "legacy", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
 	require.NoError(t, err)
 	assert.Equal(t, alice.ID, got.Owner)
@@ -476,10 +413,10 @@ func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "pinned")
 	assert.Contains(t, rec.Body.String(), `"code":"not_pinned"`)
 	rec = f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("h1", "1.0.0", tenantsScope(tsClient2)))
-	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	outside := rec.Body.String()
 	rec = f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("h1", "1.0.0", tenantsScope("ts-nope")))
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 	assert.JSONEq(t, withoutTimestamp(t, outside), withoutTimestamp(t, rec.Body.String()), "unknown and outside answer the same")
 
 	rec = f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("h1", "1.0.0", nil))
@@ -577,7 +514,7 @@ func TestTriggerSetup_AuditEvents(t *testing.T) {
 		}
 	}
 	require.NotNil(t, denied, "the refused create is recorded")
-	assert.Equal(t, "scope_unsupported", denied.Details["reason"])
+	assert.Equal(t, "scope_tenant_unavailable", denied.Details["reason"])
 	ok := create[0]
 	if ok.Result != business.AuditResultSuccess {
 		ok = create[1]

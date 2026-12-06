@@ -34,6 +34,17 @@ const (
 	FireReasonVersionNotFound          = "version_not_found"
 	FireReasonVersionNotVerified       = "version_not_verified"
 	FireReasonAuthorizationUnavailable = "authorization_unavailable"
+	// FireReasonTenantUnavailable drops a tenant that no longer exists, is not active
+	// or is no longer in the trigger tenant's subtree.
+	FireReasonTenantUnavailable = "tenant_unavailable"
+	// FireReasonOverLimit drops a clients candidate past workflow.MaxRunFanoutTargets.
+	FireReasonOverLimit = "over_limit"
+	// FireReasonNoTarget refuses a fire whose every tenant was dropped, not all of them
+	// for owner_lost_access.
+	FireReasonNoTarget = "no_target"
+	// FireReasonRecordUnavailable refuses a fan-out fire whose fan-out record could not
+	// be created or first stored: nothing starts without it.
+	FireReasonRecordUnavailable = "record_unavailable"
 )
 
 // Outcomes of a FireRecord.
@@ -84,10 +95,27 @@ type FireRecord struct {
 	Targets      []string            `json:"targets,omitempty"`
 	Dropped      []FireDroppedTenant `json:"dropped,omitempty"`
 	ExecutionIDs []string            `json:"execution_ids,omitempty"`
+	// Runs lists every target of a started fire with its execution ID or, for a start
+	// that failed, error_reason; Targets and ExecutionIDs keep the simple lists.
+	Runs []FireRun `json:"runs,omitempty"`
+	// FanoutID names the fan-out record (workflow.RunFanout) of a fan-out fire.
+	FanoutID string `json:"fanout_id,omitempty"`
 	// Since is when the current run of fires with this same outcome and reason began:
 	// the stored since when the previous record had the same outcome and reason, else
 	// At. RecordTriggerFire computes it from the record it re-reads.
 	Since time.Time `json:"since,omitempty"`
+}
+
+// FireRun is one target of a fire and the run started there.
+type FireRun struct {
+	Tenant      string `json:"tenant"`
+	ExecutionID string `json:"execution_id,omitempty"`
+	ErrorReason string `json:"error_reason,omitempty"`
+}
+
+// FanoutRecorder stores the fan-out record of a trigger fan-out (workflow.RunFanoutStore).
+type FanoutRecorder interface {
+	Put(ctx context.Context, fanout *workflow.RunFanout) error
 }
 
 // StopRecord says why and when a fire stopped the trigger.
@@ -151,6 +179,8 @@ type Firer struct {
 	Engine     RunEngine
 	Recorder   FireRecorder
 	Auditor    FireAuditor
+	// Fanouts stores the fan-out record of a fan-out fire; nil stores none.
+	Fanouts FanoutRecorder
 }
 
 var firerLogger = logging.ForModule("workflow.trigger.fire").WithField("component", "fire")
@@ -177,11 +207,17 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
 	}
 	plan, refusal := f.authorize(ctx, cur)
-	if refusal != nil {
-		f.recordRefusal(ctx, cur, plan, refusal)
-		return nil, &FireRefusedError{Reason: refusal.Reason}
+	if refusal == nil {
+		fan, err := f.beginFanout(ctx, cur, plan)
+		if err == nil {
+			return f.startPlan(ctx, cur, plan, fan, data)
+		}
+		firerLogger.Warn("Trigger fan-out record unavailable; nothing started",
+			"trigger_id", logging.RedactedID(cur.ID), "error", logging.SanitizeLogValue(err.Error()))
+		refusal = &FireRefusal{Reason: FireReasonRecordUnavailable}
 	}
-	return f.startPlan(ctx, cur, plan, data)
+	f.recordRefusal(ctx, cur, plan, refusal)
+	return nil, &FireRefusedError{Reason: refusal.Reason}
 }
 
 // load returns a private copy of the trigger as stored now.
@@ -193,13 +229,21 @@ func (f *Firer) load(ctx context.Context, trig *Trigger) (*Trigger, error) {
 	return &c, nil
 }
 
-// startPlan starts plan's version in every target and records the outcome.
-func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
+// startPlan starts plan's version in every target, one run per target; a failed start
+// never stops the others. A fan-out fire (fanoutNeeded) gets a fan-out ID on every run
+// and a durable fan-out record (FanoutRecorder), written before the first start, after
+// each target and when complete. The fire record lists every target's run.
+func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, fan *workflow.RunFanout, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	rec := FireRecord{At: time.Now().UTC(), Targets: append([]string(nil), plan.Targets...), Dropped: plan.Dropped}
+	if fan != nil {
+		rec.FanoutID = fan.ID
+	}
 	var first *workflow.WorkflowExecution
 	var startErr error
-	for _, target := range plan.Targets {
-		exec, err := f.startRun(trig, plan, target, data)
+	for i, target := range plan.Targets {
+		exec, err := f.startRunRecovered(trig, plan, target, workflow.DeepCopyValues(data), rec.FanoutID)
+		rec.Runs = append(rec.Runs, fireRunOf(target, exec, err))
+		f.recordFanoutTarget(ctx, fan, i, exec, err)
 		if err != nil {
 			startErr = err
 			continue
@@ -209,6 +253,7 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, da
 		}
 		rec.ExecutionIDs = append(rec.ExecutionIDs, exec.ID)
 	}
+	f.completeFanout(ctx, fan)
 	rec.Outcome = FireOutcomeStarted
 	if first == nil {
 		rec.Outcome, rec.Reason = FireOutcomeFailed, FireReasonStartFailed
@@ -218,6 +263,99 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, da
 		return nil, startErr
 	}
 	return first, nil
+}
+
+// errStartPanicked is the start error of a target whose start panicked.
+var errStartPanicked = errors.New("workflow start panicked")
+
+// startRunRecovered is startRun with a panic in the start turned into a failed start of
+// that target, so the other targets, the fan-out record, the fire record and the audit
+// still complete.
+func (f *Firer) startRunRecovered(trig *Trigger, plan *FirePlan, target string, data map[string]interface{}, fanoutID string) (exec *workflow.WorkflowExecution, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			firerLogger.Error("Trigger run start panicked; target recorded as failed",
+				"trigger_id", logging.RedactedID(trig.ID))
+			exec, err = nil, errStartPanicked
+		}
+	}()
+	return f.startRun(trig, plan, target, data, fanoutID)
+}
+
+// fireRunOf is one target's entry in the fire record.
+func fireRunOf(target string, exec *workflow.WorkflowExecution, err error) FireRun {
+	run := FireRun{Tenant: target}
+	if exec != nil {
+		run.ExecutionID = exec.ID
+	}
+	if err != nil {
+		run.ErrorReason = FireReasonStartFailed
+	}
+	return run
+}
+
+// fanoutNeeded reports whether a fire is a fan-out: its scope is not own, or it has more
+// than one target.
+func fanoutNeeded(trig *Trigger, plan *FirePlan) bool {
+	return trig.EffectiveScopeMode() != ScopeModeOwn || len(plan.Targets) > 1
+}
+
+// beginFanout returns the fan-out record of a fan-out fire, stored with every target
+// pending, or nil for a fire that is not a fan-out. It fails closed: no fan-out store, an
+// id that cannot be created or a first write that fails is an error, and the caller
+// starts nothing. Later updates of the record are best effort.
+func (f *Firer) beginFanout(ctx context.Context, trig *Trigger, plan *FirePlan) (*workflow.RunFanout, error) {
+	if !fanoutNeeded(trig, plan) {
+		return nil, nil
+	}
+	if f.Fanouts == nil {
+		return nil, errors.New("no fan-out store")
+	}
+	id, err := workflow.NewRunFanoutID()
+	if err != nil {
+		return nil, err
+	}
+	fan := &workflow.RunFanout{
+		ID: id, WorkflowName: trig.WorkflowName, Version: plan.Version.SemanticVersion.String(),
+		OriginTenant: trig.TenantID, StartedAt: time.Now().UTC(), State: workflow.RunFanoutStarting,
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: trig.ID},
+	}
+	for _, target := range plan.Targets {
+		fan.Targets = append(fan.Targets, workflow.RunFanoutTarget{TenantID: target, Status: workflow.RunFanoutTargetPending})
+	}
+	if err := f.Fanouts.Put(ctx, fan); err != nil {
+		return nil, err
+	}
+	return fan, nil
+}
+
+// recordFanoutTarget records target i's start on fan and stores it.
+func (f *Firer) recordFanoutTarget(ctx context.Context, fan *workflow.RunFanout, i int, exec *workflow.WorkflowExecution, err error) {
+	if fan == nil {
+		return
+	}
+	fan.Targets[i].RecordStart(exec, err, FireReasonStartFailed)
+	f.putFanout(ctx, fan)
+}
+
+// completeFanout marks fan complete and stores it.
+func (f *Firer) completeFanout(ctx context.Context, fan *workflow.RunFanout) {
+	if fan == nil {
+		return
+	}
+	fan.State = workflow.RunFanoutComplete
+	f.putFanout(ctx, fan)
+}
+
+// putFanout stores fan; a failure is logged and never stops a run.
+func (f *Firer) putFanout(ctx context.Context, fan *workflow.RunFanout) {
+	if f.Fanouts == nil {
+		return
+	}
+	if err := f.Fanouts.Put(ctx, fan); err != nil {
+		firerLogger.Warn("Trigger fan-out record could not be stored",
+			"fanout_id", logging.RedactedID(fan.ID), "error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // authorize asks the authorizer; a missing authorizer, or a plan with nothing to run,
@@ -240,11 +378,10 @@ func (f *Firer) authorize(ctx context.Context, trig *Trigger) (*FirePlan, *FireR
 // detached from the caller: it carries neither the caller's cancellation nor the
 // caller's identity, only the target tenant, the version and the run record. The
 // trigger's timeout bounds the run when it is shorter than the workflow's own.
-func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
-	vars := make(map[string]interface{}, len(trig.Variables)+len(data))
-	for k, v := range trig.Variables {
-		vars[k] = v
-	}
+func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[string]interface{}, fanoutID string) (*workflow.WorkflowExecution, error) {
+	// A deep copy per run: no nested map or slice of the trigger's variables is shared
+	// between the runs of two tenants (data is a per-run deep copy already).
+	vars := workflow.DeepCopyValues(trig.Variables)
 	for k, v := range data {
 		vars[k] = v
 	}
@@ -260,6 +397,7 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		Authority:   workflow.RunAuthorityOwner,
 		Version:     version,
 		OwnerTenant: owner,
+		FanoutID:    fanoutID,
 	})
 	wf := plan.Version.Workflow
 	if trig.Timeout > 0 && (wf.Timeout == 0 || trig.Timeout < wf.Timeout) {
@@ -269,7 +407,7 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 	if err != nil {
 		firerLogger.Warn("Trigger run did not start",
 			"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
-		return nil, fmt.Errorf("failed to start workflow %q: %w", trig.WorkflowName, err)
+		return exec, fmt.Errorf("failed to start workflow %q: %w", trig.WorkflowName, err)
 	}
 	return exec, nil
 }

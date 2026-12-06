@@ -420,7 +420,7 @@ func TestTriggerManagerImpl_UpdateTrigger(t *testing.T) {
 				WorkflowName: "test-workflow",
 			},
 			expectError: true,
-			errorMsg:    "trigger non-existent not found",
+			errorMsg:    "trigger not found",
 		},
 		{
 			name: "update with validation error",
@@ -545,7 +545,7 @@ func TestTriggerManagerImpl_DeleteTrigger(t *testing.T) {
 			name:        "delete non-existent trigger",
 			triggerID:   "non-existent",
 			expectError: true,
-			errorMsg:    "trigger non-existent not found",
+			errorMsg:    "trigger not found",
 		},
 	}
 
@@ -616,7 +616,7 @@ func TestTriggerManagerImpl_GetTrigger(t *testing.T) {
 			triggerID:   "non-existent",
 			expected:    nil,
 			expectError: true,
-			errorMsg:    "trigger non-existent not found",
+			errorMsg:    "trigger not found",
 		},
 	}
 
@@ -838,7 +838,7 @@ func TestTriggerManagerImpl_EnableDisableTrigger(t *testing.T) {
 	t.Run("enable non-existent trigger", func(t *testing.T) {
 		err := h.manager.EnableTrigger(ctx, "non-existent")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "trigger non-existent not found")
+		assert.Contains(t, err.Error(), "trigger not found")
 	})
 }
 

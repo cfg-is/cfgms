@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
@@ -87,7 +88,7 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 		return plan, refusal
 	}
 	if len(plan.Targets) == 0 {
-		return plan, fireRefused(trigger.FireReasonOwnerLostAccess)
+		return plan, fireRefused(noTargetReason(plan.Dropped))
 	}
 
 	// ---------------------------------------------------------------------------
@@ -116,8 +117,8 @@ func fireStateRefusal(trig *trigger.Trigger) *trigger.FireRefusal {
 	case trig.WorkflowVersion == "" || trig.WorkflowHash == "":
 		// No pinned version, or one whose content was never pinned by a set-up check.
 		return fireRefused(trigger.FireReasonNoPinnedVersion)
-	case trig.EffectiveScopeMode() != trigger.ScopeModeOwn || trig.EffectiveAuthorityKind() != trigger.AuthorityOwner:
-		// Set-up refuses these (supportedSetup); a stored one is not run.
+	case trig.EffectiveAuthorityKind() != trigger.AuthorityOwner:
+		// Set-up refuses a grant authority (supportedSetup); a stored one is not run.
 		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	return nil
@@ -158,18 +159,129 @@ func ownerMissingLongEnough(last *trigger.FireRecord, now time.Time) bool {
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
-// fireTargets returns the tenants this fire runs in and the ones dropped. This slice
-// targets only the trigger's own tenant. A root tenant that cannot be resolved refuses.
-func (s *Server) fireTargets(ctx context.Context, acct *account, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
-	held, err := s.ownerMayRunIn(ctx, acct, trig.TenantID)
-	if err != nil {
-		return nil, nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+// noTargetReason is the refusal of a fire that kept no target: owner_lost_access when
+// every tenant was dropped for that reason, else no_target.
+func noTargetReason(dropped []trigger.FireDroppedTenant) string {
+	for _, d := range dropped {
+		if d.Reason != trigger.FireReasonOwnerLostAccess {
+			return trigger.FireReasonNoTarget
+		}
 	}
-	if held {
-		return []string{trig.TenantID}, nil, nil
-	}
-	return nil, []trigger.FireDroppedTenant{{Tenant: trig.TenantID, Reason: trigger.FireReasonOwnerLostAccess}}, nil
+	return trigger.FireReasonOwnerLostAccess
 }
+
+// fireTargets resolves the trigger's scope into the tenants this fire runs in, read now,
+// and the ones it drops: a tenant that no longer exists, is not active or is no longer in
+// the trigger tenant's subtree (tenant_unavailable), one the owner may no longer run in
+// (owner_lost_access), and under clients the candidates past the first
+// workflow.MaxRunFanoutTargets by tenant ID (over_limit). A listing error, an unknown
+// stored scope mode, a scope beyond the own tenant for a root owner or a root-tenant
+// trigger, and a root tenant that cannot be resolved refuse the fire. The tenant set
+// never comes from the event payload, the trigger's variables or workflow inputs.
+func (s *Server) fireTargets(ctx context.Context, acct *account, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
+	unavailable := fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	if trig.EffectiveScopeMode() != trigger.ScopeModeOwn && !s.wideScopeAllowed(ctx, acct, trig) {
+		return nil, nil, unavailable
+	}
+	candidates, dropped, err := s.scopeCandidates(ctx, trig)
+	if err != nil {
+		return nil, nil, unavailable
+	}
+	if len(candidates) > workflow.MaxRunFanoutTargets {
+		for _, c := range candidates[workflow.MaxRunFanoutTargets:] {
+			dropped = append(dropped, trigger.FireDroppedTenant{Tenant: c, Reason: trigger.FireReasonOverLimit})
+		}
+		candidates = candidates[:workflow.MaxRunFanoutTargets]
+	}
+	var targets []string
+	for _, c := range candidates {
+		reason, err := s.fireTargetDecision(ctx, acct, trig.TenantID, c)
+		if err != nil {
+			return nil, nil, unavailable
+		}
+		if reason != "" {
+			dropped = append(dropped, trigger.FireDroppedTenant{Tenant: c, Reason: reason})
+			continue
+		}
+		targets = append(targets, c)
+	}
+	return targets, dropped, nil
+}
+
+// wideScopeAllowed reports whether a scope beyond the trigger's own tenant may run: not
+// for a root-scope owner, an owner whose account lives in the root tenant, or a trigger
+// of the root tenant (a run set never spans MSPs), and not when the root tenant cannot
+// be resolved.
+func (s *Server) wideScopeAllowed(ctx context.Context, acct *account, trig *trigger.Trigger) bool {
+	root := s.rootTenantID(ctx)
+	return root != "" && !acct.RootScope && acct.TenantID != root && trig.TenantID != root
+}
+
+// fireTargetDecision decides one candidate tenant: "" to run it, else the drop reason.
+// An error means the decision could not be made.
+func (s *Server) fireTargetDecision(ctx context.Context, acct *account, triggerTenant, id string) (string, error) {
+	if s.tenantManager == nil {
+		return "", errors.New("tenant manager is not wired")
+	}
+	if reason, err := s.fireTenantState(ctx, triggerTenant, id); err != nil || reason != "" {
+		return reason, err
+	}
+	held, err := s.ownerMayRunIn(ctx, acct, id)
+	if err != nil {
+		return "", err
+	}
+	if !held {
+		return trigger.FireReasonOwnerLostAccess, nil
+	}
+	return "", nil
+}
+
+// fireTenantState decides whether candidate id may be a target as a tenant: "" when it
+// exists, is active and lies in triggerTenant's subtree, tenant_unavailable when it is
+// positively gone, not active or outside. A read error of the tenant tree is returned and
+// refuses the whole fire; it is never a drop.
+func (s *Server) fireTenantState(ctx context.Context, triggerTenant, id string) (string, error) {
+	data, err := s.tenantManager.GetTenant(ctx, id)
+	switch {
+	case errors.Is(err, tenant.ErrTenantNotFound) || (err == nil && data == nil):
+		return trigger.FireReasonTenantUnavailable, nil
+	case err != nil:
+		return "", err
+	case data.Status != business.TenantStatusActive:
+		return trigger.FireReasonTenantUnavailable, nil
+	case id == triggerTenant:
+		return "", nil
+	}
+	inside, err := s.tenantManager.IsTenantAncestor(ctx, triggerTenant, id)
+	if err != nil || inside {
+		return "", err
+	}
+	return trigger.FireReasonTenantUnavailable, nil
+}
+
+// scopeCandidates is the tenants a scope names: the trigger's tenant for own, the stored
+// list for tenants and the active direct children of the trigger's tenant, read now, for
+// clients, whose inactive children are returned as dropped (tenant_unavailable). Any
+// other mode (a stored value this release does not know) is an error.
+func (s *Server) scopeCandidates(ctx context.Context, t *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, error) {
+	switch t.EffectiveScopeMode() {
+	case trigger.ScopeModeOwn:
+		return []string{t.TenantID}, nil, nil
+	case trigger.ScopeModeTenants:
+		return append([]string(nil), t.Scope.Tenants...), nil, nil
+	case trigger.ScopeModeClients:
+		active, inactive, err := s.directChildren(ctx, t.TenantID)
+		var dropped []trigger.FireDroppedTenant
+		for _, id := range inactive {
+			dropped = append(dropped, trigger.FireDroppedTenant{Tenant: id, Reason: trigger.FireReasonTenantUnavailable})
+		}
+		return active, dropped, err
+	}
+	return nil, nil, errUnknownScopeMode
+}
+
+// errUnknownScopeMode is a stored scope mode this release does not run.
+var errUnknownScopeMode = errors.New("unknown trigger scope mode")
 
 // ownerMayRunIn reports whether acct may own a trigger run in tenantID: the set-up check
 // and the fire-time check both apply it. It is accountHoldsPermissionIn for
@@ -217,54 +329,127 @@ func (s *Server) firePinnedVersion(ctx context.Context, trig *trigger.Trigger) (
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's
-// tenant and under each target tenant that differs. A started fire is a success naming
-// the owner, authority, version, targets, dropped tenants and execution ids; a refused
-// or failed one is DENIED with the reason, and stopped: true when it stopped the
-// trigger. The audit user is the owner when known, with user type API (the run is
-// started by a trigger, not a person); an ownerless trigger is audited as "system".
+// tenant and under each target tenant that differs, each naming the fan-out id of a
+// fan-out fire. A started fire is a success naming the owner, authority, version,
+// targets, dropped tenants, failed targets and execution ids; a refused or failed one is
+// DENIED with the reason, and stopped: true when it stopped the trigger. Each dropped
+// tenant also gets its own DENIED trigger.fire, under the trigger's tenant only (never
+// under a tenant the owner may no longer act in), naming the tenant and the reason. The
+// audit user is the owner when known, with user type API (the run is started by a
+// trigger, not a person); an ownerless trigger is audited as "system".
 func (s *Server) AuditTriggerFire(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager unavailable")
 	}
+	details, result, severity := fireAuditDetails(trig, rec, stopped)
+	if err := s.recordTriggerFireEvent(ctx, trig, trig.TenantID, result, severity, details); err != nil {
+		return err
+	}
+	for _, run := range rec.Runs {
+		if run.Tenant == trig.TenantID {
+			continue
+		}
+		if err := s.recordTriggerFireEvent(ctx, trig, run.Tenant, targetResult(run), business.AuditSeverityMedium, targetAuditDetails(trig, rec, run)); err != nil {
+			return err
+		}
+	}
+	return s.auditDroppedTenants(ctx, trig, rec)
+}
+
+// targetAuditDetails is the trigger.fire copy under one target tenant: the trigger, the
+// workflow and version, the fan-out id and that tenant's own run and outcome, and
+// nothing about any other tenant.
+func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigger.FireRun) map[string]interface{} {
+	d := map[string]interface{}{
+		"trigger_id":       logging.SanitizeLogValue(trig.ID),
+		"workflow_name":    logging.SanitizeLogValue(trig.WorkflowName),
+		"workflow_version": logging.SanitizeLogValue(trig.WorkflowVersion),
+		"outcome":          trigger.FireOutcomeStarted,
+	}
+	if rec.FanoutID != "" {
+		d["fanout_id"] = logging.SanitizeLogValue(rec.FanoutID)
+	}
+	if run.ExecutionID != "" {
+		d["execution_id"] = logging.SanitizeLogValue(run.ExecutionID)
+	}
+	if run.ErrorReason != "" {
+		d["outcome"], d["reason"] = trigger.FireOutcomeFailed, logging.SanitizeLogValue(run.ErrorReason)
+	}
+	return d
+}
+
+// targetResult is the audit result of one target's run.
+func targetResult(run trigger.FireRun) business.AuditResult {
+	if run.ErrorReason != "" {
+		return business.AuditResultFailure
+	}
+	return business.AuditResultSuccess
+}
+
+// fireAuditDetails is the details, result and severity of a fire's trigger.fire event.
+func fireAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) (map[string]interface{}, business.AuditResult, business.AuditSeverity) {
 	details := triggerAuditDetails(trig, rec.Reason)
 	details["outcome"] = logging.SanitizeLogValue(rec.Outcome)
 	details["targets"] = joinSanitized(rec.Targets)
 	details["dropped"] = joinDropped(rec.Dropped)
 	details["execution_ids"] = joinSanitized(rec.ExecutionIDs)
-	result := business.AuditResultSuccess
-	severity := business.AuditSeverityMedium
-	if rec.Outcome != trigger.FireOutcomeStarted {
-		result, severity = business.AuditResultDenied, business.AuditSeverityHigh
-		if stopped {
-			details["stopped"] = true
+	details["failed_targets"] = joinSanitized(failedTargets(rec.Runs))
+	if rec.FanoutID != "" {
+		details["fanout_id"] = logging.SanitizeLogValue(rec.FanoutID)
+	}
+	if rec.Outcome == trigger.FireOutcomeStarted {
+		return details, business.AuditResultSuccess, business.AuditSeverityMedium
+	}
+	if stopped {
+		details["stopped"] = true
+	}
+	return details, business.AuditResultDenied, business.AuditSeverityHigh
+}
+
+// auditDroppedTenants writes one denied trigger.fire per dropped tenant, under the
+// trigger's tenant only, naming the tenant and the reason.
+func (s *Server) auditDroppedTenants(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord) error {
+	for _, d := range rec.Dropped {
+		dropped := triggerAuditDetails(trig, d.Reason)
+		dropped["tenant"] = logging.SanitizeLogValue(d.Tenant)
+		if rec.FanoutID != "" {
+			dropped["fanout_id"] = logging.SanitizeLogValue(rec.FanoutID)
 		}
-	}
-	user, userType := "system", business.AuditUserTypeSystem
-	if trig.Owner != "" {
-		user, userType = logging.SanitizeLogValue(trig.Owner), business.AuditUserTypeAPI
-	}
-	tenants := []string{trig.TenantID}
-	for _, t := range rec.Targets {
-		if t != trig.TenantID {
-			tenants = append(tenants, t)
-		}
-	}
-	for _, tenantID := range tenants {
-		b := audit.NewEventBuilder().
-			Tenant(logging.SanitizeLogValue(tenantID)).
-			Type(business.AuditEventAuthorization).
-			Action(triggerFireAuditAction).
-			User(user, userType).
-			Resource("trigger", logging.SanitizeLogValue(trig.ID), logging.SanitizeLogValue(trig.Name)).
-			Result(result).
-			Severity(severity).
-			Details(details).
-			Detail("trigger_tenant", logging.SanitizeLogValue(trig.TenantID))
-		if err := s.auditManager.RecordEvent(ctx, b); err != nil {
+		if err := s.recordTriggerFireEvent(ctx, trig, trig.TenantID, business.AuditResultDenied, business.AuditSeverityHigh, dropped); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// recordTriggerFireEvent writes one trigger.fire event under tenantID.
+func (s *Server) recordTriggerFireEvent(ctx context.Context, trig *trigger.Trigger, tenantID string, result business.AuditResult, severity business.AuditSeverity, details map[string]interface{}) error {
+	user, userType := "system", business.AuditUserTypeSystem
+	if trig.Owner != "" {
+		user, userType = logging.SanitizeLogValue(trig.Owner), business.AuditUserTypeAPI
+	}
+	b := audit.NewEventBuilder().
+		Tenant(logging.SanitizeLogValue(tenantID)).
+		Type(business.AuditEventAuthorization).
+		Action(triggerFireAuditAction).
+		User(user, userType).
+		Resource("trigger", logging.SanitizeLogValue(trig.ID), logging.SanitizeLogValue(trig.Name)).
+		Result(result).
+		Severity(severity).
+		Details(details).
+		Detail("trigger_tenant", logging.SanitizeLogValue(trig.TenantID))
+	return s.auditManager.RecordEvent(ctx, b)
+}
+
+// failedTargets lists the tenants of runs whose start failed.
+func failedTargets(runs []trigger.FireRun) []string {
+	var out []string
+	for _, r := range runs {
+		if r.ErrorReason != "" {
+			out = append(out, r.Tenant)
+		}
+	}
+	return out
 }
 
 func joinSanitized(ids []string) string {

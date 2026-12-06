@@ -3330,6 +3330,10 @@ func initializeWorkflowHandler(
 		engine:     workflowEngine,
 		authorizer: scriptDeps.FireAuthorizer,
 		auditor:    scriptDeps.FireAuditor,
+		// A trigger fan-out writes its record into the same config-store namespace the
+		// API's fan-out routes read (WorkflowHandler.fanoutStore), so a trigger's
+		// fan-out is listed and shown like a person's.
+		fanouts: workflow.NewRunFanoutStore(configStore, logger),
 	}
 
 	// Triggers persist in the storage manager's trigger store, their credentials
@@ -3359,12 +3363,16 @@ type workflowEngineAdapter struct {
 	authorizer workflowtrigger.FireAuthorizer
 	auditor    workflowtrigger.FireAuditor
 	recorder   workflowtrigger.FireRecorder
+	fanouts    *workflow.RunFanoutStore
 }
 
 func (a *workflowEngineAdapter) TriggerWorkflow(ctx context.Context, trig *workflowtrigger.Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	f := &workflowtrigger.Firer{Authorizer: a.authorizer, Recorder: a.recorder, Auditor: a.auditor}
 	if a.engine != nil {
 		f.Engine = a.engine
+	}
+	if a.fanouts != nil {
+		f.Fanouts = a.fanouts
 	}
 	return f.Fire(ctx, trig, data)
 }
