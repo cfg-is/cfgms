@@ -42,6 +42,12 @@ type WorkflowHandler struct {
 	// (Issue #4576); while unset, a root-scoped caller is refused.
 	rootTenantFn      func(ctx context.Context) string
 	authorizeTenantFn func(w http.ResponseWriter, r *http.Request, tenantID string) (string, bool)
+	// selectTargetTenantFn resolves a tenant-scoped caller's ?tenant= on the read and
+	// run routes, and libraryChainFn builds the chain a workflow name resolves along
+	// (handlers_workflows_target.go). Both are wired from the Server in
+	// SetWorkflowHandler.
+	selectTargetTenantFn func(w http.ResponseWriter, r *http.Request, requested string) (target, ceiling string, ok bool)
+	libraryChainFn       func(ctx context.Context, runTenant, ceilingTenant string) ([]string, error)
 	// auditManager records approval decisions (Issue #4610); nil disables auditing.
 	auditManager *audit.Manager
 	// holdsPermissionFn reports whether the request's principal holds a permission.
@@ -249,9 +255,10 @@ func (h *WorkflowHandler) triggerTenantMiddleware(next http.Handler) http.Handle
 // empty tenant turned every root-scoped create into a 500. When no root tenant can
 // be resolved the request is a 400 asking for ?tenant=.
 //
-// The store's tenant is also the tenant an execution runs under (Issue #4576),
-// so the tenant a workflow is stored in and the tenant its steps act on are
-// always the same one.
+// The write routes and the trigger routes use it as is. The read and run routes
+// resolve through runScopeForRequest, which also lets a tenant-scoped caller name
+// a descendant tenant; a run then executes in that tenant even when the version
+// it runs is stored in an ancestor up to the caller's own tenant.
 func (h *WorkflowHandler) workflowStoreForRequest(w http.ResponseWriter, r *http.Request) (*workflow.WorkflowStore, bool) {
 	var tenantID string
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
@@ -272,21 +279,69 @@ func (h *WorkflowHandler) workflowStoreForRequest(w http.ResponseWriter, r *http
 	return workflow.NewWorkflowStore(h.configStore, tenantID), true
 }
 
-// executionScopeForRequest resolves the tenant whose executions the request reads
-// and, when a config store is wired, the workflow store scoped to it. The tenant is
-// the one workflows are stored and executions are run under (store.TenantID()), so a
-// root-scoped caller reads the root tenant's runs rather than every tenant's. It
-// writes the response and returns ok=false when the request is refused.
-func (h *WorkflowHandler) executionScopeForRequest(w http.ResponseWriter, r *http.Request) (tenantID string, store *workflow.WorkflowStore, ok bool) {
-	if h.configStore == nil {
-		tenantID, _ = r.Context().Value(ctxkeys.TenantID).(string)
-		return tenantID, nil, true
+// runScopeForRequest resolves the tenant a read or run route acts in, and the
+// ?origin= the request names. A tenant-scoped caller that passes ?tenant= acts in
+// that tenant when selectRunTarget admits it; a refused target is answered and
+// audited under refusedAction. Every other request resolves exactly as
+// workflowStoreForRequest does. It writes the response and returns ok=false when the
+// request is refused.
+func (h *WorkflowHandler) runScopeForRequest(w http.ResponseWriter, r *http.Request, refusedAction string) (workflowRunScope, bool) {
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	values, named := r.URL.Query()["tenant"]
+	origin := r.URL.Query().Get("origin")
+	if !named || !scope.IsTenant() || scope.Path() == "" {
+		store, ok := h.workflowStoreForRequest(w, r)
+		if !ok {
+			return workflowRunScope{}, false
+		}
+		return workflowRunScope{tenant: store.TenantID(), ceiling: store.TenantID(), origin: origin}, true
 	}
-	store, ok = h.workflowStoreForRequest(w, r)
+	target, ceiling, ok := h.selectRunTarget(w, r, scope.Path(), values, refusedAction)
 	if !ok {
-		return "", nil, false
+		return workflowRunScope{}, false
 	}
-	return store.TenantID(), store, true
+	return workflowRunScope{tenant: target, ceiling: ceiling, origin: origin, targeted: target != scope.Path()}, true
+}
+
+// selectRunTarget resolves a tenant-scoped caller's ?tenant= (values) against its own
+// scope tenant own. Its own tenant needs no lookup. Anything else goes through
+// selectTargetTenantFn, which admits a descendant (and, for a caller whose scope
+// tenant is the root tenant, only a tenant its ADR-025 crossing covers) and answers
+// every refusal itself — a repeated parameter is refused like an empty value. A
+// refusal is audited under refusedAction. It returns the target tenant and the
+// ceiling of its name-resolution chain.
+func (h *WorkflowHandler) selectRunTarget(w http.ResponseWriter, r *http.Request, own string, values []string, refusedAction string) (string, string, bool) {
+	requested := ""
+	if len(values) == 1 {
+		requested = values[0]
+	}
+	if requested == own {
+		return own, own, true
+	}
+	if h.selectTargetTenantFn == nil {
+		h.logger.Error("Workflow request refused: target tenant resolution is not wired")
+		h.sendError(w, http.StatusServiceUnavailable, "workflow tenant resolution not available")
+		return "", "", false
+	}
+	target, ceiling, ok := h.selectTargetTenantFn(w, r, requested)
+	if !ok {
+		h.auditRefusedTarget(r, refusedAction)
+	}
+	return target, ceiling, ok
+}
+
+// executionScopeForRequest resolves the tenant whose executions the request reads:
+// the tenant executions run under (runScopeForRequest), so a root-scoped caller reads
+// the root tenant's runs rather than every tenant's and a tenant-scoped caller reads
+// the tenant it names with ?tenant=. A ?tenant= is always resolved, and refused when
+// it must be, before anything else, also while no config store is wired. It writes
+// the response and returns ok=false when the request is refused.
+func (h *WorkflowHandler) executionScopeForRequest(w http.ResponseWriter, r *http.Request) (workflowRunScope, bool) {
+	if _, named := r.URL.Query()["tenant"]; h.configStore == nil && !named {
+		tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
+		return workflowRunScope{tenant: tenantID, ceiling: tenantID, origin: r.URL.Query().Get("origin")}, true
+	}
+	return h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 }
 
 // executionLookupFailed answers a failed GetExecution: not found (including another
@@ -385,6 +440,7 @@ type workflowLastExecution struct {
 // additive, so existing consumers of the definition are unaffected.
 type workflowListItem struct {
 	*workflow.VersionedWorkflow
+	workflowOrigin
 	TriggerCount        int                    `json:"trigger_count"`
 	EnabledTriggerCount int                    `json:"enabled_trigger_count"`
 	LastExecution       *workflowLastExecution `json:"last_execution"`
@@ -397,31 +453,30 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	store, ok := h.workflowStoreForRequest(w, r)
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 	if !ok {
 		return
 	}
-	workflows, err := store.ListWorkflows(r.Context())
+	workflows, err := h.listWorkflows(r.Context(), rs)
 	if err != nil {
 		h.logger.Error("Failed to list workflows", "error", logging.SanitizeLogValue(err.Error()))
 		h.sendError(w, http.StatusInternalServerError, "failed to list workflows")
 		return
 	}
 
-	for i := range workflows {
-		workflow.AssignStepIDs(workflows[i].Steps)
-	}
-
 	// One trigger query and one execution scan serve every row. Both are scoped to
-	// the tenant the workflow store resolved, so another tenant's triggers and runs
-	// are never counted.
-	triggerCounts, enabledCounts := h.triggerCountsByWorkflow(r.Context(), store.TenantID())
-	lastRuns := h.lastExecutionsByWorkflow(r.Context(), store.TenantID())
+	// the tenant the request acts in, so another tenant's triggers and runs are
+	// never counted.
+	triggerCounts, enabledCounts := h.triggerCountsByWorkflow(r.Context(), rs.tenant)
+	lastRuns := h.lastExecutionsByWorkflow(r.Context(), rs.tenant)
 
 	items := make([]workflowListItem, 0, len(workflows))
-	for _, wf := range workflows {
+	for _, entry := range workflows {
+		wf := entry.Workflow
+		workflow.AssignStepIDs(wf.Steps)
 		items = append(items, workflowListItem{
 			VersionedWorkflow:   wf,
+			workflowOrigin:      originOf(rs, entry.OwnerTenant),
 			TriggerCount:        triggerCounts[wf.Name],
 			EnabledTriggerCount: enabledCounts[wf.Name],
 			LastExecution:       lastRuns[wf.Name],
@@ -698,19 +753,19 @@ func (h *WorkflowHandler) handleGetWorkflow(w http.ResponseWriter, r *http.Reque
 	}
 
 	nameForLog := logging.SanitizeLogValue(name)
-	store, ok := h.workflowStoreForRequest(w, r)
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 	if !ok {
 		return
 	}
-	vw, err := store.GetLatestWorkflow(r.Context(), name)
+	vw, owner, err := h.resolveWorkflow(r.Context(), rs, name)
 	if err != nil {
 		h.logger.Error("Failed to get workflow", "name", nameForLog, "error", logging.SanitizeLogValue(err.Error()))
-		h.sendError(w, http.StatusNotFound, fmt.Sprintf("workflow %q not found", name))
+		h.sendResolveError(w, name, err)
 		return
 	}
 
 	workflow.AssignStepIDs(vw.Steps)
-	h.sendJSON(w, http.StatusOK, vw)
+	h.sendJSON(w, http.StatusOK, workflowView{VersionedWorkflow: vw, workflowOrigin: originOf(rs, owner)})
 }
 
 // handleUpdateWorkflow handles PUT /api/v1/workflows/{id}
@@ -851,7 +906,10 @@ func (req ExecuteWorkflowRequest) suppliedValues() map[string]interface{} {
 	return supplied
 }
 
-// handleExecuteWorkflow handles POST /api/v1/workflows/{id}/execute
+// handleExecuteWorkflow handles POST /api/v1/workflows/{id}/execute. The run acts in
+// the tenant the request resolves (runScopeForRequest) with the caller's permissions,
+// runs the latest version of the nearest holder of the name in that tenant's chain, and
+// records who started it. A run with no acting principal is refused.
 func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if h.engine == nil || h.configStore == nil {
 		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")
@@ -863,6 +921,10 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 		h.sendError(w, http.StatusBadRequest, "workflow name is required")
 		return
 	}
+	principal, ok := h.requireActingPrincipal(w, r)
+	if !ok {
+		return
+	}
 
 	var req ExecuteWorkflowRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -870,54 +932,16 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 		req = ExecuteWorkflowRequest{}
 	}
 
-	store, ok := h.workflowStoreForRequest(w, r)
+	rs, ok := h.runScopeForRequest(w, r, workflowRunAuditAction)
 	if !ok {
 		return
 	}
-	vw, err := store.GetLatestWorkflow(r.Context(), name)
+	vw, owner, err := h.resolveWorkflow(r.Context(), rs, name)
 	if err != nil {
-		h.sendError(w, http.StatusNotFound, fmt.Sprintf("workflow %q not found", name))
+		h.sendResolveError(w, name, err)
 		return
 	}
-
-	// The engine takes the execution's authenticated tenant from ctxkeys.TenantID,
-	// and tenant-scoped steps act on exactly that tenant (Issue #4338). A
-	// root-scoped caller's context carries "", so without this its executions
-	// had no tenant and every tenant-scoped step refused to run. Run under the
-	// tenant the workflow was resolved in — the root tenant, or one the caller
-	// was authorized to select (Issue #4576).
-	// ExecuteWorkflow is asynchronous and derives the execution's context from
-	// this one, and the server cancels the request context as soon as the handler
-	// returns — so the execution keeps the request's values (tenant, identity)
-	// but not its cancellation, or every execution that outlives its request is
-	// cancelled (Issue #4658).
-	execCtx := context.WithValue(context.WithoutCancel(r.Context()), ctxkeys.TenantID, store.TenantID())
-	// Say which stored version this run is: a script step runs outside an automation
-	// grant only when that version carries a Publication the engine can verify at
-	// start. The engine takes the version out of the context it hands the run.
-	execCtx = workflow.WithExecutingVersion(execCtx, vw)
-
-	nameForLog := logging.SanitizeLogValue(name)
-	execution, err := h.engine.ExecuteWorkflow(execCtx, vw.Workflow, req.suppliedValues())
-	if err != nil {
-		if inputErr, ok := workflow.AsInputsError(err); ok {
-			h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
-				"error":  "invalid workflow inputs",
-				"fields": inputErr.Fields,
-			})
-			return
-		}
-		h.logger.Error("Failed to execute workflow", "name", nameForLog, "error", logging.SanitizeLogValue(err.Error()))
-		h.sendError(w, http.StatusInternalServerError, "failed to start workflow execution")
-		return
-	}
-
-	h.sendJSON(w, http.StatusAccepted, map[string]interface{}{
-		"execution_id":  execution.ID,
-		"workflow_name": execution.WorkflowName,
-		"status":        execution.GetStatus(),
-		"start_time":    execution.StartTime,
-	})
+	h.startManualRun(w, r, principal, manualRun{scope: rs, vw: vw, owner: owner}, req.suppliedValues())
 }
 
 // handleGetWorkflowExecutions handles GET /api/v1/workflows/{id}/executions
@@ -934,45 +958,20 @@ func (h *WorkflowHandler) handleGetWorkflowExecutions(w http.ResponseWriter, r *
 	}
 
 	nameForLog := logging.SanitizeLogValue(name)
-	tenantID, _, ok := h.executionScopeForRequest(w, r)
+	rs, ok := h.executionScopeForRequest(w, r)
 	if !ok {
 		return
 	}
-	all, err := h.engine.ListExecutions(r.Context(), tenantID)
+	all, err := h.engine.ListExecutions(r.Context(), rs.tenant)
 	if err != nil {
 		h.logger.Error("Failed to list workflow executions", "name", nameForLog, "error", logging.SanitizeLogValue(err.Error()))
 		h.sendError(w, http.StatusInternalServerError, "failed to retrieve executions")
 		return
 	}
 
-	// Filter to the requested workflow
-	var executions []*workflow.WorkflowExecution
-	for _, ex := range all {
-		if ex.WorkflowName == name {
-			executions = append(executions, ex)
-		}
-	}
-	if executions == nil {
-		executions = []*workflow.WorkflowExecution{}
-	}
-
-	// Tenant isolation (Issue #4316): the engine's execution list is not itself
-	// tenant-scoped, so a caller guessing another tenant's workflow name could
-	// otherwise read its execution history. Gate only when there is something to
-	// leak — a name with no matching executions (including one nobody has created
-	// yet) legitimately answers with an empty list without a store round trip,
-	// mirroring handleGetExecution/handleCancelExecution's check on this handler's
-	// sibling routes.
-	if len(executions) > 0 && h.configStore != nil {
-		store, ok := h.workflowStoreForRequest(w, r)
-		if !ok {
-			return
-		}
-		if _, storeErr := store.GetLatestWorkflow(r.Context(), name); storeErr != nil {
-			h.logger.Error("Tenant isolation check failed for workflow executions list", "name", nameForLog)
-			h.sendError(w, http.StatusForbidden, "access denied")
-			return
-		}
+	executions, ok := h.visibleExecutions(w, r, rs, name, all)
+	if !ok {
+		return
 	}
 
 	h.sendJSON(w, http.StatusOK, map[string]interface{}{
@@ -981,11 +980,53 @@ func (h *WorkflowHandler) handleGetWorkflowExecutions(w http.ResponseWriter, r *
 	})
 }
 
-// handleGetExecution handles GET /api/v1/workflows/{id}/executions/{exec_id}
-func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Request) {
+// visibleExecutions filters all to the runs of name the request may read: runs whose
+// definition owner is a holder of the name for the request (executionHolders).
+//
+// Tenant isolation (Issue #4316): in the caller's own tenant a name the request cannot
+// resolve is refused with 403 when runs of that name exist, and answers an empty list
+// when none do, as before. In a targeted request both cases answer the 404 an unknown
+// workflow gets, so the answer says nothing about runs in the target tenant. It writes
+// the response and returns false when the request is refused.
+func (h *WorkflowHandler) visibleExecutions(w http.ResponseWriter, r *http.Request, rs workflowRunScope, name string, all []*workflow.WorkflowExecution) ([]*workflow.WorkflowExecution, bool) {
+	holders, checked := h.executionHolders(r.Context(), rs, name)
+	unresolved := checked && len(holders) == 0
+	if unresolved && rs.targeted {
+		h.sendError(w, http.StatusNotFound, fmt.Sprintf("workflow %q not found", name))
+		return nil, false
+	}
+	visible := []*workflow.WorkflowExecution{}
+	named := false
+	for _, ex := range all {
+		named = named || ex.WorkflowName == name
+		if executionVisible(ex, name, holders, checked) {
+			visible = append(visible, ex)
+		}
+	}
+	if unresolved && named {
+		h.logger.Error("Tenant isolation check failed for workflow executions list", "name", logging.SanitizeLogValue(name))
+		h.sendError(w, http.StatusForbidden, "access denied")
+		return nil, false
+	}
+	return visible, true
+}
+
+// routeExecution is the execution a by-ID execution route acts on and the execution
+// ID it was looked up by.
+type routeExecution struct {
+	execution *workflow.WorkflowExecution
+	execID    string
+}
+
+// lookupRouteExecution loads the execution {exec_id} of workflow {id} in the tenant the
+// request acts in, for the get and cancel routes. The workflow must resolve for that
+// tenant along the same chain the run resolved it (tenant isolation). notFoundLog and
+// isolationLog are the route's log messages. It writes the response and returns false
+// when the request is refused.
+func (h *WorkflowHandler) lookupRouteExecution(w http.ResponseWriter, r *http.Request, notFoundLog, isolationLog string) (*routeExecution, bool) {
 	if h.engine == nil {
 		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")
-		return
+		return nil, false
 	}
 
 	vars := mux.Vars(r)
@@ -994,7 +1035,7 @@ func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Requ
 
 	if name == "" || execID == "" {
 		h.sendError(w, http.StatusBadRequest, "workflow name and execution ID are required")
-		return
+		return nil, false
 	}
 
 	// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to recognise
@@ -1006,88 +1047,51 @@ func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Requ
 	execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
 	execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
 
-	tenantID, store, ok := h.executionScopeForRequest(w, r)
+	rs, ok := h.executionScopeForRequest(w, r)
 	if !ok {
-		return
+		return nil, false
 	}
-	execution, err := h.engine.GetExecution(r.Context(), tenantID, execID)
+	execution, err := h.engine.GetExecution(r.Context(), rs.tenant, execID)
 	if err != nil || execution == nil {
-		h.executionLookupFailed(w, execID, "Execution not found", nameForLog, execIDForLog, err)
-		return
+		h.executionLookupFailed(w, execID, notFoundLog, nameForLog, execIDForLog, err)
+		return nil, false
 	}
 
 	if execution.WorkflowName != name {
 		h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found for workflow %q", execID, name))
+		return nil, false
+	}
+
+	// Tenant isolation: the run's definition owner must be a holder of the name for
+	// this request, so a same-named workflow of another tenant does not reach it.
+	if holders, checked := h.executionHolders(r.Context(), rs, name); !executionVisible(execution, name, holders, checked) {
+		h.logger.Error(isolationLog, "name", nameForLog, "exec_id", execIDForLog)
+		h.sendError(w, http.StatusForbidden, "access denied")
+		return nil, false
+	}
+	return &routeExecution{execution: execution, execID: execID}, true
+}
+
+// handleGetExecution handles GET /api/v1/workflows/{id}/executions/{exec_id}
+func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Request) {
+	found, ok := h.lookupRouteExecution(w, r, "Execution not found", "Tenant isolation check failed for execution get")
+	if !ok {
 		return
 	}
-
-	// Tenant isolation: verify the workflow exists in the calling tenant's namespace.
-	// A future GET /api/v1/executions/{exec_id} lookup-by-ID endpoint can bypass this
-	// once executions carry a tenant_id field.
-	if store != nil {
-		if _, storeErr := store.GetLatestWorkflow(r.Context(), name); storeErr != nil {
-			h.logger.Error("Tenant isolation check failed for execution get",
-				"name", nameForLog, "exec_id", execIDForLog)
-			h.sendError(w, http.StatusForbidden, "access denied")
-			return
-		}
-	}
-
-	h.sendJSON(w, http.StatusOK, execution)
+	h.sendJSON(w, http.StatusOK, found.execution)
 }
 
 // handleCancelExecution handles POST /api/v1/workflows/{id}/executions/{exec_id}/cancel
 func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
-	if h.engine == nil {
-		h.sendError(w, http.StatusServiceUnavailable, "workflow engine not available")
-		return
-	}
-
-	vars := mux.Vars(r)
-	name := vars["id"]
-	execID := vars["exec_id"]
-
-	if name == "" || execID == "" {
-		h.sendError(w, http.StatusBadRequest, "workflow name and execution ID are required")
-		return
-	}
-
-	// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to recognise
-	// these values as sanitized (logging.SanitizeLogValue alone is not modelled by CodeQL).
-	nameForLog := logging.SanitizeLogValue(name)
-	nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
-	nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
-	execIDForLog := logging.SanitizeLogValue(execID)
-	execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
-	execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
-
 	// Pre-check existence before acting. CancelExecution returns nil for already-terminal
 	// executions (it skips the cancel when Cancel func is nil) and a plain error string for
 	// not-found — neither signal is suitable for HTTP status mapping, so we gate here.
-	tenantID, store, ok := h.executionScopeForRequest(w, r)
+	// Cross-tenant cancellation is refused by the lookup's tenant isolation check.
+	found, ok := h.lookupRouteExecution(w, r, "Execution not found for cancel", "Tenant isolation check failed for execution cancel")
 	if !ok {
 		return
 	}
-	execution, err := h.engine.GetExecution(r.Context(), tenantID, execID)
-	if err != nil || execution == nil {
-		h.executionLookupFailed(w, execID, "Execution not found for cancel", nameForLog, execIDForLog, err)
-		return
-	}
-
-	if execution.WorkflowName != name {
-		h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found for workflow %q", execID, name))
-		return
-	}
-
-	// Tenant isolation: reject cross-tenant cancellation.
-	if store != nil {
-		if _, storeErr := store.GetLatestWorkflow(r.Context(), name); storeErr != nil {
-			h.logger.Error("Tenant isolation check failed for execution cancel",
-				"name", nameForLog, "exec_id", execIDForLog)
-			h.sendError(w, http.StatusForbidden, "access denied")
-			return
-		}
-	}
+	execution, execID := found.execution, found.execID
 
 	// Reject already-terminal executions before calling CancelExecution.
 	status := execution.GetStatus()
@@ -1103,6 +1107,14 @@ func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.R
 			h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
 			return
 		}
+		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
+		// recognise these values as sanitized, as in lookupRouteExecution.
+		nameForLog := logging.SanitizeLogValue(execution.WorkflowName)
+		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
+		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
+		execIDForLog := logging.SanitizeLogValue(execID)
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
 		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
 			"error", logging.SanitizeLogValue(cancelErr.Error()))
 		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")

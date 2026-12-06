@@ -349,6 +349,14 @@ func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run 
 	// execution keeps the request's values but not its cancellation, and always runs
 	// under the run tenant (Issue #4658), never a tenant taken from the request.
 	execCtx := context.WithValue(context.WithoutCancel(r.Context()), ctxkeys.TenantID, run.TenantID)
+	// The run record names the grant, the pinned version and the owner tenant of an
+	// inherited version; the engine drops the owner when it is the run tenant.
+	execCtx = workflow.WithRunRecord(execCtx, workflow.RunRecord{
+		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
+		Authority:   workflow.RunAuthorityGrant,
+		Version:     res.vw.SemanticVersion.String(),
+		OwnerTenant: res.owner,
+	})
 	exec, err := env.handler.engine.ExecuteRestrictedWorkflowWithOptions(execCtx, res.vw.Workflow, inputs,
 		workflow.RestrictedRun{RunID: run.ID, GrantID: run.GrantID, Ceiling: run.GrantTenantID},
 		workflow.RestrictedOptions{RunGuard: s.workflowRunGuard(run)})

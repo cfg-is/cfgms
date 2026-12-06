@@ -276,9 +276,12 @@ func enterComposedWorkflow(ctx context.Context, execution *WorkflowExecution, na
 // loadWorkflowByName resolves a workflow referenced by name from within
 // execution, and returns the context the composed workflow must run under (the
 // call chain extended with it). With a WorkflowResolver set (the controller),
-// it resolves only in the execution's authenticated tenant; otherwise it reads
-// the in-memory registry populated by RegisterWorkflow. On error ctx is
-// returned unchanged.
+// it resolves only in the tenant that owns the execution's definition: the owner
+// tenant its run record names when the version is held by an ancestor, otherwise
+// the execution's authenticated tenant. A run tenant therefore never substitutes a
+// workflow of its own for a step of a definition it does not own. Without a
+// resolver it reads the in-memory registry populated by RegisterWorkflow. On error
+// ctx is returned unchanged.
 func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExecution, name string) (Workflow, context.Context, error) {
 	nestedCtx, err := enterComposedWorkflow(ctx, execution, name)
 	if err != nil {
@@ -293,7 +296,7 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 		if execution == nil || execution.TenantID == "" {
 			return Workflow{}, ctx, fmt.Errorf("workflow '%s' cannot be resolved: execution has no authenticated tenant", name)
 		}
-		resolved, err := resolver(ctx, execution.TenantID, name)
+		resolved, err := resolver(ctx, execution.DefinitionTenant(), name)
 		if err != nil {
 			return Workflow{}, ctx, err
 		}

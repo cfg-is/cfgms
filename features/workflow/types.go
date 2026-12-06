@@ -416,6 +416,12 @@ type WorkflowExecution struct {
 	// runs outside a grant only when it is true.
 	PublicationVerified bool `json:"-"`
 
+	// Record says who started this execution, on what authority, which version ran and
+	// which tenant owns that version when it is not TenantID. The engine sets it at
+	// start from the caller's WithRunRecord and never from Variables or a step's
+	// Config; it is persisted with the execution. Nil for a start path that names none.
+	Record *RunRecord `json:"run_record,omitempty"`
+
 	// Status is the current execution status
 	Status ExecutionStatus `json:"status"`
 

@@ -118,6 +118,11 @@ type ScriptNode struct {
 	// step executor. A published node takes only the queue path and runs the
 	// library script pinned by id and version in its tenant (see executePublished).
 	published bool
+	// libraryTenant is the tenant whose script library a published node reads and
+	// pins its script from: the tenant that owns the published workflow version,
+	// which differs from tenantID when an ancestor's version runs in a descendant.
+	// Empty means tenantID. Devices are always selected in tenantID.
+	libraryTenant string
 	// resultWait bounds how long a restricted step waits for the queued results.
 	resultWait time.Duration
 }
@@ -1035,9 +1040,10 @@ func (n *ScriptNode) restrictedOutput(runs []restrictedRun, deduped []string, re
 // human published. The publisher's tap covers the step, so there is no per-step
 // presence check and no approval evaluation (that is the grant path). The step
 // still fails closed: it takes only the queue path, runs only the library script
-// pinned by id and version in the execution's authenticated tenant, carries no
-// secret bindings and selects devices only through the fleet query inside that
-// tenant: a filter or device naming another tenant refuses the whole step.
+// pinned by id and version in the library of the tenant that owns the published
+// version (the execution's authenticated tenant for its own workflow), carries no
+// secret bindings and selects devices only through the fleet query inside the
+// execution's tenant: a filter or device naming another tenant refuses the whole step.
 // Every refusal happens with nothing queued. The step queues its commands and does
 // not wait for their results, as an unrestricted queued step never did.
 func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
@@ -1102,11 +1108,21 @@ func (n *ScriptNode) checkPublishedConfig() error {
 	return nil
 }
 
-// readLibraryScript reads the step's script from the library of the execution's
-// authenticated tenant, never from a tenant named in the step. An empty version
-// reads the latest at this moment.
+// libraryTenantID is the tenant whose library the step's script is read and pinned
+// from: the owner tenant of a published version (SetPublishedFrom), else the
+// execution's authenticated tenant.
+func (n *ScriptNode) libraryTenantID() string {
+	if n.libraryTenant != "" {
+		return n.libraryTenant
+	}
+	return n.tenantID
+}
+
+// readLibraryScript reads the step's script from the library of libraryTenantID,
+// never from a tenant named in the step. An empty version reads the latest at this
+// moment.
 func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*script.VersionedScript, error) {
-	vs, err := resolver.GetForTenant(n.tenantID, n.config.ScriptID, n.config.ScriptVersion)
+	vs, err := resolver.GetForTenant(n.libraryTenantID(), n.config.ScriptID, n.config.ScriptVersion)
 	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
 		return nil, fmt.Errorf("script %q version %q could not be read from the tenant's library; nothing was queued", n.config.ScriptID, n.config.ScriptVersion)
 	}
@@ -1115,8 +1131,8 @@ func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*s
 
 // publishedQueuedExecution builds the queue entry for one device. The queue keeps no
 // version on an entry, so the step's pin is bound as a pin on the library version
-// just read: at dispatch the queue reads exactly that version from the execution's
-// tenant and refuses when its content hash differs, so a version edited after this
+// just read: at dispatch the queue reads exactly that version from the pinned
+// owner tenant's library and refuses when its content hash differs, so a version edited after this
 // step queued never runs. The shell comes from the library script, never from the
 // step. The pin carries no guard: the Publication, not a grant, covers this run.
 // It refuses API access: the queue does not run a script that requires an API
@@ -1135,10 +1151,12 @@ func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.Ver
 	return qe.WithPinNoAPIAccess(n.stepPin(vs))
 }
 
-// stepPin returns the pin of the library version vs in the execution's tenant:
-// owner tenant, version and approval hash.
+// stepPin returns the pin of the library version vs in libraryTenantID: owner
+// tenant, version and approval hash. The queue re-reads exactly that owner's
+// version at dispatch, while the command goes to a device of the execution's tenant.
 func (n *ScriptNode) stepPin(vs *script.VersionedScript) (ownerTenant, version, approvalHash string) {
-	return n.tenantID, vs.Metadata.Version.String(), script.ScriptApprovalHash(n.tenantID, vs)
+	owner := n.libraryTenantID()
+	return owner, vs.Metadata.Version.String(), script.ScriptApprovalHash(owner, vs)
 }
 
 // SetPublished marks the node as the script step of an execution whose workflow
@@ -1146,6 +1164,16 @@ func (n *ScriptNode) stepPin(vs *script.VersionedScript) (ownerTenant, version, 
 // the execution and never from step.Config.
 func (n *ScriptNode) SetPublished() {
 	n.published = true
+}
+
+// SetPublishedFrom is SetPublished for a version owned by libraryTenant: the step
+// reads, pins and dispatches its script from that tenant's library, and still
+// selects devices in the execution's tenant. The engine sets it from the
+// execution's run record (WorkflowExecution.DefinitionTenant), never from
+// step.Config.
+func (n *ScriptNode) SetPublishedFrom(libraryTenant string) {
+	n.SetPublished()
+	n.libraryTenant = libraryTenant
 }
 
 // SetRestricted marks the node as the script step of a restricted automation
@@ -1335,7 +1363,7 @@ func checkRestrictedStep(step workflow.Step, execution *workflow.WorkflowExecuti
 func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *workflow.WorkflowExecution) {
 	if execution.Restricted == nil {
 		if execution.PublicationVerified {
-			node.SetPublished()
+			node.SetPublishedFrom(execution.DefinitionTenant())
 		}
 		return
 	}

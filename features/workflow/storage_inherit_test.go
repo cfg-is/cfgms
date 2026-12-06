@@ -161,3 +161,127 @@ func TestResolveInherited_SubWorkflowReferencePinned(t *testing.T) {
 	_, _, err = ResolveInherited(ctx, cs, chain, "root-child", "1.0.0")
 	assert.ErrorIs(t, err, ErrWorkflowNotFound)
 }
+
+func TestResolveLatestInherited_SingleHolderLatestVersion(t *testing.T) {
+	cs, m := inheritFixture(t)
+	seedInheritWorkflow(t, cs, "msp", "shared", v100)
+	seedInheritWorkflow(t, cs, "msp", "shared", SemanticVersion{Major: 1, Minor: 1})
+	ctx := context.Background()
+	chain := inheritChain(t, m, "client-1", "msp")
+
+	wf, owner, err := ResolveLatestInherited(ctx, cs, chain, "shared", "")
+	require.NoError(t, err)
+	assert.Equal(t, "msp", owner)
+	assert.Equal(t, "1.1.0", wf.SemanticVersion.String(), "the holder's latest version runs")
+
+	wf, owner, err = ResolveLatestInherited(ctx, cs, chain, "shared", "msp")
+	require.NoError(t, err)
+	assert.Equal(t, "msp", owner)
+	assert.Equal(t, "1.1.0", wf.SemanticVersion.String())
+}
+
+// Two holders on the chain and no origin is ambiguous, naming every holder nearest
+// first, whatever their versions; an origin picks one.
+func TestResolveLatestInherited_TwoHoldersAreAmbiguousUntilOriginIsNamed(t *testing.T) {
+	cs, m := inheritFixture(t)
+	seedInheritWorkflow(t, cs, "msp", "shared", SemanticVersion{Major: 2})
+	seedInheritWorkflow(t, cs, "client-1", "shared", v100)
+	ctx := context.Background()
+	chain := inheritChain(t, m, "site-a", "msp")
+
+	_, _, err := ResolveLatestInherited(ctx, cs, chain, "shared", "")
+	require.ErrorIs(t, err, ErrWorkflowNameAmbiguous)
+	var amb *AmbiguousWorkflowError
+	require.ErrorAs(t, err, &amb)
+	assert.Equal(t, []string{"client-1", "msp"}, amb.Holders)
+
+	wf, owner, err := ResolveLatestInherited(ctx, cs, chain, "shared", "msp")
+	require.NoError(t, err)
+	assert.Equal(t, "msp", owner)
+	assert.Equal(t, "2.0.0", wf.SemanticVersion.String())
+	wf, owner, err = ResolveLatestInherited(ctx, cs, chain, "shared", "client-1")
+	require.NoError(t, err)
+	assert.Equal(t, "client-1", owner)
+	assert.Equal(t, "1.0.0", wf.SemanticVersion.String())
+
+	// An origin that is on the chain but holds nothing, or is off the chain, is not found.
+	for _, origin := range []string{"site-a", "client-2", "root", "nobody"} {
+		_, _, err = ResolveLatestInherited(ctx, cs, chain, "shared", origin)
+		assert.ErrorIs(t, err, ErrWorkflowNotFound, origin)
+	}
+}
+
+// A tenant holding only deprecated versions is a holder: it makes the name ambiguous
+// and, named as origin, resolves as its own store does (its latest version).
+func TestResolveLatestInherited_DeprecatedOnlyHolderCounts(t *testing.T) {
+	cs, m := inheritFixture(t)
+	seedInheritWorkflow(t, cs, "msp", "shared", v100)
+	require.NoError(t, NewWorkflowStore(cs, "client-1").StoreWorkflow(context.Background(), &VersionedWorkflow{
+		Workflow: Workflow{Name: "shared"}, SemanticVersion: SemanticVersion{Major: 3}, Deprecated: true,
+	}))
+	ctx := context.Background()
+	chain := inheritChain(t, m, "client-1", "msp")
+
+	_, _, err := ResolveLatestInherited(ctx, cs, chain, "shared", "")
+	var amb *AmbiguousWorkflowError
+	require.ErrorAs(t, err, &amb)
+	assert.Equal(t, []string{"client-1", "msp"}, amb.Holders)
+
+	wf, owner, err := ResolveLatestInherited(ctx, cs, chain, "shared", "client-1")
+	require.NoError(t, err)
+	assert.Equal(t, "client-1", owner)
+	assert.True(t, wf.Deprecated)
+	assert.Equal(t, "3.0.0", wf.SemanticVersion.String())
+}
+
+func TestResolveLatestInherited_NothingAboveTheCeilingOrBesideTheChain(t *testing.T) {
+	cs, m := inheritFixture(t)
+	seedInheritWorkflow(t, cs, "root", "root-only", v100)
+	seedInheritWorkflow(t, cs, "client-2", "sibling-only", v100)
+	seedInheritWorkflow(t, cs, "site-a", "child-only", v100)
+	ctx := context.Background()
+	chain := inheritChain(t, m, "client-1", "msp")
+
+	for _, name := range []string{"root-only", "sibling-only", "child-only", "nobody-has-it"} {
+		_, _, err := ResolveLatestInherited(ctx, cs, chain, name, "")
+		assert.ErrorIs(t, err, ErrWorkflowNotFound, name)
+	}
+	_, _, err := ResolveLatestInherited(ctx, cs, chain, "root-only", "root")
+	assert.ErrorIs(t, err, ErrWorkflowNotFound, "an origin above the ceiling is not on the chain")
+}
+
+func TestResolveLatestInherited_BadInputsRefused(t *testing.T) {
+	cs, _ := inheritFixture(t)
+	ctx := context.Background()
+	for _, chain := range [][]string{nil, {"a/b"}, {"a..b"}, {`a\b`}, {""}} {
+		_, _, err := ResolveLatestInherited(ctx, cs, chain, "x", "")
+		assert.Error(t, err, "%v", chain)
+	}
+	_, _, err := ResolveLatestInherited(ctx, cs, []string{"msp"}, "../x", "")
+	assert.Error(t, err)
+	_, _, err = ResolveLatestInherited(ctx, nil, []string{"msp"}, "x", "")
+	assert.Error(t, err)
+}
+
+func TestListInherited_EveryHolderWithOwner(t *testing.T) {
+	cs, m := inheritFixture(t)
+	seedInheritWorkflow(t, cs, "msp", "msp-only", v100)
+	seedInheritWorkflow(t, cs, "msp", "clash", SemanticVersion{Major: 3})
+	seedInheritWorkflow(t, cs, "client-1", "clash", v100)
+	seedInheritWorkflow(t, cs, "client-1", "own", v100)
+	seedInheritWorkflow(t, cs, "root", "root-only", v100)
+	seedInheritWorkflow(t, cs, "client-2", "sibling-only", v100)
+
+	got, err := ListInherited(context.Background(), cs, inheritChain(t, m, "client-1", "msp"))
+	require.NoError(t, err)
+	entries := map[string]string{}
+	for _, e := range got {
+		entries[e.OwnerTenant+"/"+e.Workflow.Name] = e.Workflow.SemanticVersion.String()
+	}
+	assert.Equal(t, map[string]string{
+		"client-1/own": "1.0.0", "client-1/clash": "1.0.0", "msp/clash": "3.0.0", "msp/msp-only": "1.0.0",
+	}, entries)
+
+	_, err = ListInherited(context.Background(), cs, []string{"a/b"})
+	assert.Error(t, err)
+}

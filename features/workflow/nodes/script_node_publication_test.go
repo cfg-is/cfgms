@@ -83,7 +83,9 @@ func (p *testPublisher) publish(t *testing.T, tenantID string, vw *workflow.Vers
 // tenant is the one on the context.
 func (p *testPublisher) verifier() workflow.PublicationVerifier {
 	return func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
-		tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
+		// The tenant the composition root's verifier uses: the owner tenant of the
+		// version when the caller named one, else the execution's tenant.
+		tenantID := workflow.PublicationTenant(ctx)
 		return workflow.VerifyPublication(ctx, tenantID, vw,
 			func(_ context.Context, id string) (workflow.PublicationSigner, error) {
 				if id != p.accountID {
@@ -473,4 +475,98 @@ func TestPublished_StepOfScriptRequiringAPIScopeIsRefusedAtPrepare(t *testing.T)
 	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
 	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
 	assert.Nil(t, prepared)
+}
+
+// startOwnedBy runs vw in the run tenant as a version owned by owner, the way the
+// execute handler starts a targeted manual run.
+func (f *publishedFixture) startOwnedBy(t *testing.T, vw *workflow.VersionedWorkflow, owner string) (*workflow.WorkflowExecution, error) {
+	t.Helper()
+	ctx := workflow.WithExecutingVersionOwnedBy(tenantCtx(), vw, owner)
+	ctx = workflow.WithRunRecord(ctx, workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "msp-operator"},
+		Authority: workflow.RunAuthorityCaller, Version: vw.SemanticVersion.String(), OwnerTenant: owner,
+	})
+	return f.engine.ExecuteWorkflow(ctx, vw.Workflow, nil)
+}
+
+// [REQUIRED TEST] A published version owned by the MSP tenant, run in a client tenant,
+// dispatches the MSP's script content even when the client's library holds a script
+// with the same id and version: the script is read, pinned and re-read at dispatch in
+// the owner tenant, while the device is the client's.
+func TestPublished_OwnerTenantScriptIsDispatchedNotTheRunTenants(t *testing.T) {
+	f := newPublishedFixture(t)
+	// The client's library already holds "inventory" 1.0.0 ("echo inventory\n").
+	f.put(t, rsOwnerTenant, "inventory", "echo msp-inventory\n")
+	vw := &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "msp-owned", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	f.publisher.publish(t, rsOwnerTenant, vw)
+
+	exec, err := f.startOwnedBy(t, vw, rsOwnerTenant)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	assert.True(t, exec.PublicationVerified)
+
+	got := stewardRuns(t, f.serveSteward(t, rsDevice, "ok\n"), 1)
+	require.NoError(t, got[0].prepErr)
+	assert.Equal(t, "echo msp-inventory\n", got[0].prepared.ScriptContent, "the owner's content is dispatched")
+	assert.Equal(t, rsOwnerTenant, got[0].entry.Metadata[script.MetaPinOwnerTenant])
+	assert.Equal(t, rsRunTenant, got[0].entry.Metadata["tenant_id"], "the command runs in the run tenant")
+}
+
+// A script that exists only in the run tenant's library is not found for a version the
+// MSP owns: nothing is queued.
+func TestPublished_RunTenantOnlyScriptIsNotFoundForOwnerVersion(t *testing.T) {
+	f := newPublishedFixture(t)
+	vw := &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "msp-owned", Steps: []workflow.Step{publishedStep("collect", "patch-check")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	f.publisher.publish(t, rsOwnerTenant, vw)
+
+	exec, err := f.startOwnedBy(t, vw, rsOwnerTenant)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	assert.Contains(t, exec.GetError(), "could not be read from the tenant's library")
+	assert.Zero(t, f.queued())
+}
+
+// A version owned by the run tenant itself, named as its owner, behaves exactly like
+// one started without an owner: the run tenant's library.
+func TestPublished_OwnVersionNamedAsOwnerUsesRunTenantLibrary(t *testing.T) {
+	f := newPublishedFixture(t)
+	vw := twoScriptVersion(1)
+	f.publisher.publish(t, rsRunTenant, vw)
+
+	exec, err := f.startOwnedBy(t, vw, rsRunTenant)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	for _, r := range stewardRuns(t, f.serveSteward(t, rsDevice, "ok\n"), 2) {
+		require.NoError(t, r.prepErr)
+		assert.Equal(t, rsRunTenant, r.entry.Metadata[script.MetaPinOwnerTenant])
+	}
+}
+
+// [REQUIRED TEST] Naming the MSP as the version's owner without a run record that
+// names the same owner is refused before any step: the Publication would verify in
+// the MSP while the script would be read from the run tenant, so the planted run-tenant
+// script never reaches the steward.
+func TestPublished_VersionOwnerWithoutMatchingRecordIsRefused(t *testing.T) {
+	f := newPublishedFixture(t)
+	f.put(t, rsOwnerTenant, "inventory", "echo msp-inventory\n")
+	vw := &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "msp-owned", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	f.publisher.publish(t, rsOwnerTenant, vw)
+
+	exec, err := f.engine.ExecuteWorkflow(workflow.WithExecutingVersionOwnedBy(tenantCtx(), vw, rsOwnerTenant), vw.Workflow, nil)
+	require.ErrorIs(t, err, workflow.ErrExecutingVersionOwnerMismatch)
+	require.NotNil(t, exec)
+	assert.False(t, exec.PublicationVerified)
+	assert.Zero(t, f.queued(), "nothing is queued")
 }
