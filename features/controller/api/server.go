@@ -1844,6 +1844,7 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}
 	h.SetRequirePermFn(s.requirePermission)
 	h.SetTenantResolution(s.rootTenantID, s.selectAuthorizedTenant)
+	h.SetTargetTenantResolution(s.selectWorkflowTargetTenant, s.workflowLibraryChain)
 	h.SetAuditManager(s.auditManager)
 	h.SetPermissionCheck(s.requestHoldsPermission)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()

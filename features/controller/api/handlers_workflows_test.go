@@ -59,6 +59,15 @@ func withTenantContext(r *http.Request, tenantID string) *http.Request {
 	return r.WithContext(ctx)
 }
 
+// asRunner attaches the acting principal a manual run is recorded under, bound to the
+// request's tenant: the execute route refuses a run without one (401
+// AUTHENTICATION_REQUIRED, TestManualRun_NoPrincipalIsRefused).
+func asRunner(r *http.Request) *http.Request {
+	tenant, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	p := &Principal{ID: "test-runner", Name: "test-runner", Channel: AuthChannelWebCookie, TenantID: tenant}
+	return r.WithContext(context.WithValue(r.Context(), principalContextKey, p))
+}
+
 // allowAllPermFn is an always-allow permission gate for tests that exercise workflow
 // CRUD behavior without caring about RBAC. RegisterWorkflowRoutes fails closed on a
 // nil gate (Issue #4316), so tests that used to rely on that nil meaning "ungated"
@@ -392,7 +401,7 @@ func TestWorkflowHandler_ExecuteWorkflow_WorkflowNotFound_Returns404(t *testing.
 	router := newWorkflowRouter(h)
 
 	req := httptest.NewRequest("POST", "/workflows/nosuchworkflow/execute", nil)
-	req = withTenantContext(req, "test-tenant")
+	req = asRunner(withTenantContext(req, "test-tenant"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -412,7 +421,7 @@ func TestWorkflowHandler_ExecuteWorkflow_ExistingWorkflow_Returns202WithFields(t
 
 	// Execute the workflow
 	req := httptest.NewRequest("POST", "/workflows/exec-wf/execute", nil)
-	req = withTenantContext(req, "test-tenant")
+	req = asRunner(withTenantContext(req, "test-tenant"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -688,7 +697,7 @@ func createAndExecuteWorkflow(t *testing.T, router *mux.Router, eng *workflow.En
 
 	// Execute workflow
 	execReq := httptest.NewRequest("POST", "/workflows/"+wfName+"/execute", bytes.NewReader([]byte("{}")))
-	execReq = withTenantContext(execReq, tenantID)
+	execReq = asRunner(withTenantContext(execReq, tenantID))
 	execRec := httptest.NewRecorder()
 	router.ServeHTTP(execRec, execReq)
 	require.Equal(t, http.StatusAccepted, execRec.Code, "workflow execute must succeed")
@@ -1059,7 +1068,9 @@ func TestWorkflowHandler_UnsetTenantScope_Refused(t *testing.T) {
 	for _, tc := range routes {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(tc.body))
-			req = withUnsetTenantScope(req)
+			// An authenticated principal, so the execute route reaches the scope check
+			// rather than stopping at the missing-principal 401.
+			req = asRunner(withUnsetTenantScope(req))
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 
@@ -1498,7 +1509,7 @@ func inputsWorkflowBody(name string) []byte {
 func postWorkflow(t *testing.T, router *mux.Router, path string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("POST", path, bytes.NewReader(body))
-	req = withTenantContext(req, "test-tenant")
+	req = asRunner(withTenantContext(req, "test-tenant"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
@@ -1979,7 +1990,7 @@ func TestWorkflowHandler_ListWorkflows_LastExecutionIsMostRecent(t *testing.T) {
 
 	createAndExecuteWorkflow(t, router, engine, "recent-wf", "test-tenant", false)
 	time.Sleep(10 * time.Millisecond)
-	req := withTenantContext(httptest.NewRequest("POST", "/workflows/recent-wf/execute", bytes.NewReader([]byte("{}"))), "test-tenant")
+	req := asRunner(withTenantContext(httptest.NewRequest("POST", "/workflows/recent-wf/execute", bytes.NewReader([]byte("{}"))), "test-tenant"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusAccepted, rec.Code)
@@ -2000,11 +2011,11 @@ func TestWorkflowHandler_ListWorkflows_LastExecutionIsMostRecent(t *testing.T) {
 
 const publishedRunDevice = "dev-1"
 
-// publishedRunFleet is a fleet source holding one online device in the publish tenant.
-type publishedRunFleet struct{}
+// publishedRunFleet is a fleet source holding one online device in its tenant.
+type publishedRunFleet struct{ tenant string }
 
-func (publishedRunFleet) GetAllStewards() []fleet.StewardData {
-	return []fleet.StewardData{{ID: publishedRunDevice, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now()}}
+func (p publishedRunFleet) GetAllStewards() []fleet.StewardData {
+	return []fleet.StewardData{{ID: publishedRunDevice, TenantID: p.tenant, Status: "online", LastHeartbeat: time.Now()}}
 }
 
 type publishedRunFixture struct {
@@ -2014,22 +2025,36 @@ type publishedRunFixture struct {
 
 func newPublishedRunFixture(t *testing.T) *publishedRunFixture {
 	t.Helper()
+	return newPublishedRunFixtureIn(t, publishTenant)
+}
+
+// newPublishedRunFixtureIn is newPublishedRunFixture with the fleet's one device in
+// runTenant and the two library scripts in runTenant's library as well as the publish
+// tenant's.
+func newPublishedRunFixtureIn(t *testing.T, runTenant string) *publishedRunFixture {
+	t.Helper()
 	f := newPublishFixture(t)
 	configStore := f.handler.configStore
 
 	library, err := scriptmodule.NewTenantScriptRepository(configStore)
 	require.NoError(t, err)
-	tenantLibrary, err := library.ForTenant(publishTenant)
-	require.NoError(t, err)
-	for _, id := range []string{"inventory", "patch-check"} {
-		require.NoError(t, tenantLibrary.Create(&scriptmodule.VersionedScript{
-			Metadata: &scriptmodule.ScriptMetadata{
-				ID: id, Name: id, Version: &scriptmodule.Version{Major: 1},
-				Shell: scriptmodule.ShellBash, Platform: []string{"linux"},
-			},
-			Content:   "echo " + id + "\n",
-			Signature: &scriptmodule.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
-		}))
+	libraryTenants := []string{publishTenant}
+	if runTenant != publishTenant {
+		libraryTenants = append(libraryTenants, runTenant)
+	}
+	for _, tenantID := range libraryTenants {
+		tenantLibrary, err := library.ForTenant(tenantID)
+		require.NoError(t, err)
+		for _, id := range []string{"inventory", "patch-check"} {
+			require.NoError(t, tenantLibrary.Create(&scriptmodule.VersionedScript{
+				Metadata: &scriptmodule.ScriptMetadata{
+					ID: id, Name: id, Version: &scriptmodule.Version{Major: 1},
+					Shell: scriptmodule.ShellBash, Platform: []string{"linux"},
+				},
+				Content:   "echo " + id + "\n",
+				Signature: &scriptmodule.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+			}))
+		}
 	}
 
 	monitor := scriptmodule.NewExecutionMonitor()
@@ -2041,13 +2066,12 @@ func newPublishedRunFixture(t *testing.T) *publishedRunFixture {
 
 	executor := workflownodes.NewScriptStepExecutor(library, monitor)
 	executor.SetExecutionQueue(queue)
-	executor.SetFleetQuery(fleet.NewMemoryQuery(publishedRunFleet{}))
+	executor.SetFleetQuery(fleet.NewMemoryQuery(publishedRunFleet{tenant: runTenant}))
 
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
 		workflow.WithScriptStepExecutor(executor),
 		workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
-			tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
-			return f.server.VerifyWorkflowPublication(ctx, tenantID, vw)
+			return f.server.VerifyWorkflowPublication(ctx, workflow.PublicationTenant(ctx), vw)
 		}))
 	t.Cleanup(engine.Shutdown)
 

@@ -20,7 +20,7 @@ import (
 
 func postWorkflowAsTenant(t *testing.T, router *mux.Router, method, path, tenantID string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	req := withTenantContext(httptest.NewRequest(method, path, bytes.NewReader(body)), tenantID)
+	req := asRunner(withTenantContext(httptest.NewRequest(method, path, bytes.NewReader(body)), tenantID))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec

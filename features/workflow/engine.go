@@ -235,6 +235,14 @@ func WithPublicationVerifier(verifier PublicationVerifier) EngineOption {
 // executingVersionKey keys the stored version a caller says it is running.
 type executingVersionKey struct{}
 
+// executingVersionOwnerKey keys the tenant that owns the stored version a caller
+// says it is running, when that is not the execution's tenant.
+type executingVersionOwnerKey struct{}
+
+// publicationTenantKey keys the tenant a PublicationVerifier verifies the
+// Publication in, set by the engine for the verifier call only.
+type publicationTenantKey struct{}
+
 // WithExecutingVersion returns a context naming vw, the stored version the caller
 // is about to run with ExecuteWorkflow. The engine verifies vw's Publication at
 // start and, only when it verifies, lets the run's script steps queue outside an
@@ -248,16 +256,44 @@ func WithExecutingVersion(ctx context.Context, vw *VersionedWorkflow) context.Co
 	return context.WithValue(ctx, executingVersionKey{}, vw)
 }
 
-// takeExecutingVersion returns the version ctx names, and a context that no
-// longer names it. ExecuteWorkflow hands the second one to the execution, so a
-// nested run (workflow, error_workflow, composite component) never inherits the
-// parent's Publication.
-func takeExecutingVersion(ctx context.Context) (*VersionedWorkflow, context.Context) {
-	vw, _ := ctx.Value(executingVersionKey{}).(*VersionedWorkflow)
+// WithExecutingVersionOwnedBy is WithExecutingVersion for a version stored in
+// ownerTenant, which may be an ancestor of the tenant the execution runs in. A
+// Publication binds the tenant that owns the version, so the engine verifies it in
+// ownerTenant (PublicationTenant). An empty ownerTenant is WithExecutingVersion.
+func WithExecutingVersionOwnedBy(ctx context.Context, vw *VersionedWorkflow, ownerTenant string) context.Context {
 	if vw == nil {
-		return nil, ctx
+		return ctx
 	}
-	return vw, context.WithValue(ctx, executingVersionKey{}, (*VersionedWorkflow)(nil))
+	ctx = WithExecutingVersion(ctx, vw)
+	if ownerTenant == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, executingVersionOwnerKey{}, ownerTenant)
+}
+
+// PublicationTenant is the tenant a PublicationVerifier verifies in: the owner tenant
+// the caller named with WithExecutingVersionOwnedBy, or else the execution's tenant
+// (ctxkeys.TenantID).
+func PublicationTenant(ctx context.Context) string {
+	if owner, _ := ctx.Value(publicationTenantKey{}).(string); owner != "" {
+		return owner
+	}
+	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
+	return tenantID
+}
+
+// takeExecutingVersion returns the version ctx names and its owner tenant, and a
+// context that names neither. ExecuteWorkflow hands that context to the execution,
+// so a nested run (workflow, error_workflow, composite component) never inherits
+// the parent's Publication.
+func takeExecutingVersion(ctx context.Context) (*VersionedWorkflow, string, context.Context) {
+	vw, _ := ctx.Value(executingVersionKey{}).(*VersionedWorkflow)
+	owner, _ := ctx.Value(executingVersionOwnerKey{}).(string)
+	if vw == nil && owner == "" {
+		return nil, "", ctx
+	}
+	ctx = context.WithValue(ctx, executingVersionKey{}, (*VersionedWorkflow)(nil))
+	return vw, owner, context.WithValue(ctx, executingVersionOwnerKey{}, "")
 }
 
 // ErrScriptStepNotRestricted is returned when a script step would run in an
@@ -359,8 +395,10 @@ func nestedSteps(step Step) []Step {
 // Publication is verified at each start and nothing is cached: a passkey removed
 // during a run does not stop that run, but the next start is refused. It is false
 // when the caller named no version, the engine has no verifier, the workflow is
-// not the named version's definition, or the verifier refuses.
-func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, vw *VersionedWorkflow) bool {
+// not the named version's definition, or the verifier refuses. owner is the tenant
+// that holds the version when it is not the execution's tenant; the verifier reads
+// it through PublicationTenant.
+func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, vw *VersionedWorkflow, owner string) bool {
 	if vw == nil || e.publicationVerifier == nil {
 		return false
 	}
@@ -369,7 +407,11 @@ func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, 
 	if vw.Name != workflow.Name || !reflect.DeepEqual(vw.Steps, workflow.Steps) {
 		return false
 	}
-	if err := e.publicationVerifier(ctx, vw); err != nil {
+	verifyCtx := ctx
+	if owner != "" {
+		verifyCtx = context.WithValue(ctx, publicationTenantKey{}, owner)
+	}
+	if err := e.publicationVerifier(verifyCtx, vw); err != nil {
 		e.logger.WarnCtx(ctx, "Workflow publication did not verify; script steps will be refused",
 			"operation", "workflow_publication_verify",
 			"workflow", logging.SanitizeLogValue(workflow.Name),
@@ -379,20 +421,19 @@ func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, 
 	return true
 }
 
-func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, opts RestrictedOptions) (*WorkflowExecution, error) {
-	// The version the caller named is for this execution only: take it out of the
-	// context the execution runs under, so a nested run never inherits it.
-	version, ctx := takeExecutingVersion(ctx)
-
+// admitWorkflow runs the checks a workflow must pass before an execution starts and
+// returns whether its Publication verified and its resolved inputs. version and owner
+// are the stored version the caller named and the tenant that owns it.
+func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, version *VersionedWorkflow, owner string) (bool, map[string]interface{}, error) {
 	// A script step runs only in a restricted execution or from a version a human
 	// published. Refuse before anything starts so nothing is queued;
 	// executeScriptStep checks again for steps reached through a path this walk
 	// cannot see.
 	publicationVerified := false
 	if restricted == nil && containsScriptStep(workflow.Steps) {
-		publicationVerified = e.verifyExecutingVersion(ctx, workflow, version)
+		publicationVerified = e.verifyExecutingVersion(ctx, workflow, version, owner)
 		if !publicationVerified {
-			return e.recordRejectedExecution(ctx, workflow, ErrScriptStepNotRestricted), ErrScriptStepNotRestricted
+			return false, nil, ErrScriptStepNotRestricted
 		}
 	}
 
@@ -401,7 +442,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// restricted run, so there is no restricted execution without validation.
 	if restricted != nil {
 		if err := e.validateRestrictedWorkflow(ctx, workflow); err != nil {
-			return e.recordRejectedExecution(ctx, workflow, err), err
+			return false, nil, err
 		}
 	}
 
@@ -411,9 +452,38 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// error is recorded and returned alongside the *InputsError.
 	resolvedInputs, inputErr := workflow.ResolveInputs(variables)
 	if inputErr != nil {
-		return e.recordRejectedExecution(ctx, workflow, inputErr), inputErr
+		return false, nil, inputErr
 	}
-	variables = resolvedInputs
+	return publicationVerified, resolvedInputs, nil
+}
+
+func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables map[string]interface{}, restricted *RestrictedRun, opts RestrictedOptions) (*WorkflowExecution, error) {
+	// The version the caller named is for this execution only: take it out of the
+	// context the execution runs under, so a nested run never inherits it.
+	version, owner, ctx := takeExecutingVersion(ctx)
+
+	// Resolve the caller's authenticated tenant from the canonical context key —
+	// never from logging.ExtractTenantFromContext, a logging-only accessor never
+	// meant to gate authorization decisions (Issue #4326) — and inject it into
+	// the execution so step executors can authorize tenant-scoped actions
+	// against it instead of trusting workflow-author-controlled data
+	// (execution.Variables / step.Config) (Issue #4338).
+	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
+
+	// The run record the caller named is this execution's; the nested runs it
+	// starts inherit it without the version.
+	record, ctx := takeRunRecord(ctx, tenantID)
+
+	// The Publication is verified in the owner the caller named for the version, and
+	// the definition is read from the record's owner: one value, or no start.
+	err := checkVersionOwner(tenantID, version, owner, record)
+	var publicationVerified bool
+	if err == nil {
+		publicationVerified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, version, owner)
+	}
+	if err != nil {
+		return e.recordRejectedExecution(ctx, workflow, err, record), err
+	}
 
 	// Clone steps before assigning IDs so each execution has its own private
 	// copy of the Step structs. Without this, concurrent calls share the same
@@ -432,7 +502,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	} else {
 		execCtx, cancel = context.WithCancel(ctx)
 	}
-	execCtx = withComposedWorkflowBudget(execCtx)
+	execCtx = withNestedRunRecord(withComposedWorkflowBudget(execCtx), record)
 
 	// A restricted run carries its bounds and guard in its context, so every step
 	// reaches them. The wall-time timer starts here and stops with the run.
@@ -447,20 +517,13 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		mergedVars[k] = v
 	}
 
-	// Resolve the caller's authenticated tenant from the canonical context key —
-	// never from logging.ExtractTenantFromContext, a logging-only accessor never
-	// meant to gate authorization decisions (Issue #4326) — and inject it into
-	// the execution so step executors can authorize tenant-scoped actions
-	// against it instead of trusting workflow-author-controlled data
-	// (execution.Variables / step.Config) (Issue #4338).
-	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
-
 	execution := &WorkflowExecution{
 		ID:                  executionID,
 		WorkflowName:        workflow.Name,
 		TenantID:            tenantID,
 		Restricted:          restricted,
 		PublicationVerified: publicationVerified,
+		Record:              record,
 		Status:              StatusPending,
 		StartTime:           time.Now(),
 		StepResults:         make(map[string]StepResult),
@@ -1540,6 +1603,57 @@ func contains(str, substr string) bool {
 }
 
 // executeFanOutStep executes a fan-out step that distributes work across multiple parallel branches
+// runFanOutWorker runs one fan-out worker: a copy of the worker template over one data
+// item, in an execution derived from the parent (derivedExecution), so the worker keeps
+// the run tenant and the run record. It returns the worker's result.
+func (e *Engine) runFanOutWorker(workCtx context.Context, step Step, execution *WorkflowExecution, index int, dataItem interface{}) fanOutResult {
+	config := step.FanOut
+
+	// Create a copy of the worker template
+	workerStep := config.WorkerTemplate
+	workerStep.Name = fmt.Sprintf("%s_worker_%d", step.Name, index)
+	workerStep.ID = fmt.Sprintf("%s.w%d", step.ID, index)
+
+	// Create new execution context for the worker
+	workerExecution := execution.derivedExecution(
+		fmt.Sprintf("%s_worker_%d", execution.ID, index),
+		fmt.Sprintf("%s_worker_%d", execution.WorkflowName, index),
+		workCtx)
+
+	// Set the current data item in a variable (default name is "item")
+	itemVarName := "item"
+	if config.ResultVariable != "" {
+		itemVarName = config.ResultVariable + "_item"
+	}
+	workerExecution.SetVariable(itemVarName, dataItem)
+	workerExecution.SetVariable("index", index)
+
+	// Process step variables
+	for varName, varValue := range workerStep.Variables {
+		workerExecution.SetVariable(varName, varValue)
+	}
+
+	// Execute the worker step
+	err := e.executeStep(workCtx, workerStep, workerExecution)
+
+	result := fanOutResult{Index: index}
+	if err != nil {
+		result.Error = err
+		return result
+	}
+	// Get the result from the worker execution
+	if config.ResultVariable != "" {
+		if value, exists := workerExecution.GetVariable(config.ResultVariable); exists {
+			result.Value = value
+		}
+	}
+	// Also capture step result
+	if stepResult, exists := workerExecution.GetStepResult(workerStep.ID); exists {
+		result.StepResult = stepResult
+	}
+	return result
+}
+
 func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *WorkflowExecution) error {
 	if step.FanOut == nil {
 		return NewWorkflowError(
@@ -1610,55 +1724,7 @@ func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *Wo
 				defer func() { semaphore <- struct{}{} }()
 			}
 
-			// Create a copy of the worker template
-			workerStep := config.WorkerTemplate
-			workerStep.Name = fmt.Sprintf("%s_worker_%d", step.Name, index)
-			workerStep.ID = fmt.Sprintf("%s.w%d", step.ID, index)
-
-			// Create new execution context for the worker
-			workerExecution := &WorkflowExecution{
-				ID:           fmt.Sprintf("%s_worker_%d", execution.ID, index),
-				WorkflowName: fmt.Sprintf("%s_worker_%d", execution.WorkflowName, index),
-				TenantID:     execution.TenantID,
-				Status:       StatusPending,
-				StartTime:    time.Now(),
-				StepResults:  make(map[string]StepResult),
-				Variables:    execution.GetVariables(),
-				Context:      workCtx,
-			}
-
-			// Set the current data item in a variable (default name is "item")
-			itemVarName := "item"
-			if config.ResultVariable != "" {
-				itemVarName = config.ResultVariable + "_item"
-			}
-			workerExecution.SetVariable(itemVarName, dataItem)
-			workerExecution.SetVariable("index", index)
-
-			// Process step variables
-			for varName, varValue := range workerStep.Variables {
-				workerExecution.SetVariable(varName, varValue)
-			}
-
-			// Execute the worker step
-			err := e.executeStep(workCtx, workerStep, workerExecution)
-
-			result := fanOutResult{Index: index}
-			if err != nil {
-				result.Error = err
-			} else {
-				// Get the result from the worker execution
-				if config.ResultVariable != "" {
-					if value, exists := workerExecution.GetVariable(config.ResultVariable); exists {
-						result.Value = value
-					}
-				}
-				// Also capture step result
-				if stepResult, exists := workerExecution.GetStepResult(workerStep.ID); exists {
-					result.StepResult = stepResult
-				}
-			}
-
+			result := e.runFanOutWorker(workCtx, step, execution, index, dataItem)
 			resultsChan <- result
 		}(i, item)
 	}
@@ -1742,16 +1808,36 @@ func retryConfigForStep(step Step) *RetryConfig {
 	return nil
 }
 
-// recordRejectedExecution stores an execution that failed before starting
-// (its inputs violated the workflow's declaration) so the failure is visible
-// in the execution history. No steps run.
-func (e *Engine) recordRejectedExecution(ctx context.Context, workflow Workflow, cause error) *WorkflowExecution {
+// rejectionReason names why a start was refused, for the rejection log.
+func rejectionReason(cause error) string {
+	var inputs *InputsError
+	switch {
+	case errors.As(cause, &inputs):
+		return "invalid_inputs"
+	case errors.Is(cause, ErrExecutingVersionOwnerMismatch):
+		return "executing_version_owner_mismatch"
+	case errors.Is(cause, ErrScriptStepNotRestricted):
+		return "script_step_not_permitted"
+	}
+	var restricted *RestrictedWorkflowError
+	if errors.As(cause, &restricted) {
+		return "restricted_validation_failed"
+	}
+	return "refused"
+}
+
+// recordRejectedExecution stores an execution that failed before starting (its
+// inputs violated the workflow's declaration, a script step was not permitted, a
+// restricted run failed validation, or the executing version's owner did not match
+// the run record) so the failure is visible in the execution history. No steps run.
+func (e *Engine) recordRejectedExecution(ctx context.Context, workflow Workflow, cause error, record *RunRecord) *WorkflowExecution {
 	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
 	execCtx, cancel := context.WithCancel(ctx)
 	execution := &WorkflowExecution{
 		ID:           generateExecutionID(),
 		WorkflowName: workflow.Name,
 		TenantID:     tenantID,
+		Record:       record,
 		Status:       StatusPending,
 		StartTime:    time.Now(),
 		StepResults:  make(map[string]StepResult),
@@ -1769,8 +1855,9 @@ func (e *Engine) recordRejectedExecution(ctx context.Context, workflow Workflow,
 	e.mutex.Unlock()
 	e.persistExecution(execution)
 
-	e.logger.WithTenant(tenantID).WarnCtx(ctx, "Workflow execution rejected: invalid inputs",
+	e.logger.WithTenant(tenantID).WarnCtx(ctx, "Workflow execution rejected before any step",
 		"operation", "workflow_execute",
+		"reason", rejectionReason(cause),
 		"execution_id", execution.ID,
 		"workflow", logging.SanitizeLogValue(workflow.Name),
 		"error", logging.SanitizeLogValue(cause.Error()))

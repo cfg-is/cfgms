@@ -3217,6 +3217,17 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 	return executor
 }
 
+// enginePublicationVerifier adapts the controller's Publication check to the engine's
+// verifier. It verifies in workflow.PublicationTenant: the tenant that owns the version
+// when the caller named one (a manual run in a descendant of the owner), otherwise the
+// execution's tenant (ctxkeys.TenantID). A Publication binds the owner tenant, so a
+// version run in a client tenant is never checked against the client tenant.
+func enginePublicationVerifier(verify func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error) workflow.PublicationVerifier {
+	return func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+		return verify(ctx, workflow.PublicationTenant(ctx), vw)
+	}
+}
+
 // initializeWorkflowHandler creates the workflow engine, trigger manager, and API handler.
 // Returns nil, nil on failure so the controller starts without workflow support rather than failing.
 // secrets is the controller's central secret store (Issue #2374); it is threaded through
@@ -3268,13 +3279,10 @@ func initializeWorkflowHandler(
 	engineOpts = append(engineOpts, workflow.WithScriptStepExecutor(scriptExecutor))
 	// A script step runs outside an automation grant only from a version a human
 	// published with a tap: the engine verifies the Publication at each start through
-	// the controller's account and permission lookups, in the tenant the caller put on
-	// the context.
+	// the controller's account and permission lookups, in the tenant that owns the
+	// version (enginePublicationVerifier).
 	if verify := scriptDeps.VerifyPublication; verify != nil {
-		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
-			tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
-			return verify(ctx, tenantID, vw)
-		}))
+		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(enginePublicationVerifier(verify)))
 	}
 	workflowEngine := workflow.NewEngine(moduleFactory, logger, secrets, nil, nil, setHARoleExecutor, moveResourceToClusterExecutor, engineOpts...)
 	// Composed workflows (nested steps, error workflows, components) resolve by

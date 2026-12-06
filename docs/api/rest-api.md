@@ -2809,13 +2809,29 @@ Workflow endpoints are registered only when a `WorkflowHandler` is wired in via 
 
 **Tenant scope:** A tenant-scoped caller's workflows live in its own tenant. A root-scoped caller's workflows live in the deployment's root tenant; it may select another tenant with the `tenant` query parameter (`?tenant=<id>`) on any workflow route, and a client tenant selected that way requires an active tenant crossing (`401` with `WWW-Authenticate: ... required="tenant-crossing"` otherwise; `404` for an unknown tenant). When no root tenant can be resolved, a root-scoped request without `?tenant=` returns `400`. An execution runs under the tenant its workflow was resolved in, so its tenant-scoped steps (script dispatch, config writes) act on that tenant's own devices only. The crossing is checked when the execution starts; an execution already running continues to completion if the crossing expires meanwhile, and later requests for that tenant are challenged again.
 
-**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the executing tenant — never another tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
+**Target tenant for tenant-scoped callers:** on the read and run routes — `GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`, `POST /api/v1/workflows/{id}/execute`, `GET /api/v1/workflows/{id}/executions`, `GET /api/v1/workflows/{id}/executions/{exec_id}` and `POST /api/v1/workflows/{id}/executions/{exec_id}/cancel` — a tenant-scoped caller may pass `?tenant=<id>` naming its own tenant or one of its descendants. The request then acts in that tenant with the caller's own permissions: executions run, are stored and are read and cancelled under it. Any other value — a sibling, the caller's parent, another MSP's tenant, an unknown ID, an empty value or a repeated parameter — returns `404` with the same body an unknown tenant returns (`{"error":{"code":"TENANT_NOT_FOUND","message":"Tenant not found"},"timestamp":"..."}`), so the response never says whether the tenant exists. A caller whose own tenant is the root tenant without being root-scoped (an API key minted with no tenant, an account created in the root tenant) is held to the ADR-025 boundary like a root-scoped caller: any tenant below the root needs an active crossing, and without one the route answers the same `401` crossing challenge a root-scoped caller gets. Whether a caller lives in the root tenant is decided from its own tenant record (no parent, confirmed as the deployment's root); when that cannot be decided, a `?tenant=` naming another tenant answers `503` `SERVICE_UNAVAILABLE` and nothing is read or started. Without `?tenant=` the caller's own tenant is used, as before. A refused `?tenant=` is audited under the caller's own tenant with the requested value sanitized, as a denied `workflow.run` on execute and a denied `workflow.target_refused` on the other five routes; the record does not say whether that tenant exists. The write routes (create, update, delete, validate, parse and render, approvals) and the trigger routes ignore `?tenant=` for a tenant-scoped caller and always act in its own tenant.
+
+**Name resolution in a target tenant:** a workflow name resolves along the chain from the target tenant up to the caller's own tenant. Nothing above the caller's own tenant is consulted. When the target differs from the caller's own tenant, a name is never resolved silently between holders:
+
+- `?origin=<tenant id>` (get, execute, execution list, execution get, cancel) names the tenant of the chain whose workflow is meant. An origin that is not on the chain, or does not hold the name, gets the answer an unknown workflow gets on that route.
+- Without `origin`, a name held only by the caller's own tenant resolves to that tenant's latest version (the latest non-deprecated one; a tenant holding only deprecated versions is a holder and resolves to its latest). A name held by more than one tenant of the chain, or only by the target or a tenant between the target and the caller, answers `409` with `{"error":"...","code":"WORKFLOW_NAME_AMBIGUOUS","holders":["<nearest>","..."]}`; every holder is inside the caller's subtree. Nothing starts.
+- Execution routes show a run only when the tenant that owns its definition (the run record's `owner_tenant`, else the run tenant) is a holder of the name for the request: the holder `origin` names, or every holder of the name on the chain (in the caller's own tenant, that tenant). Creating a workflow of the same name therefore never reveals or cancels another tenant's run. In a targeted request a name the request cannot resolve answers the `404` an unknown workflow gets on the execution list, whether or not runs of that name exist.
+
+For a caller acting in its own tenant the chain is that tenant alone and nothing changes. A root-scoped caller's selected tenant, and the target of a caller whose own tenant is the root tenant, resolve names in that tenant only.
+
+**Composed workflows:** a nested `workflow` step, a step's `error_workflow` and a composite component reference another workflow by `workflow_name`, which resolves to the latest version stored in the tenant that owns the running definition: the executing tenant for its own workflow, and the owner tenant for a workflow inherited from an ancestor. A run tenant therefore cannot substitute a workflow of its own for a step of a definition it does not own, and a name never resolves to an unrelated tenant's workflow. A definition that references a workflow by `workflow_path` is refused with `400`; the controller never loads workflow definitions from its filesystem.
 
 #### GET /api/v1/workflows
 
-List workflow definitions for the calling tenant.
+List workflow definitions for the calling tenant, or for the tenant named with `?tenant=` (see [target tenant](#workflow-engine)).
 
 **Authentication:** Required
+
+**Parameters:**
+
+- `tenant` (query, optional): target tenant in the caller's subtree.
+
+For a target tenant other than the caller's own, the list holds every holder's entry: a name held by several tenants of the chain is listed once per holder. Each entry carries `"origin_tenant": "<holder tenant ID>"`, and an entry held by an ancestor of the target also carries `"inherited": true`. In the caller's own tenant neither field appears.
 
 
 The `workflows` key is always a JSON array — never `null`. When the tenant has no
@@ -2867,13 +2883,18 @@ A definition with a `script` step, at any depth, whose `config` sets `generate_a
 
 #### GET /api/v1/workflows/{id}
 
-Get the latest version of a workflow by name.
+Get the latest version of a workflow by name, resolved as described in [name resolution](#workflow-engine).
 
 **Authentication:** Required
 
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+
+- `origin` (query, optional): holder tenant on the chain (see [name resolution](#workflow-engine))
+
+In a target tenant the response carries `"origin_tenant"`, and `"inherited": true` when the holder is an ancestor. A name held by more than one tenant of the chain without `origin` is `409` `WORKFLOW_NAME_AMBIGUOUS`.
 
 **Response:** `200 OK`
 
@@ -2943,9 +2964,15 @@ Trigger immediate execution of a workflow.
 
 **Required permission:** `workflow:execute`, strong assurance with a presence tap for a human session. Saving a workflow (`POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, permission `workflow:write`) takes the same tap. Scoped API keys and triggers need no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
+A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the latest version of the holder the [name resolution](#workflow-engine) picks; an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
+
+Each run is audited as `workflow.run` under the run tenant, naming the actor, the workflow, the version, the owner tenant when inherited, the execution ID and the result. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant.
+
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+- `origin` (query, optional): holder tenant on the chain
 
 **Request Body (optional):**
 
@@ -2967,9 +2994,25 @@ Trigger immediate execution of a workflow.
   "execution_id": "exec-abc123",
   "workflow_name": "patch-linux-fleet",
   "status": "running",
-  "start_time": "2026-07-07T12:00:00Z"
+  "start_time": "2026-07-07T12:00:00Z",
+  "tenant_id": "client-1",
+  "run_record": {
+    "started_by": { "kind": "user", "id": "operator-account-id" },
+    "authority": "caller",
+    "version": "1.2.0",
+    "owner_tenant": "msp-a"
+  }
 }
 ```
+
+**Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
+
+- `started_by.kind` — `user` (a person's session), `api_key`, `automation_grant`, or `trigger` (reserved; schedules and triggers do not set a record yet). `started_by.id` is the account, API key or grant ID.
+- `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run. `owner` is reserved for schedule and trigger runs.
+- `version` — the semantic version that ran.
+- `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
+
+The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (triggers, the registration hook) omit the field.
 
 **Response:** `400 Bad Request` when the supplied inputs violate the workflow's
 declared inputs. No execution is started. Each entry in `fields` names the
@@ -2987,13 +3030,17 @@ input and the rule it broke; the supplied value is never echoed.
 
 #### GET /api/v1/workflows/{id}/executions
 
-List all execution records for a workflow.
+List all execution records for a workflow in the caller's tenant, or in the tenant named with `?tenant=`.
 
 **Authentication:** Required
 
 **Parameters:**
 
 - `id` (path): Workflow name
+- `tenant` (query, optional): target tenant in the caller's subtree
+- `origin` (query, optional): keep only runs of the workflow this holder tenant owns
+
+Each execution carries `tenant_id` and, when one was recorded, `run_record` (see [execute](#post-apiv1workflowsidexecute)).
 
 **Response:**
 
@@ -3019,12 +3066,14 @@ List all execution records for a workflow.
 Get the status and details of a specific workflow execution.
 
 **Authentication:** Required  
-The requesting tenant must own the workflow — cross-tenant lookups return `403 Forbidden`.
+The workflow name must resolve for the request tenant (its own workflow or one inherited along the chain to the caller's tenant) — otherwise `403 Forbidden`.
 
 **Parameters:**
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
+- `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
+- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
 
 **Response:** `200 OK`
 
@@ -3056,6 +3105,8 @@ Cross-tenant cancellations return `403 Forbidden`. Already-terminal executions r
 
 - `id` (path): Workflow name
 - `exec_id` (path): Execution ID
+- `tenant` (query, optional): target tenant in the caller's subtree; the execution must belong to that tenant
+- `origin` (query, optional): holder tenant on the chain; a run of another holder's workflow is `404`
 
 **Response:** `200 OK`
 
@@ -3566,7 +3617,7 @@ Every queued command carries the owner tenant, version and approval hash that we
 
 Starts one pinned workflow version as a restricted execution under the run tenant. Body: `version` (required, an exact semantic version; there is no latest) and `inputs` (values for the workflow's declared inputs, at most 64, each at most 4096 encoded bytes). The restricted mode, the run, the grant and the ceiling are never request fields.
 
-`202 Accepted`: `execution_id`, `tenant_id`, `owner_tenant`, `workflow_name`, `version`, `approval_hash` and `status`. Read it with `/executions/{exec_id}`.
+`202 Accepted`: `execution_id`, `tenant_id`, `owner_tenant`, `workflow_name`, `version`, `approval_hash` and `status`. Read it with `/executions/{exec_id}`. The execution's `run_record` names `started_by` `{"kind": "automation_grant", "id": "<grant ID>"}`, `authority` `grant`, the `version` and, for an inherited version, `owner_tenant` (see [run record](#post-apiv1workflowsidexecute)).
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -3654,7 +3705,7 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 
 A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
 
-Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results.
+Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results. A published run reads, pins and dispatches the script version from the library of the tenant that owns the workflow version: the run tenant for its own workflow, the owner tenant for an ancestor's version run in a descendant. A same-id script in the run tenant's library is never used for an ancestor's version, and a script only the run tenant holds is not found for it.
 
 #### cfg commands
 

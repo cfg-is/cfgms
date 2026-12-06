@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.10.6] - Unreleased
 
+### Added
+
+- A tenant-scoped caller can name one tenant in its own subtree with `?tenant=<id>` on the
+  workflow list, get, execute, execution list, execution get and cancel routes, and acts there with
+  its own permissions. A workflow name resolves from that tenant up to the caller's own tenant,
+  nearest holder first; list and get mark entries inherited from an ancestor with `origin_tenant`
+  and `inherited: true`. A tenant outside the caller's subtree, or unknown, answers the same `404`
+  `TENANT_NOT_FOUND`; a caller whose own tenant is the root tenant needs an ADR-025 crossing for any
+  tenant below the root. In a targeted request a name held by more than one tenant of the chain
+  answers `409` `WORKFLOW_NAME_AMBIGUOUS` until `?origin=<tenant>` names the holder (a single holder
+  is used without `origin` only when it is the caller's own tenant), and the list shows every
+  holder's entry. Execution reads and cancel show a run only to requests for which its definition
+  owner holds the name; a root-tenant caller is refused with `503` when its root-tenant membership
+  cannot be confirmed. A refused target is audited. The write and trigger routes ignore the
+  parameter for such a caller (Issue #6490).
+- Manual and automation-grant workflow executions carry a durable `run_record`: who started the run
+  (`user`, `api_key` or `automation_grant`, with the ID), the authority (`caller` or `grant`), the
+  version that ran and the owner tenant when it differs from the run tenant. A manual run is audited
+  as `workflow.run` (Issue #6490).
+
+### Changed
+
+- `POST /api/v1/workflows/{id}/execute` refuses a request with no authenticated principal with
+  `401` `AUTHENTICATION_REQUIRED`, and its `202` body gains `tenant_id` and `run_record`
+  (Issue #6490).
+- For a run whose workflow version is owned by another tenant (an ancestor's version run in a
+  descendant), nested workflow references resolve in the owner tenant's store, and published script
+  steps read, pin and dispatch their scripts from the owner tenant's library. Automation-grant runs
+  are unaffected: restricted runs refuse nested workflow steps (Issue #6490).
+
 ### Removed
 
 - The public installer download no longer falls back to an artifact uploaded under a tenant

@@ -55,6 +55,9 @@ type executionPayload struct {
 	ExecutionTrace []ExecutionStep       `json:"execution_trace,omitempty"`
 	Error          string                `json:"error,omitempty"`
 	ErrorDetails   *WorkflowError        `json:"error_details,omitempty"`
+	// RunRecord is additive: a payload written before it existed loads with no
+	// record, and a reader that predates it ignores the field.
+	RunRecord *RunRecord `json:"run_record,omitempty"`
 }
 
 // scrubErrorDetails returns a copy of err without variable state or stack frames,
@@ -104,6 +107,7 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		ExecutionTrace: trace,
 		Error:          execution.GetError(),
 		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
+		RunRecord:      execution.Record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -143,6 +147,7 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		ExecutionTrace: p.ExecutionTrace,
 		Error:          p.Error,
 		ErrorDetails:   p.ErrorDetails,
+		Record:         p.RunRecord,
 	}
 	if ex.StepResults == nil {
 		ex.StepResults = make(map[string]StepResult)
@@ -237,6 +242,30 @@ func (e *Engine) GetExecution(ctx context.Context, tenantID, executionID string)
 	return executionFromRecord(rec)
 }
 
+// storedRunRecord returns the run record the durable store holds for the execution.
+// No store, no such execution and a stored execution without a record are (nil, nil).
+// A failed read or an undecodable payload is an error: the caller must then not write
+// the execution, or the write would replace a record it could not see.
+func (e *Engine) storedRunRecord(tenantID, executionID string) (*RunRecord, error) {
+	if e.executionStore == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
+	defer cancel()
+	rec, err := e.executionStore.Get(ctx, tenantID, executionID)
+	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read execution: %w", err)
+	}
+	stored, err := executionFromRecord(rec)
+	if err != nil {
+		return nil, err
+	}
+	return stored.Record, nil
+}
+
 // ListExecutions returns tenantID's executions, newest first: the durable history
 // plus any run this node owns, the live state winning for a run in both.
 func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*WorkflowExecution, error) {
@@ -294,6 +323,7 @@ func copyExecution(execution *WorkflowExecution) *WorkflowExecution {
 		ExecutionTrace: execution.GetExecutionTrace(),
 		Error:          terminal.Error,
 		ErrorDetails:   terminal.ErrorDetails,
+		Record:         copyRunRecord(execution.Record),
 		Context:        execution.Context,
 		Cancel:         execution.Cancel,
 	}
