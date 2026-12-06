@@ -1201,6 +1201,8 @@ trustworthiness rests on where the four values come from: the CLI's own authenti
 lodge call, a channel the browser never touches and cannot rewrite, not a value the
 relay page passes to `finish` on its own authority.
 
+> Note (2026-12-06): the bound path and the request path are compared in their escaped (percent-encoded) form, because a decoded comparison cannot tell `/a%2Fb` from `/a/b` (Issue #6635).
+
 The binding is only as good as what the admin is shown, so **the consent display is the
 binding and nothing else.** The lodge API accepts no human-readable description field,
 and `GET /api/v1/cli-presence/{id}` returns no such field to render. The reason is the
