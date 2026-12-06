@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every workflow trigger has an owner and one pinned, published workflow version, and every fire
+  (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
+  trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still
+  holds `workflow:execute` in the trigger's tenant, and the pinned version exists and its
+  publication verifies. The check reads the trigger and the owner's account fresh from the store,
+  and an owner account in the root tenant needs a tenant crossing for any other tenant. The pin is
+  the content (`workflow_hash`): a pinned version overwritten in place and published again does not
+  run until it is pinned again. The run executes the pinned version on the owner's authority. A
+  disabled owner stops the trigger at once, a deleted owner after five minutes of being missing
+  (each fire in between is refused); each fire is shown as `last_fire` (`started`,
+  `refused` or `failed`), a stop as `stopped`, and audited as `trigger.fire`.
+  `POST /api/v1/triggers/{id}/claim` takes a trigger over (it requires `workflow_version` and makes a
+  trigger the check stopped active again), and
+  `GET /api/v1/triggers?attention=` lists triggers with no owner, no pinned version or a stop
+  (Issue #6490).
 - An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
   (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
   `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as
@@ -57,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /api/v1/workflows/fanouts/{x}` reads a fan-out record, so a workflow named `fanouts` can no
   longer be read or have its executions listed through them. Create, update, delete and execute of
   such a workflow are unchanged (Issue #6490).
+- **Breaking:** existing workflow triggers have no owner and no pinned version and stop firing until
+  a person claims them (`POST /api/v1/triggers/{id}/claim`) and pins a published version; the
+  creator is not taken as the owner. `POST /api/v1/triggers` and the claim need `workflow_version`, an
+  exact published version of the workflow, and a trigger runs that version instead of the latest. Run now
+  of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
 
 ## [0.10.6] - Unreleased
 

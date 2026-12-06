@@ -16,7 +16,7 @@ import "github.com/cfgis/cfgms/pkg/session"
 // automationPermissions is.
 var triggerPermissions = []string{
 	"trigger:create", // POST /api/v1/triggers
-	"trigger:update", // PUT /api/v1/triggers/{id}
+	"trigger:update", // PUT /api/v1/triggers/{id}, POST /api/v1/triggers/{id}/claim
 }
 
 func init() {

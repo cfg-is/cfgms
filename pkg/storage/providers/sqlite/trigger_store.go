@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -20,6 +21,32 @@ type SQLiteTriggerStore struct {
 
 // Compile-time assertion that SQLiteTriggerStore satisfies TriggerStore.
 var _ business.TriggerStore = (*SQLiteTriggerStore)(nil)
+
+// Compile-time assertion that SQLiteTriggerStore offers the conditional state update.
+var _ business.TriggerStateUpdater = (*SQLiteTriggerStore)(nil)
+
+// UpdateTriggerState changes the status and payload of an existing trigger while its
+// updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
+func (s *SQLiteTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+	if id == "" {
+		return false, fmt.Errorf("sqlite: trigger ID is required")
+	}
+	next := expectedUpdatedAt
+	if !newUpdatedAt.IsZero() {
+		next = newUpdatedAt
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE triggers SET status = ?, payload = ?, updated_at = ? WHERE id = ? AND updated_at = ?`,
+		status, payload, formatTime(next), id, formatTime(expectedUpdatedAt))
+	if err != nil {
+		return false, fmt.Errorf("sqlite: failed to update trigger %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("sqlite: failed to update trigger %s: %w", id, err)
+	}
+	return n == 1, nil
+}
 
 // Close closes the underlying database connection.
 func (s *SQLiteTriggerStore) Close() error {

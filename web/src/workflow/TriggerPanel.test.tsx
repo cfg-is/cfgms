@@ -7,10 +7,11 @@
  * fields, edit form, and enable/disable toggle.
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import TriggerPanel from './TriggerPanel.tsx'
+import { triggerReasonSentence } from './useTriggers.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -145,6 +146,9 @@ describe('TriggerPanel — create form', () => {
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), {
       target: { value: 'wf-1' },
     })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), {
+      target: { value: '1.0.0' },
+    })
 
     // Mock create response + list refresh
     fetchMock.mockResolvedValueOnce(
@@ -178,6 +182,9 @@ describe('TriggerPanel — create form', () => {
     })
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), {
       target: { value: 'wf-1' },
+    })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), {
+      target: { value: '1.0.0' },
     })
 
     // Server rejects the create with a 409 and an error body.
@@ -255,6 +262,9 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), {
       target: { value: 'wf-1' },
     })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), {
+      target: { value: '1.0.0' },
+    })
     fireEvent.change(screen.getByTestId('trigger-type-select'), {
       target: { value: 'schedule' },
     })
@@ -301,6 +311,9 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     })
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), {
       target: { value: 'wf-1' },
+    })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), {
+      target: { value: '1.0.0' },
     })
     fireEvent.change(screen.getByTestId('trigger-type-select'), {
       target: { value: 'webhook' },
@@ -825,6 +838,7 @@ describe('TriggerPanel — presence tap', () => {
     fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
     fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'new-trigger' } })
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
     fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
 
     await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
@@ -860,6 +874,7 @@ describe('TriggerPanel — presence tap', () => {
     fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
     fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'new-trigger' } })
     fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
     fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
 
     await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
@@ -919,5 +934,785 @@ describe('TriggerPanel — presence tap', () => {
     })
     expect(screen.queryByTestId('step-up-overlay')).toBeNull()
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes('presence'))).toBe(false)
+  })
+})
+
+// ── Owner and pinned version (Issue #6490) ───────────────────────────────────
+// Every trigger has an owner and a pinned published workflow version. A trigger
+// without them does not fire until a person claims it; the controller stops a
+// trigger whose owner was disabled or deleted.
+
+interface Sent {
+  method: string
+  url: string
+  body: unknown
+  token: string | null
+}
+
+/*
+ * A routed fetch: GET /api/v1/triggers answers `list()` (any query), presence routes
+ * answer the shared passkey step, and `extra` answers anything else first.
+ */
+function routeFetch(
+  list: () => object[],
+  extra: (method: string, url: string, init?: RequestInit) => Response | Promise<Response> | undefined = () => undefined,
+): Sent[] {
+  const sent: Sent[] = []
+  fetchMock.mockImplementation((input, init) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const presence = presenceRoutes(url)
+    if (presence) return Promise.resolve(presence)
+    sent.push({
+      method,
+      url,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      token: new Headers(init?.headers).get('X-Presence-Token'),
+    })
+    const answer = extra(method, url, init)
+    if (answer !== undefined) return Promise.resolve(answer)
+    if (method === 'GET' && url.startsWith('/api/v1/triggers')) {
+      return Promise.resolve(makeTriggersResponse(list()))
+    }
+    return Promise.resolve(json(404, { error: 'unexpected request ' + method + ' ' + url }))
+  })
+  return sent
+}
+
+function renderWithWorkflow(workflowName: string) {
+  return render(
+    <MemoryRouter>
+      <AuthProvider>
+        <TriggerPanel onClose={vi.fn()} workflowName={workflowName} />
+      </AuthProvider>
+    </MemoryRouter>,
+  )
+}
+
+const posts = (sent: Sent[], url: string) => sent.filter((s) => s.method === 'POST' && s.url === url)
+
+describe('TriggerPanel — workflow version on create', () => {
+  it('sends workflow_version on create, and says a trigger keeps its version', async () => {
+    const sent = routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers' ? json(201, makeTrigger()) : undefined,
+    )
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    expect(screen.getByTestId('trigger-version-help')).toHaveTextContent(
+      'A trigger always runs this published version. Publishing a newer version does not change it.',
+    )
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'nightly' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.2.0' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const creates = posts(sent, '/api/v1/triggers')
+    expect(creates).toHaveLength(1)
+    expect(creates[0]!.body).toMatchObject({ name: 'nightly', workflow_name: 'wf-1', workflow_version: '1.2.0' })
+  })
+
+  it('blocks a create without a version and sends nothing', async () => {
+    const sent = routeFetch(() => [])
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'nightly' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(/workflow version is required/i)
+    expect(sent.filter((s) => s.method !== 'GET')).toHaveLength(0)
+  })
+
+  it('blocks a version that is not MAJOR.MINOR.PATCH and sends nothing', async () => {
+    const sent = routeFetch(() => [])
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'nightly' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: 'latest' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(/MAJOR\.MINOR\.PATCH/)
+    expect(sent.filter((s) => s.method !== 'GET')).toHaveLength(0)
+  })
+
+  it('prefills the latest stored version when it is published', async () => {
+    routeFetch(() => [], (method, url) =>
+      method === 'GET' && url === '/api/v1/workflows/wf-1'
+        ? json(200, { name: 'wf-1', version: '1.3.0', publication: { signer_account_id: 'a', signed_at: '2026-01-01T00:00:00Z' } })
+        : undefined,
+    )
+    renderWithWorkflow('wf-1')
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-version-input')).toHaveValue('1.3.0'))
+  })
+
+  it('leaves the field empty when the latest stored version is not published', async () => {
+    const sent = routeFetch(() => [], (method, url) =>
+      method === 'GET' && url === '/api/v1/workflows/wf-1' ? json(200, { name: 'wf-1', version: '1.4.0' }) : undefined,
+    )
+    renderWithWorkflow('wf-1')
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    await waitFor(() => expect(sent.some((s) => s.url === '/api/v1/workflows/wf-1')).toBe(true))
+    expect(screen.getByTestId('trigger-version-input')).toHaveValue('')
+  })
+
+  it('prefills when a typed workflow name is left, without replacing a typed version', async () => {
+    routeFetch(() => [], (method, url) =>
+      method === 'GET' && url.startsWith('/api/v1/workflows/')
+        ? json(200, { name: 'x', version: '2.0.0', publication: { signer_account_id: 'a', signed_at: '2026-01-01T00:00:00Z' } })
+        : undefined,
+    )
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-2' } })
+    fireEvent.blur(screen.getByTestId('trigger-workflow-input'))
+    await waitFor(() => expect(screen.getByTestId('trigger-version-input')).toHaveValue('2.0.0'))
+
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.9.0' } })
+    fireEvent.blur(screen.getByTestId('trigger-workflow-input'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByTestId('trigger-version-input')).toHaveValue('1.9.0')
+  })
+})
+
+describe('TriggerPanel — owner, version, attention and last fire in the list', () => {
+  it('shows owner, pinned version, every attention marker, the stopped reason and last fires', async () => {
+    routeFetch(() => [
+      makeTrigger({
+        id: 'a',
+        name: 'owned',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        attention: [],
+        last_fire: { at: '2026-12-02T09:00:00Z', outcome: 'started', targets: ['t1'], execution_ids: ['e1'] },
+      }),
+      makeTrigger({ id: 'b', name: 'legacy', owner: '', attention: ['owner_unknown', 'not_pinned'] }),
+      makeTrigger({
+        id: 'c',
+        name: 'stopped-one',
+        owner: 'acct-9',
+        workflow_version: '1.0.0',
+        attention: ['stopped'],
+        stopped: { reason: 'owner_disabled', at: '2026-12-02T10:00:00Z' },
+        last_fire: {
+          at: '2026-12-02T10:00:00Z',
+          outcome: 'refused',
+          reason: 'owner_disabled',
+        },
+      }),
+      makeTrigger({
+        id: 'd',
+        name: 'partial',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        last_fire: {
+          at: '2026-12-03T09:00:00Z',
+          outcome: 'started',
+          dropped: [{ tenant: 'client-b', reason: 'owner_lost_access' }],
+        },
+      }),
+    ])
+    renderTriggerPanel()
+    const rows = await screen.findAllByTestId('trigger-row')
+    expect(rows).toHaveLength(4)
+    const [owned, legacy, stopped, partial] = rows as [HTMLElement, HTMLElement, HTMLElement, HTMLElement]
+
+    expect(within(owned).getByTestId('trigger-owner')).toHaveTextContent('acct-7')
+    expect(within(owned).getByTestId('trigger-version')).toHaveTextContent('1.2.0')
+    expect(within(owned).queryAllByTestId('trigger-attention')).toHaveLength(0)
+    expect(within(owned).getByTestId('trigger-last-fire')).toHaveTextContent(/started/)
+    expect(within(owned).getByTestId('trigger-last-fire')).not.toHaveTextContent(/refused/)
+
+    const legacyMarkers = within(legacy).getAllByTestId('trigger-attention').map((m) => m.textContent)
+    expect(legacyMarkers).toEqual(['No owner: does not run until claimed', 'No pinned version: does not run'])
+    expect(within(legacy).getByTestId('trigger-owner')).toHaveTextContent('—')
+    expect(within(legacy).getByTestId('trigger-version')).toHaveTextContent('—')
+
+    expect(within(stopped).getByTestId('trigger-attention')).toHaveTextContent(
+      `Stopped: ${triggerReasonSentence('owner_disabled')}`,
+    )
+    expect(within(stopped).getByTestId('trigger-last-fire')).toHaveTextContent(
+      `refused: ${triggerReasonSentence('owner_disabled')}`,
+    )
+
+    const dropped = within(partial).getByTestId('trigger-last-fire-dropped')
+    expect(dropped).toHaveTextContent('client-b')
+    expect(dropped).toHaveTextContent(triggerReasonSentence('owner_lost_access'))
+  })
+
+  it('shows a failed fire and an unknown outcome as the word followed by the reason sentence', async () => {
+    routeFetch(() => [
+      makeTrigger({
+        id: 'f',
+        name: 'failed-one',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        last_fire: { at: '2026-12-04T09:00:00Z', outcome: 'failed', reason: 'start_failed' },
+      }),
+      makeTrigger({
+        id: 'u',
+        name: 'future-one',
+        owner: 'acct-7',
+        workflow_version: '1.2.0',
+        last_fire: { at: '2026-12-04T09:00:00Z', outcome: 'deferred', reason: 'version_not_verified' },
+      }),
+    ])
+    renderTriggerPanel()
+    const [failed, future] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
+    expect(within(failed).getByTestId('trigger-last-fire')).toHaveTextContent('failed: The run could not be started.')
+    expect(within(future).getByTestId('trigger-last-fire')).toHaveTextContent(
+      `deferred: ${triggerReasonSentence('version_not_verified')}`,
+    )
+  })
+
+  it('renders an old controller\'s triggers as before: no marker, no owner, no version, no crash', async () => {
+    routeFetch(() => [makeTrigger(), makeTrigger({ id: 'trig-2', name: 'Weekly report', type: 'manual' })])
+    renderTriggerPanel()
+    const rows = await screen.findAllByTestId('trigger-row')
+    expect(rows).toHaveLength(2)
+    expect(screen.queryAllByTestId('trigger-attention')).toHaveLength(0)
+    expect(screen.queryAllByTestId('trigger-last-fire')).toHaveLength(0)
+    for (const r of rows) {
+      expect(within(r).getByTestId('trigger-owner')).toHaveTextContent('—')
+      expect(within(r).getByTestId('trigger-version')).toHaveTextContent('—')
+    }
+    expect(screen.getByText('Daily sync')).toBeInTheDocument()
+  })
+
+  it('renders reason codes and owner IDs as plain text', async () => {
+    const xss = '<img src=x onerror="window.__xssOwner=1">'
+    routeFetch(() => [
+      makeTrigger({ owner: xss, attention: ['stopped'], stopped: { reason: xss, at: 't' } }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-owner')).toHaveTextContent(xss)
+    expect(screen.getByTestId('trigger-attention')).toHaveTextContent(`Stopped: ${xss}`)
+    expect((window as unknown as Record<string, unknown>).__xssOwner).toBeUndefined()
+  })
+})
+
+describe('TriggerPanel — Needs attention filter', () => {
+  it('sends ?attention=any for Needs attention and none for All', async () => {
+    const sent = routeFetch(() => [makeTrigger()])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getByTestId('trigger-filter-all')).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByTestId('trigger-filter-attention'))
+    await waitFor(() => expect(sent.some((s) => s.url === '/api/v1/triggers?attention=any')).toBe(true))
+    expect(screen.getByTestId('trigger-filter-attention')).toHaveAttribute('aria-pressed', 'true')
+    const before = sent.filter((s) => s.url === '/api/v1/triggers').length
+    fireEvent.click(screen.getByTestId('trigger-filter-all'))
+    await waitFor(() => expect(sent.filter((s) => s.url === '/api/v1/triggers').length).toBe(before + 1))
+  })
+})
+
+describe('TriggerPanel — claim', () => {
+  const legacy = () => makeTrigger({ owner: '', attention: ['owner_unknown', 'not_pinned'] })
+  const claimed = () => makeTrigger({ owner: 'acct-me', workflow_version: '1.2.0', attention: [] })
+
+  it('offers Claim / take over on every row', async () => {
+    routeFetch(() => [legacy(), makeTrigger({ id: 'trig-2', owner: 'acct-x', workflow_version: '1.0.0' })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const btns = screen.getAllByTestId('trigger-claim-btn')
+    expect(btns).toHaveLength(2)
+    for (const b of btns) expect(b).toHaveTextContent('Claim / take over')
+  })
+
+  it('sends one claim with the version on a double click and updates the row from the answer', async () => {
+    let release: (r: Response) => void = () => {}
+    const sent = routeFetch(() => [legacy()], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/workflows/wf-1') {
+        return json(200, { name: 'wf-1', version: '1.2.0', publication: { signer_account_id: 'a', signed_at: '2026-01-01T00:00:00Z' } })
+      }
+      if (method === 'POST' && url === '/api/v1/triggers/trig-1/claim') {
+        return new Promise<Response>((resolve) => {
+          release = resolve
+        })
+      }
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent(
+      'You become the owner. The trigger runs on your authority and stops if your account is disabled.',
+    )
+    expect(within(dialog).getByTestId('claim-reactivates')).toHaveTextContent(
+      'A trigger the controller had stopped becomes active again.',
+    )
+    expect(within(dialog).getByTestId('trigger-version-help')).toBeInTheDocument()
+    await waitFor(() => expect(within(dialog).getByTestId('claim-version-input')).toHaveValue('1.2.0'))
+
+    const confirm = within(dialog).getByTestId('claim-confirm-btn')
+    fireEvent.click(confirm)
+    fireEvent.click(confirm)
+    await waitFor(() => expect(confirm).toBeDisabled())
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1)
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')[0]!.body).toEqual({ workflow_version: '1.2.0' })
+
+    release(json(200, claimed()))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByTestId('trigger-owner')).toHaveTextContent('acct-me')
+    expect(screen.getByTestId('trigger-version')).toHaveTextContent('1.2.0')
+    expect(screen.queryAllByTestId('trigger-attention')).toHaveLength(0)
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1)
+  })
+
+  it('goes through the shared passkey step on a step-up 401 and replays the same body', async () => {
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(tapCredential) } })
+    const sent = routeFetch(() => [legacy()], (method, url, init) => {
+      if (method === 'GET' && url.startsWith('/api/v1/workflows/')) return json(404, { error: 'no' })
+      if (method === 'POST' && url === '/api/v1/triggers/trig-1/claim') {
+        const token = new Headers(init?.headers).get('X-Presence-Token')
+        return token === 'tap-token-1' ? json(200, claimed()) : triggerStepUpRequired()
+      }
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-version-input'), { target: { value: '1.2.0' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+
+    await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
+    fireEvent.click(await screen.findByTestId('step-up-verify-btn'))
+
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(2))
+    const [first, retry] = posts(sent, '/api/v1/triggers/trig-1/claim') as [Sent, Sent]
+    expect(first.token).toBeNull()
+    expect(retry.token).toBe('tap-token-1')
+    expect(retry.body).toEqual(first.body)
+    await waitFor(() => expect(screen.getByTestId('trigger-owner')).toHaveTextContent('acct-me'))
+  })
+
+  it('blocks a claim without a version and sends nothing', async () => {
+    const sent = routeFetch(() => [legacy()], (method, url) =>
+      method === 'GET' && url.startsWith('/api/v1/workflows/') ? json(404, { error: 'no' }) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent(/workflow version is required/i)
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(0)
+  })
+
+  const claimCodes: [number, string][] = [
+    [400, 'not_pinned'],
+    [400, 'not_a_person'],
+    [403, 'permission_missing'],
+    [404, 'version_not_found'],
+    [409, 'version_not_published'],
+    [400, 'scope_unsupported'],
+    [400, 'authority_unsupported'],
+    [503, 'audit_failed'],
+  ]
+
+  it.each(claimCodes)('shows the sentence of a %i %s in an alert', async (status, code) => {
+    routeFetch(() => [legacy()], (method, url) => {
+      if (method === 'GET' && url.startsWith('/api/v1/workflows/')) return json(404, { error: 'no' })
+      if (method === 'POST' && url.endsWith('/claim')) return json(status, { error: 'server words', code })
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-version-input'), { target: { value: '1.2.0' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    const alert = await within(screen.getByRole('dialog')).findByRole('alert')
+    expect(alert).toHaveTextContent(triggerReasonSentence(code))
+    expect(screen.getByTestId('claim-confirm-btn')).not.toBeDisabled()
+  })
+
+  it('shows the controller text as plain text for an unknown code', async () => {
+    const text = '<b onclick="x()">Something new went wrong.</b>'
+    routeFetch(() => [legacy()], (method, url) => {
+      if (method === 'GET' && url.startsWith('/api/v1/workflows/')) return json(404, { error: 'no' })
+      if (method === 'POST' && url.endsWith('/claim')) return json(409, { error: text, code: 'brand_new' })
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-version-input'), { target: { value: '1.2.0' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    const alert = await within(screen.getByRole('dialog')).findByRole('alert')
+    expect(alert.textContent).toBe(text)
+    expect(alert.querySelector('b')).toBeNull()
+  })
+})
+
+describe('TriggerPanel — edit by someone who is not the owner', () => {
+  it('shows the not_owner sentence with the Claim action next to it', async () => {
+    const owned = makeTrigger({ owner: 'acct-other', workflow_version: '1.0.0' })
+    const sent = routeFetch(() => [owned], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/triggers/trig-1') return json(200, owned)
+      if (method === 'PUT' && url === '/api/v1/triggers/trig-1') {
+        return json(409, { error: 'caller is not the owner', code: 'not_owner' })
+      }
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-version-input')).toHaveValue('1.0.0'))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(
+        'Only the owner can change this trigger. Claim it to take it over.',
+      ),
+    )
+    const put = sent.find((s) => s.method === 'PUT')
+    expect(put?.body).toMatchObject({ workflow_version: '1.0.0' })
+
+    fireEvent.click(screen.getByTestId('trigger-form-claim-btn'))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByTestId('claim-version-input')).toHaveValue('1.0.0')
+  })
+})
+
+describe('TriggerPanel — run now', () => {
+  it('shows the reason sentence when the fire-time check refuses with 409', async () => {
+    const sent = routeFetch(() => [makeTrigger({ owner: '', attention: ['owner_unknown'] })], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers/trig-1/execute'
+        ? json(409, { error: 'refused', code: 'owner_unknown' })
+        : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-run-btn'))
+    fireEvent.click(screen.getByTestId('trigger-run-confirm-btn'))
+    expect(await screen.findByTestId('trigger-run-error')).toHaveTextContent(triggerReasonSentence('owner_unknown'))
+    expect(screen.getByTestId('trigger-run-error')).toHaveAttribute('role', 'alert')
+    expect(posts(sent, '/api/v1/triggers/trig-1/execute')).toHaveLength(1)
+  })
+
+  it('says the run started when the controller accepts it', async () => {
+    routeFetch(() => [makeTrigger({ owner: 'a', workflow_version: '1.0.0' })], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers/trig-1/execute' ? json(200, { id: 'x' }) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-run-btn'))
+    fireEvent.click(screen.getByTestId('trigger-run-confirm-btn'))
+    expect(await screen.findByTestId('trigger-run-ok')).toHaveTextContent(/started/i)
+  })
+})
+
+// ── Review fixes (Issue #6490) ────────────────────────────────────────────────
+
+const published = (version: string) =>
+  json(200, { name: 'wf', version, publication: { signer_account_id: 'a', signed_at: '2026-01-01T00:00:00Z' } })
+
+/* Two native clicks with no re-render in between: only a ref guard stops the second. */
+function doubleClickNoRender(el: HTMLElement) {
+  act(() => {
+    el.click()
+    el.click()
+  })
+}
+
+describe('TriggerPanel — markers from the data', () => {
+  it('marks a trigger stopped from its stopped record even without attention', async () => {
+    routeFetch(() => [makeTrigger({ owner: 'a', workflow_version: '1.0.0', stopped: { reason: 'owner_deleted', at: 't' } })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([
+      `Stopped: ${triggerReasonSentence('owner_deleted')}`,
+    ])
+  })
+
+  it('shows two markers at once, each once', async () => {
+    routeFetch(() => [
+      makeTrigger({
+        owner: '',
+        attention: ['owner_unknown', 'stopped', 'owner_unknown'],
+        stopped: { reason: 'owner_disabled', at: 't' },
+      }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([
+      `Stopped: ${triggerReasonSentence('owner_disabled')}`,
+      'No owner: does not run until claimed',
+    ])
+  })
+
+  it('derives no marker from a missing owner or version alone', async () => {
+    routeFetch(() => [makeTrigger({ owner: '' })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.queryAllByTestId('trigger-attention')).toHaveLength(0)
+  })
+})
+
+describe('TriggerPanel — prefill follows the newest lookup', () => {
+  it('clears a prefilled version when the next workflow has none to offer', async () => {
+    routeFetch(() => [], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/workflows/wf-a') return published('1.3.0')
+      if (method === 'GET' && url === '/api/v1/workflows/wf-b') return json(404, { error: 'no' })
+      return undefined
+    })
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    const wf = screen.getByTestId('trigger-workflow-input')
+    fireEvent.change(wf, { target: { value: 'wf-a' } })
+    fireEvent.blur(wf)
+    await waitFor(() => expect(screen.getByTestId('trigger-version-input')).toHaveValue('1.3.0'))
+    fireEvent.change(wf, { target: { value: 'wf-b' } })
+    fireEvent.blur(wf)
+    await waitFor(() => expect(screen.getByTestId('trigger-version-input')).toHaveValue(''))
+  })
+
+  it('lets a late answer after Cancel change nothing', async () => {
+    let release: (r: Response) => void = () => {}
+    routeFetch(() => [], (method, url) =>
+      method === 'GET' && url === '/api/v1/workflows/wf-a'
+        ? new Promise<Response>((resolve) => {
+            release = resolve
+          })
+        : undefined,
+    )
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-a' } })
+    fireEvent.blur(screen.getByTestId('trigger-workflow-input'))
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }))
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    await act(async () => {
+      release(published('9.9.9'))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(screen.getByTestId('trigger-version-input')).toHaveValue('')
+  })
+})
+
+describe('TriggerPanel — one request per guarded action', () => {
+  it('sends one create on two clicks with no re-render between them', async () => {
+    const sent = routeFetch(() => [], (method, url) =>
+      method === 'POST' && url === '/api/v1/triggers' ? new Promise<Response>(() => {}) : undefined,
+    )
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-trigger-create-btn'))
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    doubleClickNoRender(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers')).toHaveLength(1))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(posts(sent, '/api/v1/triggers')).toHaveLength(1)
+  })
+
+  it('sends one claim on two clicks with no re-render between them', async () => {
+    const sent = routeFetch(() => [makeTrigger({ workflow_version: '1.0.0', owner: 'x' })], (method, url) =>
+      method === 'POST' && url.endsWith('/claim') ? new Promise<Response>(() => {}) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    doubleClickNoRender(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1)
+  })
+
+  it('sends one run on two confirm clicks with no re-render between them', async () => {
+    const sent = routeFetch(() => [makeTrigger({ owner: 'x', workflow_version: '1.0.0' })], (method, url) =>
+      method === 'POST' && url.endsWith('/execute') ? new Promise<Response>(() => {}) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-run-btn'))
+    doubleClickNoRender(screen.getByTestId('trigger-run-confirm-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/execute')).toHaveLength(1))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(posts(sent, '/api/v1/triggers/trig-1/execute')).toHaveLength(1)
+  })
+})
+
+describe('TriggerPanel — run now confirm', () => {
+  it('names the owner whose authority the run uses, and sends nothing until confirmed', async () => {
+    const sent = routeFetch(() => [makeTrigger({ name: 'Daily sync', owner: 'acct-7', workflow_version: '1.0.0' })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-run-btn'))
+    expect(screen.getByTestId('trigger-run-confirm-text')).toHaveTextContent(
+      "Run Daily sync now? The run uses the authority of the trigger's owner (acct-7), not yours.",
+    )
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(posts(sent, '/api/v1/triggers/trig-1/execute')).toHaveLength(0)
+  })
+
+  it('reloads the list after a started run, and clears the result when another action starts', async () => {
+    let fired = false
+    const sent = routeFetch(
+      () => [
+        makeTrigger({
+          owner: 'acct-7',
+          workflow_version: '1.0.0',
+          ...(fired ? { last_fire: { at: '2026-12-05T09:00:00Z', outcome: 'started' } } : {}),
+        }),
+      ],
+      (method, url) => {
+        if (method === 'POST' && url.endsWith('/execute')) {
+          fired = true
+          return json(200, { id: 'x' })
+        }
+        if (method === 'POST' && url.endsWith('/disable')) return json(200, {})
+        return undefined
+      },
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    const listReads = () => sent.filter((s) => s.method === 'GET' && s.url === '/api/v1/triggers').length
+    const before = listReads()
+    fireEvent.click(screen.getByTestId('trigger-run-btn'))
+    fireEvent.click(screen.getByTestId('trigger-run-confirm-btn'))
+    expect(await screen.findByTestId('trigger-run-ok')).toBeInTheDocument()
+    await waitFor(() => expect(listReads()).toBe(before + 1))
+    await waitFor(() => expect(screen.getByTestId('trigger-last-fire')).toHaveTextContent('started'))
+
+    fireEvent.click(screen.getByTestId('trigger-toggle-btn'))
+    expect(screen.queryByTestId('trigger-run-ok')).toBeNull()
+  })
+})
+
+describe('TriggerPanel — claim in the Needs attention view', () => {
+  it('reloads the filtered list so the claimed row leaves it', async () => {
+    let claimed = false
+    const sent = routeFetch(
+      () => (claimed ? [] : [makeTrigger({ owner: '', attention: ['owner_unknown'] })]),
+      (method, url) => {
+        if (method === 'GET' && url.startsWith('/api/v1/workflows/')) return json(404, { error: 'no' })
+        if (method === 'POST' && url.endsWith('/claim')) {
+          claimed = true
+          return json(200, makeTrigger({ owner: 'me', workflow_version: '1.0.0', attention: [] }))
+        }
+        return undefined
+      },
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-filter-attention'))
+    await waitFor(() => expect(sent.some((s) => s.url === '/api/v1/triggers?attention=any')).toBe(true))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toHaveTextContent('No trigger needs attention'))
+    expect(sent.filter((s) => s.url === '/api/v1/triggers?attention=any')).toHaveLength(2)
+  })
+})
+
+describe('TriggerPanel — Claim beside the not_owner message only', () => {
+  const owned = makeTrigger({ owner: 'acct-other', workflow_version: '1.0.0' })
+
+  async function refuseEditWithNotOwner(next: () => Response) {
+    let refusals = 0
+    routeFetch(() => [owned], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/triggers/trig-1') return json(200, owned)
+      if (method === 'PUT') return refusals++ === 0 ? json(409, { error: 'x', code: 'not_owner' }) : next()
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await screen.findByTestId('trigger-form-claim-btn')
+  }
+
+  it('drops the Claim button when the next save fails for another reason', async () => {
+    await refuseEditWithNotOwner(() => json(422, { error: 'invalid schedule expression' }))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.queryByTestId('trigger-form-claim-btn')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('invalid schedule expression'))
+    expect(screen.queryByTestId('trigger-form-claim-btn')).toBeNull()
+  })
+
+  it('drops the Claim button on Cancel', async () => {
+    await refuseEditWithNotOwner(() => json(200, owned))
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }))
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    expect(screen.queryByTestId('trigger-form-claim-btn')).toBeNull()
+  })
+})
+
+describe('TriggerPanel — error blocks are alerts', () => {
+  it('announces delete, toggle and form-load errors', async () => {
+    routeFetch(() => [makeTrigger({ status: 'active' })], (method, url) => {
+      if (method === 'DELETE') return json(500, { error: 'trigger is locked' })
+      if (method === 'POST' && url.endsWith('/disable')) return json(500, { error: 'busy' })
+      if (method === 'GET' && url === '/api/v1/triggers/trig-1') return json(404, { error: 'no' })
+      return undefined
+    })
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-delete-btn'))
+    fireEvent.click(screen.getByTestId('trigger-delete-confirm-btn'))
+    expect(await screen.findByTestId('trigger-delete-error')).toHaveAttribute('role', 'alert')
+    fireEvent.click(screen.getByTestId('trigger-toggle-btn'))
+    expect(await screen.findByTestId('trigger-toggle-error')).toHaveAttribute('role', 'alert')
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    expect(await screen.findByTestId('trigger-create-error')).toHaveAttribute('role', 'alert')
+  })
+})
+
+describe('TriggerPanel — claim dialog details', () => {
+  it('says when the field holds the current pin, and labels the field', async () => {
+    routeFetch(() => [makeTrigger({ owner: 'acct-x', workflow_version: '1.1.0' })])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByTestId('claim-current-pin')).toHaveTextContent(
+      'Currently pinned: 1.1.0. Confirming pins the version in the field.',
+    )
+    expect(within(dialog).getByLabelText(/workflow version/i)).toBe(within(dialog).getByTestId('claim-version-input'))
+  })
+
+  it('has no current-pin line when the trigger is not pinned', async () => {
+    routeFetch(() => [makeTrigger({ owner: '', attention: ['not_pinned'] })], (method, url) =>
+      method === 'GET' && url.startsWith('/api/v1/workflows/') ? json(404, { error: 'no' }) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    expect(screen.queryByTestId('claim-current-pin')).toBeNull()
+  })
+
+  it('closes on Escape, but not while the claim request is open', async () => {
+    routeFetch(() => [makeTrigger({ owner: 'x', workflow_version: '1.0.0' })], (method, url) =>
+      method === 'POST' && url.endsWith('/claim') ? new Promise<Response>(() => {}) : undefined,
+    )
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('claim-confirm-btn')).toBeDisabled())
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
   })
 })

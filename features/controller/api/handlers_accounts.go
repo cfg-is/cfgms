@@ -342,6 +342,32 @@ func (s *Server) getAccountByID(ctx context.Context, principalID string) (*accou
 	if s.secretStore == nil {
 		return nil, nil
 	}
+	return s.storedAccountByID(ctx, principalID)
+}
+
+// errAccountStoreUnavailable is returned by loadAccountByIDFresh when no durable account
+// store is wired.
+var errAccountStoreUnavailable = errors.New("account store not available")
+
+// loadAccountByIDFresh reads principalID's account from the durable store only, never
+// from the account cache: (nil, nil) means the store holds no such account (deleted, or
+// recreated under a new ID). A store that is not wired is an error, never "absent".
+// The fire-time trigger check uses it, so a deleted owner cached on this node does not
+// keep its triggers firing.
+func (s *Server) loadAccountByIDFresh(ctx context.Context, principalID string) (*account, error) {
+	if s.secretStore == nil {
+		return nil, errAccountStoreUnavailable
+	}
+	acct, err := s.storedAccountByID(ctx, principalID)
+	if err != nil || acct == nil || acct.ID != principalID {
+		return nil, err
+	}
+	return acct, nil
+}
+
+// storedAccountByID locates principalID's account record in the durable store by its
+// id metadata and decodes it through loadAccountFromStore.
+func (s *Server) storedAccountByID(ctx context.Context, principalID string) (*account, error) {
 	metas, err := s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
 		Tags: []string{"account"},
 		Metadata: map[string]string{

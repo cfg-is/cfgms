@@ -632,6 +632,32 @@ table.tbl {
   flex-direction: column;
   gap: 10px;
 }
+/* Owner and pinned version (Issue #6490) */
+.wf-trigger-filter {
+  display: flex;
+  gap: 6px;
+  padding: 8px 14px;
+}
+.wf-trigger-filter .wf-btn-sm[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.wf-trigger-version-field .mut {
+  max-width: 340px;
+  white-space: normal;
+}
+.wf-trigger-attention {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.wf-trigger-attention .pill {
+  white-space: normal;
+}
+.tbl td.wf-trigger-fire {
+  white-space: normal;
+}
 
 /* ── Workspace (list + overlay drawer, no reflow) ──────────────── */
 .workspace {

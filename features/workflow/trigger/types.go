@@ -123,10 +123,47 @@ type Trigger struct {
 	// (an update, enable or disable).
 	UpdatedBy string `json:"updated_by,omitempty" yaml:"updated_by,omitempty"`
 
-	// Ownerless is true on a returned trigger that has no recorded creator (stored
-	// before ownership was recorded). It is computed on a copy at read time and
-	// never persisted; such a trigger keeps firing.
+	// Ownerless is true on a returned trigger that has no recorded owner (Owner is
+	// empty). It is computed on a copy at read time and never persisted; such a
+	// trigger does not fire until a person claims it (owner_unknown).
 	Ownerless bool `json:"ownerless,omitempty" yaml:"-"`
+
+	// Owner is the account the trigger runs for (ADR-036 Amendment 3). The manager
+	// sets it to the creating principal; it is never taken from a request body, is
+	// preserved by update and changes only by claim. Empty when unknown.
+	Owner string `json:"owner,omitempty" yaml:"owner,omitempty"`
+
+	// Scope is the set of tenants the trigger's runs may target; nil means the
+	// trigger's own tenant.
+	Scope *TriggerScope `json:"scope,omitempty" yaml:"scope,omitempty"`
+
+	// Authority is whose authority the trigger's runs act under; nil means the owner's.
+	Authority *TriggerAuthority `json:"authority,omitempty" yaml:"authority,omitempty"`
+
+	// WorkflowVersion is the pinned semantic version of WorkflowName.
+	WorkflowVersion string `json:"workflow_version,omitempty" yaml:"workflow_version,omitempty"`
+
+	// WorkflowHash is the canonical content hash of the pinned version at set-up (the
+	// hash its Publication covers). The pin is the content: a version overwritten in
+	// place no longer matches and does not run until it is pinned again. Set only by
+	// the set-up authorizer, never from a request body.
+	WorkflowHash string `json:"workflow_hash,omitempty" yaml:"workflow_hash,omitempty"`
+
+	// AuthorizedBy and AuthorizedAt record who last set the owner, scope, authority
+	// or version, and when. Server-set only.
+	AuthorizedBy string    `json:"authorized_by,omitempty" yaml:"authorized_by,omitempty"`
+	AuthorizedAt time.Time `json:"authorized_at,omitempty" yaml:"authorized_at,omitempty"`
+
+	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped).
+	// It is computed on returned copies and never persisted.
+	Attention []string `json:"attention,omitempty" yaml:"-"`
+
+	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
+	LastFire *FireRecord `json:"last_fire,omitempty" yaml:"-"`
+
+	// Stopped records why a fire stopped the trigger (its owner was deleted or
+	// disabled). A successful update, claim or enable clears it. Server-set only.
+	Stopped *StopRecord `json:"stopped,omitempty" yaml:"-"`
 
 	// Tags for trigger organization and filtering
 	Tags []string `json:"tags,omitempty" yaml:"tags,omitempty"`
@@ -657,6 +694,9 @@ type TriggerFilter struct {
 
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
+
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped or any.
+	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results
 	Limit int `json:"limit,omitempty"`

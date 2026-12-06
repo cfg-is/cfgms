@@ -3029,7 +3029,7 @@ A run needs an authenticated principal; a request without one is refused with `4
 
 A version an ancestor [shares](#put-apiv1workflowsidshare) runs at the pinned version in the caller's (or target) tenant. Before it starts, its Publication is verified against the owner tenant every time, also when the workflow has no script step, and its content hash must be the one that was shared. When either check fails the run is refused with `409` `{"error":"...","code":"SHARED_VERSION_NOT_VERIFIED"}`, audited as a denied `workflow.run` with that reason, and nothing starts. The run record carries `"shared": true`.
 
-Each run is audited as `workflow.run` under the run tenant when it starts, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result of the start. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant. When a run that carries a run record (every run of this route, a fan-out or an automation grant) reaches a terminal state and that state is stored, `workflow.run.finished` is recorded once under the run tenant: the final `status` (`completed`, `failed` or `cancelled`; a run an approval rejection fails is `failed`, a start the engine refused is a `failed` run too), the execution ID, the workflow and version, who started it and on what authority, the owner tenant and `fanout_id` when set. It carries no inputs, variables or error text; the error is in the execution record. Trigger runs carry no run record and record no such event.
+Each run is audited as `workflow.run` under the run tenant when it starts, naming the actor, the workflow, the version, the owner tenant when inherited, whether it ran through a share, the execution ID and the result of the start. A refused `?tenant=` is audited as a denied `workflow.run` under the caller's own tenant. When a run that carries a run record (every run of this route, a fan-out or an automation grant) reaches a terminal state and that state is stored, `workflow.run.finished` is recorded once under the run tenant: the final `status` (`completed`, `failed` or `cancelled`; a run an approval rejection fails is `failed`, a start the engine refused is a `failed` run too), the execution ID, the workflow and version, who started it and on what authority, the owner tenant and `fanout_id` when set. It carries no inputs, variables or error text; the error is in the execution record. A trigger-fired run carries a run record too (`started_by.kind` `trigger`, authority `owner`) and records the same event.
 
 **Parameters:**
 
@@ -3070,14 +3070,14 @@ Each run is audited as `workflow.run` under the run tenant when it starts, namin
 
 **Run record:** every execution started by this route, and every execution an automation grant starts, carries `run_record`:
 
-- `started_by.kind` — `user` (a person's session), `api_key`, `automation_grant`, or `trigger` (reserved; schedules and triggers do not set a record yet). `started_by.id` is the account, API key or grant ID.
-- `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run. `owner` is reserved for schedule and trigger runs.
+- `started_by.kind` — `user` (a person's session), `api_key`, `automation_grant`, or `trigger` (a schedule, webhook, SIEM or run-now fire of a trigger). `started_by.id` is the account, API key, grant or trigger ID.
+- `authority` — `caller` for a manual run (the caller's own permissions), `grant` for an automation grant run, `owner` for a trigger run (the trigger owner's permissions, checked at each fire; see [Workflow Triggers](#workflow-triggers)).
 - `version` — the semantic version that ran.
 - `owner_tenant` — the tenant that owns that version, present only when it is not the run tenant.
 - `shared` — `true` when the version ran through its owner's share; absent otherwise.
 - `fanout_id` — the [fan-out](#post-apiv1workflowsidfanout) that started the run, one of its runs per tenant; absent for any other start. A record written before the field existed reads without it, and a reader that predates it ignores it.
 
-The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (triggers, the registration hook) omit the field.
+The record is persisted with the execution and returned by the execution reads below; nested runs inherit it without `version`. Executions started by a path that records none (the registration hook) omit the field.
 
 **Response:** `400 Bad Request` when the supplied inputs violate the workflow's
 declared inputs. No execution is started. Each entry in `fields` names the
@@ -3379,23 +3379,123 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`SetWorkflowHandler` in `features/controller/api/server.go`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
 **Permission and assurance (applies to every endpoint below):** creating and changing a
-trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create` and
-`PUT /api/v1/triggers/{id}` needs `trigger:update`. The other eight routes need
+trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create`, and
+`PUT /api/v1/triggers/{id}` and `POST /api/v1/triggers/{id}/claim` need `trigger:update`.
+The other eight routes need
 `trigger:manage`. No permission implies another: `trigger:manage` alone cannot create or
 change a trigger, and editing a workflow (`workflow:write`), creating or changing a trigger
 and running a workflow (`workflow:execute`) are granted independently. From a human session
-every trigger route needs a Strong session. Four routes also take a presence tap, a fresh
+every trigger route needs a Strong session. Five routes also take a presence tap, a fresh
 `X-Presence-Token` for each request: `POST /api/v1/triggers`,
-`PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/enable` and
-`POST /api/v1/triggers/{id}/execute`. The other six take no tap:
+`PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/claim`,
+`POST /api/v1/triggers/{id}/enable` and `POST /api/v1/triggers/{id}/execute`. The other
+six take no tap:
 `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
 `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
 `GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
 no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
-`403` on create and update even when it holds `trigger:create`, `trigger:update` and
-`workflow:execute`: only a person with a tap creates or changes a trigger. Create, update
-and manual execute also need `workflow:execute`, checked after the tap; a caller without it
-gets `403`.
+`403` on create, update and claim even when it holds `trigger:create`, `trigger:update`
+and `workflow:execute`: only a person with a tap creates, changes or claims a trigger.
+Create, update, claim and manual execute also need `workflow:execute`, checked after the
+tap; a caller without it gets `403`.
+
+**Owner and pinned version:** every trigger has an `owner` (the account that created or
+last claimed it, set by the server, never from a request body) and runs one exact,
+published `workflow_version` of its workflow. The pin is the content, not only the number:
+set-up stores the version's content hash as `workflow_hash`. A fire runs that content,
+never the latest: storing a newer version, published or not, does not change what the
+trigger runs, and a pinned version overwritten in place and published again does not run
+(`version_not_verified`) until its owner pins it again with an update or a claim. Only the
+owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and claims it
+first. Set-up refuses an owner the fire-time check would refuse at once (`403`
+`permission_missing`). Each fire runs on the owner's authority.
+
+**Trigger fields set by the server:**
+
+- `owner` — the owner's account ID; absent when unknown.
+- `workflow_version` — the pinned semantic version (required on create and on claim).
+- `workflow_hash` — the canonical content hash of the pinned version when it was pinned
+  (the hash its publication covers).
+- `scope` — `{"mode": "own"}`: runs target the trigger's own tenant. Other modes are
+  refused at set-up (below).
+- `authority` — `{"kind": "owner"}`. A grant authority is refused at set-up (below).
+- `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
+  version or pinned content, and when.
+- `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
+  pinned version), `stopped` (a fire stopped the trigger).
+- `stopped` — `{"reason": ..., "at": ...}` when a fire stopped the trigger. A successful
+  update, claim, enable or disable clears it; a claim also makes the trigger `active`
+  again, and a disable makes the admin's disable the reason it is inactive.
+- `last_fire` — the outcome of the last fire: `at`, `outcome` (`started`, `refused`, or
+  `failed` when the check allowed the fire but the engine started no run), `reason`,
+  `targets`, `dropped` (`[{"tenant": ..., "reason": ...}]`), `execution_ids` and `since`
+  (when the current run of fires with this same outcome and reason began).
+
+A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
+`attention`, `stopped` or `last_fire` is ignored for those fields.
+
+**Fire-time check:** every fire — a schedule, a webhook, a SIEM match and
+`POST /api/v1/triggers/{id}/execute` — passes one check before a run starts. The check
+reads the trigger fresh from the trigger store (a node's own copy is never used, so a
+change made through another controller node counts at once) and reads the owner's
+account fresh from the account store (never from a node's cache). It fails closed and
+refuses with the first reason that applies, in this order:
+
+1. `trigger_not_active` — the trigger's status is not `active`, or it no longer exists
+   (then nothing is written).
+2. `owner_unknown` — the trigger has no owner.
+3. `no_pinned_version` — the trigger has no pinned version or no pinned content hash.
+4. The owner's account: `authorization_unavailable` when it cannot be read (or no account
+   store is available); `owner_deleted` when the store holds no such account, and
+   `owner_disabled` when it is disabled. A disabled owner stops the trigger at once. A
+   missing owner record refuses every fire at once and stops the trigger only once it has
+   been missing, fire after fire, for at least five minutes (`last_fire.since`): an account
+   store that cannot read a record may list it as missing for a moment, and a stop needs a
+   person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the
+   reason, and it does not fire again until it is enabled or claimed.
+5. `owner_lost_access` — the owner no longer holds `workflow:execute` in the trigger's
+   tenant. A root-scope owner, and an owner account that lives in the root tenant without
+   being root-scope, holds it only in the root tenant itself, or in another tenant while
+   it has an active tenant crossing there; when the root tenant cannot be resolved the
+   fire is refused with `authorization_unavailable`. The tenant is listed in
+   `last_fire.dropped`; the trigger is not stopped.
+6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
+   has no publication, its publication no longer verifies (for example its publisher lost
+   `workflow:publish` or was disabled), or its content is not the content pinned in
+   `workflow_hash`. The trigger is not stopped.
+
+A stored trigger with a scope other than `own` or a grant authority is refused with
+`authorization_unavailable`. The run's tenant comes only from the trigger, never from
+the event payload, the request body of a run-now or the trigger's `variables`. Every
+fire is recorded in `last_fire` and audited as `trigger.fire` under the trigger's tenant:
+a started fire as a success naming `trigger_id`, `owner`, `authority`, `workflow_name`,
+`workflow_version`, `targets`, `dropped` and `execution_ids`; a refused one as denied with
+`reason`, and `stopped: true` when it stopped the trigger. Runs missed while a trigger
+did not fire are never replayed.
+
+The fire record is a read-modify-write of the stored trigger: it re-reads the record and
+writes back only `last_fire` (and, for a stop, `stopped` and the status) in the stored
+payload and status, never the webhook credentials. A stop is applied only while the stored
+trigger still has the owner the check decided on. The write applies only while the record
+is unchanged since it was read (the SQLite and PostgreSQL trigger stores offer this
+conditional update): a change made in between is kept, the record is read again, and
+after three such conflicts the fire record is dropped (the run, if it started, is not
+affected). A trigger store without the conditional update gets no fire record at all;
+the record is kept on the firing node only. What stays possible: the
+check decides on the trigger as read when the fire starts, so a disable, delete or claim
+stored after that read does not stop that one run; and a plain fire record does not
+change `updated_at`, so another controller node shows the new `last_fire` only after it
+next reloads that trigger.
+
+**Set-up refusals:** create, update and claim answer a refusal with
+`{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
+`not_pinned` and `version_invalid` (`400`), `version_not_found` (`400`),
+`version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
+or the owner would be refused at fire time) and `not_a_person` (`403`),
+`not_owner` (`409`) and `audit_failed` (`503`). Scope beyond the trigger's own tenant and
+grant-bound triggers are not built yet: a `scope.mode` other than `own` is refused with
+`400` `scope_unsupported`, and an `authority.kind` of `grant` with `400`
+`authority_unsupported`.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow
@@ -3448,6 +3548,9 @@ request. An API key is refused with `403`.
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
 `permission="trigger:create"` in the challenge.
 
+`workflow_version` is required: an exact semantic version of `workflow_name`, stored in
+the trigger's tenant and published. The caller becomes the trigger's `owner`.
+
 **Request Body:**
 
 ```json
@@ -3456,6 +3559,7 @@ request. An API key is refused with `403`.
   "description": "Run patch workflow every night at 02:00 UTC",
   "type": "schedule",
   "workflow_name": "patch-linux-fleet",
+  "workflow_version": "1.2.0",
   "status": "active",
   "tenant_id": "root/msp-a/client-1",
   "schedule": {
@@ -3474,7 +3578,13 @@ request. An API key is refused with `403`.
   "type": "schedule",
   "status": "active",
   "workflow_name": "patch-linux-fleet",
+  "workflow_version": "1.2.0",
   "tenant_id": "root/msp-a/client-1",
+  "owner": "3f1c2a9e-account-id",
+  "scope": { "mode": "own" },
+  "authority": { "kind": "owner" },
+  "authorized_by": "3f1c2a9e-account-id",
+  "authorized_at": "2026-07-07T12:00:00Z",
   "created_at": "2026-07-07T12:00:00Z",
   "updated_at": "2026-07-07T12:00:00Z"
 }
@@ -3493,6 +3603,9 @@ List triggers with optional filtering.
 - `tenant_id` — tenant path prefix filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
+- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `any` (a trigger with at
+  least one marker); any other value is `400`. `?attention=owner_unknown` lists the
+  triggers an admin must claim or delete.
 - `limit` / `offset` — pagination (default limit: server-defined)
 
 **Response:**
@@ -3522,7 +3635,10 @@ Get a trigger by ID.
 
 #### PUT /api/v1/triggers/{id}
 
-Update a trigger. The `{id}` path value overrides any `id` field in the body.
+Update a trigger. The `{id}` path value overrides any `id` field in the body. Only the
+trigger's owner may update it; anyone else gets `409` with code `not_owner` and claims
+the trigger first. The owner and `last_fire` are kept; a successful update clears
+`stopped` (the status is the one in the body).
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  
@@ -3540,6 +3656,41 @@ request. An API key is refused with `403`.
 
 **Response:** `200 OK` — returns the updated `Trigger` object.
 
+#### POST /api/v1/triggers/{id}/claim
+
+Take over a trigger: the caller becomes its owner. This is a full set-up: it works for a
+trigger with no owner and for one owned by someone else, and the caller must pass the
+same checks as create.
+
+**Authentication:** Required  
+**Required permission:** `trigger:update` and `workflow:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403`.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="trigger:update"` in the challenge.
+
+**Request Body:** `workflow_version` is required (`400` `not_pinned` without it). A claim
+inherits none of the previous owner's choices: `scope` and `authority` are reset to own
+and owner unless the body names them (and a named one is checked like a create), the
+content of the chosen version is pinned again, and `authorized_by`/`authorized_at` are the
+claimant and now. Unknown fields are refused with `400`.
+
+```json
+{
+  "workflow_version": "1.2.0",
+  "scope": { "mode": "own" }
+}
+```
+
+The claimant picks the published version the trigger runs. Nothing is pinned
+automatically.
+
+**Response:** `200 OK` — returns the claimed `Trigger` object. A claim of a trigger the
+fire-time check stopped (`stopped` set) clears `stopped` and makes it `active` again; a
+trigger an admin disabled (no `stopped`) keeps its status. The claim is audited as
+`trigger.claim`.
+
 #### DELETE /api/v1/triggers/{id}
 
 Delete a trigger.
@@ -3554,7 +3705,10 @@ Delete a trigger.
 
 #### POST /api/v1/triggers/{id}/enable
 
-Enable a previously disabled trigger.
+Enable a previously disabled trigger. Enabling clears `stopped` and keeps `last_fire`.
+Disabling also clears `stopped` and keeps `last_fire`, so a later claim leaves a trigger an
+admin disabled inactive.
+The next fire checks the owner again: a trigger whose owner is still disabled stops again.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  
@@ -3600,7 +3754,10 @@ Disable an active trigger without deleting it.
 
 #### POST /api/v1/triggers/{id}/execute
 
-Manually fire a trigger immediately, bypassing its schedule or conditions.
+Manually fire a trigger immediately, bypassing its schedule or conditions. The fire passes
+the fire-time check above and runs the pinned version on the owner's authority, not the
+caller's: the run record names the trigger (`started_by.kind` `trigger`) and authority
+`owner`.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage` and `workflow:execute`  
@@ -3622,7 +3779,20 @@ with `permission="trigger:manage"` in the challenge.
 }
 ```
 
-**Response:** `200 OK` — returns the `TriggerExecution` object.
+The body never changes the tenant the run executes in.
+
+**Response:** `200 OK` — returns the `TriggerExecution` object. When the fire-time check
+refuses the fire, nothing starts and the answer is `409 Conflict` with the reason code:
+
+```json
+{
+  "error": "The trigger may not start a run now",
+  "code": "owner_unknown",
+  "timestamp": "2026-07-07T12:00:00Z"
+}
+```
+
+A start that fails for another reason keeps its existing answer.
 
 ```json
 {

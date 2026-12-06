@@ -18,7 +18,7 @@ const (
 	RunInitiatorAPIKey RunInitiatorKind = "api_key"
 	// RunInitiatorAutomationGrant is an automation grant (ADR-036 section 3).
 	RunInitiatorAutomationGrant RunInitiatorKind = "automation_grant"
-	// RunInitiatorTrigger is a schedule or trigger. No start path sets it yet.
+	// RunInitiatorTrigger is a schedule or trigger; its ID is the trigger ID.
 	RunInitiatorTrigger RunInitiatorKind = "trigger"
 )
 
@@ -30,8 +30,8 @@ const (
 	RunAuthorityCaller RunAuthority = "caller"
 	// RunAuthorityGrant is the actions of the automation grant that started it.
 	RunAuthorityGrant RunAuthority = "grant"
-	// RunAuthorityOwner is the set-up grant of a schedule or trigger's owner. No start
-	// path sets it yet.
+	// RunAuthorityOwner is the authority of a schedule or trigger's owner, checked at
+	// each fire (trigger.FireAuthorizer).
 	RunAuthorityOwner RunAuthority = "owner"
 )
 
@@ -47,7 +47,7 @@ type RunInitiator struct {
 // it is not the tenant the execution runs in. The engine sets it from the start call
 // (WithRunRecord), never from Variables or a step's Config, persists it with the
 // execution and restores it on approval resume. An execution started by a path that
-// names no record (a trigger, the registration hook) has none.
+// names no record (the registration hook) has none.
 type RunRecord struct {
 	StartedBy RunInitiator `json:"started_by"`
 	Authority RunAuthority `json:"authority"`

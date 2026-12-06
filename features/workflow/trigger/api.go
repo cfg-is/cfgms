@@ -4,7 +4,9 @@ package trigger
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -40,11 +42,12 @@ const (
 	ActionUpdate = "update"
 )
 
-// RegisterGatedRoutes registers all ten trigger API routes on router, which must be a
+// RegisterGatedRoutes registers all eleven trigger API routes on router, which must be a
 // subrouter already scoped to the /triggers prefix (api.PathPrefix("/triggers").Subrouter()),
 // so all paths here are relative. Every handler passes through wrap with the action that
 // route needs: ActionCreate for POST
-// "", ActionUpdate for PUT /{id} and ActionManage for the other eight. The
+// "", ActionUpdate for PUT /{id} and POST /{id}/claim, and ActionManage for the
+// other eight. The
 // caller decides what each action means, so this package names no permission.
 func (api *APIHandler) RegisterGatedRoutes(router *mux.Router, wrap func(action string, h http.Handler) http.Handler) {
 	handle := func(path, action string, fn http.HandlerFunc, method string) {
@@ -64,6 +67,8 @@ func (api *APIHandler) RegisterGatedRoutes(router *mux.Router, wrap func(action 
 	handle("/{id}/enable", ActionManage, api.handleEnableTrigger, "POST")
 	handle("/{id}/disable", ActionManage, api.handleDisableTrigger, "POST")
 	handle("/{id}/execute", ActionManage, api.handleExecuteTrigger, "POST")
+	// Claim takes over a trigger (ADR-036 Amendment 3): the update action.
+	handle("/{id}/claim", ActionUpdate, api.handleClaimTrigger, "POST")
 
 	// Trigger execution history
 	handle("/{id}/executions", ActionManage, api.handleGetTriggerExecutions, "GET")
@@ -85,6 +90,9 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 
 	if err := api.triggerManager.CreateTrigger(ctx, &trigger); err != nil {
 		logger.ErrorCtx(ctx, "Failed to create trigger", "error", logging.SanitizeLogValue(err.Error()))
+		if api.sendSetupError(w, err) {
+			return
+		}
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to create trigger", err)
 		return
 	}
@@ -178,6 +186,10 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 	trigger.ID = triggerID
 
 	if err := api.triggerManager.UpdateTrigger(ctx, &trigger); err != nil {
+		if api.sendSetupError(w, err) {
+			logger.WarnCtx(ctx, "Trigger update refused", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", err)
 		} else {
@@ -190,6 +202,78 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 	api.sendJSONResponse(w, http.StatusOK, trigger)
 	logger.InfoCtx(ctx, "Trigger updated successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
+}
+
+// claimBodyMaxBytes caps a claim body (scope of up to MaxScopeTenants ids).
+const claimBodyMaxBytes = 64 << 10
+
+// handleClaimTrigger makes the caller the owner of a trigger, with an optional body
+// {scope, authority, workflow_version} replacing the stored fields.
+func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	logger := api.logger.WithTenant(extractTenantFromContext(ctx))
+	triggerID := mux.Vars(r)["id"]
+	if triggerID == "" {
+		api.sendErrorResponse(w, http.StatusBadRequest, "Trigger ID is required", nil)
+		return
+	}
+	claimer, ok := api.triggerManager.(TriggerClaimer)
+	if !ok {
+		api.sendErrorResponse(w, http.StatusNotImplemented, "Claim is not supported", nil)
+		return
+	}
+	var req ClaimRequest
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, claimBodyMaxBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", nil)
+			return
+		}
+	}
+	claimed, err := claimer.ClaimTrigger(ctx, triggerID, &req)
+	if err != nil {
+		if api.sendSetupError(w, err) {
+			logger.WarnCtx(ctx, "Trigger claim refused", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+			return
+		}
+		if strings.Contains(err.Error(), "not found") {
+			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", nil)
+			return
+		}
+		logger.ErrorCtx(ctx, "Failed to claim trigger", "trigger_id", logging.SanitizeLogValue(triggerID), "error", logging.SanitizeLogValue(err.Error()))
+		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to claim trigger", nil)
+		return
+	}
+	api.sendJSONResponse(w, http.StatusOK, claimed)
+}
+
+// sendSetupError answers a refused set-up (setup.go) and reports whether err was one.
+// Only the set-up sentinels are mapped; every other error keeps its existing status.
+func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
+	var status int
+	switch {
+	case errors.Is(err, ErrSetupInvalid):
+		status = http.StatusBadRequest
+	case errors.Is(err, ErrSetupForbidden):
+		status = http.StatusForbidden
+	case errors.Is(err, ErrScopeTenantUnavailable):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrNotTriggerOwner):
+		status = http.StatusConflict
+	case errors.Is(err, ErrSetupAuditUnavailable):
+		status = http.StatusServiceUnavailable
+	default:
+		return false
+	}
+	message := err.Error()
+	code := setupReason(err)
+	var se *SetupError
+	if errors.As(err, &se) {
+		message = se.Message
+	}
+	api.sendCodedErrorResponse(w, status, message, code)
+	return true
 }
 
 // handleDeleteTrigger deletes a trigger
@@ -318,6 +402,11 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 
 	execution, err := api.triggerManager.ExecuteTrigger(ctx, triggerID, executionData)
 	if err != nil {
+		if reason := FireRefusalReason(err); reason != "" {
+			logger.WarnCtx(ctx, "Trigger run-now refused", "reason", logging.SanitizeLogValue(reason))
+			api.sendCodedErrorResponse(w, http.StatusConflict, "The trigger may not start a run now", reason)
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			api.sendErrorResponse(w, http.StatusNotFound, "Trigger not found", err)
 		} else {
@@ -418,24 +507,21 @@ func (api *APIHandler) parseFilterFromQuery(r *http.Request) (*TriggerFilter, er
 		filter.TenantID = tenantID
 	}
 
+	// Parse attention filter (ADR-036 Amendment 3)
+	attention := query.Get("attention")
+	if attention != "" && !ValidAttentionFilter(attention) {
+		return nil, fmt.Errorf("invalid attention parameter: must be owner_unknown, not_pinned, stopped or any")
+	}
+	filter.Attention = attention
+
 	// Parse tags filter
 	if tagsStr := query.Get("tags"); tagsStr != "" {
 		filter.Tags = strings.Split(tagsStr, ",")
 	}
 
-	// Parse created_after filter
-	if createdAfterStr := query.Get("created_after"); createdAfterStr != "" {
-		if createdAfter, err := time.Parse(time.RFC3339, createdAfterStr); err == nil {
-			filter.CreatedAfter = &createdAfter
-		}
-	}
-
-	// Parse created_before filter
-	if createdBeforeStr := query.Get("created_before"); createdBeforeStr != "" {
-		if createdBefore, err := time.Parse(time.RFC3339, createdBeforeStr); err == nil {
-			filter.CreatedBefore = &createdBefore
-		}
-	}
+	// Parse created_after and created_before filters (an unparsable value is ignored)
+	filter.CreatedAfter = parseRFC3339Param(query.Get("created_after"))
+	filter.CreatedBefore = parseRFC3339Param(query.Get("created_before"))
 
 	// Parse limit
 	if limitStr := query.Get("limit"); limitStr != "" {
@@ -486,4 +572,26 @@ func (api *APIHandler) sendErrorResponse(w http.ResponseWriter, statusCode int, 
 	}
 
 	api.sendJSONResponse(w, statusCode, errorResponse)
+}
+
+// sendCodedErrorResponse sends an error response whose body carries the
+// machine-readable reason as "code" beside the message: {"error", "code", "timestamp"}.
+func (api *APIHandler) sendCodedErrorResponse(w http.ResponseWriter, statusCode int, message, code string) {
+	api.sendJSONResponse(w, statusCode, map[string]interface{}{
+		"error":     message,
+		"code":      code,
+		"timestamp": time.Now().Format(time.RFC3339),
+	})
+}
+
+// parseRFC3339Param returns the time v names, or nil when v is empty or not RFC 3339.
+func parseRFC3339Param(v string) *time.Time {
+	if v == "" {
+		return nil
+	}
+	ts, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return nil
+	}
+	return &ts
 }

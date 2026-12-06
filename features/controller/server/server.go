@@ -2688,6 +2688,8 @@ func (w *apiWiring) wireWorkflow() error {
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
 		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
 		RunAudit:          s.auditManager,
+		FireAuthorizer:    s.httpServer,
+		FireAuditor:       s.httpServer,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3217,6 +3219,11 @@ type workflowScriptDeps struct {
 	// (api.RunFinishedAuditHook, through the engine's run-finished hook). When nil no
 	// such event is recorded.
 	RunAudit *audit.Manager
+	// FireAuthorizer is the one fire-time check every trigger fire passes
+	// (api.Server.AuthorizeTriggerFire). When nil every fire is refused.
+	FireAuthorizer workflowtrigger.FireAuthorizer
+	// FireAuditor records trigger.fire for every fire (api.Server.AuditTriggerFire).
+	FireAuditor workflowtrigger.FireAuditor
 }
 
 // restrictedRunEngineOptions are the engine options that serve restricted
@@ -3317,11 +3324,12 @@ func initializeWorkflowHandler(
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
 
-	// workflowEngineAdapter bridges workflow.Engine to trigger.WorkflowTrigger.
-	// Triggers resolve workflows by name from their own tenant's store.
+	// workflowEngineAdapter bridges workflow.Engine to trigger.WorkflowTrigger. Every
+	// fire passes the fire-time check and runs the trigger's pinned, published version.
 	adapter := &workflowEngineAdapter{
-		engine:      workflowEngine,
-		configStore: configStore,
+		engine:     workflowEngine,
+		authorizer: scriptDeps.FireAuthorizer,
+		auditor:    scriptDeps.FireAuditor,
 	}
 
 	// Triggers persist in the storage manager's trigger store, their credentials
@@ -3330,6 +3338,8 @@ func initializeWorkflowHandler(
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
 	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	// The outcome of each fire is stored on the trigger; set before anything fires.
+	adapter.recorder = triggerMgr
 
 	handler := api.NewWorkflowHandler(workflowEngine, configStore, triggerMgr, logger)
 
@@ -3338,59 +3348,25 @@ func initializeWorkflowHandler(
 	return handler, triggerMgr, workflowEngine, tenantModules
 }
 
-// workflowEngineAdapter implements trigger.WorkflowTrigger by delegating to the workflow engine.
+// workflowEngineAdapter implements trigger.WorkflowTrigger. Every fire — the cron
+// scheduler, a webhook, the SIEM processor and the run-now route — goes through
+// trigger.Firer: the fire-time check (authorizer), then the pinned version started in
+// each target tenant on the owner's authority, then the outcome recorded on the trigger
+// (recorder) and audited (auditor). The run's tenant comes only from the check's plan,
+// never from the event payload or the trigger's variables.
 type workflowEngineAdapter struct {
-	engine      *workflow.Engine
-	configStore cfgconfig.ConfigStore
+	engine     *workflow.Engine
+	authorizer workflowtrigger.FireAuthorizer
+	auditor    workflowtrigger.FireAuditor
+	recorder   workflowtrigger.FireRecorder
 }
 
 func (a *workflowEngineAdapter) TriggerWorkflow(ctx context.Context, trig *workflowtrigger.Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
-	// The trigger manager always records the tenant a trigger was created in
-	// (never an empty one); its workflow resolves in that tenant's store.
-	if trig.TenantID == "" {
-		return nil, fmt.Errorf("trigger %q has no tenant", trig.ID)
+	f := &workflowtrigger.Firer{Authorizer: a.authorizer, Recorder: a.recorder, Auditor: a.auditor}
+	if a.engine != nil {
+		f.Engine = a.engine
 	}
-	store := workflow.NewWorkflowStore(a.configStore, trig.TenantID)
-	vw, err := store.GetLatestWorkflow(ctx, trig.WorkflowName)
-	if err != nil {
-		return nil, fmt.Errorf("workflow %q not found for trigger %q: %w", trig.WorkflowName, trig.ID, err)
-	}
-
-	// Merge trigger default variables with runtime data
-	vars := make(map[string]interface{})
-	for k, v := range trig.Variables {
-		vars[k] = v
-	}
-	for k, v := range data {
-		vars[k] = v
-	}
-
-	// Run under the trigger's tenant: the engine takes the execution's
-	// authenticated tenant from ctxkeys.TenantID and tenant-scoped steps act on
-	// exactly that tenant. Scheduled and webhook triggers fire without any
-	// caller context, so without this every tenant-scoped step in a triggered
-	// workflow refused to run (Issue #4640).
-	//
-	// The execution is detached from the caller's cancellation: a manual
-	// execution's caller is an HTTP request the server cancels on return, and
-	// the scheduler/webhook/SIEM callbacks return as soon as the asynchronous
-	// start does (Issue #4658). The trigger's timeout bounds the execution as the
-	// workflow's own timeout, which the engine enforces and releases.
-	execCtx := context.WithValue(context.WithoutCancel(ctx), ctxkeys.TenantID, trig.TenantID)
-	// A scheduled, webhook or SIEM-fired run may run the script steps of the version a
-	// human published with a tap, with no further tap and no automation grant. The
-	// engine verifies that version's Publication at this start.
-	execCtx = workflow.WithExecutingVersion(execCtx, vw)
-	wf := vw.Workflow
-	if trig.Timeout > 0 && (wf.Timeout == 0 || trig.Timeout < wf.Timeout) {
-		wf.Timeout = trig.Timeout
-	}
-	exec, err := a.engine.ExecuteWorkflow(execCtx, wf, vars)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start workflow %q: %w", trig.WorkflowName, err)
-	}
-
-	return exec, nil
+	return f.Fire(ctx, trig, data)
 }
 
 func (a *workflowEngineAdapter) ValidateTrigger(_ context.Context, trig *workflowtrigger.Trigger) error {

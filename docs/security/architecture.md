@@ -386,7 +386,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | — | passes |
 | `workflow:share` | `PUT /api/v1/workflows/{id}/share` | `DELETE /api/v1/workflows/{id}/share` | `403` |
 | `trigger:create` | `POST /api/v1/triggers` | — | `403` |
-| `trigger:update` | `PUT /api/v1/triggers/{id}` | — | `403` |
+| `trigger:update` | `PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/claim` | — | `403` |
 | `trigger:manage` | `POST /api/v1/triggers/{id}/enable`, `POST /api/v1/triggers/{id}/execute` | `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`, `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable`, `GET /api/v1/triggers/{id}/executions` | passes |
 | `installer:upload` | `PUT /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
 | `installer:delete` | `DELETE /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |

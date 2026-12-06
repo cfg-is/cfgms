@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -106,19 +107,40 @@ func (s *Server) loadPublishTarget(w http.ResponseWriter, r *http.Request) (*pub
 // is enabled and either root-scoped or holds workflow:publish with tenantID inside its
 // own tenant's subtree. It is deliberately not accountHoldsOperatorPayloadSigning, which
 // answers for a different permission.
+//
+// A root-scope account publishes in any tenant, as it always has: that rule is kept
+// here, in the publish caller, and is wider than accountHoldsPermissionIn's root-scope
+// rule (the root tenant itself or an active ADR-025 crossing), which the fire-time
+// trigger check uses. Every other account goes through accountHoldsPermissionIn.
 func (s *Server) accountHoldsWorkflowPublish(ctx context.Context, acct *account, tenantID string) bool {
-	if acct == nil || acct.Disabled {
+	if acct != nil && !acct.Disabled && acct.RootScope {
+		return true
+	}
+	return s.accountHoldsPermissionIn(ctx, acct, workflow.PublishPermission, tenantID)
+}
+
+// accountHoldsPermissionIn reports whether acct holds permission in tenantID right now.
+// A disabled account holds nothing. A root agent account (rootAgentSession) holds
+// nothing here. Any other root-scope account holds it only in the root tenant itself or
+// while authorizeRootScopedTenantAccess allows tenantID for it now (an active ADR-025
+// crossing), so a standing trigger never acts as a standing crossing. Every other
+// account holds it when permission is in its permissions and tenantID is its tenant or
+// a descendant. It fails closed: no tenant data, an empty tenant id or a lookup error
+// all answer false.
+func (s *Server) accountHoldsPermissionIn(ctx context.Context, acct *account, permission, tenantID string) bool {
+	if acct == nil || acct.Disabled || tenantID == "" {
 		return false
 	}
 	if acct.RootScope {
-		return true
-	}
-	for _, p := range acct.Permissions {
-		if p == workflow.PublishPermission {
-			return s.tenantSubtreeContains(ctx, acct.TenantID, tenantID)
+		if rootAgentSession(acct) || s.tenantManager == nil {
+			return false
 		}
+		return s.authorizeRootScopedTenantAccess(ctx, acct.ID, tenantID) == tenantAuthAllowed
 	}
-	return false
+	if !slices.Contains(acct.Permissions, permission) {
+		return false
+	}
+	return s.tenantSubtreeContains(ctx, acct.TenantID, tenantID)
 }
 
 // publicationSigner adapts a live account to workflow.PublicationSigner.

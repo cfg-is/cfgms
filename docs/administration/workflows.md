@@ -633,7 +633,7 @@ cfg workflow fanout-list
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 
@@ -641,6 +641,7 @@ A trigger is a persistent way to run a workflow, so the controller holds trigger
 |---|---|---|---|---|
 | Create | `POST /api/v1/triggers` | `trigger:create` | Required | Required |
 | Update (re-target or re-schedule) | `PUT /api/v1/triggers/{id}` | `trigger:update` | Required | Required |
+| Claim (take over) | `POST /api/v1/triggers/{id}/claim` | `trigger:update` | Required | Required |
 | Enable | `POST /api/v1/triggers/{id}/enable` | `trigger:manage` | Required | Not checked |
 | Run now | `POST /api/v1/triggers/{id}/execute` | `trigger:manage` | Required | Required |
 | Disable | `POST /api/v1/triggers/{id}/disable` | `trigger:manage` | Not required | Not checked |
@@ -648,12 +649,33 @@ A trigger is a persistent way to run a workflow, so the controller holds trigger
 | Read (list, get, executions, health) | `GET` | `trigger:manage` | Not required | Not checked |
 
 - A human session needs strong assurance for every trigger route. The presence tap is a passkey assertion, asked for through the same step-up prompt as other tapped actions. Disable, delete and reads take no tap because stopping or removing automation is a de-escalation and a read changes nothing; they still need a strong session.
-- Editing a workflow (`workflow:write`), creating a trigger (`trigger:create`), changing a trigger (`trigger:update`) and running a workflow (`workflow:execute`) are granted independently, and no permission implies another. `trigger:manage` alone cannot create or update a trigger. Creating, updating or running a trigger also needs `workflow:execute`: the caller must hold both. Holders of `trigger:manage` who used to create or update triggers need `trigger:create` and `trigger:update` granted. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
-- A scoped API key is never asked for a tap on enable, run now, disable, delete and reads, and needs `workflow:execute` for run now. An API key is refused with `403` on create and update, even when it holds `trigger:create`, `trigger:update` and `workflow:execute`: only a person with a presence tap creates or changes a trigger.
+- Editing a workflow (`workflow:write`), creating a trigger (`trigger:create`), changing or claiming a trigger (`trigger:update`) and running a workflow (`workflow:execute`) are granted independently, and no permission implies another. `trigger:manage` alone cannot create, update or claim a trigger. Creating, updating, claiming or running a trigger also needs `workflow:execute`: the caller must hold both. Holders of `trigger:manage` who used to create or update triggers need `trigger:create` and `trigger:update` granted. A caller without it is refused with `403`, and the refusal does not say whether the named workflow exists. The tap is checked first, so a caller without `workflow:execute` has already spent a tap.
+- A scoped API key is never asked for a tap on enable, run now, disable, delete and reads, and needs `workflow:execute` for run now. An API key is refused with `403` on create, update and claim, even when it holds `trigger:create`, `trigger:update` and `workflow:execute`: only a person with a presence tap creates, changes or claims a trigger.
 - Every trigger records the principal that created it (`created_by`) and the principal that last updated it (`updated_by`; an update, enable or disable sets it). Both come from the authenticated caller; a `created_by` in a request body is ignored and an update keeps the original creator.
-- Triggers created before the owner was recorded have no `created_by`. They keep firing, and `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}` report them with `"ownerless": true`. The flag is computed on read and is not stored. Updating an ownerless trigger does not assign it an owner.
 
-A trigger fires the latest saved version of its workflow by name. Checking the owner's permission each time a trigger fires and pinning a trigger to a published version are not implemented.
+### Owner and pinned version
+
+Every trigger has an **owner** and a **pinned version**:
+
+- The owner is the person who created the trigger, or who last claimed it. It is set by the controller, never from a request body, and is shown as `owner`. Only the owner can change the trigger; anyone else claims it first. Each run the trigger starts acts with the owner's permissions, and the run record says so (started by the trigger, authority `owner`).
+- The pinned version (`workflow_version`) is one exact, published version of the workflow, chosen when the trigger is created or claimed. It is required. The pin is the content, not only the number: the controller stores the version's content hash (`workflow_hash`). A trigger always runs that content: saving or publishing a newer version does not change what it runs, and a pinned version that is overwritten in place and published again does not run (`version_not_verified`) until its owner pins it again with an update or a claim. Nothing is pinned automatically.
+- The controller refuses to set up a trigger whose owner the fire-time check would refuse at once (`permission_missing`), for example a root agent account.
+- For now a trigger runs only in its own tenant and only on its owner's authority. Setting a scope other than the trigger's own tenant, or an automation grant as its authority, is refused (`scope_unsupported`, `authority_unsupported`).
+
+Each time a trigger fires (schedule, webhook, SIEM or run now), the controller reads the trigger and the owner's account fresh from the store, so a change made through any controller node counts at once, and checks, in this order, that the trigger is active, has an owner and a pinned version, that the owner's account still exists and is enabled, that the owner still holds `workflow:execute` in the trigger's tenant, and that the pinned version still exists, its publication still verifies and its content is the pinned content. An owner whose account lives in the root tenant holds no standing reach into other tenants: like a root-scope owner, it needs an active tenant crossing there. If any check fails, nothing runs. Run now answers `409` with the reason code; the reasons are listed in the [REST reference](../api/rest-api.md#workflow-triggers).
+
+### What stops a trigger, and how it is shown
+
+- **The owner's account is disabled:** the trigger is **stopped** at its next fire. **The owner's account is deleted:** every fire is refused at once (`owner_deleted`), and the trigger is stopped once the account has been missing, fire after fire, for at least five minutes (`last_fire.since` shows since when); a store that briefly fails to read an account must not stop a trigger, because a stop needs a person to undo it. A stopped trigger's status becomes `inactive`, `stopped` records the reason and the time, and it carries the attention marker `stopped`. It does not fire again until it is enabled or claimed. Enabling a trigger whose owner is still disabled stops it again at its next fire. Disabling a stopped trigger clears `stopped`: the admin's disable becomes the reason it is inactive, and a later claim leaves it disabled.
+- **The owner lost `workflow:execute` in the trigger's tenant** (`owner_lost_access`), **the pinned version was deleted** (`version_not_found`) or **its publication no longer verifies** (`version_not_verified`, for example its publisher lost `workflow:publish`): that run is refused and the trigger is not stopped. It tries again at its next fire.
+
+The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed`, reason `start_failed`, when the check allowed the fire but no run could be started), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Another controller node shows a new `last_fire` after it next reloads the trigger. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
+
+### Claiming a trigger
+
+An admin lists the triggers that need attention with `GET /api/v1/triggers?attention=owner_unknown` (no owner), `?attention=not_pinned`, `?attention=stopped` or `?attention=any`, and claims or deletes each one. A claim (`POST /api/v1/triggers/{id}/claim`) is a full set-up: a presence tap, `trigger:update` and `workflow:execute` in the trigger's tenant, and the choice of a published version to pin (`{"workflow_version": "1.2.0"}`, always required). The claimant becomes the owner and inherits none of the previous owner's choices: the scope and authority go back to the trigger's own tenant and the owner unless the claim names them. A claim of a trigger the fire-time check stopped makes it active again; a trigger an admin disabled stays disabled until it is enabled.
+
+> **Upgrade note:** triggers created before this change have no owner and no pinned version. They **do not fire** until a person claims them and pins a published version. A creator recorded in `created_by` is not taken as the owner. List them with `?attention=owner_unknown`.
 
 ## Notify Channels for Automated Runs
 

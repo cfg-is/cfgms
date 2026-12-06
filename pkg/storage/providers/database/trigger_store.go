@@ -18,6 +18,32 @@ import (
 // Compile-time assertion.
 var _ business.TriggerStore = (*DatabaseTriggerStore)(nil)
 
+// Compile-time assertion that DatabaseTriggerStore offers the conditional state update.
+var _ business.TriggerStateUpdater = (*DatabaseTriggerStore)(nil)
+
+// UpdateTriggerState changes the status and payload of an existing trigger while its
+// updated_at still equals expectedUpdatedAt (business.TriggerStateUpdater).
+func (s *DatabaseTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+	if id == "" {
+		return false, fmt.Errorf("database: trigger ID is required")
+	}
+	next := expectedUpdatedAt
+	if !newUpdatedAt.IsZero() {
+		next = newUpdatedAt.UTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cfgms_triggers SET status = $1, config_payload = $2, updated_at = $3 WHERE id = $4 AND updated_at = $5`,
+		status, nullableBytes(payload), next, id, expectedUpdatedAt)
+	if err != nil {
+		return false, fmt.Errorf("database: failed to update trigger %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("database: failed to update trigger %s: %w", id, err)
+	}
+	return n == 1, nil
+}
+
 // DatabaseTriggerStore implements business.TriggerStore using PostgreSQL.
 type DatabaseTriggerStore struct {
 	db *sql.DB

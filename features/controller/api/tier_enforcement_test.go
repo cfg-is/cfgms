@@ -216,6 +216,7 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// Workflow trigger create and update (ADR-036 Amendment 3): a tap, and no API key.
 	{"POST", "/api/v1/triggers", "trigger:create"},
 	{"PUT", "/api/v1/triggers/test-trigger", "trigger:update"},
+	{"POST", "/api/v1/triggers/test-trigger/claim", "trigger:update"},
 	// Script approval (Issue #5839, Epic #5421): approve is presence-gated, withdrawal is not.
 	{"POST", "/api/v1/automation/approvals/scripts", "content-approval:approve"},
 	{"DELETE", "/api/v1/automation/approvals/scripts/test-script/1.0.0/test-hash", "content-approval:revoke"},

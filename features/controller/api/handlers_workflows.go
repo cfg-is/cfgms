@@ -178,8 +178,8 @@ func (h *WorkflowHandler) NewRegistrationApprovalHook(logger logging.Logger) Reg
 }
 
 // RegisterTriggerRoutes registers trigger management routes on the provided subrouter.
-// gate builds the permission check for a route: "create" and "update" for POST and PUT
-// /{id}'s own permissions, "manage" for the other eight.
+// gate builds the permission check for a route: "create" for POST, "update" for PUT
+// /{id} and POST /{id}/claim, "manage" for the other eight.
 // Every trigger route runs behind triggerTenantMiddleware, so the trigger manager
 // scopes to the same tenant the workflow routes resolve (Issue #4640).
 func (h *WorkflowHandler) RegisterTriggerRoutes(router *mux.Router, gate func(resourceType, action string) func(http.Handler) http.Handler) {
@@ -197,13 +197,15 @@ func (h *WorkflowHandler) RegisterTriggerRoutes(router *mux.Router, gate func(re
 
 // triggerNeedsWorkflowExecute reports whether a trigger route starts or arms a
 // workflow run and so needs workflow:execute on top of trigger:manage: creating a
-// trigger, re-targeting or re-scheduling one (PUT), and running one on demand.
+// trigger, re-targeting or re-scheduling one (PUT), claiming one (ADR-036
+// Amendment 3: the claimant takes over its runs) and running one on demand.
 // Enable is a presence-tap route but does not name a new target, so it is not
 // listed; delete, disable and the reads de-escalate or change nothing.
 func triggerNeedsWorkflowExecute(method, pathTemplate string) bool {
 	switch method {
 	case http.MethodPost:
-		return strings.HasSuffix(pathTemplate, "/triggers") || strings.HasSuffix(pathTemplate, "/triggers/{id}/execute")
+		return strings.HasSuffix(pathTemplate, "/triggers") || strings.HasSuffix(pathTemplate, "/triggers/{id}/execute") ||
+			strings.HasSuffix(pathTemplate, "/triggers/{id}/claim")
 	case http.MethodPut:
 		return strings.HasSuffix(pathTemplate, "/triggers/{id}")
 	}

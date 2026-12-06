@@ -1852,6 +1852,8 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	h.SetPermissionCheck(s.requestHoldsPermission)
 	h.SetWorkflowSharing(s.workflowAncestors, s.VerifyWorkflowPublication)
 	h.SetFanoutTargetResolution(s.selectFanoutTargets, s.fanoutTargetStillAllowed)
+	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
+	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
 	if err := h.RegisterWorkflowRoutes(workflowRouter); err != nil {
 		// SetRequirePermFn was just called above with a non-nil gate, so this is

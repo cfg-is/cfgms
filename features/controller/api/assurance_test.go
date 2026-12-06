@@ -557,6 +557,7 @@ func TestPermissionAssurance_WorkflowWriteExecute_FloorEnforced(t *testing.T) {
 var triggerManageTappedRoutes = []string{
 	"POST /api/v1/triggers",
 	"PUT /api/v1/triggers/{id}",
+	"POST /api/v1/triggers/{id}/claim",
 	"POST /api/v1/triggers/{id}/enable",
 	"POST /api/v1/triggers/{id}/execute",
 }

@@ -193,7 +193,9 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 		}
 	}
 
-	// Create scheduled trigger
+	// Create scheduled trigger. The *Trigger is shared with the trigger manager (the
+	// scheduler updates its schedule statistics in place); the fire path never reads it
+	// beyond the ID: trigger.Firer re-reads the trigger from the store at every fire.
 	scheduledTrig := &scheduledTrigger{
 		trigger:      trigger,
 		nextRun:      nextRun,
@@ -221,14 +223,14 @@ func (cs *CronScheduler) UnscheduleWorkflow(ctx context.Context, triggerID strin
 
 	if _, exists := cs.scheduledTriggers[triggerID]; !exists {
 		logger.WarnCtx(ctx, "Attempted to unschedule non-existent trigger",
-			"trigger_id", triggerID)
+			"trigger_id", logging.RedactedID(triggerID))
 		return fmt.Errorf("trigger %s is not scheduled", triggerID)
 	}
 
 	delete(cs.scheduledTriggers, triggerID)
 
 	logger.InfoCtx(ctx, "Workflow trigger unscheduled successfully",
-		"trigger_id", triggerID)
+		"trigger_id", logging.RedactedID(triggerID))
 
 	return nil
 }
@@ -266,7 +268,8 @@ func (cs *CronScheduler) checkAndExecuteDueTriggers(ctx context.Context, now tim
 	dueTriggers := make([]*scheduledTrigger, 0)
 
 	for _, scheduled := range cs.scheduledTriggers {
-		if scheduled.enabled && scheduled.nextRun.Before(now) || scheduled.nextRun.Equal(now) {
+		// A disabled entry never fires, whether its time has passed or is exactly now.
+		if scheduled.enabled && !scheduled.nextRun.After(now) {
 			dueTriggers = append(dueTriggers, scheduled)
 		}
 	}
