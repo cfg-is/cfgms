@@ -2687,6 +2687,7 @@ func (w *apiWiring) wireWorkflow() error {
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
 		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
+		RunAudit:          s.auditManager,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3212,6 +3213,10 @@ type workflowScriptDeps struct {
 	// (grant-started) execution is delivered only to a channel of the run tenant. When
 	// nil the engine refuses every restricted notify step.
 	NotifyChannels workflow.NotifyChannelResolver
+	// RunAudit records workflow.run.finished for every run that reached a terminal state
+	// (api.RunFinishedAuditHook, through the engine's run-finished hook). When nil no
+	// such event is recorded.
+	RunAudit *audit.Manager
 }
 
 // restrictedRunEngineOptions are the engine options that serve restricted
@@ -3301,6 +3306,11 @@ func initializeWorkflowHandler(
 	// version (enginePublicationVerifier).
 	if verify := scriptDeps.VerifyPublication; verify != nil {
 		engineOpts = append(engineOpts, workflow.WithPublicationVerifier(enginePublicationVerifier(verify)))
+	}
+	// A run that carries a run record (manual, fan-out and automation-grant runs) is
+	// audited when it finishes, under its tenant, after its terminal state is stored.
+	if scriptDeps.RunAudit != nil {
+		engineOpts = append(engineOpts, workflow.WithRunFinishedHook(api.RunFinishedAuditHook(scriptDeps.RunAudit, logger)))
 	}
 	workflowEngine := workflow.NewEngine(moduleFactory, logger, secrets, nil, nil, setHARoleExecutor, moveResourceToClusterExecutor, engineOpts...)
 	// Composed workflows (nested steps, error workflows, components) resolve by

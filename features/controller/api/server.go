@@ -1850,6 +1850,7 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	h.SetAuditManager(s.auditManager)
 	h.SetPermissionCheck(s.requestHoldsPermission)
 	h.SetWorkflowSharing(s.workflowAncestors, s.VerifyWorkflowPublication)
+	h.SetFanoutTargetResolution(s.selectFanoutTargets, s.fanoutTargetStillAllowed)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
 	if err := h.RegisterWorkflowRoutes(workflowRouter); err != nil {
 		// SetRequirePermFn was just called above with a non-nil gate, so this is

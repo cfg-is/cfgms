@@ -506,6 +506,8 @@ func TestPermissionAssurance_WorkflowWriteExecute_FloorEnforced(t *testing.T) {
 		{http.MethodPut, "/api/v1/workflows/{id}", "/api/v1/workflows/wf-1", "workflow:write"},
 		{http.MethodDelete, "/api/v1/workflows/{id}", "/api/v1/workflows/wf-1", "workflow:write"},
 		{http.MethodPost, "/api/v1/workflows/{id}/execute", "/api/v1/workflows/wf-1/execute", "workflow:execute"},
+		// A fan-out (Epic #6490) starts runs exactly as execute does: the same gate.
+		{http.MethodPost, "/api/v1/workflows/{id}/fanout", "/api/v1/workflows/wf-1/fanout", "workflow:execute"},
 	}
 
 	for _, perm := range []string{"workflow:write", "workflow:execute"} {

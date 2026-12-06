@@ -212,6 +212,8 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/web/session":                                            {rootReadOwnScope, ""},
 	"/api/v1/workflows":                                              {rootReadCrossing, ""},
 	"/api/v1/workflows/approvals":                                    {rootReadCrossing, ""},
+	"/api/v1/workflows/fanouts":                                      {rootReadOwnScope, ""},
+	"/api/v1/workflows/fanouts/{fanout_id}":                          {rootReadOwnScope, ""},
 	"/api/v1/workflows/{id}":                                         {rootReadCrossing, ""},
 	"/api/v1/workflows/{id}/executions":                              {rootReadCrossing, ""},
 	"/api/v1/workflows/{id}/executions/{exec_id}":                    {rootReadCrossing, ""},

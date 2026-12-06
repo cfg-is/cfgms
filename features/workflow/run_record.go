@@ -64,6 +64,9 @@ type RunRecord struct {
 	// A run of a workflow the run tenant reaches only through a share is readable there
 	// only when it was started that way.
 	Shared bool `json:"shared,omitempty"`
+	// FanoutID names the fan-out (RunFanout) that started the execution, one of the runs
+	// a person started across several tenants at once. Empty for any other start.
+	FanoutID string `json:"fanout_id,omitempty"`
 }
 
 // runRecordKey keys the record a caller names for the execution it starts.

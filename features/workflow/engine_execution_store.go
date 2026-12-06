@@ -172,8 +172,19 @@ func (e *Engine) persistExecution(execution *WorkflowExecution) {
 
 // saveExecution writes the execution's current snapshot through to the store and
 // reports whether it stored a terminal snapshot, so the caller can prune. It is the
-// only part of a terminal write a Done waiter depends on.
+// only part of a terminal write a Done waiter depends on. Every terminal snapshot of an
+// execution passes here (a finished or failed run, a cancelled one, a run resumed after
+// an approval, a refused start), so the run-finished hook is called here, once.
 func (e *Engine) saveExecution(execution *WorkflowExecution) bool {
+	terminal := e.writeExecution(execution)
+	if terminal {
+		e.reportRunFinished(execution)
+	}
+	return terminal
+}
+
+// writeExecution stores the snapshot and reports whether it was a terminal one.
+func (e *Engine) writeExecution(execution *WorkflowExecution) bool {
 	if e.executionStore == nil || execution == nil {
 		return false
 	}

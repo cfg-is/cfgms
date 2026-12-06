@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
+  (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
+  `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as
+  execute). The controller starts one run per tenant, each locked to its tenant with its own run
+  record (new `fanout_id` field), outcome and `workflow.run` audit event; one `workflow.fanout`
+  event under the caller's tenant lists every target and its outcome. Every target is checked first:
+  a tenant outside the caller's subtree or unknown refuses the whole request with the same `404`
+  `TENANT_NOT_FOUND` and nothing starts; root-scope and root-tenant callers get `409`
+  `FANOUT_UNAVAILABLE`. A durable fan-out record (`workflow-fanouts`) is written before the first
+  run and after each target; `GET /api/v1/workflows/fanouts` lists them and
+  `GET /api/v1/workflows/fanouts/{fanout_id}` shows each run's live status. Each target is decided
+  again before its start (`target_unavailable` otherwise). The runs start inside the request, which
+  is not idempotent; the body is capped at 256 KiB and one fan-out per tenant can be starting at a
+  time on a node (`409` `FANOUT_IN_PROGRESS`) (Issue #6490).
+- `workflow.run.finished` is audited under the run tenant when a run that carries a run record
+  (manual, fan-out or automation-grant run) reaches a terminal state: the final status, execution
+  ID, who started it and the fan-out ID when set (Issue #6490).
 - A tenant can register the notify channels it owns (`POST`, `GET` and `DELETE
   /api/v1/automation/notify-channels`; `cfg automation notify-channel add|list|remove`;
   permissions `notify-channel:create` with a presence tap, `notify-channel:delete` and
@@ -28,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permissions need a presence tap and API keys can no longer create or change triggers: an API key
   is refused with `403` on those two routes even when it holds the permission. Create and update
   still also need `workflow:execute` (Issue #6490).
+- `GET /api/v1/workflows/approvals` and `POST /api/v1/workflows/approvals/{approval_id}/decision`
+  take `?tenant=` for a tenant-scoped caller, decided as on the workflow read and run routes, so the
+  operator who started a run in a client tenant lists and decides its approval. Before, the
+  parameter was ignored for such a caller; a value outside its subtree now answers `404`
+  `TENANT_NOT_FOUND` (Issue #6490).
+- The path segment `fanouts` is reserved for reads: `GET /api/v1/workflows/fanouts` lists fan-outs and
+  `GET /api/v1/workflows/fanouts/{x}` reads a fan-out record, so a workflow named `fanouts` can no
+  longer be read or have its executions listed through them. Create, update, delete and execute of
+  such a workflow are unchanged (Issue #6490).
 
 ## [0.10.6] - Unreleased
 

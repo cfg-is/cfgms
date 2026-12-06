@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -62,6 +63,13 @@ type WorkflowHandler struct {
 	// addition to the route's workflow:approve. While unset, a gate that names an
 	// approver permission cannot be decided.
 	holdsPermissionFn func(r *http.Request, permissionID string) bool
+	// fanoutTargetsFn selects a fan-out's targets (handlers_workflows_fanout.go). It is
+	// wired from the Server in SetWorkflowHandler; while unset a fan-out is refused.
+	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
+	fanoutRecheckFn func(r *http.Request, own, target string) bool
+	// fanoutsStarting holds the caller tenants with a fan-out being started in this
+	// process (claimFanoutSlot); it bounds work and holds no data.
+	fanoutsStarting sync.Map
 }
 
 // NewWorkflowHandler creates a new WorkflowHandler.
@@ -140,13 +148,15 @@ func (h *WorkflowHandler) RegisterWorkflowRoutes(router *mux.Router) error {
 	}
 	router.Handle("", wrap("list", h.handleListWorkflows)).Methods("GET")
 	router.Handle("", wrap("write", h.handleCreateWorkflow)).Methods("POST")
-	// Approval routes precede /{id} so "approvals" is never read as a workflow name.
-	// /validate precedes /{id} so "validate" is never read as a workflow name.
+	// Approval and fan-out routes precede /{id} so "approvals" and "fanouts" are never
+	// read as a workflow name. /validate precedes /{id} so "validate" is never read as a
+	// workflow name.
 	router.Handle("/validate", wrap("read", h.handleValidateWorkflow)).Methods("POST")
 	router.Handle("/parse-yaml", wrap("read", h.handleParseWorkflowYAML)).Methods("POST")
 	router.Handle("/render-yaml", wrap("read", h.handleRenderWorkflowYAML)).Methods("POST")
 	router.Handle("/approvals", wrap("read", h.handleListApprovals)).Methods("GET")
 	router.Handle("/approvals/{approval_id}/decision", wrap("approve", h.handleDecideApproval)).Methods("POST")
+	h.registerFanoutRoutes(router, wrap)
 	router.Handle("/{id}", wrap("read", h.handleGetWorkflow)).Methods("GET")
 	router.Handle("/{id}", wrap("write", h.handleUpdateWorkflow)).Methods("PUT")
 	router.Handle("/{id}", wrap("write", h.handleDeleteWorkflow)).Methods("DELETE")
@@ -1262,18 +1272,24 @@ func (h *WorkflowHandler) approvalStore(w http.ResponseWriter) (business.Approva
 	return h.engine.ApprovalStore(), true
 }
 
-// handleListApprovals handles GET /api/v1/workflows/approvals: the caller's
-// tenant's pending approvals, oldest first.
+// handleListApprovals handles GET /api/v1/workflows/approvals: the pending approvals of
+// the caller's tenant, or of the tenant a tenant-scoped caller names with ?tenant=, oldest
+// first. The tenant is resolved exactly as on the read and run routes
+// (runScopeForRequest): the caller's own tenant or a descendant, the unknown-tenant 404
+// for anything else, the ADR-025 crossing for a caller in the root tenant, and a refusal
+// audited as workflow.target_refused under the caller's tenant. An approval is filed under
+// the tenant its run executes in, so the operator who started a run in a client tenant
+// lists and decides its approval this way.
 func (h *WorkflowHandler) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	store, ok := h.approvalStore(w)
 	if !ok {
 		return
 	}
-	tenantStore, ok := h.workflowStoreForRequest(w, r)
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 	if !ok {
 		return
 	}
-	tenantID := tenantStore.TenantID()
+	tenantID := rs.tenant
 	pending, err := store.ListPending(r.Context(), tenantID)
 	if err != nil {
 		h.logger.Error("Failed to list workflow approvals", "error", logging.SanitizeLogValue(err.Error()))
@@ -1292,37 +1308,26 @@ func (h *WorkflowHandler) handleListApprovals(w http.ResponseWriter, r *http.Req
 
 // handleDecideApproval handles POST /api/v1/workflows/approvals/{approval_id}/decision.
 // The route gate has already required workflow:approve at strong assurance. Here the
-// approval is looked up in the caller's tenant only (a foreign approval is a 404), the
-// gate's own approver_permission is checked, the run's initiator is refused, and the
-// decision is recorded with a compare-and-set before the run is resumed.
+// approval is looked up only in the caller's tenant, or the tenant it names with
+// ?tenant= (resolved as for the list), so a foreign approval is a 404; the gate's own
+// approver_permission is checked, the run's initiator is refused, and the decision is
+// recorded with a compare-and-set before the run is resumed.
 func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	store, ok := h.approvalStore(w)
 	if !ok {
 		return
 	}
-	tenantStore, ok := h.workflowStoreForRequest(w, r)
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
 	if !ok {
 		return
 	}
-	tenantID := tenantStore.TenantID()
+	tenantID := rs.tenant
 	approvalID := mux.Vars(r)["approval_id"]
 
-	var req ApprovalDecisionRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxApprovalDecisionBody)).Decode(&req); err != nil {
-		h.sendError(w, http.StatusBadRequest, "invalid request body")
+	req, status, ok := h.decodeApprovalDecision(w, r)
+	if !ok {
 		return
 	}
-	var status string
-	switch req.Decision {
-	case "approve":
-		status = business.ApprovalStatusApproved
-	case "reject":
-		status = business.ApprovalStatusRejected
-	default:
-		h.sendError(w, http.StatusBadRequest, `decision must be "approve" or "reject"`)
-		return
-	}
-
 	rec, err := store.GetApproval(r.Context(), tenantID, approvalID)
 	if err != nil {
 		if errors.Is(err, business.ErrApprovalNotFound) {
@@ -1333,42 +1338,14 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 		h.sendError(w, http.StatusInternalServerError, "failed to load approval")
 		return
 	}
-
-	if rec.ApproverPermission != "" && (h.holdsPermissionFn == nil || !h.holdsPermissionFn(r, rec.ApproverPermission)) {
-		h.sendError(w, http.StatusForbidden, "caller lacks the permission this approval requires")
-		return
-	}
-
-	// A decision is attributed to a named principal, and a lapsed gate stays lapsed
-	// even before ExpireDue has swept it.
-	principalID, _ := r.Context().Value(ctxkeys.UserIDKey).(string)
-	if principalID == "" {
-		h.sendError(w, http.StatusForbidden, "decision requires an identified principal")
-		return
-	}
-	if !rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt) {
-		h.sendError(w, http.StatusConflict, "approval has expired")
-		return
-	}
-	if principalID == rec.RequestedBy {
-		h.sendJSON(w, http.StatusForbidden, map[string]interface{}{
-			"error": "the principal that started a run cannot approve it",
-			"code":  "SELF_APPROVAL",
-		})
+	principalID, ok := h.admitDecider(w, r, rec)
+	if !ok {
 		return
 	}
 
 	justification := strings.TrimSpace(req.Justification)
 	if err := store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, time.Now()); err != nil {
-		switch {
-		case errors.Is(err, business.ErrApprovalAlreadyDecided):
-			h.sendError(w, http.StatusConflict, "approval already decided")
-		case errors.Is(err, business.ErrApprovalNotFound):
-			h.sendError(w, http.StatusNotFound, "approval not found")
-		default:
-			h.logger.Error("Failed to record workflow approval decision", "error", logging.SanitizeLogValue(err.Error()))
-			h.sendError(w, http.StatusInternalServerError, "failed to record decision")
-		}
+		h.refuseDecision(w, err)
 		return
 	}
 	h.emitApprovalDecisionAudit(r.Context(), rec, req.Decision, principalID, justification)
@@ -1393,6 +1370,67 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 		"resumed":          resumed,
 		"execution_status": executionStatus,
 	})
+}
+
+// decodeApprovalDecision reads the decision body and maps the decision to the approval
+// status it records. It writes a 400 and returns false for a body it cannot read or a
+// decision other than "approve" and "reject".
+func (h *WorkflowHandler) decodeApprovalDecision(w http.ResponseWriter, r *http.Request) (ApprovalDecisionRequest, string, bool) {
+	var req ApprovalDecisionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxApprovalDecisionBody)).Decode(&req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid request body")
+		return req, "", false
+	}
+	switch req.Decision {
+	case "approve":
+		return req, business.ApprovalStatusApproved, true
+	case "reject":
+		return req, business.ApprovalStatusRejected, true
+	}
+	h.sendError(w, http.StatusBadRequest, `decision must be "approve" or "reject"`)
+	return req, "", false
+}
+
+// admitDecider checks that the caller may decide rec: it holds the gate's own
+// approver_permission, it is a named principal, the gate has not lapsed (even before
+// ExpireDue swept it), and it did not start the run. It returns the principal ID, or
+// writes the refusal and returns false.
+func (h *WorkflowHandler) admitDecider(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval) (string, bool) {
+	if rec.ApproverPermission != "" && (h.holdsPermissionFn == nil || !h.holdsPermissionFn(r, rec.ApproverPermission)) {
+		h.sendError(w, http.StatusForbidden, "caller lacks the permission this approval requires")
+		return "", false
+	}
+	principalID, _ := r.Context().Value(ctxkeys.UserIDKey).(string)
+	if principalID == "" {
+		h.sendError(w, http.StatusForbidden, "decision requires an identified principal")
+		return "", false
+	}
+	if !rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt) {
+		h.sendError(w, http.StatusConflict, "approval has expired")
+		return "", false
+	}
+	if principalID == rec.RequestedBy {
+		h.sendJSON(w, http.StatusForbidden, map[string]interface{}{
+			"error": "the principal that started a run cannot approve it",
+			"code":  "SELF_APPROVAL",
+		})
+		return "", false
+	}
+	return principalID, true
+}
+
+// refuseDecision answers a decision the store did not record: already decided is a 409,
+// a vanished approval a 404, anything else a 500.
+func (h *WorkflowHandler) refuseDecision(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, business.ErrApprovalAlreadyDecided):
+		h.sendError(w, http.StatusConflict, "approval already decided")
+	case errors.Is(err, business.ErrApprovalNotFound):
+		h.sendError(w, http.StatusNotFound, "approval not found")
+	default:
+		h.logger.Error("Failed to record workflow approval decision", "error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusInternalServerError, "failed to record decision")
+	}
 }
 
 // emitApprovalDecisionAudit records who decided which approval, how, and why.

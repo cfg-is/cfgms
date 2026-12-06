@@ -354,6 +354,8 @@ type manualRun struct {
 	vw    *workflow.VersionedWorkflow
 	owner string
 	share *workflow.WorkflowShare
+	// fanoutID names the fan-out that starts this run, one of its runs per tenant.
+	fanoutID string
 }
 
 // foreignOwner is the owner tenant when it is not the run tenant, else "".
@@ -373,6 +375,7 @@ func (m manualRun) record(principal *Principal) workflow.RunRecord {
 		Version:     m.vw.SemanticVersion.String(),
 		OwnerTenant: m.foreignOwner(),
 		Shared:      m.share != nil,
+		FanoutID:    m.fanoutID,
 	}
 }
 
@@ -403,22 +406,7 @@ func (h *WorkflowHandler) requireActingPrincipal(w http.ResponseWriter, r *http.
 // startManualRun starts run's version in the run tenant with the caller's record,
 // audits the start and answers it.
 func (h *WorkflowHandler) startManualRun(w http.ResponseWriter, r *http.Request, principal *Principal, run manualRun, values map[string]interface{}) {
-	// The engine takes the execution's authenticated tenant from ctxkeys.TenantID,
-	// and tenant-scoped steps act on exactly that tenant (Issue #4338): the run
-	// tenant, never the tenant that owns the version. ExecuteWorkflow is
-	// asynchronous and derives the execution's context from this one, and the
-	// server cancels the request context as soon as the handler returns — so the
-	// execution keeps the request's values (tenant, identity) but not its
-	// cancellation (Issue #4658).
-	execCtx := context.WithValue(context.WithoutCancel(r.Context()), ctxkeys.TenantID, run.scope.tenant)
-	// Say which stored version this run is, and which tenant owns it: a script step
-	// runs outside an automation grant only when that version carries a Publication
-	// the engine verifies at start, and a Publication binds the owner tenant.
-	execCtx = workflow.WithExecutingVersionOwnedBy(execCtx, run.vw, run.foreignOwner())
-	execCtx = workflow.WithRunRecord(execCtx, run.record(principal))
-
-	execution, err := h.engine.ExecuteWorkflow(execCtx, run.vw.Workflow, values)
-	h.auditManualRun(r.Context(), principal, run, execution, err)
+	execution, err := h.launchManualRun(r.Context(), principal, run, values)
 	if err != nil {
 		h.refuseManualRunStart(w, run.vw.Name, err)
 		return
@@ -431,6 +419,30 @@ func (h *WorkflowHandler) startManualRun(w http.ResponseWriter, r *http.Request,
 		"tenant_id":     execution.TenantID,
 		"run_record":    execution.Record,
 	})
+}
+
+// launchManualRun starts run's version in the run tenant with the caller's record and
+// audits the start under the run tenant. ctx is the request context. It returns the
+// execution, which for a start the engine refused is the failed execution it recorded
+// (or nil), and the engine's error.
+func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	// The engine takes the execution's authenticated tenant from ctxkeys.TenantID,
+	// and tenant-scoped steps act on exactly that tenant (Issue #4338): the run
+	// tenant, never the tenant that owns the version. ExecuteWorkflow is
+	// asynchronous and derives the execution's context from this one, and the
+	// server cancels the request context as soon as the handler returns — so the
+	// execution keeps the request's values (tenant, identity) but not its
+	// cancellation (Issue #4658).
+	execCtx := context.WithValue(context.WithoutCancel(ctx), ctxkeys.TenantID, run.scope.tenant)
+	// Say which stored version this run is, and which tenant owns it: a script step
+	// runs outside an automation grant only when that version carries a Publication
+	// the engine verifies at start, and a Publication binds the owner tenant.
+	execCtx = workflow.WithExecutingVersionOwnedBy(execCtx, run.vw, run.foreignOwner())
+	execCtx = workflow.WithRunRecord(execCtx, run.record(principal))
+
+	execution, err := h.engine.ExecuteWorkflow(execCtx, run.vw.Workflow, values)
+	h.auditManualRun(ctx, principal, run, execution, err)
+	return execution, err
 }
 
 // refuseManualRunStart answers a start the engine refused: invalid inputs are a 400
@@ -468,6 +480,9 @@ func (h *WorkflowHandler) auditManualRun(ctx context.Context, principal *Princip
 	}
 	if run.share != nil {
 		details["shared"] = true
+	}
+	if run.fanoutID != "" {
+		details["fanout_id"] = run.fanoutID
 	}
 	if execution != nil {
 		details["execution_id"] = execution.ID
@@ -545,20 +560,41 @@ func (s *Server) selectWorkflowTargetTenant(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Tenant resolution is temporarily unavailable", "SERVICE_UNAVAILABLE")
 		return "", "", false
 	}
-	if requested != "" {
-		switch s.workflowTargetDecision(r, inRoot, requested) {
-		case tenantAuthAllowed:
-			stored, err := s.tenantManager.GetTenant(r.Context(), requested)
-			if err == nil && stored != nil && stored.ID != "" {
-				return stored.ID, workflowChainCeiling(inRoot, own, stored.ID), true
-			}
-		case tenantAuthNeedsCrossing:
-			s.writeTenantCrossingChallenge(w, requested)
-			return "", "", false
-		}
+	switch stored, decision := s.workflowTarget(r, inRoot, requested); decision {
+	case tenantAuthAllowed:
+		return stored, workflowChainCeiling(inRoot, own, stored), true
+	case tenantAuthNeedsCrossing:
+		s.writeTenantCrossingChallenge(w, requested)
+		return "", "", false
 	}
-	s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+	s.writeTenantNotFound(w)
 	return "", "", false
+}
+
+// writeTenantNotFound writes the 404 an unknown tenant gets from selectAuthorizedTenant:
+// the one answer to every refused target, so it says nothing about whether the tenant
+// exists.
+func (s *Server) writeTenantNotFound(w http.ResponseWriter) {
+	s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+}
+
+// workflowTarget is the decision on one requested tenant for a tenant-scoped caller whose
+// root-tenant question inRoot is already decided: allowed with the stored tenant ID (the
+// tenant must exist), a needed ADR-025 crossing, or denied — outside the subtree, unknown
+// or empty alike.
+func (s *Server) workflowTarget(r *http.Request, inRoot bool, requested string) (string, tenantAuthDecision) {
+	if requested == "" {
+		return "", tenantAuthDenied
+	}
+	decision := s.workflowTargetDecision(r, inRoot, requested)
+	if decision != tenantAuthAllowed {
+		return "", decision
+	}
+	stored, err := s.tenantManager.GetTenant(r.Context(), requested)
+	if err != nil || stored == nil || stored.ID == "" {
+		return "", tenantAuthDenied
+	}
+	return stored.ID, tenantAuthAllowed
 }
 
 // callerInRootTenant decides from the caller's own tenant record whether a

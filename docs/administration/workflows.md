@@ -351,6 +351,37 @@ client never sees a workflow the MSP has not shared, and one MSP's shares never 
 another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
 runs already started finish and stay readable in the client's tenant.
 
+## Running a workflow across client tenants
+
+An MSP operator runs one of the MSP tenant's workflows in all or chosen client tenants at
+once with `POST /api/v1/workflows/{id}/fanout`: `{"all_clients": true}` for every active
+direct client of the MSP tenant (a suspended client gets no run), or `{"tenants": ["client-1", "client-2"]}` for chosen tenants of
+the MSP's subtree, plus optional `inputs` and `variables` as on a single run. It needs
+`workflow:execute` and the same passkey tap as a single run; a scoped API key needs no tap.
+The controller starts one run per client tenant. Each run acts only in its tenant, with the
+operator's permissions, and is recorded and audited there with its own outcome, so one
+failed client never hides the others. The latest version of the MSP's own workflow runs;
+a client's workflow or a workflow shared from above cannot be run this way.
+
+Every target is checked before anything starts. If any named tenant is outside the MSP's
+subtree, or does not exist, the whole request is refused with the same `TENANT_NOT_FOUND`
+answer a single run gets, and nothing runs anywhere. At most 200 tenants can be named. An
+operator or API key of the root tenant cannot fan out (`FANOUT_UNAVAILABLE`); it runs a
+workflow in one tenant at a time.
+
+The answer lists each client with `started` (and its execution ID) or `refused` (and a
+reason). `GET /api/v1/workflows/fanouts` lists the MSP tenant's fan-outs, and
+`GET /api/v1/workflows/fanouts/{fanout_id}` shows each client's run with its live status.
+Each run is read, cancelled and, when it stops at an approval step, approved or rejected
+with `?tenant=<client tenant>` on the execution and approval routes. If the controller
+stops while starting the runs, the fan-out record shows which clients were attempted; the
+rest stay `pending` and are not started later. The runs start while the request is
+answered, so a large fan-out takes a moment to answer. A fan-out is not repeated safely:
+if the answer is lost, check `GET /api/v1/workflows/fanouts` before sending it again, or
+every run starts a second time. One fan-out per MSP tenant can be starting at a time
+(`FANOUT_IN_PROGRESS` otherwise). The web console and `cfg` do not offer these
+routes yet; see the [REST API](../api/rest-api.md#post-apiv1workflowsidfanout).
+
 ## Workflow Triggers
 
 A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers, shows one, prints its executions, and disables or enables it; the web console creates, edits, enables, disables and deletes triggers. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
