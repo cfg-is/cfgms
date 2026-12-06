@@ -35,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suspended or moved out of the subtree (`tenant_unavailable`), one the owner can no longer run in
   (`owner_lost_access`) and `clients` past 200 (`over_limit`) are dropped and recorded; with none
   left the fire is refused (`no_target`) (Issue #6490).
+- A workflow trigger can run under a named automation grant (`authority: {"kind": "grant",
+  "grant_id": ...}`): each target becomes a restricted grant run of that grant (read plus
+  pre-approved content). Binding needs `automation-grant:create` in the grant's tenant, a usable
+  grant covering the scope and a version approved for automation (one identical `404`
+  `grant_unavailable` otherwise). Each fire re-reads the grant: revoked (`grant_revoked`) or expired
+  (`grant_expired`) stops the trigger, a missing grant stops it after five minutes, and targets
+  outside the grant's reach are dropped (`outside_grant_reach`). An event mapped to a client tenant by
+  trusted ingress narrows a fire to that tenant (`event_tenant_outside_scope` when it is not in the
+  scope) (Issue #6490).
 - An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
   (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
   `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as

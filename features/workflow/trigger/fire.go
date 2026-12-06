@@ -45,6 +45,14 @@ const (
 	// FireReasonRecordUnavailable refuses a fan-out fire whose fan-out record could not
 	// be created or first stored: nothing starts without it.
 	FireReasonRecordUnavailable = "record_unavailable"
+	// Grant authority (a trigger bound to an automation grant).
+	FireReasonGrantRevoked            = "grant_revoked"
+	FireReasonGrantExpired            = "grant_expired"
+	FireReasonGrantUnavailable        = "grant_unavailable"
+	FireReasonOutsideGrantReach       = "outside_grant_reach"
+	FireReasonVersionNotApproved      = "version_not_approved"
+	FireReasonEventTenantOutsideScope = "event_tenant_outside_scope"
+	FireReasonGrantRunRefused         = "grant_run_refused"
 )
 
 // Outcomes of a FireRecord.
@@ -71,9 +79,41 @@ type FireAuthorizer interface {
 type FirePlan struct {
 	Version     *workflow.VersionedWorkflow // the pinned, verified version
 	OwnerTenant string                      // tenant that stores the version (the trigger's tenant)
-	Targets     []string                    // tenants to run in (this slice: at most the trigger's tenant)
+	Targets     []string                    // tenants to run in
 	Dropped     []FireDroppedTenant         // tenants left out of this run, with the reason
+	// Starter starts the run of one target when the authority needs its own start (a
+	// grant: a restricted run bound to the grant). Nil means the default engine start
+	// on the owner's authority.
+	Starter RunStarter
 }
+
+// RunStarter starts the run of one target of a fire with vars (a per-run copy) and the
+// fire's fan-out id. ErrGrantRunRefused marks a target the grant could not open a run
+// for.
+type RunStarter interface {
+	StartRun(ctx context.Context, target string, vars map[string]interface{}, fanoutID string) (*workflow.WorkflowExecution, error)
+}
+
+// eventTenantKey keys the tenant trusted ingress code mapped an event to.
+type eventTenantKey struct{}
+
+// WithEventTenant returns ctx carrying tenantID, the client tenant trusted ingress code
+// (a connector that mapped an event to a tenant) resolved for the event it fires a
+// trigger for. Nothing sets it from a payload. A fire whose context carries one runs only
+// in that tenant, and only when it is one of the trigger's resolved scope tenants.
+func WithEventTenant(ctx context.Context, tenantID string) context.Context {
+	return context.WithValue(ctx, eventTenantKey{}, tenantID)
+}
+
+// EventTenant returns the event tenant ctx carries (WithEventTenant), if any.
+func EventTenant(ctx context.Context) (string, bool) {
+	tenantID, ok := ctx.Value(eventTenantKey{}).(string)
+	return tenantID, ok
+}
+
+// ErrGrantRunRefused is a target's start refused because its grant run could not be
+// opened (the grant's open-run cap, or an event already bound to another tenant).
+var ErrGrantRunRefused = errors.New("grant run refused")
 
 // FireDroppedTenant is a tenant left out of one fire, and why.
 type FireDroppedTenant struct {
@@ -288,7 +328,10 @@ func fireRunOf(target string, exec *workflow.WorkflowExecution, err error) FireR
 	if exec != nil {
 		run.ExecutionID = exec.ID
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrGrantRunRefused):
+		run.ErrorReason = FireReasonGrantRunRefused
+	case err != nil:
 		run.ErrorReason = FireReasonStartFailed
 	}
 	return run
@@ -358,6 +401,17 @@ func (f *Firer) putFanout(ctx context.Context, fan *workflow.RunFanout) {
 	}
 }
 
+// RunWorkflow is the workflow a fire of trig starts from vw: the pinned version's
+// workflow, with the trigger's timeout when it is shorter than the workflow's own. Every
+// start path of a trigger fire (the owner start and a grant start) applies it.
+func RunWorkflow(trig *Trigger, vw *workflow.VersionedWorkflow) workflow.Workflow {
+	wf := vw.Workflow
+	if trig.Timeout > 0 && (wf.Timeout == 0 || trig.Timeout < wf.Timeout) {
+		wf.Timeout = trig.Timeout
+	}
+	return wf
+}
+
 // authorize asks the authorizer; a missing authorizer, or a plan with nothing to run,
 // refuses (fail closed).
 func (f *Firer) authorize(ctx context.Context, trig *Trigger) (*FirePlan, *FireRefusal) {
@@ -369,6 +423,10 @@ func (f *Firer) authorize(ctx context.Context, trig *Trigger) (*FirePlan, *FireR
 		return plan, refusal
 	}
 	if plan == nil || plan.Version == nil || len(plan.Targets) == 0 {
+		return plan, &FireRefusal{Reason: FireReasonAuthorizationUnavailable}
+	}
+	if trig.EffectiveAuthorityKind() == AuthorityGrant && plan.Starter == nil {
+		// A grant-authority trigger never starts through the plain engine start.
 		return plan, &FireRefusal{Reason: FireReasonAuthorizationUnavailable}
 	}
 	return plan, nil
@@ -385,6 +443,14 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 	for k, v := range data {
 		vars[k] = v
 	}
+	if plan.Starter != nil {
+		exec, err := plan.Starter.StartRun(context.Background(), target, vars, fanoutID)
+		if err != nil {
+			firerLogger.Warn("Trigger run did not start",
+				"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		}
+		return exec, err
+	}
 	owner := ""
 	if plan.OwnerTenant != target {
 		owner = plan.OwnerTenant
@@ -399,10 +465,7 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		OwnerTenant: owner,
 		FanoutID:    fanoutID,
 	})
-	wf := plan.Version.Workflow
-	if trig.Timeout > 0 && (wf.Timeout == 0 || trig.Timeout < wf.Timeout) {
-		wf.Timeout = trig.Timeout
-	}
+	wf := RunWorkflow(trig, plan.Version)
 	exec, err := f.Engine.ExecuteWorkflow(execCtx, wf, vars)
 	if err != nil {
 		firerLogger.Warn("Trigger run did not start",

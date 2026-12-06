@@ -169,17 +169,21 @@ type Principal struct {
 	// Amendment 3). Exactly three construction sites set this: mTLS admin certs bound to a
 	// root-scope account (extractAdminPrincipal), CLI Bearer sessions with no bound account
 	// or a root-scope account, and root-scope web accounts. An admin certificate with no
-	// bound account never sets it. All other principals — API keys, relay
-	// principals, tenant-scoped accounts, zero-valued Principal{} — are denied any
-	// permission unless it appears in Permissions verbatim.
+	// bound account never sets it. A root-scope account that carries the
+	// AllowSoftwareAuthenticator flag never receives it on any of these paths, session or
+	// bound admin certificate: its principal is RootAgent instead. All other principals —
+	// API keys, relay principals, tenant-scoped accounts, zero-valued Principal{} — are
+	// denied any permission unless it appears in Permissions verbatim.
 	//
 	// A zero-valued Principal{} (ImplicitAdmin==false, Permissions==nil) is denied every
 	// permission by construction. Previously, Permissions==nil served as the implicit-admin
 	// marker; that sentinel made a zero-valued principal unintentionally privileged.
 	ImplicitAdmin bool
-	// RootAgent marks a session principal of a root-scope account that carries the
-	// AllowSoftwareAuthenticator flag (Issue #6225, ADR-021 Amendment 11). It replaces
-	// ImplicitAdmin for that account: hasPermission grants only rootAgentPermissions.
+	// RootAgent marks every principal of a root-scope account that carries the
+	// AllowSoftwareAuthenticator flag (Issue #6225, ADR-021 Amendment 11): a session
+	// principal, and the certificate principal of an admin certificate bound to that
+	// account (Issue #6690). It replaces ImplicitAdmin for that account, whichever
+	// credential authenticated: hasPermission grants only rootAgentPermissions.
 	// GlobalScope, AccountBound and RootScoped are unchanged, so the ADR-025 tenant
 	// crossing boundary treats the principal exactly like any other root account.
 	RootAgent bool
@@ -410,6 +414,25 @@ func (s *Server) contentTypeMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// accountPrincipalBreadth returns the Permissions and ImplicitAdmin of a principal
+// resolved from acct; rootAgent is rootAgentSession(acct). The certificate principal
+// and the session principal refresh share it, so the two cannot disagree:
+//   - root agent account: non-nil empty permissions, no ImplicitAdmin (hasPermission
+//     grants rootAgentPermissions through Principal.RootAgent);
+//   - any other root-scope account: implicit admin; Permissions is nil — ImplicitAdmin
+//     is the gate (ADR-025 Amendment 3);
+//   - tenant-scoped account: a copy of its own permissions.
+func accountPrincipalBreadth(acct *account, rootAgent bool) (permissions []string, implicitAdmin bool) {
+	switch {
+	case rootAgent:
+		return []string{}, false
+	case acct.RootScope:
+		return nil, true
+	default:
+		return append([]string{}, acct.Permissions...), false
+	}
+}
+
 // extractAdminPrincipal inspects r.TLS.PeerCertificates[0] for the CFGMS admin extension.
 // Returns a non-nil *Principal when the cert carries the admin marker AND is not revoked.
 // Chain verification is done at the TLS layer (VerifyClientCertIfGiven + ClientCAs).
@@ -420,7 +443,9 @@ func (s *Server) contentTypeMiddleware(next http.Handler) http.Handler {
 // Resolution rule (ADR-025 Amendment 3 — a certificate authenticates, an account authorizes):
 //   - Bound, active account: principal derives from account (ID, TenantID, GlobalScope,
 //     Permissions). RootScoped derives from cert.HasRootScopeMarker alone — never from
-//     the account (ADR-025 A2.1/A2.2).
+//     the account (ADR-025 A2.1/A2.2). A root-scope account is ImplicitAdmin, unless it
+//     carries the AllowSoftwareAuthenticator flag: then the principal is RootAgent with a
+//     non-nil empty Permissions and no ImplicitAdmin (ADR-021 Amendment 11, Decision 4).
 //   - Bound, disabled account: returns nil.
 //   - Account lookup error: returns nil (fail closed).
 //   - No binding found: a principal with a non-nil empty Permissions, ImplicitAdmin false,
@@ -493,16 +518,11 @@ func (s *Server) principalFromAdminCert(ctx context.Context, peerCert *x509.Cert
 			s.recordCertBindingUse(acct.Username, acct.TenantID, serial)
 		}
 
-		var permissions []string
-		implicitAdmin := false
-		if acct.RootScope {
-			// Root-scope account: implicit admin; Permissions is nil — ImplicitAdmin
-			// is the gate (ADR-025 Amendment 3).
-			permissions = nil
-			implicitAdmin = true
-		} else {
-			permissions = append([]string{}, acct.Permissions...)
-		}
+		// Issue #6690 (ADR-021 Amendment 11, Decision 4): the limit keys on the account
+		// flag, so a certificate bound to a flagged root-scope account is a RootAgent
+		// principal like its sessions, never an implicit admin.
+		rootAgent := rootAgentSession(acct)
+		permissions, implicitAdmin := accountPrincipalBreadth(acct, rootAgent)
 		return &Principal{
 			Channel:         AuthChannelMTLS,
 			ID:              acct.ID,
@@ -518,6 +538,7 @@ func (s *Server) principalFromAdminCert(ctx context.Context, peerCert *x509.Cert
 			RootScoped:    cert.HasRootScopeMarker(peerCert),
 			Permissions:   permissions,
 			ImplicitAdmin: implicitAdmin,
+			RootAgent:     rootAgent,
 			// AccountBound: resolved from a durable account record (Issue #4337) — makes
 			// GlobalScope (acct.RootScope) the authoritative ADR-025 crossing-boundary signal
 			// for this principal, even if the bound certificate itself predates the
@@ -2094,8 +2115,9 @@ func (s *Server) enrollmentConfinementMiddleware(next http.Handler) http.Handler
 }
 
 // requirePermission creates middleware that enforces specific permission requirements.
-// Implicit-admin principals (ImplicitAdmin: true) are authorized for every permission;
-// all other principals are held to their Permissions slice verbatim.
+// Implicit-admin principals (ImplicitAdmin: true) are authorized for every permission,
+// a RootAgent principal for rootAgentPermissions only; all other principals are held to
+// their Permissions slice verbatim.
 //
 // The returned handler runs these stages in order, each of which writes its own
 // rejection and reports whether to continue: the permission, the assurance floor, the
@@ -2732,11 +2754,15 @@ func (s *Server) getAuditSeverity(decision *AuthorizationDecision) string {
 
 // hasPermission checks whether principal has permissionID.
 //
-// The three platform-administrator principal types — mTLS admin certs, CLI Bearer
-// sessions (no bound account or root-scope account), and root-scope web accounts —
-// carry ImplicitAdmin: true (ADR-025 Amendment 3). All other principals — API keys,
-// relay principals, tenant-scoped accounts, and a zero-valued Principal{} — have
-// ImplicitAdmin: false and are held to their Permissions slice verbatim.
+// The three platform-administrator principal types — mTLS admin certs bound to a
+// root-scope account, CLI Bearer sessions (no bound account or root-scope account), and
+// root-scope web accounts — carry ImplicitAdmin: true (ADR-025 Amendment 3). A
+// root-scope account that carries the AllowSoftwareAuthenticator flag is the exception
+// on every one of these paths: its principal, from a session or from a bound admin
+// certificate, is RootAgent and holds rootAgentPermissions only (ADR-021 Amendment 11).
+// All other principals — API keys, relay principals, tenant-scoped accounts, and a
+// zero-valued Principal{} — have ImplicitAdmin: false and are held to their Permissions
+// slice verbatim.
 //
 // This decides permission BREADTH only, never proof strength. requirePermission
 // consults permissionAssurance immediately after this returns, so an implicit admin

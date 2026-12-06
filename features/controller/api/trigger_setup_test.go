@@ -183,30 +183,6 @@ func (f *triggerSetupFixture) parkedWith(a *triggerSetupAuthorizer, ctx context.
 	return a.authorizeSetup(ctx, trigger.SetupActionCreate, tr, nil)
 }
 
-// TestTriggerSetup_GrantAuthorityStillRefused: a grant authority is refused for create,
-// update and claim with 400 authority_unsupported until the fire path runs it.
-func TestTriggerSetup_GrantAuthorityStillRefused(t *testing.T) {
-	f := newTriggerSetupFixture(t)
-	f.publish(t, "1.0.0", false)
-	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
-	ctx := ctxFor(alice, tsMSPA)
-	reason := func(err error) string {
-		var se *trigger.SetupError
-		require.ErrorAs(t, err, &se)
-		assert.ErrorIs(t, err, trigger.ErrSetupInvalid)
-		return se.Reason
-	}
-	grant := setupTrigger("g", "1.0.0", nil)
-	grant.Authority = &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: "some-grant"}
-	assert.Equal(t, "authority_unsupported", reason(f.mgr.CreateTrigger(ctx, grant)))
-	require.NoError(t, f.mgr.CreateTrigger(ctx, setupTrigger("own", "1.0.0", nil)))
-	_, err := f.mgr.ClaimTrigger(ctx, "own", &trigger.ClaimRequest{WorkflowVersion: "1.0.0", Authority: &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: "g"}})
-	assert.Equal(t, "authority_unsupported", reason(err))
-	upd := setupTrigger("own", "1.0.0", nil)
-	upd.Authority = grant.Authority
-	assert.Equal(t, "authority_unsupported", reason(f.mgr.UpdateTrigger(ctx, upd)))
-}
-
 func TestTriggerSetup_CallerRules(t *testing.T) {
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
@@ -274,52 +250,6 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 	var se *trigger.SetupError
 	require.ErrorAs(t, err, &se)
 	assert.Equal(t, "version_not_published", se.Reason)
-}
-
-func TestTriggerSetup_GrantAuthority(t *testing.T) {
-	f := newTriggerSetupFixture(t)
-	f.publish(t, "1.0.0", false)
-	f.publish(t, "2.0.0", true)
-	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
-	ctx := context.Background()
-
-	mk := func(tenantID string, expires *time.Time) string {
-		g, _, err := f.grants.Create(ctx, tenantID, "g-"+tenantID, "admin", expires)
-		require.NoError(t, err)
-		return g.ID
-	}
-	inMSP := mk(tsMSPA, nil)
-	otherMSP := mk(tsMSPB, nil)
-	below := mk(tsClient1, nil)
-	revoked := mk(tsMSPA, nil)
-	_, err := f.grants.Revoke(ctx, tsMSPA, revoked, "admin")
-	require.NoError(t, err)
-	soon := time.Now().Add(time.Hour)
-	expiring := mk(tsMSPA, &soon)
-
-	grantTrigger := func(id, grantID, version string) *trigger.Trigger {
-		tr := setupTrigger(id, version, nil)
-		tr.Authority = &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: grantID}
-		return tr
-	}
-	tctx := ctxFor(alice, tsMSPA)
-	require.NoError(t, f.parked(tctx, grantTrigger("g-ok", inMSP, "2.0.0")))
-	for name, gid := range map[string]string{"other MSP": otherMSP, "below the trigger's tenant": below, "revoked": revoked, "unknown": "no-such-grant"} {
-		err := f.parked(tctx, grantTrigger("g-bad", gid, "2.0.0"))
-		var se *trigger.SetupError
-		require.ErrorAs(t, err, &se, name)
-		assert.Equal(t, "grant_unavailable", se.Reason, name)
-	}
-	err = f.parked(tctx, grantTrigger("g-na", inMSP, "1.0.0"))
-	var se *trigger.SetupError
-	require.ErrorAs(t, err, &se)
-	assert.Equal(t, "version_not_approved", se.Reason, "a published version without the pre-approval request is not approved for a grant")
-
-	// Expired: judged by a clock past the grant's end date.
-	late := newTriggerSetupAuthorizer(f.server, f.server.workflowHandler)
-	late.now = func() time.Time { return soon.Add(time.Minute) }
-	require.ErrorAs(t, f.parkedWith(late, tctx, grantTrigger("g-exp", expiring, "2.0.0")), &se)
-	assert.Equal(t, "grant_unavailable", se.Reason)
 }
 
 func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {

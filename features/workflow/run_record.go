@@ -67,6 +67,9 @@ type RunRecord struct {
 	// FanoutID names the fan-out (RunFanout) that started the execution, one of the runs
 	// a person started across several tenants at once. Empty for any other start.
 	FanoutID string `json:"fanout_id,omitempty"`
+	// GrantID names the automation grant a trigger-started grant run acts under (the
+	// grant authority of a trigger bound to a grant). Empty for any other start.
+	GrantID string `json:"grant_id,omitempty"`
 }
 
 // runRecordKey keys the record a caller names for the execution it starts.

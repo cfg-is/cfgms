@@ -802,7 +802,10 @@ paths:
         SCRIPT_NOT_FOUND and creates no run. A library read that fails for any
         other reason is 500 INTERNAL_ERROR with the generic message Failed to
         read script. A controller with no script library configured answers 503
-        SERVICE_UNAVAILABLE.
+        SERVICE_UNAVAILABLE. So does a library whose store fails the read before
+        it returns a stored version (the 500 is a stored version that was read
+        and cannot be used); the message is the generic Script library not
+        available and no run is created.
       operationId: postRunScript
       tags:
         - Steward Actions
@@ -858,7 +861,7 @@ paths:
         '500':
           description: INTERNAL_ERROR; the library could not be read for a reason other than the script not existing. The message is the generic Failed to read script
         '503':
-          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, or no script library is configured
+          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, no script library is configured, or the library store failed the read before it returned a stored version
 
   /runs/{runId}:
     get:

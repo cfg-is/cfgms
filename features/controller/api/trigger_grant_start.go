@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
+	"github.com/cfgis/cfgms/pkg/logging"
+)
+
+// triggerEventSource is the event source of a grant run a trigger opens.
+const triggerEventSource = "trigger"
+
+// grantFireStarter starts each target of a grant-authority fire as a real grant run: a
+// run binding opened with AutomationRunStore.Begin (the grant's open-run cap applies),
+// then the restricted start the grant workflow route uses (startGrantRun). The binding
+// is ended when the execution reaches a terminal state.
+type grantFireStarter struct {
+	s       *Server
+	engine  *workflow.Engine
+	grant   *AutomationGrant
+	trig    *trigger.Trigger
+	version *workflow.VersionedWorkflow
+	firedAt time.Time
+}
+
+// StartRun implements trigger.RunStarter.
+func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map[string]interface{}, fanoutID string) (*workflow.WorkflowExecution, error) {
+	store := g.s.automationRunStore()
+	if store == nil || g.engine == nil {
+		return nil, errors.New("grant runs are not available")
+	}
+	// Unique per fire and target: an event ref binds one tenant.
+	fire := fanoutID
+	if fire == "" {
+		fire = g.firedAt.UTC().Format(time.RFC3339Nano)
+	}
+	run, err := store.Begin(ctx, g.grant, target, triggerEventSource, g.trig.ID+"/"+fire+"/"+target)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", trigger.ErrGrantRunRefused, err)
+	}
+	owner := ""
+	if g.trig.TenantID != target {
+		owner = g.trig.TenantID
+	}
+	exec, err := g.s.startGrantRun(ctx, g.engine, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
+		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},
+		Authority:   workflow.RunAuthorityGrant,
+		Version:     g.version.SemanticVersion.String(),
+		OwnerTenant: owner,
+		FanoutID:    fanoutID,
+		GrantID:     g.grant.ID,
+	}, vars)
+	if err != nil || exec == nil {
+		g.endRun(context.WithoutCancel(ctx), run)
+		return exec, err
+	}
+	// The binding is ended when the run ends, which is after this fire has returned: the
+	// context keeps the fire's values and drops its cancellation.
+	endCtx := context.WithoutCancel(ctx)
+	go func() {
+		<-exec.Done
+		g.endRun(endCtx, run)
+	}()
+	return exec, nil
+}
+
+// endRun ends the run binding; a failure is logged (the binding still expires after
+// MaxAutomationRunLifetime).
+func (g *grantFireStarter) endRun(ctx context.Context, run *RunBinding) {
+	if _, err := g.s.automationRunStore().End(ctx, run.GrantTenantID, run.ID); err != nil {
+		g.s.logger.Warn("Trigger grant run binding could not be ended",
+			"trigger_id", logging.RedactedID(g.trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+	}
+}

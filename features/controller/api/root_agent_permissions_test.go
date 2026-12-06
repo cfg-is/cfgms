@@ -9,16 +9,26 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/initialization"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/cert"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // rootAgentWant is the allowlist the story names, spelled out here independently of
@@ -234,4 +244,106 @@ func TestRootAgentPermissions_CredentialRequestApproveGate(t *testing.T) {
 	human := &Principal{ImplicitAdmin: true, RootScoped: true, GlobalScope: true, AccountBound: true, Assurance: session.AssuranceStrong}
 	assert.True(t, principalHasCertifiedRootScope(human))
 	assert.True(t, principalMayAdministerController(human))
+}
+
+// TestRootAgentPermissions_AdminCertPrincipalIsLimited is the [REQUIRED TEST] of Issue
+// #6690: the restriction holds for an admin certificate bound to a flagged root-scope
+// account, and the same certificate is a full administrator once the flag is cleared.
+func TestRootAgentPermissions_AdminCertPrincipalIsLimited(t *testing.T) {
+	server := setupTestServer(t)
+
+	t.Setenv("ProgramData", t.TempDir())
+	root := initialization.ControllerBaseDir()
+	require.NoError(t, os.MkdirAll(root, 0o700))
+	cfg := bootstrapTestConfig(t, root)
+	logger := logging.NewNoopLogger()
+	_, err := initialization.Run(cfg, logger)
+	require.NoError(t, err, "first boot")
+	bundlePath := filepath.Join(root, "ops-agent.bundle.yaml")
+	require.NoError(t, initialization.IssueAdminBundle(cfg, logger, "ops-agent", bundlePath, true))
+	peer := bundleCertificate(t, bundlePath)
+	dropAccountCache(server)
+
+	ctx := context.Background()
+	setFlag := func(flagged bool) {
+		t.Helper()
+		bound, err := server.getAccountByCertSerial(ctx, peer.SerialNumber.String())
+		require.NoError(t, err)
+		require.NotNil(t, bound, "the issued certificate must be bound to an account")
+		require.True(t, bound.RootScope)
+		stored, err := server.loadAccountFromStore(ctx, bound.Username, bound.TenantID)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		stored.AllowSoftwareAuthenticator = flagged
+		require.NoError(t, server.persistAccount(ctx, stored, "test"))
+		dropAccountCache(server)
+	}
+	serve := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		req := requestWithTLSCert(method, path, peer)
+		if body != nil {
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	setFlag(true)
+	p := server.extractAdminPrincipal(requestWithTLSCert(http.MethodGet, "/api/v1/test", peer))
+	require.NotNil(t, p)
+	assert.True(t, p.RootAgent, "a flagged root-scope account's certificate principal is RootAgent")
+	assert.False(t, p.ImplicitAdmin)
+	assert.NotNil(t, p.Permissions)
+	assert.Empty(t, p.Permissions)
+	assert.True(t, p.AccountBound)
+	assert.True(t, p.GlobalScope)
+	assert.Equal(t, testRootTenantID, p.TenantID)
+	require.True(t, cert.HasRootScopeMarker(peer), "the bundle was issued root-scoped")
+	assert.True(t, p.RootScoped)
+	assert.False(t, server.hasPermission(p, "rbac:create-role"))
+	assert.False(t, server.hasPermission(p, "account:list"))
+	assert.True(t, server.hasPermission(p, "module:approve"))
+	// The marker gates read the principal, not the permission list: a root-scoped
+	// certificate of a flagged account must not grant either marker.
+	assert.False(t, principalMayAdministerController(p))
+	assert.False(t, principalHasCertifiedRootScope(p))
+
+	rec := serve(http.MethodGet, "/api/v1/accounts", nil)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "INSUFFICIENT_PERMISSIONS", errCode(t, rec.Body.Bytes()))
+	require.NotNil(t, server.auditManager)
+	require.NoError(t, server.auditManager.Flush(ctx))
+	denied, err := server.auditManager.QueryEntries(ctx,
+		&business.AuditFilter{Actions: []string{"authorization.root_agent_denied"}})
+	require.NoError(t, err)
+	require.Len(t, denied, 1, "the refusal is audited once")
+	assert.Equal(t, business.AuditResultDenied, denied[0].Result)
+	assert.Equal(t, p.ID, denied[0].UserID)
+	assert.Equal(t, true, denied[0].Details[auditKeyRootScope])
+	assert.Equal(t, reasonRootAgentPermissionNotAllowed, denied[0].Details[auditKeyReason])
+	assert.Equal(t, "account:list", denied[0].Details["permission_id"])
+	body, err := json.Marshal(map[string]string{"id": "agent-cert-tenant", "parent_id": testRootTenantID})
+	require.NoError(t, err)
+	rec = serve(http.MethodPost, "/api/v1/tenants", body)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	// The keepalive re-check resolves the same principal.
+	kept := server.principalFromAdminCert(ctx, peer, false)
+	require.NotNil(t, kept)
+	assert.True(t, kept.RootAgent)
+	assert.False(t, kept.ImplicitAdmin)
+
+	setFlag(false)
+	p = server.extractAdminPrincipal(requestWithTLSCert(http.MethodGet, "/api/v1/test", peer))
+	require.NotNil(t, p)
+	assert.True(t, p.ImplicitAdmin, "a human root account's certificate keeps full admin")
+	assert.False(t, p.RootAgent)
+	assert.Nil(t, p.Permissions)
+	assert.True(t, server.hasPermission(p, "rbac:create-role"))
+	assert.True(t, principalMayAdministerController(p))
+	assert.True(t, principalHasCertifiedRootScope(p))
+	rec = serve(http.MethodGet, "/api/v1/accounts", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }

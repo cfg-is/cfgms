@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package api
+
+import (
+	"context"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
+	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+)
+
+// grantPerms are the permissions of a person who may bind a trigger to a grant.
+var grantPerms = append(append([]string{}, setupPerms...), grantBindPermission)
+
+func grantTrigger(id, version, grantID string, scope *trigger.TriggerScope) *trigger.Trigger {
+	tr := setupTrigger(id, version, scope)
+	tr.Authority = &trigger.TriggerAuthority{Kind: trigger.AuthorityGrant, GrantID: grantID}
+	return tr
+}
+
+// newGrant creates a grant in tenantID through the real store and returns its id.
+func (f *triggerSetupFixture) newGrant(t *testing.T, tenantID string, expires *time.Time) string {
+	t.Helper()
+	g, _, err := f.grants.Create(context.Background(), tenantID, "g-"+tenantID, "admin", expires)
+	require.NoError(t, err)
+	return g.ID
+}
+
+// TestTriggerGrant_SetupMatrix: who may bind a trigger to which grant; every unusable
+// grant gets the same answer.
+func TestTriggerGrant_SetupMatrix(t *testing.T) {
+	f := newTriggerSetupFixture(t)
+	f.publish(t, "1.0.0", false)
+	f.publish(t, "2.0.0", true)
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	ctx := ctxFor(alice, tsMSPA)
+
+	usable := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctx, grantTrigger("bound", "2.0.0", usable, nil)))
+	got, err := f.mgr.GetTrigger(ctx, "bound")
+	require.NoError(t, err)
+	assert.Equal(t, trigger.AuthorityGrant, got.Authority.Kind)
+	assert.Equal(t, tsMSPA, got.Authority.GrantTenant, "the grant tenant is server-set")
+
+	forged := grantTrigger("forged", "2.0.0", usable, nil)
+	forged.Authority.GrantTenant = tsMSPB
+	require.NoError(t, f.mgr.CreateTrigger(ctx, forged))
+	got, err = f.mgr.GetTrigger(ctx, "forged")
+	require.NoError(t, err)
+	assert.Equal(t, tsMSPA, got.Authority.GrantTenant, "a grant tenant in the body is ignored")
+
+	revoked := f.newGrant(t, tsMSPA, nil)
+	_, err = f.grants.Revoke(context.Background(), tsMSPA, revoked, "admin")
+	require.NoError(t, err)
+	soon := time.Now().Add(time.Hour)
+	expiring := f.newGrant(t, tsMSPA, &soon)
+	otherMSP := f.newGrant(t, tsMSPB, nil)
+	nobind := f.person(t, "ts-nobind", tsMSPA, false, setupPerms...)
+
+	var bodies []string
+	refuse := func(name string, p *Principal, tr *trigger.Trigger) {
+		t.Helper()
+		rec := f.doTrigger(t, p, http.MethodPost, "/api/v1/triggers", tr)
+		require.Equal(t, http.StatusNotFound, rec.Code, "%s: %s", name, rec.Body.String())
+		bodies = append(bodies, withoutTimestamp(t, rec.Body.String()))
+	}
+	refuse("without automation-grant:create", nobind, grantTrigger("x", "2.0.0", usable, nil))
+	refuse("grant of another MSP", alice, grantTrigger("x", "2.0.0", otherMSP, nil))
+	refuse("unknown grant", alice, grantTrigger("x", "2.0.0", "no-such-grant", nil))
+	refuse("revoked grant", alice, grantTrigger("x", "2.0.0", revoked, nil))
+	// Expired: judged by a set-up clock past the grant's end date.
+	late := newTriggerSetupAuthorizer(f.server, f.server.workflowHandler)
+	late.now = func() time.Time { return soon.Add(time.Minute) }
+	f.mgr.SetSetupAuthorizer(late)
+	refuse("expired grant", alice, grantTrigger("x", "2.0.0", expiring, nil))
+	f.server.installTriggerSetup(f.server.workflowHandler)
+	for _, b := range bodies {
+		assert.Equal(t, bodies[0], b, "every unusable grant answers byte-identically")
+	}
+	assert.Contains(t, bodies[0], `"code":"grant_unavailable"`)
+
+	// A grant of client-1 cannot cover a scope naming client-2.
+	atClient1 := f.newGrant(t, tsClient1, nil)
+	err = f.mgr.CreateTrigger(ctx, grantTrigger("reach", "2.0.0", atClient1, tenantsScope(scClient2)))
+	assert.Equal(t, "grant_unavailable", setupReasonOf(t, err))
+
+	// A version not approved for automation.
+	err = f.mgr.CreateTrigger(ctx, grantTrigger("na", "1.0.0", usable, nil))
+	assert.Equal(t, "version_not_approved", setupReasonOf(t, err))
+	assert.ErrorIs(t, err, trigger.ErrSetupInvalid)
+}
+
+// approvedVersion is a version of the fixture workflow with a delay step, pre-approved for
+// automation.
+func approvedVersion(version string) *workflow.VersionedWorkflow {
+	vw := delayVersion(version, "v-step")
+	vw.PreapprovedForAutomation = true
+	return vw
+}
+
+// TestTriggerGrantFire_Checks: the fire-time check for a grant-bound trigger reads the
+// grant fresh: revoked stops, no grant store refuses without a stop, a target outside the
+// grant's reach is dropped, and the owner's workflow:execute is not what decides.
+func TestTriggerGrantFire_Checks(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("g", "1.0.0", grantID, tenantsScope(scClient1))))
+
+	t.Run("owner without workflow:execute is not dropped under a grant", func(t *testing.T) {
+		f.mutatePerson(t, "ts-alice", func(a *account) { a.Permissions = []string{grantBindPermission} })
+		_, got := f.fireScoped(t, alice, "g", nil)
+		assert.Empty(t, got.LastFire.Dropped, "the grant's reach takes the place of the owner's permission")
+		assert.Nil(t, got.Stopped)
+		f.mutatePerson(t, "ts-alice", func(a *account) { a.Permissions = grantPerms })
+	})
+
+	t.Run("target outside the grant's reach is dropped", func(t *testing.T) {
+		atClient1 := f.newGrant(t, scClient1, nil)
+		f.storeRaw(t, "reach", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q,%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
+			alice.ID, f.pinnedHash(t, "1.0.0"), scClient1, scClient2, atClient1, scClient1))
+		_, got := f.fireScoped(t, alice, "reach", nil)
+		assert.Equal(t, map[string]string{scClient2: trigger.FireReasonOutsideGrantReach}, dropped(got.LastFire))
+	})
+
+	t.Run("no grant store refuses without a stop", func(t *testing.T) {
+		saved := f.server.AutomationGrantStore()
+		f.server.SetAutomationGrantStore(nil)
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		f.server.SetAutomationGrantStore(saved)
+		assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, reason)
+		assert.Nil(t, got.Stopped)
+	})
+
+	t.Run("revoked grant stops the trigger", func(t *testing.T) {
+		_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
+		require.NoError(t, err)
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonGrantRevoked, reason)
+		require.NotNil(t, got.Stopped)
+		assert.Equal(t, trigger.FireReasonGrantRevoked, got.Stopped.Reason)
+		assert.Equal(t, trigger.TriggerStatusInactive, got.Status)
+	})
+}
+
+// openGrantRuns counts the open run bindings of grantID in grantTenant.
+func (f *triggerFireFixture) openGrantRuns(t *testing.T, grantTenant, grantID string) int {
+	t.Helper()
+	runs, err := f.server.automationRunStore().listForGrant(context.Background(), grantTenant, grantID)
+	require.NoError(t, err)
+	n := 0
+	for _, r := range runs {
+		if r.Open(time.Now()) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestTriggerGrantFire_RunsRestrictedGrantRuns: a grant-bound trigger with two targets
+// opens two run bindings and starts two restricted runs recorded as trigger runs under
+// the grant, in one fan-out; each binding is ended when its run finishes.
+func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	slow := approvedVersion("1.0.0")
+	slow.Steps[0].Delay.Duration = 500 * time.Millisecond
+	f.publishVersion(t, slow)
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("gr", "1.0.0", grantID, tenantsScope(scClient1, scClient2))))
+
+	reason, got := f.fireScoped(t, alice, "gr", nil)
+	require.Empty(t, reason)
+	last := got.LastFire
+	require.Len(t, last.Runs, 2)
+	require.NotEmpty(t, last.FanoutID)
+	for i, tenantID := range []string{scClient1, scClient2} {
+		require.Empty(t, last.Runs[i].ErrorReason)
+		exec := waitDoneIn(t, f.engine, tenantID, last.Runs[i].ExecutionID)
+		assert.Equal(t, tenantID, exec.TenantID)
+		require.NotNil(t, exec.Record)
+		assert.Equal(t, workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: "gr"}, exec.Record.StartedBy)
+		assert.Equal(t, workflow.RunAuthorityGrant, exec.Record.Authority)
+		assert.Equal(t, grantID, exec.Record.GrantID)
+		assert.Equal(t, last.FanoutID, exec.Record.FanoutID)
+	}
+	require.Eventually(t, func() bool { return f.openGrantRuns(t, tsMSPA, grantID) == 0 }, 10*time.Second, 20*time.Millisecond,
+		"the bindings of finished runs are ended")
+	runs, err := f.server.automationRunStore().listForGrant(context.Background(), tsMSPA, grantID)
+	require.NoError(t, err)
+	require.Len(t, runs, 2, "one binding per target")
+	byTenant := map[string]*RunBinding{}
+	for _, r := range runs {
+		byTenant[r.TenantID] = r
+		assert.Equal(t, triggerEventSource, r.EventSource)
+	}
+	for _, run := range last.Runs {
+		b := byTenant[run.Tenant]
+		require.NotNil(t, b, run.Tenant)
+		// Only the restricted grant start records the execution on its binding.
+		has, err := f.server.automationRunStore().HasArtifact(context.Background(), b.ID, automationArtifactKindExecution, run.ExecutionID)
+		require.NoError(t, err)
+		assert.True(t, has, "the execution is a grant run of its binding")
+	}
+}
+
+// grantFireFixture is a fire fixture with a grant-bound trigger over client-1.
+func newGrantFireFixture(t *testing.T, version *workflow.VersionedWorkflow) (*triggerFireFixture, *Principal, string) {
+	t.Helper()
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, version)
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("g", version.SemanticVersion.String(), grantID, tenantsScope(scClient1))))
+	return f, alice, grantID
+}
+
+// TestTriggerGrantFire_GrantStates: an expired grant stops; a missing grant record
+// refuses and stops only after five minutes; an unreadable grant refuses without a
+// stop; a withdrawn approval refuses; a disabled owner stops.
+func TestTriggerGrantFire_GrantStates(t *testing.T) {
+	t.Run("expired grant stops", func(t *testing.T) {
+		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+		g, err := f.grants.Get(context.Background(), tsMSPA, grantID)
+		require.NoError(t, err)
+		past := time.Now().Add(-time.Minute)
+		g.ExpiresAt = &past
+		require.NoError(t, f.grants.writeGrant(context.Background(), g))
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonGrantExpired, reason)
+		require.NotNil(t, got.Stopped)
+		assert.Equal(t, trigger.FireReasonGrantExpired, got.Stopped.Reason)
+	})
+	t.Run("missing grant record stops after five minutes", func(t *testing.T) {
+		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+		require.NoError(t, f.grants.configs.DeleteConfig(context.Background(), grantConfigKey(tsMSPA, grantID)))
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonGrantUnavailable, reason)
+		assert.Nil(t, got.Stopped, "one missing read does not stop")
+		at := time.Now().UTC().Add(-6 * time.Minute)
+		require.NoError(t, f.mgr.RecordTriggerFire(context.Background(), "g", trigger.FireRecord{At: at, Outcome: trigger.FireOutcomeFailed, Reason: trigger.FireReasonStartFailed}, nil))
+		require.NoError(t, f.mgr.RecordTriggerFire(context.Background(), "g", trigger.FireRecord{At: at, Outcome: trigger.FireOutcomeRefused, Reason: trigger.FireReasonGrantUnavailable}, nil))
+		reason, got = f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonGrantUnavailable, reason)
+		require.NotNil(t, got.Stopped, "missing for more than five minutes: stopped")
+	})
+	t.Run("unreadable grant refuses without a stop", func(t *testing.T) {
+		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+		require.NoError(t, f.grants.configs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+			Key: grantConfigKey(tsMSPA, grantID), Data: []byte("{not json"), Format: cfgconfig.ConfigFormatJSON,
+		}))
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, reason)
+		assert.Nil(t, got.Stopped)
+	})
+	t.Run("version not approved for automation refuses", func(t *testing.T) {
+		// A published version is approved for automation only while it requests
+		// pre-approval; a stored grant trigger pinned to one that does not is refused.
+		f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+		f.publishVersion(t, delayVersion("2.0.0", "v2"))
+		f.storeRaw(t, "na", fmt.Sprintf(`,"owner":%q,"workflow_version":"2.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
+			alice.ID, f.pinnedHash(t, "2.0.0"), scClient1, grantID, tsMSPA))
+		reason, got := f.fireScoped(t, alice, "na", nil)
+		assert.Equal(t, trigger.FireReasonVersionNotApproved, reason)
+		assert.Nil(t, got.Stopped)
+	})
+	t.Run("owner disabled stops under a grant", func(t *testing.T) {
+		f, alice, _ := newGrantFireFixture(t, approvedVersion("1.0.0"))
+		f.mutatePerson(t, "ts-alice", func(a *account) { a.Disabled = true })
+		reason, got := f.fireScoped(t, alice, "g", nil)
+		assert.Equal(t, trigger.FireReasonOwnerDisabled, reason)
+		require.NotNil(t, got.Stopped)
+	})
+}
+
+// TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep: a grant revoked while a
+// trigger-started grant run is running stops that run at its next step, as for a
+// route-started grant run (revoke ends the grant's runs; the run guard refuses).
+func TestTriggerGrantFire_RevokedMidRunStopsAtTheNextStep(t *testing.T) {
+	two := approvedVersion("1.0.0")
+	two.Steps = []workflow.Step{
+		{Name: "first", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 400 * time.Millisecond}},
+		{Name: "second", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 10 * time.Millisecond}},
+	}
+	f, alice, grantID := newGrantFireFixture(t, two)
+	reason, got := f.fireScoped(t, alice, "g", nil)
+	require.Empty(t, reason)
+	_, err := f.grants.Revoke(context.Background(), tsMSPA, grantID, "admin")
+	require.NoError(t, err)
+	_, err = f.server.automationRunStore().EndRunsForGrant(context.Background(), grantID)
+	require.NoError(t, err)
+	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
+	assert.NotEqual(t, workflow.StatusCompleted, exec.GetStatus(), "the second step does not run after the grant is revoked")
+}
+
+// TestTriggerGrantFire_SurvivesRestart: a grant-bound trigger comes back after the
+// manager is re-created over the same store and fires as a grant run; the binding of the
+// finished run is ended.
+func TestTriggerGrantFire_SurvivesRestart(t *testing.T) {
+	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+	firer := &trigger.Firer{Authorizer: f.server, Engine: f.engine, Auditor: f.server, Fanouts: f.firer.Fanouts}
+	f.mgr = f.newFiringManager(firer)
+	f.firer = firer
+	require.NoError(t, f.mgr.Start(context.Background()))
+	t.Cleanup(func() { _ = f.mgr.Stop(context.Background()) })
+	got := f.stored(t, alice, "g")
+	assert.Equal(t, trigger.AuthorityGrant, got.Authority.Kind)
+	assert.Equal(t, grantID, got.Authority.GrantID)
+	assert.Equal(t, tsMSPA, got.Authority.GrantTenant)
+	reason, got := f.fireScoped(t, alice, "g", nil)
+	require.Empty(t, reason)
+	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
+	assert.Equal(t, grantID, exec.Record.GrantID)
+	require.Eventually(t, func() bool { return f.openGrantRuns(t, tsMSPA, grantID) == 0 }, 10*time.Second, 20*time.Millisecond)
+}
+
+// fireWithEventTenant fires trigger id as trusted ingress would after mapping the event
+// to eventTenant, and returns the refusal reason and the stored trigger.
+func (f *triggerFireFixture) fireWithEventTenant(t *testing.T, caller *Principal, id, eventTenant string, data map[string]interface{}) (string, *trigger.Trigger) {
+	t.Helper()
+	_, err := f.firer.Fire(trigger.WithEventTenant(context.Background(), eventTenant), &trigger.Trigger{ID: id}, data)
+	reason := trigger.FireRefusalReason(err)
+	if reason == "" {
+		require.NoError(t, err)
+	}
+	return reason, f.stored(t, caller, id)
+}
+
+// TestTriggerFire_EventTenant: an event mapped to a client runs only there, for owner and
+// grant authority; a tenant outside the scope refuses and nothing runs; a payload
+// tenant_id changes nothing.
+func TestTriggerFire_EventTenant(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("own", "1.0.0", clientsScope())))
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("gr", "1.0.0", grantID, clientsScope())))
+
+	for _, id := range []string{"own", "gr"} {
+		reason, got := f.fireWithEventTenant(t, alice, id, scClient1, map[string]interface{}{"tenant_id": scClient2})
+		require.Empty(t, reason, id)
+		assert.Equal(t, []string{scClient1}, got.LastFire.Targets, "%s: only the event's tenant runs", id)
+		require.Len(t, got.LastFire.Runs, 1)
+		assert.Equal(t, scClient1, f.executionTenant(t, scClient1, got.LastFire.Runs[0].ExecutionID))
+
+		for _, outside := range []string{scClient9, tsMSPA} {
+			before := f.executionCount(t)
+			reason, _ := f.fireWithEventTenant(t, alice, id, outside, nil)
+			assert.Equal(t, trigger.FireReasonEventTenantOutsideScope, reason, "%s: %s", id, outside)
+			assert.Equal(t, before, f.executionCount(t))
+		}
+	}
+}
+
+// TestTriggerGrantFire_AuditUserIsTheGrant: a grant-authority fire is audited as the
+// grant, with grant_id, under the trigger's tenant and on the target's copy.
+func TestTriggerGrantFire_AuditUserIsTheGrant(t *testing.T) {
+	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+	reason, _ := f.fireScoped(t, alice, "g", nil)
+	require.Empty(t, reason)
+	am := f.server.auditManager
+	require.NoError(t, am.Flush(context.Background()))
+	for _, tenantID := range []string{tsMSPA, scClient1} {
+		entries, err := am.QueryEntries(context.Background(), &business.AuditFilter{TenantID: tenantID})
+		require.NoError(t, err)
+		found := false
+		for _, e := range entries {
+			if e.Action == "trigger.fire" {
+				found = true
+				assert.Equal(t, grantID, e.UserID, tenantID)
+				assert.Equal(t, business.AuditUserTypeAPI, e.UserType)
+				assert.Equal(t, grantID, e.Details["grant_id"], tenantID)
+			}
+		}
+		assert.True(t, found, tenantID)
+	}
+}
+
+// TestTriggerGrantFire_TriggerTimeoutApplies: a grant-bound trigger's shorter timeout
+// bounds the restricted run, as for the owner start.
+func TestTriggerGrantFire_TriggerTimeoutApplies(t *testing.T) {
+	long := approvedVersion("1.0.0")
+	long.Steps[0].Delay.Duration = 5 * time.Second
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, long)
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	tr := grantTrigger("short", "1.0.0", grantID, tenantsScope(scClient1))
+	tr.Timeout = 200 * time.Millisecond
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), tr))
+	reason, got := f.fireScoped(t, alice, "short", nil)
+	require.Empty(t, reason)
+	// Without the trigger's 200ms timeout the 5s delay would complete.
+	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
+	assert.NotEqual(t, workflow.StatusCompleted, exec.GetStatus(), "the trigger's timeout ends the run")
+}
+
+// TestTriggerGrantFire_GrantTenantMismatchIsUnavailable: a stored binding whose grant
+// tenant is not where the grant lives is refused with grant_unavailable, not stopped.
+func TestTriggerGrantFire_GrantTenantMismatchIsUnavailable(t *testing.T) {
+	f, alice, grantID := newGrantFireFixture(t, approvedVersion("1.0.0"))
+	f.storeRaw(t, "mm", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
+		alice.ID, f.pinnedHash(t, "1.0.0"), scClient1, grantID, tsMSPB))
+	reason, got := f.fireScoped(t, alice, "mm", nil)
+	assert.Equal(t, trigger.FireReasonGrantUnavailable, reason)
+	assert.Nil(t, got.Stopped)
+}
+
+// withNotifyEngine rebuilds the fixture's engine the way the controller builds it for
+// notify (the real resolver over the server's notify channel store, a client trusting
+// rcv's own certificate) and returns the channel store.
+func (f *triggerFireFixture) withNotifyEngine(t *testing.T, rcv *notifyReceiver) *NotifyChannelStore {
+	t.Helper()
+	store, err := NewNotifyChannelStore(f.server.workflowHandler.configStore)
+	require.NoError(t, err)
+	f.server.SetNotifyChannelStore(store)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rcv.Certificate().Raw})
+	client := workflow.NewHTTPClient(workflow.HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: caPEM})
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
+		workflow.WithNotifyChannels(f.server.NotifyChannelResolver()), workflow.WithHTTPClient(client))
+	t.Cleanup(engine.Shutdown)
+	f.engine, f.firer.Engine, f.server.workflowHandler.engine = engine, engine, engine
+	return store
+}
+
+// TestTriggerGrantFire_NotifyOnlyToRegisteredChannels: a trigger-started grant run is a
+// restricted run: its notify step is delivered to a channel registered in the run's
+// tenant, and refused by the engine (the target's start fails) when the destination is
+// not registered there.
+func TestTriggerGrantFire_NotifyOnlyToRegisteredChannels(t *testing.T) {
+	rcv := newNotifyReceiver(t)
+	f := newTriggerFireFixture(t)
+	channels := f.withNotifyEngine(t, rcv)
+	vw := approvedVersion("1.0.0")
+	vw.Steps = []workflow.Step{notifyRunStep(rcv.URL)}
+	f.publishVersion(t, vw)
+	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("n", "1.0.0", grantID, tenantsScope(scClient1))))
+
+	reason, got := f.fireScoped(t, alice, "n", nil)
+	require.Empty(t, reason, "a refused start of the only target is the fire's failure, not a refusal")
+	assert.Equal(t, trigger.FireOutcomeFailed, got.LastFire.Outcome)
+	assert.Equal(t, trigger.FireReasonStartFailed, got.LastFire.Runs[0].ErrorReason, "unregistered destination: the restricted engine refuses")
+	assert.Empty(t, rcv.received(), "nothing delivered")
+
+	_, err := channels.Create(context.Background(), scClient1, "ops", rcv.URL, "admin-1")
+	require.NoError(t, err)
+	reason, got = f.fireScoped(t, alice, "n", nil)
+	require.Empty(t, reason)
+	exec := waitDoneIn(t, f.engine, scClient1, got.LastFire.Runs[0].ExecutionID)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), "%v", exec.GetError())
+	require.Len(t, rcv.received(), 1, "delivered to the run tenant's registered channel")
+}
+
+// scriptTriggerFixture is the grant route's workflow-run fixture (real script library,
+// content approvals, the server's script approver on the engine's script executor, a
+// recording execution queue and a client-1 steward) with a trigger manager whose Firer
+// uses that engine, and a grant-bound trigger pinned to a published version of a
+// workflow whose only step runs wfRunScript 1.0.0 on the client-1 steward.
+type scriptTriggerFixture struct {
+	*workflowRunFixture
+	firer  *trigger.Firer
+	script *script.VersionedScript
+}
+
+func newScriptTriggerFixture(t *testing.T) *scriptTriggerFixture {
+	t.Helper()
+	f := newWorkflowRunFixture(t)
+	f.setMode(t, runMSP, ApprovalModeApprove)
+	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
+
+	// A published, automation-requesting version of the workflow in msp-a.
+	wa, err := NewWebAuthnFromConfig(tvRPID, tvRPID, []string{tvOrigin})
+	require.NoError(t, err)
+	f.srv.SetWebAuthn(wa)
+	rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{Username: "wf-publisher", TenantID: runMSP, Permissions: []string{workflow.PublishPermission}})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	priv, pubKey := generateSyntheticCredential(t)
+	injectSignCredential(t, f.srv, "wf-publisher", []byte("wf-publish-cred"), pubKey, 0)
+	pub := &rootPublishFixture{tenant: runMSP, publishFixture: &publishFixture{server: f.srv, handler: f.srv.workflowHandler,
+		username: "wf-publisher", priv: priv, credID: []byte("wf-publish-cred"), store: workflow.NewWorkflowStore(f.trip, runMSP)}}
+	pub.publish(t, versionedWorkflow(t, "publish-wf", "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0")))
+	sv, err := workflow.ParseSemanticVersion("1.0.0")
+	require.NoError(t, err)
+	stored, err := pub.store.GetWorkflow(context.Background(), "publish-wf", *sv)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Publication)
+	hash, err := workflow.CanonicalWorkflowHash(stored)
+	require.NoError(t, err)
+
+	rec = postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{Username: "trig-owner", TenantID: runMSP, Permissions: []string{"workflow:execute"}})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	owner := testAccountID(t, f.srv, "trig-owner")
+
+	ts := pkgtesting.SetupTestStorage(t).GetTriggerStore()
+	firer := &trigger.Firer{Authorizer: f.srv, Engine: f.engine, Auditor: f.srv, Fanouts: workflow.NewRunFanoutStore(f.raw, nil)}
+	mgr := trigger.NewControllerTriggerManager(nil, firerTrigger{f: firer})
+	mgr.SetPersistence(ts, f.srv.secretStore)
+	firer.Recorder = mgr
+	now := time.Now().UTC()
+	payload := fmt.Sprintf(`{"v":2,"trigger":{"id":"s","name":"s","type":"manual","workflow_name":"publish-wf","owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}}}`,
+		owner, hash, runClient1, f.grant.ID, runMSP)
+	require.NoError(t, ts.StoreTrigger(context.Background(), &business.TriggerRecord{ID: "s", TenantID: runMSP, Name: "s", Type: "manual",
+		Status: "active", WorkflowName: "publish-wf", CreatedAt: now, UpdatedAt: now, ConfigPayload: []byte(payload)}))
+	return &scriptTriggerFixture{workflowRunFixture: f, firer: firer, script: vs}
+}
+
+// fire fires the trigger and returns its finished execution in client-1.
+func (f *scriptTriggerFixture) fire(t *testing.T) *workflow.WorkflowExecution {
+	t.Helper()
+	exec, err := f.firer.Fire(context.Background(), &trigger.Trigger{ID: "s"}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, exec.Record)
+	assert.Equal(t, workflow.RunAuthorityGrant, exec.Record.Authority)
+	assert.Equal(t, f.grant.ID, exec.Record.GrantID)
+	return f.waitStatus(t, exec.ID, finished)
+}
+
+// TestTriggerGrantFire_ScriptStepNeedsItsApproval: a grant-bound trigger's restricted run
+// queues an approved script for the target's steward, pinned and guarded by its grant run;
+// a script whose approval is missing is refused by the script approver at the step (the
+// run starts, its script step fails) and nothing is queued.
+func TestTriggerGrantFire_ScriptStepNeedsItsApproval(t *testing.T) {
+	t.Run("approved script is queued for the target", func(t *testing.T) {
+		f := newScriptTriggerFixture(t)
+		f.approve(t, runMSP, f.script)
+		ex := f.fire(t)
+		// The fixture has no steward answering, so the step ends at its result wait, as in
+		// the grant route's tests; the recorded queue entry is the evidence it was queued.
+		assert.Equal(t, workflow.StatusFailed, ex.Status)
+		assert.Contains(t, ex.Error, "timed out waiting for script results")
+		recorded := f.enqueued(f.c1Steward)
+		require.Len(t, recorded, 1, "one command queued for the client-1 steward")
+		meta := recorded[0].Metadata
+		assert.Equal(t, runMSP, meta[script.MetaPinOwnerTenant])
+		assert.Equal(t, "1.0.0", meta[script.MetaPinVersion])
+		assert.Equal(t, script.ScriptApprovalHash(runMSP, f.script), meta[script.MetaPinApprovalHash])
+		assert.NotEmpty(t, meta[script.MetaGuardRunID], "the queued command dies with the trigger's grant run")
+	})
+	t.Run("unapproved script is refused at the step", func(t *testing.T) {
+		f := newScriptTriggerFixture(t)
+		ex := f.fire(t)
+		assert.Equal(t, workflow.StatusFailed, ex.Status, "the workflow is approved, the script is not")
+		assert.Contains(t, ex.Error, "pending approval")
+		assert.Zero(t, f.queue2.GetTotalQueueDepth(), "nothing was queued")
+		assert.Empty(t, f.enqueued(f.c1Steward))
+	})
+}

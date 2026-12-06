@@ -49,22 +49,7 @@ func setupForbidden(reason, message string) error {
 // AuthorizeTriggerSetup allows action on proposed only for a person who may hold its
 // scope, authority and pinned version. stored is nil on create.
 func (a *triggerSetupAuthorizer) AuthorizeTriggerSetup(ctx context.Context, action trigger.SetupAction, proposed, stored *trigger.Trigger) error {
-	if err := supportedSetup(proposed); err != nil {
-		return err
-	}
 	return a.authorizeSetup(ctx, action, proposed, stored)
-}
-
-// supportedSetup refuses what the fire path does not run yet: a grant authority.
-func supportedSetup(t *trigger.Trigger) error {
-	// A later slice of Epic #6490 lifts this guard together with the fire path: until
-	// the fire-time check runs under an automation grant, a trigger runs on its owner's
-	// authority only.
-	if t.EffectiveAuthorityKind() != trigger.AuthorityOwner {
-		return trigger.NewSetupError(trigger.ErrSetupInvalid, "authority_unsupported",
-			"only authority kind owner is supported")
-	}
-	return nil
 }
 
 // authorizeSetup is the full set-up check: the person, the owner rule of an update, the
@@ -215,62 +200,74 @@ func (a *triggerSetupAuthorizer) checkScopeTenant(ctx context.Context, acct *acc
 	return nil
 }
 
-// checkAuthority applies the grant rules: the named grant exists in the trigger's
-// tenant or one of its ancestors that is inside the caller's reach, and is neither
-// revoked nor expired. That is both "the grant is in the caller's subtree" and "the
-// trigger's tenant is within the grant's reach".
+// errGrantUnavailable is the one answer for a grant that is unknown, outside the
+// caller's reach, revoked or expired, or that the caller may not bind: it never says
+// which, so it does not reveal whether a grant id exists.
+var errGrantUnavailable = trigger.NewSetupError(trigger.ErrGrantUnavailable, "grant_unavailable",
+	"the automation grant is not available for this trigger")
+
+// grantBindPermission is the permission that creates automation grants: binding a trigger
+// to a grant hands the grant's authority to a schedule, so it needs the same right.
+const grantBindPermission = "automation-grant:create"
+
+// checkAuthority applies the grant rules: the grant exists in the trigger's tenant or one
+// of its ancestors, is neither revoked nor expired, every tenant of the scope lies in the
+// grant tenant's subtree, and the caller holds automation-grant:create with a reach
+// covering the grant's tenant. On success it records the grant's tenant on t
+// (Authority.GrantTenant). Every refusal is the one errGrantUnavailable.
 func (a *triggerSetupAuthorizer) checkAuthority(ctx context.Context, p *Principal, acct *account, t *trigger.Trigger) error {
 	if t.EffectiveAuthorityKind() != trigger.AuthorityGrant {
 		return nil
 	}
-	refused := setupForbidden("grant_unavailable", "the automation grant is not available for this trigger")
-	store := a.s.grantStoreOrNil()
-	if store == nil {
-		return refused
+	grant := a.findGrant(ctx, t)
+	if grant == nil || grant.Revoked() || grant.ExpiredAt(a.now()) || !a.s.hasPermission(p, grantBindPermission) {
+		return errGrantUnavailable
 	}
-	path, err := a.s.tenantManager.GetTenantPath(ctx, t.TenantID)
-	if err != nil {
-		return refused
+	if ok, err := a.s.accountMayActIn(ctx, acct, grantBindPermission, grant.TenantID); err != nil || !ok {
+		return errGrantUnavailable
 	}
-	candidates := a.reachable(ctx, p, acct, path)
-	if len(candidates) == 0 {
-		return refused
+	if !a.scopeInsideGrant(ctx, t, grant) {
+		return errGrantUnavailable
 	}
-	grants, err := store.List(ctx, candidates)
-	if err != nil {
-		a.s.logger.Error("Trigger set-up: grant lookup failed", "error", logging.SanitizeLogValue(err.Error()))
-		return refused
-	}
-	if !usableGrant(grants, t.Authority.GrantID, a.now()) {
-		return refused
-	}
+	auth := *t.Authority
+	auth.GrantTenant = grant.TenantID
+	t.Authority = &auth
 	return nil
 }
 
-// reachable returns the ids the caller may act in: inside its account tenant's
-// subtree, or for a root-scope account the ones the ADR-025 crossing rule allows.
-func (a *triggerSetupAuthorizer) reachable(ctx context.Context, p *Principal, acct *account, ids []string) []string {
-	var out []string
-	for _, id := range ids {
-		if acct.RootScope {
-			if a.s.authorizeRootScopedTenantAccess(ctx, p.ID, id) == tenantAuthAllowed {
-				out = append(out, id)
-			}
-		} else if a.s.tenantSubtreeContains(ctx, acct.TenantID, id) {
-			out = append(out, id)
+// scopeInsideGrant reports whether every tenant of t's scope lies in the grant tenant's
+// subtree.
+func (a *triggerSetupAuthorizer) scopeInsideGrant(ctx context.Context, t *trigger.Trigger, grant *AutomationGrant) bool {
+	candidates, _, err := a.s.scopeCandidates(ctx, t)
+	if err != nil {
+		return false
+	}
+	for _, id := range candidates {
+		if !a.s.tenantSubtreeContains(ctx, grant.TenantID, id) {
+			return false
 		}
 	}
-	return out
+	return true
 }
 
-// usableGrant reports whether grants holds grantID unrevoked and unexpired at now.
-func usableGrant(grants []*AutomationGrant, grantID string, now time.Time) bool {
-	for _, g := range grants {
-		if g != nil && g.ID == grantID && !g.Revoked() && !g.ExpiredAt(now) {
-			return true
+// findGrant returns the grant t names when it belongs to the trigger's tenant or one of
+// its ancestors, or nil.
+func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigger) *AutomationGrant {
+	store := a.s.grantStoreOrNil()
+	if store == nil || a.s.tenantManager == nil {
+		return nil
+	}
+	path, err := a.s.tenantManager.GetTenantPath(ctx, t.TenantID)
+	if err != nil {
+		return nil
+	}
+	for _, tenantID := range path {
+		g, err := store.Get(ctx, tenantID, t.Authority.GrantID)
+		if err == nil && g != nil && g.TenantID == tenantID {
+			return g
 		}
 	}
-	return false
+	return nil
 }
 
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
@@ -314,7 +311,7 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 // checkApprovedForAutomation requires vw to be approved for automation the way an
 // automation grant's workflow run requires (ContentApprovalEvaluator.EvaluateWorkflow).
 func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context, t *trigger.Trigger, vw *workflow.VersionedWorkflow) error {
-	notApproved := setupForbidden("version_not_approved", "the pinned workflow version is not approved for automation")
+	notApproved := trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_approved", "the pinned workflow version is not approved for automation")
 	env, err := a.s.automationWorkflowEnv()
 	if err != nil {
 		return notApproved
