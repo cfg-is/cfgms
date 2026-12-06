@@ -1775,12 +1775,7 @@ func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *Wo
 		}
 	}
 
-	// Store results in execution context
-	if config.ResultVariable != "" {
-		execution.SetVariable(config.ResultVariable, successfulResults)
-	}
-	execution.SetVariable(step.Name+"_results", stepResults)
-	execution.SetVariable(step.Name+"_errors", workerErrors)
+	storeFanOutResults(execution, step.Name, config.ResultVariable, successfulResults, stepResults, workerErrors)
 
 	e.logger.Info("Fan-out completed", "step", step.Name, "successful", len(successfulResults), "errors", len(workerErrors))
 
@@ -1790,6 +1785,16 @@ func (e *Engine) executeFanOutStep(ctx context.Context, step Step, execution *Wo
 	}
 
 	return nil
+}
+
+// storeFanOutResults stores a fan-out's results in the execution as run variables. The
+// worker errors are kept as scrubbed copies: run variables are served by execution reads.
+func storeFanOutResults(execution *WorkflowExecution, stepName, resultVariable string, successful, stepResults []interface{}, workerErrors []error) {
+	if resultVariable != "" {
+		execution.SetVariable(resultVariable, successful)
+	}
+	execution.SetVariable(stepName+"_results", stepResults)
+	execution.SetVariable(stepName+"_errors", scrubVariableValue(workerErrors))
 }
 
 // fanOutResult holds the result of a single fan-out worker

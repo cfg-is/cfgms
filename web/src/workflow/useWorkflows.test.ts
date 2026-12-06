@@ -100,6 +100,11 @@ describe('parseVersionedWorkflow', () => {
     expect(w!.steps[0]!.name).toBe('step-1')
   })
 
+  it('keeps the automation opt-in the controller returned', () => {
+    expect(parseVersionedWorkflow(makeWorkflow({ preapproved_for_automation: true }))!.preapproved_for_automation).toBe(true)
+    expect(parseVersionedWorkflow(makeWorkflow())!.preapproved_for_automation).toBeUndefined()
+  })
+
   it('returns null for non-object input', () => {
     expect(parseVersionedWorkflow(null)).toBeNull()
     expect(parseVersionedWorkflow('string')).toBeNull()

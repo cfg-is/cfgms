@@ -412,6 +412,7 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
   const [runStartError, setRunStartError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const [inputs, setInputs] = useState<InputSpec[]>(() => workflow.inputs ?? [])
+  const [automationOptIn, setAutomationOptIn] = useState<boolean>(() => workflow.preapproved_for_automation === true)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [runFormOpen, setRunFormOpen] = useState(false)
   const [runValues, setRunValues] = useState<InputValues>({})
@@ -484,6 +485,9 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
     // PUT rebuilds the workflow from the body; omitting timeout would turn a
     // bounded workflow into an unbounded one.
     if (typeof workflow.timeout === 'number') body.timeout = workflow.timeout
+    // The automation opt-in is part of the saved version; PUT replaces the whole
+    // workflow, so leaving it out would clear a flag that is set.
+    if (automationOptIn) body.preapproved_for_automation = true
     return body
   }
 
@@ -741,6 +745,14 @@ function BuilderEditor({ workflow, isNew }: { workflow: VersionedWorkflow; isNew
           inputs={inputs}
           onInputsChange={(next) => {
             setInputs(next)
+            setDirty(true)
+            setSaved(false)
+            setNotice(null)
+            validationReset()
+          }}
+          automationOptIn={automationOptIn}
+          onAutomationOptInChange={(next) => {
+            setAutomationOptIn(next)
             setDirty(true)
             setSaved(false)
             setNotice(null)

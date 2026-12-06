@@ -85,6 +85,7 @@ export default function ImportYamlDialog({ onClose, onCreated }: ImportYamlDialo
       }
       const result = (await parsed.json()) as {
         workflow?: Record<string, unknown>
+        preapproved_for_automation?: boolean
         valid?: boolean
         issues?: Issue[]
       }
@@ -100,6 +101,11 @@ export default function ImportYamlDialog({ onClose, onCreated }: ImportYamlDialo
         if (CREATE_FIELDS.includes(field) && v !== undefined && v !== null && v !== '') {
           Object.defineProperty(payload, field, { value: v, enumerable: true })
         }
+      }
+      // The automation opt-in is a property of the saved version, so the parser
+      // returns it beside the definition; creating without it would drop it.
+      if (result.preapproved_for_automation === true) {
+        Object.defineProperty(payload, 'preapproved_for_automation', { value: true, enumerable: true })
       }
       const response = await apiFetch('/api/v1/workflows', {
         method: 'POST',

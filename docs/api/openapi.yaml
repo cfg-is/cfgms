@@ -1061,6 +1061,9 @@ paths:
                   workflow:
                     type: object
                     description: The parsed workflow (same shape as the workflow create request)
+                  preapproved_for_automation:
+                    type: boolean
+                    description: The document's automation opt-in request; omitted when the document does not set it
                   valid:
                     type: boolean
                   issues:

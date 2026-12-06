@@ -1083,7 +1083,7 @@ type WorkflowError struct {
 	ExecutionPath []string `json:"execution_path"`
 
 	// VariableState captures the variable state at the time of error
-	VariableState map[string]interface{} `json:"variable_state"`
+	VariableState map[string]interface{} `json:"variable_state,omitempty"`
 
 	// StackTrace provides the Go stack trace for debugging
 	StackTrace []StackFrame `json:"stack_trace,omitempty"`
