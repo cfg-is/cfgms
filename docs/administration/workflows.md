@@ -28,15 +28,21 @@ cfg workflow list --url=https://controller.example.com
 cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml
 ```
 
-Prints a plain-text table with columns: NAME, VERSION, STEPS.
+Prints a plain-text table with columns: NAME, VERSION, STEPS, ORIGIN, NOTE.
+
+- ORIGIN is the tenant that holds the entry; `-` is the listed tenant's own entry in its own list. When the tenant also holds a workflow of the same name that a parent shares, its own entry shows its own tenant as ORIGIN, so the two can be told apart.
+- NOTE says how the entry is held. `inherited` is an entry held by an ancestor of the listed tenant. The version a parent tenant shares prints as `inherited, shared <version>, read-only`: the tenant runs exactly that version and cannot change it from here. `shared: <version>` is an entry of the listed tenant's own that it shares with its descendants. `-` is none of these.
 
 Example output:
 
 ```
-NAME         VERSION  STEPS
-deploy-ring  1.2.0    4
-sync-entra   2.0.0    7
+NAME               VERSION  STEPS  ORIGIN  NOTE
+deploy-ring        1.2.0    4      -       shared: 1.2.0
+sync-entra         2.0.0    7      -       -
+patch-linux-fleet  1.2.0    3      msp-a   inherited, shared 1.2.0, read-only
 ```
+
+`--tenant <id>` lists a client tenant below yours; the list then holds every holder's entry for that tenant, each naming its origin. `--output json` prints the controller's response unchanged, including `origin_tenant`, `inherited`, `shared_version`, `read_only` and `shared`.
 
 When no workflows are registered, exits 0 and prints:
 
@@ -48,6 +54,7 @@ No workflows registered.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--tenant` | own tenant | List this tenant below yours (a client tenant) |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
@@ -57,7 +64,65 @@ No workflows registered.
 authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
 the session. A `cfg login` session holds no CA and is checked against the system trust
 store. The `cfg workflow` verbs that require `--url` name a URL, so the saved session does
-not apply to them.
+not apply to them. `execute`, `share`, `unshare`, `fanout`, `fanout-status`, `fanout-list` and the `trigger` verbs do not require it.
+
+`--tenant` and `--origin` values are sent URL-escaped as query parameters. An error that quotes text from the controller prints it with control characters and invisible formatting characters shown as escapes (`\x1b`, `\u202e`).
+
+### cfg workflow execute
+
+Run a workflow that is already stored on the controller, by name. (`cfg workflow run` submits a file and runs it.)
+
+```bash
+cfg workflow execute <name> [--tenant <id>] [--origin <id>] [--input key=value]...
+```
+
+The controller asks a person for a presence tap to run a workflow, and `cfg` answers the challenge through its normal step-up path (a scoped API key needs none). Prints the execution ID, the status the controller returns and the tenant it runs in, then from the run record the version that runs and, when the version belongs to another tenant, the owner tenant, and whether it ran through a share:
+
+```
+Workflow execution started
+Execution ID:  exec_1782879897336049056_1
+Workflow:      patch-linux-fleet
+Status:        running
+Tenant:        client-1
+Version:       1.2.0
+Owner tenant:  msp-a
+Shared:        yes (runs exactly the version its owner shares)
+```
+
+Run in a client tenant below yours (the run acts there with your own permissions; a root-scoped caller needs an active tenant crossing):
+
+```bash
+cfg workflow execute nightly-report --tenant client-1
+```
+
+Run the workflow a parent tenant shares, when the name is held by more than one tenant. A name held by several tenants (your own and a sharing ancestor, or several holders seen from a target tenant) is refused with `WORKFLOW_NAME_AMBIGUOUS` and nothing starts; the error lists the holders and the exact flag to add:
+
+```
+run workflow: workflow "patch-linux-fleet" is held by more than one tenant and nothing started.
+Holders: client-1, msp-a
+Name the one you mean and run it again, with one of:
+  --origin client-1
+  --origin msp-a
+```
+
+```bash
+cfg workflow execute patch-linux-fleet --tenant client-1 --origin msp-a
+```
+
+`--input key=value` gives a value to a declared input and may be repeated (a key given twice is refused). The values go in the request's `inputs` object. A value that is exactly `true` or `false` is sent as a boolean; a value in double quotes (`"true"`, `"hello world"`) is sent as the quoted text; anything else is sent as typed, so `42` and `null` arrive as the strings `"42"` and `"null"`. The controller checks the values against the declared inputs (string, enum, bool) and names each refused one.
+
+Refusals map to one sentence each: `TENANT_NOT_FOUND` (the tenant does not exist or is not inside your tenant subtree; the API gives one answer for both), `SHARED_VERSION_NOT_VERIFIED` (the shared version is no longer published by its owner), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `START_REFUSED` (nothing ran). `--output json` prints the controller's response unchanged.
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--tenant` | own tenant | Run in this tenant below yours |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
+| `--input` | — | Value for a declared input as `key=value` (repeatable) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
 
 ### cfg workflow status
 
@@ -67,24 +132,34 @@ Show the status of a single workflow execution.
 cfg workflow status <execution-id> --workflow <name> --url=https://controller.example.com
 ```
 
-The `<execution-id>` is returned by `cfg workflow run`.
+The `<execution-id>` is returned by `cfg workflow run` and `cfg workflow execute`. For an execution in a client tenant, pass `--tenant`; `--origin` names the holder when the workflow name is held by several tenants.
 
 Example output:
 
 ```
 execution_id:  exec_1782879897336049056_1
 workflow:      deploy-ring
+tenant:        client-1
 status:        running
 current_step:  step-canary
 started_at:    2026-07-01T10:00:00Z
 error:         -
+started_by:    user acct-1
+authority:     caller
+version:       1.2.0
+owner_tenant:  msp-a
+shared:        yes (runs exactly the version its owner shares)
 ```
+
+`started_by` is the kind (`user` or `api_key`) and id of who started the run, `authority` is what it ran with, `version` is the version that ran. `owner_tenant` appears only when the version belongs to another tenant, and `shared` only for a run through a share. An execution recorded without a run record prints `started_by:  -`.
 
 **Flags:**
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
+| `--tenant` | own tenant | Read the execution in this tenant below yours |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
@@ -94,7 +169,7 @@ error:         -
 Cancel a running workflow execution.
 
 ```bash
-cfg workflow cancel <execution-id> --workflow <name> --url=https://controller.example.com
+cfg workflow cancel <execution-id> --workflow <name> [--tenant <id>] [--origin <id>] --url=https://controller.example.com
 ```
 
 Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
@@ -110,9 +185,49 @@ Cancelled execution exec_1782879897336049056_1
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--workflow` | — | Workflow name (required) |
+| `--tenant` | own tenant | Cancel the execution in this tenant below yours (the cancel acts there) |
+| `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
 | `--url` | — | Controller API URL (required) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow share
+
+Share one published version of a workflow of your own tenant with every tenant below it.
+
+```bash
+cfg workflow share patch-linux-fleet --version 1.2.0 --authenticator agent-1
+```
+
+Sends `PUT /api/v1/workflows/{name}/share` with `{"version":"1.2.0"}`. The controller asks for a presence tap, and `cfg` answers it through its normal step-up path. Prints what was shared and who now runs it:
+
+```
+Workflow shared
+Name:          patch-linux-fleet
+Version:       1.2.0
+Owner tenant:  msp-a
+Content hash:  sha256:...
+Tenants below msp-a now run exactly version 1.2.0 of patch-linux-fleet in their own tenant.
+```
+
+Descendants run exactly this version, not a later one; sharing again with another version moves the pin. Each refusal prints one sentence with its code: `WORKFLOW_VERSION_NOT_FOUND` (your tenant stores no such version), `WORKFLOW_VERSION_NOT_PUBLISHED` (publish it first), `WORKFLOW_PUBLICATION_NOT_VERIFIED` (the publication no longer verifies; publish it again), `WORKFLOW_NOT_SHAREABLE` (the version calls other workflows), `WORKFLOW_SHARE_UNAVAILABLE` (the root tenant cannot share). `--version` takes only `MAJOR.MINOR.PATCH` in plain digits, with no leading zeros and no pre-release or build suffix, and is sent as typed; anything else is refused before anything is sent.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--version` | — | Published version to share, `MAJOR.MINOR.PATCH` (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow unshare
+
+Withdraw the share of a workflow of your own tenant; no presence tap.
+
+```bash
+cfg workflow unshare patch-linux-fleet
+```
+
+Prints `Workflow patch-linux-fleet is no longer shared (was version 1.2.0). Runs already started continue.` The command takes the same connection flags as `share`. A workflow your tenant does not share is refused with the controller's `404` text.
 
 ### cfg workflow publish
 
@@ -318,19 +433,18 @@ descendant tenants (its clients and their sites).
 
 **What the MSP does.** Store the workflow in the MSP tenant, publish the version
 (`cfg workflow publish`, above), then share that version with
-`PUT /api/v1/workflows/{id}/share` and the body `{"version":"1.2.0"}`. Sharing needs the
+[`cfg workflow share <name> --version 1.2.0`](#cfg-workflow-share) (`PUT /api/v1/workflows/{id}/share`). Sharing needs the
 `workflow:share` permission and a passkey tap; `workflow:write` alone is not enough, and
 an API key cannot share. Only a version whose publication still verifies can be shared,
 and a version that calls other workflows (a workflow, error_workflow or composite step,
 or a workflow-level error workflow) cannot be shared at all (`WORKFLOW_NOT_SHAREABLE`).
 Sharing again with another version moves the pin; storing or publishing a newer version
-does not. `DELETE /api/v1/workflows/{id}/share` withdraws the share (no tap). The MSP's
+does not. [`cfg workflow unshare <name>`](#cfg-workflow-unshare) (`DELETE /api/v1/workflows/{id}/share`) withdraws the share (no tap). The MSP's
 own workflow list shows the share on its entry (`shared`: version, who shared it, when).
 The root tenant cannot share (`WORKFLOW_SHARE_UNAVAILABLE`); sharing starts at the MSP
 tenant.
-Both actions are audited under the MSP tenant (`workflow.share`, `workflow.unshare`). The
-web console and `cfg` do not offer these two routes yet; see the
-[REST API](../api/rest-api.md#put-apiv1workflowsidshare).
+Both actions are audited under the MSP tenant (`workflow.share`, `workflow.unshare`). See the
+[REST API](../api/rest-api.md#put-apiv1workflowsidshare) for the routes.
 
 **What a client user sees and can do.** A user in a client tenant who holds
 `workflow:read` sees the shared workflow in the workflow list, marked with the MSP as
@@ -346,7 +460,8 @@ share: every write and share route acts in the client's own tenant. A client tha
 workflow under the same name creates its own workflow; both then appear in its list, each
 naming its holder, and a request by name alone is refused as ambiguous
 (`WORKFLOW_NAME_AMBIGUOUS`): the client names which one it means with
-`?origin=<client tenant>` or `?origin=<MSP tenant>`. A
+`?origin=<client tenant>` or `?origin=<MSP tenant>`
+(`cfg workflow execute <name> --origin <tenant>`). A
 client never sees a workflow the MSP has not shared, and one MSP's shares never reach
 another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
 runs already started finish and stay readable in the client's tenant.
@@ -379,8 +494,57 @@ rest stay `pending` and are not started later. The runs start while the request 
 answered, so a large fan-out takes a moment to answer. A fan-out is not repeated safely:
 if the answer is lost, check `GET /api/v1/workflows/fanouts` before sending it again, or
 every run starts a second time. One fan-out per MSP tenant can be starting at a time
-(`FANOUT_IN_PROGRESS` otherwise). The web console and `cfg` do not offer these
-routes yet; see the [REST API](../api/rest-api.md#post-apiv1workflowsidfanout).
+(`FANOUT_IN_PROGRESS` otherwise). See the
+[REST API](../api/rest-api.md#post-apiv1workflowsidfanout) for the routes. `cfg` offers the
+start, the status and the list, below. `cfg` has no workflow approval verbs; approve or
+reject a run that stopped at an approval step through the API routes named above.
+
+### cfg workflow fanout
+
+Run a workflow stored in your own tenant in every client tenant, or in chosen ones. Give exactly one of
+`--tenants` (comma-separated, repeatable) and `--all-clients`; both or neither is refused before anything is sent.
+
+```bash
+# Every active direct client of your tenant (a suspended client gets no run)
+cfg workflow fanout patch-linux-fleet --all-clients --authenticator agent-1
+
+# Chosen client tenants, with an input given to every run
+cfg workflow fanout patch-linux-fleet --tenants client-1,client-2 --input ring=canary --authenticator agent-1
+```
+
+The controller asks for a presence tap, which `cfg` answers through its normal step-up path. `--input key=value` follows the rule of [`cfg workflow execute`](#cfg-workflow-execute). Output:
+
+```
+Fan-out ID:  fo_0123456789abcdef0123456789abcdef
+Workflow:    patch-linux-fleet
+Version:     1.2.0
+TENANT    STATUS   EXECUTION    REASON
+client-1  started  exec_17_1    -
+client-2  refused  -            target_unavailable
+1 started, 1 refused
+```
+
+**A non-zero exit after the table means some runs did start.** The command exits non-zero when any tenant was refused, but the controller has already accepted the request and started the others; running the command again would start those a second time. Read the table first. The same holds when the answer never arrives (the connection drops or the 300-second request timeout passes) or cannot be read: the controller starts every target inside the request and goes on if `cfg` leaves, so the runs may have started; `cfg` says so and points to `cfg workflow fanout-list`. Check it before running the command again. A refused request (nothing started) prints one error and no table: `TENANT_NOT_FOUND` says at least one named tenant is not available to you (unknown or outside your tenant subtree; the answer does not say which) and nothing was started, `FANOUT_UNAVAILABLE` says a caller of the root tenant cannot fan out, and `INVALID_FANOUT_TARGETS` says the fan-out needs between 1 and 200 target tenants (also the answer when `--all-clients` finds no client tenant, or more than 200). `--output json` prints the controller's response unchanged.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--tenants` | — | Client tenants to run in, comma-separated (repeatable) |
+| `--all-clients` | false | Run in every active direct client tenant (a suspended client gets no run) |
+| `--input` | — | Value for a declared input as `key=value` (repeatable) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
+| `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
+| `--server-name` | — | Override TLS server name for certificate verification |
+
+### cfg workflow fanout-status and fanout-list
+
+Follow a fan-out with its id (`fo_` and 32 hex digits; any other shape is refused locally):
+
+```bash
+cfg workflow fanout-status fo_0123456789abcdef0123456789abcdef
+cfg workflow fanout-list
+```
+
+`fanout-status` prints the fan-out and one row per tenant with the live state of its run: TENANT, STATUS (`pending`, `started` or `refused`), EXECUTION, RUN STATUS, ENDED, ERROR. When tenants are `pending` it says so: they were not attempted and are not resumed. It exits non-zero when any tenant was refused or is pending, or any run failed. `fanout-list` prints your tenant's fan-outs, newest first (at most 100): ID, WORKFLOW, VERSION, STARTED, STATE, TARGETS (the number of tenants). Both take the connection flags of `fanout` and `--output json`. The flat verb names keep a workflow called `list` or `status` addressable as `cfg workflow fanout <name>`.
 
 ## Workflow Triggers
 

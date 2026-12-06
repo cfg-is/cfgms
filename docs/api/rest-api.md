@@ -3958,7 +3958,7 @@ Step `config` keys in both places: `script_id` (required), `script_version` (req
 
 The `add` command never prints the channel URL back, and removes it from any error text.
 
-Workflow publication is a web ceremony; `cfg` has no publish command.
+Workflow publication is a passkey ceremony over a web session. `cfg workflow publish <id> <version> --authenticator <name>` drives it with a software authenticator (see [Workflow Operations](../administration/workflows.md#cfg-workflow-publish)).
 
 ### Cluster Management
 

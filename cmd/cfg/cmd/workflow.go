@@ -15,7 +15,6 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -83,9 +82,19 @@ Examples:
 var workflowListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List workflow definitions",
-	Long: `Print a table of workflow definitions (name, version, step count) registered on the controller.
+	Long: `Print a table of workflow definitions registered on the controller: name, version, step count,
+origin tenant and a note.
+
+ORIGIN is the tenant that holds the entry, or "-" for an entry of the tenant itself in its own list. When
+the tenant also holds a workflow of the same name that a parent shares, its own entry shows its own tenant
+as ORIGIN so the two can be told apart. NOTE marks how the entry is held: "inherited" (held by an ancestor
+of the listed tenant), and for the version a parent tenant shares, "inherited, shared <version>,
+read-only" (this tenant runs exactly that version and cannot change it). An entry of this tenant's own that
+it shares with its descendants shows "shared: <version>".
+--tenant lists a client tenant below yours; --output json prints the controller's response unchanged.
 
 Examples:
+  cfg workflow list --tenant client-1 --url=https://controller.example.com
   cfg workflow list --url=https://controller.example.com
   cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runWorkflowList,
@@ -97,9 +106,14 @@ var workflowStatusCmd = &cobra.Command{
 	Short: "Show the status of a workflow execution",
 	Long: `Print execution state, current step, started_at, and error for a workflow execution.
 
-The execution ID is returned by 'cfg workflow run'.
+The execution ID is returned by 'cfg workflow run' and 'cfg workflow execute'. The status also shows the
+tenant the execution ran in and its run record: who started it (kind and id), the authority, the version,
+the owner tenant when the version belongs to another tenant, and whether it ran through a share. For an
+execution in a client tenant pass --tenant; --origin names the holder when the workflow name is held by
+several tenants.
 
 Examples:
+  cfg workflow status exec_1234_1 --workflow my-workflow --tenant client-1 --url=https://controller.example.com
   cfg workflow status exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowStatus,
@@ -111,9 +125,11 @@ var workflowCancelCmd = &cobra.Command{
 	Short: "Cancel a running workflow execution",
 	Long: `Cancel a running workflow execution. Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
 
-The execution ID is returned by 'cfg workflow run'.
+The execution ID is returned by 'cfg workflow run' and 'cfg workflow execute'. --tenant and --origin
+select the tenant and the holder as for 'cfg workflow status'.
 
 Examples:
+  cfg workflow cancel exec_1234_1 --workflow my-workflow --tenant client-1 --url=https://controller.example.com
   cfg workflow cancel exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowCancel,
@@ -174,6 +190,10 @@ func init() {
 	_ = workflowCancelCmd.MarkFlagRequired("workflow")
 
 	workflowPromoteHVRoleCmd.Flags().StringVar(&workflowPromoteHVRoleCluster, "cluster", "", "Cluster name (required only to disambiguate a multi-cluster host)")
+
+	addWorkflowTargetFlags(workflowStatusCmd)
+	addWorkflowTargetFlags(workflowCancelCmd)
+	workflowListCmd.Flags().StringVar(&workflowTargetTenant, "tenant", "", "List the workflows of this tenant below yours (a client tenant)")
 
 	workflowCmd.AddCommand(workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd)
 }
@@ -238,29 +258,6 @@ func decodeWorkflowStrict(data []byte, out interface{}) error {
 		return fmt.Errorf("failed to parse workflow YAML: %w", err)
 	}
 	return nil
-}
-
-// workflowListEntry is a single workflow entry returned by GET /api/v1/workflows.
-type workflowListEntry struct {
-	Name    string                   `json:"name"`
-	Version string                   `json:"version"`
-	Steps   []map[string]interface{} `json:"steps"`
-}
-
-// workflowListAPIResponse is the JSON shape of GET /api/v1/workflows.
-type workflowListAPIResponse struct {
-	Workflows []workflowListEntry `json:"workflows"`
-	Count     int                 `json:"count"`
-}
-
-// workflowExecutionStatus is the JSON shape of GET /api/v1/workflows/{name}/executions/{exec_id}.
-type workflowExecutionStatus struct {
-	ID           string    `json:"id"`
-	WorkflowName string    `json:"workflow_name"`
-	Status       string    `json:"status"`
-	CurrentStep  string    `json:"current_step,omitempty"`
-	StartTime    time.Time `json:"start_time"`
-	Error        string    `json:"error,omitempty"`
 }
 
 // getWorkflowClient creates an API client using an active session or an admin mTLS bundle.
@@ -466,137 +463,141 @@ func runWorkflowPromoteHVRole(cmd *cobra.Command, args []string) error {
 }
 
 func runWorkflowList(cmd *cobra.Command, args []string) error {
-	client, err := getWorkflowClient()
+	query, err := workflowTargetQuery(cmd)
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return err
 	}
-
-	resp, err := client.doRequest(context.Background(), http.MethodGet, "/api/v1/workflows", nil)
+	res, err := workflowRequest(workflowCtx(cmd), http.MethodGet, workflowsPath+query, nil)
 	if err != nil {
-		return fmt.Errorf("failed to list workflows: %w", err)
+		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	if err := workflowExpect(res, http.StatusOK, "list workflows", ""); err != nil {
+		return err
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, res.body)
+	}
+	var result struct {
+		Workflows []workflowListEntryView `json:"workflows"`
+	}
+	if err := json.Unmarshal(res.body, &result); err != nil {
+		return fmt.Errorf("failed to parse response")
+	}
+	return writeWorkflowList(cmd, result.Workflows)
+}
 
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("controller returned %s: %s", resp.Status, string(respBody))
-	}
+// workflowExecutionPath is the route of one execution of workflow name, with an optional suffix
+// and the target query. name and execID are validated by the caller and escaped here.
+func workflowExecutionPath(name, execID, suffix, query string) string {
+	return workflowsPath + "/" + url.PathEscape(name) + "/executions/" + url.PathEscape(execID) + suffix + query
+}
 
-	var result workflowListAPIResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+// workflowExecutionTarget validates the execution id and workflow name and returns the target query.
+func workflowExecutionTarget(cmd *cobra.Command, execID, name string) (string, error) {
+	if !workflowExecutionIDRE.MatchString(execID) {
+		return "", fmt.Errorf("execution ID %q invalid: must match %s", execID, workflowExecutionIDRE.String())
 	}
+	if err := validateWorkflowName(name); err != nil {
+		return "", err
+	}
+	return workflowTargetQuery(cmd)
+}
 
-	if len(result.Workflows) == 0 {
-		if _, err := fmt.Fprintln(os.Stdout, "No workflows registered."); err != nil {
-			return fmt.Errorf("failed to write output: %w", err)
-		}
-		return nil
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tVERSION\tSTEPS"); err != nil {
-		return fmt.Errorf("failed to write output: %w", err)
-	}
-	for _, wf := range result.Workflows {
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%d\n", wf.Name, wf.Version, len(wf.Steps)); err != nil {
-			return fmt.Errorf("failed to write output: %w", err)
-		}
-	}
-	return w.Flush()
+// workflowExecutionStatus is the JSON shape of GET /api/v1/workflows/{name}/executions/{exec_id}.
+type workflowExecutionStatus struct {
+	ID           string                 `json:"id"`
+	WorkflowName string                 `json:"workflow_name"`
+	TenantID     string                 `json:"tenant_id"`
+	Status       string                 `json:"status"`
+	CurrentStep  string                 `json:"current_step,omitempty"`
+	StartTime    time.Time              `json:"start_time"`
+	Error        string                 `json:"error,omitempty"`
+	RunRecord    *workflowRunRecordView `json:"run_record"`
 }
 
 func runWorkflowStatus(cmd *cobra.Command, args []string) error {
-	execID := args[0]
-	if !workflowExecutionIDRE.MatchString(execID) {
-		return fmt.Errorf("execution ID %q invalid: must match %s", execID, workflowExecutionIDRE.String())
-	}
-
-	wfName := workflowStatusWorkflow
-	if !workflowNameRE.MatchString(wfName) {
-		return fmt.Errorf("workflow name %q invalid: must match %s", wfName, workflowNameRE.String())
-	}
-
-	client, err := getWorkflowClient()
+	execID, wfName := args[0], workflowStatusWorkflow
+	query, err := workflowExecutionTarget(cmd, execID, wfName)
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return err
 	}
-
-	// url.PathEscape prevents path injection at the sink.
-	path := "/api/v1/workflows/" + url.PathEscape(wfName) + "/executions/" + url.PathEscape(execID)
-	resp, err := client.doRequest(context.Background(), http.MethodGet, path, nil)
+	res, err := workflowRequest(workflowCtx(cmd), http.MethodGet, workflowExecutionPath(wfName, execID, "", query), nil)
 	if err != nil {
-		return fmt.Errorf("failed to get execution status: %w", err)
+		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	if err := workflowExpectExecution(res, http.StatusOK, "get execution status", execID, wfName); err != nil {
+		return err
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, res.body)
+	}
+	var ex workflowExecutionStatus
+	if err := json.Unmarshal(res.body, &ex); err != nil {
+		return fmt.Errorf("failed to parse response")
+	}
+	return workflowRows(cmd, workflowStatusRows(ex))
+}
 
-	if resp.StatusCode == http.StatusNotFound {
+// workflowExpectExecution is workflowExpect for the execution routes: a 404 that is not a tenant
+// refusal says the execution was not found for the workflow.
+func workflowExpectExecution(res *workflowResult, want int, action, execID, wfName string) error {
+	if res.status == want {
+		return nil
+	}
+	e := parseWorkflowAPIError(res.status, res.body)
+	if res.status == http.StatusNotFound && e.code != "TENANT_NOT_FOUND" {
 		return fmt.Errorf("execution %q not found for workflow %q", execID, wfName)
 	}
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("controller returned %s: %s", resp.Status, string(respBody))
-	}
+	return workflowFailure(action, e, wfName)
+}
 
-	var ex workflowExecutionStatus
-	if err := json.NewDecoder(resp.Body).Decode(&ex); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+// workflowStatusRows are the label/value rows of a status: the execution, then its run record.
+func workflowStatusRows(ex workflowExecutionStatus) [][]string {
+	rows := [][]string{
+		{"execution_id:", workflowCell(ex.ID)},
+		{"workflow:", workflowCell(ex.WorkflowName)},
+		{"tenant:", workflowCell(ex.TenantID)},
+		{"status:", workflowCell(ex.Status)},
+		{"current_step:", workflowCell(ex.CurrentStep)},
+		{"started_at:", ex.StartTime.UTC().Format(time.RFC3339)},
+		{"error:", workflowCell(ex.Error)},
 	}
-
-	errStr := ex.Error
-	if errStr == "" {
-		errStr = "-"
+	rec := ex.RunRecord
+	if rec == nil {
+		return append(rows, []string{"started_by:", "-"})
 	}
-	currentStep := ex.CurrentStep
-	if currentStep == "" {
-		currentStep = "-"
+	startedBy := "-"
+	if rec.StartedBy.Kind != "" || rec.StartedBy.ID != "" {
+		startedBy = escapeControl(rec.StartedBy.Kind + " " + rec.StartedBy.ID)
 	}
-
-	fmt.Printf("execution_id:  %s\n", ex.ID)
-	fmt.Printf("workflow:      %s\n", ex.WorkflowName)
-	fmt.Printf("status:        %s\n", ex.Status)
-	fmt.Printf("current_step:  %s\n", currentStep)
-	fmt.Printf("started_at:    %s\n", ex.StartTime.UTC().Format(time.RFC3339))
-	fmt.Printf("error:         %s\n", errStr)
-
-	return nil
+	rows = append(rows,
+		[]string{"started_by:", startedBy},
+		[]string{"authority:", workflowCell(rec.Authority)},
+		[]string{"version:", workflowCell(rec.Version)})
+	for _, r := range workflowRecordTail(rec) {
+		rows = append(rows, []string{strings.ToLower(strings.ReplaceAll(r[0], " ", "_")), r[1]})
+	}
+	return rows
 }
 
 func runWorkflowCancel(cmd *cobra.Command, args []string) error {
-	execID := args[0]
-	if !workflowExecutionIDRE.MatchString(execID) {
-		return fmt.Errorf("execution ID %q invalid: must match %s", execID, workflowExecutionIDRE.String())
-	}
-
-	wfName := workflowCancelWorkflow
-	if !workflowNameRE.MatchString(wfName) {
-		return fmt.Errorf("workflow name %q invalid: must match %s", wfName, workflowNameRE.String())
-	}
-
-	client, err := getWorkflowClient()
+	execID, wfName := args[0], workflowCancelWorkflow
+	query, err := workflowExecutionTarget(cmd, execID, wfName)
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return err
 	}
-
-	// url.PathEscape prevents path injection at the sink.
-	path := "/api/v1/workflows/" + url.PathEscape(wfName) + "/executions/" + url.PathEscape(execID) + "/cancel"
-	resp, err := client.doRequest(context.Background(), http.MethodPost, path, nil)
+	res, err := workflowRequest(workflowCtx(cmd), http.MethodPost, workflowExecutionPath(wfName, execID, "/cancel", query), nil)
 	if err != nil {
-		return fmt.Errorf("failed to cancel execution: %w", err)
+		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		_, _ = io.Copy(io.Discard, resp.Body)
-		fmt.Printf("Cancelled execution %s\n", execID)
-		return nil
-	case http.StatusNotFound:
-		return fmt.Errorf("execution %q not found for workflow %q", execID, wfName)
-	case http.StatusConflict:
+	if res.status == http.StatusConflict && parseWorkflowAPIError(res.status, res.body).code == "" {
 		return fmt.Errorf("execution %q is already in a terminal state", execID)
-	default:
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("controller returned %s: %s", resp.Status, string(respBody))
 	}
+	if err := workflowExpectExecution(res, http.StatusOK, "cancel execution", execID, wfName); err != nil {
+		return err
+	}
+	if automationJSON() {
+		return printAutomationJSON(cmd, res.body)
+	}
+	return writeTriggerLine(cmd.OutOrStdout(), "Cancelled execution %s", execID)
 }
