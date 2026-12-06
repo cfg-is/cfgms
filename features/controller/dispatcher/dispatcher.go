@@ -28,6 +28,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 const (
@@ -148,6 +149,12 @@ type RunCompletionSink interface {
 	// with result code "refused" and the text "refused: locked down", not as a
 	// steward failure (Issue #5665).
 	RecordJobRefused(ctx context.Context, runID, jobID, executionID string) error
+	// RecordJobNotDelivered records that a pinned library script was never sent
+	// because it can never be prepared: the job ends failed with result code
+	// "not_delivered" and reason as its stderr. It is for a first attempt only; a
+	// retry of an idempotent run follows an attempt that ran and is recorded as a
+	// plain failure.
+	RecordJobNotDelivered(ctx context.Context, runID, jobID, executionID, reason string) error
 	// RecordJobUnsupported records that the target steward's connection does not
 	// handle the command type: the job ends with result code "unsupported" and
 	// the controller-assigned "steward too old" text, and nothing was sent.
@@ -578,6 +585,73 @@ func (d *Dispatcher) endRefused(ctx context.Context, deviceID string, exec *scri
 	d.releaseDevice(deviceID)
 }
 
+// abortScriptPrepare handles a failed PrepareExecutionForDevice. Only a failure
+// known to be permanent ends the execution (script.PrepareFailure): a pinned
+// version that is missing, changed or damaged, or a script that definitely
+// requires an API scope the execution may not carry. Every other failure, an
+// unpinned execution and a failed run guard (which the queue has already
+// cancelled) only free the device slot and leave the entry for the queue.
+//
+// Ending removes the queue entry first. Only when it is gone does the job record
+// say it was not delivered, so a record never claims what a later re-queue could
+// contradict. If the entry cannot be removed, the job is left untouched and the
+// next cycle tries again.
+func (d *Dispatcher) abortScriptPrepare(ctx context.Context, deviceID string, exec *script.QueuedExecution, err error) {
+	reason, final := script.PrepareFailure(err)
+	if !exec.Pinned() || !final || errors.Is(err, script.ErrGuardFailed) {
+		d.releaseDevice(deviceID)
+		return
+	}
+	if d.removeUndeliverable(deviceID, exec) {
+		d.recordNotDelivered(ctx, exec, reason)
+	}
+	d.releaseDevice(deviceID)
+}
+
+// removeUndeliverable cancels the queue entry. An entry that is already gone
+// counts as removed; any other failure is logged and reported as not removed.
+func (d *Dispatcher) removeUndeliverable(deviceID string, exec *script.QueuedExecution) bool {
+	err := d.queue.CancelExecution(deviceID, exec.ExecutionID)
+	if err == nil || errors.Is(err, business.ErrExecutionQueueEntryNotFound) {
+		return true
+	}
+	d.logger.Warn("Failed to remove undeliverable execution from the queue; it will be tried again",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	return false
+}
+
+// recordNotDelivered ends the job of a removed execution. A first attempt records
+// result code "not_delivered". The retry of an idempotent run (retry_count > 0)
+// follows an attempt that did run on the device, so it records a plain failure
+// whose text says so. A job that is already terminal (for example a cancelled
+// run) is an expected outcome.
+func (d *Dispatcher) recordNotDelivered(ctx context.Context, exec *script.QueuedExecution, reason string) {
+	runID, _ := exec.Metadata["workflow_run_id"].(string)
+	jobID, _ := exec.Metadata["job_id"].(string)
+	if d.runSink == nil || runID == "" || jobID == "" {
+		return
+	}
+	var err error
+	if metaInt(exec.Metadata["retry_count"]) > 0 {
+		err = d.runSink.RecordJobResult(ctx, runID, jobID, exec.ExecutionID, true, "", script.RetryNotDeliveredText(reason), 1)
+	} else {
+		err = d.runSink.RecordJobNotDelivered(ctx, runID, jobID, exec.ExecutionID, reason)
+	}
+	switch {
+	case err == nil:
+	case errors.Is(err, script.ErrJobAlreadyTerminal):
+		d.logger.Info("Not recording undelivered execution: its job is already terminal",
+			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+			"job_id", logging.SanitizeLogValue(jobID))
+	default:
+		d.logger.Warn("Failed to record undelivered job",
+			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
 // servesDevice reports whether this node dispatches to deviceID: with a shared
 // queue only the node holding the steward's session does (Issue #4528).
 func (d *Dispatcher) servesDevice(deviceID string) bool {
@@ -851,7 +925,7 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		d.releaseDevice(deviceID)
+		d.abortScriptPrepare(ctx, deviceID, exec, err)
 		return
 	}
 

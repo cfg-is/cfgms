@@ -200,6 +200,10 @@ func stewardActionResultText(code string) string {
 		return "refused: the process at that PID is not the one named"
 	case "unsupported":
 		return "unsupported"
+	case "refused":
+		return "refused: locked down"
+	case "not_delivered":
+		return "not delivered"
 	case "failed":
 		return "failed"
 	case "expired":

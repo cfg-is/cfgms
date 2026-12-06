@@ -128,8 +128,11 @@ func NewExecutionQueue(
 }
 
 // QueueExecution queues a script execution for a device.
-// Dedup: same ScriptRef + deviceID + parameters → returns ErrDuplicateExecution so
-// callers can handle cleanup (e.g. cancelling orphaned monitor entries).
+// Dedup: same ScriptRef + deviceID + parameters (+ kind and action) → returns
+// ErrDuplicateExecution so callers can handle cleanup (e.g. cancelling orphaned
+// monitor entries). A pinned execution's key also covers the pin's owner tenant,
+// version and approval hash, so runs pinned to different versions or content are
+// separate executions.
 func (q *ExecutionQueue) QueueExecution(deviceID string, execution *QueuedExecution) error {
 	now := time.Now()
 	if execution.QueuedAt.IsZero() {
@@ -160,7 +163,7 @@ func (q *ExecutionQueue) QueueExecution(deviceID string, execution *QueuedExecut
 		QueuedAt:         execution.QueuedAt,
 		ExpiresAt:        execution.ExpiresAt,
 		State:            QueueStateQueued,
-		ParamHash:        ComputeParamHash(scriptRef, deviceID, execution.Parameters, execution.Kind, execution.Action),
+		ParamHash:        execution.dedupKey(scriptRef, deviceID),
 		ExecutionContext: execution.ExecutionContext,
 		Metadata:         metadata,
 		Kind:             execution.Kind,

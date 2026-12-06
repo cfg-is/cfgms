@@ -352,7 +352,7 @@ func TestNormalizeResultCode(t *testing.T) {
 	for _, code := range []string{"ok", "self_protect", "process_changed", "unsupported", "failed", "not_found", "permission_denied"} {
 		assert.Equal(t, code, NormalizeResultCode(code))
 	}
-	for _, code := range []string{"", "expired", "no_result", "anything else", "<b>x</b>"} {
+	for _, code := range []string{"", "expired", "no_result", "refused", "not_delivered", "anything else", "<b>x</b>"} {
 		assert.Equal(t, ResultCodeFailed, NormalizeResultCode(code), "%q is not a steward-reportable code", code)
 	}
 }
@@ -410,4 +410,39 @@ func TestResultCodeDetail_Unsupported(t *testing.T) {
 	assert.Equal(t, "steward too old: it does not support this action", ResultCodeDetail(ResultCodeUnsupported))
 	assert.Equal(t, "refused: locked down", ResultCodeDetail(ResultCodeRefused))
 	assert.Empty(t, ResultCodeDetail(ResultCodeFailed))
+}
+
+// RecordJobNotDelivered ends a job the controller could not deliver: result code
+// "not_delivered" and the given reason as stderr, as a failed job.
+func TestManager_RecordJobNotDelivered(t *testing.T) {
+	manager, queue, _ := actionTestManager(t)
+	proof := &CommandSignature{Algorithm: "a", Value: "v", PublicKey: "k"}
+	runID, err := SynthesizeActionRunForDevices(context.Background(), manager, queue,
+		[]fleet.StewardResult{{ID: "dev-a"}}, "t", "admin", fleet.Filter{},
+		scriptmodule.StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "x"},
+		proof, []string{"dev-a"}, "n", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+
+	reason := scriptmodule.ReasonPinMismatch
+	require.NoError(t, manager.RecordJobNotDelivered(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID, reason))
+
+	jobs, err = manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, JobStatusFailed, jobs[0].Status)
+	assert.Equal(t, ResultCodeNotDelivered, jobs[0].ResultCode)
+	assert.Equal(t, reason, jobs[0].Stderr)
+	assert.Equal(t, 1, jobs[0].ExitCode)
+	got, err := manager.GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusFailed, got.Status)
+
+	err = manager.RecordJobNotDelivered(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID, reason)
+	var terminal *scriptmodule.JobAlreadyTerminalError
+	require.ErrorAs(t, err, &terminal, "a closed job is not recorded again")
+
+	assert.Error(t, manager.RecordJobNotDelivered(context.Background(), runID, "no-such-job", "exec", reason))
+	assert.Empty(t, ResultCodeDetail(ResultCodeNotDelivered), "the specific reason is the job's stderr; no generic detail")
 }
