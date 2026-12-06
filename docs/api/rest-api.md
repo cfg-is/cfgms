@@ -3435,7 +3435,11 @@ first. Set-up refuses an owner the fire-time check would refuse at once (`403`
     the same set as `"all_clients": true` of a fan-out. Never the trigger's own tenant.
 
   Under `tenants` and `clients` each fire is one run per tenant, a fan-out (below).
-- `authority` — `{"kind": "owner"}`. A grant authority is refused at set-up (below).
+- `authority` — `{"kind": "owner"}` (the default): runs act with the owner's permissions;
+  or `{"kind": "grant", "grant_id": "..."}`: each run is a restricted grant run of that
+  automation grant (see [Automation Grants](../security/automation-grants.md)). The
+  server adds `grant_tenant`, the tenant the grant belongs to; a value in a request body
+  is ignored.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
@@ -3563,8 +3567,29 @@ whether a tenant exists. A list with more than 200 tenants is `400`
 `scope_tenants_too_many`, a repeated tenant `400` `scope_tenant_duplicate`, an unknown mode
 `400` `scope_mode_invalid`. A root-scope caller, a caller whose account lives in the root
 tenant, and a trigger of the root tenant can only use scope `own` (`400`
-`scope_root_unsupported`): a run set never spans MSPs. Grant-bound triggers are not built
-yet: an `authority.kind` of `grant` is refused with `400` `authority_unsupported`.
+`scope_root_unsupported`): a run set never spans MSPs. Binding a trigger to a grant needs
+the grant to exist in the trigger's tenant or an ancestor, be neither revoked nor expired,
+cover every tenant of the scope, and the caller to hold `automation-grant:create` in the
+grant's tenant; any of these failing is one identical `404` `grant_unavailable`. A pinned
+version not approved for automation is `400` `version_not_approved`.
+
+**Grant authority at fire:** the owner's account must still exist and be enabled, but the
+owner's `workflow:execute` is not required: the grant, read fresh from the grant store,
+takes its place. A revoked grant (`grant_revoked`) or an expired one (`grant_expired`)
+stops the trigger; a grant record that is missing is refused (`grant_unavailable`) and
+stops the trigger only after five minutes missing; a grant that cannot be read refuses
+with `authorization_unavailable`. A target outside the grant's reach (its tenant's
+subtree) is dropped (`outside_grant_reach`), and the pinned version must be approved for
+automation for each target (`version_not_approved`). Each target then gets its own grant
+run binding (event source `trigger`; a target whose binding the grant refuses, for example
+at its open-run cap, fails with `grant_run_refused`) and a restricted run (read plus
+pre-approved content, the grant's limits), with a run record naming the trigger, authority
+`grant` and `grant_id`; the binding ends when the run finishes. `trigger.fire` for a grant
+fire is audited with the grant as the user and `grant_id` in the details.
+
+**Event tenant:** trusted ingress code that maps an event to a client tenant fires the
+trigger for that tenant only; it must be one of the trigger's resolved targets, else the
+fire is refused with `event_tenant_outside_scope`. No payload value names a tenant.
 
 **Tenant scope (applies to every endpoint below):** every trigger operation is
 scoped strictly to one resolved tenant, resolved exactly as for the workflow

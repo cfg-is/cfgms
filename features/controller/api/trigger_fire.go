@@ -65,8 +65,10 @@ func fireRefused(reason string) *trigger.FireRefusal {
 // AuthorizeTriggerFire implements trigger.FireAuthorizer. The checks run in this order
 // and the first that fails refuses the fire: the trigger is active; it has an owner; it
 // has a pinned version; the owner's account exists and is enabled (a deleted or
-// disabled owner stops the trigger); the owner still holds workflow:execute in each
-// target tenant (a tenant it lost is dropped, and with none left the fire is refused);
+// disabled owner stops the trigger); under owner authority the owner still holds
+// workflow:execute in each target tenant, and under grant authority the bound grant, read
+// fresh, is usable and its reach replaces the owner's workflow:execute (a tenant outside
+// it is dropped, and with none left the fire is refused);
 // the pinned version exists, its Publication verifies now and its content is the content
 // pinned at set-up. The trigger and the owner's account are the ones stored now: the
 // caller (trigger.Firer) re-reads the trigger, and the account is read from the durable
@@ -82,13 +84,17 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 	if refusal != nil {
 		return nil, refusal
 	}
+	grant, refusal := s.fireGrant(ctx, trig)
+	if refusal != nil {
+		return nil, refusal
+	}
 	plan := &trigger.FirePlan{OwnerTenant: trig.TenantID}
-	plan.Targets, plan.Dropped, refusal = s.fireTargets(ctx, acct, trig)
+	plan.Targets, plan.Dropped, refusal = s.fireTargets(ctx, acct, grant, trig)
 	if refusal != nil {
 		return plan, refusal
 	}
-	if len(plan.Targets) == 0 {
-		return plan, fireRefused(noTargetReason(plan.Dropped))
+	if refusal := narrowTargets(ctx, plan); refusal != nil {
+		return plan, refusal
 	}
 
 	// ---------------------------------------------------------------------------
@@ -102,8 +108,122 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 	if refusal != nil {
 		return plan, refusal
 	}
+	if refusal := s.setGrantStarter(ctx, plan, trig, grant, vw); refusal != nil {
+		return plan, refusal
+	}
 	plan.Version = vw
 	return plan, nil
+}
+
+// narrowTargets narrows plan to the event's mapped tenant when ctx carries one, and
+// refuses a plan with no target left.
+func narrowTargets(ctx context.Context, plan *trigger.FirePlan) *trigger.FireRefusal {
+	if eventTenant, ok := trigger.EventTenant(ctx); ok {
+		if refusal := narrowToEventTenant(plan, eventTenant); refusal != nil {
+			return refusal
+		}
+	}
+	if len(plan.Targets) == 0 {
+		return fireRefused(noTargetReason(plan.Dropped))
+	}
+	return nil
+}
+
+// setGrantStarter requires vw approved for automation for every target of a
+// grant-authority plan and sets the grant starter: each target runs as a restricted grant
+// run bound to the grant. Owner authority (grant nil) is left unchanged.
+func (s *Server) setGrantStarter(ctx context.Context, plan *trigger.FirePlan, trig *trigger.Trigger, grant *AutomationGrant, vw *workflow.VersionedWorkflow) *trigger.FireRefusal {
+	if grant == nil {
+		return nil
+	}
+	if refusal := s.fireApprovedForAutomation(ctx, trig, vw, plan.Targets); refusal != nil {
+		return refusal
+	}
+	plan.Starter = &grantFireStarter{s: s, engine: s.workflowEngineOrNil(), grant: grant, trig: trig, version: vw, firedAt: time.Now()}
+	return nil
+}
+
+// workflowEngineOrNil is the workflow engine of the wired workflow handler, or nil.
+func (s *Server) workflowEngineOrNil() *workflow.Engine {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.workflowHandler == nil {
+		return nil
+	}
+	return s.workflowHandler.engine
+}
+
+// narrowToEventTenant narrows plan to the tenant trusted ingress mapped the event to. It
+// must be one of the resolved targets (in scope, available, and in the owner's or the
+// grant's reach); otherwise the fire is refused with event_tenant_outside_scope.
+func narrowToEventTenant(plan *trigger.FirePlan, eventTenant string) *trigger.FireRefusal {
+	for _, t := range plan.Targets {
+		if t == eventTenant {
+			plan.Targets, plan.Dropped = []string{eventTenant}, nil
+			return nil
+		}
+	}
+	plan.Targets, plan.Dropped = nil, nil
+	return fireRefused(trigger.FireReasonEventTenantOutsideScope)
+}
+
+// fireGrant reads the bound grant fresh from the grant store for a grant-authority
+// trigger (nil, nil for owner authority). No store or a read error refuses without a
+// stop; a revoked or expired grant stops the trigger; a missing grant record refuses
+// and stops only after it has been missing for missingStopAfter.
+func (s *Server) fireGrant(ctx context.Context, trig *trigger.Trigger) (*AutomationGrant, *trigger.FireRefusal) {
+	if trig.EffectiveAuthorityKind() != trigger.AuthorityGrant {
+		return nil, nil
+	}
+	store := s.grantStoreOrNil()
+	if store == nil || trig.Authority.GrantTenant == "" || trig.Authority.GrantID == "" {
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	grant, err := store.Get(ctx, trig.Authority.GrantTenant, trig.Authority.GrantID)
+	if refusal := grantStateRefusal(trig, grant, err); refusal != nil {
+		return nil, refusal
+	}
+	return grant, nil
+}
+
+// grantStateRefusal decides the grant read for trig: nil when it is the bound grant and
+// usable, else the refusal (a missing record stops only after missingStopAfter).
+func grantStateRefusal(trig *trigger.Trigger, grant *AutomationGrant, err error) *trigger.FireRefusal {
+	switch {
+	case errors.Is(err, ErrGrantNotFound):
+		return &trigger.FireRefusal{Reason: trigger.FireReasonGrantUnavailable,
+			Stop: missingLongEnough(trig.LastFire, trigger.FireReasonGrantUnavailable, time.Now())}
+	case err != nil || grant == nil:
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	case grant.ID != trig.Authority.GrantID || grant.TenantID != trig.Authority.GrantTenant:
+		// The record read is not the grant the trigger is bound to.
+		return fireRefused(trigger.FireReasonGrantUnavailable)
+	case grant.Revoked():
+		return &trigger.FireRefusal{Reason: trigger.FireReasonGrantRevoked, Stop: true}
+	case grant.ExpiredAt(time.Now()):
+		return &trigger.FireRefusal{Reason: trigger.FireReasonGrantExpired, Stop: true}
+	}
+	return nil
+}
+
+// fireApprovedForAutomation requires vw approved for automation now, as the grant
+// workflow route evaluates it, for each target run tenant with the trigger's tenant as
+// the owner of the version.
+func (s *Server) fireApprovedForAutomation(ctx context.Context, trig *trigger.Trigger, vw *workflow.VersionedWorkflow, targets []string) *trigger.FireRefusal {
+	env, err := s.automationWorkflowEnv()
+	if err != nil {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	for _, target := range targets {
+		d, err := env.evaluator.EvaluateWorkflow(ctx, target, vw, trig.TenantID)
+		if err != nil {
+			return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+		}
+		if d.State != ContentDecisionApproved {
+			return fireRefused(trigger.FireReasonVersionNotApproved)
+		}
+	}
+	return nil
 }
 
 // fireStateRefusal checks what the trigger itself records: active, owned, pinned. A
@@ -117,8 +237,8 @@ func fireStateRefusal(trig *trigger.Trigger) *trigger.FireRefusal {
 	case trig.WorkflowVersion == "" || trig.WorkflowHash == "":
 		// No pinned version, or one whose content was never pinned by a set-up check.
 		return fireRefused(trigger.FireReasonNoPinnedVersion)
-	case trig.EffectiveAuthorityKind() != trigger.AuthorityOwner:
-		// Set-up refuses a grant authority (supportedSetup); a stored one is not run.
+	case trig.EffectiveAuthorityKind() != trigger.AuthorityOwner && trig.EffectiveAuthorityKind() != trigger.AuthorityGrant:
+		// An authority kind this release does not know is not run.
 		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	return nil
@@ -144,7 +264,7 @@ func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account
 		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	if acct == nil {
-		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDeleted, Stop: ownerMissingLongEnough(trig.LastFire, time.Now())}
+		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDeleted, Stop: missingLongEnough(trig.LastFire, trigger.FireReasonOwnerDeleted, time.Now())}
 	}
 	if acct.Disabled {
 		return nil, &trigger.FireRefusal{Reason: trigger.FireReasonOwnerDisabled, Stop: true}
@@ -152,10 +272,10 @@ func (s *Server) fireOwner(ctx context.Context, trig *trigger.Trigger) (*account
 	return acct, nil
 }
 
-// ownerMissingLongEnough reports whether last records the owner missing since at least
-// ownerMissingStopAfter before now.
-func ownerMissingLongEnough(last *trigger.FireRecord, now time.Time) bool {
-	return last != nil && last.Outcome == trigger.FireOutcomeRefused && last.Reason == trigger.FireReasonOwnerDeleted &&
+// missingLongEnough reports whether last records a refusal with reason (an owner or a
+// grant record missing) whose since lies at least ownerMissingStopAfter before now.
+func missingLongEnough(last *trigger.FireRecord, reason string, now time.Time) bool {
+	return last != nil && last.Outcome == trigger.FireOutcomeRefused && last.Reason == reason &&
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
@@ -178,7 +298,7 @@ func noTargetReason(dropped []trigger.FireDroppedTenant) string {
 // stored scope mode, a scope beyond the own tenant for a root owner or a root-tenant
 // trigger, and a root tenant that cannot be resolved refuse the fire. The tenant set
 // never comes from the event payload, the trigger's variables or workflow inputs.
-func (s *Server) fireTargets(ctx context.Context, acct *account, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
+func (s *Server) fireTargets(ctx context.Context, acct *account, grant *AutomationGrant, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
 	unavailable := fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	if trig.EffectiveScopeMode() != trigger.ScopeModeOwn && !s.wideScopeAllowed(ctx, acct, trig) {
 		return nil, nil, unavailable
@@ -195,7 +315,7 @@ func (s *Server) fireTargets(ctx context.Context, acct *account, trig *trigger.T
 	}
 	var targets []string
 	for _, c := range candidates {
-		reason, err := s.fireTargetDecision(ctx, acct, trig.TenantID, c)
+		reason, err := s.fireTargetDecision(ctx, acct, grant, trig.TenantID, c)
 		if err != nil {
 			return nil, nil, unavailable
 		}
@@ -219,12 +339,15 @@ func (s *Server) wideScopeAllowed(ctx context.Context, acct *account, trig *trig
 
 // fireTargetDecision decides one candidate tenant: "" to run it, else the drop reason.
 // An error means the decision could not be made.
-func (s *Server) fireTargetDecision(ctx context.Context, acct *account, triggerTenant, id string) (string, error) {
+func (s *Server) fireTargetDecision(ctx context.Context, acct *account, grant *AutomationGrant, triggerTenant, id string) (string, error) {
 	if s.tenantManager == nil {
 		return "", errors.New("tenant manager is not wired")
 	}
 	if reason, err := s.fireTenantState(ctx, triggerTenant, id); err != nil || reason != "" {
 		return reason, err
+	}
+	if grant != nil {
+		return s.grantReachDecision(ctx, grant, id)
 	}
 	held, err := s.ownerMayRunIn(ctx, acct, id)
 	if err != nil {
@@ -232,6 +355,23 @@ func (s *Server) fireTargetDecision(ctx context.Context, acct *account, triggerT
 	}
 	if !held {
 		return trigger.FireReasonOwnerLostAccess, nil
+	}
+	return "", nil
+}
+
+// grantReachDecision decides a target under grant authority: the grant's reach (its
+// tenant's subtree) takes the place of the owner's workflow:execute. A target outside it
+// is dropped (outside_grant_reach); an ancestry read error is returned.
+func (s *Server) grantReachDecision(ctx context.Context, grant *AutomationGrant, id string) (string, error) {
+	if id == grant.TenantID {
+		return "", nil
+	}
+	inside, err := s.tenantManager.IsTenantAncestor(ctx, grant.TenantID, id)
+	if err != nil {
+		return "", err
+	}
+	if !inside {
+		return trigger.FireReasonOutsideGrantReach, nil
 	}
 	return "", nil
 }
@@ -290,6 +430,12 @@ var errUnknownScopeMode = errors.New("unknown trigger scope mode")
 // needs an active ADR-025 crossing exactly as a root-scope account does. Publish does not
 // apply this rule. A root tenant that cannot be resolved is errRootTenantUnresolved.
 func (s *Server) ownerMayRunIn(ctx context.Context, acct *account, tenantID string) (bool, error) {
+	return s.accountMayActIn(ctx, acct, triggerSetupPermission, tenantID)
+}
+
+// accountMayActIn is ownerMayRunIn for any permission: enabled, not a root agent, the
+// permission in tenantID, and the root-tenant rule.
+func (s *Server) accountMayActIn(ctx context.Context, acct *account, permission, tenantID string) (bool, error) {
 	if acct == nil || acct.Disabled || rootAgentSession(acct) {
 		return false, nil
 	}
@@ -303,7 +449,7 @@ func (s *Server) ownerMayRunIn(ctx context.Context, acct *account, tenantID stri
 			return false, nil
 		}
 	}
-	return s.accountHoldsPermissionIn(ctx, acct, triggerSetupPermission, tenantID), nil
+	return s.accountHoldsPermissionIn(ctx, acct, permission, tenantID), nil
 }
 
 // firePinnedVersion loads and verifies the pinned version from the trigger's tenant.
@@ -369,6 +515,9 @@ func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigg
 	if rec.FanoutID != "" {
 		d["fanout_id"] = logging.SanitizeLogValue(rec.FanoutID)
 	}
+	if trig.Authority != nil && trig.Authority.GrantID != "" {
+		d["grant_id"] = logging.SanitizeLogValue(trig.Authority.GrantID)
+	}
 	if run.ExecutionID != "" {
 		d["execution_id"] = logging.SanitizeLogValue(run.ExecutionID)
 	}
@@ -425,7 +574,11 @@ func (s *Server) auditDroppedTenants(ctx context.Context, trig *trigger.Trigger,
 // recordTriggerFireEvent writes one trigger.fire event under tenantID.
 func (s *Server) recordTriggerFireEvent(ctx context.Context, trig *trigger.Trigger, tenantID string, result business.AuditResult, severity business.AuditSeverity, details map[string]interface{}) error {
 	user, userType := "system", business.AuditUserTypeSystem
-	if trig.Owner != "" {
+	switch {
+	case trig.EffectiveAuthorityKind() == trigger.AuthorityGrant && trig.Authority.GrantID != "":
+		// A grant-authority fire acts as the grant.
+		user, userType = logging.SanitizeLogValue(trig.Authority.GrantID), business.AuditUserTypeAPI
+	case trig.Owner != "":
 		user, userType = logging.SanitizeLogValue(trig.Owner), business.AuditUserTypeAPI
 	}
 	b := audit.NewEventBuilder().

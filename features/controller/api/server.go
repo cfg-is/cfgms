@@ -3423,14 +3423,9 @@ func NewSecretStore(cfg *config.Config) (secretsif.SecretStore, error) {
 		return nil, fmt.Errorf("storage configuration is required for secret storage")
 	}
 
-	// Determine the explicit secret-data path. Production must never fall back
-	// to a shared temporary directory.
-	secretsPath := os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	if secretsPath == "" {
-		if strings.TrimSpace(cfg.DataDir) == "" {
-			return nil, fmt.Errorf("secret storage path is required: configure data_dir or CFGMS_SECRETS_REPO_PATH")
-		}
-		secretsPath = filepath.Join(cfg.DataDir, "secrets")
+	secretsPath, err := resolveSecretsPath(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	keyFile := strings.TrimSpace(os.Getenv("CFGMS_SECRETS_KEY_FILE"))
@@ -3512,9 +3507,23 @@ func NewSecretStore(cfg *config.Config) (secretsif.SecretStore, error) {
 	logger.Info("Secret store initialized",
 		"provider", "sops",
 		"backend", cfg.Storage.Provider,
-		"secrets_path", secretsPath,
+		"secrets_path", logging.SanitizeLogValue(secretsPath),
 		"encryption", "AES-256-GCM envelope")
 	return store, nil
+}
+
+// resolveSecretsPath determines the explicit secret-data path: CFGMS_SECRETS_REPO_PATH,
+// else data_dir/secrets. Production must never fall back to a shared temporary
+// directory, so neither being set is an error.
+func resolveSecretsPath(cfg *config.Config) (string, error) {
+	secretsPath := os.Getenv("CFGMS_SECRETS_REPO_PATH")
+	if secretsPath != "" {
+		return secretsPath, nil
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return "", fmt.Errorf("secret storage path is required: configure data_dir or CFGMS_SECRETS_REPO_PATH")
+	}
+	return filepath.Join(cfg.DataDir, "secrets"), nil
 }
 
 // M-AUTH-1: API keys are loaded into the memory cache lazily, on first use.

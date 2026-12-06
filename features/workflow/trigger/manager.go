@@ -428,8 +428,10 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.Stopped = nil
-	// The pinned content hash is set by the set-up authorizer, never by the body.
+	// The pinned content hash and the grant tenant are set by the set-up authorizer,
+	// never by the body.
 	trigger.WorkflowHash = ""
+	clearServerSetAuthority(trigger)
 	trigger.AuthorizedBy = principal
 	trigger.AuthorizedAt = trigger.UpdatedAt
 
@@ -1553,6 +1555,7 @@ func triggerFromRecord(record *business.TriggerRecord) (*Trigger, error) {
 // hash is cleared; only the authorizer sets it.
 func (tm *TriggerManagerImpl) setCreatedOwner(t *Trigger, principal string, now time.Time) {
 	t.Owner, t.AuthorizedBy, t.AuthorizedAt, t.WorkflowHash = "", "", time.Time{}, ""
+	clearServerSetAuthority(t)
 	if tm.setupAuthorizer != nil {
 		t.Owner, t.AuthorizedBy, t.AuthorizedAt = principal, principal, now
 	}
