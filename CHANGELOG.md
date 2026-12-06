@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   URL nor the hash; the workflow that names a channel holds the URL as written. A restricted
   run follows no redirect from a channel, and a failed notify delivery reports the scheme and
   host only (Issue #6490).
+- The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
+  navigation after Automation grants) to list, register and remove a tenant's notify channels. The
+  address is sent once and is not shown again (Issue #6490).
 
 ### Changed
 
