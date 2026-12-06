@@ -184,11 +184,19 @@ func validateTriggerIDStrict(id string) error {
 }
 
 // triggerOwnPath is the route of one trigger for claim, set and run, with the strict id rule.
-func triggerOwnPath(id, suffix string) (string, error) {
+func triggerOwnPath(cmd *cobra.Command, id, suffix string) (string, error) {
 	if err := validateTriggerIDStrict(id); err != nil {
 		return "", err
 	}
-	return workflowTriggerPath(id, suffix)
+	path, err := workflowTriggerPath(id, suffix)
+	if err != nil {
+		return "", err
+	}
+	tq, err := triggerTenantQuery(cmd)
+	if err != nil {
+		return "", err
+	}
+	return withTriggerQuery(path, tq), nil
 }
 
 // triggerRunsIn is the RUNS IN text of a scope.
@@ -351,6 +359,7 @@ func init() {
 		"Only triggers that need attention: owner_unknown, not_pinned, stopped or any")
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd, workflowTriggerRunCmd} {
 		addWorkflowTriggerConnectionFlags(c)
+		addWorkflowTriggerTenantFlag(c)
 		workflowTriggerCmd.AddCommand(c)
 	}
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd} {
@@ -413,7 +422,7 @@ type triggerClaimBody struct {
 
 func runWorkflowTriggerClaim(cmd *cobra.Command, args []string) error {
 	id := args[0]
-	path, err := triggerOwnPath(id, "/claim")
+	path, err := triggerOwnPath(cmd, id, "/claim")
 	if err != nil {
 		return err
 	}
@@ -529,7 +538,7 @@ func applyTriggerChanges(id string, fetched []byte, changes map[string]any) ([]b
 
 func runWorkflowTriggerSet(cmd *cobra.Command, args []string) error {
 	id := args[0]
-	path, err := triggerOwnPath(id, "")
+	path, err := triggerOwnPath(cmd, id, "")
 	if err != nil {
 		return err
 	}
@@ -554,7 +563,7 @@ func runWorkflowTriggerSet(cmd *cobra.Command, args []string) error {
 
 func runWorkflowTriggerRun(cmd *cobra.Command, args []string) error {
 	id := args[0]
-	path, err := triggerOwnPath(id, "/execute")
+	path, err := triggerOwnPath(cmd, id, "/execute")
 	if err != nil {
 		return err
 	}
@@ -568,21 +577,20 @@ func runWorkflowTriggerRun(cmd *cobra.Command, args []string) error {
 	if automationJSON() {
 		return printAutomationJSON(cmd, res.body)
 	}
+	// The controller answers with the trigger execution it recorded: its own id and the
+	// id of the workflow execution the fire started (the first one, when the trigger
+	// runs in several tenants; show lists every run of the last fire).
 	var out struct {
-		ExecutionID  string   `json:"execution_id"`
-		ExecutionIDs []string `json:"execution_ids"`
-		FanoutID     string   `json:"fanout_id"`
+		WorkflowExecutionID string `json:"workflow_execution_id"`
+		Status              string `json:"status"`
 	}
-	_ = json.Unmarshal(res.body, &out) // the run started; the ids are printed when the answer carries them
-	ids := append([]string{}, out.ExecutionIDs...)
-	if out.ExecutionID != "" {
-		ids = append(ids, out.ExecutionID)
+	_ = json.Unmarshal(res.body, &out) // the run started; the id is printed when the answer carries it
+	execution := "-"
+	if out.WorkflowExecutionID != "" {
+		execution = triggerText(out.WorkflowExecutionID)
 	}
-	if err := writeTriggerLine(cmd.OutOrStdout(), "Trigger %s fired (executions: %s) (runs on the trigger's authority)", triggerText(id), triggerAttentionText(ids)); err != nil {
+	if err := writeTriggerLine(cmd.OutOrStdout(), "Trigger %s fired (workflow execution: %s) (runs on the trigger's authority)", triggerText(id), execution); err != nil {
 		return err
 	}
-	if out.FanoutID != "" {
-		return writeTriggerLine(cmd.OutOrStdout(), "Follow the fan-out with: cfg workflow fanout-status %s", triggerText(out.FanoutID))
-	}
-	return nil
+	return writeTriggerLine(cmd.OutOrStdout(), "Every run of this fire: cfg workflow trigger show %s", triggerText(id))
 }
