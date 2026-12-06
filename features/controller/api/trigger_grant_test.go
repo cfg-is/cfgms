@@ -385,6 +385,9 @@ func TestTriggerGrantFire_AuditUserIsTheGrant(t *testing.T) {
 				assert.Equal(t, grantID, e.UserID, tenantID)
 				assert.Equal(t, business.AuditUserTypeAPI, e.UserType)
 				assert.Equal(t, grantID, e.Details["grant_id"], tenantID)
+				if tenantID == e.Details["trigger_tenant"] {
+					assert.Equal(t, "grant", e.Details["runs_as"], "the full event shows the fire ran under a grant")
+				}
 			}
 		}
 		assert.True(t, found, tenantID)
