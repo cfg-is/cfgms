@@ -15,6 +15,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2373,4 +2374,165 @@ func TestPostRunScript_RequiredAPIScopeOperatorRunStillPrepares(t *testing.T) {
 
 	prepared := deliverRunScript(t, queue, "steward-pin")
 	assert.Equal(t, "echo one\n", prepared.ScriptContent)
+}
+
+// damageStoredRunScript rewrites one stored library object through the real config
+// store behind the library so that it no longer reads back: replace is applied to
+// the stored bytes (a content edit that fails the integrity check, or a break that
+// fails the parse).
+func damageStoredRunScript(t *testing.T, store cfgconfig.ConfigStore, tenantID, id, version string, damage func([]byte) []byte) {
+	t.Helper()
+	key := &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "scripts", Name: id, Scope: version}
+	entry, err := store.GetConfig(context.Background(), key)
+	require.NoError(t, err)
+	entry.Data = damage(entry.Data)
+	require.NoError(t, store.StoreConfig(context.Background(), entry))
+}
+
+// TestPostRunScript_LibraryReadErrorIs500_MissingIs404: only a script or version
+// that does not exist is a 404; a library read that fails any other way is a 500
+// with a generic message that carries no stored content, tenant or error text; an
+// id or version that cannot name a stored object is a 404, never a server error.
+// Every refusal creates nothing.
+func TestPostRunScript_LibraryReadErrorIs500_MissingIs404(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	store := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	library, err := scriptmodule.NewTenantScriptRepository(store)
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+
+	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo ok\n")
+	storeRunScript(t, server, pinTenant, "parse-broken", "1.0.0", "echo SECRET-PARSE-BODY\n")
+	storeRunScript(t, server, pinTenant, "hash-broken", "1.0.0", "echo SECRET-HASH-BODY\n")
+	// The latest pointer and the version entry are separate stored objects.
+	for _, scope := range []string{"latest", "1.0.0"} {
+		damageStoredRunScript(t, store, pinTenant, "parse-broken", scope, func([]byte) []byte {
+			return []byte("DAMAGED-PARSE-MARKER: [unterminated\n  - {")
+		})
+		damageStoredRunScript(t, store, pinTenant, "hash-broken", scope, func(b []byte) []byte {
+			return bytes.Replace(b, []byte("SECRET-HASH-BODY"), []byte("DAMAGED-HASH-MARKER"), 1)
+		})
+	}
+
+	missing := map[string]map[string]interface{}{
+		"unknown script":  {"script_id": "nope"},
+		"unknown version": {"script_id": "deploy", "script_version": "9.9.9"},
+	}
+	unnameable := map[string]map[string]interface{}{
+		"id with slash":        {"script_id": "a/b"},
+		"id with backslash":    {"script_id": `a\b`},
+		"id dot dot":           {"script_id": ".."},
+		"id traversal":         {"script_id": "../deploy"},
+		"id leading dot":       {"script_id": ".hidden"},
+		"id trailing dot":      {"script_id": "deploy."},
+		"id padded":            {"script_id": " deploy"},
+		"id with NUL":          {"script_id": "de\x00ploy"},
+		"id absolute":          {"script_id": "/opt/scripts/check"},
+		"version with slash":   {"script_id": "deploy", "script_version": "1/0"},
+		"version dot dot":      {"script_id": "deploy", "script_version": ".."},
+		"version traversal":    {"script_id": "deploy", "script_version": "../1.0.0"},
+		"version with NUL":     {"script_id": "deploy", "script_version": "1.0\x00"},
+		"version trailing dot": {"script_id": "deploy", "script_version": "1.0."},
+	}
+	for name, body := range merged(missing, unnameable) {
+		t.Run("404 "+name, func(t *testing.T) {
+			body["target"] = "id:steward-pin"
+			rec := postRunScript(t, server, pinCaller(), body)
+			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
+			assertNoRunCreated(t, manager)
+			assertQueueEmpty(t, queue, "steward-pin")
+		})
+	}
+
+	for name, body := range map[string]map[string]interface{}{
+		"stored version does not parse":  {"script_id": "parse-broken"},
+		"stored version fails integrity": {"script_id": "hash-broken", "script_version": "1.0.0"},
+		"latest pointer fails integrity": {"script_id": "hash-broken"},
+		"named version does not parse":   {"script_id": "parse-broken", "script_version": "1.0.0"},
+	} {
+		t.Run("500 "+name, func(t *testing.T) {
+			body["target"] = "id:steward-pin"
+			rec := postRunScript(t, server, pinCaller(), body)
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, "INTERNAL_ERROR", codeOf(t, rec))
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, "Failed to read script", resp.Error.Message)
+			for _, leaked := range []string{"DAMAGED", "SECRET", pinTenant, "integrity", "hash", "parse", "yaml", "scripts/", "unterminated"} {
+				assert.NotContains(t, rec.Body.String(), leaked)
+			}
+			assertNoRunCreated(t, manager)
+			assertQueueEmpty(t, queue, "steward-pin")
+		})
+	}
+}
+
+// merged returns the union of the given case tables.
+func merged(tables ...map[string]map[string]interface{}) map[string]map[string]interface{} {
+	out := map[string]map[string]interface{}{}
+	for _, table := range tables {
+		for name, body := range table {
+			out[name] = body
+		}
+	}
+	return out
+}
+
+// TestScriptRefNamesStoredObject_LengthAndInteriorDots: the pre-check accepts valid
+// references (an interior "..", a 64 character id) and refuses what cannot fit one
+// file name.
+func TestScriptRefNamesStoredObject_LengthAndInteriorDots(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("a", n) }
+	for name, c := range map[string]struct {
+		id, version string
+		want        bool
+	}{
+		"interior dots":               {"a..b", "", true},
+		"64 char id":                  {long(64), "1.0.0", true},
+		"dot dash underscore upper":   {"My-Script_v1.2", "v1.2.3", true},
+		"prerelease and build":        {"deploy", "1.0.0-rc.1+build.5", true},
+		"v prefix":                    {"deploy", "v1.2.3", true},
+		"300 char id":                 {long(300), "", false},
+		"300 char version":            {"deploy", long(300), false},
+		"200 id and 60 version":       {long(200), long(60), false},
+		"fits one component exactly":  {long(200), long(49), true},
+		"one byte over the component": {long(200), long(50), false},
+		"drive letter":                {"c:evil", "", false},
+	} {
+		assert.Equal(t, c.want, scriptRefNamesStoredObject(c.id) && scriptRefNamesStoredObject(c.version) && scriptRefFitsFileName(c.id, c.version), name)
+	}
+}
+
+// TestPostRunScript_ValidReferencesFoundWhenStored: the pre-check does not hide a
+// script the store accepts, and an over-long reference is a 404, not a 500.
+func TestPostRunScript_ValidReferencesFoundWhenStored(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	ids := []string{"a..b", "My-Script_v1.2", "UPPER", strings.Repeat("a", 64)}
+	for _, id := range ids {
+		storeRunScript(t, server, pinTenant, id, "1.0.0", "echo "+id+"\n")
+		for _, version := range []string{"", "1.0.0"} {
+			body := map[string]interface{}{"target": "id:steward-pin", "script_id": id, "script_version": version}
+			rec := postRunScript(t, server, pinCaller(), body)
+			require.Equal(t, http.StatusOK, rec.Code, id+" "+version+" "+rec.Body.String())
+		}
+	}
+
+	for name, body := range map[string]map[string]interface{}{
+		"300 char id":       {"script_id": strings.Repeat("a", 300)},
+		"300 char version":  {"script_id": "UPPER", "script_version": strings.Repeat("1", 300)},
+		"200 id and 60 ver": {"script_id": strings.Repeat("a", 200), "script_version": strings.Repeat("1", 60)},
+	} {
+		body["target"] = "id:steward-pin"
+		before, err := manager.ListRuns(context.Background(), "", 100, 0)
+		require.NoError(t, err)
+		rec := postRunScript(t, server, pinCaller(), body)
+		assert.Equal(t, http.StatusNotFound, rec.Code, name+" "+rec.Body.String())
+		assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec), name)
+		after, err := manager.ListRuns(context.Background(), "", 100, 0)
+		require.NoError(t, err)
+		assert.Len(t, after, len(before), name)
+	}
+	_ = queue
 }

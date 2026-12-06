@@ -74,6 +74,14 @@ func (s *Server) selectAuthorizedTenant(w http.ResponseWriter, r *http.Request, 
 	if !s.authorizeSelectedTenant(w, r, tenantID) {
 		return "", false
 	}
+	return s.storedTenantID(w, r, tenantID)
+}
+
+// storedTenantID returns the stored ID of the tenant named tenantID without judging
+// the caller's access to it (the caller has already been): 503 when tenant
+// management is unavailable, 404 TENANT_NOT_FOUND for an unknown tenant. It writes
+// the response and returns false on refusal.
+func (s *Server) storedTenantID(w http.ResponseWriter, r *http.Request, tenantID string) (string, bool) {
 	if s.tenantManager == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Tenant management not available", "SERVICE_UNAVAILABLE")
 		return "", false

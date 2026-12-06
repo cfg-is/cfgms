@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/mux"
 
@@ -521,17 +522,62 @@ func (s *Server) decodeRunScriptRequest(w http.ResponseWriter, r *http.Request) 
 	return req, filter, ok
 }
 
+// resolveRunScriptTenant decides the tenant a library run acts in. A tenant-scoped
+// caller acts in its own tenant and never reads ?tenant=. A root-scoped caller that
+// names a tenant with ?tenant=<id> acts in it. The named tenant is judged for every
+// such caller, boundary-subject or not, by authorizeTenantAccess exactly once: the
+// root tenant itself and a tenant covered by an active crossing pass, a tenant below
+// the root without a crossing gets the crossing challenge, and any other outcome
+// (an unknown tenant, a caller the decision denies) is 404 TENANT_NOT_FOUND. The
+// tenant's stored ID is used from then on. A root-scoped caller that names none, and
+// a caller with no usable scope, keep callerTenant unchanged. It writes the response
+// and returns ok=false on refusal.
+func (s *Server) resolveRunScriptTenant(w http.ResponseWriter, r *http.Request, principal *Principal, callerTenant string) (string, bool) {
+	if callerTenant != "" { //architecture:allow-root-scope -- only a root-scoped caller (empty tenant filter) may name a tenant; the selection is decided by authorizeTenantAccess below
+		return callerTenant, true
+	}
+	named := strings.TrimSpace(r.URL.Query().Get("tenant"))
+	if named == "" {
+		return callerTenant, true
+	}
+	if s.tenantManager == nil {
+		return s.storedTenantID(w, r, named) // writes the 503
+	}
+	if principal == nil {
+		s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+		return "", false
+	}
+	switch s.authorizeTenantAccess(r.Context(), principal, named) {
+	case tenantAuthAllowed:
+	case tenantAuthNeedsCrossing:
+		s.writeTenantCrossingChallenge(w, named)
+		return "", false
+	default:
+		s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+		return "", false
+	}
+	return s.storedTenantID(w, r, named)
+}
+
 // authorizeRunScriptTargets applies the tenant scope check for explicit id: targets
 // (Issue #4335), mirroring handlePostRunCommand's enforceExecTenantScope gate: a
-// root-scoped caller (mTLS admin) is unrestricted; a tenant-scoped caller may only
-// target stewards within its own subtree. It then resolves the run's targets once
-// and authorizes them against ADR-025's tenant-crossing boundary; exactly this list
-// is dispatched (Issue #4554).
+// tenant-scoped caller may only target stewards within its own subtree, and a
+// root-scoped caller that named a tenant (tenantID != "") only within that tenant's
+// subtree. A root-scoped caller naming no tenant is unrestricted here. It then
+// resolves the run's targets once and authorizes them against ADR-025's
+// tenant-crossing boundary; exactly this list is dispatched (Issue #4554).
 func (s *Server) authorizeRunScriptTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if !scope.IsRoot() { //architecture:allow-root-scope -- a root caller's targets pass the crossing in resolveAuthorizedRunTargets below
+	switch {
+	case !scope.IsRoot(): //architecture:allow-root-scope -- a root caller's targets pass the crossing in resolveAuthorizedRunTargets below
 		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
 			return s.enforceExecTenantScopeForCallerScope(r.Context(), deviceID, scope)
+		}) {
+			return nil, false
+		}
+	case tenantID != "": //architecture:allow-root-scope -- a root caller that named a tenant is confined to that tenant's subtree; not a grant
+		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
+			return s.enforceExecTenantScope(r.Context(), deviceID, tenantID)
 		}) {
 			return nil, false
 		}
@@ -539,9 +585,83 @@ func (s *Server) authorizeRunScriptTargets(w http.ResponseWriter, r *http.Reques
 	return s.resolveAuthorizedRunTargets(w, r, principal, tenantID, filter)
 }
 
-// readRunScript reads the version the run delivers from the caller tenant's library
-// once. It writes the refusal and returns ok=false when the tenant is empty, the
-// library is unavailable or the script or version is not found.
+// scriptFileNameMax is the longest file name one path component can hold on the file
+// systems the flat-file config store runs on (255 bytes on ext4, NTFS, APFS).
+const scriptFileNameMax = 255
+
+// scriptFileNameSuffixMax is the longest suffix the flat-file store adds to a name:
+// "@" before the scope and ".yaml" or ".json" after it. The store keeps one object as
+// the single file <id>@<version or "latest"><ext> (pkg/storage/providers/flatfile
+// config_store.go, configFileName).
+const scriptFileNameSuffixMax = 1 + len(".yaml")
+
+// scriptRefFitsFileName reports whether the flat-file store's one file name for the
+// id and version (empty version reads "latest") fits scriptFileNameMax; a longer one
+// makes the file system fail with a name-too-long error rather than "not found".
+func scriptRefFitsFileName(id, version string) bool {
+	if version == "" {
+		version = "latest"
+	}
+	return len(id)+len(version)+scriptFileNameSuffixMax <= scriptFileNameMax
+}
+
+// scriptRefNamesStoredObject reports whether a script id or version can name a
+// stored library object at all: it mirrors the config store's key rule for one
+// segment, so a reference the store would refuse is a 404 instead of a library
+// failure, and one the store accepts (an interior "..", for instance) is never hidden.
+// The store refuses a NUL, leading or trailing whitespace, a leading or trailing dot,
+// a path separator, an absolute path (always led by a separator, so the separator
+// rule covers it) and a Windows drive-letter prefix. An empty version names the latest.
+//
+// This restates keysafe.ValidateLeafField (pkg/storage/providers/internal/keysafe/keysafe.go):
+// business code may not import a storage provider's internal package, and the handler
+// must tell "cannot exist" from "read failed" before the store is asked.
+func scriptRefNamesStoredObject(v string) bool {
+	switch {
+	case v == "":
+		return true
+	case strings.ContainsRune(v, 0), strings.ContainsAny(v, `/\`):
+		return false
+	case v != strings.TrimFunc(v, unicode.IsSpace):
+		return false
+	case strings.HasPrefix(v, ".") || strings.HasSuffix(v, "."):
+		return false
+	case len(v) >= 2 && v[1] == ':' && (v[0]|0x20) >= 'a' && (v[0]|0x20) <= 'z':
+		return false
+	}
+	return true
+}
+
+// scriptRefCanExist reports whether the id and version can name a stored library
+// object: each is a valid key segment and together they fit one file name.
+func scriptRefCanExist(id, version string) bool {
+	return scriptRefNamesStoredObject(id) && scriptRefNamesStoredObject(version) && scriptRefFitsFileName(id, version)
+}
+
+// writeRunScriptNotFound answers a script or version that does not exist (or cannot
+// name a stored object) with the 404 and logs why.
+func (s *Server) writeRunScriptNotFound(w http.ResponseWriter, req *postRunScriptRequest, reason string) {
+	s.logger.Warn("Run script refused: the script was not found in the library",
+		"script_id", logging.SanitizeLogValue(req.ScriptID),
+		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
+		"reason", reason)
+	s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "SCRIPT_NOT_FOUND")
+}
+
+// writeRunScriptReadFailed answers a library read that failed for a reason other
+// than the script not existing. The response is generic; the cause is logged once.
+func (s *Server) writeRunScriptReadFailed(w http.ResponseWriter, req *postRunScriptRequest, cause string) {
+	s.logger.Error("Run script refused: the script library could not be read",
+		"script_id", logging.SanitizeLogValue(req.ScriptID),
+		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
+		"error", logging.SanitizeLogValue(cause))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read script", "INTERNAL_ERROR")
+}
+
+// readRunScript reads the version the run delivers from the tenant's library once.
+// It writes the refusal and returns ok=false when the tenant is empty, the library
+// is unavailable, the script or version does not exist (404) or the library could
+// not be read (500, a generic message).
 func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
 	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
 		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
@@ -552,15 +672,20 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
-	vs, err := resolver.GetForTenant(tenantID, req.ScriptID, req.ScriptVersion)
-	if err != nil {
-		s.logger.Warn("Run script refused: the script could not be read from the library",
-			"script_id", logging.SanitizeLogValue(req.ScriptID),
-			"script_version", logging.SanitizeLogValue(req.ScriptVersion),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if !scriptRefCanExist(req.ScriptID, req.ScriptVersion) {
+		s.writeRunScriptNotFound(w, req, "the id or version cannot name a stored object")
+		return nil, false
 	}
-	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
-		s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "SCRIPT_NOT_FOUND")
+	vs, err := resolver.GetForTenant(tenantID, req.ScriptID, req.ScriptVersion)
+	switch {
+	case errors.Is(err, cfgconfig.ErrConfigNotFound):
+		s.writeRunScriptNotFound(w, req, "no such script or version")
+		return nil, false
+	case err != nil:
+		s.writeRunScriptReadFailed(w, req, err.Error())
+		return nil, false
+	case vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil:
+		s.writeRunScriptReadFailed(w, req, "the library returned an incomplete script")
 		return nil, false
 	}
 	return vs, true
@@ -581,6 +706,11 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req, filter, ok := s.decodeRunScriptRequest(w, r)
+	if !ok {
+		return
+	}
+
+	tenantID, ok = s.resolveRunScriptTenant(w, r, principal, tenantID)
 	if !ok {
 		return
 	}
