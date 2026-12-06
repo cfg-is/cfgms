@@ -550,6 +550,50 @@ type CreateWorkflowRequest struct {
 	// from the definition that was submitted.
 	OnFailure      workflow.FailureAction         `json:"on_failure,omitempty"`
 	ErrorWorkflows []workflow.ErrorWorkflowConfig `json:"error_workflows,omitempty"`
+	// PreapprovedForAutomation is the request for unattended, grant-run use of the
+	// saved version. It only asks: a verified Publication or the library mode still
+	// decides approval. It is part of the version's canonical form.
+	PreapprovedForAutomation bool `json:"preapproved_for_automation,omitempty"`
+}
+
+// versionedWorkflowFromRequest builds the version a create or update request describes,
+// under name, or answers 400 and returns ok=false when the version, the input
+// declarations or the definition are refused. Create and update share it so a field
+// the request carries (the automation opt-in included) reaches the stored version on
+// both routes.
+func (h *WorkflowHandler) versionedWorkflowFromRequest(w http.ResponseWriter, name string, req *CreateWorkflowRequest) (*workflow.VersionedWorkflow, bool) {
+	version := req.Version
+	if version == "" {
+		version = "1.0.0"
+	}
+	semver, err := workflow.ParseSemanticVersion(version)
+	if err != nil {
+		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid version format: %s", err))
+		return nil, false
+	}
+	if err := workflow.ValidateInputSpecs(req.Inputs); err != nil {
+		h.sendError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	vw := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{
+			Name:           name,
+			Description:    req.Description,
+			Version:        version,
+			Steps:          req.Steps,
+			Variables:      req.Variables,
+			Inputs:         req.Inputs,
+			Timeout:        req.Timeout,
+			OnFailure:      req.OnFailure,
+			ErrorWorkflows: req.ErrorWorkflows,
+		},
+		SemanticVersion:          *semver,
+		PreapprovedForAutomation: req.PreapprovedForAutomation,
+	}
+	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
+		return nil, false
+	}
+	return vw, true
 }
 
 // handleCreateWorkflow handles POST /api/v1/workflows
@@ -574,36 +618,8 @@ func (h *WorkflowHandler) handleCreateWorkflow(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	version := req.Version
-	if version == "" {
-		version = "1.0.0"
-	}
-	semver, err := workflow.ParseSemanticVersion(version)
-	if err != nil {
-		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid version format: %s", err))
-		return
-	}
-
-	if err := workflow.ValidateInputSpecs(req.Inputs); err != nil {
-		h.sendError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	vw := &workflow.VersionedWorkflow{
-		Workflow: workflow.Workflow{
-			Name:           req.Name,
-			Description:    req.Description,
-			Version:        version,
-			Steps:          req.Steps,
-			Variables:      req.Variables,
-			Inputs:         req.Inputs,
-			Timeout:        req.Timeout,
-			OnFailure:      req.OnFailure,
-			ErrorWorkflows: req.ErrorWorkflows,
-		},
-		SemanticVersion: *semver,
-	}
-	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
+	vw, ok := h.versionedWorkflowFromRequest(w, req.Name, &req)
+	if !ok {
 		return
 	}
 
@@ -664,6 +680,8 @@ type ParseYAMLResponse struct {
 	Workflow workflow.Workflow          `json:"workflow"`
 	Valid    bool                       `json:"valid"`
 	Issues   []workflow.ValidationIssue `json:"issues"`
+	// PreapprovedForAutomation is the document's automation opt-in request.
+	PreapprovedForAutomation bool `json:"preapproved_for_automation,omitempty"`
 }
 
 // readBoundedBody reads the request body up to maxStructuredRequestBodyBytes and
@@ -690,7 +708,7 @@ func (h *WorkflowHandler) handleParseWorkflowYAML(w http.ResponseWriter, r *http
 		return
 	}
 	parser := workflow.NewParser()
-	wf, err := parser.ParseYAMLUnvalidated(body)
+	wf, optIn, err := parser.ParseYAMLUnvalidatedWithOptIn(body)
 	if err != nil {
 		// The error text can quote document content, so it is neither returned nor logged.
 		h.logger.Debug("workflow YAML rejected")
@@ -702,7 +720,7 @@ func (h *WorkflowHandler) handleParseWorkflowYAML(w http.ResponseWriter, r *http
 	if issues == nil {
 		issues = []workflow.ValidationIssue{}
 	}
-	h.sendJSON(w, http.StatusOK, ParseYAMLResponse{Workflow: wf, Valid: len(issues) == 0, Issues: issues})
+	h.sendJSON(w, http.StatusOK, ParseYAMLResponse{Workflow: wf, Valid: len(issues) == 0, Issues: issues, PreapprovedForAutomation: optIn})
 }
 
 // handleRenderWorkflowYAML handles POST /api/v1/workflows/render-yaml. The body
@@ -718,7 +736,7 @@ func (h *WorkflowHandler) handleRenderWorkflowYAML(w http.ResponseWriter, r *htt
 		return
 	}
 
-	out, err := workflow.NewParser().RenderYAML(workflow.Workflow{
+	out, err := workflow.NewParser().RenderYAMLWithOptIn(workflow.Workflow{
 		Name:           req.Name,
 		Description:    req.Description,
 		Version:        req.Version,
@@ -728,7 +746,7 @@ func (h *WorkflowHandler) handleRenderWorkflowYAML(w http.ResponseWriter, r *htt
 		Timeout:        req.Timeout,
 		OnFailure:      req.OnFailure,
 		ErrorWorkflows: req.ErrorWorkflows,
-	})
+	}, req.PreapprovedForAutomation)
 	if err != nil {
 		h.logger.Debug("workflow YAML render rejected")
 		h.sendError(w, http.StatusBadRequest, "workflow cannot be rendered as YAML")
@@ -792,36 +810,8 @@ func (h *WorkflowHandler) handleUpdateWorkflow(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	version := req.Version
-	if version == "" {
-		version = "1.0.0"
-	}
-	semver, err := workflow.ParseSemanticVersion(version)
-	if err != nil {
-		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid version format: %s", err))
-		return
-	}
-
-	if err := workflow.ValidateInputSpecs(req.Inputs); err != nil {
-		h.sendError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	vw := &workflow.VersionedWorkflow{
-		Workflow: workflow.Workflow{
-			Name:           name,
-			Description:    req.Description,
-			Version:        version,
-			Steps:          req.Steps,
-			Variables:      req.Variables,
-			Inputs:         req.Inputs,
-			Timeout:        req.Timeout,
-			OnFailure:      req.OnFailure,
-			ErrorWorkflows: req.ErrorWorkflows,
-		},
-		SemanticVersion: *semver,
-	}
-	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
+	vw, ok := h.versionedWorkflowFromRequest(w, name, &req)
+	if !ok {
 		return
 	}
 

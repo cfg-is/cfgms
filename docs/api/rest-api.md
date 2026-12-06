@@ -2873,9 +2873,12 @@ with `permission="workflow:write"` in the challenge.
   "steps": [
     { "name": "run-patch", "type": "task", "module": "patch" }
   ],
-  "variables": { "target_group": "linux-servers" }
+  "variables": { "target_group": "linux-servers" },
+  "preapproved_for_automation": false
 }
 ```
+
+`preapproved_for_automation` (boolean, optional, default `false`) is the request for [automation grants](../security/automation-grants.md) to run this version. It only asks: whether a grant may run the version is still decided by a verified publication or the owner tenant's library mode. The field is part of the version's content, so changing it changes the content hash and an existing publication or approval of the version no longer applies.
 
 **Response:** `201 Created` — returns the created `VersionedWorkflow` object (same shape as the list entry above).
 
@@ -2924,7 +2927,7 @@ with `permission="workflow:write"` in the challenge.
 
 - `id` (path): Workflow name
 
-**Request Body:** Same shape as `POST /api/v1/workflows`.
+**Request Body:** Same shape as `POST /api/v1/workflows`. The body replaces the whole definition, so a body that omits `preapproved_for_automation` clears it.
 
 **Response:** `200 OK` — returns the updated `VersionedWorkflow` object.
 
@@ -3141,7 +3144,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/parse-yaml
 
-The body is a YAML workflow document (`Content-Type: application/yaml` or `text/plain`). The response carries the parsed workflow as JSON plus every validation issue, in the same shape as the validate endpoint.
+The body is a YAML workflow document (`Content-Type: application/yaml` or `text/plain`). The response carries the parsed workflow as JSON plus every validation issue, in the same shape as the validate endpoint. A document with `preapproved_for_automation: true` returns it as a top-level `preapproved_for_automation` field beside `workflow`.
 
 **Response:** `200 OK`
 
@@ -3152,7 +3155,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/render-yaml
 
-The body is workflow JSON (same shape as workflow create). The response is the canonical YAML text (`Content-Type: application/yaml`), which parse-yaml reads back to an equal workflow. A body that is not valid JSON, or a workflow that uses fields the YAML format cannot express, returns `400 Bad Request`.
+The body is workflow JSON (same shape as workflow create). The response is the canonical YAML text (`Content-Type: application/yaml`), which parse-yaml reads back to an equal workflow. `preapproved_for_automation` in the body is written to the YAML document. A body that is not valid JSON, or a workflow that uses fields the YAML format cannot express, returns `400 Bad Request`.
 
 ### Workflow Approvals
 
@@ -3685,7 +3688,7 @@ Starts one pinned workflow version as a restricted execution under the run tenan
 | 400 | `INPUT_REFUSED`, `INVALID_INPUTS` | An input is undeclared, too large, too many, or fails the declared type, options or required rule (the message names the field, never the value) |
 | 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version (publication does not verify, or the library mode refuses it) |
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
-| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` |
+| 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
 | 422 | `WORKFLOW_NOT_RESTRICTED_SAFE` | A step type is not allowed in restricted automation; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The workflow engine is not wired or authorization data is unavailable |
 

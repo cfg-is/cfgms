@@ -582,6 +582,20 @@ describe('WorkflowDrawer — Steps tab save preserves unmodeled workflow content
     expect(onlyPut().timeout).toBe(900000000000)
   })
 
+  it('sends the automation opt-in back so a steps save does not clear it', async () => {
+    openStepsTab(workflowFromApi({ preapproved_for_automation: true }))
+    fireEvent.click(screen.getByTestId('steps-save-btn'))
+    await screen.findByTestId('steps-save-success')
+    expect(onlyPut().preapproved_for_automation).toBe(true)
+  })
+
+  it('omits the automation opt-in for a workflow that does not have it', async () => {
+    openStepsTab(workflowFromApi())
+    fireEvent.click(screen.getByTestId('steps-save-btn'))
+    await screen.findByTestId('steps-save-success')
+    expect(Object.keys(onlyPut())).not.toContain('preapproved_for_automation')
+  })
+
   it('omits timeout entirely for a workflow that never had one', async () => {
     openStepsTab(workflowFromApi())
     fireEvent.click(screen.getByTestId('steps-save-btn'))

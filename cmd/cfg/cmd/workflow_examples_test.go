@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -151,4 +152,43 @@ steps:
 
 	_, err = parseWorkflowFile([]byte("name: typo\nsteps:\n  - name: s\n    type: task\n    modul: file\n"))
 	require.Error(t, err, "an unknown field must be refused, not dropped")
+}
+
+// TestWorkflowFile_AutomationOptInReachesTheController guards the automation opt-in:
+// preapproved_for_automation in a workflow file, flat or nested, is kept by the CLI,
+// sent to the controller and stored on the saved version. A file without it opts out.
+func TestWorkflowFile_AutomationOptInReachesTheController(t *testing.T) {
+	srv := newWorkflowAPIServer(t)
+	flat := "name: %s\nversion: \"1.0.0\"\n%ssteps:\n  - name: pause\n    type: delay\n    delay:\n      duration: 2s\n"
+	nested := "workflow:\n  name: %s\n  version: \"1.0.0\"\n%s  steps:\n    - name: pause\n      type: delay\n      delay:\n        duration: 2s\n"
+
+	cases := []struct {
+		name, tmpl, flag string
+		want             bool
+	}{
+		{"opt-in-flat", flat, "preapproved_for_automation: true\n", true},
+		{"opt-in-nested", nested, "  preapproved_for_automation: true\n", true},
+		{"no-opt-in", flat, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			def, err := parseWorkflowFile([]byte(fmt.Sprintf(c.tmpl, c.name, c.flag)))
+			require.NoError(t, err)
+			assert.Equal(t, c.want, def.PreapprovedForAutomation)
+
+			body, err := json.Marshal(def) // what submitWorkflow sends
+			require.NoError(t, err)
+			resp, err := http.Post(srv.URL+"/api/v1/workflows", "application/json", bytes.NewReader(body))
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			require.Equal(t, http.StatusCreated, resp.StatusCode)
+
+			got, err := http.Get(srv.URL + "/api/v1/workflows/" + c.name)
+			require.NoError(t, err)
+			defer func() { _ = got.Body.Close() }()
+			var stored wfpkg.VersionedWorkflow
+			require.NoError(t, json.NewDecoder(got.Body).Decode(&stored))
+			assert.Equal(t, c.want, stored.PreapprovedForAutomation)
+		})
+	}
 }

@@ -57,31 +57,46 @@ func (p *Parser) ParseYAML(data []byte) (Workflow, error) {
 // Syntax and duration errors still fail; semantic defects are left for
 // ValidateWorkflowDetailed so a caller can report every one of them.
 func (p *Parser) ParseYAMLUnvalidated(data []byte) (Workflow, error) {
+	wf, _, err := p.ParseYAMLUnvalidatedWithOptIn(data)
+	return wf, err
+}
+
+// ParseYAMLUnvalidatedWithOptIn is ParseYAMLUnvalidated that also returns the
+// document's preapproved_for_automation request. That flag belongs to the
+// versioned workflow, not to Workflow, so it travels beside the definition.
+func (p *Parser) ParseYAMLUnvalidatedWithOptIn(data []byte) (Workflow, bool, error) {
 	var workflowDef workflowDefinition
 	if err := yaml.Unmarshal(data, &workflowDef); err != nil {
-		return Workflow{}, fmt.Errorf("failed to parse YAML: %w", err)
+		return Workflow{}, false, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
 	workflow, err := p.convertDefinition(workflowDef)
 	if err != nil {
-		return Workflow{}, fmt.Errorf("failed to convert workflow definition: %w", err)
+		return Workflow{}, false, fmt.Errorf("failed to convert workflow definition: %w", err)
 	}
-	return workflow, nil
+	return workflow, workflowDef.Workflow.PreapprovedForAutomation, nil
 }
 
 // RenderYAML renders a workflow as canonical YAML in the shape ParseYAML reads.
 // It fails when the workflow uses a field the YAML definition cannot express,
 // rather than silently dropping it.
 func (p *Parser) RenderYAML(workflow Workflow) ([]byte, error) {
+	return p.RenderYAMLWithOptIn(workflow, false)
+}
+
+// RenderYAMLWithOptIn is RenderYAML that also writes the versioned workflow's
+// preapproved_for_automation request, so parse and render keep it.
+func (p *Parser) RenderYAMLWithOptIn(workflow Workflow, preapprovedForAutomation bool) ([]byte, error) {
 	def := workflowDefinition{Workflow: workflowMeta{
-		Name:        workflow.Name,
-		Description: workflow.Description,
-		Version:     workflow.Version,
-		Variables:   workflow.Variables,
-		Inputs:      workflow.Inputs,
-		Steps:       renderSteps(workflow.Steps),
-		Timeout:     renderDuration(workflow.Timeout),
-		OnFailure:   string(workflow.OnFailure),
+		Name:                     workflow.Name,
+		Description:              workflow.Description,
+		Version:                  workflow.Version,
+		Variables:                workflow.Variables,
+		Inputs:                   workflow.Inputs,
+		Steps:                    renderSteps(workflow.Steps),
+		Timeout:                  renderDuration(workflow.Timeout),
+		OnFailure:                string(workflow.OnFailure),
+		PreapprovedForAutomation: preapprovedForAutomation,
 	}}
 
 	back, err := p.convertDefinition(def)
@@ -184,6 +199,9 @@ type workflowMeta struct {
 	Steps       []stepDefinition       `yaml:"steps"`
 	Timeout     string                 `yaml:"timeout,omitempty"`
 	OnFailure   string                 `yaml:"on_failure,omitempty"`
+	// PreapprovedForAutomation is the VersionedWorkflow opt-in; see
+	// VersionedWorkflow.PreapprovedForAutomation.
+	PreapprovedForAutomation bool `yaml:"preapproved_for_automation,omitempty"`
 }
 
 type stepDefinition struct {

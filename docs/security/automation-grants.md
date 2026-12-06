@@ -18,6 +18,18 @@ Every script runs as SYSTEM on the endpoint. The question this design answers is
 | Content | Only content that passes the evaluator for the exact version: the header declaration or `preapproved_for_automation` must be present in every mode, and the owner tenant's library mode decides the rest. Scripts that require API scopes are never run by a grant. |
 | Endpoint | The steward verifies the library script signature against its own trusted keys. |
 
+## How a workflow opts in
+
+A workflow version opts in to grant-run use with `preapproved_for_automation: true` on the saved definition. The flag is only the request: a verified publication or the owner tenant's library mode still decides approval, and a version without the flag is refused with `APPROVAL_PENDING` in every mode, a published one included. Set it in one of these ways:
+
+- The `preapproved_for_automation` field of the `POST /api/v1/workflows` or `PUT /api/v1/workflows/{id}` body. A `PUT` replaces the definition, so a body without the field clears it.
+- `preapproved_for_automation: true` in the YAML file given to `cfg workflow run` (flat, or under the top-level `workflow:` key).
+- The "Request automation use" checkbox under "Schedule & inputs" in the web workflow builder. A builder save sends the stored value back, so an unrelated edit does not clear it.
+
+The field can be set by anyone who can save the workflow, which includes a scoped API key holding `workflow:write`, with no passkey tap. It is only the request. In a tenant whose workflow library is in `comment` mode the request alone makes the version runnable by a grant, so `comment` mode means that whoever can save a workflow can make it automation-runnable. `approve` and `signed` modes, and a verified publication, still decide approval.
+
+The flag is part of the version's canonical content. Changing it changes the content hash, so an existing publication or approval of that version stops applying and the version must be published or approved again.
+
 ## Notify steps in restricted runs
 
 A notify step of a grant-started workflow can reach only a channel the run tenant registered. The checks are:
@@ -36,7 +48,7 @@ A registered channel receives the step's title, message, severity, the workflow 
 
 ## Script steps outside a grant
 
-A human takes a passkey tap to save a workflow and a tap to start one; the steps of a running workflow take no per-step tap. A script step runs outside a grant only from a workflow version published with a tap. The publication, not the script evaluator, covers such a step: it runs the library script pinned by `script_id` and `script_version` in the run's own tenant, and the queue refuses it at dispatch if the content changed after the step queued. The publication is verified at each start, so a scheduled, webhook or API-key run of a published version needs no tap, and risk (d) applies to it. Script steps of nested workflows and of a resumed approval tail are refused outside a grant in v1. The steward's signature check applies to these steps as to every library run.
+A human session takes a passkey tap to save a workflow and a tap to start one (a scoped API key holding `workflow:write` or `workflow:execute` needs no tap); the steps of a running workflow take no per-step tap. A script step runs outside a grant only from a workflow version published with a tap. The publication, not the script evaluator, covers such a step: it runs the library script pinned by `script_id` and `script_version` in the run's own tenant, and the queue refuses it at dispatch if the content changed after the step queued. The publication is verified at each start, so a scheduled, webhook or API-key run of a published version needs no tap, and risk (d) applies to it. Script steps of nested workflows and of a resumed approval tail are refused outside a grant in v1. The steward's signature check applies to these steps as to every library run.
 
 ## Triggers
 

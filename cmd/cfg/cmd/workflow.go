@@ -185,7 +185,14 @@ func init() {
 // durations become time.Duration — and its JSON encoding is exactly what POST
 // /api/v1/workflows decodes, durations included. A CLI-local shape forwarded
 // YAML values unchanged, so the controller rejected human-readable durations.
-type workflowDefinition = wfpkg.Workflow
+//
+// The automation opt-in is a property of the saved version, not of the engine's
+// Workflow, so the file shape adds it beside the definition: its JSON encoding is the
+// CreateWorkflowRequest the controller decodes, preapproved_for_automation included.
+type workflowDefinition struct {
+	wfpkg.Workflow           `yaml:",inline"`
+	PreapprovedForAutomation bool `yaml:"preapproved_for_automation,omitempty" json:"preapproved_for_automation,omitempty"`
+}
 
 // parseWorkflowFile decodes a workflow definition in either form the repo uses:
 // flat (name, steps, ... at the top level — what the engine loads) or nested

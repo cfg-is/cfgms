@@ -116,6 +116,11 @@ export interface VersionedWorkflow {
   version_tags?: string[]
   deprecated?: boolean
   deprecation_note?: string
+  /*
+   * The request for automation grants to run this version. It is part of the
+   * version's content, so every save that rebuilds the workflow must send it back.
+   */
+  preapproved_for_automation?: boolean
   /* List summary fields (Issue #4614); zero/null when the server omits them. */
   trigger_count: number
   enabled_trigger_count: number
@@ -284,6 +289,8 @@ export function parseVersionedWorkflow(value: unknown): VersionedWorkflow | null
     deprecated: r.deprecated !== undefined ? bool(r.deprecated) : undefined,
     deprecation_note:
       r.deprecation_note !== undefined ? str(r.deprecation_note) : undefined,
+    preapproved_for_automation:
+      r.preapproved_for_automation !== undefined ? bool(r.preapproved_for_automation) : undefined,
     trigger_count: num(r.trigger_count),
     enabled_trigger_count: num(r.enabled_trigger_count),
     last_execution: parseLastExecution(r.last_execution),

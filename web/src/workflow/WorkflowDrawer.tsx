@@ -428,6 +428,8 @@ function StepsPane({ workflow }: { workflow: VersionedWorkflow }) {
       // body — omitting it here would turn a bounded workflow into an
       // unbounded one.
       if (typeof workflow.timeout === 'number') body.timeout = workflow.timeout
+      // The automation opt-in is part of the saved version; this save replaces it.
+      if (workflow.preapproved_for_automation === true) body.preapproved_for_automation = true
 
       const response = await apiFetch(
         `/api/v1/workflows/${encodeURIComponent(workflow.name)}`,

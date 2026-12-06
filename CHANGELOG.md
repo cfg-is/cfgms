@@ -75,6 +75,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CFGMS_EXECUTION_ID`, `CFGMS_DEVICE_ID`, `CFGMS_TENANT_ID` or `CFGMS_CONTROLLER_URL`
   (Issue #6621).
 
+### Fixed
+
+- `POST /api/v1/workflows` and `PUT /api/v1/workflows/{id}` now accept and store
+  `preapproved_for_automation`. It was dropped on save, so no workflow could opt in to automation
+  grants and every grant start answered `409 APPROVAL_PENDING`. `cfg workflow run` sends the flag from
+  a workflow file, the YAML parse and render routes keep it, and the workflow builder has a "Request
+  automation use" checkbox and sends the stored value back on save. A save that changes the flag
+  changes the version's content hash, so an existing publication or approval no longer applies
+  (Issue #6490).
+- Execution reads no longer return Go stack traces. A running or just-finished execution served by
+  `GET /api/v1/workflows/{id}/executions`, `.../executions/{exec_id}` and the automation-run
+  execution reads carried `error_details.stack_trace` (function names and source paths of the build
+  host) and `variable_state`; only stored records were scrubbed. A live read now returns errors
+  without stack frames or variable snapshots, including errors anywhere in the returned
+  `variables` (fan-out `<step>_errors`, an error workflow's `error_details`, composite component
+  results and values copied through output and data-flow mappings), and the engine log keeps the full error. A
+  live read still returns the run's `variables`; a stored read returns none (Issue #6490).
+
 ## [0.10.5] - 2026-10-07
 
 Stable snapshot promoted to `main`, covering the v0.10.0–v0.10.5 roadmap milestones. Bundles the

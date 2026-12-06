@@ -84,6 +84,7 @@ func scrubStepResult(r StepResult) StepResult {
 		attempts := make([]RetryAttempt, len(r.RetryAttempts))
 		for i, a := range r.RetryAttempts {
 			a.Error = scrubErrorDetails(a.Error)
+			a.Variables = nil
 			attempts[i] = a
 		}
 		r.RetryAttempts = attempts
@@ -91,16 +92,30 @@ func scrubStepResult(r StepResult) StepResult {
 	return r
 }
 
-// buildExecutionRecord snapshots execution through its thread-safe getters.
-func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
-	results := execution.GetStepResults()
-	for k, r := range results {
-		results[k] = scrubStepResult(r)
+// scrubStepResults returns a copy of results with every error scrubbed.
+func scrubStepResults(results map[string]StepResult) map[string]StepResult {
+	if results == nil {
+		return nil
 	}
-	trace := execution.GetExecutionTrace()
+	out := make(map[string]StepResult, len(results))
+	for k, r := range results {
+		out[k] = scrubStepResult(r)
+	}
+	return out
+}
+
+// scrubTrace clears the variable snapshots of a trace the caller owns.
+func scrubTrace(trace []ExecutionStep) []ExecutionStep {
 	for i := range trace {
 		trace[i].Variables = nil
 	}
+	return trace
+}
+
+// buildExecutionRecord snapshots execution through its thread-safe getters.
+func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
+	results := scrubStepResults(execution.GetStepResults())
+	trace := scrubTrace(execution.GetExecutionTrace())
 	payload, err := json.Marshal(executionPayload{
 		CurrentStep:    execution.GetCurrentStep(),
 		StepResults:    results,
@@ -136,17 +151,19 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		}
 	}
 	ex := &WorkflowExecution{
-		ID:             rec.ExecutionID,
-		WorkflowName:   rec.WorkflowName,
-		TenantID:       rec.TenantID,
-		Status:         ExecutionStatus(rec.Status),
-		StartTime:      rec.StartTime,
-		CurrentStep:    p.CurrentStep,
-		StepResults:    p.StepResults,
+		ID:           rec.ExecutionID,
+		WorkflowName: rec.WorkflowName,
+		TenantID:     rec.TenantID,
+		Status:       ExecutionStatus(rec.Status),
+		StartTime:    rec.StartTime,
+		CurrentStep:  p.CurrentStep,
+		// A stored record is scrubbed on write; scrubbing again keeps a read of an
+		// older or hand-written record to the same shape as a live read.
+		StepResults:    scrubStepResults(p.StepResults),
 		Variables:      make(map[string]interface{}),
-		ExecutionTrace: p.ExecutionTrace,
+		ExecutionTrace: scrubTrace(p.ExecutionTrace),
 		Error:          p.Error,
-		ErrorDetails:   p.ErrorDetails,
+		ErrorDetails:   scrubErrorDetails(p.ErrorDetails),
 		Record:         p.RunRecord,
 	}
 	if ex.StepResults == nil {
@@ -308,6 +325,11 @@ func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*Workfl
 
 // copyExecution returns a copy of execution built from its thread-safe getters; status, end time
 // and error fields come from one locked snapshot so a copy is never torn.
+//
+// The copy is what leaves the engine for readers (the REST handlers), so its errors and
+// trace carry the same shape the durable store holds: no Go stack frames (function names and
+// build-host source paths) and no variable snapshots. The engine's own execution keeps
+// both, and its logging still reads them (WorkflowError.FullError).
 func copyExecution(execution *WorkflowExecution) *WorkflowExecution {
 	terminal := execution.snapshotTerminal()
 	c := &WorkflowExecution{
@@ -318,11 +340,11 @@ func copyExecution(execution *WorkflowExecution) *WorkflowExecution {
 		StartTime:      execution.StartTime,
 		EndTime:        terminal.EndTime,
 		CurrentStep:    execution.GetCurrentStep(),
-		StepResults:    execution.GetStepResults(),
-		Variables:      execution.GetVariables(),
-		ExecutionTrace: execution.GetExecutionTrace(),
+		StepResults:    scrubStepResults(execution.GetStepResults()),
+		Variables:      scrubVariables(execution.GetVariables()),
+		ExecutionTrace: scrubTrace(execution.GetExecutionTrace()),
 		Error:          terminal.Error,
-		ErrorDetails:   terminal.ErrorDetails,
+		ErrorDetails:   scrubErrorDetails(terminal.ErrorDetails),
 		Record:         copyRunRecord(execution.Record),
 		Context:        execution.Context,
 		Cancel:         execution.Cancel,

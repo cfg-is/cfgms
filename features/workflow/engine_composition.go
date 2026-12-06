@@ -308,6 +308,21 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 	return w, nestedCtx, nil
 }
 
+// addErrorContext adds the failed execution's identity and error to the parameters of an
+// error workflow, where they become run variables. The error details are the scrubbed
+// copy: a run variable is served by execution reads, so it carries no stack frames or
+// variable snapshot.
+func addErrorContext(parameters map[string]interface{}, execution *WorkflowExecution) {
+	parameters["original_execution_id"] = execution.ID
+	parameters["original_workflow"] = execution.WorkflowName
+	if execution.GetError() != "" {
+		parameters["error_message"] = execution.GetError()
+	}
+	if errorDetails := execution.GetErrorDetails(); errorDetails != nil {
+		parameters["error_details"] = scrubErrorDetails(errorDetails)
+	}
+}
+
 // executeErrorWorkflowStep executes a custom error workflow step
 func (e *Engine) executeErrorWorkflowStep(ctx context.Context, step Step, execution *WorkflowExecution) error {
 	if step.ErrorWorkflow == nil {
@@ -374,15 +389,7 @@ func (e *Engine) executeErrorWorkflowStep(ctx context.Context, step Step, execut
 		}
 	}
 
-	// Add error context
-	parameters["original_execution_id"] = execution.ID
-	parameters["original_workflow"] = execution.WorkflowName
-	if execution.GetError() != "" {
-		parameters["error_message"] = execution.GetError()
-	}
-	if errorDetails := execution.GetErrorDetails(); errorDetails != nil {
-		parameters["error_details"] = errorDetails
-	}
+	addErrorContext(parameters, execution)
 
 	// Execute the error workflow
 	var errorExecution *WorkflowExecution
@@ -719,17 +726,20 @@ func (e *Engine) executeComponent(ctx context.Context, component WorkflowCompone
 		return fmt.Errorf("component %s: execution failed: %w", component.Name, err)
 	}
 
-	// Apply output mappings
+	storeComponentOutputs(execution, component, componentExecution, stepName)
+	return nil
+}
+
+// storeComponentOutputs maps a finished component's variables back into the parent and
+// stores its step results as a run variable. Run variables are served by execution reads,
+// so the step results are the scrubbed copies (no stack frames, no variable snapshots).
+func storeComponentOutputs(execution *WorkflowExecution, component WorkflowComponent, componentExecution *WorkflowExecution, stepName string) {
 	for compVar, targetVar := range component.OutputMappings {
 		if value, exists := componentExecution.GetVariable(compVar); exists {
 			execution.SetVariable(targetVar, value)
 		}
 	}
-
-	// Store component execution result
-	execution.SetVariable(stepName+"_component_"+component.Name+"_result", componentExecution.GetStepResults())
-
-	return nil
+	execution.SetVariable(stepName+"_component_"+component.Name+"_result", scrubStepResults(componentExecution.GetStepResults()))
 }
 
 // executeComponentSync executes a component workflow synchronously
