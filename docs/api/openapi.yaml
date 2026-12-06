@@ -3486,6 +3486,88 @@ paths:
           description: VERSION_CHANGED or INVALID_ENVELOPE
         '429':
           description: THROTTLED
+  /workflows/{id}/share:
+    put:
+      summary: Share a published workflow version with descendant tenants
+      description: >-
+        Makes one published version of the caller's own workflow available to every
+        descendant of the caller's tenant, or moves the pin of an existing share.
+        Acts in the caller's own resolved tenant. Requires workflow:share at strong
+        assurance with a presence tap; an API key is refused. The version must be
+        stored in the caller's tenant and its publication must verify there now.
+        Audit action workflow.share under the owner tenant, recorded before the
+        share record is written.
+      operationId: shareWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: {type: string}
+      responses:
+        '200':
+          description: The share record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  owner_tenant: {type: string}
+                  name: {type: string}
+                  version: {type: string}
+                  content_hash: {type: string}
+                  shared_by: {type: string}
+                  shared_at: {type: string, format: date-time}
+        '400':
+          description: Invalid body or version
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: WORKFLOW_VERSION_NOT_FOUND
+        '409':
+          description: WORKFLOW_VERSION_NOT_PUBLISHED or WORKFLOW_PUBLICATION_NOT_VERIFIED
+        '500':
+          description: AUDIT_ERROR (nothing changed)
+    delete:
+      summary: Withdraw the share of a workflow
+      description: >-
+        Removes the share record of the caller's own workflow. Requires
+        workflow:share at strong assurance, no presence tap; an API key is refused.
+        Runs already started continue. Audit action workflow.unshare under the
+        owner tenant, recorded before the record is removed.
+      operationId: unshareWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+      responses:
+        '200':
+          description: Share withdrawn
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unshared: {type: string}
+                  version: {type: string}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The workflow is not shared
+        '500':
+          description: AUDIT_ERROR (nothing changed)
 
 components:
   securitySchemes:

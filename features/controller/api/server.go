@@ -1849,6 +1849,7 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	h.SetTargetTenantResolution(s.selectWorkflowTargetTenant, s.workflowLibraryChain)
 	h.SetAuditManager(s.auditManager)
 	h.SetPermissionCheck(s.requestHoldsPermission)
+	h.SetWorkflowSharing(s.workflowAncestors, s.VerifyWorkflowPublication)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
 	if err := h.RegisterWorkflowRoutes(workflowRouter); err != nil {
 		// SetRequirePermFn was just called above with a non-nil gate, so this is
@@ -1859,14 +1860,15 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	}
 	triggerRouter := s.apiRouter.PathPrefix("/triggers").Subrouter()
 	h.RegisterTriggerRoutes(triggerRouter, s.requirePermission)
-	if h.triggerAPI != nil {
-		// New() validated every presence exemption except the ones whose routes are
-		// registered here (latePresenceExemptPermissions); a stale trigger exemption
-		// must still fail loudly rather than silently leave a route untapped or gated
-		// by a name that no longer exists (Issue #6488).
-		if err := s.validateLatePresenceExemptRoutes(); err != nil {
-			panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
-		}
+	// New() validated every presence exemption except the ones whose routes are
+	// registered here (latePresenceExemptPermissions); a stale exemption must still fail
+	// loudly rather than silently leave a route untapped or gated by a name that no
+	// longer exists (Issue #6488). The workflow routes are always registered; the
+	// trigger routes only with a trigger manager.
+	if err := s.validatePresenceExemptRoutesFor(func(perm string) bool {
+		return latePresenceExemptPermissions[perm] && (perm != "trigger:manage" || h.triggerAPI != nil)
+	}); err != nil {
+		panic(fmt.Sprintf("SetWorkflowHandler: %v", err))
 	}
 	s.logger.Info("Workflow and trigger API routes registered")
 }

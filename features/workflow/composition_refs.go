@@ -46,6 +46,35 @@ func ContainsFilesystemWorkflowReference(w Workflow) (bool, error) {
 	return walkDefinition(tree, workflowPathIn) != "", nil
 }
 
+// ContainsWorkflowReference reports whether w calls another workflow anywhere in its
+// definition, by name or by path: a nested workflow step, an error_workflow step, a
+// composite component or a workflow-level error workflow, at any depth. A step of one
+// of those types counts even when it names nothing. A shared version may not carry one:
+// the child would resolve at the owner's latest version, not at a pinned one.
+func ContainsWorkflowReference(w Workflow) (bool, error) {
+	tree, err := definitionTree(w)
+	if err != nil {
+		return false, err
+	}
+	return walkDefinition(tree, workflowReferenceIn) != "", nil
+}
+
+// workflowReferenceIn returns a non-empty marker when obj references another workflow:
+// a non-empty workflow_name or workflow_path, or a step whose type composes workflows.
+func workflowReferenceIn(obj map[string]interface{}) string {
+	if s, ok := obj["workflow_name"].(string); ok && s != "" {
+		return "workflow_name"
+	}
+	if found := workflowPathIn(obj); found != "" {
+		return found
+	}
+	switch obj["type"] {
+	case string(StepTypeWorkflow), string(StepTypeErrorWorkflow), string(StepTypeComposite):
+		return "type"
+	}
+	return ""
+}
+
 // workflowPathIn returns "workflow_path" when obj carries a non-empty
 // workflow_path, and "" otherwise.
 func workflowPathIn(obj map[string]interface{}) string {

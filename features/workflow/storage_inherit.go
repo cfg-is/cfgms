@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
@@ -72,42 +73,113 @@ func ResolveInherited(ctx context.Context, configStore cfgconfig.ConfigStore, ch
 // chain may hold the name: none is ErrWorkflowNotFound, more than one is an
 // *AmbiguousWorkflowError naming every holder. Nothing outside the chain is read.
 func ResolveLatestInherited(ctx context.Context, configStore cfgconfig.ConfigStore, chain []string, name, origin string) (*VersionedWorkflow, string, error) {
-	if err := validateChainLookup(configStore, chain, name); err != nil {
+	found, err := ResolveLatestInChain(ctx, configStore, nil, LookupChain{Own: chain}, name, origin)
+	if err != nil {
 		return nil, "", err
 	}
-	if origin != "" {
-		if !slices.Contains(chain, origin) {
-			return nil, "", ErrWorkflowNotFound
-		}
-		chain = []string{origin}
+	return found.Workflow, found.OwnerTenant, nil
+}
+
+// LookupChain is the chain a workflow name resolves along for one request. Own are the
+// tenants that hold a name by storing any version of it, nearest first (as built by
+// tenant.LibraryChain). Shared are tenants above them, nearest first, that hold a name
+// only through a share record (WorkflowShareStore), and hold exactly the pinned version:
+// never their latest, never another version, nothing they did not share.
+type LookupChain struct {
+	Own    []string
+	Shared []string
+}
+
+// tenants is every tenant of the chain, nearest first: Own, then Shared.
+func (c LookupChain) tenants() []string {
+	return append(append(make([]string, 0, len(c.Own)+len(c.Shared)), c.Own...), c.Shared...)
+}
+
+// HoldsByShare reports whether tenantID is a tenant of the chain that holds names only
+// through share records.
+func (c LookupChain) HoldsByShare(tenantID string) bool {
+	return slices.Contains(c.Shared, tenantID)
+}
+
+// ResolveLatestInChain resolves name along chain to one holder: for an Own tenant its
+// latest version (as ResolveLatestInherited), for a Shared tenant the version its share
+// record pins, with the record (InheritedWorkflow.Share). origin, when set, names the
+// holder: it must be a tenant of the chain and hold the name, else ErrWorkflowNotFound.
+// Without origin exactly one tenant of the chain may hold the name: none is
+// ErrWorkflowNotFound, more than one an *AmbiguousWorkflowError naming every holder,
+// nearest first. shares may be nil only when chain.Shared is empty. Nothing outside the
+// chain is read.
+func ResolveLatestInChain(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain, name, origin string) (*InheritedWorkflow, error) {
+	if err := validateLookupChain(configStore, shares, chain); err != nil {
+		return nil, err
 	}
+	if !validWorkflowSegment(name) {
+		return nil, fmt.Errorf("invalid workflow name")
+	}
+	tenants := chain.tenants()
+	if origin != "" {
+		if !slices.Contains(tenants, origin) {
+			return nil, ErrWorkflowNotFound
+		}
+		tenants = []string{origin}
+	}
+	holders, err := chainHolders(ctx, configStore, shares, chain, tenants, name)
+	if err != nil {
+		return nil, err
+	}
+	return onlyHolder(holders)
+}
+
+// chainHolders walks tenants, a part of chain, and returns every one that holds name,
+// nearest first.
+func chainHolders(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain, tenants []string, name string) ([]InheritedWorkflow, error) {
 	var holders []InheritedWorkflow
-	err := walkChain(ctx, chain, func(tenantID string) (bool, error) {
-		wf, owner, held, err := resolveLatestInTenant(ctx, configStore, tenantID, name)
-		if err == nil && held {
-			holders = append(holders, InheritedWorkflow{Workflow: wf, OwnerTenant: owner})
+	err := walkChain(ctx, tenants, func(tenantID string) (bool, error) {
+		held, ok, err := holderInTenant(ctx, configStore, shares, chain, tenantID, name)
+		if err == nil && ok {
+			holders = append(holders, held)
 		}
 		return err != nil, err
 	})
-	if err != nil || len(holders) <= 1 {
-		var found *InheritedWorkflow
-		if len(holders) == 1 {
-			found = &holders[0]
-		}
-		return foundOrNotFound(found, err)
+	return holders, err
+}
+
+// onlyHolder returns the single holder, ErrWorkflowNotFound for none, or an
+// *AmbiguousWorkflowError naming every holder.
+func onlyHolder(holders []InheritedWorkflow) (*InheritedWorkflow, error) {
+	switch len(holders) {
+	case 0:
+		return nil, ErrWorkflowNotFound
+	case 1:
+		return &holders[0], nil
 	}
 	ambiguous := &AmbiguousWorkflowError{}
 	for _, h := range holders {
 		ambiguous.Holders = append(ambiguous.Holders, h.OwnerTenant)
 	}
-	return nil, "", ambiguous
+	return nil, ambiguous
+}
+
+// holderInTenant looks name up in one tenant of chain, by the rule of its part of the
+// chain. ok reports whether the tenant holds the name.
+func holderInTenant(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain, tenantID, name string) (InheritedWorkflow, bool, error) {
+	if chain.HoldsByShare(tenantID) {
+		return resolveSharedInTenant(ctx, configStore, shares, tenantID, name)
+	}
+	wf, owner, held, err := resolveLatestInTenant(ctx, configStore, tenantID, name)
+	if err != nil || !held {
+		return InheritedWorkflow{}, false, err
+	}
+	return InheritedWorkflow{Workflow: wf, OwnerTenant: owner}, true, nil
 }
 
 // InheritedWorkflow is one holder of a workflow name in a chain: the version the
-// tenant's store reports and that tenant.
+// tenant's store reports (or, for a tenant that holds the name through a share record,
+// the pinned version), that tenant, and the share record when it is held that way.
 type InheritedWorkflow struct {
 	Workflow    *VersionedWorkflow
 	OwnerTenant string
+	Share       *WorkflowShare
 }
 
 // ListInherited lists every workflow of every tenant of chain (nearest first): per
@@ -115,21 +187,94 @@ type InheritedWorkflow struct {
 // WorkflowStore.ListWorkflows reports) with that tenant as owner. A name held by
 // several tenants of the chain is listed once per holder.
 func ListInherited(ctx context.Context, configStore cfgconfig.ConfigStore, chain []string) ([]InheritedWorkflow, error) {
-	if err := validateChain(configStore, chain); err != nil {
+	return ListInChain(ctx, configStore, nil, LookupChain{Own: chain})
+}
+
+// ListInChain lists what every tenant of chain holds, nearest first: for an Own tenant
+// the latest version of each name it stores (as ListInherited), for a Shared tenant the
+// pinned version of each name it shares, with the record. A share whose pinned version
+// is no longer stored lists nothing. shares may be nil only when chain.Shared is empty.
+func ListInChain(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain) ([]InheritedWorkflow, error) {
+	if err := validateLookupChain(configStore, shares, chain); err != nil {
 		return nil, err
 	}
 	var out []InheritedWorkflow
-	err := walkChain(ctx, chain, func(tenantID string) (bool, error) {
-		held, err := NewWorkflowStore(configStore, tenantID).ListWorkflows(ctx)
-		for _, vw := range held {
-			out = append(out, InheritedWorkflow{Workflow: vw, OwnerTenant: tenantID})
-		}
+	err := walkChain(ctx, chain.tenants(), func(tenantID string) (bool, error) {
+		held, err := listInTenant(ctx, configStore, shares, chain, tenantID)
+		out = append(out, held...)
 		return err != nil, err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// listInTenant lists what one tenant of chain holds, by the rule of its part of the chain.
+func listInTenant(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain, tenantID string) ([]InheritedWorkflow, error) {
+	var out []InheritedWorkflow
+	if !chain.HoldsByShare(tenantID) {
+		held, err := NewWorkflowStore(configStore, tenantID).ListWorkflows(ctx)
+		for _, vw := range held {
+			out = append(out, InheritedWorkflow{Workflow: vw, OwnerTenant: tenantID})
+		}
+		return out, err
+	}
+	records, err := shares.List(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for _, share := range records {
+		if held, ok := sharedVersion(ctx, configStore, shares, share); ok {
+			out = append(out, held)
+		}
+	}
+	return out, nil
+}
+
+// resolveSharedInTenant looks name up in a tenant that holds names only through share
+// records: the version its record pins, or not held when it has no readable record or
+// no longer stores that version.
+func resolveSharedInTenant(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, tenantID, name string) (InheritedWorkflow, bool, error) {
+	share, err := shares.Get(ctx, tenantID, name)
+	if errors.Is(err, ErrWorkflowShareNotFound) {
+		return InheritedWorkflow{}, false, nil
+	}
+	if err != nil {
+		return InheritedWorkflow{}, false, err
+	}
+	held, ok := sharedVersion(ctx, configStore, shares, share)
+	return held, ok, nil
+}
+
+// sharedVersion loads the version share pins from its owner tenant's store. ok is false
+// when the share holds nothing: that version is no longer stored, carries no Publication,
+// or carries a Publication over other content than was shared (an overwrite). A version
+// that cannot be loaded is skipped and logged for this share only, so one bad entry never
+// fails a whole list or resolution.
+func sharedVersion(ctx context.Context, configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, share *WorkflowShare) (InheritedWorkflow, bool) {
+	sv, err := ParseSemanticVersion(share.Version)
+	if err != nil {
+		return InheritedWorkflow{}, false
+	}
+	wf, err := NewWorkflowStore(configStore, share.OwnerTenant).GetWorkflow(ctx, share.Name, *sv)
+	if err == nil && (wf.Publication == nil || wf.Publication.ContentHash != share.ContentHash) {
+		return InheritedWorkflow{}, false
+	}
+	var owner string
+	if err == nil {
+		owner, err = workflowOwner(ctx, configStore, share.OwnerTenant, share.Name, *sv)
+	}
+	if err != nil {
+		if !isConfigNotFound(err) {
+			shares.logger.Warn("Skipping a shared workflow version that cannot be loaded",
+				"tenant_id", logging.SanitizeLogValue(share.OwnerTenant),
+				"name", logging.SanitizeLogValue(share.Name),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return InheritedWorkflow{}, false
+	}
+	return InheritedWorkflow{Workflow: wf, OwnerTenant: owner, Share: share}, true
 }
 
 // walkChain is the one walk over a lookup chain: it visits each tenant nearest first
@@ -173,6 +318,15 @@ func validateChain(configStore cfgconfig.ConfigStore, chain []string) error {
 		}
 	}
 	return nil
+}
+
+// validateLookupChain checks the stores and every tenant id of a lookup chain. A chain
+// needs at least one tenant, and a Shared part needs a share store.
+func validateLookupChain(configStore cfgconfig.ConfigStore, shares *WorkflowShareStore, chain LookupChain) error {
+	if len(chain.Shared) > 0 && shares == nil {
+		return fmt.Errorf("share store is required")
+	}
+	return validateChain(configStore, chain.tenants())
 }
 
 // validateChainLookup checks the chain and the workflow name of a lookup.

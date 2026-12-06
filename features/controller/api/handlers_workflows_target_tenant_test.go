@@ -548,7 +548,7 @@ func TestManualRun_DeprecatedOnlyHolderIsAHolder(t *testing.T) {
 	assert.Equal(t, "3.0.0", ex.Record.Version)
 }
 
-// A client-scoped caller never reaches a workflow of its parent in this slice.
+// A client-scoped caller never reaches a workflow its parent has not shared.
 func TestManualRun_ClientCallerNeverReachesParentWorkflow(t *testing.T) {
 	f := newManualRunFixture(t)
 	f.store(t, mrMSP, "msp-only", "1.0.0")
@@ -849,6 +849,14 @@ type failingTenantStore struct {
 	tenant.Store
 	failList bool
 	failGet  string
+	failPath bool
+}
+
+func (s *failingTenantStore) GetTenantPath(ctx context.Context, tenantID string) ([]string, error) {
+	if s.failPath {
+		return nil, errors.New("tenant path unavailable")
+	}
+	return s.Store.GetTenantPath(ctx, tenantID)
 }
 
 func (s *failingTenantStore) ListTenants(ctx context.Context, filter *business.TenantFilter) ([]*business.TenantData, error) {

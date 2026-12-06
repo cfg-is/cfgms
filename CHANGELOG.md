@@ -50,6 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`user`, `api_key` or `automation_grant`, with the ID), the authority (`caller` or `grant`), the
   version that ran and the owner tenant when it differs from the run tenant. A manual run is audited
   as `workflow.run` (Issue #6490).
+- An MSP (any tenant below the root) can share one published version of a workflow it owns with all of its
+  descendant tenants: `PUT /api/v1/workflows/{id}/share` with `{"version":"<semver>"}` and
+  `DELETE /api/v1/workflows/{id}/share`, under the new permission `workflow:share` (Strong with a
+  presence tap to share, no tap to withdraw, never an API key). Only a version whose Publication
+  verifies in the owner tenant can be shared; sharing again moves the pin. The share record is
+  stored durably in the config store (`workflow-shares`). A descendant's user lists and reads the
+  pinned version (`origin_tenant`, `inherited`, `shared_version`, `read_only`) and, with
+  `workflow:execute`, runs it in their own tenant; the Publication is verified again in the owner
+  tenant before every run, and a version that no longer verifies is refused with `409`
+  `SHARED_VERSION_NOT_VERIFIED`. A descendant cannot edit the workflow or the share, a name it
+  holds itself and an ancestor shares, or two sharing ancestors, are `409`
+  `WORKFLOW_NAME_AMBIGUOUS` without `?origin=`, and an unshared workflow is indistinguishable from an unknown one.
+  The run record of such a run carries `shared: true`; `workflow.share` and `workflow.unshare` are
+  audited under the owner tenant. A version that calls other workflows cannot be shared or run
+  through a share (`409` `WORKFLOW_NOT_SHAREABLE`). The root tenant is not a sharing ancestor and
+  cannot share (`409` `WORKFLOW_SHARE_UNAVAILABLE`) (Issue #6490).
 
 ### Changed
 
@@ -60,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   descendant), nested workflow references resolve in the owner tenant's store, and published script
   steps read, pin and dispatch their scripts from the owner tenant's library. Automation-grant runs
   are unaffected: restricted runs refuse nested workflow steps (Issue #6490).
+- A client's name-only request (no `?origin=`) answers `409` `WORKFLOW_NAME_AMBIGUOUS` from the
+  moment an ancestor shares a workflow with a name the client already uses; the client names which
+  one it means with `?origin=`, and its own list entry carries `origin_tenant` (Issue #6490).
+- Workflow execution reads show a run of a workflow a tenant reaches only through a share only
+  when the run was started through that share, and the workflow list's `last_execution` of an
+  entry counts only runs of that entry's definition, so a same-named workflow of another holder
+  no longer appears there (Issue #6490).
 
 ### Removed
 
