@@ -73,6 +73,10 @@ type TriggerManagerImpl struct {
 	syncStop     chan struct{}
 	syncInterval time.Duration
 	running      bool
+	// setupAuthorizer and setupAuditor are the ADR-036 Amendment 3 set-up seams
+	// (setup.go); nil means fail-closed authorization and no audit.
+	setupAuthorizer SetupAuthorizer
+	setupAuditor    SetupAuditor
 }
 
 // NewTriggerManager creates a new trigger manager
@@ -182,42 +186,36 @@ func (tm *TriggerManagerImpl) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop stops the trigger manager and all its components
+// Stop stops the trigger manager and all its components. The manager lock is released
+// before the handlers are stopped: the webhook handler waits for its in-flight fires, and
+// a fire takes the manager lock to record its outcome.
 func (tm *TriggerManagerImpl) Stop(ctx context.Context) error {
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
-
 	if !tm.running {
+		tm.mutex.Unlock()
 		return fmt.Errorf("trigger manager is not running")
 	}
-
-	tenantID := extractTenantFromContext(ctx)
-	logger := tm.logger.WithTenant(tenantID)
-
-	logger.InfoCtx(ctx, "Stopping trigger manager")
-
 	if tm.syncStop != nil {
 		close(tm.syncStop)
 		tm.syncStop = nil
 	}
+	tm.running = false
+	scheduler, webhookHandler, siem := tm.scheduler, tm.webhookHandler, tm.siemIntegration
+	tm.mutex.Unlock()
 
-	// Stop all components
+	logger := tm.logger.WithTenant(extractTenantFromContext(ctx))
+	logger.InfoCtx(ctx, "Stopping trigger manager")
+
 	var errs []error
-
-	if err := tm.scheduler.Stop(ctx); err != nil {
+	if err := scheduler.Stop(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("failed to stop scheduler: %w", err))
 	}
-
-	if err := tm.webhookHandler.Stop(ctx); err != nil {
+	if err := webhookHandler.Stop(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("failed to stop webhook handler: %w", err))
 	}
-
-	if err := tm.siemIntegration.Stop(ctx); err != nil {
+	if err := siem.Stop(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("failed to stop SIEM integration: %w", err))
 	}
-
-	tm.running = false
-
 	if len(errs) > 0 {
 		logger.ErrorCtx(ctx, "Errors occurred while stopping trigger manager",
 			"error_count", len(errs))
@@ -309,11 +307,21 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	trigger.CreatedBy = principal
 	trigger.UpdatedBy = principal
 	trigger.Ownerless = false
+	trigger.Attention = nil
 
 	// Set timestamps
 	now := time.Now()
 	trigger.CreatedAt = now
 	trigger.UpdatedAt = now
+
+	// The owner and the authorization record are server-set (ADR-036 Amendment 3), and
+	// only a set-up authorizer vouches for them: without one the trigger has no owner
+	// and the fire-time check refuses it (owner_unknown). The pinned content hash is set
+	// by the authorizer only.
+	tm.setCreatedOwner(trigger, principal, now)
+	// The fire record is server-set only, never taken from a request body.
+	trigger.LastFire = nil
+	trigger.Stopped = nil
 
 	// Set default status
 	if trigger.Status == "" {
@@ -333,9 +341,10 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
-	// Check if trigger already exists
-	if _, exists := tm.triggers[trigger.ID]; exists {
-		return fmt.Errorf("trigger with ID %s already exists", trigger.ID)
+	// Refuse a duplicate ID, then run the set-up check and audit, before anything
+	// is stored.
+	if err := tm.admitNewLocked(ctx, trigger); err != nil {
+		return err
 	}
 
 	// Store in memory
@@ -404,8 +413,21 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// The update body is decoded into a fresh Trigger, so the owner must be carried
 	// over from the stored trigger or it would be wiped; UpdatedBy is the caller.
 	trigger.CreatedBy = existingTrigger.CreatedBy
-	trigger.UpdatedBy = extractPrincipalFromContext(ctx)
+	principal := extractPrincipalFromContext(ctx)
+	trigger.UpdatedBy = principal
 	trigger.Ownerless = false
+	trigger.Attention = nil
+	// The owner is carried over, never taken from the body; the SetupAuthorizer
+	// refuses an update by anyone but the owner (ErrNotTriggerOwner).
+	trigger.Owner = existingTrigger.Owner
+	// The fire record is server-set: the last fire is carried over and a successful
+	// update clears a stop.
+	trigger.LastFire = existingTrigger.LastFire
+	trigger.Stopped = nil
+	// The pinned content hash is set by the set-up authorizer, never by the body.
+	trigger.WorkflowHash = ""
+	trigger.AuthorizedBy = principal
+	trigger.AuthorizedAt = trigger.UpdatedAt
 
 	// Validate updated configuration
 	if err := tm.validateTrigger(ctx, trigger); err != nil {
@@ -414,6 +436,34 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
+
+	// Set-up check and audit, before anything is stored.
+	if err := tm.checkSetup(ctx, SetupActionUpdate, trigger, existingTrigger); err != nil {
+		return err
+	}
+	if tm.setupAuthorizer == nil {
+		// Nothing re-pinned the content: keep the stored pin.
+		trigger.WorkflowHash = existingTrigger.WorkflowHash
+	}
+	if setupFieldsEqual(trigger, existingTrigger) {
+		trigger.AuthorizedBy = existingTrigger.AuthorizedBy
+		trigger.AuthorizedAt = existingTrigger.AuthorizedAt
+	}
+
+	if err := tm.replaceTriggerLocked(ctx, existingTrigger, trigger); err != nil {
+		return err
+	}
+
+	logger.InfoCtx(ctx, "Trigger updated successfully",
+		"trigger_id", logging.SanitizeLogValue(trigger.ID))
+
+	return nil
+}
+
+// replaceTriggerLocked swaps existingTrigger for trigger in memory, in storage and in
+// its handler, restoring the old trigger on failure. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, existingTrigger, trigger *Trigger) error {
+	logger := tm.logger.WithTenant(existingTrigger.TenantID)
 
 	// Unregister old trigger
 	if err := tm.unregisterTriggerFromHandler(ctx, existingTrigger); err != nil {
@@ -454,10 +504,6 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to register trigger: %w", err)
 	}
-
-	logger.InfoCtx(ctx, "Trigger updated successfully",
-		"trigger_id", logging.SanitizeLogValue(trigger.ID))
-
 	return nil
 }
 
@@ -507,6 +553,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 		// Don't restore to memory since we want to delete it
 		return fmt.Errorf("failed to delete trigger from storage: %w", err)
 	}
+	tm.recordDone(ctx, "trigger.delete", trigger)
 
 	logger.InfoCtx(ctx, "Trigger deleted successfully",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
@@ -533,9 +580,7 @@ func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) 
 	}
 
 	// Return a copy to prevent external modification
-	triggerCopy := *trigger
-	triggerCopy.Ownerless = triggerCopy.CreatedBy == ""
-	return &triggerCopy, nil
+	return readCopy(trigger), nil
 }
 
 // ListTriggers lists triggers with optional filtering
@@ -567,9 +612,7 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 
 		// Create a copy to prevent external modification; the ownerless marker is
 		// set on the copy so stored state is never mutated.
-		triggerCopy := *trigger
-		triggerCopy.Ownerless = triggerCopy.CreatedBy == ""
-		triggers = append(triggers, &triggerCopy)
+		triggers = append(triggers, readCopy(trigger))
 	}
 
 	return paginateTriggers(triggers, filter), nil
@@ -605,7 +648,13 @@ func (tm *TriggerManagerImpl) DisableTrigger(ctx context.Context, triggerID stri
 func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID string, data map[string]interface{}) (*TriggerExecution, error) {
 	tm.reconcileFromStore(ctx)
 	tm.mutex.RLock()
-	trigger, exists := tm.triggers[triggerID]
+	stored, exists := tm.triggers[triggerID]
+	var trigger *Trigger
+	if exists {
+		// A private copy: the fire path never shares the stored object.
+		c := *stored
+		trigger = &c
+	}
 	tm.mutex.RUnlock()
 
 	if !exists {
@@ -666,6 +715,16 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	execution.EndTime = &endTime
 	execution.Duration = execution.EndTime.Sub(execution.StartTime)
 
+	if reason := FireRefusalReason(err); reason != "" {
+		// The fire-time check refused the run: nothing started, and the caller is told
+		// so (the REST route answers 409 with the reason code).
+		execution.Status = TriggerExecutionStatusSkipped
+		execution.Error = err.Error()
+		tm.mutex.Unlock()
+		logger.WarnCtx(ctx, "Manual trigger execution refused",
+			"trigger_id", logging.RedactedID(triggerID), "reason", logging.SanitizeLogValue(reason))
+		return nil, err
+	}
 	if err != nil {
 		execution.Status = TriggerExecutionStatusFailed
 		execution.Error = err.Error()
@@ -886,24 +945,33 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 		return fmt.Errorf("trigger not found")
 	}
 
+	// Copy-on-write: scheduler, webhook and fire goroutines may hold the old object.
 	oldStatus := trigger.Status
-	oldUpdatedBy := trigger.UpdatedBy
-	trigger.Status = status
-	trigger.UpdatedAt = time.Now()
-	trigger.UpdatedBy = extractPrincipalFromContext(ctx)
+	next := *trigger
+	next.Status = status
+	next.UpdatedAt = time.Now()
+	next.UpdatedBy = extractPrincipalFromContext(ctx)
+	// Enabling clears a stop (the next fire checks the owner again); an admin's disable
+	// clears it too, since the disable is now why the trigger is inactive, so a later
+	// claim does not re-activate it. The last fire is kept either way.
+	next.Stopped = nil
 
 	// Update in storage
-	if err := tm.saveTriggerToStorage(ctx, trigger); err != nil {
-		// Restore old status on failure
-		trigger.Status = oldStatus
-		trigger.UpdatedBy = oldUpdatedBy
+	if err := tm.saveTriggerToStorage(ctx, &next); err != nil {
 		logger.ErrorCtx(ctx, "Failed to update trigger status in storage",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to update trigger status: %w", err)
 	}
+	tm.triggers[triggerID] = &next
+	trigger = &next
 
 	tm.syncHandlerForStatus(ctx, trigger, oldStatus, status)
+	if status == TriggerStatusActive {
+		tm.recordDone(ctx, "trigger.enable", trigger)
+	} else {
+		tm.recordDone(ctx, "trigger.disable", trigger)
+	}
 
 	logger.InfoCtx(ctx, "Trigger status updated",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
@@ -971,11 +1039,11 @@ func (tm *TriggerManagerImpl) matchesFilter(trigger *Trigger, filter *TriggerFil
 		}
 	}
 
-	if filter.CreatedAfter != nil && trigger.CreatedAt.Before(*filter.CreatedAfter) {
+	if !matchesCreatedWindow(trigger, filter) {
 		return false
 	}
 
-	if filter.CreatedBefore != nil && trigger.CreatedAt.After(*filter.CreatedBefore) {
+	if !matchesAttention(trigger, filter.Attention) {
 		return false
 	}
 
@@ -1093,21 +1161,15 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 			// revoked credential, so the old registration must not stay armed.
 			// Its UpdatedAt is left as it was, so the next reconcile retries.
 			if known {
-				if existing.Status == TriggerStatusActive && tm.handlersReady() {
-					if unregErr := tm.unregisterTriggerFromHandler(ctx, existing); unregErr != nil {
-						tm.logger.WarnCtx(ctx, "failed to unregister trigger that could not be restored",
-							"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(unregErr.Error()))
-					}
-				}
-				existing.Status = TriggerStatusError
+				tm.unregisterActiveLocked(ctx, existing, "failed to unregister trigger that could not be restored")
+				errored := *existing
+				errored.Status = TriggerStatusError
+				tm.triggers[record.ID] = &errored
 			}
 			continue
 		}
-		if known && existing.Status == TriggerStatusActive && tm.handlersReady() {
-			if unregErr := tm.unregisterTriggerFromHandler(ctx, existing); unregErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to unregister changed trigger",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(unregErr.Error()))
-			}
+		if known {
+			tm.unregisterActiveLocked(ctx, existing, "failed to unregister changed trigger")
 		}
 		if restored.Status == TriggerStatusActive {
 			if regErr := tm.registerTriggerWithHandler(ctx, restored); regErr != nil {
@@ -1123,13 +1185,19 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		if inStore[id] {
 			continue
 		}
-		if trigger.Status == TriggerStatusActive && tm.handlersReady() {
-			if unregErr := tm.unregisterTriggerFromHandler(ctx, trigger); unregErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to unregister deleted trigger",
-					"trigger_id", logging.SanitizeLogValue(id), "error", logging.SanitizeLogValue(unregErr.Error()))
-			}
-		}
+		tm.unregisterActiveLocked(ctx, trigger, "failed to unregister deleted trigger")
 		delete(tm.triggers, id)
+	}
+}
+
+// unregisterActiveLocked unregisters t from its handler when it is active and the
+// handlers are wired; a failure is logged with msg. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) unregisterActiveLocked(ctx context.Context, t *Trigger, msg string) {
+	if t.Status != TriggerStatusActive || !tm.handlersReady() {
+		return
+	}
+	if err := tm.unregisterTriggerFromHandler(ctx, t); err != nil {
+		tm.logger.WarnCtx(ctx, msg, "trigger_id", logging.RedactedID(t.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -1315,6 +1383,9 @@ type triggerConfigPayload struct {
 // record holds only references to them.
 func marshalTriggerConfig(trigger *Trigger) ([]byte, error) {
 	clone := *trigger
+	// Computed on read, never persisted.
+	clone.Ownerless = false
+	clone.Attention = nil
 	if clone.Webhook != nil {
 		webhook := *clone.Webhook
 		if webhook.Authentication != nil {
@@ -1355,6 +1426,19 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		// back here.
 		trigger.CreatedBy = stored.CreatedBy
 		trigger.UpdatedBy = stored.UpdatedBy
+		// ADR-036 Amendment 3 set-up record. The owner comes only from its own field:
+		// a payload written before the owner was recorded loads as owner unknown and
+		// does not fire until a person claims it.
+		trigger.Owner = stored.Owner
+		trigger.Scope = stored.Scope
+		trigger.Authority = stored.Authority
+		trigger.WorkflowVersion = stored.WorkflowVersion
+		trigger.WorkflowHash = stored.WorkflowHash
+		trigger.AuthorizedBy = stored.AuthorizedBy
+		trigger.AuthorizedAt = stored.AuthorizedAt
+		// Fire-time record (fire.go).
+		trigger.LastFire = stored.LastFire
+		trigger.Stopped = stored.Stopped
 		return stored.Webhook, nil
 	}
 	var webhook WebhookConfig
@@ -1368,7 +1452,72 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 // credential values from the secretStore. Returns an error (and emits a WARN log) for any
 // ref that cannot be resolved; callers should skip the trigger on error (degraded load).
 func (tm *TriggerManagerImpl) restoreTriggerFromRecord(ctx context.Context, record *business.TriggerRecord) (*Trigger, error) {
-	trigger := &Trigger{
+	trigger, err := triggerFromRecord(record)
+	if err != nil || len(record.ConfigPayload) == 0 {
+		return trigger, err
+	}
+	refs := credentialRefsOf(record)
+	if len(refs) > 0 && tm.secretStore == nil {
+		return nil, fmt.Errorf("trigger %s has credential refs but no secret store is configured", record.ID)
+	}
+	if len(refs) == 0 {
+		return trigger, nil
+	}
+	if trigger.Webhook == nil {
+		return nil, fmt.Errorf("trigger %s has webhook credentials but no webhook config", record.ID)
+	}
+	// Start from the persisted non-secret authentication settings and add the
+	// credential values recovered from the secret store.
+	auth := &WebhookAuth{}
+	if trigger.Webhook.Authentication != nil {
+		stored := *trigger.Webhook.Authentication
+		auth = &stored
+	}
+	if record.BasicUsernameRef != "" || record.BasicCredentialRef != "" {
+		auth.BasicAuth = &BasicAuth{}
+	}
+	for _, c := range refs {
+		secret, err := tm.getTriggerCredential(ctx, record.TenantID, c.ref)
+		if err != nil {
+			tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
+				"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(c.ref), "error", logging.SanitizeLogValue(err.Error()))
+			return nil, fmt.Errorf("failed to get %s for trigger %s: %w", c.kind, record.ID, err)
+		}
+		c.set(auth, secret.Value)
+	}
+	trigger.Webhook.Authentication = auth
+	return trigger, nil
+}
+
+// credentialRef is one stored webhook credential reference and where its value goes.
+type credentialRef struct {
+	ref  string
+	kind string
+	set  func(*WebhookAuth, string)
+}
+
+// credentialRefsOf lists the non-empty credential references of record.
+func credentialRefsOf(record *business.TriggerRecord) []credentialRef {
+	all := []credentialRef{
+		{record.BearerTokenRef, "bearer token", func(a *WebhookAuth, v string) { a.BearerToken = v }},
+		{record.HMACSecretRef, "hmac secret", func(a *WebhookAuth, v string) { a.Secret = v }},
+		{record.APICredentialRef, "api key", func(a *WebhookAuth, v string) { a.APIKey = v }},
+		{record.BasicUsernameRef, "basic username", func(a *WebhookAuth, v string) { a.BasicAuth.Username = v }},
+		{record.BasicCredentialRef, "basic password", func(a *WebhookAuth, v string) { a.BasicAuth.Password = v }},
+	}
+	out := all[:0]
+	for _, c := range all {
+		if c.ref != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// triggerFromRecordColumns builds a Trigger from a record's identity, status and
+// timestamp columns, without its config payload or credentials.
+func triggerFromRecordColumns(record *business.TriggerRecord) *Trigger {
+	return &Trigger{
 		ID:           record.ID,
 		TenantID:     record.TenantID,
 		Name:         record.Name,
@@ -1378,97 +1527,46 @@ func (tm *TriggerManagerImpl) restoreTriggerFromRecord(ctx context.Context, reco
 		CreatedAt:    record.CreatedAt,
 		UpdatedAt:    record.UpdatedAt,
 	}
+}
 
+// triggerFromRecord builds a Trigger from a record's columns and config payload, without
+// reading any credential: the fire path and the fire record need no secret.
+func triggerFromRecord(record *business.TriggerRecord) (*Trigger, error) {
+	t := triggerFromRecordColumns(record)
 	if len(record.ConfigPayload) == 0 {
-		return trigger, nil
+		return t, nil
 	}
-
-	webhookConfig, err := applyTriggerConfig(trigger, record.ConfigPayload)
+	webhook, err := applyTriggerConfig(t, record.ConfigPayload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config payload for trigger %s: %w", record.ID, err)
 	}
+	t.Webhook = webhook
+	return t, nil
+}
 
-	hasRefs := record.BearerTokenRef != "" || record.HMACSecretRef != "" || record.APICredentialRef != "" ||
-		record.BasicUsernameRef != "" || record.BasicCredentialRef != ""
-	if hasRefs && tm.secretStore == nil {
-		return nil, fmt.Errorf("trigger %s has credential refs but no secret store is configured", record.ID)
+// setCreatedOwner sets the server-set owner fields of a new trigger: the creating
+// principal only when a set-up authorizer vouches for it, else none. The pinned content
+// hash is cleared; only the authorizer sets it.
+func (tm *TriggerManagerImpl) setCreatedOwner(t *Trigger, principal string, now time.Time) {
+	t.Owner, t.AuthorizedBy, t.AuthorizedAt, t.WorkflowHash = "", "", time.Time{}, ""
+	if tm.setupAuthorizer != nil {
+		t.Owner, t.AuthorizedBy, t.AuthorizedAt = principal, principal, now
 	}
+}
 
-	// Start from the persisted non-secret authentication settings and add the
-	// credential values recovered from the secret store.
-	auth := &WebhookAuth{}
-	if webhookConfig != nil && webhookConfig.Authentication != nil {
-		stored := *webhookConfig.Authentication
-		auth = &stored
+// admitNewLocked refuses a trigger whose ID is taken and runs the create set-up check
+// and audit. The caller holds tm.mutex.
+func (tm *TriggerManagerImpl) admitNewLocked(ctx context.Context, trigger *Trigger) error {
+	if _, exists := tm.triggers[trigger.ID]; exists {
+		return fmt.Errorf("trigger with ID %s already exists", trigger.ID)
 	}
-	hasAuth := false
+	return tm.checkSetup(ctx, SetupActionCreate, trigger, nil)
+}
 
-	if record.BearerTokenRef != "" {
-		secret, err := tm.getTriggerCredential(ctx, record.TenantID, record.BearerTokenRef)
-		if err != nil {
-			tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
-				"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(record.BearerTokenRef), "error", logging.SanitizeLogValue(err.Error()))
-			return nil, fmt.Errorf("failed to get bearer token for trigger %s: %w", record.ID, err)
-		}
-		auth.BearerToken = secret.Value
-		hasAuth = true
+// matchesCreatedWindow reports whether trigger was created inside the filter's window.
+func matchesCreatedWindow(trigger *Trigger, filter *TriggerFilter) bool {
+	if filter.CreatedAfter != nil && trigger.CreatedAt.Before(*filter.CreatedAfter) {
+		return false
 	}
-
-	if record.HMACSecretRef != "" {
-		secret, err := tm.getTriggerCredential(ctx, record.TenantID, record.HMACSecretRef)
-		if err != nil {
-			tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
-				"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(record.HMACSecretRef), "error", logging.SanitizeLogValue(err.Error()))
-			return nil, fmt.Errorf("failed to get hmac secret for trigger %s: %w", record.ID, err)
-		}
-		auth.Secret = secret.Value
-		hasAuth = true
-	}
-
-	if record.APICredentialRef != "" {
-		secret, err := tm.getTriggerCredential(ctx, record.TenantID, record.APICredentialRef)
-		if err != nil {
-			tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
-				"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(record.APICredentialRef), "error", logging.SanitizeLogValue(err.Error()))
-			return nil, fmt.Errorf("failed to get api key for trigger %s: %w", record.ID, err)
-		}
-		auth.APIKey = secret.Value
-		hasAuth = true
-	}
-
-	if record.BasicUsernameRef != "" || record.BasicCredentialRef != "" {
-		auth.BasicAuth = &BasicAuth{}
-
-		if record.BasicUsernameRef != "" {
-			secret, err := tm.getTriggerCredential(ctx, record.TenantID, record.BasicUsernameRef)
-			if err != nil {
-				tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(record.BasicUsernameRef), "error", logging.SanitizeLogValue(err.Error()))
-				return nil, fmt.Errorf("failed to get basic username for trigger %s: %w", record.ID, err)
-			}
-			auth.BasicAuth.Username = secret.Value
-			hasAuth = true
-		}
-
-		if record.BasicCredentialRef != "" {
-			secret, err := tm.getTriggerCredential(ctx, record.TenantID, record.BasicCredentialRef)
-			if err != nil {
-				tm.logger.WarnCtx(ctx, "failed to restore trigger credential",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "ref", logging.SanitizeLogValue(record.BasicCredentialRef), "error", logging.SanitizeLogValue(err.Error()))
-				return nil, fmt.Errorf("failed to get basic password for trigger %s: %w", record.ID, err)
-			}
-			auth.BasicAuth.Password = secret.Value
-			hasAuth = true
-		}
-	}
-
-	if hasAuth {
-		if webhookConfig == nil {
-			return nil, fmt.Errorf("trigger %s has webhook credentials but no webhook config", record.ID)
-		}
-		webhookConfig.Authentication = auth
-	}
-	trigger.Webhook = webhookConfig
-
-	return trigger, nil
+	return filter.CreatedBefore == nil || !trigger.CreatedAt.After(*filter.CreatedBefore)
 }

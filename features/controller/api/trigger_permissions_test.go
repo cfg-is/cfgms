@@ -225,6 +225,7 @@ func TestTriggerPermissions_AutomationGrantRefusedOnEveryTriggerRoute(t *testing
 		{http.MethodPost, "/api/v1/triggers/{id}/disable", "/api/v1/triggers/t1/disable"},
 		{http.MethodPost, "/api/v1/triggers/{id}/execute", "/api/v1/triggers/t1/execute"},
 		{http.MethodGet, "/api/v1/triggers/{id}/executions", "/api/v1/triggers/t1/executions"},
+		{http.MethodPost, "/api/v1/triggers/{id}/claim", "/api/v1/triggers/t1/claim"},
 	}
 	for i, rt := range routes {
 		assert.False(t, automationRouteAllowed(rt.method, rt.template), "%s %s is not in the automation route table", rt.method, rt.template)

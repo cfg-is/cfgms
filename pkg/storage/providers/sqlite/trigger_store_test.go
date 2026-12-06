@@ -291,3 +291,40 @@ func TestSQLiteTriggerStore_ListTriggers_Empty(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }
+
+// TestSQLiteTriggerStore_UpdateTriggerState: the conditional update changes only status
+// and payload of an existing, unchanged record, keeps updated_at unless asked, never
+// creates a record and refuses a record changed since it was read.
+func TestSQLiteTriggerStore_UpdateTriggerState(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("cas-1", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "cas-1")
+	require.NoError(t, err)
+
+	ok, err := store.UpdateTriggerState(ctx, "cas-1", read.UpdatedAt, "inactive", []byte(`{"v":2}`), time.Time{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	got, err := store.GetTrigger(ctx, "cas-1")
+	require.NoError(t, err)
+	assert.Equal(t, "inactive", got.Status)
+	assert.Equal(t, []byte(`{"v":2}`), got.ConfigPayload)
+	assert.True(t, got.UpdatedAt.Equal(read.UpdatedAt), "updated_at is kept")
+	assert.Equal(t, read.BearerTokenRef, got.BearerTokenRef)
+	assert.Equal(t, read.HMACSecretRef, got.HMACSecretRef)
+
+	bumped := read.UpdatedAt.Add(time.Second)
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", got.UpdatedAt, "active", []byte(`{}`), bumped)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", read.UpdatedAt, "active", []byte(`{}`), time.Time{})
+	require.NoError(t, err)
+	assert.False(t, ok, "a record changed since it was read is not updated")
+
+	require.NoError(t, store.DeleteTrigger(ctx, "cas-1"))
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", bumped, "active", []byte(`{}`), time.Time{})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, err = store.GetTrigger(ctx, "cas-1")
+	assert.ErrorIs(t, err, business.ErrTriggerNotFound, "a deleted record is never re-created")
+}

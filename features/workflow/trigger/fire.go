@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package trigger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+)
+
+// Fire time (ADR-036 Amendment 3, point 3, Epic #6490). Every trigger fire — the cron
+// scheduler, a webhook, the SIEM processor and the manual run-now route — reaches the
+// controller's WorkflowTrigger, which runs Firer.Fire. Fire asks the one
+// FireAuthorizer whether the trigger may start a run now and, only when it may, starts
+// the pinned, published version in each target tenant on the owner's authority. The
+// outcome is stored on the trigger (FireRecorder) and audited (FireAuditor). The
+// trigger package knows no accounts, tenants or publications: the check lives behind
+// FireAuthorizer, in the controller.
+
+// Reason codes of a refused or partly refused fire.
+const (
+	FireReasonTriggerNotActive         = "trigger_not_active"
+	FireReasonOwnerUnknown             = "owner_unknown"
+	FireReasonNoPinnedVersion          = "no_pinned_version"
+	FireReasonOwnerDeleted             = "owner_deleted"
+	FireReasonOwnerDisabled            = "owner_disabled"
+	FireReasonOwnerLostAccess          = "owner_lost_access"
+	FireReasonVersionNotFound          = "version_not_found"
+	FireReasonVersionNotVerified       = "version_not_verified"
+	FireReasonAuthorizationUnavailable = "authorization_unavailable"
+)
+
+// Outcomes of a FireRecord.
+const (
+	// FireOutcomeStarted: at least one run started.
+	FireOutcomeStarted = "started"
+	// FireOutcomeRefused: the fire-time check refused the fire; nothing started.
+	FireOutcomeRefused = "refused"
+	// FireOutcomeFailed: the check allowed the fire but no run could be started.
+	FireOutcomeFailed = "failed"
+)
+
+// FireReasonStartFailed is the reason of a FireOutcomeFailed record.
+const FireReasonStartFailed = "start_failed"
+
+// FireAuthorizer is the one fire-time authorization point (ADR-036 Amendment 3, point 3).
+type FireAuthorizer interface {
+	// AuthorizeTriggerFire returns the plan of runs trig may start now, or a refusal.
+	// On a refusal the plan may be non-nil, carrying only the tenants it dropped.
+	AuthorizeTriggerFire(ctx context.Context, trig *Trigger) (*FirePlan, *FireRefusal)
+}
+
+// FirePlan is what an allowed fire starts.
+type FirePlan struct {
+	Version     *workflow.VersionedWorkflow // the pinned, verified version
+	OwnerTenant string                      // tenant that stores the version (the trigger's tenant)
+	Targets     []string                    // tenants to run in (this slice: at most the trigger's tenant)
+	Dropped     []FireDroppedTenant         // tenants left out of this run, with the reason
+}
+
+// FireDroppedTenant is a tenant left out of one fire, and why.
+type FireDroppedTenant struct {
+	Tenant string `json:"tenant"`
+	Reason string `json:"reason"`
+}
+
+// FireRefusal is a refused fire.
+type FireRefusal struct {
+	Reason string
+	Stop   bool // Stop: the trigger must be stopped, not only this run
+}
+
+// FireRecord is the outcome of a trigger's last fire, stored on the trigger.
+type FireRecord struct {
+	At           time.Time           `json:"at"`
+	Outcome      string              `json:"outcome"` // "started" | "refused" | "failed"
+	Reason       string              `json:"reason,omitempty"`
+	Targets      []string            `json:"targets,omitempty"`
+	Dropped      []FireDroppedTenant `json:"dropped,omitempty"`
+	ExecutionIDs []string            `json:"execution_ids,omitempty"`
+	// Since is when the current run of fires with this same outcome and reason began:
+	// the stored since when the previous record had the same outcome and reason, else
+	// At. RecordTriggerFire computes it from the record it re-reads.
+	Since time.Time `json:"since,omitempty"`
+}
+
+// StopRecord says why and when a fire stopped the trigger.
+type StopRecord struct {
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+	// DecidedOwner is the owner the stop decision was made for. It is not stored: a stop
+	// is applied only while the stored trigger still has this owner, so a trigger
+	// claimed between the decision and the write is not stopped.
+	DecidedOwner string `json:"-"`
+}
+
+// FireRecorder stores the outcome of a fire on the trigger. A non-nil stop also stops
+// the trigger: it becomes inactive and is unregistered from its handler.
+type FireRecorder interface {
+	RecordTriggerFire(ctx context.Context, triggerID string, rec FireRecord, stop *StopRecord) error
+}
+
+// FireLoader loads the trigger a fire is decided on, fresh from the durable store.
+// It returns ErrTriggerGone when the trigger no longer exists.
+type FireLoader interface {
+	LoadTriggerForFire(ctx context.Context, triggerID string) (*Trigger, error)
+}
+
+// ErrTriggerGone is returned by FireLoader when the trigger no longer exists.
+var ErrTriggerGone = errors.New("trigger no longer exists")
+
+// FireAuditor records one fire in the audit trail. stopped is true when the fire
+// stopped the trigger.
+type FireAuditor interface {
+	AuditTriggerFire(ctx context.Context, trig *Trigger, rec FireRecord, stopped bool) error
+}
+
+// RunEngine starts a workflow execution (workflow.Engine).
+type RunEngine interface {
+	ExecuteWorkflow(ctx context.Context, wf workflow.Workflow, variables map[string]interface{}) (*workflow.WorkflowExecution, error)
+}
+
+// FireRefusedError is the error of a refused fire. Its text names only the reason code.
+type FireRefusedError struct {
+	Reason string
+}
+
+func (e *FireRefusedError) Error() string { return "trigger fire refused: " + e.Reason }
+
+// FireRefusalReason returns the reason code of a refused fire, or "" when err is not one.
+func FireRefusalReason(err error) string {
+	var refused *FireRefusedError
+	if errors.As(err, &refused) {
+		return refused.Reason
+	}
+	return ""
+}
+
+// Firer runs one trigger fire. Authorizer is required: without it every fire is
+// refused with authorization_unavailable. Recorder and Auditor are optional. When the
+// Recorder is also a FireLoader (the trigger manager), the fire is decided on the
+// trigger as stored now, never on the caller's copy.
+type Firer struct {
+	Authorizer FireAuthorizer
+	Engine     RunEngine
+	Recorder   FireRecorder
+	Auditor    FireAuditor
+}
+
+var firerLogger = logging.ForModule("workflow.trigger.fire").WithField("component", "fire")
+
+// Fire authorizes the trigger trig names and starts the pinned version in every target
+// tenant. Only trig's ID is used: the trigger is re-read from the store and the private
+// copy is authorized and run. It returns the first started execution. A refusal returns
+// a *FireRefusedError. The tenants and the version come only from the plan, never from
+// data or the trigger's variables.
+func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	if trig == nil {
+		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
+	}
+	cur, err := f.load(ctx, trig)
+	if errors.Is(err, ErrTriggerGone) {
+		firerLogger.Warn("Trigger fire refused: the trigger no longer exists", "trigger_id", logging.RedactedID(trig.ID))
+		return nil, &FireRefusedError{Reason: FireReasonTriggerNotActive}
+	}
+	if err != nil {
+		firerLogger.Warn("Trigger fire refused: the trigger could not be read",
+			"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		c := *trig
+		f.recordRefusal(ctx, &c, nil, &FireRefusal{Reason: FireReasonAuthorizationUnavailable})
+		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
+	}
+	plan, refusal := f.authorize(ctx, cur)
+	if refusal != nil {
+		f.recordRefusal(ctx, cur, plan, refusal)
+		return nil, &FireRefusedError{Reason: refusal.Reason}
+	}
+	return f.startPlan(ctx, cur, plan, data)
+}
+
+// load returns a private copy of the trigger as stored now.
+func (f *Firer) load(ctx context.Context, trig *Trigger) (*Trigger, error) {
+	if loader, ok := f.Recorder.(FireLoader); ok {
+		return loader.LoadTriggerForFire(ctx, trig.ID)
+	}
+	c := *trig
+	return &c, nil
+}
+
+// startPlan starts plan's version in every target and records the outcome.
+func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	rec := FireRecord{At: time.Now().UTC(), Targets: append([]string(nil), plan.Targets...), Dropped: plan.Dropped}
+	var first *workflow.WorkflowExecution
+	var startErr error
+	for _, target := range plan.Targets {
+		exec, err := f.startRun(trig, plan, target, data)
+		if err != nil {
+			startErr = err
+			continue
+		}
+		if first == nil {
+			first = exec
+		}
+		rec.ExecutionIDs = append(rec.ExecutionIDs, exec.ID)
+	}
+	rec.Outcome = FireOutcomeStarted
+	if first == nil {
+		rec.Outcome, rec.Reason = FireOutcomeFailed, FireReasonStartFailed
+	}
+	f.record(ctx, trig, rec, nil)
+	if first == nil {
+		return nil, startErr
+	}
+	return first, nil
+}
+
+// authorize asks the authorizer; a missing authorizer, or a plan with nothing to run,
+// refuses (fail closed).
+func (f *Firer) authorize(ctx context.Context, trig *Trigger) (*FirePlan, *FireRefusal) {
+	if f.Authorizer == nil || f.Engine == nil {
+		return nil, &FireRefusal{Reason: FireReasonAuthorizationUnavailable}
+	}
+	plan, refusal := f.Authorizer.AuthorizeTriggerFire(ctx, trig)
+	if refusal != nil {
+		return plan, refusal
+	}
+	if plan == nil || plan.Version == nil || len(plan.Targets) == 0 {
+		return plan, &FireRefusal{Reason: FireReasonAuthorizationUnavailable}
+	}
+	return plan, nil
+}
+
+// startRun starts plan's version in target on the owner's authority. The run is
+// detached from the caller: it carries neither the caller's cancellation nor the
+// caller's identity, only the target tenant, the version and the run record. The
+// trigger's timeout bounds the run when it is shorter than the workflow's own.
+func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	vars := make(map[string]interface{}, len(trig.Variables)+len(data))
+	for k, v := range trig.Variables {
+		vars[k] = v
+	}
+	for k, v := range data {
+		vars[k] = v
+	}
+	owner := ""
+	if plan.OwnerTenant != target {
+		owner = plan.OwnerTenant
+	}
+	version := plan.Version.SemanticVersion.String()
+	execCtx := context.WithValue(context.Background(), ctxkeys.TenantID, target)
+	execCtx = workflow.WithExecutingVersionOwnedBy(execCtx, plan.Version, owner)
+	execCtx = workflow.WithRunRecord(execCtx, workflow.RunRecord{
+		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: trig.ID},
+		Authority:   workflow.RunAuthorityOwner,
+		Version:     version,
+		OwnerTenant: owner,
+	})
+	wf := plan.Version.Workflow
+	if trig.Timeout > 0 && (wf.Timeout == 0 || trig.Timeout < wf.Timeout) {
+		wf.Timeout = trig.Timeout
+	}
+	exec, err := f.Engine.ExecuteWorkflow(execCtx, wf, vars)
+	if err != nil {
+		firerLogger.Warn("Trigger run did not start",
+			"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("failed to start workflow %q: %w", trig.WorkflowName, err)
+	}
+	return exec, nil
+}
+
+// recordRefusal stores and audits a refused fire; a refusal with Stop also stops the
+// trigger.
+func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan, refusal *FireRefusal) {
+	now := time.Now().UTC()
+	rec := FireRecord{At: now, Outcome: FireOutcomeRefused, Reason: refusal.Reason}
+	if plan != nil {
+		rec.Dropped = plan.Dropped
+	}
+	var stop *StopRecord
+	if refusal.Stop {
+		stop = &StopRecord{Reason: refusal.Reason, At: now, DecidedOwner: trig.Owner}
+	}
+	firerLogger.Warn("Trigger fire refused",
+		"trigger_id", logging.RedactedID(trig.ID), "reason", logging.SanitizeLogValue(refusal.Reason), "stopped", refusal.Stop)
+	f.record(ctx, trig, rec, stop)
+}
+
+// record stores rec on the trigger and audits it. Failures are logged only: they never
+// change what started or stopped.
+func (f *Firer) record(ctx context.Context, trig *Trigger, rec FireRecord, stop *StopRecord) {
+	if f.Recorder != nil {
+		if err := f.Recorder.RecordTriggerFire(ctx, trig.ID, rec, stop); err != nil {
+			firerLogger.Warn("Trigger fire could not be recorded on the trigger",
+				"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	if f.Auditor != nil {
+		if err := f.Auditor.AuditTriggerFire(ctx, trig, rec, stop != nil); err != nil {
+			firerLogger.Warn("Trigger fire audit failed",
+				"trigger_id", logging.RedactedID(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+}
+
+// LoadTriggerForFire returns a private copy of the trigger as stored now, read fresh
+// from the durable store and registered nowhere. When the record is gone it unregisters
+// and drops this node's copy and returns ErrTriggerGone. A manager without persistence
+// returns a copy of its in-memory trigger.
+func (tm *TriggerManagerImpl) LoadTriggerForFire(ctx context.Context, triggerID string) (*Trigger, error) {
+	if tm.triggerStore == nil {
+		tm.mutex.RLock()
+		defer tm.mutex.RUnlock()
+		existing, ok := tm.triggers[triggerID]
+		if !ok {
+			return nil, ErrTriggerGone
+		}
+		c := *existing
+		return &c, nil
+	}
+	record, err := tm.triggerStore.GetTrigger(ctx, triggerID)
+	if errors.Is(err, business.ErrTriggerNotFound) {
+		tm.dropLocalTrigger(ctx, triggerID)
+		return nil, ErrTriggerGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	return triggerFromRecord(record)
+}
+
+// dropLocalTrigger unregisters and forgets this node's copy of a trigger the store no
+// longer holds.
+func (tm *TriggerManagerImpl) dropLocalTrigger(ctx context.Context, triggerID string) {
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+	existing, ok := tm.triggers[triggerID]
+	if !ok {
+		return
+	}
+	tm.unregisterActiveLocked(ctx, existing, "failed to unregister deleted trigger")
+	delete(tm.triggers, triggerID)
+}
+
+// fireRecordAttempts bounds the read-modify-write retries of RecordTriggerFire when the
+// stored record changes between its read and its conditional write.
+const fireRecordAttempts = 3
+
+// RecordTriggerFire stores rec as the trigger's last fire, as a read-modify-write of the
+// stored record: it re-reads the record, sets only LastFire (and, for a stop, Stopped
+// and status inactive) on that fresh copy, and writes back only the status and the
+// config payload through the store's conditional update (business.TriggerStateUpdater),
+// which applies only to the record as read, never re-creates a deleted one and never
+// touches credentials. A record changed in between is re-read and retried; after
+// fireRecordAttempts the fire record is dropped. A store without the conditional update
+// gets no write at all. The store I/O runs outside the manager lock; the lock is taken
+// only to replace this node's entry. A stop is applied only while the stored trigger
+// still has the owner the decision was made for, and only a stop changes UpdatedAt.
+func (tm *TriggerManagerImpl) RecordTriggerFire(ctx context.Context, triggerID string, rec FireRecord, stop *StopRecord) error {
+	tm.mutex.RLock()
+	store := tm.triggerStore
+	tm.mutex.RUnlock()
+	if store == nil {
+		tm.mutex.Lock()
+		defer tm.mutex.Unlock()
+		return tm.recordFireInMemoryLocked(ctx, triggerID, rec, stop)
+	}
+	updater, ok := store.(business.TriggerStateUpdater)
+	if !ok {
+		tm.logger.WarnCtx(ctx, "Trigger store cannot update a record conditionally; fire recorded on this node only",
+			"trigger_id", logging.RedactedID(triggerID))
+		tm.mutex.Lock()
+		defer tm.mutex.Unlock()
+		return tm.recordFireInMemoryLocked(ctx, triggerID, rec, stop)
+	}
+	for attempt := 0; attempt < fireRecordAttempts; attempt++ {
+		stored, stopping, written, err := writeFireRecord(ctx, store, updater, triggerID, rec, stop)
+		if err != nil || stored == nil {
+			return err
+		}
+		if written {
+			tm.mutex.Lock()
+			tm.mirrorFireRecordLocked(ctx, triggerID, stored, stopping)
+			tm.mutex.Unlock()
+			return nil
+		}
+	}
+	return fmt.Errorf("trigger changed while its fire was recorded; fire record dropped")
+}
+
+// writeFireRecord is one read-modify-write attempt. It returns the trigger as written,
+// whether the write stops it and whether the conditional write applied; a nil trigger
+// means the record is gone.
+func writeFireRecord(ctx context.Context, store business.TriggerStore, updater business.TriggerStateUpdater, triggerID string, rec FireRecord, stop *StopRecord) (*Trigger, bool, bool, error) {
+	record, err := store.GetTrigger(ctx, triggerID)
+	if errors.Is(err, business.ErrTriggerNotFound) {
+		return nil, false, false, nil
+	}
+	if err != nil {
+		return nil, false, false, fmt.Errorf("failed to read trigger for its fire record: %w", err)
+	}
+	stored, err := triggerFromRecord(record)
+	if err != nil {
+		return nil, false, false, err
+	}
+	stopping := applyFireRecord(stored, rec, stop)
+	payload, err := marshalTriggerConfig(stored)
+	if err != nil {
+		return nil, false, false, err
+	}
+	newUpdatedAt := time.Time{}
+	if stopping {
+		newUpdatedAt = stored.UpdatedAt
+	}
+	written, err := updater.UpdateTriggerState(ctx, record.ID, record.UpdatedAt, string(stored.Status), payload, newUpdatedAt)
+	return stored, stopping, written, err
+}
+
+// applyFireRecord sets rec, and a stop when it still applies, on stored. It reports
+// whether the trigger is being stopped.
+func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
+	last := rec
+	last.Since = last.At
+	if prev := stored.LastFire; prev != nil && prev.Outcome == rec.Outcome && prev.Reason == rec.Reason && !prev.Since.IsZero() {
+		last.Since = prev.Since
+	}
+	stored.LastFire = &last
+	if stop == nil || stop.DecidedOwner == "" || stored.Owner != stop.DecidedOwner {
+		return false
+	}
+	s := *stop
+	s.DecidedOwner = ""
+	stored.Stopped = &s
+	stored.Status = TriggerStatusInactive
+	// Microseconds: the PostgreSQL store keeps that precision, so this node's copy
+	// compares equal to what was written.
+	stored.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	return true
+}
+
+// mirrorFireRecordLocked replaces this node's entry with a copy carrying the written
+// fire record and, for a stop, the stop, the inactive status and the written UpdatedAt;
+// a stopped trigger is unregistered. Caller holds tm.mutex.
+func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, triggerID string, stored *Trigger, stopping bool) {
+	existing, ok := tm.triggers[triggerID]
+	if !ok {
+		return
+	}
+	next := *existing
+	next.LastFire = stored.LastFire
+	if stopping {
+		next.Stopped, next.Status, next.UpdatedAt = stored.Stopped, stored.Status, stored.UpdatedAt
+	}
+	tm.triggers[triggerID] = &next
+	if next.Status != existing.Status {
+		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+	}
+}
+
+// recordFireInMemoryLocked is RecordTriggerFire for a manager without persistence.
+func (tm *TriggerManagerImpl) recordFireInMemoryLocked(ctx context.Context, triggerID string, rec FireRecord, stop *StopRecord) error {
+	existing, ok := tm.triggers[triggerID]
+	if !ok {
+		return nil
+	}
+	next := *existing
+	stopping := applyFireRecord(&next, rec, stop)
+	tm.triggers[triggerID] = &next
+	if stopping {
+		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+	}
+	return nil
+}

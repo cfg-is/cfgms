@@ -52,6 +52,7 @@ var exemptCases = []exemptCase{
 	// reads do not.
 	{http.MethodPost, "/api/v1/triggers", "/api/v1/triggers", "trigger:create", "trigger", "create", true},
 	{http.MethodPut, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:update", "trigger", "update", true},
+	{http.MethodPost, "/api/v1/triggers/{id}/claim", "/api/v1/triggers/t1/claim", "trigger:update", "trigger", "update", true},
 	{http.MethodPost, "/api/v1/triggers/{id}/enable", "/api/v1/triggers/t1/enable", "trigger:manage", "trigger", "manage", true},
 	{http.MethodPost, "/api/v1/triggers/{id}/execute", "/api/v1/triggers/t1/execute", "trigger:manage", "trigger", "manage", true},
 	{http.MethodDelete, "/api/v1/triggers/{id}", "/api/v1/triggers/t1", "trigger:manage", "trigger", "manage", false},

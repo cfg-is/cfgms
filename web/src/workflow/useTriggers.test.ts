@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+/*
+ * Trigger ownership helpers (Issue #6490): reason sentences, version check, the
+ * new trigger fields, claim, run now, the latest published version and the
+ * attention filter of useTriggerList. Real functions and hooks; only fetch is stubbed.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { parseTriggerItem, useTriggerList } from './useWorkflows.ts'
+import {
+  TriggerRequestError,
+  claimTrigger,
+  isPinnableVersion,
+  latestPublishedVersion,
+  runTriggerNow,
+  saveTrigger,
+  triggerErrorMessage,
+  triggerReasonSentence,
+} from './useTriggers.ts'
+
+const fetchMock = vi.fn<typeof fetch>()
+
+beforeEach(() => {
+  vi.stubGlobal('fetch', fetchMock)
+  fetchMock.mockReset()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+
+describe('triggerReasonSentence', () => {
+  const codes = [
+    'trigger_not_active',
+    'owner_unknown',
+    'no_pinned_version',
+    'owner_deleted',
+    'owner_disabled',
+    'owner_lost_access',
+    'version_not_found',
+    'version_not_verified',
+    'authorization_unavailable',
+    'start_failed',
+    'not_a_person',
+    'not_owner',
+    'permission_missing',
+    'not_pinned',
+    'version_not_published',
+    'scope_unsupported',
+    'authority_unsupported',
+    'audit_failed',
+  ]
+
+  it.each(codes)('gives %s a sentence of its own', (code) => {
+    const s = triggerReasonSentence(code)
+    expect(s).not.toBe(code)
+    expect(s).toMatch(/\.$/)
+  })
+
+  it('gives every code a different sentence, except the two "not pinned" codes, which share one', () => {
+    expect(new Set(codes.map(triggerReasonSentence)).size).toBe(codes.length - 1)
+    expect(triggerReasonSentence('no_pinned_version')).toBe(triggerReasonSentence('not_pinned'))
+  })
+
+  it('words the pinning and start codes as the contract says', () => {
+    expect(triggerReasonSentence('no_pinned_version')).toBe('No pinned version. Pin a published version to let it run.')
+    expect(triggerReasonSentence('not_pinned')).toBe('No pinned version. Pin a published version to let it run.')
+    expect(triggerReasonSentence('version_not_verified')).toBe(
+      'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.',
+    )
+    expect(triggerReasonSentence('start_failed')).toBe('The run could not be started.')
+  })
+
+  it('says what the owner must do for not_owner', () => {
+    expect(triggerReasonSentence('not_owner')).toBe(
+      'Only the owner can change this trigger. Claim it to take it over.',
+    )
+  })
+
+  it('answers an unknown code with the code itself', () => {
+    expect(triggerReasonSentence('something_new')).toBe('something_new')
+    expect(triggerReasonSentence('')).toBe('')
+  })
+})
+
+describe('triggerErrorMessage', () => {
+  it('uses the sentence of a known code', () => {
+    expect(triggerErrorMessage({ status: 403, code: 'permission_missing', message: 'x', holders: [] }, 'fb')).toBe(
+      triggerReasonSentence('permission_missing'),
+    )
+  })
+
+  it('uses the controller text for an unknown code, then the fallback', () => {
+    expect(triggerErrorMessage({ status: 400, code: 'other', message: 'Bad thing.', holders: [] }, 'fb')).toBe('Bad thing.')
+    expect(triggerErrorMessage({ status: 400, code: '', message: '', holders: [] }, 'fb')).toBe('fb')
+  })
+})
+
+describe('isPinnableVersion', () => {
+  it('accepts MAJOR.MINOR.PATCH only', () => {
+    expect(isPinnableVersion('1.2.0')).toBe(true)
+    expect(isPinnableVersion('10.0.31')).toBe(true)
+    expect(isPinnableVersion('1.2')).toBe(false)
+    expect(isPinnableVersion('v1.2.0')).toBe(false)
+    expect(isPinnableVersion('1.2.0-rc1')).toBe(false)
+    expect(isPinnableVersion('01.2.0')).toBe(false)
+    expect(isPinnableVersion('')).toBe(false)
+  })
+})
+
+describe('parseTriggerItem — ownership fields', () => {
+  it('reads owner, pinned version, authority, scope, attention, stopped and last fire', () => {
+    const t = parseTriggerItem({
+      id: 't1',
+      name: 'n',
+      type: 'schedule',
+      status: 'active',
+      owner: 'acct-7',
+      workflow_version: '1.2.0',
+      authority: { kind: 'owner' },
+      scope: { mode: 'own' },
+      authorized_by: 'acct-7',
+      authorized_at: '2026-12-01T10:00:00Z',
+      attention: ['stopped', 42],
+      stopped: { reason: 'owner_disabled', at: '2026-12-02T10:00:00Z' },
+      last_fire: {
+        at: '2026-12-02T09:00:00Z',
+        outcome: 'refused',
+        reason: 'owner_disabled',
+        targets: ['tenant-a'],
+        dropped: [{ tenant: 'tenant-b', reason: 'owner_lost_access' }, 'bad'],
+        execution_ids: ['e1'],
+      },
+    })
+    expect(t).toMatchObject({
+      owner: 'acct-7',
+      workflow_version: '1.2.0',
+      authority: { kind: 'owner' },
+      scope: { mode: 'own' },
+      authorized_by: 'acct-7',
+      authorized_at: '2026-12-01T10:00:00Z',
+      attention: ['stopped'],
+      stopped: { reason: 'owner_disabled', at: '2026-12-02T10:00:00Z' },
+      last_fire: {
+        at: '2026-12-02T09:00:00Z',
+        outcome: 'refused',
+        reason: 'owner_disabled',
+        targets: ['tenant-a'],
+        dropped: [{ tenant: 'tenant-b', reason: 'owner_lost_access' }],
+        execution_ids: ['e1'],
+      },
+    })
+  })
+
+  it('leaves every new field absent for an old controller', () => {
+    const t = parseTriggerItem({ id: 't1', name: 'n', type: 'manual', status: 'active' })!
+    for (const k of ['owner', 'workflow_version', 'authority', 'scope', 'authorized_by', 'authorized_at', 'attention', 'stopped', 'last_fire']) {
+      expect(k in t).toBe(false)
+    }
+  })
+})
+
+describe('saveTrigger', () => {
+  it('creates with POST and updates with PUT, sending the body as given', async () => {
+    fetchMock.mockResolvedValue(json(200, { id: 't1' }))
+    await saveTrigger(null, { name: 'n', workflow_version: '1.0.0' })
+    await saveTrigger('t 1', { name: 'n', workflow_version: '1.0.0' })
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/triggers')
+    expect(fetchMock.mock.calls[0]![1]!.method).toBe('POST')
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/v1/triggers/t%201')
+    expect(fetchMock.mock.calls[1]![1]!.method).toBe('PUT')
+    expect(JSON.parse(String(fetchMock.mock.calls[1]![1]!.body))).toEqual({ name: 'n', workflow_version: '1.0.0' })
+  })
+
+  it('throws a TriggerRequestError carrying the code and its sentence', async () => {
+    fetchMock.mockResolvedValue(json(409, { error: 'not the owner', code: 'not_owner' }))
+    const err = await saveTrigger('t1', { name: 'n' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(TriggerRequestError)
+    expect((err as TriggerRequestError).code).toBe('not_owner')
+    expect((err as TriggerRequestError).message).toBe(triggerReasonSentence('not_owner'))
+  })
+})
+
+describe('claimTrigger', () => {
+  it('posts the version to the claim route and answers the trigger', async () => {
+    fetchMock.mockResolvedValue(json(200, { id: 't/1', name: 'n', type: 'manual', status: 'active', owner: 'me', workflow_version: '1.2.0' }))
+    const t = await claimTrigger('t/1', '1.2.0')
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/triggers/t%2F1/claim')
+    expect(fetchMock.mock.calls[0]![1]!.method).toBe('POST')
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toEqual({ workflow_version: '1.2.0' })
+    expect(t?.owner).toBe('me')
+  })
+
+  it('shows the controller text, as text, for an unknown code', async () => {
+    fetchMock.mockResolvedValue(json(400, { error: '<b>odd</b>', code: 'new_code' }))
+    await expect(claimTrigger('t1', '1.0.0')).rejects.toThrow('<b>odd</b>')
+  })
+})
+
+describe('runTriggerNow', () => {
+  it('answers a refused fire with the reason sentence', async () => {
+    fetchMock.mockResolvedValue(json(409, { error: 'refused', code: 'owner_disabled' }))
+    await expect(runTriggerNow('t1')).rejects.toThrow(triggerReasonSentence('owner_disabled'))
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/triggers/t1/execute')
+  })
+})
+
+describe('latestPublishedVersion', () => {
+  it('answers the latest stored version when it carries a publication', async () => {
+    fetchMock.mockResolvedValue(
+      json(200, { name: 'wf', version: '1.3.0', publication: { signer_account_id: 'a', signed_at: '2026-01-01T00:00:00Z' } }),
+    )
+    await expect(latestPublishedVersion('wf x')).resolves.toBe('1.3.0')
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/workflows/wf%20x')
+  })
+
+  it('answers null when the latest version is not published or the read fails', async () => {
+    fetchMock.mockResolvedValueOnce(json(200, { name: 'wf', version: '1.3.0' }))
+    await expect(latestPublishedVersion('wf')).resolves.toBeNull()
+    fetchMock.mockResolvedValueOnce(json(404, { error: 'no' }))
+    await expect(latestPublishedVersion('wf')).resolves.toBeNull()
+    fetchMock.mockRejectedValueOnce(new Error('down'))
+    await expect(latestPublishedVersion('wf')).resolves.toBeNull()
+  })
+})
+
+describe('useTriggerList — attention filter and row replace', () => {
+  it('asks for ?attention=any when filtered', async () => {
+    fetchMock.mockResolvedValue(json(200, { triggers: [] }))
+    const { result } = renderHook(() => useTriggerList('any'))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/triggers?attention=any')
+  })
+
+  it('replaces one row with a trigger the controller answered', async () => {
+    fetchMock.mockResolvedValue(
+      json(200, { triggers: [{ id: 't1', name: 'a', type: 'manual', status: 'active' }, { id: 't2', name: 'b', type: 'manual', status: 'active' }] }),
+    )
+    const { result } = renderHook(() => useTriggerList())
+    await waitFor(() => expect(result.current.triggers).toHaveLength(2))
+    act(() => result.current.replace({ id: 't2', name: 'b', type: 'manual', status: 'active', owner: 'me' }))
+    expect(result.current.triggers[1]!.owner).toBe('me')
+    expect(result.current.triggers[0]!.owner).toBeUndefined()
+  })
+})

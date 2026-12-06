@@ -364,3 +364,27 @@ func TestDatabaseProvider_CreateTriggerStore(t *testing.T) {
 		_ = s.Close()
 	}
 }
+
+// TestDatabaseTriggerStore_UpdateTriggerStateIsConditional: the conditional update applies
+// to an unchanged record only and never re-creates a deleted one.
+func TestDatabaseTriggerStore_UpdateTriggerStateIsConditional(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-cas", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "pg-cas")
+	require.NoError(t, err)
+	ok, err := store.UpdateTriggerState(ctx, "pg-cas", read.UpdatedAt, "inactive", []byte(`{"v":2}`), time.Time{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	after, err := store.GetTrigger(ctx, "pg-cas")
+	require.NoError(t, err)
+	assert.Equal(t, "inactive", after.Status)
+	assert.True(t, after.UpdatedAt.Equal(read.UpdatedAt))
+	ok, err = store.UpdateTriggerState(ctx, "pg-cas", read.UpdatedAt.Add(-time.Second), "active", nil, time.Time{})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	require.NoError(t, store.DeleteTrigger(ctx, "pg-cas"))
+	ok, err = store.UpdateTriggerState(ctx, "pg-cas", read.UpdatedAt, "active", nil, time.Time{})
+	require.NoError(t, err)
+	assert.False(t, ok)
+}

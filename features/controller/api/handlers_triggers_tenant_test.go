@@ -480,7 +480,9 @@ func TestTriggers_RecordsOwnerThroughAPI(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	assert.Equal(t, "alice", got.CreatedBy)
 	assert.Equal(t, "bob", got.UpdatedBy)
-	assert.False(t, got.Ownerless)
-	assert.NotContains(t, rec.Body.String(), "ownerless", "an owned trigger carries no ownerless marker")
+	// This fixture installs no set-up authorizer: the creator is recorded, but such a
+	// trigger has no owner, so the fire-time check refuses it.
+	assert.True(t, got.Ownerless)
+	assert.Empty(t, got.Owner)
 	_ = mgr
 }

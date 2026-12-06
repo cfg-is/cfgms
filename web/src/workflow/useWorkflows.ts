@@ -219,6 +219,32 @@ export interface TriggerItem {
   updated_at?: string
   schedule?: { cron_expression: string }
   webhook?: { path: string }
+  /*
+   * Ownership and pinning (Issue #6490). Every field is absent on a controller that
+   * predates them, so the list renders as before.
+   */
+  /** Account ID of the person who set the trigger up; absent or empty = unknown. */
+  owner?: string
+  /** The published version the trigger always runs (MAJOR.MINOR.PATCH); absent = not pinned. */
+  workflow_version?: string
+  authority?: { kind: string; grant_id?: string }
+  scope?: { mode: string; tenants?: string[] }
+  authorized_by?: string
+  authorized_at?: string
+  /** Any of owner_unknown, not_pinned, stopped. */
+  attention?: string[]
+  /** Set when the controller stopped the trigger; reason is a fire-time code. */
+  stopped?: { reason: string; at: string }
+  last_fire?: TriggerLastFire
+}
+
+export interface TriggerLastFire {
+  at: string
+  outcome: string
+  reason?: string
+  targets?: string[]
+  dropped?: { tenant: string; reason: string }[]
+  execution_ids?: string[]
 }
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
@@ -434,12 +460,62 @@ export function parseExecutionList(data: unknown): WorkflowExecution[] {
   return list
 }
 
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+}
+
+function obj(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function parseLastFire(value: unknown): TriggerLastFire | null {
+  const r = obj(value)
+  if (r === null || str(r.at) === '' || str(r.outcome) === '') return null
+  const fire: TriggerLastFire = { at: str(r.at), outcome: str(r.outcome) }
+  if (str(r.reason) !== '') fire.reason = str(r.reason)
+  if (Array.isArray(r.targets)) fire.targets = strings(r.targets)
+  if (Array.isArray(r.dropped)) {
+    fire.dropped = r.dropped.flatMap((d) => {
+      const e = obj(d)
+      return e !== null && str(e.tenant) !== '' ? [{ tenant: str(e.tenant), reason: str(e.reason) }] : []
+    })
+  }
+  if (Array.isArray(r.execution_ids)) fire.execution_ids = strings(r.execution_ids)
+  return fire
+}
+
+/* Adds the ownership fields (Issue #6490) the controller sent; absent ones stay absent. */
+function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): TriggerItem {
+  if (typeof r.owner === 'string') t.owner = r.owner
+  if (str(r.workflow_version) !== '') t.workflow_version = str(r.workflow_version)
+  const authority = obj(r.authority)
+  if (authority !== null && str(authority.kind) !== '') {
+    t.authority = { kind: str(authority.kind) }
+    if (str(authority.grant_id) !== '') t.authority.grant_id = str(authority.grant_id)
+  }
+  const scope = obj(r.scope)
+  if (scope !== null && str(scope.mode) !== '') {
+    t.scope = { mode: str(scope.mode) }
+    if (Array.isArray(scope.tenants)) t.scope.tenants = strings(scope.tenants)
+  }
+  if (str(r.authorized_by) !== '') t.authorized_by = str(r.authorized_by)
+  if (str(r.authorized_at) !== '') t.authorized_at = str(r.authorized_at)
+  if (Array.isArray(r.attention)) t.attention = strings(r.attention)
+  const stopped = obj(r.stopped)
+  if (stopped !== null) t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
+  const lastFire = parseLastFire(r.last_fire)
+  if (lastFire !== null) t.last_fire = lastFire
+  return t
+}
+
 export function parseTriggerItem(value: unknown): TriggerItem | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
   const id = str(r.id)
   if (!id) return null
-  return {
+  return addTriggerOwnership({
     id,
     name: str(r.name),
     description: r.description !== undefined ? str(r.description) : undefined,
@@ -461,7 +537,7 @@ export function parseTriggerItem(value: unknown): TriggerItem | null {
       typeof r.webhook === 'object' && r.webhook !== null
         ? { path: str((r.webhook as Record<string, unknown>).path) }
         : undefined,
-  }
+  }, r)
 }
 
 export function parseTriggerList(data: unknown): TriggerItem[] {
@@ -785,17 +861,31 @@ export interface UseTriggerListResult {
   loading: boolean
   error: string | null
   retry: () => void
+  /** Puts a trigger the controller answered (a claim) in place of the listed row with its ID. */
+  replace: (trigger: TriggerItem) => void
 }
 
-export function useTriggerList(): UseTriggerListResult {
+/*
+ * attention: 'any' (or one marker) lists only the triggers that need attention
+ * (GET /api/v1/triggers?attention=...); undefined lists all of them.
+ */
+export function useTriggerList(attention?: string): UseTriggerListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<TriggerItem[]> | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `triggers:${attempt}`
+  const filter = attention ?? ''
+  const key = `triggers:${filter}:${attempt}`
+  const replace = useCallback((trigger: TriggerItem) => {
+    setOutcome((prev) =>
+      prev?.data === undefined
+        ? prev
+        : { ...prev, data: prev.data.map((t) => (t.id === trigger.id ? trigger : t)) },
+    )
+  }, [])
 
   useEffect(() => {
     let cancelled = false
-    apiFetch('/api/v1/triggers')
+    apiFetch(filter === '' ? '/api/v1/triggers' : `/api/v1/triggers?attention=${encodeURIComponent(filter)}`)
       .then(async (response) => {
         if (!response.ok)
           throw new Error(`GET /api/v1/triggers — ${response.status}`)
@@ -820,7 +910,7 @@ export function useTriggerList(): UseTriggerListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, filter, attempt])
 
   const current = outcome?.key === key ? outcome : null
   return {
@@ -828,5 +918,6 @@ export function useTriggerList(): UseTriggerListResult {
     loading: current === null,
     error: current?.error ?? null,
     retry,
+    replace,
   }
 }

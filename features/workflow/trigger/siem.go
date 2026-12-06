@@ -210,7 +210,7 @@ func (sp *SIEMProcessor) UnregisterSIEMTrigger(ctx context.Context, triggerID st
 
 	if _, exists := sp.siemTriggers[triggerID]; !exists {
 		logger.WarnCtx(ctx, "Attempted to unregister non-existent SIEM trigger",
-			"trigger_id", triggerID)
+			"trigger_id", logging.RedactedID(triggerID))
 		return fmt.Errorf("SIEM trigger %s is not registered", triggerID)
 	}
 
@@ -220,7 +220,7 @@ func (sp *SIEMProcessor) UnregisterSIEMTrigger(ctx context.Context, triggerID st
 	delete(sp.aggregationWindows, triggerID)
 
 	logger.InfoCtx(ctx, "SIEM trigger unregistered successfully",
-		"trigger_id", triggerID)
+		"trigger_id", logging.RedactedID(triggerID))
 
 	return nil
 }

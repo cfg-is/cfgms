@@ -579,8 +579,8 @@ func TestTriggerManagerImpl_DeleteTrigger(t *testing.T) {
 
 func TestTriggerManagerImpl_GetTrigger(t *testing.T) {
 	h := newTriggerHarness(t)
-	// A principal on the context makes the created trigger owned; without one it
-	// is reported as ownerless (see TestTriggers_OwnerlessMarkedOnReadOnly).
+	// The harness installs no set-up authorizer, so the created trigger has no owner
+	// even with a principal on the context (setup.go authorizeSetup).
 	ctx := contextWithTenantAndPrincipal("tenant-test", "test-principal")
 
 	trigger := &Trigger{
@@ -590,6 +590,13 @@ func TestTriggerManagerImpl_GetTrigger(t *testing.T) {
 		WorkflowName: "test-workflow",
 	}
 	require.NoError(t, h.manager.CreateTrigger(ctx, trigger))
+	// A returned trigger carries the default scope and authority and its attention
+	// markers (ADR-036 Amendment 3); the stored one does not.
+	want := *trigger
+	want.Scope = &TriggerScope{Mode: ScopeModeOwn}
+	want.Authority = &TriggerAuthority{Kind: AuthorityOwner}
+	want.Ownerless = true
+	want.Attention = []string{AttentionOwnerUnknown, AttentionNotPinned}
 
 	tests := []struct {
 		name        string
@@ -601,7 +608,7 @@ func TestTriggerManagerImpl_GetTrigger(t *testing.T) {
 		{
 			name:        "get existing trigger",
 			triggerID:   "test-1",
-			expected:    trigger,
+			expected:    &want,
 			expectError: false,
 		},
 		{
@@ -806,7 +813,9 @@ func TestTriggerManagerImpl_EnableDisableTrigger(t *testing.T) {
 
 	t.Run("disable trigger", func(t *testing.T) {
 		require.NoError(t, h.manager.DisableTrigger(ctx, "test-1"))
-		assert.Equal(t, TriggerStatusInactive, trigger.Status)
+		disabled, err := h.manager.GetTrigger(ctx, "test-1")
+		require.NoError(t, err)
+		assert.Equal(t, TriggerStatusInactive, disabled.Status)
 		assert.NotContains(t, h.scheduler.GetScheduledTriggers(), "test-1",
 			"disabled trigger must be removed from the scheduler")
 
@@ -1608,6 +1617,7 @@ func contextWithTenantAndPrincipal(tenantID, principal string) context.Context {
 // CreatedBy and sets UpdatedBy, and both survive a reload from the trigger store.
 func TestTriggers_RecordOwner(t *testing.T) {
 	h := newTriggerHarness(t)
+	h.manager.SetSetupAuthorizer(allowAllAuthorizer{})
 	const tenant = "tenant-owner"
 	creatorCtx := contextWithTenantAndPrincipal(tenant, "alice")
 	updaterCtx := contextWithTenantAndPrincipal(tenant, "bob")
@@ -1674,6 +1684,7 @@ func TestTriggers_RecordOwner(t *testing.T) {
 // ownerless on Get and List, without the marker mutating stored state.
 func TestTriggers_OwnerlessMarkedOnReadOnly(t *testing.T) {
 	h := newTriggerHarness(t)
+	h.manager.SetSetupAuthorizer(allowAllAuthorizer{})
 	const tenant = "tenant-legacy"
 	// No principal on the context: the trigger has no recorded creator, exactly
 	// like one stored by a release that never set CreatedBy.
@@ -1699,7 +1710,8 @@ func TestTriggers_OwnerlessMarkedOnReadOnly(t *testing.T) {
 	got, err := h.manager.GetTrigger(ctx, "legacy-1")
 	require.NoError(t, err)
 	assert.True(t, got.Ownerless)
-	assert.Contains(t, h.scheduler.GetScheduledTriggers(), "legacy-1", "an ownerless trigger keeps firing")
+	assert.Contains(t, h.scheduler.GetScheduledTriggers(), "legacy-1",
+		"an ownerless trigger stays registered; the fire-time check refuses its fires")
 
 	listed, err := h.manager.ListTriggers(ctx, nil)
 	require.NoError(t, err)
