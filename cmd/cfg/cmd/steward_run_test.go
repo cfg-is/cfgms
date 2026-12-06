@@ -137,6 +137,7 @@ func saveStewardRunGlobals(t *testing.T) {
 	origParams := stewardRunParams
 	origWait := stewardRunWait
 	origSkipOffline := stewardRunSkipOffline
+	origRunTenant := stewardRunTenant
 	origWaitTimeout := stewardRunWaitTimeout
 	origShell := stewardRunShell
 	origDevice := stewardRunResultDevice
@@ -164,6 +165,7 @@ func saveStewardRunGlobals(t *testing.T) {
 		stewardRunParams = origParams
 		stewardRunWait = origWait
 		stewardRunSkipOffline = origSkipOffline
+		stewardRunTenant = origRunTenant
 		stewardRunWaitTimeout = origWaitTimeout
 		stewardRunShell = origShell
 		stewardRunResultDevice = origDevice
@@ -227,6 +229,60 @@ func TestStewardRunScript_AsyncReturnsRunID(t *testing.T) {
 	assert.Equal(t, "my-script", body["script_id"])
 	assert.Equal(t, "os:linux", body["target"])
 	assert.Equal(t, "v2", body["script_version"])
+}
+
+func TestStewardRunScript_TenantFlagSentAsEscapedQuery(t *testing.T) {
+	var rawQuery string
+	var query map[string][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		query = r.URL.Query()
+		writeRunAPIResponse(w, map[string]string{"run_id": "run-tenant"})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunScript = "my-script"
+	stewardRunTenant = "msp a&x=1"
+
+	_ = captureStdout(t, func() {
+		require.NoError(t, runRunScript(stewardRunScriptCmd, []string{}))
+	})
+
+	assert.Equal(t, "tenant=msp+a%26x%3D1", rawQuery)
+	assert.Equal(t, []string{"msp a&x=1"}, query["tenant"])
+	assert.Len(t, query, 1, "the tenant is the only query parameter")
+}
+
+func TestStewardRunScript_NoTenantFlagSendsNoQuery(t *testing.T) {
+	var rawQuery string
+	var requestBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		requestBody, _ = io.ReadAll(r.Body)
+		writeRunAPIResponse(w, map[string]string{"run_id": "run-no-tenant"})
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunScript = "my-script"
+
+	_ = captureStdout(t, func() {
+		require.NoError(t, runRunScript(stewardRunScriptCmd, []string{}))
+	})
+
+	assert.Empty(t, rawQuery)
+	assert.NotContains(t, string(requestBody), "tenant")
+}
+
+func TestStewardRunScript_TenantFlagRegistered(t *testing.T) {
+	flag := stewardRunScriptCmd.Flags().Lookup("tenant")
+	require.NotNil(t, flag)
+	assert.Equal(t, "Tenant to run in (root-scoped callers)", flag.Usage)
 }
 
 func TestStewardRunScript_NonOKStatusReturnsError(t *testing.T) {

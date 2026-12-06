@@ -786,13 +786,36 @@ paths:
         value. A missing script_id is 400 MISSING_SCRIPT_ID. The script is read
         once from the caller's tenant library before the run is created, and the
         run is pinned to the version read: every matched steward receives exactly
-        that version or nothing. A caller without a tenant is 400
-        TENANT_REQUIRED. An unknown script or script_version is 404
-        SCRIPT_NOT_FOUND and creates no run. A controller with no script library
-        configured answers 503 SERVICE_UNAVAILABLE.
+        that version or nothing. A tenant-scoped caller runs in its own tenant
+        and the tenant query parameter is not read for it. A root-scoped caller
+        names the tenant to run in with the tenant query parameter, through the
+        ADR-025 tenant crossing: the root tenant needs none, a tenant below the
+        root needs an active crossing (otherwise 401 with a WWW-Authenticate
+        tenant-crossing challenge) and an unknown tenant, or one the caller may not act in, is 404
+        TENANT_NOT_FOUND.
+        The run then acts in that tenant: script, privilege metadata, pin and run
+        record, and the selector matches only its devices; an explicit id target
+        outside the tenant's subtree is 403 FORBIDDEN. A root-scoped caller that
+        names no tenant is 400 TENANT_REQUIRED. The run is authorized when it is queued: a crossing that ends before an
+        offline device connects does not withdraw an execution already queued. A script or script_version that
+        does not exist, or that cannot name a stored script, is 404
+        SCRIPT_NOT_FOUND and creates no run. A library read that fails for any
+        other reason is 500 INTERNAL_ERROR with the generic message Failed to
+        read script. A controller with no script library configured answers 503
+        SERVICE_UNAVAILABLE.
       operationId: postRunScript
       tags:
         - Steward Actions
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: >-
+            Tenant to run in. Read only for a root-scoped caller; ignored for a
+            tenant-scoped caller. A tenant below the root needs an active tenant
+            crossing.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -824,8 +847,16 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: FORBIDDEN; an explicit id target is outside the caller's tenant subtree
         '404':
-          description: SCRIPT_NOT_FOUND; the script or the named version is not in the caller's tenant library
+          description: >-
+            SCRIPT_NOT_FOUND (the script or the named version does not exist in
+            the tenant library, or the id or version cannot name a stored script)
+            or TENANT_NOT_FOUND (the tenant named by a root-scoped caller does not
+            exist or the caller may not act in it)
+        '500':
+          description: INTERNAL_ERROR; the library could not be read for a reason other than the script not existing. The message is the generic Failed to read script
         '503':
           description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, or no script library is configured
 

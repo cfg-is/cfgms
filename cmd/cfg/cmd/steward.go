@@ -151,6 +151,7 @@ var (
 	stewardRunWaitTimeout  time.Duration
 	stewardRunShell        string
 	stewardRunResultDevice string
+	stewardRunTenant       string
 )
 
 // Package-level vars for steward exec. Declared separately from run-command
@@ -780,6 +781,7 @@ func init() {
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunWait, "wait", false, "Block until all jobs reach terminal state")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Skip offline stewards instead of queuing for them")
 	stewardRunScriptCmd.Flags().DurationVar(&stewardRunWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait when --wait is set")
+	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in (root-scoped callers)")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
 
 	// run-command flags
@@ -1654,6 +1656,31 @@ type runJobRecord struct {
 // run-script
 // ---------------------------------------------------------------------------
 
+// runScriptPath is the run-script endpoint, naming the tenant to run in only when one is set.
+func runScriptPath(tenant string) string {
+	if tenant == "" {
+		return "/api/v1/runs/script"
+	}
+	return "/api/v1/runs/script?tenant=" + url.QueryEscape(tenant)
+}
+
+// resolveRunScriptTargets resolves the --target selector to the stewards it matches
+// and asks for confirmation when it matches more than one. With no target it returns
+// no matches.
+func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
+	if stewardRunTarget == "" {
+		return nil, nil
+	}
+	matches, err := resolveOrFailFast(context.Background(), client, stewardRunTarget)
+	if err != nil {
+		return nil, err
+	}
+	if err := confirmMultiHost(matches, stewardYes); err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
 func runRunScript(_ *cobra.Command, _ []string) error {
 	params, err := parseRunParams(stewardRunParams)
 	if err != nil {
@@ -1665,15 +1692,9 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	var matches []StewardInfo
-	if stewardRunTarget != "" {
-		matches, err = resolveOrFailFast(context.Background(), client, stewardRunTarget)
-		if err != nil {
-			return err
-		}
-		if err := confirmMultiHost(matches, stewardYes); err != nil {
-			return err
-		}
+	matches, err := resolveRunScriptTargets(client)
+	if err != nil {
+		return err
 	}
 
 	reqBody := map[string]interface{}{
@@ -1689,7 +1710,7 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to encode request: %w", err)
 	}
 
-	resp, err := client.doRequest(context.Background(), http.MethodPost, "/api/v1/runs/script", bytes.NewReader(bodyJSON))
+	resp, err := client.doRequest(context.Background(), http.MethodPost, runScriptPath(stewardRunTenant), bytes.NewReader(bodyJSON))
 	if err != nil {
 		return fmt.Errorf("failed to submit run: %w", err)
 	}
