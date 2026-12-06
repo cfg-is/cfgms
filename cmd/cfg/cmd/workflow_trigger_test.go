@@ -610,52 +610,14 @@ func TestWorkflowTriggerEnable_AnswersPresenceChallenge(t *testing.T) {
 }
 
 func testWorkflowTriggerEnableAnswersPresenceChallenge(t *testing.T, id, path string) {
-	const challenge = `CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="trigger:manage"`
 	pc := newPresenceController(t)
-	var mu sync.Mutex
-	var tokens []string
-	inner := pc.f.srv.Config.Handler
-	pc.f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() != path {
-			inner.ServeHTTP(w, r)
-			return
-		}
-		session, ok := pc.session(w, r)
-		if !ok {
-			return
-		}
-		token := r.Header.Get("X-Presence-Token")
-		pc.mu.Lock()
-		rec, live := pc.tokens[token]
-		delete(pc.tokens, token)
-		pc.mu.Unlock()
-		mu.Lock()
-		tokens = append(tokens, token)
-		mu.Unlock()
-		want := PresenceActionBinding{Method: r.Method, Path: r.URL.EscapedPath(), BodyHash: sha256Hex(nil), PermissionID: "trigger:manage"}
-		if token == "" || !live || rec.principal != session || rec.action != want {
-			w.Header().Set("WWW-Authenticate", challenge)
-			pc.f.fail(w, http.StatusUnauthorized, "step_up_required")
-			return
-		}
-		pc.f.reply(w, http.StatusOK, map[string]string{"trigger_id": id, "status": "active"})
-	})
-	forbidPresenceRelay(t)
-	t.Chdir(t.TempDir())
+	g := guardPresenceRoute(t, pc, path, "trigger:manage", http.StatusOK, map[string]string{"trigger_id": id, "status": "active"})
 
 	out, err := runTriggerCmd(t, "workflow", "trigger", "enable", id, "--authenticator", "agent-1")
 	require.NoError(t, err)
 
 	assert.Equal(t, "Trigger "+id+" enabled (status: active)\n", out)
-	begins, finishes, _, _, minted := pc.snapshot()
-	require.Len(t, begins, 1)
-	assert.Equal(t, 1, finishes)
-	require.Len(t, minted, 1)
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, []string{"", minted[0]}, tokens, "sent once without a token, then once with the minted token")
-	assert.Equal(t, "trigger:manage", begins[0].action.PermissionID)
-	assert.Equal(t, path, begins[0].action.Path)
+	g.assertAnswered(t, pc, "trigger:manage", path, nil)
 }
 
 func TestTriggerTime_NilAndZeroPrintDash(t *testing.T) {
