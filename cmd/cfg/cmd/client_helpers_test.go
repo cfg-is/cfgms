@@ -487,7 +487,7 @@ func storedSessionWithIsolatedBundles(t *testing.T) (rec *sessionRecord, userCon
 		ConnectionName: "stored",
 		AbsoluteExpiry: time.Now().Add(time.Hour),
 	}
-	require.NoError(t, storeSessionToken(rec))
+	bindTestSession(t, rec)
 	return rec, userConfigBundle
 }
 
@@ -524,7 +524,8 @@ func TestResolveSessionOrBundleClient_EmptyBundleEnvUsesStoredSession(t *testing
 	client, err := resolveSessionOrBundleClient("", false, "")
 	require.NoError(t, err)
 	require.NotNil(t, client)
-	assert.Equal(t, rec.Token, client.bearerToken)
+	assert.True(t, client.holdsBearerSession())
+	assert.Equal(t, rec.Token, client.sessionToken)
 	assert.Equal(t, rec.ControllerURL, client.baseURL)
 }
 

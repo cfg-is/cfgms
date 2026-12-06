@@ -222,42 +222,32 @@ func tlsInsecureRequested(flag bool) bool {
 
 // newSessionTokenClient builds the bearer-session client for the stored session rec.
 func newSessionTokenClient(rec *sessionRecord, tlsInsecure bool, serverName string) (*APIClient, error) {
-	// Session token is a replayable bearer credential: require explicit confirmation
-	// before allowing the server certificate to go unverified.
+	// The session is used only with its device key; without it nothing is sent, and
+	// the operator is not asked to confirm anything for a session that cannot be used.
+	cfg, err := boundSessionClientConfig(rec, tlsInsecure, serverName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Require explicit confirmation before the server certificate goes unverified: the
+	// session token and its proofs would go to whoever answers.
 	if tlsInsecure {
 		if confirmErr := requireTLSInsecureForSession(); confirmErr != nil {
 			return nil, confirmErr
 		}
 	}
 
-	// Use the stored CA cert when non-empty; nil → system cert pool (public CA controllers).
-	var caCertPEM []byte
-	if rec.CACertPEM != "" {
-		caCertPEM = []byte(rec.CACertPEM)
-	}
-
 	// Capture client by reference so the step-up handler can use it after creation.
 	// The closure is not invoked until after NewAPIClient returns, so client is always set.
 	var client *APIClient
-	cfg := &APIClientConfig{
-		BaseURL:     rec.ControllerURL,
-		BearerToken: rec.Token,
-		CACertPEM:   caCertPEM,
-		TLSInsecure: tlsInsecure,
-		ServerName:  serverName,
-		OnTokenRenewed: func(newToken string) error {
-			return updateSessionToken(newToken)
-		},
-		OnUnauthorized: func() (*APIClient, error) {
-			// Fallback uses the mTLS banner gate (printed in NewAPIClient), not
-			// another confirmation prompt — confirmation was already obtained above.
-			return resolveBundleClient("", tlsInsecure, serverName)
-		},
-		OnStepUpRequired: func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
-			return defaultStepUpHandler(client)(wwwAuthenticate, method, path, bodyBytes)
-		},
+	cfg.OnUnauthorized = func() (*APIClient, error) {
+		// Fallback uses the mTLS banner gate (printed in NewAPIClient), not
+		// another confirmation prompt — confirmation was already obtained above.
+		return resolveBundleClient("", tlsInsecure, serverName)
 	}
-	var err error
+	cfg.OnStepUpRequired = func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+		return defaultStepUpHandler(client)(wwwAuthenticate, method, path, bodyBytes)
+	}
 	client, err = NewAPIClient(cfg)
 	return client, err
 }
@@ -306,6 +296,11 @@ func requireSessionOrBundleClient(apiURL string, tlsInsecure bool, serverName st
 	if err != nil {
 		if selectedAuthenticator() != "" {
 			return nil, fmt.Errorf("authenticator login failed: %w", err)
+		}
+		// A stored session that cannot be used is no bundle failure: say it as it is.
+		var unusable *sessionKeyUnusableError
+		if errors.As(err, &unusable) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("bundle lookup failed: %w", err)
 	}

@@ -52,6 +52,57 @@ type sessionRecord struct {
 	// created with (authenticatorCredentialDigest); a record of another registration of
 	// the same name is never used.
 	Credential string `json:"credential,omitempty"`
+	// KeyThumbprint and KeyAlgorithm name the device key the session is bound to
+	// (ADR-014 Amendment 1): the key is the keychain item deviceKeyItem(KeyThumbprint)
+	// in the same store. A record without them, or whose key item is gone, is not
+	// used: the operator signs in again.
+	KeyThumbprint string `json:"key_thumbprint,omitempty"`
+	KeyAlgorithm  string `json:"key_algorithm,omitempty"`
+	// ClockOffsetMS is the controller's clock minus this host's clock, in milliseconds,
+	// as last learned from the Date header of a controller response. Proofs are made on
+	// the controller's time (ADR-014 Amendment 1, A1.6).
+	ClockOffsetMS int64 `json:"clock_offset_ms,omitempty"`
+}
+
+// storeBoundSession stores a session and the device key it is bound to: the key item
+// first, then the record under recordKey with the key's thumbprint, algorithm and the
+// clock offset. If the record cannot be written the key item is removed again. The
+// key item of a record this one replaces is removed when it is another key. It returns
+// errSessionStoreUnavailable, with nothing stored, on a host with no OS keychain.
+func storeBoundSession(recordKey string, rec *sessionRecord, key *deviceKey) error {
+	previous, _ := loadSessionRecord(recordKey)
+	if err := storeDeviceKey(key); err != nil {
+		return err
+	}
+	rec.KeyThumbprint, rec.KeyAlgorithm = key.thumbprint, key.algorithm
+	if err := storeSessionRecord(recordKey, rec); err != nil {
+		_ = deleteDeviceKey(key.thumbprint)
+		return err
+	}
+	if previous != nil && previous.KeyThumbprint != key.thumbprint {
+		_ = deleteDeviceKey(previous.KeyThumbprint)
+	}
+	return nil
+}
+
+// sessionDeviceKey loads the device key a stored session record is bound to. It
+// returns errDeviceKeyUnusable for a record that names no key or whose key cannot be
+// loaded.
+func sessionDeviceKey(rec *sessionRecord) (*deviceKey, error) {
+	return loadDeviceKey(rec.KeyThumbprint, rec.KeyAlgorithm)
+}
+
+// deleteBoundSession removes the record stored under recordKey and its device key
+// item. It returns nil when nothing is stored or there is no store (idempotent).
+func deleteBoundSession(recordKey string) error {
+	rec, _ := loadSessionRecord(recordKey)
+	if err := deleteSessionRecord(recordKey); err != nil {
+		return err
+	}
+	if rec != nil {
+		return deleteDeviceKey(rec.KeyThumbprint)
+	}
+	return nil
 }
 
 // authenticatorSessionKey returns the keychain key of the named authenticator's
@@ -82,12 +133,6 @@ func openSessionStore() (interfaces.SecretStore, error) {
 	return store, nil
 }
 
-// storeSessionToken serialises rec as JSON and writes it to the OS keychain.
-// Returns an error if the store is unavailable or the write fails.
-func storeSessionToken(rec *sessionRecord) error {
-	return storeSessionRecord(sessionTokenKey, rec)
-}
-
 // loadSessionToken reads and deserialises the person's active session record from the
 // OS keychain. Returns (nil, nil) when no session is stored, the store is unavailable,
 // or the stored record is not a person's bearer record (an authenticator's web record
@@ -98,21 +143,6 @@ func loadSessionToken() (*sessionRecord, error) {
 		return nil, err
 	}
 	return rec, nil
-}
-
-// updateSessionToken replaces only the token field in the stored session record.
-// Called by the OnTokenRenewed callback after each rolling-renewal response.
-func updateSessionToken(newToken string) error {
-	return updateSessionRecord(sessionTokenKey, func(rec *sessionRecord) bool {
-		rec.Token = newToken
-		return true
-	})
-}
-
-// deleteSessionToken removes the active session record from the OS keychain.
-// Returns nil when the key is not present (idempotent).
-func deleteSessionToken() error {
-	return deleteSessionRecord(sessionTokenKey)
 }
 
 // storeSessionRecord serialises rec as JSON and writes it to the OS keychain under

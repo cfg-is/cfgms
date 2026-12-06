@@ -106,6 +106,16 @@ type webLoginServer struct {
 	// served while it runs, and the held request is authenticated after it returns.
 	holdCommand  func()
 	unauthorized map[string]int // 401 answers written through writeUnauthorized, per path
+
+	// Device binding (ADR-014 Amendment 1), as the controller applies it: login finish
+	// requires a valid proof and binds the new session to its key; every request with a
+	// session cookie requires a valid proof from that key, and is otherwise answered as a
+	// request with an unknown cookie on that route.
+	verifier *proofVerifier
+	bound    map[string]string   // current session token -> key thumbprint
+	proofs   map[string][]string // per path: the thumbprint of each request accepted with a valid proof
+	// finishRefused counts login finishes answered 401 INVALID_DPOP_PROOF.
+	finishRefused int
 }
 
 // configure changes the server's behaviour under its lock: every flag above is read by
@@ -137,6 +147,9 @@ func newWebLoginServer(t *testing.T) *webLoginServer {
 		prior:        map[string]priorCookie{},
 		paths:        map[string]int{},
 		unauthorized: map[string]int{},
+		verifier:     newProofVerifier(),
+		bound:        map[string]string{},
+		proofs:       map[string][]string{},
 		grace:        30 * time.Second,
 		expiresAt:    time.Now().Add(12 * time.Hour).UTC().Truncate(time.Second),
 		user:         &webLoginUser{id: []byte("user-handle-0123456789")},
@@ -184,13 +197,6 @@ func newLocalhostTLSCert(t *testing.T) (tls.Certificate, *x509.Certificate) {
 
 func (s *webLoginServer) caPEM() string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.cert.Raw}))
-}
-
-// httpClient returns a client that trusts the test controller's certificate.
-func (s *webLoginServer) httpClient() *http.Client {
-	pool := x509.NewCertPool()
-	pool.AddCert(s.cert)
-	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
 }
 
 func (s *webLoginServer) secret() string {
@@ -289,8 +295,10 @@ func (s *webLoginServer) serve(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	s.requests++
 	s.paths[r.URL.Path]++
+	s.verifier.writeDate(w)
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == webCSRFPath:
+		s.noteOptionalProof(r)
 		s.setCookie(w, webPreCSRFCookieName, s.secret(), false)
 		s.reply(w, http.StatusOK, map[string]any{"data": map[string]bool{"ok": true}})
 	case r.Method == http.MethodPost && r.URL.Path == webLoginBeginPath:
@@ -310,7 +318,47 @@ func (s *webLoginServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// noteOptionalProof records the thumbprint of a valid proof on a request that needs
+// none (csrf, login begin). Callers hold mu.
+func (s *webLoginServer) noteOptionalProof(r *http.Request) {
+	if thumbprint, _, err := s.verifier.check(r); err == nil {
+		s.proofs[r.URL.Path] = append(s.proofs[r.URL.Path], thumbprint)
+	}
+}
+
+// proofOK reports whether r carries a valid proof made with the key session is bound
+// to, and records the thumbprint for r's path. Callers hold mu.
+func (s *webLoginServer) proofOK(r *http.Request, session string) bool {
+	thumbprint, _, err := s.verifier.check(r)
+	if err != nil || thumbprint == "" || thumbprint != s.bound[session] {
+		return false
+	}
+	s.proofs[r.URL.Path] = append(s.proofs[r.URL.Path], thumbprint)
+	return true
+}
+
+// thumbprintsOf returns the thumbprints of the requests to path accepted with a valid
+// proof.
+func (s *webLoginServer) thumbprintsOf(path string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.proofs[path]...)
+}
+
+// boundTo returns the thumbprint of the key the session a cookie value names (current
+// value or one within its grace window) is bound to, "" for an ended or unknown session.
+func (s *webLoginServer) boundTo(value string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, _, code := s.resolve(value)
+	if code != "" {
+		return ""
+	}
+	return s.bound[current]
+}
+
 func (s *webLoginServer) begin(w http.ResponseWriter, r *http.Request) {
+	s.noteOptionalProof(r)
 	pre, err := r.Cookie(webPreCSRFCookieName)
 	hdr := r.Header.Get("X-CSRF-Token")
 	if err != nil || pre.Value == "" || hdr == "" || subtle.ConstantTimeCompare([]byte(pre.Value), []byte(hdr)) != 1 {
@@ -341,6 +389,13 @@ func (s *webLoginServer) finish(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, http.StatusUnauthorized, s.finishMessage)
 		return
 	}
+	thumbprint, _, proofErr := s.verifier.check(r)
+	if proofErr != nil {
+		s.finishRefused++
+		w.Header().Set("WWW-Authenticate", `DPoP algs="`+s.verifier.acceptedAlgorithms()+`"`)
+		s.writeUnauthorized(w, r, codeEnvelope("INVALID_DPOP_PROOF", "Invalid DPoP proof"))
+		return
+	}
 	c, err := r.Cookie("__Host-cfgms_passkey_ceremony")
 	if err != nil {
 		s.fail(w, http.StatusBadRequest, "no ceremony")
@@ -364,6 +419,8 @@ func (s *webLoginServer) finish(w http.ResponseWriter, r *http.Request) {
 	}
 	session, csrf := s.secret(), s.secret()
 	s.live[session] = csrf
+	s.bound[session] = thumbprint
+	s.proofs[r.URL.Path] = append(s.proofs[r.URL.Path], thumbprint)
 	s.setCookie(w, webSessionCookieName, session, true)
 	s.setCookie(w, webCSRFCookieName, csrf, false)
 	s.reply(w, http.StatusOK, map[string]any{"data": map[string]any{"ok": true, "expires_at": s.expiresAt}})
@@ -371,13 +428,17 @@ func (s *webLoginServer) finish(w http.ResponseWriter, r *http.Request) {
 
 // session returns the live session token the request's cookie names: the current
 // value, or a rotated-away value within its grace window (resolved to the current one).
+// The request must carry a valid proof from the session's key.
 func (s *webLoginServer) session(r *http.Request) (string, bool) {
 	c, err := r.Cookie(webSessionCookieName)
 	if err != nil {
 		return "", false
 	}
 	current, _, code := s.resolve(c.Value)
-	return current, code == ""
+	if code != "" || !s.proofOK(r, current) {
+		return "", false
+	}
+	return current, true
 }
 
 // resolve follows rotated-away values to the current one. viaPrior reports that value
@@ -413,8 +474,11 @@ func (s *webLoginServer) authenticate(w http.ResponseWriter, r *http.Request) (s
 		return "", false
 	}
 	current, viaPrior, code := s.resolve(c.Value)
-	if code != "" || viaPrior {
-		return current, code == ""
+	if code != "" || !s.proofOK(r, current) {
+		return "", false
+	}
+	if viaPrior {
+		return current, true
 	}
 	next := s.rotateLocked(current)
 	s.setCookie(w, webSessionCookieName, next, true)
@@ -427,6 +491,7 @@ func (s *webLoginServer) rotateLocked(current string) string {
 	next := s.secret()
 	s.live[next] = s.live[current]
 	delete(s.live, current)
+	s.bound[next] = s.bound[current]
 	s.prior[current] = priorCookie{current: next, until: time.Now().Add(s.grace)}
 	return next
 }
@@ -553,6 +618,9 @@ func (s *webLoginServer) logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, _, code := s.resolve(c.Value)
+	if code == "" && !s.proofOK(r, session) {
+		code = "SESSION_INVALID" // as for an unknown cookie
+	}
 	if code == "" && s.logoutInvalid {
 		code = "SESSION_INVALID" // as for a temporary store failure on a live session
 	}
@@ -806,20 +874,6 @@ func captureCommand(t *testing.T, run func(out io.Writer) error) (captured, erro
 	return out, runErr
 }
 
-// replay sends a request carrying only the given session cookie, as an attacker who
-// captured it would.
-func (f *webLoginFixture) replay(t *testing.T, session string) int {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, f.url+webLoginCommandPath, nil)
-	require.NoError(t, err)
-	req.AddCookie(&http.Cookie{Name: webSessionCookieName, Value: session})
-	resp, err := f.httpClient().Do(req)
-	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode
-}
-
 // sessionTokens returns the session cookie values the server issued (live or revoked).
 func (f *webLoginFixture) sessionTokens() []string {
 	f.mu.Lock()
@@ -916,7 +970,7 @@ func TestAuthenticatorLogin_SessionEndedAfterSuccessAndFailure(t *testing.T) {
 			tokens := f.sessionTokens()
 			require.Len(t, tokens, 1)
 			assert.True(t, f.isRevoked(tokens[0]), "the server shows the session revoked")
-			assert.Equal(t, http.StatusUnauthorized, f.replay(t, tokens[0]), "the captured cookie is refused")
+			assert.Empty(t, f.csrfOfCookie(tokens[0]), "the captured cookie names no live session")
 			assert.Equal(t, keychainUnavailableNotice(f.name)+"\n", out.warn,
 				"only the keychain notice: a clean logout prints no warning")
 		})
@@ -1276,7 +1330,7 @@ func TestAuthenticatorLogin_ConfigDiffEndsSessionBeforeExit(t *testing.T) {
 	assert.Equal(t, 1, exitCode)
 	assert.Equal(t, 1, logoutsAtExit, "the session is revoked before the process exits")
 	for _, tok := range f.sessionTokens() {
-		assert.Equal(t, http.StatusUnauthorized, f.replay(t, tok), "replayed session cookie is refused")
+		assert.Empty(t, f.csrfOfCookie(tok), "the session cookie names no live session")
 	}
 	_, _, logouts := f.stats()
 	assert.Equal(t, 1, logouts, "the session is ended exactly once")
@@ -1416,7 +1470,7 @@ func TestAuthenticatorSession_PersistsRotatedCookie(t *testing.T) {
 	assert.True(t, f.isLive(rotated.Token))
 
 	f.expireGrace()
-	assert.Equal(t, http.StatusUnauthorized, f.replay(t, first.Token), "the first value is past its grace window")
+	assert.Empty(t, f.csrfOfCookie(first.Token), "the first value is past its grace window")
 
 	out, err = runProbeCommand(t, "")
 	require.NoError(t, err, out.all())
@@ -1659,11 +1713,11 @@ func TestAuthenticatorSession_PersonPathIgnoresWebRecord(t *testing.T) {
 	assert.False(t, personSessionUsable(nil))
 
 	rec.Kind = ""
-	require.NoError(t, storeSessionToken(rec))
+	bindTestSession(t, rec) // a bearer record is device-bound too
 	client, err = resolveSessionOrBundleClient("", false, "")
 	require.NoError(t, err)
 	require.NotNil(t, client, "the same record as a bearer record is used")
-	assert.Equal(t, "cookie", client.bearerToken)
+	assert.True(t, client.holdsBearerSession(), "it is sent as the bearer session")
 }
 
 // After a re-login the re-sent request still answers a presence challenge with the
@@ -2121,7 +2175,7 @@ func TestAPIClient_SessionCookieRotationCallback(t *testing.T) {
 	newClient := func(t *testing.T, cb func(string) error) *APIClient {
 		t.Helper()
 		c, err := NewAPIClient(&APIClientConfig{
-			BaseURL: srv.url, CACertPEM: []byte(srv.caPEM()), WebSession: true,
+			BaseURL: srv.url, CACertPEM: []byte(srv.caPEM()), WebSession: true, DeviceKey: newTestDeviceKey(t),
 			WebSessionCookie: "seed", WebCSRFToken: "csrf", OnSessionCookieRotated: cb,
 		})
 		require.NoError(t, err)
@@ -2179,7 +2233,7 @@ func TestAPIClient_WebSessionConfigValidation(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-	c, err := NewAPIClient(&APIClientConfig{BaseURL: base, WebSession: true, WebSessionCookie: "c", WebCSRFToken: "x"})
+	c, err := NewAPIClient(&APIClientConfig{BaseURL: base, WebSession: true, WebSessionCookie: "c", WebCSRFToken: "x", DeviceKey: newTestDeviceKey(t)})
 	require.NoError(t, err)
 	assert.Equal(t, "c", c.sessionCookie())
 	assert.Equal(t, "x", c.webCSRF())
@@ -2366,6 +2420,9 @@ func (f *webLoginFixture) directSession(t *testing.T) *sessionRecord {
 	require.NoError(t, err)
 	client, expiry, err := s.login(context.Background())
 	require.NoError(t, err)
+	// As a second process stores it (storeBoundSession): the key item first; the test
+	// writes the record when that process's write is meant to land.
+	require.NoError(t, storeDeviceKey(client.currentDeviceKey()))
 	return s.record(client, expiry)
 }
 
