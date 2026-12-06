@@ -982,10 +982,16 @@ paths:
         Lists the calling tenant's workflow definitions. Each item carries the
         stored definition plus a summary of its triggers and latest run, so the
         list needs no per-row calls. Counts and last_execution are scoped to the
-        caller's tenant. Requires the workflow:list permission.
+        caller's tenant. Requires the workflow:list permission. With the tenant
+        query parameter the list is that tenant's and holds every holder's entry
+        (origin_tenant, inherited). Every request also lists one read-only entry per
+        workflow an ancestor shares (origin_tenant, inherited, shared_version,
+        read_only); the tenant's own entry of a workflow it shares carries shared.
       operationId: listWorkflows
       tags:
         - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowTargetTenant'
       responses:
         '200':
           description: Workflows with trigger counts and last execution
@@ -1004,6 +1010,23 @@ paths:
                       properties:
                         name:
                           type: string
+                        origin_tenant:
+                          type: string
+                          description: Tenant that holds the entry (targeted list, shared entry, or an own entry that shares a name with an ancestor)
+                        inherited:
+                          type: boolean
+                        shared_version:
+                          type: string
+                          description: Pinned version of a shared entry
+                        read_only:
+                          type: boolean
+                        shared:
+                          type: object
+                          description: The share of the tenant's own workflow
+                          properties:
+                            version: {type: string}
+                            shared_by: {type: string}
+                            shared_at: {type: string, format: date-time}
                         trigger_count:
                           type: integer
                           description: Triggers of the tenant that start this workflow
@@ -1027,6 +1050,324 @@ paths:
                     type: integer
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: TENANT_NOT_FOUND for a tenant the caller may not act in
+        '503':
+          description: Workflow engine or tenant resolution not available
+    post:
+      summary: Create a workflow definition
+      description: >-
+        Stores a new workflow version in the caller's own tenant (a tenant query
+        parameter is ignored for a tenant-scoped caller). Requires workflow:write:
+        strong assurance and a presence tap for a human session, no tap for a scoped
+        API key. The name and at least one step are required; an omitted version is
+        1.0.0. preapproved_for_automation only requests that automation grants may run
+        the version and is part of the version's content hash. A definition that
+        references a workflow by workflow_path, or a script step whose config sets
+        generate_api_key or api_key_ttl, is refused with 400.
+      operationId: createWorkflow
+      tags:
+        - Workflows
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WorkflowDefinitionRequest'
+                - type: object
+                  required: [name]
+      responses:
+        '201':
+          description: The stored version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersion'
+        '400':
+          description: 'Invalid JSON, missing name or steps, invalid version, invalid input declarations, or an unsupported definition. The body is {"error": "<message>"}.'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The version could not be stored
+        '503':
+          description: Workflow engine not available
+
+  /workflows/{id}:
+    get:
+      summary: Get the latest version of a workflow
+      description: >-
+        Resolved along the holders of the name (see the REST reference), in the
+        caller's tenant or the tenant named with the tenant query parameter. A workflow
+        an ancestor shares returns the pinned version without the owner's publication
+        record, signature, changelog, deprecation note and version tags. Requires
+        workflow:read.
+      operationId: getWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      responses:
+        '200':
+          description: The stored version, with its origin when it is held by another tenant or shared
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/WorkflowVersion'
+                  - $ref: '#/components/schemas/WorkflowOrigin'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 'Unknown workflow ({"error": "workflow \"<id>\" not found"}), or TENANT_NOT_FOUND for a tenant the caller may not act in'
+        '409':
+          description: WORKFLOW_NAME_AMBIGUOUS. The body is {"error", "code", "holders"}, holders listing the tenants that hold the name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowNameAmbiguous'
+        '503':
+          description: Workflow engine or tenant resolution not available
+    put:
+      summary: Replace a workflow definition (stores a new version)
+      description: >-
+        Requires workflow:write, as for create. The name in the path sets the workflow
+        name and a name in the body is ignored. At least one step is required. The body
+        replaces the whole definition, so a body without preapproved_for_automation
+        clears it. A tenant query parameter is ignored for a tenant-scoped caller.
+      operationId: updateWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkflowDefinitionRequest'
+      responses:
+        '200':
+          description: The stored version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersion'
+        '400':
+          description: 'Invalid JSON, no steps, invalid version, invalid input declarations, or an unsupported definition. The body is {"error": "<message>"}.'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The version could not be stored
+        '503':
+          description: Workflow engine not available
+    delete:
+      summary: Delete all stored versions of a workflow
+      description: Requires workflow:write, as for create. Acts in the caller's own tenant.
+      operationId: deleteWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: {type: string}
+                  versions: {type: integer}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The tenant stores no such workflow
+        '500':
+          description: A version could not be listed or deleted
+        '503':
+          description: Workflow engine not available
+
+  /workflows/{id}/execute:
+    post:
+      summary: Run a stored workflow now
+      description: >-
+        Requires workflow:execute: strong assurance and a presence tap for a human
+        session, no tap for a scoped API key. A request without an authenticated
+        principal is 401 AUTHENTICATION_REQUIRED. The run acts in one tenant (the tenant
+        query parameter, default the caller's own) with the caller's permissions, at the
+        version the name resolves to. A shared version runs at its pin after its
+        publication verifies in the owner tenant. The body is optional; a body that
+        is not valid JSON is treated as empty. Audit action workflow.run under the run
+        tenant, and workflow.run.finished when the run ends.
+      operationId: executeWorkflow
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                variables:
+                  type: object
+                  additionalProperties: true
+                inputs:
+                  type: object
+                  description: Values for the workflow's declared inputs; merged with variables, an input wins on a name clash
+                  additionalProperties: true
+      responses:
+        '202':
+          description: Run started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  execution_id: {type: string}
+                  workflow_name: {type: string}
+                  status:
+                    $ref: '#/components/schemas/WorkflowExecutionStatus'
+                  start_time: {type: string, format: date-time}
+                  tenant_id: {type: string, description: The tenant the run acts in}
+                  run_record:
+                    $ref: '#/components/schemas/WorkflowRunRecord'
+        '400':
+          description: 'The inputs violate the declared inputs. The body is {"error": "invalid workflow inputs", "fields": [{"field", "message"}]}; nothing started.'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: START_REFUSED ({"error", "code"}; the version owner and run-record owner differ, nothing ran), or the permission or assurance is not met
+        '404':
+          description: Unknown workflow, or TENANT_NOT_FOUND for a tenant the caller may not act in
+        '409':
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), SHARED_VERSION_NOT_VERIFIED, or WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows). The body is {"error", "code"}; nothing started.
+        '500':
+          description: The engine could not start the run
+        '503':
+          description: Workflow engine or tenant resolution not available
+
+  /workflows/{id}/executions:
+    get:
+      summary: List the executions of a workflow
+      description: >-
+        Requires workflow:read. Lists the runs of the workflow in the caller's tenant or
+        the tenant named with the tenant query parameter that the request may see (runs
+        whose definition owner is a holder of the name for the request). Error details
+        carry no stack frames or variable snapshots.
+      operationId: listWorkflowExecutions
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      responses:
+        '200':
+          description: Executions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  executions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WorkflowExecution'
+                  count: {type: integer}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 'In the caller''s own tenant, runs of that name exist but the name does not resolve for the request and none is visible ({"error": "access denied"})'
+        '404':
+          description: TENANT_NOT_FOUND, or in a targeted request a name the request cannot resolve
+        '500':
+          description: The executions could not be read
+        '503':
+          description: Workflow engine not available
+
+  /workflows/{id}/executions/{exec_id}:
+    get:
+      summary: Get one workflow execution
+      description: >-
+        Requires workflow:read. Error details carry no stack frames or variable
+        snapshots.
+      operationId: getWorkflowExecution
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - $ref: '#/components/parameters/workflowExecId'
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      responses:
+        '200':
+          description: The execution
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowExecution'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 'The execution exists but its definition owner is not a holder of the name for the request ({"error": "access denied"})'
+        '404':
+          description: The execution does not exist in the request tenant or belongs to another workflow name, or TENANT_NOT_FOUND
+        '500':
+          description: The execution could not be read
+        '503':
+          description: Workflow engine not available
+
+  /workflows/{id}/executions/{exec_id}/cancel:
+    post:
+      summary: Cancel a running workflow execution
+      description: >-
+        Requires workflow:cancel. The execution is found as on get; only the controller
+        node running it can cancel it.
+      operationId: cancelWorkflowExecution
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - $ref: '#/components/parameters/workflowExecId'
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      responses:
+        '200':
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cancelled: {type: string, description: The execution ID}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 'The execution exists but its definition owner is not a holder of the name for the request ({"error": "access denied"})'
+        '404':
+          description: As on get, or no live owner of the execution on this node
+        '409':
+          description: The execution is already completed, failed or cancelled
+        '500':
+          description: The cancel failed
+        '503':
+          description: Workflow engine not available
 
   /workflows/parse-yaml:
     post:
@@ -3784,6 +4125,27 @@ components:
       description: Workflow name
       schema:
         type: string
+    workflowTargetTenant:
+      name: tenant
+      in: query
+      required: false
+      description: Tenant to act in; a tenant-scoped caller may name its own tenant or a descendant, any other value is the unknown-tenant 404 (TENANT_NOT_FOUND)
+      schema:
+        type: string
+    workflowExecId:
+      name: exec_id
+      in: path
+      required: true
+      description: Execution ID
+      schema:
+        type: string
+    workflowOrigin:
+      name: origin
+      in: query
+      required: false
+      description: Holder tenant whose workflow is meant, when the name is held by several tenants
+      schema:
+        type: string
     workflowPublishVersion:
       name: version
       in: path
@@ -3982,6 +4344,155 @@ components:
         reason:
           type: string
           enum: [start_refused, target_unavailable]
+    WorkflowDefinitionRequest:
+      type: object
+      required: [steps]
+      description: A workflow definition. Unknown fields are ignored.
+      properties:
+        name: {type: string, description: Required on create; ignored on update (the path sets the name)}
+        description: '{type: string}'
+        version: {type: string, description: MAJOR.MINOR.PATCH; defaults to 1.0.0}
+        steps:
+          type: array
+          minItems: 1
+          items: {type: object}
+        variables:
+          type: object
+          additionalProperties: true
+        inputs:
+          type: array
+          description: Declared run inputs
+          items: {type: object}
+        timeout:
+          type: integer
+          format: int64
+          description: Nanoseconds
+        on_failure:
+          type: string
+          description: Workflow-level failure policy
+        error_workflows:
+          type: array
+          items: {type: object}
+        preapproved_for_automation:
+          type: boolean
+          default: false
+          description: Requests that automation grants may run this version; part of the version's content hash
+    WorkflowVersion:
+      type: object
+      description: A stored workflow version (the definition fields flattened beside the version fields)
+      properties:
+        name: {type: string}
+        description: '{type: string}'
+        version: {type: string}
+        variables:
+          type: object
+          additionalProperties: true
+        inputs:
+          type: array
+          items: {type: object}
+        steps:
+          type: array
+          items: {type: object}
+        timeout:
+          type: integer
+          format: int64
+          description: Nanoseconds
+        on_failure: {type: string}
+        error_workflows:
+          type: array
+          items: {type: object}
+        semantic_version:
+          type: object
+          properties:
+            major: {type: integer}
+            minor: {type: integer}
+            patch: {type: integer}
+            pre_release: {type: string}
+            build_meta: {type: string}
+        version_tags:
+          type: array
+          items: {type: string}
+        deprecated: {type: boolean}
+        deprecation_note: {type: string}
+        changelog:
+          type: array
+          items: {type: object}
+        publication:
+          type: object
+          description: The stored publication of this version; absent for a version a descendant reads through a share
+          additionalProperties: true
+        preapproved_for_automation: {type: boolean}
+        signature:
+          type: object
+          additionalProperties: true
+    WorkflowOrigin:
+      type: object
+      description: Who holds the workflow, present only when it is not the caller's own entry in its own tenant
+      properties:
+        origin_tenant: {type: string}
+        inherited: {type: boolean}
+        shared_version: {type: string, description: Pinned version of a workflow an ancestor shares}
+        read_only: {type: boolean}
+        shared:
+          type: object
+          description: The share of the tenant's own workflow
+          properties:
+            version: {type: string}
+            shared_by: {type: string}
+            shared_at: {type: string, format: date-time}
+    WorkflowNameAmbiguous:
+      type: object
+      properties:
+        error: {type: string}
+        code: {type: string, enum: [WORKFLOW_NAME_AMBIGUOUS]}
+        holders:
+          type: array
+          items: {type: string}
+    WorkflowExecutionStatus:
+      type: string
+      enum: [pending, running, completed, failed, cancelled, paused, awaiting_approval]
+    WorkflowRunRecord:
+      type: object
+      required: [started_by, authority]
+      properties:
+        started_by:
+          type: object
+          required: [kind, id]
+          properties:
+            kind: {type: string, enum: [user, api_key, automation_grant, trigger]}
+            id: {type: string}
+        authority: {type: string, enum: [caller, grant, owner]}
+        version: {type: string, description: The semantic version that ran}
+        owner_tenant: {type: string, description: Present only when the version belongs to another tenant}
+        shared: {type: boolean, description: True when the run went through its owner's share}
+        fanout_id: {type: string, description: The fan-out that started the run}
+    WorkflowExecution:
+      type: object
+      properties:
+        id: {type: string}
+        workflow_name: {type: string}
+        tenant_id: {type: string}
+        run_record:
+          $ref: '#/components/schemas/WorkflowRunRecord'
+        status:
+          $ref: '#/components/schemas/WorkflowExecutionStatus'
+        start_time: {type: string, format: date-time}
+        end_time: {type: string, format: date-time}
+        current_step: {type: string}
+        step_results:
+          type: object
+          additionalProperties: {type: object}
+        variables:
+          type: object
+          additionalProperties: true
+        execution_trace:
+          type: array
+          items: {type: object}
+        error: {type: string}
+        error_details:
+          type: object
+          description: Carries no stack frames and no variable snapshots
+          additionalProperties: true
     WorkflowFanout:
       type: object
       properties:

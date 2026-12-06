@@ -455,6 +455,11 @@ by the MSP; when the publisher was disabled or lost `workflow:publish`, or the c
 changed, the run is refused (`SHARED_VERSION_NOT_VERIFIED`). The user sees and cancels
 the runs they started this way, not runs the MSP's operators started in the tenant.
 
+A root-scoped operator who works inside a client tenant (with `--tenant` and an active tenant
+crossing) resolves workflow names in that tenant only. It neither sees nor runs a workflow
+that the target's parent MSP shares, because no ancestor holds a name for it; the MSP's own
+operators, or a user of the client tenant, run it.
+
 **What a client cannot do.** A client cannot edit the shared workflow, its versions or the
 share: every write and share route acts in the client's own tenant. A client that saves a
 workflow under the same name creates its own workflow; both then appear in its list, each
@@ -666,6 +671,6 @@ cfg automation notify-channel list [--tenant <id>]
 cfg automation notify-channel remove <id>
 ```
 
-`--tenant` is optional; a root-scoped caller must name the tenant. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
+`--tenant` is optional; a root-scoped caller must name the tenant for `add`, and `list` shows the root tenant's channels when it names none. The URL must be `https`, name a host, carry no user information and contain no template, quote, backslash, space, control or non-ASCII character (percent-encode those); a tenant holds at most 50 channels, and a channel name and a URL are each unique within a tenant. The same actions are available through `POST`, `GET` and `DELETE /api/v1/automation/notify-channels` ([REST API](../api/rest-api.md#notify-channels)).
 
 In the web console the same three actions are on the **Notify channels** screen (`/automation/notify-channels`, listed in the navigation after **Automation grants**). The table shows each channel's name, destination (scheme and host), tenant, creator and creation time, with a **Remove** action behind a confirmation; removing takes effect on the next run. The register form takes a name, an address and a tenant, and saving needs the same presence tap. The form checks the registration rules above before it sends anything (limits counted in bytes); when it refuses, nothing is sent and the address stays in the field so it can be corrected. Once the request is sent the field is cleared, whatever the outcome, and the address is never shown again; while the passkey prompt is open, the pending request is held by the shared step-up handler. The screen says that a grant-started run may notify only a channel registered for the run's own tenant, that a failed delivery reports only the host, and that removing a channel takes effect on the next run. A dismissed or refused passkey step reads "The passkey step was not completed. Nothing was saved." A success answer is treated as saved even when its body cannot be read.
