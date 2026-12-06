@@ -138,8 +138,9 @@ the `account.passkey_registration_denied` event carries `root_scope: true` and a
 adding a non-software credential makes the controller ignore the software credentials
 at the next request; the stored credential is not deleted.
 
-**Limited authority.** A session for a root-scope account that carries the flag does
-not receive full administrator breadth. It holds only 16 permissions:
+**Limited authority.** A root-scope account that carries the flag does not receive
+full administrator breadth, whether it signs in with a session or authenticates with
+an admin certificate bound to it. It holds only 16 permissions:
 `webauthn:assert-presence`, `webauthn:elevate`, `tenant:create`, `tenant:list`,
 `tenant:read`, `account:create`, `steward:list`, `steward:read`,
 `steward:read-scripts`, `steward:execute-scripts`, `operator-payload:sign`,
