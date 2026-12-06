@@ -180,13 +180,8 @@ func (s *WorkflowShareStore) decode(entry *cfgconfig.ConfigEntry, ownerTenant st
 		err = errors.New("workflow share record does not match its storage key")
 	}
 	if err != nil {
-		name := ""
-		if entry.Key != nil {
-			name = entry.Key.Name
-		}
 		s.logger.Warn("Skipping an unreadable workflow share record",
 			"tenant_id", logging.SanitizeLogValue(ownerTenant),
-			"name", logging.SanitizeLogValue(name),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, err
 	}

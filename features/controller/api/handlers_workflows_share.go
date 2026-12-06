@@ -204,7 +204,6 @@ func (h *WorkflowHandler) admitSharedRun(w http.ResponseWriter, r *http.Request,
 	// version failed; the owner-side reason goes to the log only.
 	h.logger.Warn("Run of a shared workflow version refused",
 		"name", logging.SanitizeLogValue(run.vw.Name),
-		"owner_tenant", logging.SanitizeLogValue(run.owner),
 		"reason", reason)
 	h.refuseSharedRun(w, r, principal, run, errCodeSharedVersionNotVerified,
 		"the shared workflow version is no longer published by its owner tenant", sharedRunNotVerifiedDetail)
