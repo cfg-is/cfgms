@@ -14,6 +14,8 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -34,7 +36,7 @@ func waitExecution(t *testing.T, exec *WorkflowExecution) {
 	t.Helper()
 	select {
 	case <-exec.Done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(90 * time.Second):
 		t.Fatal("the workflow did not finish")
 	}
 }
@@ -191,6 +193,25 @@ func probeExecution(t *testing.T, dest string, restricted bool) *WorkflowExecuti
 	return exec
 }
 
+// assertClosedPortReason checks the reason a dial to a closed loopback port is reported
+// with. It is "connection refused" wherever the host answers the dial with a reset. A
+// Windows host may instead let the dial run into its deadline, so there the reason is
+// only required to be one of the fixed reasons a failed dial can get; the classification
+// of the Winsock refusal code has its own test (engine_notify_refused_windows_test.go).
+func assertClosedPortReason(t *testing.T, text string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		assert.Contains(t, text, "connection refused")
+		return
+	}
+	for _, reason := range []string{"connection refused", "timed out", "request failed"} {
+		if strings.Contains(text, `": `+reason) {
+			return
+		}
+	}
+	t.Errorf("the failure reason is not one of the fixed reasons: %q", text)
+}
+
 // rawServer answers every connection with the given raw bytes, so a test can send what
 // net/http would never write.
 func rawServer(t *testing.T, response string) string {
@@ -225,7 +246,7 @@ func TestNotifyStep_FailureTextIsRebuiltNotFiltered(t *testing.T) {
 			exec := probeExecution(t, `http://127.0.0.1:1/hook/SECRETP?token=abc"SECRETQ`, restricted)
 			assert.Equal(t, StatusFailed, exec.GetStatus())
 			assert.Contains(t, exec.Error, "notify request failed")
-			assert.Contains(t, exec.Error, "connection refused")
+			assertClosedPortReason(t, exec.Error)
 			assertNoTokenAnywhere(t, exec, "SECRETP", "SECRETQ", "/hook/")
 		}
 	})

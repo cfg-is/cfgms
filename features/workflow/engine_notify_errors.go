@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // A notify destination is a webhook URL that often carries a token in its path or
@@ -151,7 +150,7 @@ func classifyNetworkCause(cause error) string {
 	switch {
 	case errors.As(cause, &dnsErr):
 		return "name resolution failed"
-	case errors.Is(cause, syscall.ECONNREFUSED):
+	case isConnectionRefused(cause):
 		return "connection refused"
 	case errors.As(cause, &netErr) && netErr.Timeout():
 		return "timed out"
