@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -96,7 +98,7 @@ func TestSetup_OwnerAndAuthorizationAreServerSet(t *testing.T) {
 }
 
 func TestSetup_StructuralValidation(t *testing.T) {
-	many := make([]string, MaxScopeTenants+1)
+	many := make([]string, workflow.MaxRunFanoutTargets+1)
 	for i := range many {
 		many[i] = fmt.Sprintf("t-%d", i)
 	}
@@ -108,7 +110,7 @@ func TestSetup_StructuralValidation(t *testing.T) {
 		"tenant id empty":       func(tr *Trigger) { tr.Scope = &TriggerScope{Mode: ScopeModeTenants, Tenants: []string{""}} },
 		"tenant id traversal":   func(tr *Trigger) { tr.Scope = &TriggerScope{Mode: ScopeModeTenants, Tenants: []string{"a/../b"}} },
 		"tenants with own":      func(tr *Trigger) { tr.Scope = &TriggerScope{Mode: ScopeModeOwn, Tenants: []string{"a"}} },
-		"tenants with desc":     func(tr *Trigger) { tr.Scope = &TriggerScope{Mode: ScopeModeDescendants, Tenants: []string{"a"}} },
+		"tenants with desc":     func(tr *Trigger) { tr.Scope = &TriggerScope{Mode: ScopeModeClients, Tenants: []string{"a"}} },
 		"kind unknown":          func(tr *Trigger) { tr.Authority = &TriggerAuthority{Kind: "root"} },
 		"grant without id":      func(tr *Trigger) { tr.Authority = &TriggerAuthority{Kind: AuthorityGrant} },
 		"owner with grant id":   func(tr *Trigger) { tr.Authority = &TriggerAuthority{Kind: AuthorityOwner, GrantID: "g"} },
@@ -125,7 +127,12 @@ func TestSetup_StructuralValidation(t *testing.T) {
 			mutate(tr)
 			err := mgr.CreateTrigger(contextWithTenantAndPrincipal("tenant-v", "alice"), tr)
 			require.Error(t, err)
-			assert.ErrorIs(t, err, ErrSetupInvalid)
+			if strings.HasPrefix(name, "tenant id") {
+				// A malformed tenant id answers like an unknown tenant.
+				assert.Same(t, ErrScopeUnavailable, err)
+			} else {
+				assert.ErrorIs(t, err, ErrSetupInvalid)
+			}
 			_, getErr := mgr.GetTrigger(contextWithTenant("tenant-v"), "v-1")
 			assert.Error(t, getErr, "a refused trigger is not stored")
 		})
@@ -141,7 +148,7 @@ func TestSetup_NoAuthorizerFailsClosedForScopeAndGrant(t *testing.T) {
 	assert.ErrorIs(t, mgr.CreateTrigger(ctx, scoped), ErrSetupForbidden)
 
 	desc := manualTrigger("n-2")
-	desc.Scope = &TriggerScope{Mode: ScopeModeDescendants}
+	desc.Scope = &TriggerScope{Mode: ScopeModeClients}
 	assert.ErrorIs(t, mgr.CreateTrigger(ctx, desc), ErrSetupForbidden)
 
 	granted := manualTrigger("n-3")
@@ -153,7 +160,7 @@ func TestSetup_NoAuthorizerFailsClosedForScopeAndGrant(t *testing.T) {
 	own.Authority = &TriggerAuthority{Kind: AuthorityOwner}
 	assert.NoError(t, mgr.CreateTrigger(ctx, own))
 
-	_, err := mgr.ClaimTrigger(ctx, "n-4", &ClaimRequest{WorkflowVersion: "1.0.0", Scope: &TriggerScope{Mode: ScopeModeDescendants}})
+	_, err := mgr.ClaimTrigger(ctx, "n-4", &ClaimRequest{WorkflowVersion: "1.0.0", Scope: &TriggerScope{Mode: ScopeModeClients}})
 	assert.ErrorIs(t, err, ErrSetupForbidden, "claim runs the same fail-closed check")
 }
 
@@ -268,7 +275,7 @@ func TestSetup_NewPayloadReadableByPreviousVersion(t *testing.T) {
 	ctx := contextWithTenantAndPrincipal("tenant-n1", "alice")
 	tr := &Trigger{ID: "n1", Name: "n1", Type: TriggerTypeSchedule, WorkflowName: "wf", Description: "d",
 		Schedule: &ScheduleConfig{CronExpression: "0 2 * * *", Enabled: true},
-		Scope:    &TriggerScope{Mode: ScopeModeDescendants}, WorkflowVersion: "1.0.0"}
+		Scope:    &TriggerScope{Mode: ScopeModeClients}, WorkflowVersion: "1.0.0"}
 	require.NoError(t, mgr.CreateTrigger(ctx, tr))
 	rec, err := ts.GetTrigger(ctx, "n1")
 	require.NoError(t, err)

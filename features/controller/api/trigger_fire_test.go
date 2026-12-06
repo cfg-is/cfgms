@@ -51,7 +51,8 @@ func newTriggerFireFixture(t *testing.T) *triggerFireFixture {
 		workflow.WithExecutionStore(pkgtesting.SetupTestStorage(t).GetWorkflowExecutionStore()),
 		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.server.auditManager, logger)))
 	t.Cleanup(engine.Shutdown)
-	firer := &trigger.Firer{Authorizer: f.server, Engine: engine, Auditor: f.server}
+	firer := &trigger.Firer{Authorizer: f.server, Engine: engine, Auditor: f.server,
+		Fanouts: workflow.NewRunFanoutStore(f.server.workflowHandler.configStore, logger)}
 	f.mgr = f.newFiringManager(firer)
 	return &triggerFireFixture{triggerSetupFixture: f, engine: engine, firer: firer}
 }

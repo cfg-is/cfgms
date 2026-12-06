@@ -24,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trigger the check stopped active again), and
   `GET /api/v1/triggers?attention=` lists triggers with no owner, no pinned version or a stop
   (Issue #6490).
+- A workflow trigger's scope can name several tenants: `{"mode": "tenants", "tenants": [...]}` (at
+  most 200 tenants of the trigger tenant's subtree) or `{"mode": "clients"}` (the active direct
+  child tenants, resolved at each fire). Each fire starts one run per tenant on the owner's
+  authority, each recorded and audited (`trigger.fire`) in its own tenant, as a fan-out readable
+  through `GET /api/v1/workflows/fanouts/{fanout_id}` (`last_fire.fanout_id`, `last_fire.runs`);
+  one failed start does not stop the others. Set-up needs `workflow:execute` in every named tenant
+  (one identical `404` `scope_tenant_unavailable` otherwise); root accounts and root-tenant
+  triggers keep scope `own` (`scope_root_unsupported`). At each fire a tenant that is gone,
+  suspended or moved out of the subtree (`tenant_unavailable`), one the owner can no longer run in
+  (`owner_lost_access`) and `clients` past 200 (`over_limit`) are dropped and recorded; with none
+  left the fire is refused (`no_target`) (Issue #6490).
 - An MSP-scoped caller runs one of its own tenant's workflows across all of its active client tenants
   (`"all_clients": true`) or chosen tenants of its subtree (`"tenants": [...]`, at most 200) with
   `POST /api/v1/workflows/{id}/fanout` (`workflow:execute`, the same tap and API key rules as

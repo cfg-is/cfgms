@@ -49,7 +49,7 @@ func TestFirerStartRun_TenantRecordAndLifetime(t *testing.T) {
 		Variables: map[string]interface{}{"tenant_id": "vendor-a"}}
 	plan := &FirePlan{Version: delayVersion(t, "short", 300*time.Millisecond), OwnerTenant: "acme-corp", Targets: []string{"acme-corp"}}
 
-	execution, err := f.startRun(trig, plan, "acme-corp", map[string]interface{}{"tenant_id": "vendor-b", "tenant": "vendor-b", "scope": "vendor-b"})
+	execution, err := f.startRun(trig, plan, "acme-corp", map[string]interface{}{"tenant_id": "vendor-b", "tenant": "vendor-b", "scope": "vendor-b"}, "")
 	require.NoError(t, err)
 	assert.Equal(t, "acme-corp", execution.TenantID, "the payload and variables never move the run")
 	require.NotNil(t, execution.Record)
@@ -61,9 +61,36 @@ func TestFirerStartRun_TenantRecordAndLifetime(t *testing.T) {
 		"the execution must not inherit the starting call's cancellation")
 
 	long := &FirePlan{Version: delayVersion(t, "long", 5*time.Second), OwnerTenant: "acme-corp", Targets: []string{"acme-corp"}}
-	execution, err = f.startRun(&Trigger{ID: "t2", TenantID: "acme-corp", WorkflowName: "long", Timeout: 200 * time.Millisecond}, long, "acme-corp", nil)
+	execution, err = f.startRun(&Trigger{ID: "t2", TenantID: "acme-corp", WorkflowName: "long", Timeout: 200 * time.Millisecond}, long, "acme-corp", nil, "")
 	require.NoError(t, err)
 	start := time.Now()
 	assert.NotEqual(t, workflow.StatusCompleted, waitTerminal(t, engine, "acme-corp", execution.ID), "the trigger timeout must end the execution")
 	assert.Less(t, time.Since(start), 4*time.Second)
+}
+
+// TestFirerStartRun_TriggerVariablesAreCopiedPerRun: a nested map in the trigger's
+// variables is copied for each run: changing it after the starts reaches no run.
+func TestFirerStartRun_TriggerVariablesAreCopiedPerRun(t *testing.T) {
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
+	t.Cleanup(engine.Shutdown)
+	f := &Firer{Engine: engine}
+	nested := map[string]interface{}{"k": "original"}
+	trig := &Trigger{ID: "v1", TenantID: "msp-a", WorkflowName: "short", Variables: map[string]interface{}{"cfg": nested}}
+	plan := &FirePlan{Version: delayVersion(t, "short", 200*time.Millisecond), OwnerTenant: "msp-a", Targets: []string{"client-1", "client-2"}}
+
+	first, err := f.startRun(trig, plan, "client-1", nil, "")
+	require.NoError(t, err)
+	second, err := f.startRun(trig, plan, "client-2", nil, "")
+	require.NoError(t, err)
+	nested["k"] = "changed after the starts"
+
+	for _, exec := range []*workflow.WorkflowExecution{first, second} {
+		cfg, ok := exec.GetVariables()["cfg"].(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, "original", cfg["k"], "each run holds its own copy")
+	}
+	a, _ := first.GetVariables()["cfg"].(map[string]interface{})
+	b, _ := second.GetVariables()["cfg"].(map[string]interface{})
+	a["k"] = "changed in one run's copy"
+	assert.Equal(t, "original", b["k"], "two runs never share a nested map")
 }

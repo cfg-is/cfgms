@@ -4,6 +4,8 @@ package workflow
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -127,6 +129,56 @@ func validateRunFanoutTargets(targets []RunFanoutTarget) error {
 		}
 	}
 	return nil
+}
+
+// NewRunFanoutID returns a random fan-out ID: "fo_" and 128 random bits in hex.
+func NewRunFanoutID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "fo_" + hex.EncodeToString(b[:]), nil
+}
+
+// RecordStart sets t's outcome from its start: started with the execution, or refused
+// with reason and the failed execution the engine recorded, if any. The manual fan-out
+// and a trigger's fan-out both record their targets through it.
+func (t *RunFanoutTarget) RecordStart(execution *WorkflowExecution, err error, reason string) {
+	if execution != nil {
+		t.ExecutionID = execution.ID
+	}
+	if err == nil {
+		t.Status = RunFanoutTargetStarted
+		return
+	}
+	t.Status = RunFanoutTargetRefused
+	t.Reason = reason
+}
+
+// DeepCopyValues copies values down to every nested object and array (the shapes a
+// decoded JSON body holds), so no run shares any map or slice with another run started
+// from the same values. A nil map gives an empty one.
+func DeepCopyValues(values map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(values))
+	for k, v := range values {
+		out[k] = deepCopyValue(v)
+	}
+	return out
+}
+
+// deepCopyValue copies one decoded JSON value; scalars are returned as they are.
+func deepCopyValue(v interface{}) interface{} {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		return DeepCopyValues(t)
+	case []interface{}:
+		out := make([]interface{}, len(t))
+		for i, e := range t {
+			out[i] = deepCopyValue(e)
+		}
+		return out
+	}
+	return v
 }
 
 // RunFanoutStore reads and writes fan-out records. Nothing is cached: every call reads the

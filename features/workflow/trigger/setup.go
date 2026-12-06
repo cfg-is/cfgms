@@ -30,13 +30,10 @@ const (
 	ScopeModeOwn TriggerScopeMode = "own"
 	// ScopeModeTenants targets the explicit Tenants list.
 	ScopeModeTenants TriggerScopeMode = "tenants"
-	// ScopeModeDescendants targets every descendant tenant of the trigger's tenant,
-	// evaluated when the trigger fires.
-	ScopeModeDescendants TriggerScopeMode = "descendants"
+	// ScopeModeClients targets the active direct child tenants of the trigger's tenant,
+	// resolved at each fire (the clients of an MSP tenant), never the trigger's tenant.
+	ScopeModeClients TriggerScopeMode = "clients"
 )
-
-// MaxScopeTenants caps an explicit tenants scope.
-const MaxScopeTenants = 500
 
 // TriggerScope is the set of tenants a trigger's runs may target. It is set only by a
 // person at set-up and never derived from workflow inputs, variables or payloads.
@@ -90,6 +87,11 @@ var (
 	ErrSetupAuditUnavailable   = errors.New("trigger set-up could not be audited")
 	errSetupAuthorizerRequired = "this set-up requires a set-up authorizer"
 )
+
+// ErrScopeUnavailable is the one answer for a scope tenant that is malformed, unknown,
+// outside the trigger's tenant or outside the caller's reach: it never says which.
+var ErrScopeUnavailable = NewSetupError(ErrScopeTenantUnavailable, "scope_tenant_unavailable",
+	"a tenant in the scope is not available")
 
 // SetupError is a refused set-up: Kind is one of the sentinels above, Reason a stable
 // code recorded in the audit event, and Message the text returned to the caller.
@@ -179,13 +181,17 @@ func (t *Trigger) EffectiveAuthorityKind() TriggerAuthorityKind {
 	return t.Authority.Kind
 }
 
-// ScopeTenants returns the tenants a set-up check covers: the trigger's own tenant for
-// own and descendants, and the explicit list for tenants.
+// ScopeTenants returns the tenants a scope names when it is stored: the trigger's own
+// tenant for own, the explicit list for tenants, and none for clients (resolved at each
+// fire) or a mode this release does not know.
 func (t *Trigger) ScopeTenants() []string {
-	if t.EffectiveScopeMode() == ScopeModeTenants {
+	switch t.EffectiveScopeMode() {
+	case ScopeModeOwn:
+		return []string{t.TenantID}
+	case ScopeModeTenants:
 		return append([]string(nil), t.Scope.Tenants...)
 	}
-	return []string{t.TenantID}
+	return nil
 }
 
 // attentionMarkers lists what an admin must look at on t.
@@ -276,14 +282,14 @@ func validateScope(s *TriggerScope) error {
 		return nil
 	}
 	switch s.Mode {
-	case ScopeModeOwn, ScopeModeDescendants:
+	case ScopeModeOwn, ScopeModeClients:
 		if len(s.Tenants) != 0 {
 			return invalidSetup("scope_tenants_unexpected", "scope tenants are allowed only with mode %q", ScopeModeTenants)
 		}
 		return nil
 	case ScopeModeTenants:
 	default:
-		return invalidSetup("scope_mode_invalid", "scope mode must be own, tenants or descendants")
+		return invalidSetup("scope_mode_invalid", "scope mode must be own, tenants or clients")
 	}
 	return validateScopeTenants(s.Tenants)
 }
@@ -294,13 +300,14 @@ func validateScopeTenants(tenants []string) error {
 	if len(tenants) == 0 {
 		return invalidSetup("scope_tenants_empty", "scope mode tenants requires at least one tenant")
 	}
-	if len(tenants) > MaxScopeTenants {
-		return invalidSetup("scope_tenants_too_many", "a scope names at most %d tenants", MaxScopeTenants)
+	if len(tenants) > workflow.MaxRunFanoutTargets {
+		return invalidSetup("scope_tenants_too_many", "a scope names at most %d tenants", workflow.MaxRunFanoutTargets)
 	}
 	seen := make(map[string]struct{}, len(tenants))
 	for _, id := range tenants {
 		if !scopeTenantIDPattern.MatchString(id) || strings.Contains(id, "..") {
-			return invalidSetup("scope_tenant_invalid", "a scope tenant id is not valid")
+			// The same answer as an unknown tenant: a malformed id says nothing more.
+			return ErrScopeUnavailable
 		}
 		if _, dup := seen[id]; dup {
 			return invalidSetup("scope_tenant_duplicate", "a scope names a tenant more than once")
@@ -437,7 +444,7 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 	tenantID := extractTenantFromContext(ctx)
 	existing, exists := tm.triggers[triggerID]
 	if !exists || existing.TenantID != tenantID || tenantID == "" {
-		return nil, fmt.Errorf("trigger not found")
+		return nil, ErrTriggerNotFound
 	}
 	principal := extractPrincipalFromContext(ctx)
 	if principal == "" {
