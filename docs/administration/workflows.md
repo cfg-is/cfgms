@@ -347,19 +347,19 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 List workflow triggers, show one, print its executions, disable or enable it, claim it, change its pinned version, scope or authority, and run it now, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
 
 ```bash
-cfg workflow trigger list [--attention owner_unknown|not_pinned|stopped|any]
-cfg workflow trigger show <id>
-cfg workflow trigger executions <id> [--limit N]
-cfg workflow trigger disable <id>
-cfg workflow trigger enable <id>
-cfg workflow trigger claim <id> --version <MAJOR.MINOR.PATCH> [--scope own|clients | --tenants a,b] [--grant <grant-id>]
-cfg workflow trigger set <id> [--version <MAJOR.MINOR.PATCH>] [--scope own|clients | --tenants a,b] [--grant <grant-id> | --owner-authority]
-cfg workflow trigger run <id>
+cfg workflow trigger list [--attention owner_unknown|not_pinned|stopped|any] [--tenant <id>]
+cfg workflow trigger show <id> [--tenant <id>]
+cfg workflow trigger executions <id> [--limit N] [--tenant <id>]
+cfg workflow trigger disable <id> [--tenant <id>]
+cfg workflow trigger enable <id> [--tenant <id>]
+cfg workflow trigger claim <id> --version <MAJOR.MINOR.PATCH> [--scope own|clients | --tenants a,b] [--grant <grant-id>] [--tenant <id>]
+cfg workflow trigger set <id> [--version <MAJOR.MINOR.PATCH>] [--scope own|clients | --tenants a,b] [--grant <grant-id> | --owner-authority] [--tenant <id>]
+cfg workflow trigger run <id> [--tenant <id>]
 ```
 
 `<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set` and `run` also refuse an id that contains control or invisible formatting characters.
 
-**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC. VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
+**`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
 `--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped` or `any` is refused before a request is sent.
 
@@ -379,7 +379,7 @@ When the controller returns no triggers, exits 0 and prints:
 No triggers.
 ```
 
-**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention`, `stopped` (the reason sentence and the time the controller stopped the trigger) and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or failure sentence, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `next_run` is `-` when the trigger is not `active`, and until the schedule has fired once: the controller reports a next execution only from then on); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention`, `stopped` (the reason sentence and the time the controller stopped the trigger) and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or failure sentence, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
 
 ```bash
 cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
@@ -473,14 +473,15 @@ cfg workflow trigger set trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --version 
 
 `--scope` and `--tenants` cannot be given together, nor can `--grant` and `--owner-authority`. `--tenants` names at most 200 tenants, each once; a list that breaks either rule, a `--tenants` or `--grant` value with whitespace (leading, trailing or inside, as in `a, b`) or control characters, a bad version and a `--scope` other than `own` or `clients` are refused before a request is sent, and the error names the malformed value. The same rules apply to `claim`.
 
-**`run <id>`** fires the trigger now: the run starts at once, on the authority of the trigger's owner or of the grant it is bound to, not on the authority of the person who runs the command. It goes through the same check the controller makes each time the trigger fires, and prints the executions it started:
+**`run <id>`** fires the trigger now: the run starts at once, on the authority of the trigger's owner or of the grant it is bound to, not on the authority of the person who runs the command. It goes through the same check the controller makes each time the trigger fires, and prints the workflow execution it started (the first one, when the trigger runs in several tenants; `show` lists every run of the fire):
 
 ```bash
 cfg workflow trigger run trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
 ```
 
 ```
-Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (executions: exec_1782879897336049056_1) (runs on the trigger's authority)
+Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (workflow execution: exec_1782879897336049056_1) (runs on the trigger's authority)
+Every run of this fire: cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
 ```
 
 `enable`, `claim`, `set` and `run` ask for a presence tap, because their routes need one (see the table in [Workflow Triggers](#workflow-triggers)). When the controller answers with a presence challenge, `cfg` answers it and repeats the request with the same body: through the presence relay, which prints a code and a confirmation URL and waits for the passkey tap, or by itself in a session opened with `--authenticator` when the account can give presence (see [Presence-protected actions](operator-credentials.md#presence-protected-actions)). `disable` takes no tap.
@@ -488,6 +489,12 @@ Trigger trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 fired (executions: exec_178
 When the controller refuses `claim`, `set` or `run`, `cfg` prints one sentence for the refusal code and exits non-zero; an unknown code prints the controller's text. A refusal about a grant does not say whether the grant exists, and a refusal about a tenant of the scope does not say which tenant. For every verb that takes an id, a `404` from the controller ends with the error `trigger "<id>" not found`; an unknown trigger and a trigger of another tenant answer the same. Text that comes from the controller is printed with control characters and invisible formatting characters replaced by `?`.
 
 With `--output json`, `list`, `show`, `claim`, `set` and `run` print the controller's answer as it was returned.
+
+**`--tenant <id>`** is taken by every trigger verb and sent as the `tenant` query parameter on each of its requests (on both the read and the write of `set`). A root-scoped operator working inside a tenant crossing names the tenant with it, and the controller applies the crossing rule; a caller acting on the triggers of its own tenant leaves it out. An empty value, or one with whitespace or control characters, is refused before a request is sent.
+
+```bash
+cfg workflow trigger claim <id> --version 1.2.0 --tenant client-1
+```
 
 **Flags:**
 
@@ -500,6 +507,7 @@ With `--output json`, `list`, `show`, `claim`, `set` and `run` print the control
 | `--tenants` | — | Run in exactly these tenants, comma list, at most 200 (`claim`, `set`) |
 | `--grant` | — | Run with this automation grant (`claim`, `set`) |
 | `--owner-authority` | false | Run with the owner's own authority (`set` only) |
+| `--tenant` | — | Act on the triggers of this tenant (a root-scoped caller names the tenant; needs an active tenant crossing); every verb |
 | `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |

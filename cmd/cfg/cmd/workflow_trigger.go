@@ -180,6 +180,7 @@ func init() {
 	}
 	for _, v := range verbs {
 		addWorkflowTriggerConnectionFlags(v)
+		addWorkflowTriggerTenantFlag(v)
 	}
 	workflowTriggerExecutionsCmd.Flags().IntVar(&workflowTriggerLimit, "limit", 50, "Maximum number of executions to print")
 
@@ -193,6 +194,49 @@ func addWorkflowTriggerConnectionFlags(c *cobra.Command) {
 	f.StringVar(&workflowURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 	f.BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	f.StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
+}
+
+// addWorkflowTriggerTenantFlag registers --tenant on a trigger verb, bound to the same value as the
+// --tenant of the stored-workflow verbs so workflowTargetQuery reads it.
+func addWorkflowTriggerTenantFlag(c *cobra.Command) {
+	c.Flags().StringVar(&workflowTargetTenant, "tenant", "",
+		"Act on the triggers of this tenant (a root-scoped caller names the tenant; needs an active tenant crossing)")
+}
+
+// triggerTenantQuery is the "tenant=<id>" query part of --tenant ("" when it is absent). The value is
+// checked by workflowTargetQuery and must carry no whitespace or control characters.
+func triggerTenantQuery(cmd *cobra.Command) (string, error) {
+	q, err := workflowTargetQuery(cmd)
+	if err != nil || q == "" {
+		return "", err
+	}
+	if err := validateTriggerRef("--tenant", workflowTargetTenant); err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(q, "?"), nil
+}
+
+// withTriggerQuery appends the non-empty query parts to path.
+func withTriggerQuery(path string, parts ...string) string {
+	var kept []string
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 {
+		return path
+	}
+	return path + "?" + strings.Join(kept, "&")
+}
+
+// triggerNextRun is the next run of a trigger, "-" unless it is active: a stopped or paused trigger
+// does not fire at the time its schedule names.
+func triggerNextRun(t triggerRecord) string {
+	if t.Schedule == nil || t.Status != "active" {
+		return "-"
+	}
+	return triggerTime(t.Schedule.NextExecution)
 }
 
 // validateWorkflowTriggerID applies the controller's trigger id rule plus the empty id and ".",
@@ -337,13 +381,18 @@ func writeTriggerLine(out io.Writer, format string, args ...any) error {
 }
 
 func runWorkflowTriggerList(cmd *cobra.Command, _ []string) error {
-	path := triggerListPath
+	attention := ""
 	if cmd.Flags().Changed("attention") {
 		if err := validateTriggerAttention(workflowTriggerAttention); err != nil {
 			return err
 		}
-		path += "?attention=" + url.QueryEscape(workflowTriggerAttention)
+		attention = "attention=" + url.QueryEscape(workflowTriggerAttention)
 	}
+	tq, err := triggerTenantQuery(cmd)
+	if err != nil {
+		return err
+	}
+	path := withTriggerQuery(triggerListPath, attention, tq)
 	body, err := callWorkflowTriggerRaw(cmd.Context(), http.MethodGet, path, "")
 	if err != nil {
 		return err
@@ -367,10 +416,7 @@ func runWorkflowTriggerList(cmd *cobra.Command, _ []string) error {
 	})
 	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN", "VERSION", "OWNER", "RUNS IN", "RUNS AS", "ATTENTION"}}
 	for _, t := range result.Triggers {
-		next := "-"
-		if t.Schedule != nil {
-			next = triggerTime(t.Schedule.NextExecution)
-		}
+		next := triggerNextRun(t)
 		rows = append(rows, []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
 			triggerCell(t.Status), triggerCell(t.WorkflowName), next, triggerCell(t.WorkflowVersion), triggerCell(t.Owner),
 			triggerRunsIn(t.Scope), triggerRunsAs(t.Authority), triggerAttentionText(t.Attention)})
@@ -384,7 +430,11 @@ func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	body, err := callWorkflowTriggerRaw(cmd.Context(), http.MethodGet, path, id)
+	tq, err := triggerTenantQuery(cmd)
+	if err != nil {
+		return err
+	}
+	body, err := callWorkflowTriggerRaw(cmd.Context(), http.MethodGet, withTriggerQuery(path, tq), id)
 	if err != nil {
 		return err
 	}
@@ -410,7 +460,7 @@ func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
 			[]string{"cron:", triggerCell(s.CronExpression)},
 			[]string{"schedule_enabled:", strconv.FormatBool(s.Enabled)},
 			[]string{"last_run:", triggerTime(s.LastExecution)},
-			[]string{"next_run:", triggerTime(s.NextExecution)})
+			[]string{"next_run:", triggerNextRun(t)})
 	}
 	rows = append(rows, triggerOwnershipRows(t)...)
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
@@ -425,8 +475,12 @@ func runWorkflowTriggerExecutions(cmd *cobra.Command, args []string) error {
 	if workflowTriggerLimit < 1 {
 		return fmt.Errorf("--limit must be at least 1, got %d", workflowTriggerLimit)
 	}
+	tq, err := triggerTenantQuery(cmd)
+	if err != nil {
+		return err
+	}
 	var result triggerExecutionsResponse
-	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, path+"?limit="+strconv.Itoa(workflowTriggerLimit), id, &result); err != nil {
+	if err := callWorkflowTrigger(cmd.Context(), http.MethodGet, withTriggerQuery(path, "limit="+strconv.Itoa(workflowTriggerLimit), tq), id, &result); err != nil {
 		return err
 	}
 	if len(result.Executions) == 0 {
@@ -449,8 +503,12 @@ func newWorkflowTriggerToggleRun(verb, past string) func(*cobra.Command, []strin
 		if err != nil {
 			return err
 		}
+		tq, err := triggerTenantQuery(cmd)
+		if err != nil {
+			return err
+		}
 		var result triggerStatusResponse
-		if err := callWorkflowTrigger(cmd.Context(), http.MethodPost, path, id, &result); err != nil {
+		if err := callWorkflowTrigger(cmd.Context(), http.MethodPost, withTriggerQuery(path, tq), id, &result); err != nil {
 			return err
 		}
 		return writeTriggerLine(cmd.OutOrStdout(), "Trigger %s %s (status: %s)", triggerText(id), past, triggerText(result.Status))

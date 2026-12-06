@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -372,11 +373,11 @@ func TestWorkflowTriggerSet_NotOwnerAndMissingTrigger(t *testing.T) {
 }
 
 func TestWorkflowTriggerRun_FiresAndPrintsRefusal(t *testing.T) {
-	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"execution_id": "exec-1"}))
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"id": "texec-9", "trigger_id": "trg-1", "workflow_execution_id": "exec-1", "status": "running"}))
 	out, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", ts.URL)
 	require.NoError(t, err)
 	assert.Equal(t, []triggerRequest{{http.MethodPost, "/api/v1/triggers/trg-1/execute", ""}}, ts.requests())
-	assert.Equal(t, "Trigger trg-1 fired (executions: exec-1) (runs on the trigger's authority)\n", out)
+	assert.Equal(t, "Trigger trg-1 fired (workflow execution: exec-1) (runs on the trigger's authority)\nEvery run of this fire: cfg workflow trigger show trg-1\n", out)
 
 	refused := newTriggerServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"error": "x", "code": "owner_unknown"}))
 	_, err = runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", refused.URL)
@@ -503,4 +504,91 @@ func TestWorkflowTriggerRun_AnswersPresenceChallenge(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "runs on the trigger's authority")
 	g.assertAnswered(t, pc, "trigger:manage", path, nil)
+}
+
+func TestWorkflowTrigger_EveryVerbSendsTenantQuery(t *testing.T) {
+	verbs := []struct {
+		args   []string
+		method string
+		path   string
+		query  string
+	}{
+		{[]string{"list"}, http.MethodGet, "/api/v1/triggers", ""},
+		{[]string{"show", "trg-1"}, http.MethodGet, "/api/v1/triggers/trg-1", ""},
+		{[]string{"executions", "trg-1"}, http.MethodGet, "/api/v1/triggers/trg-1/executions", "limit=50"},
+		{[]string{"enable", "trg-1"}, http.MethodPost, "/api/v1/triggers/trg-1/enable", ""},
+		{[]string{"disable", "trg-1"}, http.MethodPost, "/api/v1/triggers/trg-1/disable", ""},
+		{[]string{"claim", "trg-1", "--version", "1.2.0"}, http.MethodPost, "/api/v1/triggers/trg-1/claim", ""},
+		{[]string{"run", "trg-1"}, http.MethodPost, "/api/v1/triggers/trg-1/execute", ""},
+	}
+	for _, v := range verbs {
+		for _, withTenant := range []bool{false, true} {
+			t.Run(v.args[0]+" tenant="+strconv.FormatBool(withTenant), func(t *testing.T) {
+				ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
+				args := append(append([]string{"workflow", "trigger"}, v.args...), "--url", ts.URL)
+				want := v.query
+				if withTenant {
+					args = append(args, "--tenant", "client-1/x")
+					want = strings.TrimPrefix(v.query+"&tenant=client-1%2Fx", "&")
+				}
+				_, err := runTriggerCmd(t, args...)
+				require.NoError(t, err)
+				require.NotEmpty(t, ts.requests())
+				assert.Equal(t, triggerRequest{v.method, v.path, want}, ts.requests()[0])
+			})
+		}
+	}
+	t.Run("set sends it on the GET and the PUT", func(t *testing.T) {
+		bs := setServer(t)
+		_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--version", "1.3.0", "--tenant", "client-1", "--url", bs.URL)
+		require.NoError(t, err)
+		assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1", "tenant=client-1"},
+			{http.MethodPut, "/api/v1/triggers/trg-1", "tenant=client-1"}}, bs.requests())
+	})
+	t.Run("attention and tenant combine", func(t *testing.T) {
+		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{}}))
+		_, err := runTriggerCmd(t, "workflow", "trigger", "list", "--attention", "any", "--tenant", "client-1", "--url", ts.URL)
+		require.NoError(t, err)
+		assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers", "attention=any&tenant=client-1"}}, ts.requests())
+	})
+}
+
+func TestWorkflowTrigger_MalformedTenantRefusedLocally(t *testing.T) {
+	verbs := [][]string{{"list"}, {"show", "trg-1"}, {"executions", "trg-1"}, {"enable", "trg-1"}, {"disable", "trg-1"},
+		{"claim", "trg-1", "--version", "1.2.0"}, {"set", "trg-1", "--version", "1.2.0"}, {"run", "trg-1"}}
+	for _, v := range verbs {
+		for _, bad := range []string{"", "client 1", " c", "c\x1b"} {
+			t.Run(v[0]+" "+strconv.Quote(bad), func(t *testing.T) {
+				ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
+				args := append(append([]string{"workflow", "trigger"}, v...), "--tenant", bad, "--url", ts.URL)
+				_, err := runTriggerCmd(t, args...)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--tenant")
+				assert.Empty(t, ts.requests())
+			})
+		}
+	}
+}
+
+func TestWorkflowTrigger_NextRunOnlyWhenActive(t *testing.T) {
+	next := "2030-05-06T07:08:09Z"
+	for _, status := range []string{"active", "inactive", "paused", "error"} {
+		t.Run(status, func(t *testing.T) {
+			trg := map[string]any{"id": "trg-1", "name": "n", "type": "schedule", "status": status,
+				"schedule": map[string]any{"cron_expression": "0 2 * * *", "enabled": true, "next_execution": next}}
+			want := "-"
+			if status == "active" {
+				want = next
+			}
+			ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{trg}}))
+			out, err := runTriggerCmd(t, "workflow", "trigger", "list", "--url", ts.URL)
+			require.NoError(t, err)
+			assert.Regexp(t, `^trg-1\s+n\s+schedule\s+`+status+`\s+-\s+`+regexp.QuoteMeta(want)+`\s`, rowWith(t, out, "trg-1"))
+
+			ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, trg))
+			out, err = runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+			require.NoError(t, err)
+			assert.Regexp(t, `(?m)^next_run:\s+`+regexp.QuoteMeta(want)+`$`, out)
+		})
+	}
 }
