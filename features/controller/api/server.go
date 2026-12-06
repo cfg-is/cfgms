@@ -941,6 +941,7 @@ func (s *Server) setupRouter() {
 	//   POST /api/v1/stewards/{device_id}/refresh/complete    (PoP-auth in handler)
 	//   GET  /api/v1/installer/download/{platform}/{arch}
 	//   GET  /api/v1/public/steward-binaries/{version}/{platform}/{arch}
+	//   GET  /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
 
 	// Health check (no auth required) — liveness / object-presence.
 	s.router.HandleFunc("/api/v1/health", s.handleHealth).Methods("GET", "OPTIONS")
