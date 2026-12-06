@@ -20,11 +20,13 @@
  *
  * Response envelope: all endpoints use writeSuccessResponse → { data: ..., timestamp: ... }.
  *
- * Polling: useRunStatus and useRunJobs use a fixed RUN_POLL_INTERVAL ticker
- * (same pattern as usePushStatus in useConfigs.ts) and stop when the run
- * reaches a terminal state ("completed", "failed", "cancelled"). While a poll
- * is in flight, and after a failed poll, they keep returning the last data of
- * the same run. useRunJobs fetches once more when the run turns terminal.
+ * Polling: useRunStatus and useRunJobs schedule the next request
+ * RUN_POLL_INTERVAL after the previous one answered or failed, so an answer
+ * slower than the interval is used and at most one request per hook is in
+ * flight. They stop when the run reaches a terminal state ("completed",
+ * "failed", "cancelled"). While a poll is in flight, and after a failed poll,
+ * they keep returning the last data of the same run. useRunJobs fetches once
+ * more when the run turns terminal.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
@@ -486,42 +488,41 @@ export interface UseRunStatusResult {
 
 export function useRunStatus(runId: string | null): UseRunStatusResult {
   const [outcome, setOutcome] = useState<RunOutcome<RunRecord> | null>(null)
-  const [pollTick, setPollTick] = useState(0)
 
   const current = outcome !== null && outcome.runId === runId ? outcome : null
-  const isTerminal =
-    current?.data !== undefined && RUN_TERMINAL.has(current.data.status)
 
-  // Polling ticker — fires every RUN_POLL_INTERVAL while run is non-terminal
-  useEffect(() => {
-    if (!runId || isTerminal) return
-    const timer = setInterval(() => setPollTick((n) => n + 1), RUN_POLL_INTERVAL)
-    return () => clearInterval(timer)
-  }, [runId, isTerminal])
-
-  // Fetch on runId change or poll tick
   useEffect(() => {
     if (!runId) return
     let cancelled = false
-    apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`)
-      .then(async (response) => {
-        if (!response.ok)
-          throw new Error(`GET /api/v1/runs/${runId} — ${response.status}`)
-        const body: unknown = await response.json()
-        const parsed = parseRunRecord((body as Record<string, unknown> | null)?.data)
-        if (cancelled) return
-        if (parsed !== null) {
-          setOutcome({ runId, data: parsed, error: undefined })
-        }
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return
-        setOutcome((prev) => failedPoll(prev, runId, cause))
-      })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // The next request is scheduled when the previous one answered or failed,
+    // so a slow answer is used and only one request is in flight.
+    const load = () => {
+      apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`)
+        .then(async (response) => {
+          if (!response.ok)
+            throw new Error(`GET /api/v1/runs/${runId} — ${response.status}`)
+          const body: unknown = await response.json()
+          const parsed = parseRunRecord((body as Record<string, unknown> | null)?.data)
+          if (cancelled) return
+          if (parsed !== null) {
+            setOutcome({ runId, data: parsed, error: undefined })
+          }
+          if (parsed === null || !RUN_TERMINAL.has(parsed.status))
+            timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return
+          setOutcome((prev) => failedPoll(prev, runId, cause))
+          timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+    }
+    load()
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
-  }, [runId, pollTick])
+  }, [runId])
 
   return {
     run: current?.data ?? null,
@@ -543,38 +544,38 @@ export function useRunJobs(
   isRunTerminal: boolean,
 ): UseRunJobsResult {
   const [outcome, setOutcome] = useState<RunOutcome<JobRecord[]> | null>(null)
-  const [pollTick, setPollTick] = useState(0)
 
-  // Polling ticker — fires every RUN_POLL_INTERVAL while run is non-terminal
-  useEffect(() => {
-    if (!runId || isRunTerminal) return
-    const timer = setInterval(() => setPollTick((n) => n + 1), RUN_POLL_INTERVAL)
-    return () => clearInterval(timer)
-  }, [runId, isRunTerminal])
-
-  // Fetch on runId change, on a poll tick, and once more when the run turns
-  // terminal: the jobs answer of the last tick can be older than the status
-  // answer that ended the polling.
+  // Also runs once more when the run turns terminal: the jobs answer of the
+  // last poll can be older than the status answer that ended the polling.
   useEffect(() => {
     if (!runId) return
     let cancelled = false
-    apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}/jobs`)
-      .then(async (response) => {
-        if (!response.ok)
-          throw new Error(`GET /api/v1/runs/${runId}/jobs — ${response.status}`)
-        const body: unknown = await response.json()
-        const parsed = parseJobList((body as Record<string, unknown> | null)?.data)
-        if (cancelled) return
-        setOutcome({ runId, data: parsed, error: undefined })
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return
-        setOutcome((prev) => failedPoll(prev, runId, cause))
-      })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // The next request is scheduled when the previous one answered or failed,
+    // so a slow answer is used and only one request is in flight.
+    const load = () => {
+      apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}/jobs`)
+        .then(async (response) => {
+          if (!response.ok)
+            throw new Error(`GET /api/v1/runs/${runId}/jobs — ${response.status}`)
+          const body: unknown = await response.json()
+          const parsed = parseJobList((body as Record<string, unknown> | null)?.data)
+          if (cancelled) return
+          setOutcome({ runId, data: parsed, error: undefined })
+          if (!isRunTerminal) timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return
+          setOutcome((prev) => failedPoll(prev, runId, cause))
+          if (!isRunTerminal) timer = setTimeout(load, RUN_POLL_INTERVAL)
+        })
+    }
+    load()
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
-  }, [runId, pollTick, isRunTerminal])
+  }, [runId, isRunTerminal])
 
   const current = outcome !== null && outcome.runId === runId ? outcome : null
   return {
