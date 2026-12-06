@@ -212,6 +212,19 @@ func NewEngine(moduleFactory ModuleLoader, logger logging.Logger, secrets secret
 	return engine
 }
 
+// WithHTTPClient replaces the HTTP client the engine's http, webhook and notify
+// steps send through. The default client refuses private network destinations; a
+// caller that passes one built with HTTPClientConfig.AllowPrivateNetworks owns that
+// decision. The controller does not use it: it exists so a test can deliver to a
+// server it started on the loopback address.
+func WithHTTPClient(client *HTTPClient) EngineOption {
+	return func(e *Engine) {
+		if client != nil {
+			e.httpClient = client
+		}
+	}
+}
+
 // WithScriptStepExecutor gives the engine the executor for StepTypeScript steps.
 // Without one a workflow containing a script step fails closed with a clear error.
 func WithScriptStepExecutor(executor ScriptStepExecutor) EngineOption {

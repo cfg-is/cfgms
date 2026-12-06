@@ -712,6 +712,11 @@ func wireHTTPConfigNamespaceStores(httpServer *api.Server, cs cfgconfig.ConfigSt
 		return fmt.Errorf("failed to create automation grant store: %w", err)
 	}
 	httpServer.SetAutomationGrantStore(grantStore)
+	notifyChannelStore, err := api.NewNotifyChannelStore(cs)
+	if err != nil {
+		return fmt.Errorf("failed to create notify channel store: %w", err)
+	}
+	httpServer.SetNotifyChannelStore(notifyChannelStore)
 	return nil
 }
 
@@ -2681,6 +2686,7 @@ func (w *apiWiring) wireWorkflow() error {
 
 		VerifyPublication: s.httpServer.VerifyWorkflowPublication,
 		ScriptApprover:    s.httpServer.AutomationScriptApprover(),
+		NotifyChannels:    s.httpServer.NotifyChannelResolver(),
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3201,6 +3207,17 @@ type workflowScriptDeps struct {
 	// (api.Server.AutomationScriptApprover). When nil it stays nil on the executor, so
 	// the engine's fail-closed refusal still applies.
 	ScriptApprover workflow.ScriptApprover
+	// NotifyChannels resolves the notify channels a tenant registered
+	// (api.Server.NotifyChannelResolver). A notify step of a restricted
+	// (grant-started) execution is delivered only to a channel of the run tenant. When
+	// nil the engine refuses every restricted notify step.
+	NotifyChannels workflow.NotifyChannelResolver
+}
+
+// restrictedRunEngineOptions are the engine options that serve restricted
+// (grant-started) executions and come from collaborators the controller wires.
+func restrictedRunEngineOptions(deps workflowScriptDeps) []workflow.EngineOption {
+	return []workflow.EngineOption{workflow.WithNotifyChannels(deps.NotifyChannels)}
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3277,6 +3294,7 @@ func initializeWorkflowHandler(
 	// store lazily at each decision and denies when any is missing.
 	scriptExecutor := newWorkflowScriptExecutor(scriptDeps)
 	engineOpts = append(engineOpts, workflow.WithScriptStepExecutor(scriptExecutor))
+	engineOpts = append(engineOpts, restrictedRunEngineOptions(scriptDeps)...)
 	// A script step runs outside an automation grant only from a version a human
 	// published with a tap: the engine verifies the Publication at each start through
 	// the controller's account and permission lookups, in the tenant that owns the

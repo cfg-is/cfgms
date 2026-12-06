@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A tenant can register the notify channels it owns (`POST`, `GET` and `DELETE
+  /api/v1/automation/notify-channels`; `cfg automation notify-channel add|list|remove`;
+  permissions `notify-channel:create` with a presence tap, `notify-channel:delete` and
+  `notify-channel:read`). A notify step of a grant-started workflow run is now delivered to a
+  channel registered in the run tenant and refused for every other destination; before, every
+  such step was refused. The registry stores a hash and the scheme and host of a channel URL and returns neither the
+  URL nor the hash; the workflow that names a channel holds the URL as written. A restricted
+  run follows no redirect from a channel, and a failed notify delivery reports the scheme and
+  host only (Issue #6490).
+
 ### Changed
 
 - Creating and changing a workflow trigger have their own permissions. `POST /api/v1/triggers`
