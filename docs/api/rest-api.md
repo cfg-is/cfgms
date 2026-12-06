@@ -42,6 +42,8 @@ curl --cacert /path/to/controller-ca.crt -H "X-API-Key: your-api-key" https://lo
 curl --cacert /path/to/controller-ca.crt -H "Authorization: Bearer your-api-key" https://localhost:9080/api/v1/stewards
 ```
 
+A `cfg` session is not a bearer credential. Its token is accepted only as `Authorization: DPoP <token>` together with a proof signed by the session's device key on every request, so a copy of the token is refused on another machine. See [Device-bound sessions](#device-bound-sessions).
+
 ### Permission Scopes
 
 Each endpoint requires a specific permission scope. Scopes follow the format `resource:action`. A key must hold the exact permission listed in each endpoint's **Required permission** field. The permission is checked by the `requirePermission(scope, action)` middleware registered in `server.go setupRouter()`.
@@ -1196,7 +1198,7 @@ retiring the old one after an overlap window.
 **Required permission:** `certificate:rotate`
 
 **Caller:** a certificate-authenticated root principal (admin certificate). A root web or
-Bearer session is refused with `403 FORBIDDEN`: rotation replaces the chain every steward
+`cfg` session is refused with `403 FORBIDDEN`: rotation replaces the chain every steward
 verifies operator commands against.
 
 **Tenant scope:** the signing CA is a single fleet-wide resource, not owned by any
@@ -1708,13 +1710,13 @@ cfg api-key revoke key-1
 
 ### Session Management
 
-Admin auth sessions are zero-standing-privilege bearer-token sessions issued to `cfg` CLI users holding an admin mTLS bundle (ADR-014). The raw token is returned once at creation and never re-stored; the controller holds only a SHA-256 hash. Sessions have an idle TTL (15 min) and an absolute cap (8 h). These endpoints require an admin principal (`IsAdmin == true`).
+Admin auth sessions are zero-standing-privilege sessions issued to `cfg` CLI users holding an admin mTLS bundle (ADR-014). Each session is bound to a device key, and each request that uses it carries a DPoP proof signed with that key (see [Device-bound sessions](#device-bound-sessions)). The raw token is returned once at creation and never re-stored; the controller holds only a SHA-256 hash. Sessions have an idle TTL (15 min) and an absolute cap (8 h). These endpoints require an admin principal (`IsAdmin == true`).
 
 #### POST /api/v1/sessions
 
-Create a new admin session. The caller must present an admin mTLS certificate. Returns a one-time bearer token — store it securely in the OS keychain.
+Create a new admin session. The caller must present an admin mTLS certificate and a DPoP proof in the `DPoP` header; the session is bound to the proof's key. Without a proof the request is refused with `401 INVALID_DPOP_PROOF` and `WWW-Authenticate: DPoP algs="ES384 ES256"`. Returns a one-time session token — store it securely in the OS keychain.
 
-**Authentication:** admin mTLS certificate
+**Authentication:** admin mTLS certificate, with a `DPoP` proof header
 
 **Request body:**
 
@@ -1729,7 +1731,7 @@ Create a new admin session. The caller must present an admin mTLS certificate. R
 ```json
 {
   "session_id": "abc123",
-  "token": "<43-char base64url bearer token>",
+  "token": "<43-char base64url session token>",
   "issued_at": "2026-07-07T00:00:00Z",
   "idle_ttl": 900,
   "absolute_expiry": "2026-07-07T08:00:00Z"
@@ -1740,7 +1742,7 @@ Create a new admin session. The caller must present an admin mTLS certificate. R
 
 List currently active admin sessions. A session is active if it is not revoked and has not exceeded its idle TTL or absolute cap. Tenant-scoped admins see only sessions belonging to their tenant; global admins (no tenant) see all tenants' sessions.
 
-**Authentication:** admin mTLS certificate or bearer token (`Authorization: Bearer <token>`)
+**Authentication:** admin mTLS certificate, or a session token (`Authorization: DPoP <token>` with a `DPoP` proof header)
 
 **Response (200 OK):**
 
@@ -1759,13 +1761,13 @@ List currently active admin sessions. A session is active if it is not revoked a
 }
 ```
 
-Fields returned: `session_id`, `principal_id`, `connection_name`, `issued_at`, `last_activity`, `absolute_expiry`. The bearer token is never included.
+Fields returned: `session_id`, `principal_id`, `connection_name`, `issued_at`, `last_activity`, `absolute_expiry`. The session token is never included.
 
 #### DELETE /api/v1/sessions/{id}
 
-Revoke a session by ID. Accepts either a valid bearer token or an admin mTLS certificate as credentials, so an admin can revoke sessions even if a token is unavailable.
+Revoke a session by ID. Accepts either a valid session token (`Authorization: DPoP <token>` with a `DPoP` proof header) or an admin mTLS certificate as credentials, so an admin can revoke sessions even if a token is unavailable.
 
-**Authentication:** admin mTLS certificate or bearer token
+**Authentication:** admin mTLS certificate, or a session token with a `DPoP` proof header
 
 **Parameters:**
 
@@ -1782,7 +1784,7 @@ Revoke a session by ID. Accepts either a valid bearer token or an admin mTLS cer
 
 #### Device-bound sessions
 
-A session can be bound to a key pair that the client holds (ADR-014 Amendment 1). A bound session is accepted only together with a proof made with that key on each request, so a copy of the token or cookie alone is refused.
+Every `cfg` session is bound to a key pair that the client holds (ADR-014 Amendment 1). A bound session is accepted only together with a proof made with that key on each request, so a copy of the token or cookie alone is refused. A web session opened with a software authenticator (what `cfg --authenticator` uses) is bound the same way. A browser session is not bound and is sent without a proof.
 
 **The proof.** A DPoP proof (RFC 9449) in the `DPoP` request header: a JWS with `typ` `dpop+jwt`, `alg` `ES256` or `ES384`, and the public key in the `jwk` header. Its claims:
 
@@ -1796,25 +1798,26 @@ A session can be bound to a key pair that the client holds (ADR-014 Amendment 1)
 
 The accepted algorithms are set by `session_key_algorithms` in the controller configuration (default `ES384` and `ES256`; see the [configuration reference](../reference/config-schema.md)).
 
-**Binding at issuance.** A request that opens a session binds it to the key of the proof it carries:
+**Binding at issuance.** The request that opens a session carries a proof, and the session is bound to the proof's key:
 
 | Request | Effect of a valid proof |
 |---|---|
-| `POST /api/v1/sessions` | The new session is bound to the proof's key |
+| `POST /api/v1/sessions` | The new session is bound to the proof's key. The request is refused without one |
 | `POST /api/v1/cli-login/lodge` | The session minted at approval is bound to the proof's key. `POST /api/v1/cli-login/{id}/collect` then returns the token only with a proof from the same key, whose `ath` covers the verifier; any other collect gets the same `404 REQUEST_NOT_FOUND` as a wrong verifier and leaves the request collectable |
-| `POST /api/v1/web/passkey/login/finish` | The new web session is bound to the proof's key |
+| `POST /api/v1/web/passkey/login/finish` | Required when the credential is a software authenticator: the new web session is bound to the proof's key. Any other passkey login opens a browser session, which is not bound |
 
-A proof on these requests that is malformed, too old, used before or made for another request is refused with `401 INVALID_DPOP_PROOF` and a `WWW-Authenticate: DPoP algs="..."` header that lists the accepted algorithms. The key and its algorithm are fixed for the life of the session.
+A request that needs a proof and carries none, or one that is malformed, too old, used before or made for another request, is refused with `401 INVALID_DPOP_PROOF` and a `WWW-Authenticate: DPoP algs="ES384 ES256"` header that lists the accepted algorithms (the configured `session_key_algorithms`). The key and its algorithm are fixed for the life of the session.
 
 **Using a bound session.**
 
-- A bound bearer session is sent as `Authorization: DPoP <token>` with the `DPoP` header. The same token sent with the `Bearer` scheme is refused.
+- A `cfg` session token is accepted only as `Authorization: DPoP <token>` with the `DPoP` header. The same token sent with the `Bearer` scheme is refused.
 - A bound web session is sent as the session cookie with the `DPoP` header.
 - The renewed token in `X-Session-Token` and a rotated session cookie stay bound to the same key. The previous token, which stays valid for the 30 second grace window, also needs a proof.
 - `POST /api/v1/web/logout` of a bound session needs a proof. Without one it answers `401 SESSION_INVALID`, as for an unknown cookie, and the session stays open.
 - A request with a bound session and no proof, a proof from another key, or a proof that fails any check gets the same `401 INVALID_SESSION_TOKEN` as an unknown token. The response does not say which check failed.
+- A `cfg` session that has no key is refused the same way; the operator signs in again. A web session of a software authenticator that has no key is refused with `401 INVALID_SESSION_TOKEN` on every request.
 
-A session that was opened without a proof has no key: it is used as before, and a `DPoP` header on its requests is ignored.
+API keys, the admin mTLS certificate and steward credentials do not use proofs.
 
 ### Registration Token Management
 
@@ -4144,7 +4147,7 @@ error bodies are plain text (no `error.code` envelope) — the response and erro
 formats documented under [Response Format](#response-format) do not apply here.
 
 **Tenant scoping and non-disclosure (ADR-022 §7):** every handler derives the
-caller's tenant subtree from the authenticated session (`X-API-Key`/Bearer token),
+caller's tenant subtree from the authenticated credential (API key or session),
 never from a request parameter. A read for an entity, edge, history record, diff,
 timeline event, or drift record outside the caller's tenant subtree returns
 **404, not 403** — cross-tenant existence is not disclosed. For endpoints whose
@@ -4802,7 +4805,7 @@ Web accounts are browser-based admin principals authenticated via WebAuthn passk
 
 #### Passkey login finish response
 
-`POST /api/v1/web/passkey/login/finish` issues the web session as HttpOnly cookies. The response body (inside the standard `data` envelope) identifies the principal and reports when the session ends:
+`POST /api/v1/web/passkey/login/finish` issues the web session as HttpOnly cookies. When the credential is a software authenticator, the request must carry a `DPoP` proof, and the session is bound to its key (otherwise `401 INVALID_DPOP_PROOF`); see [Device-bound sessions](#device-bound-sessions). The response body (inside the standard `data` envelope) identifies the principal and reports when the session ends:
 
 ```json
 {
@@ -4840,7 +4843,7 @@ The response is the same body as the passkey login finish response above, built 
 
 **Errors:**
 - `401` — no valid session cookie (the authentication middleware's response).
-- `401` `SESSION_REQUIRED` — the caller authenticated with an API key, an mTLS certificate or a Bearer session instead of the web session cookie. No principal is synthesised for it.
+- `401` `SESSION_REQUIRED` — the caller authenticated with an API key, an mTLS certificate or a `cfg` session instead of the web session cookie. No principal is synthesised for it.
 - `401` `INVALID_SESSION_TOKEN` — the session or its account no longer resolves; the body does not say which.
 
 #### Tenant scope
@@ -5084,7 +5087,7 @@ Lists the account's passkeys (public metadata only; permission `webauthn:list`).
 | `device_type` | transport heuristic: `platform` (transports include `internal`), `security_key` (`usb`/`nfc`/`ble`), `phone_or_other` (`hybrid`), or `unknown` (empty or unrecognised) |
 | `synced` | the stored W3C backup-state (BS) flag |
 | `sync_capable` | the stored W3C backup-eligible (BE) flag |
-| `current` | `true` for the credential that last proved the caller's web session (passkey login, overwritten by each later step-up). Always `false` for Bearer, API-key and mTLS callers, and for sessions with no recorded credential |
+| `current` | `true` for the credential that last proved the caller's web session (passkey login, overwritten by each later step-up). Always `false` for `cfg` session, API-key and mTLS callers, and for sessions with no recorded credential |
 
 `device_type` is a heuristic: attachment and AAGUID are not stored, and `platform` does not imply the key is non-synced. Sync state comes only from `synced` / `sync_capable`.
 

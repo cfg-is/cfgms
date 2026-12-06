@@ -259,7 +259,7 @@ The database provider's `sslmode` defaults to `verify-full` (server certificate 
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
 | `postgres_dsn` | string | `""` | required (cluster) | **Secret-bearing:** a literal password is refused; use `password=${VAR}` or no password. libpq connection string for the shared Postgres backend. Every node in the cluster must point at the same instance. |
-| `session_hmac_key` | string | `""` | required (cluster) | **Secret-bearing (`${VAR}` only).** Key backing the Postgres session store's bearer-token hashing. The store fails closed when empty; all nodes must share one key. Deliver it through `${VAR}` or `<VAR>_FILE` (see [Environment variable reference syntax](#environment-variable-reference-syntax)), never as a literal. |
+| `session_hmac_key` | string | `""` | required (cluster) | **Secret-bearing (`${VAR}` only).** Key backing the Postgres session store's session-token hashing. The store fails closed when empty; all nodes must share one key. Deliver it through `${VAR}` or `<VAR>_FILE` (see [Environment variable reference syntax](#environment-variable-reference-syntax)), never as a literal. |
 | `s3` | map | `{}` | optional | S3-compatible blob store keys for installer artifacts: `bucket` (required), `region`, `endpoint_url`, `access_key_id`, `secret_access_key`. When empty, the bucket name is read from `CFGMS_S3_INSTALLER_BUCKET` at startup. |
 
 ---

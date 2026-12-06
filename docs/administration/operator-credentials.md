@@ -306,8 +306,8 @@ cfg login --url https://<controller-api> --name prod
 ```
 
 The command generates a random verifier locally (never written to disk, never placed in
-a URL, sent to the controller only once — as a bearer credential at collect time), lodges
-a login request over its own connection, and prints:
+a URL, sent to the controller only at collect time, with a proof from the device key
+that lodged the request), lodges a login request over its own connection, and prints:
 
 ```
 Code: AB3D-7FQK
@@ -1501,8 +1501,8 @@ session carries a proof signed with it. The key is a separate keychain item,
   new session out and uses the stored one. stderr then shows
   `session SESSION_REVOKED: another cfg process logged in again with authenticator "agent-1", its stored session is used`.
 - **Lost device key.** When the key of the stored session is missing or unusable
-  (the keychain was wiped, the item was removed, or the entry was stored by a `cfg`
-  version from before sessions were bound), `cfg` does not use the session and sends
+  (the keychain was wiped, the item was removed, or the stored entry names no key),
+  `cfg` does not use the session and sends
   nothing with it. It logs in again by itself and prints
   `Notice: the stored session of authenticator "agent-1" cannot be used on this device (its device key is missing or unusable); logging in again`.
   The old session ends on the controller at its expiry.

@@ -828,6 +828,8 @@ Either way, `httpServer.SetDurableSessionStore(sessionStore)` is called on every
 
 The security invariant is unchanged by the backing store: `session.Manager` always passes `session.HashToken(token)` to `Store.Set`/`Get` — the raw token value is never stored or logged.
 
+Per session the store also records the device key's RFC 7638 SHA-256 thumbprint and its algorithm (`key_thumbprint` and `key_algorithm` in `session_token_records` (SQLite) and `session_token_store` (PostgreSQL)). Both are set once at issuance, and a store update never changes them (`pkg/session/contract.go`). The store keeps the one-time proof IDs in `session_proof_ids` for the proof's lifetime. All nodes that share the store share the IDs, so a proof is accepted once across the cluster. The store purges expired IDs. The CLI session manager is built with `RequireKeyBinding` in `SetDurableSessionStore` (`features/controller/api/server.go`): it issues no CLI session without a key and refuses a stored one that has none.
+
 ### Control-Plane Admission (Issue #4930)
 
 `transportServer.Register` and `transportServer.ControlChannel` admit a steward only after two independent checks on the mTLS-verified peer certificate, in this order:
@@ -2248,7 +2250,7 @@ If a cache invalidation call fails transiently (e.g., transient error), the oper
 
 ### API Authentication
 
-Three authentication mechanisms, used for different purposes.
+Four authentication mechanisms, used for different purposes.
 
 **Admin mTLS bundle (primary operator path)**
 - Single-file YAML containing admin cert + key + CA inline
@@ -2261,6 +2263,10 @@ Three authentication mechanisms, used for different purposes.
   - Regenerate the system bundle (`bootstrap-admin --regenerate`); the new certificate is bound to the existing `cfgms-admin` account, and the old certificate stays valid until it is revoked
   - List issued bundles (`bootstrap-admin --list`)
   - Revoke by serial (`bootstrap-admin --revoke <serial>`)
+
+**CLI session (operator CLI after sign-in)**
+- Opaque token bound to a device key; accepted only as `Authorization: DPoP <token>` with a proof from that key on every request, never as a bearer value
+- Mechanics in [Admin Session Model](#admin-session-model)
 
 **API keys (programmatic access)**
 - Stored encrypted, used for service-to-service integration and scripted automation
@@ -2294,9 +2300,9 @@ An admin mTLS certificate authenticates and confers nothing on its own (ADR-025 
 
 `PUT /api/v1/accounts/{username}` and the WebAuthn, passkey-login and elevation write paths copy the whole account record before persisting, so they carry bindings forward structurally and are not separate transitions.
 
-**The identity pin.** An operator authenticating with a certificate bound to `account-foo` is identified as `account-foo` on every request — direct mTLS and Bearer-token CLI sessions alike. `handleSessionCreate` mints the CLI session under the cert principal, so the session's `PrincipalID` is that same account ID, and the Bearer path re-reads the account record by it. The certificate's CommonName is never the acting identity on any surface, and no caller-supplied string can be substituted for the account ID.
+**The identity pin.** An operator authenticating with a certificate bound to `account-foo` is identified as `account-foo` on every request — direct mTLS and CLI sessions alike. `handleSessionCreate` mints the CLI session under the cert principal, so the session's `PrincipalID` is that same account ID, and the CLI session path re-reads the account record by it. The certificate's CommonName is never the acting identity on any surface, and no caller-supplied string can be substituted for the account ID.
 
-**What authorizes a request is the account record, not a role assignment.** `requirePermission` → `hasPermission` consults `Principal.Permissions` only, and `Permissions` is populated exclusively from the authenticated account's `Permissions` field (all three branches: mTLS cert, Bearer session, web cookie). Root-scope accounts carry `ImplicitAdmin` instead and hold every permission. **RBAC subject-role assignments (`POST /api/v1/rbac/subjects/{id}/roles`) are stored and readable, but no request path resolves them into effective permissions** — every `rbacService` call site in `features/controller/api` is CRUD or read, and `handleAssignSubjectRole` writes to the RBAC store without touching the account record.
+**What authorizes a request is the account record, not a role assignment.** `requirePermission` → `hasPermission` consults `Principal.Permissions` only, and `Permissions` is populated exclusively from the authenticated account's `Permissions` field (all three branches: mTLS cert, CLI session, web cookie). Root-scope accounts carry `ImplicitAdmin` instead and hold every permission. **RBAC subject-role assignments (`POST /api/v1/rbac/subjects/{id}/roles`) are stored and readable, but no request path resolves them into effective permissions** — every `rbacService` call site in `features/controller/api` is CRUD or read, and `handleAssignSubjectRole` writes to the RBAC store without touching the account record.
 
 Two operational consequences follow, and both cut against the operator's expectation:
 
@@ -2311,15 +2317,25 @@ See `features/controller/api/middleware.go` (`extractAdminPrincipal`, `authentic
 
 ### Admin Session Model
 
-The zero-standing-privilege session model (ADR-014) eliminates long-lived admin credentials: a human admin authenticates once with a short-lived mTLS certificate, receives a rolling bearer token, and the token automatically expires if unused.
+The zero-standing-privilege session model (ADR-014) eliminates long-lived admin credentials: a human admin authenticates once with a short-lived mTLS certificate, receives a rolling session token bound to a device key, and the token automatically expires if unused.
 
 For the operator-facing CLI workflow (first connect, reconnect, session status, disconnect), see the [cfg Operator Guide](../deployment/cfg-operator-guide.md). This section documents the server-side mechanics.
 
 **Session lifecycle:**
 
-1. `POST /api/v1/sessions` — admin mTLS only; returns `{session_id, token, issued_at, idle_ttl, absolute_expiry}` (HTTP 201). The token is a 43-char base64url string (32 random bytes from `crypto/rand`, 256 bits of entropy). The `cfg connect` command drives this call.
-2. Every authenticated request carrying `Authorization: Bearer <session-token>` resets the idle TTL and returns a refreshed token in the `X-Session-Token` response header. The client replaces its stored token with the refreshed value on each response. The `cfg` CLI handles token rotation transparently — each subcommand that makes an API call automatically updates the stored token.
-3. `DELETE /api/v1/sessions/{id}` — revokes immediately; callable with a valid session token or an admin mTLS cert. The `cfg disconnect` command drives this call.
+1. `POST /api/v1/sessions` — admin mTLS and a DPoP proof in the `DPoP` header; returns `{session_id, token, issued_at, idle_ttl, absolute_expiry}` (HTTP 201). The session is bound to the proof's key. A request without a proof is refused with `401 INVALID_DPOP_PROOF` and `WWW-Authenticate: DPoP algs="ES384 ES256"` (the configured `session_key_algorithms`). The token is a 43-char base64url string (32 random bytes from `crypto/rand`, 256 bits of entropy). The `cfg connect` command drives this call.
+2. Every authenticated request carrying `Authorization: DPoP <session-token>` and a `DPoP` proof from the session's key resets the idle TTL and returns a refreshed token in the `X-Session-Token` response header. The refreshed token stays bound to the same key. The client replaces its stored token with the refreshed value on each response. The `cfg` CLI handles token rotation transparently — each subcommand that makes an API call automatically updates the stored token.
+3. `DELETE /api/v1/sessions/{id}` — revokes immediately; callable with a valid session token (with its proof) or an admin mTLS cert. The `cfg disconnect` command drives this call.
+
+**Device-bound sessions (ADR-014 Amendment 1).** Every CLI session is bound to a device key, and the controller refuses a `cfg` session that has none. The same holds for `POST /api/v1/cli-login/lodge`: the session minted at approval is bound to the lodging key, and `POST /api/v1/cli-login/{id}/collect` hands the token out only with a proof from that key (any other collect gets the `404 REQUEST_NOT_FOUND` of a wrong verifier).
+
+- **Scheme.** A CLI session token is accepted only as `Authorization: DPoP <token>` with a proof on every request. The token under `Authorization: Bearer` is refused.
+- **Where each check runs.** The authentication middleware (`features/controller/api/session_proof.go`) verifies the proof's signature, method, URL, host, token hash and age. The session manager (`pkg/session`) compares the proof's key with the session's and spends the proof's one-time ID, before any state change. The host is a name that the public API certificate covers or the host of `external_url`.
+- **Renewal.** A renewed token and a rotated web cookie keep the key. The prior token, valid during the grace window, also needs a proof.
+- **Refusals.** A missing proof, a proof from another key, a stale or reused proof, and the token under `Bearer` all get the `401 INVALID_SESSION_TOKEN` of an unknown token. The response does not say which check failed.
+- **Sessions without a key.** A CLI session with no key is refused the same way; the operator signs in again.
+- **Web channel.** A passkey login whose credential is a software authenticator (what `cfg --authenticator` uses) must carry a proof at `POST /api/v1/web/passkey/login/finish` (otherwise `401 INVALID_DPOP_PROOF`). Its web session is bound, and every request with its cookie, and its logout, needs a proof. A web session of a software authenticator that has no key is refused with `401 INVALID_SESSION_TOKEN` on every request. Browser sessions (any other passkey) are not bound and are used as a cookie alone; a browser never sends a proof.
+- **Not covered.** API keys, the admin mTLS bundle and steward credentials do not use proofs. The session token is opaque; the proof is a separate value on each request.
 
 **Token lifecycle parameters (ADR-014 ratified defaults):**
 
@@ -2329,7 +2345,7 @@ For the operator-facing CLI workflow (first connect, reconnect, session status, 
 | Absolute cap | 8 hours | Hard ceiling from original connect, regardless of activity |
 | Grace window | 30 seconds | Prior token remains valid this long after a renewal (tolerates racing requests from a stateless CLI) |
 
-**Rolling-token model:** On each successful request, the controller generates a fresh token (current token → new token, old token moves to grace slot). Concurrent requests carrying the prior token during the grace window are accepted without triggering a second rotation. After the grace window, the prior token is rejected (HTTP 401).
+**Rolling-token model:** On each successful request, the controller generates a fresh token (current token → new token, old token moves to grace slot). Concurrent requests carrying the prior token and a proof during the grace window are accepted without triggering a second rotation. After the grace window, the prior token is rejected (HTTP 401).
 
 **Security properties:**
 - The controller stores only SHA-256(token) — raw token values are never persisted or logged.
@@ -2439,9 +2455,9 @@ The controller enforces strict tenant isolation across all operations.
 
 Every authenticated `Principal` carries two independent fields that govern different access decisions:
 
-- **`Assurance`** — the identity assurance level (ADR-021). Governs which operations the principal may perform: `AssuranceMachine` (API key, relay-script), `AssuranceBasic` (cfg-Bearer session, web session), `AssuranceStrong` (mTLS cert). Auth-strength-gated routes (certificate provisioning, RBAC management, etc.) check this field.
+- **`Assurance`** — the identity assurance level (ADR-021). Governs which operations the principal may perform: `AssuranceMachine` (API key, relay-script), `AssuranceBasic` (cfg session, web session), `AssuranceStrong` (mTLS cert). Auth-strength-gated routes (certificate provisioning, RBAC management, etc.) check this field.
 
-- **`GlobalScope`** — whether the principal has cross-tenant visibility (`true`) or is confined to its own tenant subtree (`false`). Today all human-authenticated principals (mTLS cert, cfg-Bearer session, web session) have `GlobalScope=true`; all machine principals (API key, relay-script) have `GlobalScope=false`.
+- **`GlobalScope`** — whether the principal has cross-tenant visibility (`true`) or is confined to its own tenant subtree (`false`). Today all human-authenticated principals (mTLS cert, cfg session, web session) have `GlobalScope=true`; all machine principals (API key, relay-script) have `GlobalScope=false`.
 
 These signals are **orthogonal**: a future tenant-scoped account type would have `Assurance=AssuranceBasic` but `GlobalScope=false` and would be tenant-confined despite its assurance level. A strongly-authenticated but tenant-scoped service account would have `Assurance=AssuranceStrong` but `GlobalScope=false` — it could perform strongly-authenticated operations but only within its own tenant. Do not collapse these two signals back into one; see ADR-021 Context §"It is load-bearing on an unwritten assumption" for the failure mode this separation forecloses.
 
@@ -2901,7 +2917,7 @@ Admin mTLS authentication (via admin bundle file) is required for both commands,
 
 An expired or unknown request, a code mismatch, a ceremony failure, an unconfigured relying party, or an assurance level that cannot reach `AssuranceStrong` each fail the command closed with a distinct error — the guarded approval is never sent without a valid, action-bound token.
 
-**Fresh passkey tap for every presence-gated action (Issue #5297, ADR-021 Amendment 9).** Every presence-gated action is confirmed by a fresh passkey tap, either in the browser step-up flow or through the `cfg` relay; both are equal paths, so a web-only admin without `cfg` installed can run every action. The presence token is bound server-side to one exact action (method, canonical path with query, body hash and permission), is single-use and short-lived; `requirePermission` refuses a token presented for any other action with `presence_token_action_mismatch`. Two relay rules stay in force: only a cfg Bearer session or an mTLS admin certificate can lodge a relay request (`WEB_SESSION_CANNOT_LODGE` for a web-cookie session; the principal carries an explicit authentication channel, and an unknown channel is refused), and a relay request ID attaches only to the ceremony that named it at `presence/begin` (`REQUEST_CEREMONY_MISMATCH` otherwise). Tenant deletion approval can also be run with `cfg tenant approve-delete <tenant-id>`.
+**Fresh passkey tap for every presence-gated action (Issue #5297, ADR-021 Amendment 9).** Every presence-gated action is confirmed by a fresh passkey tap, either in the browser step-up flow or through the `cfg` relay; both are equal paths, so a web-only admin without `cfg` installed can run every action. The presence token is bound server-side to one exact action (method, canonical path with query, body hash and permission), is single-use and short-lived; `requirePermission` refuses a token presented for any other action with `presence_token_action_mismatch`. Two relay rules stay in force: only a cfg session or an mTLS admin certificate can lodge a relay request (`WEB_SESSION_CANNOT_LODGE` for a web-cookie session; the principal carries an explicit authentication channel, and an unknown channel is refused), and a relay request ID attaches only to the ceremony that named it at `presence/begin` (`REQUEST_CEREMONY_MISMATCH` otherwise). Tenant deletion approval can also be run with `cfg tenant approve-delete <tenant-id>`.
 
 **Script runs and script privilege changes (Issue #5416).** `steward:execute-scripts` and `script:admin` carry `RequireUserPresence: true` on top of `AssuranceStrong`, so every route they gate needs a fresh, action-bound passkey tap (browser step-up or `cfg` relay) unless the route is listed in the requirement's `PresenceExemptRoutes`. The default is a tap: a new route under either permission is gated without anyone remembering to add it. Each exemption is `"<METHOD> <mux path template>"`, matched against `mux.CurrentRoute(r).GetPathTemplate()`; a request with no readable current route is never exempt. The exempt routes skip only the presence check and still pass every other check:
 

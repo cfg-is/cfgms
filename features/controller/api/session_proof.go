@@ -199,6 +199,21 @@ func (s *Server) issuanceProof(w http.ResponseWriter, r *http.Request, mgr sessi
 	return proof, true
 }
 
+// cliIssuanceProof is issuanceProof for a request that creates a cfg session or lodges
+// a cfg login. On a controller whose cfg sessions must be device-bound (production
+// wiring, ADR-014 Amendment 1, A1.1 and A1.3) a request without a proof is refused here,
+// before anything is issued or stored, with the same answer as an invalid proof; the
+// session manager would refuse the keyless session too, but the answer must not depend
+// on where it is refused.
+func (s *Server) cliIssuanceProof(w http.ResponseWriter, r *http.Request) (*session.Proof, bool) {
+	proof, ok := s.issuanceProof(w, r, s.sessionManager)
+	if ok && proof == nil && s.cliSessionsRequireKey {
+		s.writeProofRefusal(w)
+		return nil, false
+	}
+	return proof, ok
+}
+
 // writeProofRefusal answers a session-issuing request whose proof is missing or
 // unusable. It names the accepted algorithms (RFC 9449 section 5.1 form) so cfg can
 // pick a key of an allowed algorithm; it does not say which check failed.

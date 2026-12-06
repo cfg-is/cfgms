@@ -346,31 +346,16 @@ func TestBoundSession_AlgorithmAllowlist(t *testing.T) {
 	})
 }
 
-// TestBoundSession_NoDriftForUnboundClients: clients that carry no device key behave
-// as before this change.
-func TestBoundSession_NoDriftForUnboundClients(t *testing.T) {
+// TestBoundSession_NoDriftForOtherCredentials: credentials that are not cfg sessions
+// (API keys, admin certificates, browser cookies) behave as before device-bound
+// sessions. A cfg session with no device key is no longer one of them: it is refused on
+// production wiring (TestGoLive_UnboundCliSessionIsRefused).
+func TestBoundSession_NoDriftForOtherCredentials(t *testing.T) {
 	e := newBindingEnv(t)
-	issue := func() string {
-		_, tok, issueErr := e.mgr.IssueWith(context.Background(), session.IssueParams{
-			PrincipalID: "root-operator-1", ConnectionName: "cfg-cli", RootScoped: true})
-		require.NoError(t, issueErr)
-		return tok
-	}
-
-	t.Run("unbound Bearer session works without a proof and rotates", func(t *testing.T) {
-		rec := e.serve(authorized(bindingRequest(http.MethodGet, "/a"), "Bearer", issue(), ""))
-		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assert.NotEmpty(t, rec.Header().Get("X-Session-Token"))
-	})
 
 	t.Run("API key in the Bearer header still authenticates", func(t *testing.T) {
 		key := NewTestKey(t, e.srv, []string{"steward:read"})
 		rec := e.serve(authorized(bindingRequest(http.MethodGet, "/a"), "Bearer", key, ""))
-		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	})
-
-	t.Run("unbound session with the DPoP scheme and no proof works in this slice", func(t *testing.T) {
-		rec := e.serve(authorized(bindingRequest(http.MethodGet, "/a"), dpop.AuthScheme, issue(), ""))
 		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	})
 

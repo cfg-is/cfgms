@@ -2491,7 +2491,7 @@ paths:
         assurance level may read its own identity, so there is no permission
         requirement. Read-only: the body carries no permission list and no
         session or CSRF identifier. A caller that is not a cookie web session
-        (API key, mTLS certificate, Bearer session) is refused with
+        (API key, mTLS certificate, `cfg` session) is refused with
         `401 SESSION_REQUIRED` rather than answered with a synthesised principal.
       operationId: getWebSession
       tags:
@@ -4082,7 +4082,7 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Credential/session bearer transport where accepted by the route; not an operator-proof bypass.
+      description: Credential bearer transport (an API key) where accepted by the route; not an operator-proof bypass. A `cfg` session is not a bearer credential; it is sent under the DPoP scheme with a `DPoP` proof header.
     BrowserSession:
       type: apiKey
       in: cookie

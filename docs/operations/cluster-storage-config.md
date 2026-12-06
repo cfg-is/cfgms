@@ -25,7 +25,7 @@ storage:
 
 **`session_hmac_key` is required, not optional**, despite the YAML tag not
 being marked as such: `DatabaseSessionStore` fails closed (rejects all
-sessions) when it is empty. It backs bearer-token hashing for the shared
+sessions) when it is empty. It backs session-token hashing for the shared
 Postgres-backed session store and **must be identical across every node in
 the cluster** — a token issued on one node must validate on any peer node.
 Generate it once (`openssl rand -hex 32`) and distribute the same value to

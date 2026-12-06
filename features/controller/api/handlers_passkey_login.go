@@ -252,6 +252,9 @@ const (
 	auditKeyDeviceBound = "device_bound"
 	// auditReasonInvalidProof is the failure reason of a login whose DPoP proof was refused.
 	auditReasonInvalidProof = "invalid_dpop_proof"
+	// auditReasonMissingProof is the failure reason of a software-authenticator login
+	// (cfg --authenticator) that carried no DPoP proof.
+	auditReasonMissingProof = "missing_dpop_proof"
 )
 
 // withDeviceBoundDetail adds the device_bound detail (the session carries a device key,
@@ -265,11 +268,19 @@ func withDeviceBoundDetail(details map[string]interface{}, sess *session.Session
 }
 
 // passkeyLoginProof verifies and spends the DPoP proof of a login finish whose assertion
-// verified. It returns nil, true for a login that carries no proof (a browser). A
-// proof that is invalid or was used before is refused with the 401 already written; the
-// login counts as failed in the throttles and the audit log, as any late refusal does.
+// verified. It returns nil, true for a browser login that carries no proof. A login
+// whose asserting credential is a software authenticator is a cfg --authenticator login
+// and must carry a proof (ADR-014 Amendment 1, A1.1): without one it is refused as an
+// invalid proof is. A proof that is invalid or was used before is refused with the 401
+// already written; the login counts as failed in the throttles and the audit log, as any
+// late refusal does.
 func (s *Server) passkeyLoginProof(w http.ResponseWriter, r *http.Request, mgr session.Manager, acct *account, credID []byte, ipKey string) (*session.Proof, bool) {
 	proof, ok := s.issuanceProof(w, r, mgr)
+	reason := auditReasonInvalidProof
+	if ok && proof == nil && softwareCredential(acct, credID) {
+		s.writeProofRefusal(w)
+		ok, reason = false, auditReasonMissingProof
+	}
 	if ok {
 		return proof, true
 	}
@@ -278,8 +289,15 @@ func (s *Server) passkeyLoginProof(w http.ResponseWriter, r *http.Request, mgr s
 	}
 	s.recordPasskeyLoginFailure("account:" + acct.Username)
 	s.emitWebLoginAudit(r.Context(), acct.Username, acct.TenantID, "web.passkey.login.failure", business.AuditResultFailure,
-		mergePasskeyLoginFailureDetails(softwareAuthenticatorAuditDetails(acct, credID), auditReasonInvalidProof, ipKey))
+		mergePasskeyLoginFailureDetails(softwareAuthenticatorAuditDetails(acct, credID), reason, ipKey))
 	return nil, false
+}
+
+// softwareCredential reports whether credID names a credential of acct that is a
+// software authenticator (the AAGUID label cfg --authenticator registers with).
+func softwareCredential(acct *account, credID []byte) bool {
+	cred := registeredCredential(acct, credID)
+	return cred != nil && cred.isSoftwareAuthenticator()
 }
 
 // webPrincipalResponse builds the body that tells the web console who the signed-in

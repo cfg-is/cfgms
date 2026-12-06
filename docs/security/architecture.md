@@ -134,7 +134,7 @@ carries no `Max-Age`. Server-side revocation takes effect immediately.
 
 **Credential precedence (security B5.2):**
 
-Any header credential (`Authorization: Bearer`, `X-API-Key`) or admin mTLS identity
+Any header credential (`Authorization: Bearer`, `Authorization: DPoP`, `X-API-Key`) or admin mTLS identity
 **always wins** over the cookie. When a header credential is present, the `__Host-cfgms_session`
 cookie is ignored entirely — not validated, not renewed, no `Set-Cookie` emitted. This
 ensures existing Bearer/API-key/mTLS clients are byte-identical before and after the
@@ -213,7 +213,7 @@ All **unsafe cookie-authenticated** requests (POST/PUT/PATCH/DELETE on the api s
 pass through `csrfMiddleware` (applied after `authenticationMiddleware`):
 
 - Safe methods (GET, HEAD) are exempt.
-- Bearer-token, API-key, and mTLS requests are **never** CSRF-checked — only
+- Bearer-token, DPoP-session, API-key, and mTLS requests are **never** CSRF-checked — only
   cookie-authenticated requests are in scope.
 - The SHA-256 of the `X-CSRF-Token` header is compared to the hash on the durable session
   record (`subtle.ConstantTimeCompare`), so any controller node answers the same way.
@@ -265,10 +265,10 @@ The controller REST API assigns every endpoint to one of three authentication ti
 | Level | Name | Credential type |
 |-------|------|-----------------|
 | 0 | Machine | API key |
-| 1 | Basic | cfg-CLI Bearer session (ADR-014); a web session (ADR-018) that has lost its Strong standing |
+| 1 | Basic | cfg-CLI session (ADR-014), bound to a device key; a web session (ADR-018) that has lost its Strong standing |
 | 2 | Strong | mTLS admin certificate; a passkey login session; a web session raised by the WebAuthn step-up |
 
-A browser login is a passkey assertion, so the web session it issues starts at Strong (ADR-021 Amendment 1). A Strong session falls back to Basic when a request arrives from a source IP other than the one its last proof came from (ADR-021 Decision 5). The step-up — `POST /api/v1/webauthn/elevate/begin` and `/finish` (`webauthn:elevate`, callable at Basic) — raises a web session to Strong again with a fresh passkey assertion (ADR-021 Amendment 2). A session that `cfg` opens with a software authenticator (`--authenticator`) is a passkey login session of this kind. A cfg-CLI Bearer session is issued at Basic and stays there.
+A browser login is a passkey assertion, so the web session it issues starts at Strong (ADR-021 Amendment 1). A Strong session falls back to Basic when a request arrives from a source IP other than the one its last proof came from (ADR-021 Decision 5). The step-up — `POST /api/v1/webauthn/elevate/begin` and `/finish` (`webauthn:elevate`, callable at Basic) — raises a web session to Strong again with a fresh passkey assertion (ADR-021 Amendment 2). A session that `cfg` opens with a software authenticator (`--authenticator`) is a passkey login session of this kind. A cfg-CLI session is issued at Basic and stays there.
 
 Routes that require elevated assurance are declared in `permissionAssurance` (`features/controller/api/assurance.go`). The `requirePermission` middleware enforces the check after authentication: a Machine-assurance principal holding the matching permission receives `403 INSUFFICIENT_PERMISSIONS`; a Basic-assurance principal receives `401` with a `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong"` challenge. An entry with `AllowMachine: true` is the exception for automation that cannot tap a passkey: an API-key principal that holds the permission passes the assurance check and the presence check, while a human session keeps the full requirement. The registry holds the built-in requirements, and the tables below show those. A tenant's assurance policy (`assurance-policy:set`) can raise the level or add a presence tap for a permission in that tenant and its descendants, and can never lower either; a tap added this way also withdraws that permission's exempt routes.
 
@@ -341,9 +341,9 @@ Two entries have a Basic floor instead, which keeps API keys out without asking 
 
 The canonical source of truth is `permissionAssurance` in `features/controller/api/assurance.go`. The `TestF2_AssuranceGate_ParityWithPermissionRegistry` test asserts at test time that the wired route set and the registry match — any drift is a test failure.
 
-**Grantable session permissions (Issue #3584):** `session:create`, `session:list`, and `session:revoke` are present in `knownPermissions` and can be explicitly granted to a tenant-scoped account or API key via `POST /api/v1/accounts` or `POST /api/v1/api-keys`. `session:create` retains its `AssuranceStrong` floor — a Basic-assurance session (a cfg-CLI Bearer session, or a web session that has lost its Strong standing) cannot satisfy the gate, closing the self-perpetuating-compromise gap. `session:list` and `session:revoke` are intentionally absent from `permissionAssurance` (revoking a session is a de-escalation/safety action that must succeed even when the strong authenticator is unavailable).
+**Grantable session permissions (Issue #3584):** `session:create`, `session:list`, and `session:revoke` are present in `knownPermissions` and can be explicitly granted to a tenant-scoped account or API key via `POST /api/v1/accounts` or `POST /api/v1/api-keys`. `session:create` retains its `AssuranceStrong` floor — a Basic-assurance session (a cfg-CLI session, or a web session that has lost its Strong standing) cannot satisfy the gate, closing the self-perpetuating-compromise gap. `session:list` and `session:revoke` are intentionally absent from `permissionAssurance` (revoking a session is a de-escalation/safety action that must succeed even when the strong authenticator is unavailable).
 
-**Confinement guarantee (Issue #3576 + #3584):** A CLI Bearer session minted by a tenant-scoped account is confined to that account's permission grants on every request. `authenticationMiddleware` re-derives the principal from the bound account on each Bearer request — `ImplicitAdmin` is set only for root-scope or unbound (certificate-derived) sessions; a tenant-scoped account session is held to its `Permissions` slice verbatim. A session minted by an account that holds only `session:create` cannot reach `steward:list`, `rbac:assign-role`, or any other route the account's grants do not cover.
+**Confinement guarantee (Issue #3576 + #3584):** A CLI session minted by a tenant-scoped account is confined to that account's permission grants on every request. `authenticationMiddleware` re-derives the principal from the bound account on each CLI session request — `ImplicitAdmin` is set only for root-scope or unbound (certificate-derived) sessions; a tenant-scoped account session is held to its `Permissions` slice verbatim. A session minted by an account that holds only `session:create` cannot reach `steward:list`, `rbac:assign-role`, or any other route the account's grants do not cover.
 
 #### Presence-gated permissions
 
@@ -433,7 +433,7 @@ and by handler-internal held-scope ceiling checks.
 sites set `ImplicitAdmin: true`:
 
 1. **mTLS admin certs** — `extractAdminPrincipal`
-2. **CLI Bearer sessions** — `authenticationMiddleware` Bearer branch: sessions
+2. **CLI sessions** — `authenticationMiddleware` session branch: sessions
    with no bound account (certificate-derived), or sessions bound to a
    root-scope account.
 3. **Root-scope web accounts** — `authenticationMiddleware` web-cookie branch:
