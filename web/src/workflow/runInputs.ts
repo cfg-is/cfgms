@@ -10,7 +10,8 @@
  * (features/workflow/inputs.go); the local checks only save a round trip.
  */
 import { apiFetch } from '../api/client.ts'
-import type { InputSpec } from './useWorkflows.ts'
+import { workflowQuery, type InputSpec, type WorkflowTarget } from './useWorkflows.ts'
+import { parseApiError, readApiError, workflowErrorMessage, type TenantLabeler } from './workflowErrors.ts'
 
 export type InputValues = Record<string, string | boolean>
 export type FieldErrors = Record<string, string>
@@ -72,14 +73,21 @@ export function declarationProblem(inputs: InputSpec[]): string | null {
 
 export class RunError extends Error {
   readonly fieldErrors: FieldErrors
-  constructor(message: string, fieldErrors: FieldErrors = {}) {
+  /** Machine code of the refusal ('' when the answer carried none), see workflowErrors.ts. */
+  readonly code: string
+  /** Holders of an ambiguous name (tenant IDs, nearest first). */
+  readonly holders: string[]
+  constructor(message: string, fieldErrors: FieldErrors = {}, code = '', holders: string[] = []) {
     super(message)
     this.fieldErrors = fieldErrors
+    this.code = code
+    this.holders = holders
   }
 }
 
 /*
- * POST /api/v1/workflows/{name}/execute. A 400 carrying `fields` (the engine's
+ * POST /api/v1/workflows/{name}/execute[?tenant=..&origin=..]. `target.tenant` is
+ * the tenant the run starts in, `target.origin` the holder of the name. A 400 carrying `fields` (the engine's
  * per-input errors) throws a RunError whose fieldErrors maps input name to
  * message; any other failure throws a RunError with no field errors.
  */
@@ -87,28 +95,51 @@ export async function startWorkflowRun(
   workflowName: string,
   inputs: Record<string, string | boolean>,
   variables: Record<string, string> = {},
+  target?: WorkflowTarget,
+  label?: TenantLabeler,
 ): Promise<string | null> {
   const body: Record<string, unknown> = { variables }
   if (Object.keys(inputs).length > 0) body.inputs = inputs
-  const response = await apiFetch(`/api/v1/workflows/${encodeURIComponent(workflowName)}/execute`, {
+  const response = await apiFetch(`/api/v1/workflows/${encodeURIComponent(workflowName)}/execute${workflowQuery(target)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
   if (!response.ok) {
-    const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
+    const errBody: unknown = await response.json().catch(() => null)
+    const info = parseApiError(response.status, errBody)
     const fieldErrors: FieldErrors = {}
-    if (Array.isArray(errBody.fields)) {
-      for (const f of errBody.fields) {
+    const fields = (errBody as Record<string, unknown> | null)?.fields
+    if (Array.isArray(fields)) {
+      for (const f of fields) {
         if (typeof f === 'object' && f !== null) {
           const r = f as Record<string, unknown>
           if (typeof r.field === 'string' && typeof r.message === 'string') fieldErrors[r.field] = r.message
         }
       }
     }
-    const message = typeof errBody.error === 'string' && errBody.error ? errBody.error : `Run failed — ${response.status}`
-    throw new RunError(message, fieldErrors)
+    throw new RunError(workflowErrorMessage(info, `Run failed — ${response.status}`, 'target', label), fieldErrors, info.code, info.holders)
   }
   const result = (await response.json()) as Record<string, unknown>
   return typeof result.execution_id === 'string' && result.execution_id ? result.execution_id : null
+}
+
+/*
+ * POST /api/v1/workflows/{name}/executions/{id}/cancel[?tenant=..&origin=..].
+ * Shared by the drawer Run tab and the builder run bar. Throws an Error whose
+ * message is the sentence to show.
+ */
+export async function cancelWorkflowRun(
+  workflowName: string,
+  executionId: string,
+  target?: WorkflowTarget,
+  label?: TenantLabeler,
+): Promise<void> {
+  const response = await apiFetch(
+    `/api/v1/workflows/${encodeURIComponent(workflowName)}/executions/${encodeURIComponent(executionId)}/cancel${workflowQuery(target)}`,
+    { method: 'POST' },
+  )
+  if (!response.ok) {
+    throw new Error(workflowErrorMessage(await readApiError(response), `Cancel failed — ${response.status}`, 'cancel', label))
+  }
 }

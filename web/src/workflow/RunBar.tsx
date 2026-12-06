@@ -15,8 +15,8 @@
  * rendered as text nodes only.
  */
 import { useState } from 'react'
-import { apiFetch } from '../api/client.ts'
-import type { WorkflowExecution } from './useWorkflows.ts'
+import { cancelWorkflowRun } from './runInputs.ts'
+import type { WorkflowExecution, WorkflowTarget } from './useWorkflows.ts'
 
 const NON_TERMINAL = new Set(['pending', 'running', 'paused'])
 
@@ -37,6 +37,8 @@ function tone(status: string): string {
 
 export interface RunBarProps {
   workflowName: string
+  /** Holder of the name when it is held twice (origin_tenant of the open entry). */
+  target?: WorkflowTarget
   executionId: string | null
   execution: WorkflowExecution | null
   /** Start or poll failure to render as the Error state. */
@@ -49,6 +51,7 @@ export interface RunBarProps {
 
 export default function RunBar({
   workflowName,
+  target,
   executionId,
   execution,
   error,
@@ -64,18 +67,7 @@ export default function RunBar({
     setCancelling(true)
     setCancelError(null)
     try {
-      const response = await apiFetch(
-        `/api/v1/workflows/${encodeURIComponent(workflowName)}/executions/${encodeURIComponent(executionId)}/cancel`,
-        { method: 'POST' },
-      )
-      if (!response.ok) {
-        const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
-        throw new Error(
-          typeof errBody.error === 'string' && errBody.error
-            ? errBody.error
-            : `Cancel failed — ${response.status}`,
-        )
-      }
+      await cancelWorkflowRun(workflowName, executionId, target)
     } catch (cause: unknown) {
       setCancelError(cause instanceof Error && cause.message ? cause.message : 'Cancel failed')
     } finally {

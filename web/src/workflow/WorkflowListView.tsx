@@ -17,10 +17,12 @@
 import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import {
+  entryKey,
   parseTriggerList,
   useWorkflowList,
   type VersionedWorkflow,
 } from './useWorkflows.ts'
+import { originLabel } from './workflowOrigin.ts'
 import WorkflowDrawer from './WorkflowDrawer.tsx'
 import NewWorkflowDialog from './NewWorkflowDialog.tsx'
 import ImportYamlDialog from './ImportYamlDialog.tsx'
@@ -107,6 +109,10 @@ function WorkflowRow({
   const lastTone = last ? lastRunTone(last.status) : null
   const noTriggers = workflow.trigger_count === 0
   const enabled = workflow.enabled_trigger_count > 0
+  // A workflow an ancestor shares is pinned: run and run history only, so no
+  // trigger switch and no delete.
+  const readOnly = workflow.read_only
+  const origin = originLabel(workflow)
   return (
     <tr
       className={selected ? 'selected' : ''}
@@ -118,6 +124,9 @@ function WorkflowRow({
       </td>
       <td>
         <span className="mono2">{workflow.version || '—'}</span>
+      </td>
+      <td data-testid="workflow-origin">
+        {origin !== null ? <span className="mut">{origin}</span> : <span className="mut">—</span>}
       </td>
       <td>
         <span className="mono2">{workflow.steps.length}</span>
@@ -146,31 +155,37 @@ function WorkflowRow({
         )}
       </td>
       <td onClick={(e) => e.stopPropagation()}>
-        <label style={{ whiteSpace: 'nowrap' }}>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={enabled}
-            disabled={noTriggers || toggling}
-            onChange={onToggle}
-            aria-label={`Enabled: ${workflow.name}`}
-            data-testid="workflow-enabled-toggle"
-          />{' '}
-          {noTriggers ? '—' : enabled ? 'Enabled' : 'Disabled'}
-        </label>
+        {readOnly ? (
+          <span className="mut">—</span>
+        ) : (
+          <label style={{ whiteSpace: 'nowrap' }}>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={enabled}
+              disabled={noTriggers || toggling}
+              onChange={onToggle}
+              aria-label={`Enabled: ${workflow.name}`}
+              data-testid="workflow-enabled-toggle"
+            />{' '}
+            {noTriggers ? '—' : enabled ? 'Enabled' : 'Disabled'}
+          </label>
+        )}
       </td>
       <td
         onClick={(e) => e.stopPropagation()}
         style={{ whiteSpace: 'nowrap' }}
       >
-        <button
-          type="button"
-          className="wf-btn-sm-danger"
-          onClick={onDelete}
-          data-testid="workflow-delete-btn"
-        >
-          Delete
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            className="wf-btn-sm-danger"
+            onClick={onDelete}
+            data-testid="workflow-delete-btn"
+          >
+            Delete
+          </button>
+        )}
       </td>
       <td className="c-spacer" />
     </tr>
@@ -199,7 +214,8 @@ function ApprovalsSection({
 
 export default function WorkflowListView() {
   const { workflows, loading, error, retry } = useWorkflowList()
-  const [selectedName, setSelectedName] = useState<string | null>(null)
+  // Selected entry: a name can be listed twice (own and shared), so the key is holder + name.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [deletingWorkflow, setDeletingWorkflow] = useState<VersionedWorkflow | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -210,10 +226,26 @@ export default function WorkflowListView() {
   const [toggleError, setToggleError] = useState<string | null>(null)
   const [showApprovals, setShowApprovals] = useState(false)
 
-  const selectedWorkflow = workflows.find((w) => w.name === selectedName) ?? null
+  // A workflow just created or imported is opened by name: its own entry, which carries its
+  // tenant in the key when a parent shares the same name, never the read-only one.
+  const [openedName, setOpenedName] = useState<string | null>(null)
+  const selectedWorkflow =
+    selectedKey !== null
+      ? (workflows.find((w) => entryKey(w) === selectedKey) ?? null)
+      : openedName !== null
+        ? (workflows.find((w) => w.name === openedName && !w.read_only) ?? null)
+        : null
+  const selectedEntry = selectedWorkflow !== null ? entryKey(selectedWorkflow) : null
 
-  function handleRowClick(name: string) {
-    setSelectedName((prev) => (prev === name ? null : name))
+  function handleRowClick(w: VersionedWorkflow) {
+    const key = entryKey(w)
+    setOpenedName(null)
+    setSelectedKey(selectedEntry === key ? null : key)
+  }
+
+  function closeDrawer() {
+    setOpenedName(null)
+    setSelectedKey(null)
   }
 
   async function handleConfirmDelete() {
@@ -236,7 +268,7 @@ export default function WorkflowListView() {
           (errBody?.error as string) || `Delete failed — ${response.status}`,
         )
       }
-      if (selectedName === name) setSelectedName(null)
+      if (selectedWorkflow?.name === name && !selectedWorkflow.read_only) closeDrawer()
       retry()
     } catch (cause: unknown) {
       setDeleteError(
@@ -354,6 +386,7 @@ export default function WorkflowListView() {
                 <tr>
                   <th>Name</th>
                   <th>Version</th>
+                  <th>Origin</th>
                   <th>Steps</th>
                   <th>Description</th>
                   <th>Triggers</th>
@@ -366,10 +399,10 @@ export default function WorkflowListView() {
               <tbody>
                 {workflows.map((wf) => (
                   <WorkflowRow
-                    key={wf.name}
+                    key={entryKey(wf)}
                     workflow={wf}
-                    selected={selectedName === wf.name}
-                    onClick={() => handleRowClick(wf.name)}
+                    selected={selectedEntry === entryKey(wf)}
+                    onClick={() => handleRowClick(wf)}
                     toggling={toggleBusy}
                     onToggle={() => {
                       setToggleError(null)
@@ -386,22 +419,24 @@ export default function WorkflowListView() {
           )}
         </section>
 
-        {selectedName !== null && selectedWorkflow !== null && (
+        {selectedWorkflow !== null && selectedEntry !== null && (
           <WorkflowDrawer
+            key={selectedEntry}
             workflow={selectedWorkflow}
-            onClose={() => setSelectedName(null)}
+            onClose={closeDrawer}
           />
         )}
       </div>
 
-      {showApprovals && <ApprovalsSection workflows={workflows} workflowId={selectedName} />}
+      {showApprovals && <ApprovalsSection workflows={workflows} workflowId={selectedWorkflow?.name ?? null} />}
 
       {creating && (
         <NewWorkflowDialog
           onClose={() => setCreating(false)}
           onCreated={(name) => {
             setCreating(false)
-            setSelectedName(name)
+            setSelectedKey(null)
+            setOpenedName(name)
             retry()
           }}
         />
@@ -412,7 +447,8 @@ export default function WorkflowListView() {
           onClose={() => setImporting(false)}
           onCreated={(name) => {
             setImporting(false)
-            setSelectedName(name)
+            setSelectedKey(null)
+            setOpenedName(name)
             retry()
           }}
         />

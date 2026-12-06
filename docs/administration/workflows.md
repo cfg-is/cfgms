@@ -466,6 +466,43 @@ client never sees a workflow the MSP has not shared, and one MSP's shares never 
 another MSP's tenants. After the MSP withdraws a share, clients can no longer start it;
 runs already started finish and stay readable in the client's tenant.
 
+### In the web console
+
+**Sharing from the web console.** In the workflow builder, next to Publish, a published
+version has "Share with tenants below" (the passkey tap is asked for centrally), and a shared
+workflow shows the pinned version with "Stop sharing" (after a confirm step) and, when the
+stored published version is a different one, or was saved over after it was shared, "Share this
+version" to move or refresh the pin. The list marks such an entry "Shared with tenants below".
+
+In the web console the shared workflow has an Origin column entry, "Shared by <tenant> ·
+v<version> · read-only", and its drawer offers the Run tab (with the run history) and the
+Preview tab: no builder link and no Schedule or Steps tab. Its list row has no trigger switch and no delete. The console passes
+`?origin=<holder tenant>` on every call for an entry that names an origin (get, run, history,
+status, cancel), so it never has to guess which holder of a name held twice is meant.
+
+**Running in a client tenant from the console.** The Run tab of a workflow has a "Run in"
+select, labelled "name (id)", for a user who is not root-scoped, whose own tenant has a parent
+(is not the root tenant), and who has active tenants below their own that they can open. It
+lists the user's own tenant (the default, labelled "name (id) — your tenant") and those tenants,
+active ones the user can open at any depth below, sorted by name and then ID. A root-scoped user
+and a user whose own tenant is the root tenant get no select and run in their own tenant: for
+them the API resolves a name in the target tenant only and needs a tenant crossing per MSP. The
+tenant list is read when the Run tab is shown; if it cannot be read, a one-line notice takes the
+select's place and the workflow still runs in the user's own tenant.
+
+The choice is sent as `?tenant=<tenant id>` on the execute call and on the history, status and
+cancel calls of that tab, so the history shown is that tenant's. A call for another tenant also
+names its holder: `?origin=` is the entry's origin when it has one, else the user's own tenant, so
+a workflow of the same name in the target tenant or a tenant in between cannot make the name
+ambiguous. The select is a choice on the run itself, not the shell's tenant scope switcher. A run
+being followed keeps the tenant it started in when the select is changed.
+
+The run detail shows the run record: who started it (kind and ID), the authority, the version,
+the owner tenant when the version is an ancestor's, "shared" for a run through a share, and the
+tenant it ran in. A refused tenant, an ambiguous name, a share whose publication no longer
+verifies, a tenant that cannot be resolved (start, history and status), a run that could not be
+cancelled and a share or Stop sharing the controller cannot process each show their own sentence.
+
 ## Running a workflow across client tenants
 
 An MSP operator runs one of the MSP tenant's workflows in all or chosen client tenants at
@@ -483,6 +520,49 @@ subtree, or does not exist, the whole request is refused with the same `TENANT_N
 answer a single run gets, and nothing runs anywhere. At most 200 tenants can be named. An
 operator or API key of the root tenant cannot fan out (`FANOUT_UNAVAILABLE`); it runs a
 workflow in one tenant at a time.
+
+**In the web console.** On the Run tab of a workflow of the user's own tenant, the "Run in"
+select (see "Running in a client tenant from the console" above) gains "All client tenants" (the active direct client tenants) and "Chosen
+tenants…" (a checklist of the tenants below the user's own) when tenants lie below the user's
+own. They are not offered for a shared (read-only) workflow, for a workflow of another tenant,
+or to a user who gets no "Run in" select (root-scoped, or in the root tenant). The run button
+then reads "Run in N tenants", and the confirm step names the tenants, says that one run starts
+in each tenant and that sending it again starts the runs again, and the console sends exactly
+the tenants it named (`{"tenants": [...]}`, for "All client tenants" too, never `all_clients`).
+More than 200 tenants are not sent: the run button is disabled and a line says that a run across
+tenants takes at most 200 tenants and to send them in groups with "Chosen tenants…". When a
+"Run in" select is shown, the confirm step of a single run names the tenant it runs in, the
+user's own included. If the tenant list changes and a selected tenant is no longer in it, the
+console drops it from the selection (a single tenant falls back to the user's own), says so in
+a notice that stays until the selection is changed or a run is started, and closes an open
+confirm step whose target changed, so the user confirms again. The confirm button sends a start
+once: a second press while the request is open sends nothing.
+
+The result replaces the single-run status: one row per tenant with the outcome (started,
+refused with its reason, or pending), the live status of the run (running, completed, failed,
+cancelled, awaiting approval), its end time and error, and an "Open run" button that opens that
+run's detail in its tenant. The view polls every 3 seconds (every 10 seconds once nothing has
+changed for 30 seconds), one read at a time, until no tenant is pending and every started run
+has ended. A read with no answer in 20 seconds counts as failed; the view stops after a `404` or
+five failed reads in a row and offers Retry. A record still `starting` with tenants pending that
+was started more than 6 minutes ago (by the controller's clock, from the `Date` header of the
+answer) and unchanged for a minute while the view watched it is shown as "These tenants were not
+attempted and will not be resumed."; the view keeps reading it and drops that line if the record
+changes. "Runs across tenants" under the Run tab lists this workflow's earlier fan-outs (with a
+Refresh button, and the read error when the list cannot be read) and opens one in the same view.
+A run that waits at an approval step shows its approval in the run detail, listed and decided
+with `?tenant=<client tenant>`; the operator who started the run is told "Someone else must
+decide this approval." If the answer to the start is lost, the console says the runs may have
+started, points to "Runs across tenants" instead of offering a retry, and reloads that list
+every 5 seconds for up to 5 minutes (it stops earlier in the two cases below). The console cannot tell who started an entry (it does not
+know the signed-in account's ID), so it never claims to have found the run. It compares with
+the list only when that list was read, with no read still open, after the previous run across
+tenants this view sent; when an entry appears that was not in it, it says "The list below was
+read after your request. A run across tenants started around <time> may be the one you sent."
+Without such an earlier list it names no entry and no time: after the first successful read it
+says "The list below was read after your request, so the console cannot tell which run is new.
+Check it before sending again." and stops reloading. If neither happens in 5 minutes it says
+that no new run appeared and asks the user to check the list with Refresh before sending again.
 
 The answer lists each client with `started` (and its execution ID) or `refused` (and a
 reason). `GET /api/v1/workflows/fanouts` lists the MSP tenant's fan-outs, and
