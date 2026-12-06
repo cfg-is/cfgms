@@ -385,9 +385,11 @@ func triggerAuditDetails(t *trigger.Trigger, reason string) map[string]interface
 		sanitized = append(sanitized, logging.SanitizeLogValue(id))
 	}
 	d := map[string]interface{}{
-		"trigger_id":       logging.SanitizeLogValue(t.ID),
-		"owner":            logging.SanitizeLogValue(t.Owner),
-		"authority":        logging.SanitizeLogValue(string(t.EffectiveAuthorityKind())),
+		"trigger_id": logging.SanitizeLogValue(t.ID),
+		"owner":      logging.SanitizeLogValue(t.Owner),
+		// Not "authority": the audit manager redacts values whose key looks like a
+		// credential name, and the record must show owner versus grant.
+		"runs_as":          logging.SanitizeLogValue(string(t.EffectiveAuthorityKind())),
 		"scope_mode":       logging.SanitizeLogValue(string(t.EffectiveScopeMode())),
 		"scope_tenants":    strings.Join(sanitized, ","),
 		"workflow_name":    logging.SanitizeLogValue(t.WorkflowName),

@@ -467,13 +467,14 @@ func TestTriggerFire_Audit(t *testing.T) {
 	assert.Equal(t, business.AuditResultSuccess, ok.Result)
 	assert.Equal(t, alice.ID, ok.UserID)
 	assert.Equal(t, business.AuditUserTypeAPI, ok.UserType)
+	assert.Equal(t, "owner", ok.Details["runs_as"], "the stored event shows on whose authority the fire ran")
+	assert.NotContains(t, ok.Details, "authority")
 	for k, v := range map[string]interface{}{
 		"trigger_id": "a-ok", "owner": alice.ID, "workflow_name": tsWF,
 		"workflow_version": "1.0.0", "targets": tsMSPA, "dropped": "", "execution_ids": exec.ID,
 	} {
 		assert.Equal(t, v, ok.Details[k], k)
 	}
-	assert.Contains(t, ok.Details, "authority") // its value is redacted by the audit manager
 	denied := fires["a-stop"]
 	assert.Equal(t, business.AuditResultDenied, denied.Result)
 	assert.Equal(t, "owner_disabled", denied.Details["reason"])

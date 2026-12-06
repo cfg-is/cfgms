@@ -3498,8 +3498,10 @@ refuses with the first reason that applies, in this order:
    `workflow:publish` or was disabled), or its content is not the content pinned in
    `workflow_hash`. The trigger is not stopped.
 
-A stored trigger with a grant authority is refused with `authorization_unavailable`. The
-run's tenants come only from the trigger, never from the event payload, the request body
+A trigger with grant authority reads its grant right after the owner's account (see
+**Grant authority at fire** below), before the targets are resolved; a mapped event tenant
+narrows the targets after step 5, and approval for automation is checked per target after
+step 6. The run's tenants come only from the trigger, never from the event payload, the request body
 of a run-now or the trigger's `variables`.
 
 **One run per target:** an allowed fire starts the pinned version once in each target,
@@ -3521,7 +3523,7 @@ still complete. Each run gets its own deep copy of the trigger's variables and t
 data.
 
 **Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
-trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `authority`,
+trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
 `workflow_name`, `workflow_version`, `targets`, `dropped`, `failed_targets`,
 `execution_ids` and `fanout_id`; a refused one as denied with `reason`, and
 `stopped: true` when it stopped the trigger. Each target tenant other than the trigger's
@@ -3556,7 +3558,10 @@ next reloads that trigger.
 `not_pinned` and `version_invalid` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
-`not_owner` (`409`) and `audit_failed` (`503`). A scope is checked at set-up: the caller
+`not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
+`authority_grant_missing`, `authority_grant_unexpected` and `authority_grant_invalid`
+(`400`), `scope_tenants_empty` and `scope_tenants_unexpected` (`400`) and `audit_failed`
+(`503`). A scope is checked at set-up: the caller
 must hold `workflow:execute` (`403` `permission_missing`) and, for every tenant the scope
 names (for `clients`: every current active direct child; none is allowed), the tenant must
 exist under exactly the given id (no case, space or path variant), lie inside the
@@ -3657,8 +3662,9 @@ the trigger's tenant and published. The caller becomes the trigger's `owner`.
   "status": "active",
   "tenant_id": "root/msp-a/client-1",
   "schedule": {
-    "cron": "0 2 * * *",
-    "timezone": "UTC"
+    "cron_expression": "0 2 * * *",
+    "timezone": "UTC",
+    "enabled": true
   }
 }
 ```
