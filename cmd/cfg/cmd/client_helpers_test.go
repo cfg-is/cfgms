@@ -58,6 +58,10 @@ func TestMain(m *testing.M) {
 	// test injects one (overrideSessionStore).
 	sessionStoreFn = func() (secretsinterfaces.SecretStore, error) { return nil, nil }
 
+	// No test reaches a real secure chip either: a session device key is a software key
+	// unless a test installs a chip source (useDeviceKeyChips, useSimulatedTPMKeys).
+	deviceKeyChips = nil
+
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
 	os.Exit(code)

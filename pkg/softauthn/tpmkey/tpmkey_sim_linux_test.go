@@ -479,8 +479,9 @@ func TestProductionAPIHasNoWrongOutputKnobs(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"Activate", "Attest", "Blobs", "Create", "ErrNoEKCertificate", "ErrUnsupported",
-		"HasEKCertificate", "NewAttester", "Open", "OpenDevice", "Prepare", "Prepared", "PublicKey"}
+	want := []string{"Activate", "Attest", "Blobs", "Create", "CreateSigningKey", "ErrCurveUnsupported",
+		"ErrNoEKCertificate", "ErrUnsupported", "HasEKCertificate", "NewAttester", "Open", "OpenDevice",
+		"OpenSigningKey", "Prepare", "Prepared", "PublicKey", "SigningPublicKey"}
 	var got []string
 	for name := range exported {
 		got = append(got, name)

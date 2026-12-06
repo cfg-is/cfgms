@@ -22,6 +22,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/secrets/providers/oskeychain"
 	"github.com/cfgis/cfgms/pkg/softauthn"
 	"github.com/cfgis/cfgms/pkg/softauthn/tpmkey"
+	"github.com/google/go-tpm/tpm2/transport"
 )
 
 const (
@@ -367,16 +368,29 @@ type tpmKeySigner struct {
 func (s *tpmKeySigner) Public() crypto.PublicKey { return s.pub }
 
 func (s *tpmKeySigner) Sign(rnd io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	t, err := openAuthenticatorTPM()
-	if err != nil {
-		return nil, fmt.Errorf("authenticator %q: open TPM: %w", s.name, err)
-	}
-	defer func() { _ = t.Close() }()
-	key, err := tpmkey.Open(t, s.blobs)
+	sig, err := withHostTPM(func(t transport.TPM) ([]byte, error) {
+		key, err := tpmkey.Open(t, s.blobs)
+		if err != nil {
+			return nil, err
+		}
+		return key.Sign(rnd, digest, opts)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("authenticator %q: %w", s.name, err)
 	}
-	return key.Sign(rnd, digest, opts)
+	return sig, nil
+}
+
+// withHostTPM opens the host TPM, runs fn on it and closes it again, so a caller that
+// signs holds no device handle between uses. Every TPM-held key of cfg (an
+// authenticator's credential key, a session's device key) signs through it.
+func withHostTPM(fn func(t transport.TPM) ([]byte, error)) ([]byte, error) {
+	t, err := openAuthenticatorTPM()
+	if err != nil {
+		return nil, fmt.Errorf("open TPM: %w", err)
+	}
+	defer func() { _ = t.Close() }()
+	return fn(t)
 }
 
 // tpmBlobs returns the key blobs of a "tpm" record.

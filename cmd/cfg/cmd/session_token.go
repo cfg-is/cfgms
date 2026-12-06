@@ -69,6 +69,10 @@ type sessionRecord struct {
 // clock offset. If the record cannot be written the key item is removed again. The
 // key item of a record this one replaces is removed when it is another key. It returns
 // errSessionStoreUnavailable, with nothing stored, on a host with no OS keychain.
+//
+// On failure no item names key, and key itself is left intact: the caller may still
+// need it (to revoke the session, or to use it for the rest of the command) and
+// releases it when done (releaseDeviceKey).
 func storeBoundSession(recordKey string, rec *sessionRecord, key *deviceKey) error {
 	previous, _ := loadSessionRecord(recordKey)
 	if err := storeDeviceKey(key); err != nil {
@@ -76,7 +80,9 @@ func storeBoundSession(recordKey string, rec *sessionRecord, key *deviceKey) err
 	}
 	rec.KeyThumbprint, rec.KeyAlgorithm = key.thumbprint, key.algorithm
 	if err := storeSessionRecord(recordKey, rec); err != nil {
-		_ = deleteDeviceKey(key.thumbprint)
+		if store, sErr := sessionStoreFn(); sErr == nil && store != nil {
+			_ = deleteDeviceKeyItem(store, key.thumbprint)
+		}
 		return err
 	}
 	if previous != nil && previous.KeyThumbprint != key.thumbprint {

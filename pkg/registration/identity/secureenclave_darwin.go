@@ -494,18 +494,26 @@ func newSecKeyStore(api *secAPI, c keyClass, mustExist bool, logger logging.Logg
 // use it: it reloads by tag with the same public key, signs a digest, and the
 // signature verifies.
 func (ks *secKeyStore) runSelfTest(tag string, key uintptr, pub *ecdsa.PublicKey) error {
+	return ks.api.selfTest(ks.class, tag, key, pub)
+}
+
+// selfTest proves a freshly created key of class c under tag: it reloads by tag
+// with the same public key, signs a digest, and the signature verifies. The
+// steward's device key store and the cfg session keys (enclave_user_key_darwin.go)
+// both run it before a new key is used.
+func (a *secAPI) selfTest(c keyClass, tag string, key uintptr, pub *ecdsa.PublicKey) error {
 	if key == 0 || pub == nil {
 		return errors.New("self-test: no key")
 	}
-	reloaded, err := ks.api.lookup(ks.class, tag)
+	reloaded, err := a.lookup(c, tag)
 	if err != nil {
 		return fmt.Errorf("self-test reload: %w", err)
 	}
 	if reloaded == 0 {
 		return errors.New("self-test reload: persistent key not found by tag")
 	}
-	defer ks.api.cfRelease(reloaded)
-	rpub, err := ks.api.publicKey(reloaded)
+	defer a.cfRelease(reloaded)
+	rpub, err := a.publicKey(reloaded)
 	if err != nil {
 		return fmt.Errorf("self-test reload: %w", err)
 	}
@@ -517,7 +525,7 @@ func (ks *secKeyStore) runSelfTest(tag string, key uintptr, pub *ecdsa.PublicKey
 		return fmt.Errorf("self-test digest: %w", err)
 	}
 	digest := sha256.Sum256(probe[:])
-	sig, err := ks.api.sign(reloaded, digest[:])
+	sig, err := a.sign(reloaded, digest[:])
 	if err != nil {
 		return fmt.Errorf("self-test sign: %w", err)
 	}
@@ -600,29 +608,48 @@ func (ks *secKeyStore) createLocked(tag string) (*ecdsa.PublicKey, error) {
 	if !ks.class.permanent {
 		return nil, errors.New("a non-persistent device key would change DeviceID on every start")
 	}
-	key, err := ks.api.create(ks.class, tag)
-	if err != nil {
-		return nil, err
-	}
-	fail := func(err error) (*ecdsa.PublicKey, error) {
-		ks.api.cfRelease(key)
-		if rErr := ks.api.remove(ks.class, tag); rErr != nil {
-			err = errors.Join(err, rErr)
+	key, pub, err := ks.api.createChecked(ks.class, tag, func(key uintptr, pub *ecdsa.PublicKey) error {
+		if stErr := ks.selfTest(ks, tag, key, pub); stErr != nil {
+			return fmt.Errorf("Secure Enclave key self-test: %w", stErr)
 		}
-		return nil, err
-	}
-	pub, err := ks.api.publicKey(key)
+		return nil
+	})
 	if err != nil {
-		return fail(err)
-	}
-	stErr := ks.selfTest(ks, tag, key, pub)
-	if stErr != nil {
-		return fail(fmt.Errorf("Secure Enclave key self-test: %w", stErr))
+		return nil, err
 	}
 	if err := ks.adoptLocked(key, pub); err != nil {
-		return fail(err)
+		return nil, ks.api.discard(ks.class, tag, key, err)
 	}
 	return pub, nil
+}
+
+// createChecked creates a key of class c under tag, exports its public key and
+// runs check on it. On any failure after the create, the key is released and
+// deleted (discard), so no unusable key is left behind. On success the caller
+// owns the returned key ref.
+func (a *secAPI) createChecked(c keyClass, tag string, check func(key uintptr, pub *ecdsa.PublicKey) error) (uintptr, *ecdsa.PublicKey, error) {
+	key, err := a.create(c, tag)
+	if err != nil {
+		return 0, nil, err
+	}
+	pub, err := a.publicKey(key)
+	if err == nil {
+		err = check(key, pub)
+	}
+	if err != nil {
+		return 0, nil, a.discard(c, tag, key, err)
+	}
+	return key, pub, nil
+}
+
+// discard releases key, deletes the key stored under tag and returns err joined
+// with any deletion failure.
+func (a *secAPI) discard(c keyClass, tag string, key uintptr, err error) error {
+	a.cfRelease(key)
+	if rErr := a.remove(c, tag); rErr != nil {
+		err = errors.Join(err, rErr)
+	}
+	return err
 }
 
 // Regenerate replaces the key (ADR-034 §4). The new key is created and

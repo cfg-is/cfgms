@@ -1003,9 +1003,15 @@ func (s *authenticatorSession) replaceStoredSession(created *sessionRecord, refu
 
 // yieldTo ends created, this process's new session, in favour of stored, the session
 // another cfg process put into the entry, and removes created's key item when this
-// process had stored it.
+// process had stored it. created's key is released either way: through its item, or
+// directly when it was never stored.
 func (s *authenticatorSession) yieldTo(stored, created *sessionRecord) (held *sessionRecord, outcome string) {
 	s.endReplaced(created)
+	if created.KeyThumbprint != stored.KeyThumbprint {
+		if k, err := s.keyOf(created); err == nil {
+			releaseUnstoredDeviceKey(k)
+		}
+	}
 	_ = deleteUnnamedKeyItem(created, stored)
 	return stored, fmt.Sprintf("another cfg process logged in again with authenticator %q, its stored session is used", s.name)
 }
@@ -1085,6 +1091,8 @@ func (s *authenticatorSession) endReplaced(previous *sessionRecord) {
 
 // sessionNotStored keeps a session that could not be stored for this command only:
 // one notice on stderr, and the logout when the command finishes.
+//
+// The session's device key is released after the logout: no keychain item names it.
 func sessionNotStored(name string, client *APIClient, err error) {
 	if errors.Is(err, errSessionStoreUnavailable) {
 		_, _ = fmt.Fprintf(webSessionWarnWriter,
@@ -1094,5 +1102,10 @@ func sessionNotStored(name string, client *APIClient, err error) {
 			"Notice: could not store the session of authenticator %q (%s); it ends with this command\n",
 			name, logging.SanitizeLogValue(err.Error()))
 	}
-	registerWebSessionCloser(webSessionCloser(client))
+	key := client.currentDeviceKey()
+	closeFn := webSessionCloser(client)
+	registerWebSessionCloser(func() {
+		closeFn()
+		releaseUnstoredDeviceKey(key)
+	})
 }

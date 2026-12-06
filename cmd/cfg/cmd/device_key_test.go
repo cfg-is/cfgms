@@ -4,10 +4,12 @@ package cmd
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -286,4 +288,232 @@ func TestWithNewDeviceKey(t *testing.T) {
 		assert.Equal(t, last, err)
 		assert.Equal(t, 2, calls)
 	})
+}
+
+// useDeviceKeyChips installs chip sources for one test.
+func useDeviceKeyChips(t *testing.T, sources ...chipKeySource) {
+	t.Helper()
+	orig := deviceKeyChips
+	deviceKeyChips = sources
+	t.Cleanup(func() { deviceKeyChips = orig })
+}
+
+// softChip is a chip source for the selection tests, which must run on every platform.
+// It is a decorator around real crypto, not a mock of a CFGMS component: its keys are
+// real ECDSA keys, and it only answers "no chip" or "not this algorithm" the way a host
+// without a chip or with a P-256-only chip does. The TPM source itself is tested
+// against the TPM simulator (device_key_tpm_sim_linux_test.go).
+type softChip struct {
+	name       string
+	algorithms []string // the algorithms the chip does; empty with noChip unset means none
+	noChip     bool
+	makeErr    error // a failure of the chip when making a key
+	keys       map[string]*ecdsa.PrivateKey
+	deleted    int
+}
+
+func (c *softChip) kind() string { return c.name }
+
+func (c *softChip) make(algorithm string) (crypto.Signer, json.RawMessage, error) {
+	if c.noChip {
+		return nil, nil, errNoChip
+	}
+	if c.makeErr != nil {
+		return nil, nil, c.makeErr
+	}
+	if !containsString(c.algorithms, algorithm) {
+		return nil, nil, errChipAlgorithm
+	}
+	k, err := newDeviceKey(algorithm)
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.keys == nil {
+		c.keys = map[string]*ecdsa.PrivateKey{}
+	}
+	priv := k.signer.(*ecdsa.PrivateKey)
+	c.keys[k.thumbprint] = priv
+	ref, _ := json.Marshal(map[string]string{"id": k.thumbprint})
+	return priv, ref, nil
+}
+
+func (c *softChip) open(ref json.RawMessage) (crypto.Signer, error) {
+	var r struct{ ID string }
+	if err := json.Unmarshal(ref, &r); err != nil || c.keys[r.ID] == nil {
+		return nil, errors.New("no such key")
+	}
+	return c.keys[r.ID], nil
+}
+
+func (c *softChip) delete(json.RawMessage) error { c.deleted++; return nil }
+
+func TestWithNewDeviceKey_ChipSelection(t *testing.T) {
+	es256, es384 := dpop.AlgES256, dpop.AlgES384
+	refusal := func(algs ...string) error { return &proofRefusedError{algorithms: algs} }
+	other := errors.New("connection reset")
+	// accept decides each sign-in from the key it is given.
+	acceptOnly := func(list ...string) func(*deviceKey) error {
+		return func(k *deviceKey) error {
+			if containsString(list, k.algorithm) {
+				return nil
+			}
+			return refusal(list...)
+		}
+	}
+	cases := []struct {
+		name      string
+		chip      *softChip
+		signIn    func(*deviceKey) error
+		wantKind  string
+		wantAlg   string
+		wantCalls int
+		wantErr   error
+	}{
+		{"no chip", &softChip{name: "tpm", noChip: true}, acceptOnly(es384, es256), deviceKeyKindSoftware, es384, 1, nil},
+		{"chip with both", &softChip{name: "tpm", algorithms: []string{es384, es256}}, acceptOnly(es384, es256), "tpm", es384, 1, nil},
+		{"chip P-256 only beats a software P-384 key", &softChip{name: "tpm", algorithms: []string{es256}}, acceptOnly(es384, es256), "tpm", es256, 1, nil},
+		{"controller accepts ES256 only", &softChip{name: "tpm", algorithms: []string{es384, es256}}, acceptOnly(es256), "tpm", es256, 2, nil},
+		{"controller accepts ES384 only, chip P-256 only", &softChip{name: "tpm", algorithms: []string{es256}}, acceptOnly(es384), deviceKeyKindSoftware, es384, 2, nil},
+		{"controller accepts ES256 only, no chip", &softChip{name: "tpm", noChip: true}, acceptOnly(es256), deviceKeyKindSoftware, es256, 2, nil},
+		{"empty list ends the sign-in", &softChip{name: "tpm", algorithms: []string{es384, es256}}, func(*deviceKey) error { return refusal() }, "", "", 1, refusal()},
+		{"another error is returned at once", &softChip{name: "tpm", algorithms: []string{es384, es256}}, func(*deviceKey) error { return other }, "", "", 1, other},
+		{"chip failure falls through to software", &softChip{name: "tpm", makeErr: errors.New("TPM busy")}, acceptOnly(es384, es256), deviceKeyKindSoftware, es384, 1, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useDeviceKeyChips(t, tc.chip)
+			calls := 0
+			key, err := withNewDeviceKey(func(k *deviceKey) error { calls++; return tc.signIn(k) })
+			assert.Equal(t, tc.wantCalls, calls)
+			if tc.wantErr != nil {
+				assert.Nil(t, key)
+				assert.Equal(t, tc.wantErr, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantKind, key.kind)
+			assert.Equal(t, tc.wantAlg, key.algorithm)
+			signAndVerify(t, key)
+		})
+	}
+}
+
+func TestWithNewDeviceKey_UnusedChipKeysAreReleased(t *testing.T) {
+	chip := &softChip{name: "tpm", algorithms: []string{dpop.AlgES384, dpop.AlgES256}}
+	useDeviceKeyChips(t, chip)
+	key, err := withNewDeviceKey(func(k *deviceKey) error {
+		if k.algorithm == dpop.AlgES384 {
+			return &proofRefusedError{algorithms: []string{dpop.AlgES256}}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, chip.deleted, "the refused chip key is released, the used one is not")
+	assert.Equal(t, dpop.AlgES256, key.algorithm)
+}
+
+func TestDeviceKey_ChipKeyStoreLoadDelete(t *testing.T) {
+	store := newTestSessionStore()
+	overrideSessionStore(t, store)
+	chip := &softChip{name: "tpm", algorithms: []string{dpop.AlgES384}}
+	useDeviceKeyChips(t, chip)
+	k, err := makeChipKey(chip, dpop.AlgES384)
+	require.NoError(t, err)
+	require.NoError(t, storeDeviceKey(k))
+	item := store.secrets[deviceKeyItem(k.thumbprint)]
+	assert.True(t, strings.HasPrefix(item, `{"kind":"tpm"`), item)
+	assert.Less(t, len(item), 2560)
+
+	loaded, err := loadDeviceKey(k.thumbprint, k.algorithm)
+	require.NoError(t, err)
+	assert.Equal(t, "tpm", loaded.kind)
+	signAndVerify(t, loaded)
+
+	require.NoError(t, deleteDeviceKey(k.thumbprint))
+	assert.Equal(t, 1, chip.deleted, "the chip is told to release the key")
+	assert.Empty(t, store.secrets)
+}
+
+func TestDeviceKey_ItemFormats(t *testing.T) {
+	store := newTestSessionStore()
+	overrideSessionStore(t, store)
+	k := newTestDeviceKey(t)
+	put := func(thumbprint, value string) {
+		require.NoError(t, store.StoreSecret(context.Background(), &interfaces.SecretRequest{Key: deviceKeyItem(thumbprint), Value: value}))
+	}
+
+	// A software item is what the code before chip keys wrote: bare base64 PKCS#8.
+	require.NoError(t, storeDeviceKey(k))
+	assert.Equal(t, base64.StdEncoding.EncodeToString(k.pkcs8), store.secrets[deviceKeyItem(k.thumbprint)])
+	delete(store.secrets, deviceKeyItem(k.thumbprint))
+	put(k.thumbprint, base64.StdEncoding.EncodeToString(k.pkcs8))
+	loaded, err := loadDeviceKey(k.thumbprint, k.algorithm)
+	require.NoError(t, err)
+	assert.Equal(t, deviceKeyKindSoftware, loaded.kind)
+	signAndVerify(t, loaded)
+
+	useDeviceKeyChips(t, &softChip{name: "tpm"})
+	for name, value := range map[string]string{
+		"unknown kind":     `{"kind":"vault","ref":{"id":"x"}}`,
+		"broken JSON":      `{"kind":"tpm","ref":`,
+		"no kind":          `{"ref":{"id":"x"}}`,
+		"no ref":           `{"kind":"tpm"}`,
+		"reference absent": `{"kind":"tpm","ref":{"id":"nothing"}}`,
+		"not an object":    `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			put("chip-thumb", value)
+			got, err := loadDeviceKey("chip-thumb", dpop.AlgES384)
+			assert.Nil(t, got)
+			assert.ErrorIs(t, err, errDeviceKeyUnusable)
+		})
+	}
+}
+
+// otherKeySigner presents one key's public key and signs with another.
+type otherKeySigner struct {
+	pub    crypto.PublicKey
+	signer crypto.Signer
+}
+
+func (s otherKeySigner) Public() crypto.PublicKey { return s.pub }
+func (s otherKeySigner) Sign(r io.Reader, d []byte, o crypto.SignerOpts) ([]byte, error) {
+	return s.signer.Sign(r, d, o)
+}
+
+// failingSigner presents a real public key and cannot sign.
+type failingSigner struct{ pub crypto.PublicKey }
+
+func (s failingSigner) Public() crypto.PublicKey { return s.pub }
+func (failingSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return nil, errors.New("the key cannot sign")
+}
+
+func TestProbeDeviceSigner(t *testing.T) {
+	for _, alg := range []string{dpop.AlgES384, dpop.AlgES256} {
+		t.Run(alg, func(t *testing.T) {
+			k, err := newDeviceKey(alg)
+			require.NoError(t, err)
+			assert.NoError(t, probeDeviceSigner(k.signer), "a real key passes")
+
+			other, err := newDeviceKey(alg)
+			require.NoError(t, err)
+			assert.Error(t, probeDeviceSigner(otherKeySigner{pub: k.signer.Public(), signer: other.signer}),
+				"a signature made with another key fails")
+			assert.Error(t, probeDeviceSigner(failingSigner{pub: k.signer.Public()}), "a signer that errors fails")
+		})
+	}
+}
+
+// TestDefaultDeviceKeyChips_ContainTPM proves the production chip sources, which
+// TestMain keeps out of the live list, contain the TPM source on every OS, once.
+func TestDefaultDeviceKeyChips_ContainTPM(t *testing.T) {
+	tpm := 0
+	for _, src := range defaultDeviceKeyChips() {
+		if src.kind() == deviceKeyKindTPM {
+			tpm++
+		}
+	}
+	assert.Equal(t, 1, tpm)
+	assert.Empty(t, deviceKeyChips, "TestMain clears the live list: no test reaches a real chip by default")
 }

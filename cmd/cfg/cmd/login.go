@@ -340,6 +340,29 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 
 	announceCliLogin(out, lodged)
 
+	signalCtx, stopSignal := loginSignalContextFn()
+	defer stopSignal()
+	waitCtx, cancelWait := context.WithTimeout(signalCtx, loginWaitTimeout)
+	defer cancelWait()
+
+	result, collectOffset, err := collectCliLoginBound(waitCtx, out, t, verifier, key, lodged, offset)
+	if err != nil {
+		// No session was collected for the key: release what its chip holds.
+		releaseDeviceKey(key)
+		return err
+	}
+
+	if err := saveCliLogin(t, result, key, collectOffset); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(t.name), result.AbsoluteExpiry.Format(time.RFC3339))
+	return nil
+}
+
+// collectCliLoginBound waits within ctx for the lodged login to be approved and
+// collects its session, every poll carrying a proof of key. It returns the collected
+// session and the controller clock offset the collect client learned.
+func collectCliLoginBound(ctx context.Context, out io.Writer, t *loginTarget, verifier string, key *deviceKey, lodged *LodgeCliLoginResponse, offset time.Duration) (*CollectCliLoginResult, time.Duration, error) {
 	// The verifier is presented as a bearer credential at collect time only — never in
 	// a URL, never logged (Issue #3721 AC). Every poll carries a proof of the same key.
 	collectClient, err := NewAPIClient(&APIClientConfig{
@@ -351,24 +374,13 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		ServerName:  t.serverName,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create API client: %w", err)
+		return nil, 0, fmt.Errorf("failed to create API client: %w", err)
 	}
-
-	signalCtx, stopSignal := loginSignalContextFn()
-	defer stopSignal()
-	waitCtx, cancelWait := context.WithTimeout(signalCtx, loginWaitTimeout)
-	defer cancelWait()
-
-	result, err := pollForCliLoginCollection(waitCtx, collectClient, lodged.RequestID, loginPollInterval, out)
+	result, err := pollForCliLoginCollection(ctx, collectClient, lodged.RequestID, loginPollInterval, out)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-
-	if err := saveCliLogin(t, result, key, collectClient.clockOffset()); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(out, "Logged in as %q (expires %s)\n", logging.SanitizeLogValue(t.name), result.AbsoluteExpiry.Format(time.RFC3339))
-	return nil
+	return result, collectClient.clockOffset(), nil
 }
 
 // announceCliLogin prints the user code, the approval URL and its expiry, and opens

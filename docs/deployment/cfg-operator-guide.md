@@ -177,16 +177,36 @@ request that uses the session carries a proof signed with that key. A copy of th
 session token (or of an authenticator's session cookie) taken to another machine
 is refused there with the same answer as an invalid session.
 
-The key is an ECDSA P-384 key; `cfg` uses P-256 when the controller no longer
-accepts P-384. It is kept in the same OS-native secret store as the session
-record, as its own item named `cfgms/session-key/<thumbprint>`, and is never
-written to a file. The person's session record is `cfgms/active-session`; an
+The key is an ECDSA key. `cfg` makes it in the host's secure chip when there is
+one: the TPM on Linux; the Platform Crypto Provider (the TPM-backed key store of
+Windows), then the TPM directly, on Windows; the Secure Enclave on macOS. The
+private key stays inside the chip. The secret-store item
+`cfgms/session-key/<thumbprint>` then holds only a reference to it: for a TPM key,
+the key wrapped by that TPM, which no other machine can load; for a Windows
+platform key or a Secure Enclave key, its name. On a host with no chip, `cfg` makes
+a software key, and the item holds that key in the same OS-native secret store as
+the session record. `cfg` writes no key to a file in either case.
+
+`cfg` tries these in order: a chip key with P-384, a chip key with P-256, a
+software key with P-384, a software key with P-256. It skips a chip the host does
+not have, a curve the chip does not offer (the Secure Enclave offers P-256 only),
+and an algorithm the controller does not accept. A chip key is used whenever the
+chip makes a key of an algorithm the controller accepts; when the chip fails to
+make one, `cfg` goes on to the next in the list. The Windows platform key store
+and the Secure Enclave are not used on a host with no OS secret store, because a
+key in them stays until it is deleted. A signature by a TPM takes longer than one
+by a software key, and every request of the session needs one.
+
+The person's session record is `cfgms/active-session`; an
 authenticator's is `cfgms/authenticator-session/<name>`. All `cfg` processes of
 the same user on the device use the stored session and that one key.
 
 **Lost key.** When the key of the stored session is missing or cannot be used —
-the secret store was wiped, the item was removed, or the stored session names no
-key — `cfg` does not use the session. It
+the secret store was wiped, the item was removed, the stored session names no key,
+or the chip no longer has or can no longer use the key (the TPM was cleared or
+replaced, the platform key or Secure Enclave key was deleted, the session was
+copied to another machine) — `cfg` does not use the session. `cfg` checks the key
+with one signature before it uses the session. It
 sends nothing with the session's token, does not fall back to an admin bundle by
 itself, and fails with:
 
@@ -201,8 +221,9 @@ or run with `CFGMS_ADMIN_BUNDLE`, still uses that bundle.
 `cfg credential enrol` and `cfg login` fail at the step that stores the session
 (the error contains `session token: OS secret store unavailable`). The session
 they opened is revoked on the controller before the command returns. If that
-revoke fails, the error says so and the session ends at its expiry; its key
-existed only in the memory of that command, so the session cannot be used.
+revoke fails, the error says so and the session ends at its expiry; the key, or
+the reference to a key in the TPM, existed only in the memory of that command, so
+the session cannot be used.
 
 **Clock.** `cfg` dates its proofs by the controller's clock, which it reads from
 the controller's responses, and keeps the difference beside the session. A wrong

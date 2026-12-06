@@ -11,6 +11,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -539,4 +540,70 @@ func TestPCP_RealTPM(t *testing.T) {
 	for _, name := range c.slots(dir) {
 		assert.False(t, keyExists(t, c, name))
 	}
+}
+
+func TestParseECCPublicBlob_P384(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	point, err := priv.PublicKey.Bytes()
+	require.NoError(t, err)
+	blob := binary.LittleEndian.AppendUint32(nil, ecdsaP384PublicMagic)
+	blob = binary.LittleEndian.AppendUint32(blob, p384CoordinateSize)
+	blob = append(blob, point[1:]...)
+
+	pub, err := parseECCPublicBlob(blob)
+	require.NoError(t, err)
+	assert.True(t, priv.PublicKey.Equal(pub))
+	assert.Equal(t, elliptic.P384(), pub.Curve)
+
+	wrongSize := append([]byte(nil), blob...)
+	binary.LittleEndian.PutUint32(wrongSize[4:], p256CoordinateSize)
+	_, err = parseECCPublicBlob(wrongSize)
+	assert.Error(t, err, "P-384 magic with a P-256 coordinate size")
+	_, err = parseECCPublicBlob(blob[:len(blob)-1])
+	assert.Error(t, err)
+	offCurve := append([]byte(nil), blob...)
+	offCurve[len(offCurve)-1] ^= 1
+	_, err = parseECCPublicBlob(offCurve)
+	assert.Error(t, err)
+}
+
+func TestP1363ToDER_P384(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	d := sha512.Sum384([]byte("p1363"))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, d[:])
+	require.NoError(t, err)
+	raw := make([]byte, 96)
+	r.FillBytes(raw[:48])
+	s.FillBytes(raw[48:])
+	der, err := p1363ToDER(raw)
+	require.NoError(t, err)
+	assert.True(t, ecdsa.VerifyASN1(&priv.PublicKey, d[:], der))
+	_, err = p1363ToDER(raw[:95])
+	assert.Error(t, err)
+	_, err = p1363ToDER(raw[:80])
+	assert.Error(t, err)
+}
+
+// TestCNG_ExpectedCurveEnforced proves a key store configured for P-256 (the
+// steward's device key) refuses a P-384 key, and a P-384 configuration a P-256 key.
+func TestCNG_ExpectedCurveEnforced(t *testing.T) {
+	c384 := testCNGConfig(t, softwareKeyStorageProvider, false)
+	c384.curve = elliptic.P384()
+	dir := t.TempDir()
+	cleanupKeys(t, c384, dir)
+	name := c384.slots(dir)[0]
+
+	prov, err := openProvider(c384.provider)
+	require.NoError(t, err)
+	defer freeObject(prov)
+	pub, err := c384.createTested(prov, name)
+	require.NoError(t, err)
+	assert.Equal(t, elliptic.P384(), pub.Curve)
+
+	ks := newCNGKeyStore(cngKeyConfig{provider: c384.provider, keyPrefix: c384.keyPrefix}, dir, true, nil)
+	_, _, err = ks.GenerateOrLoad(context.Background())
+	assert.Error(t, err, "the P-256 device key store refuses a P-384 key")
+	assert.True(t, keyExists(t, c384, name), "the existing key is left in place")
 }

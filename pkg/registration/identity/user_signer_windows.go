@@ -8,12 +8,16 @@ package identity
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // userKeyNamePrefix namespaces the per-user keys CreateUserKey makes. The full
@@ -23,6 +27,10 @@ const userKeyNamePrefix = "cfgms-user-key-"
 
 // userKeySuffixBytes is the size of the random part of a user key name.
 const userKeySuffixBytes = 16
+
+// PlatformCryptoProvider is the CNG provider CreatePlatformUserKey keeps its
+// keys in, as Provider reports it and OpenUserKey expects it.
+const PlatformCryptoProvider = platformCryptoProvider
 
 // userKeyProviders is the order CreateUserKey tries: the Platform Crypto
 // Provider (TPM) first, then the Software Key Storage Provider. Both keep the
@@ -36,6 +44,10 @@ var ErrUserKeyUnavailable = errors.New("no platform key provider is available")
 // ErrUserKeyUnsupported means this OS has no platform user-key support. It is
 // never returned on Windows.
 var ErrUserKeyUnsupported = errors.New("platform user keys are not supported on this OS")
+
+// ErrUserKeyCurveUnsupported means the platform key provider can hold a key but
+// not one on the curve asked for. The caller may try another curve.
+var ErrUserKeyCurveUnsupported = errors.New("the platform key provider does not support this curve")
 
 // UserKeysSupported reports whether CreateUserKey can be used on this OS.
 func UserKeysSupported() bool { return true }
@@ -68,7 +80,7 @@ func validateUserKeyRef(provider, keyName string) error {
 	return nil
 }
 
-// UserKeySigner is a crypto.Signer whose P-256 private key is a persisted,
+// UserKeySigner is a crypto.Signer whose P-256 or P-384 private key is a persisted,
 // non-exportable, sign-only key of the calling user in a CNG key storage
 // provider. The private key bytes never exist in this process. Provider and
 // key handles are opened per operation and freed before it returns.
@@ -96,15 +108,14 @@ func CreateUserKey() (*UserKeySigner, error) {
 	if err := loadNCrypt(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUserKeyUnavailable, err)
 	}
-	var b [userKeySuffixBytes]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return nil, fmt.Errorf("generate user key name: %w", err)
+	name, err := newUserKeyName()
+	if err != nil {
+		return nil, err
 	}
-	name := userKeyNamePrefix + hex.EncodeToString(b[:])
 
 	var passed []error
 	for _, provider := range userKeyProviders {
-		s, err := createUserKeyIn(provider, name)
+		s, err := createUserKeyIn(userKeyConfig(provider), name)
 		if err == nil {
 			return s, nil
 		}
@@ -118,33 +129,97 @@ func CreateUserKey() (*UserKeySigner, error) {
 	return nil, fmt.Errorf("%w: %w", ErrUserKeyUnavailable, errors.Join(passed...))
 }
 
+// CreatePlatformUserKey creates a new user key on curve (P-256 or P-384) in the
+// Platform Crypto Provider only, proves it signs, and returns its signer. The key
+// is per-user, non-exportable and sign-only, and persists until DeleteUserKey; a
+// key that fails its self-test is deleted. The Software Key Storage Provider is
+// never used: it keeps the private key in a file of the user profile.
+//
+// It returns ErrUserKeyUnavailable (wrapped) when the provider cannot be opened
+// or cannot hold a key on this host (no usable TPM), and
+// ErrUserKeyCurveUnsupported (wrapped) when the provider refuses the curve's
+// algorithm. Any other failure is returned as it is.
+func CreatePlatformUserKey(curve elliptic.Curve) (*UserKeySigner, error) {
+	if _, err := curveSpec(curve); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUserKeyCurveUnsupported, err)
+	}
+	if err := loadNCrypt(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUserKeyUnavailable, err)
+	}
+	name, err := newUserKeyName()
+	if err != nil {
+		return nil, err
+	}
+	c := userKeyConfig(platformCryptoProvider)
+	c.curve = curve
+	s, err := createUserKeyIn(c, name)
+	if err != nil {
+		return nil, classifyPlatformKeyError(err)
+	}
+	return s, nil
+}
+
+// classifyPlatformKeyError maps a failed platform key creation to the sentinel
+// the caller acts on. A provider that cannot open, a status meaning it cannot
+// hold a key, or a host whose TPM Base Services report no TPM is unavailable; a
+// status naming the algorithm is an unsupported curve; anything else is returned
+// as it is.
+func classifyPlatformKeyError(err error) error {
+	var openErr *providerOpenError
+	switch {
+	case errors.As(err, &openErr), keyCannotExist(err), !hostHasTPM():
+		return fmt.Errorf("%w: %w", ErrUserKeyUnavailable, err)
+	case algorithmNotSupported(err):
+		return fmt.Errorf("%w: %w", ErrUserKeyCurveUnsupported, err)
+	}
+	return err
+}
+
+var procTbsiGetDeviceInfo = windows.NewLazySystemDLL("tbs.dll").NewProc("Tbsi_GetDeviceInfo")
+
+// hostHasTPM asks the TPM Base Services whether this host has a TPM.
+func hostHasTPM() bool {
+	if procTbsiGetDeviceInfo.Find() != nil {
+		return false
+	}
+	var info [4]uint32 // TPM_DEVICE_INFO
+	r, _, _ := procTbsiGetDeviceInfo.Call(unsafe.Sizeof(info), uintptr(unsafe.Pointer(&info[0])))
+	return r == 0
+}
+
+// newUserKeyName returns a new user key name: userKeyNamePrefix and a random
+// suffix.
+func newUserKeyName() (string, error) {
+	var b [userKeySuffixBytes]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate user key name: %w", err)
+	}
+	return userKeyNamePrefix + hex.EncodeToString(b[:]), nil
+}
+
 // providerOpenError is a provider that could not be opened at all.
 type providerOpenError struct{ err error }
 
 func (e *providerOpenError) Error() string { return e.err.Error() }
 func (e *providerOpenError) Unwrap() error { return e.err }
 
-func createUserKeyIn(provider, name string) (*UserKeySigner, error) {
-	c := userKeyConfig(provider)
-	prov, err := openProvider(provider)
+// createUserKeyIn creates, self-tests (reopen by name, sign, verify) and returns
+// the user key name configured by c. On any failure the key is deleted.
+func createUserKeyIn(c cngKeyConfig, name string) (*UserKeySigner, error) {
+	prov, err := openProvider(c.provider)
 	if err != nil {
-		return nil, &providerOpenError{err: fmt.Errorf("open %s: %w", provider, err)}
+		return nil, &providerOpenError{err: fmt.Errorf("open %s: %w", c.provider, err)}
 	}
 	defer freeObject(prov)
-	// createLocked creates, self-tests (reopen by name, sign, verify) and, on any
-	// failure, deletes the key. The store is only a carrier for that sequence.
-	ks := &cngKeyStore{cfg: c}
-	ks.mu.Lock()
-	pub, err := ks.createLocked(prov, name)
-	ks.mu.Unlock()
+	pub, err := c.createTested(prov, name)
 	if err != nil {
-		return nil, fmt.Errorf("create user key in %s: %w", provider, err)
+		return nil, fmt.Errorf("create user key in %s: %w", c.provider, err)
 	}
 	return &UserKeySigner{cfg: c, name: name, pub: pub}, nil
 }
 
 // OpenUserKey opens the user key keyName in provider, as recorded from an
-// earlier CreateUserKey.
+// earlier CreateUserKey or CreatePlatformUserKey. The key may be P-256 or P-384.
 func OpenUserKey(provider, keyName string) (*UserKeySigner, error) {
 	if err := validateUserKeyRef(provider, keyName); err != nil {
 		return nil, err
@@ -167,6 +242,7 @@ func OpenUserKey(provider, keyName string) (*UserKeySigner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read user key public key: %w", err)
 	}
+	c.curve = pub.Curve
 	return &UserKeySigner{cfg: c, name: keyName, pub: pub}, nil
 }
 
@@ -199,14 +275,19 @@ func (s *UserKeySigner) Provider() string { return s.cfg.provider }
 // Public returns the *ecdsa.PublicKey.
 func (s *UserKeySigner) Public() crypto.PublicKey { return s.pub }
 
-// Sign signs a 32-byte SHA-256 digest in the provider and returns ASN.1 DER.
-// rand is unused: the provider supplies its own randomness.
+// Sign signs a digest in the provider and returns ASN.1 DER: a 32-byte SHA-256
+// digest for a P-256 key, a 48-byte SHA-384 digest for a P-384 key. rand is
+// unused: the provider supplies its own randomness.
 func (s *UserKeySigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	if opts == nil || opts.HashFunc() != crypto.SHA256 {
-		return nil, errors.New("user key signs SHA-256 digests only")
+	cv, err := curveSpec(s.pub.Curve)
+	if err != nil {
+		return nil, err
 	}
-	if len(digest) != 32 {
-		return nil, fmt.Errorf("digest must be 32 bytes, got %d", len(digest))
+	if opts == nil || opts.HashFunc() != cv.hash {
+		return nil, fmt.Errorf("user key signs %s digests only", cv.hash)
+	}
+	if len(digest) != cv.hash.Size() {
+		return nil, fmt.Errorf("digest must be %d bytes, got %d", cv.hash.Size(), len(digest))
 	}
 	prov, err := openProvider(s.cfg.provider)
 	if err != nil {
@@ -218,5 +299,5 @@ func (s *UserKeySigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts)
 		return nil, fmt.Errorf("open user key: %w", err)
 	}
 	defer freeObject(h)
-	return signDigest(h, digest)
+	return signDigest(h, digest, cv.size)
 }

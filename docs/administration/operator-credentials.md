@@ -384,17 +384,20 @@ This is informational only; the fresh browser login proceeds either way.
 Every sign-in (`cfg connect`, `cfg credential enrol`, `cfg login`, and each login
 that `cfg --authenticator <name>` performs) makes a new key pair, and the controller
 binds the new session to it. Every request that uses the session carries a proof
-signed with that key. The key is stored in the OS keychain as its own item,
-`cfgms/session-key/<thumbprint>`, beside the session record, and is never written to
-a file. When the key of the stored session is missing or unusable, `cfg` does not use
-the session and fails with a message that tells the operator to sign in again;
-`cfg disconnect` then removes the local entry and cannot revoke the session on the
-controller. This key belongs to the session and is made at each sign-in. It is not
-the key of a software authenticator (see
+signed with that key. `cfg` makes the key in the host's secure chip when there is
+one (the TPM, the Windows platform key store or the Secure Enclave); the OS keychain
+item `cfgms/session-key/<thumbprint>`, beside the session record, then holds only a
+reference to it. With no chip the item holds a software key. `cfg` writes no key to
+a file in either case. When the key of the stored session is missing or unusable,
+`cfg` does not use the session and fails with a message that tells the operator to
+sign in again; `cfg disconnect` then removes the local entry and cannot revoke the
+session on the controller. This key belongs to the session and is made at each
+sign-in. It is not the key of a software authenticator (see
 [Where the key lives](#where-the-key-lives)), which is made once by
 `cfg authenticator create`. The
 [operator guide](../deployment/cfg-operator-guide.md#the-session-is-bound-to-this-device)
-has the messages, the clock and the controller names for which a session works.
+has the order in which the key stores are tried, the messages, the clock and the
+controller names for which a session works.
 
 ### cfg credential revoke-by-token / cancel-request / list-orphaned / revoke-orphaned (Issue #3725)
 
@@ -1454,8 +1457,10 @@ A person's session (`cfgms/active-session`) is not touched, no browser opens and
 
 Each login makes a new device key for the session (see
 [The device key of a session](#the-device-key-of-a-session)), and every request of the
-session carries a proof signed with it. The key is a separate keychain item,
-`cfgms/session-key/<thumbprint>`; it is not the authenticator's own key.
+session carries a proof signed with it. The key is in the host's secure chip where
+there is one, and the keychain item `cfgms/session-key/<thumbprint>` then holds a
+reference to it; otherwise the item holds the key. It is not the authenticator's own
+key.
 
 - **`cfg login --authenticator <name>`** (or `CFGMS_AUTHENTICATOR=<name> cfg login`)
   logs in and stores the session. `--url` is not needed: the authenticator's
@@ -1547,7 +1552,8 @@ session carries a proof signed with it. The key is a separate keychain item,
   `Notice: the OS keychain is unavailable, so the session of authenticator "agent-1" is not stored and ends with this command`,
   or, for a failed write,
   `Notice: could not store the session of authenticator "agent-1" (<reason>); it ends with this command`.
-  The session's device key is held in memory too, and ends with the command. A session
+  The session's device key is held in memory too (with a TPM, the key is in the TPM
+  and the reference to it is in memory), and ends with the command. A session
   is never written to a file. A failed logout prints a warning that names
   no cookie or token value and does not change the command's result; the session
   then ends when it expires.
