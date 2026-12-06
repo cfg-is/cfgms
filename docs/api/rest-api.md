@@ -3264,6 +3264,8 @@ The execution is looked up in the request tenant first: an unknown ID, an ID of 
 
 Error details of an execution carry no Go stack frames and no variable snapshots, in this read, the list above and a [fan-out](#get-apiv1workflowsfanoutsfanout_id) follow.
 
+`step_results[<step>].output` of a script step carries `script_version` and `script_hash`; see [Script step](#script-step).
+
 **Error responses:**
 
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
@@ -3934,6 +3936,8 @@ The controller holds no workflow-signing key. A publication is re-verified at ev
 A workflow step of `type: script` runs a library script on devices of the execution's tenant. It runs only in one of two places: a restricted execution started by a grant, or an execution of a workflow version published with a tap. Anywhere else (a nested workflow, a resumed approval tail, an unpublished version) the engine refuses the run with nothing queued.
 
 Step `config` keys in both places: `script_id` (required), `script_version` (required; the step never runs the latest), `parameters`, `devices` or `device_filter` (resolved through the fleet query inside the execution's tenant; a device or filter reaching another tenant refuses the whole step), `timeout`, `shell`, `execution_context` and `capture_output`. An inline script, a script path, a command and secret bindings are refused. A step whose `config` sets `generate_api_key` or `api_key_ttl`, with any value, is refused before anything is queued, with the message create and update give: a script run is never given an API key. In a restricted run parameters must be literal values for parameters the approved version declares, and the step is judged by the script evaluator under the script's owner tenant's mode; the step waits for the queued results and publishes them to later steps as the variable `<step name>_result`. In a published run the publisher's tap covers the step, so there is no evaluator check and no wait for results. A published run reads, pins and dispatches the script version from the library of the tenant that owns the workflow version: the run tenant for its own workflow, the owner tenant for an ancestor's version run in a descendant. A same-id script in the run tenant's library is never used for an ancestor's version, and a script only the run tenant holds is not found for it.
+
+A script step's result output (`step_results[<step>].output` on the execution read, and `<step name>_result` in a restricted run) carries `script_version`, the library version every command the step queued is pinned to, and `script_hash`, the content hash of that library object. Both are present in a published run and in a restricted run, also when the restricted step fails because a device failed. They are absent when the fleet filter matched no device, when the step is refused or ends without a result output (a restricted step that is cancelled or times out while it waits), and in a restricted run when the library object was replaced after it was approved: the output names the pinned object or nothing. A delivery sends exactly that version or nothing.
 
 #### cfg commands
 

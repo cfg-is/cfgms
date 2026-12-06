@@ -570,3 +570,62 @@ func TestPublished_VersionOwnerWithoutMatchingRecordIsRefused(t *testing.T) {
 	assert.False(t, exec.PublicationVerified)
 	assert.Zero(t, f.queued(), "nothing is queued")
 }
+
+func publishedStepOutput(t *testing.T, exec *workflow.WorkflowExecution, step string) map[string]interface{} {
+	t.Helper()
+	res, ok := exec.GetStepResults()[step]
+	require.True(t, ok, "step result %q", step)
+	return res.Output
+}
+
+func TestPublished_StepOutputRecordsPinnedVersionAndHash(t *testing.T) {
+	f := newPublishedFixture(t)
+	_, hash := storedLibraryHash(t, f.repo, rsRunTenant, "inventory", "1.0.0")
+	f.putNewer(t, rsRunTenant, "inventory", 1, "echo newer\n") // the latest is not the pinned version
+	_, latestHash := storedLibraryHash(t, f.repo, rsRunTenant, "inventory", "1.1.0")
+	require.NotEqual(t, hash, latestHash)
+	vw := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "recorded", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+	}
+	f.publisher.publish(t, rsRunTenant, vw)
+	exec, err := f.start(t, vw)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+
+	out := publishedStepOutput(t, exec, "s0")
+	assert.Equal(t, "1.0.0", out["script_version"])
+	assert.Equal(t, hash, out["script_hash"])
+	assert.NotEqual(t, latestHash, out["script_hash"])
+
+	entries, err := f.queue.DequeueForDevice(rsDevice)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entries[0])
+	require.NoError(t, err)
+	assert.Equal(t, out["script_version"], prepared.ScriptVersion)
+}
+
+func TestPublished_OwnerTenantStepOutputRecordsOwnersHash(t *testing.T) {
+	f := newPublishedFixture(t)
+	f.put(t, rsOwnerTenant, "inventory", "echo msp-inventory\n")
+	_, ownerHash := storedLibraryHash(t, f.repo, rsOwnerTenant, "inventory", "1.0.0")
+	_, runHash := storedLibraryHash(t, f.repo, rsRunTenant, "inventory", "1.0.0")
+	require.NotEqual(t, runHash, ownerHash)
+	f.putNewer(t, rsOwnerTenant, "inventory", 1, "echo msp-newer\n")
+	_, ownerLatest := storedLibraryHash(t, f.repo, rsOwnerTenant, "inventory", "1.1.0")
+	vw := &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "msp-owned", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	f.publisher.publish(t, rsOwnerTenant, vw)
+	exec, err := f.startOwnedBy(t, vw, rsOwnerTenant)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+
+	out := publishedStepOutput(t, exec, "s0")
+	assert.Equal(t, ownerHash, out["script_hash"], "the hash is the owner tenant's library object")
+	assert.NotEqual(t, ownerLatest, out["script_hash"])
+	assert.Equal(t, "1.0.0", out["script_version"])
+}

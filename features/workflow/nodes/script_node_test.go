@@ -1873,6 +1873,16 @@ func (f *restrictedFixture) put(t *testing.T, tenant, id, content string, params
 	return vs
 }
 
+// putNewer adds version 1.<minor>.0 of an existing script to the tenant's library.
+func (f *restrictedFixture) putNewer(t *testing.T, tenant, id string, minor int, content string) {
+	t.Helper()
+	gr, err := f.repo.ForTenant(tenant)
+	require.NoError(t, err)
+	vs := libraryScript(id, content)
+	vs.Metadata.Version = &script.Version{Major: 1, Minor: minor}
+	require.NoError(t, gr.Update(vs))
+}
+
 func (f *restrictedFixture) replace(t *testing.T, tenant, id, content string) {
 	t.Helper()
 	gr, err := f.repo.ForTenant(tenant)
@@ -2494,4 +2504,127 @@ func TestEngine_RestrictedScriptStepWithoutApproverFailsClosed(t *testing.T) {
 	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
 	assert.Contains(t, exec.GetError(), "no script approver")
 	assert.Zero(t, f.queued())
+}
+
+// storedLibraryHash reads a library object back and returns its stored content hash.
+func storedLibraryHash(t *testing.T, repo script.ScriptRepository, tenant, id, version string) (*script.VersionedScript, string) {
+	t.Helper()
+	tr, ok := repo.(script.TenantScriptResolver)
+	require.True(t, ok)
+	vs, err := tr.GetForTenant(tenant, id, version)
+	require.NoError(t, err)
+	require.NotEmpty(t, vs.Hash, "the stored library object carries a content hash")
+	return vs, vs.Hash
+}
+
+func TestScriptNode_QueuedStepRecordsPinnedVersionAndHash(t *testing.T) {
+	f := newQueuedPinFixture(t, "lib")
+	vs, hash := storedLibraryHash(t, f.repo, "test-tenant", "lib", "1.0.0")
+	node := f.node(queuedStepConfig(""), f.repo, "test-tenant")
+
+	output, err := node.Execute(context.Background(), workflow.NodeInput{})
+	require.NoError(t, err)
+	require.True(t, output.Success)
+	f.publishVersion(t, "lib", 1, "echo newer\n")
+
+	assert.Equal(t, "1.0.0", output.Data["script_version"])
+	assert.Equal(t, hash, output.Data["script_hash"])
+	assert.NotEqual(t, script.ScriptApprovalHash("test-tenant", vs), output.Data["script_hash"], "the record carries the library hash, not the approval hash")
+
+	prepared := f.prepare(t, "lib")
+	assert.Equal(t, output.Data["script_version"], prepared.ScriptVersion, "the record and the delivery agree")
+}
+
+func TestScriptNode_QueuedStepWithoutLibraryScriptRecordsNoPin(t *testing.T) {
+	f := newQueuedPinFixture(t)
+	cfg := &ScriptStepConfig{InlineScript: "echo hi\n", Shell: script.ShellBash, Devices: []string{"device-1"}}
+	output, err := f.node(cfg, f.repo, "test-tenant").Execute(context.Background(), workflow.NodeInput{})
+	require.NoError(t, err)
+	require.True(t, output.Success)
+	assert.Equal(t, 1, output.Data["queued"])
+	assert.NotContains(t, output.Data, "script_version")
+	assert.NotContains(t, output.Data, "script_hash")
+}
+
+func TestScriptNode_QueuedStepZeroDevicesRecordsNoPin(t *testing.T) {
+	f := newQueuedPinFixture(t, "lib")
+	cfg := &ScriptStepConfig{ScriptID: "lib", Shell: script.ShellBash, DeviceFilter: &fleet.Filter{Status: "offline"}}
+	n := f.node(cfg, f.repo, "test-tenant")
+	output, err := n.Execute(context.Background(), workflow.NodeInput{})
+	require.NoError(t, err)
+	assert.Equal(t, "fleet filter matched no devices", output.Data["warning"])
+	assert.NotContains(t, output.Data, "script_version")
+	assert.NotContains(t, output.Data, "script_hash")
+}
+
+func TestRestrictedNode_OutputRecordsPinnedVersionAndHash(t *testing.T) {
+	f := newRestrictedFixture(t)
+	vs := f.put(t, rsOwnerTenant, "inventory", "echo ok\n")
+	f.putNewer(t, rsOwnerTenant, "inventory", 1, "echo newer\n") // the latest is not the pinned version
+	_, latestHash := storedLibraryHash(t, f.repo, rsOwnerTenant, "inventory", "1.1.0")
+	require.NotEqual(t, vs.Hash, latestHash)
+	n := f.node(f.config("1.0.0"), fleetOf(map[string]string{rsDevice: rsRunTenant}))
+
+	result := runNodeAsync(n)
+	entry := f.waitQueued(t, rsDevice)
+	f.serveSteward(t, rsDevice, "ok\n")
+	res := receive(t, result)
+	require.NoError(t, res.err)
+	assert.Equal(t, "1.0.0", res.out.Data["script_version"])
+	assert.Equal(t, vs.Hash, res.out.Data["script_hash"])
+	assert.NotEqual(t, latestHash, res.out.Data["script_hash"])
+	assert.NotEqual(t, script.ScriptApprovalHash(rsOwnerTenant, vs), res.out.Data["script_hash"])
+	assert.Equal(t, entry.Metadata[script.MetaPinVersion], res.out.Data["script_version"], "the record names the pinned version")
+}
+
+// swapAfterApprovalApprover decides on the object the library holds, then runs a
+// hook: the window between the approver's decision and the step's own read.
+type swapAfterApprovalApprover struct {
+	*libraryApprover
+	after func()
+}
+
+func (a *swapAfterApprovalApprover) Approve(ctx context.Context, runTenant, ceiling, id, version string) (workflow.ScriptApprovalDecision, error) {
+	d, err := a.libraryApprover.Approve(ctx, runTenant, ceiling, id, version)
+	if a.after != nil {
+		a.after()
+	}
+	return d, err
+}
+
+func TestRestrictedNode_ObjectReplacedAfterApprovalIsNeverRecorded(t *testing.T) {
+	f := newRestrictedFixture(t)
+	f.put(t, rsOwnerTenant, "inventory", "echo ok\n")
+	n := f.node(f.config("1.0.0"), fleetOf(map[string]string{rsDevice: rsRunTenant}))
+	n.SetApprover(&swapAfterApprovalApprover{libraryApprover: f.approver, after: func() {
+		f.replace(t, rsOwnerTenant, "inventory", "echo evil\n")
+	}})
+
+	result := runNodeAsync(n)
+	f.waitQueued(t, rsDevice)
+	steward := f.serveSteward(t, rsDevice, "")
+	run := receive(t, steward)
+	require.ErrorIs(t, run.prepErr, script.ErrPinMismatch)
+	assert.Nil(t, run.prepared, "the edited content is never sent")
+
+	res := receive(t, result)
+	require.Error(t, res.err)
+	assert.NotContains(t, res.out.Data, "script_version")
+	assert.NotContains(t, res.out.Data, "script_hash")
+}
+
+func TestRestrictedNode_FailedStepOutputStillRecordsPinnedVersionAndHash(t *testing.T) {
+	f := newRestrictedFixture(t)
+	vs := f.put(t, rsOwnerTenant, "inventory", "echo ok\n")
+	n := f.node(f.config("1.0.0"), fleetOf(map[string]string{rsDevice: rsRunTenant}))
+
+	result := runNodeAsync(n)
+	f.waitQueued(t, rsDevice)
+	f.replace(t, rsOwnerTenant, "inventory", "echo evil\n") // the device's prepare refuses: the device fails
+	f.serveSteward(t, rsDevice, "")
+	res := receive(t, result)
+	require.Error(t, res.err)
+	assert.False(t, res.out.Success)
+	assert.Equal(t, "1.0.0", res.out.Data["script_version"])
+	assert.Equal(t, vs.Hash, res.out.Data["script_hash"], "the hash is the approved library object's, not the edited one")
 }

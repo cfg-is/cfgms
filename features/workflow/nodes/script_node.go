@@ -480,11 +480,49 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 
 	return workflow.NodeOutput{
 		Success: true,
-		Data: map[string]interface{}{
+		Data: recordLibraryPin(map[string]interface{}{
 			"execution_id": firstExecutionID,
 			"queued":       len(deviceIDs),
-		},
+		}, n.stepPinRecord(vs)),
 	}, nil
+}
+
+// pinRecord is what a step's output says about the library object its queued
+// commands are pinned to: the version and the library content hash.
+type pinRecord struct{ version, hash string }
+
+// recordPinned returns the record for vs when vs is exactly the object the pin
+// names (same version, same approval hash under the pinned owner tenant), else
+// nil: the output names the pinned object or nothing. The hash recorded is the
+// library content hash vs.Hash, never the approval hash.
+func recordPinned(vs *script.VersionedScript, owner, version, approvalHash string) *pinRecord {
+	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
+		return nil
+	}
+	if vs.Metadata.Version.String() != version || script.ScriptApprovalHash(owner, vs) != approvalHash {
+		return nil
+	}
+	return &pinRecord{version: version, hash: vs.Hash}
+}
+
+// stepPinRecord is the record for a step whose pin comes from stepPin(vs); it
+// always matches vs. A nil vs (no library script) records nothing.
+func (n *ScriptNode) stepPinRecord(vs *script.VersionedScript) *pinRecord {
+	if vs == nil {
+		return nil
+	}
+	owner, version, approvalHash := n.stepPin(vs)
+	return recordPinned(vs, owner, version, approvalHash)
+}
+
+// recordLibraryPin adds the record's version and hash to the step output data as
+// script_version and script_hash. A nil record adds nothing.
+func recordLibraryPin(data map[string]interface{}, rec *pinRecord) map[string]interface{} {
+	if rec != nil {
+		data["script_version"] = rec.version
+		data["script_hash"] = rec.hash
+	}
+	return data
 }
 
 // readQueuedScript reads the library script a plain queued step names, in the
@@ -676,7 +714,7 @@ func (n *ScriptNode) executeRestricted(ctx context.Context, input workflow.NodeI
 	if err != nil {
 		return refuseStep(err)
 	}
-	return n.awaitRestricted(ctx, runs, deduped)
+	return n.awaitRestricted(ctx, recordPinned(vs, decision.OwnerTenant, decision.Version, decision.ApprovalHash), runs, deduped)
 }
 
 // checkRestrictedConfig refuses what a restricted step may not carry and what it
@@ -988,7 +1026,7 @@ func (n *ScriptNode) collectRestricted(runs []restrictedRun) (results map[string
 // awaitRestricted waits for every queued command to reach a terminal state, so
 // the step's output carries each device's result for the steps after it. On a
 // cancelled context or a timeout it cancels what is still queued and fails.
-func (n *ScriptNode) awaitRestricted(ctx context.Context, runs []restrictedRun, deduped []string) (workflow.NodeOutput, error) {
+func (n *ScriptNode) awaitRestricted(ctx context.Context, rec *pinRecord, runs []restrictedRun, deduped []string) (workflow.NodeOutput, error) {
 	wait := n.resultWait
 	if wait <= 0 {
 		wait = defaultRestrictedResultWait + n.config.Timeout
@@ -1001,7 +1039,7 @@ func (n *ScriptNode) awaitRestricted(ctx context.Context, runs []restrictedRun, 
 	for {
 		results, done, failed := n.collectRestricted(runs)
 		if done {
-			return n.restrictedOutput(runs, deduped, results, failed)
+			return n.restrictedOutput(rec, runs, deduped, results, failed)
 		}
 		select {
 		case <-ctx.Done():
@@ -1018,11 +1056,11 @@ func (n *ScriptNode) awaitRestricted(ctx context.Context, runs []restrictedRun, 
 // restrictedOutput builds the step output. A command that did not complete fails
 // the step with an error (the engine records a step as failed only on an error),
 // while the per-device results stay in the output.
-func (n *ScriptNode) restrictedOutput(runs []restrictedRun, deduped []string, results map[string]interface{}, failed int) (workflow.NodeOutput, error) {
-	data := map[string]interface{}{
+func (n *ScriptNode) restrictedOutput(rec *pinRecord, runs []restrictedRun, deduped []string, results map[string]interface{}, failed int) (workflow.NodeOutput, error) {
+	data := recordLibraryPin(map[string]interface{}{
 		"queued":  len(runs),
 		"results": results,
-	}
+	}, rec)
 	if len(runs) > 0 {
 		data["execution_id"] = runs[0].executionID
 	}
@@ -1071,7 +1109,7 @@ func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeIn
 	if err != nil {
 		return refuseStep(err)
 	}
-	data := map[string]interface{}{"queued": len(runs)}
+	data := recordLibraryPin(map[string]interface{}{"queued": len(runs)}, n.stepPinRecord(vs))
 	if len(runs) > 0 {
 		data["execution_id"] = runs[0].executionID
 	}
