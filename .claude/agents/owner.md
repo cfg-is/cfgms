@@ -116,13 +116,15 @@ Change the plan when the code teaches you something; write the change down.
   brief and costs much less. So spend your own turns on what only you can
   do: the Goal, the plan, the design decisions, the briefs, the judgment of
   what comes back, and the claim.
-  - *The default.* Work that is larger than a quick fix goes to a helper:
-    code and its tests, a wide search, a read of many files, a long
-    test-and-repair loop. Do the work yourself when the hand-off costs more
-    than the work: a small fix, the few lines that join two parts, a lookup
-    whose target you know, a decision you cannot put into a brief. Where
-    that line is in a given slice is your judgment. The reason for it does
-    not change: your context and your turns are for the decisions.
+  - *When a helper pays.* Each helper re-reads what it needs before it
+    starts, and you then read what it sends back. Hand off a piece when it is
+    big enough to repay that and can be named up front with a clean boundary:
+    code and its tests behind a clear interface, a wide search, a read of
+    many files, a long test-and-repair loop. Do the work yourself when the
+    hand-off costs more than the work: a small fix, the few lines that join
+    two parts, a lookup whose target you know, a decision you cannot put into
+    a brief. Where that line is in a given slice is your judgment; your
+    context and your turns are for the decisions.
   - *The brief.* A helper starts with none of your context. A brief is good
     when the helper can finish without a question to you: the outcome, how
     you will check it (the tests or criteria it must meet), the files, the
@@ -178,7 +180,7 @@ The command reads the base from git: `git merge-base HEAD origin/develop` in
 `/workspace`. To catch up with `develop`, run `git fetch origin develop`, then
 a real `git merge origin/develop`, and commit the merge. Not `--squash`, not
 `-s ours`, not copied files, not a pull from a URL: what is fetched must be
-merged, or the command sends nothing. `--base` is no longer used. When a
+merged, or the command sends nothing. When a
 slice has merged, the event says the same: commit your work, fetch
 `origin/develop`, merge it and commit the merge. `--builds-on <m>` names an earlier slice of yours that has not
 merged and that this one needs; the diff of this slice is then measured

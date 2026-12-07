@@ -17,7 +17,7 @@ CFGMS is a configuration management system with:
 - **Zero-trust security model** with mutual TLS authentication
 - **Multi-tenant architecture** requiring strict tenant isolation
 - **Central provider system** — security-critical functionality must use designated packages
-- **50k+ steward scale** — security issues amplify at scale
+- **Fleet scale** — a security issue in steward or controller code repeats on every managed endpoint
 
 ## Automated Scans (YOUR responsibility)
 
