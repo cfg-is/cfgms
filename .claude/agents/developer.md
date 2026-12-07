@@ -51,9 +51,8 @@ If any dependency is not yet merged into the base branch:
 2. Post a comment on the story: `Halted: depends on #MMM (PR #PPP) which is not yet merged into develop. Re-queue when dependency lands.`
 3. Exit cleanly (the work is dispatched again later).
 
-This prevents the multi-module conflict that produced PR #970 (issue #923),
-where the dev agent attempted story S5 before its dependencies S4/S6 had merged
-and ended up overwriting unrelated changes.
+Building a story before its dependencies have merged makes the change overwrite
+unrelated work when they land.
 
 ### 0.5. Out-of-Scope Boundary (run BEFORE editing any files)
 
@@ -66,8 +65,7 @@ final `git diff`. Specifically:
 - If "Do not refactor adjacent functions" is listed, your edits must be confined to the function being changed.
 
 Before staging, run `git diff --name-only` and grep for any out-of-scope paths;
-if any are present, revert them. Issue #957 shipped a WIP because the agent
-refactored `examples/` even though the story's notes excluded it.
+if any are present, revert them.
 
 ### 1. Read the findings
 

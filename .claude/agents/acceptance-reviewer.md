@@ -129,9 +129,7 @@ existing `<!-- cfgms-acceptance-review -->` comments on the PR. First review ⇒
 prior acceptance review: a **CI-driven** fix cycle sets `Fix` too. Reading status as the
 round counter makes the genuinely-first acceptance review believe it is the second, so its
 first real finding escalates straight to `Blocked` and the story never gets the fix cycle
-it was owed. This is not hypothetical — it is what happened to PR #3121, whose fix agent
-ran 38 minutes *before* any acceptance-review comment existed and which was then Blocked on
-review round one.
+it was owed.
 
 Count the comments. A PR with no prior `<!-- cfgms-acceptance-review -->` comment is
 **always** a first review, whatever its project status says.
