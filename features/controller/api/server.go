@@ -902,6 +902,9 @@ func (s *Server) setupRouter() {
 	s.router.Use(s.signalsMiddleware) // Issue #6055: outside authenticationMiddleware so 401/403 count
 	s.router.Use(s.corsMiddleware)
 	s.router.Use(s.contentTypeMiddleware)
+	// ADR-036 Amendment 3: a script relay request reaches only permission-gated routes,
+	// on this router (public routes included), not only on the api subrouter.
+	s.router.Use(s.relayRouteGuard)
 
 	// gorilla/mux's Use() middleware chain is only built for matched routes
 	// (mux.Router.Match skips it whenever MatchErr != nil), so unmatched-route 404s and
