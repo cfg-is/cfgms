@@ -2918,6 +2918,40 @@ MOCKEOF
     rm -rf "$tmp_dir"
 }
 
+test_security_trivy_skips_tooling_submodule() {
+    log_test "Testing security-trivy.sh: skips the .claude/tooling submodule like the GitHub scan..."
+
+    local script
+    script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/security-trivy.sh"
+
+    if [[ ! -f "$script" ]]; then
+        log_fail "security-trivy.sh: Script not found at $script"
+        return
+    fi
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+
+    # Mock trivy that records its arguments, one per line, and exits clean
+    cat > "$tmp_dir/trivy" << 'MOCKEOF'
+#!/bin/bash
+printf '%s\n' "$@" > "$(dirname "$0")/args"
+exit 0
+MOCKEOF
+    chmod +x "$tmp_dir/trivy"
+
+    local exit_code=0
+    TRIVY_CMD="$tmp_dir/trivy" bash "$script" >/dev/null 2>&1 || exit_code=$?
+
+    if [[ $exit_code -eq 0 ]] && grep -A1 -x -- "--skip-dirs" "$tmp_dir/args" | grep -qx ".claude/tooling"; then
+        log_pass "security-trivy.sh: Passes --skip-dirs .claude/tooling"
+    else
+        log_fail "security-trivy.sh: Expected --skip-dirs .claude/tooling (exit $exit_code, args: $(tr '\n' ' ' < "$tmp_dir/args" 2>/dev/null))"
+    fi
+
+    rm -rf "$tmp_dir"
+}
+
 
 
 
@@ -6062,6 +6096,7 @@ DISPATCH_TABLE=(
     "test_security_trivy_init_error:core"
     "test_security_trivy_findings:core"
     "test_security_trivy_clean_scan:core"
+    "test_security_trivy_skips_tooling_submodule:core"
     "test_check_cla_signed:core"
     "test_no_pipeline_label_refs:core"
     "test_acceptance_reviewer_trusted_tooling_paths:core"
