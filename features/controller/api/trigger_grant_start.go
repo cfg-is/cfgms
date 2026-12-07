@@ -48,7 +48,7 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	if g.trig.TenantID != target {
 		owner = g.trig.TenantID
 	}
-	exec, err := g.s.startGrantRun(ctx, g.engine, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
+	exec, err := g.s.startGrantRun(ctx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     g.version.SemanticVersion.String(),
