@@ -16,6 +16,7 @@ import (
 // answered 200, a POST answered 403 (which must throw), and a POST answered 201,
 // then passes a path containing a space, which must be refused before sending.
 const relayPowerShellScript = `$ErrorActionPreference = 'Stop'
+Write-Output ('PSMAJOR=' + $PSVersionTable.PSVersion.Major)
 $r1 = Invoke-CfgApi -Method 'GET' -Path '/api/v1/x'
 Write-Output ('BODY1=' + $r1)
 Write-Output ('STATUS1=' + $global:CfgApiStatus)
@@ -62,6 +63,7 @@ func TestScriptRelayWire_WindowsPowerShell51HelperReportsStatus(t *testing.T) {
 			lines[k] = v
 		}
 	}
+	require.Equal(t, "5", lines["PSMAJOR"], "the helper must be proven on Windows PowerShell 5.1, not PowerShell 7\n%s", out)
 	require.Equal(t, `{"items":[1,2]}`, lines["BODY1"], out)
 	require.Equal(t, "200", lines["STATUS1"], out)
 	require.NotContains(t, stdout, "NOTHROW2", "a 403 answer must throw\n%s", out)
