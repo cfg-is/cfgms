@@ -1232,10 +1232,25 @@ func (s *Server) authenticateRelayPrincipal(w http.ResponseWriter, r *http.Reque
 		return r, authSourceSkipped
 	}
 	// principalContextKey is already set by the relay handler; just proceed.
-	if s.refuseUnscopedPrincipal(w, injected) {
+	if s.refuseUnscopedPrincipal(w, injected) || s.refuseUnlockedRelayPrincipal(w, r, injected) {
 		return r, authSourceRejected
 	}
 	return r, authSourceAuthenticated
+}
+
+// refuseUnlockedRelayPrincipal refuses a relay-channel principal whose request is not
+// locked to exactly its own tenant (ctxkeys.WithExactTenantLock), and reports whether it did.
+func (s *Server) refuseUnlockedRelayPrincipal(w http.ResponseWriter, r *http.Request, p *Principal) bool {
+	if p.Channel != AuthChannelRelay {
+		return false
+	}
+	if locked, ok := ctxkeys.ExactTenantLock(r.Context()); ok && locked == p.TenantID {
+		return false
+	}
+	s.logger.Warn("Relay principal without its tenant lock; refused",
+		"principal_id", logging.SanitizeLogValue(p.ID))
+	s.writeErrorResponse(w, http.StatusForbidden, "Credential is not bound to a tenant", "NO_TENANT_SCOPE")
+	return true
 }
 
 // authenticateAdminCert authenticates a verified mTLS admin certificate. A request that
@@ -2125,12 +2140,10 @@ func (s *Server) enrollmentConfinementMiddleware(next http.Handler) http.Handler
 // part of the contract: a caller is told about the first gate it fails.
 func (s *Server) requirePermission(resourceType, action string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Fail closed when the authorization service was not wired. Relay
-			// principals are the sole exception: their grant-derived permission
-			// set is independently verified inline.
+		return permissionGate(func(w http.ResponseWriter, r *http.Request) {
+			// Fail closed when the authorization service was not wired.
 			if s.rbacService == nil {
-				s.serveWithoutAuthorizationService(w, r, next, resourceType, action)
+				s.serveWithoutAuthorizationService(w)
 				return
 			}
 
@@ -2150,6 +2163,14 @@ func (s *Server) requirePermission(resourceType, action string) func(http.Handle
 		})
 	}
 }
+
+// permissionGate is the handler type requirePermission returns. It behaves exactly as
+// an http.HandlerFunc; the distinct type lets relayRouteGuard recognise a route whose
+// registered handler is a permission gate (mux.Route.GetHandler).
+type permissionGate func(http.ResponseWriter, *http.Request)
+
+// ServeHTTP calls g(w, r).
+func (g permissionGate) ServeHTTP(w http.ResponseWriter, r *http.Request) { g(w, r) }
 
 // permissionRequest is the per-request state the requirePermission stages share.
 type permissionRequest struct {
@@ -2171,23 +2192,13 @@ type permissionRequest struct {
 	machineAllowed bool
 }
 
-// serveWithoutAuthorizationService handles a request when the authorization service was
-// not wired: a relay principal is held to its grant-derived permissions, anything else
-// is refused with 503.
-func (s *Server) serveWithoutAuthorizationService(w http.ResponseWriter, r *http.Request, next http.Handler, resourceType, action string) {
-	if _, isRelay := r.Context().Value(relayPrincipalKey).(*Principal); !isRelay {
-		s.logger.Error("RBAC service not available; denying request")
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"Authorization service unavailable", "AUTHORIZATION_UNAVAILABLE")
-		return
-	}
-	p, _ := r.Context().Value(principalContextKey).(*Principal)
-	permID := s.buildPermissionID(resourceType, action)
-	if !s.hasPermission(p, permID) {
-		s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS")
-		return
-	}
-	next.ServeHTTP(w, r)
+// serveWithoutAuthorizationService refuses a request with 503 when the authorization
+// service was not wired. Every principal is refused, a relay principal included:
+// without the service there is no assurance, presence or tenant isolation check.
+func (s *Server) serveWithoutAuthorizationService(w http.ResponseWriter) {
+	s.logger.Error("RBAC service not available; denying request")
+	s.writeErrorResponse(w, http.StatusServiceUnavailable,
+		"Authorization service unavailable", "AUTHORIZATION_UNAVAILABLE")
 }
 
 // newPermissionRequest reads the authenticated principal (set by authenticationMiddleware)

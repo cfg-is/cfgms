@@ -128,6 +128,38 @@ func (s TenantScope) Path() string {
 	return s.path
 }
 
+// exactTenantLockKeyType is unexported to prevent external construction and key aliasing.
+type exactTenantLockKeyType struct{}
+
+var exactTenantLockKey = exactTenantLockKeyType{}
+
+// WithExactTenantLock returns ctx locked to exactly tenantID: a request acting under
+// it may reach that one tenant and nothing below it (ADR-036 Amendment 3 point 5,
+// "only the run's tenant"). Only the script relay sets it, for the API calls a
+// script run makes. Components that answer tenant topology questions honour it:
+// under the lock no tenant other than tenantID is a descendant of anything, and a
+// tenant listing holds at most tenantID. Upward questions (a tenant's own record,
+// its path to the root, values inherited from ancestors) answer as without the
+// lock. A lock with an empty tenantID reaches nothing. Locking only narrows, so it
+// needs no restricted caller.
+func WithExactTenantLock(ctx context.Context, tenantID string) context.Context {
+	return context.WithValue(ctx, exactTenantLockKey, tenantID)
+}
+
+// ExactTenantLock returns the tenant ctx is locked to, and whether ctx carries a lock.
+func ExactTenantLock(ctx context.Context) (string, bool) {
+	tenantID, ok := ctx.Value(exactTenantLockKey).(string)
+	return tenantID, ok
+}
+
+// ExactTenantLockExcludes reports whether ctx carries an exact-tenant lock that puts
+// tenantID out of reach. Without a lock it excludes nothing; with an empty lock it
+// excludes every tenant.
+func ExactTenantLockExcludes(ctx context.Context, tenantID string) bool {
+	locked, ok := ExactTenantLock(ctx)
+	return ok && (locked == "" || tenantID != locked)
+}
+
 // TenantRestriction reports which tenant's data the caller in ctx may reach
 // (Issue #4665). It is the one place an "all tenants" decision is made, so an
 // empty tenant ID is never read as root anywhere:

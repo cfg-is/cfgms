@@ -766,19 +766,51 @@ func (m *Manager) GetPendingDeletion(ctx context.Context, tenantID string) (*bus
 	return pending, nil
 }
 
+// The topology methods below honour the exact-tenant lock of ctx
+// (ctxkeys.WithExactTenantLock): under it no tenant other than the locked one is a
+// descendant of anything, and every listing holds at most the locked tenant. The
+// manager's own cascades (suspend, restore, delete, the root resolution) read the
+// store directly and are not narrowed by a caller's lock. Upward reads (GetTenant,
+// GetTenantPath, ResolveOwningMSPID, RootTenantID) answer as without the lock.
+
 // ListTenants lists tenants with optional filtering
 func (m *Manager) ListTenants(ctx context.Context, filter *business.TenantFilter) ([]*business.TenantData, error) {
-	return m.store.ListTenants(ctx, filter)
+	tenants, err := m.store.ListTenants(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	return keepExactTenantLock(ctx, tenants), nil
 }
 
-// GetTenantHierarchy retrieves the hierarchical structure for a tenant
+// GetTenantHierarchy retrieves the hierarchical structure for a tenant. Under an
+// exact-tenant lock its children hold at most the locked tenant.
 func (m *Manager) GetTenantHierarchy(ctx context.Context, tenantID string) (*business.TenantHierarchy, error) {
-	return m.store.GetTenantHierarchy(ctx, tenantID)
+	h, err := m.store.GetTenantHierarchy(ctx, tenantID)
+	if err != nil || h == nil {
+		return h, err
+	}
+	if _, locked := ctxkeys.ExactTenantLock(ctx); locked {
+		children := make([]string, 0, 1)
+		for _, id := range h.Children {
+			if !ctxkeys.ExactTenantLockExcludes(ctx, id) {
+				children = append(children, id)
+			}
+		}
+		// A copy: the store may hand out a record it also keeps.
+		narrowed := *h
+		narrowed.Children = children
+		return &narrowed, nil
+	}
+	return h, nil
 }
 
 // GetChildTenants returns all direct child tenants
 func (m *Manager) GetChildTenants(ctx context.Context, parentID string) ([]*business.TenantData, error) {
-	return m.store.GetChildTenants(ctx, parentID)
+	children, err := m.store.GetChildTenants(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	return keepExactTenantLock(ctx, children), nil
 }
 
 // GetTenantPath returns the full path from root to the specified tenant
@@ -786,9 +818,28 @@ func (m *Manager) GetTenantPath(ctx context.Context, tenantID string) ([]string,
 	return m.store.GetTenantPath(ctx, tenantID)
 }
 
-// IsTenantAncestor checks if one tenant is an ancestor of another
+// IsTenantAncestor checks if one tenant is an ancestor of another. Under an
+// exact-tenant lock a tenant other than the locked one is nobody's descendant.
 func (m *Manager) IsTenantAncestor(ctx context.Context, ancestorID, descendantID string) (bool, error) {
+	if ctxkeys.ExactTenantLockExcludes(ctx, descendantID) {
+		return false, nil
+	}
 	return m.store.IsTenantAncestor(ctx, ancestorID, descendantID)
+}
+
+// keepExactTenantLock drops every tenant outside ctx's exact-tenant lock; without a
+// lock it returns tenants unchanged.
+func keepExactTenantLock(ctx context.Context, tenants []*business.TenantData) []*business.TenantData {
+	if _, locked := ctxkeys.ExactTenantLock(ctx); !locked {
+		return tenants
+	}
+	kept := make([]*business.TenantData, 0, 1)
+	for _, td := range tenants {
+		if td != nil && !ctxkeys.ExactTenantLockExcludes(ctx, td.ID) {
+			kept = append(kept, td)
+		}
+	}
+	return kept
 }
 
 // validateTenantRequest validates a tenant creation/update request
