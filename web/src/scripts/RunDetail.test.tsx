@@ -282,6 +282,80 @@ describe('RunDetail — results', () => {
     await screen.findByTestId('run-status')
     expect(screen.queryByTestId('run-jobs-table')).not.toBeInTheDocument()
   })
+
+  it('shows a dash as the exit code of a job that has no result', async () => {
+    stubApi({
+      status: 'running',
+      jobs: [
+        makeJob({ status: 'pending', exit_code: undefined, output: '', completed_at: undefined }),
+        makeJob({ job_id: 'job-2', device_id: 'steward-2' }),
+      ],
+    })
+    renderDetail()
+    await screen.findByTestId('run-jobs-table')
+    const rows = screen.getAllByTestId('run-job-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toHaveTextContent('pending')
+    expect(within(rows[0]!).getByTestId('run-job-exit-code').textContent).toBe('—')
+    expect(rows[1]).toHaveTextContent('completed')
+    expect(within(rows[1]!).getByTestId('run-job-exit-code').textContent).toBe('0')
+  })
+
+  it("shows the controller's result detail on the job row", async () => {
+    stubApi({
+      status: 'failed',
+      jobs: [
+        makeJob({
+          status: 'expired',
+          exit_code: undefined,
+          output: '',
+          result_detail: 'expired, not run',
+        }),
+        makeJob({ job_id: 'job-2', device_id: 'steward-2' }),
+      ],
+    })
+    renderDetail()
+    await screen.findByTestId('run-jobs-table')
+    const rows = screen.getAllByTestId('run-job-row')
+    expect(rows).toHaveLength(2)
+    expect(within(rows[0]!).getByTestId('run-job-result-detail').textContent).toBe(
+      'expired, not run',
+    )
+    expect(within(rows[0]!).getByTestId('run-job-exit-code').textContent).toBe('—')
+    expect(within(rows[1]!).queryByTestId('run-job-result-detail')).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('run-job-result-detail')).toHaveLength(1)
+  })
+
+  it('lets a long result detail wrap inside the status cell', async () => {
+    stubApi({
+      status: 'failed',
+      jobs: [
+        makeJob({
+          status: 'failed',
+          exit_code: 1,
+          output: '',
+          result_detail: 'steward too old: it does not support this action',
+        }),
+      ],
+    })
+    renderDetail()
+    expect(await screen.findByTestId('run-job-result-detail')).toHaveStyle({
+      whiteSpace: 'normal',
+    })
+  })
+
+  it('renders an HTML-looking result detail as text', async () => {
+    const hostile = '<img src=x onerror=alert(1)>'
+    stubApi({
+      status: 'failed',
+      jobs: [makeJob({ status: 'failed', exit_code: 1, output: '', result_detail: hostile })],
+    })
+    const { container } = renderDetail()
+    const detail = await screen.findByTestId('run-job-result-detail')
+    expect(container.querySelector('img')).toBeNull()
+    expect(detail.textContent).toBe(hostile)
+    expect(detail.children).toHaveLength(0)
+  })
 })
 
 describe('RunDetail — states', () => {

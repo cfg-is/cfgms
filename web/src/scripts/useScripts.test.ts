@@ -289,6 +289,37 @@ describe('parseJobRecord', () => {
     const j = parseJobRecord({ job_id: 'j-1', stderr: 42 })
     expect(j!.stderr).toBe('')
   })
+
+  it('has no exit code for a job without a result', () => {
+    for (const status of ['pending', 'running', 'dispatched', 'cancelled', 'expired', 'no_result']) {
+      const j = parseJobRecord(makeJobRecord({ status, exit_code: undefined }))
+      expect(j!.status).toBe(status)
+      expect(j!.exit_code).toBeNull()
+    }
+    expect(parseJobRecord(makeJobRecord({ status: 'expired', exit_code: 0 }))!.exit_code).toBeNull()
+  })
+
+  it('has no exit code for a record whose status is missing or unknown', () => {
+    expect(parseJobRecord({ job_id: 'j-1', exit_code: 3 })!.exit_code).toBeNull()
+    expect(parseJobRecord(makeJobRecord({ status: 'queued', exit_code: 3 }))!.exit_code).toBeNull()
+  })
+
+  it('reads the exit code of a job with a result', () => {
+    const withoutExitCode: Record<string, unknown> = makeJobRecord({ status: 'completed' })
+    delete withoutExitCode.exit_code
+    expect('exit_code' in withoutExitCode).toBe(false)
+    expect(parseJobRecord(withoutExitCode)!.exit_code).toBe(0)
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 7 }))!.exit_code).toBe(7)
+  })
+
+  it('keeps result_detail', () => {
+    const detailed = parseJobRecord(
+      makeJobRecord({ status: 'expired', result_detail: 'expired, not run' }),
+    )
+    expect(detailed!.result_detail).toBe('expired, not run')
+    expect(parseJobRecord(makeJobRecord())!.result_detail).toBe('')
+    expect(parseJobRecord(makeJobRecord({ result_detail: 42 }))!.result_detail).toBe('')
+  })
 })
 
 // ── parseJobList ──────────────────────────────────────────────────────────────
