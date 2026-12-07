@@ -218,6 +218,39 @@ func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
 	}
 }
 
+// TestTriggerGrantFire_RunEndsAfterGrantStoreCleared: a grant-bound trigger run whose
+// grant store is cleared while it is still running ends its binding on the run store
+// that opened it when the execution finishes, and does not panic on the cleared store.
+func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
+	slow := approvedVersion("1.0.0")
+	slow.Steps[0].Delay.Duration = 500 * time.Millisecond
+	f, alice, grantID := newGrantFireFixture(t, slow)
+	saved := f.server.AutomationGrantStore()
+	t.Cleanup(func() { f.server.SetAutomationGrantStore(saved) })
+
+	reason, got := f.fireScoped(t, alice, "g", nil)
+	require.Empty(t, reason)
+	require.Len(t, got.LastFire.Runs, 1)
+	require.Empty(t, got.LastFire.Runs[0].ErrorReason)
+	execID := got.LastFire.Runs[0].ExecutionID
+
+	running, err := f.engine.GetExecution(context.Background(), scClient1, execID)
+	require.NoError(t, err)
+	require.False(t, running.GetStatus().IsTerminal(), "the run is still in progress when the grant store is cleared")
+	rs := f.server.automationRunStore()
+	require.NotNil(t, rs)
+	f.server.SetAutomationGrantStore(nil)
+
+	waitDoneIn(t, f.engine, scClient1, execID)
+	require.Eventually(t, func() bool {
+		runs, err := rs.listForGrant(context.Background(), tsMSPA, grantID)
+		if err != nil || len(runs) != 1 {
+			return false
+		}
+		return !runs[0].Open(time.Now())
+	}, 10*time.Second, 20*time.Millisecond, "the binding is ended on the store that opened it")
+}
+
 // grantFireFixture is a fire fixture with a grant-bound trigger over client-1.
 func newGrantFireFixture(t *testing.T, version *workflow.VersionedWorkflow) (*triggerFireFixture, *Principal, string) {
 	t.Helper()
