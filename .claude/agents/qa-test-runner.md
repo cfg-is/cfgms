@@ -37,8 +37,9 @@ After test-quality finishes, report to the team lead via SendMessage.
 ## Test Runner: PASS
 - All quality validation gates passed
 - Unit tests: X packages, all passing
-- E2E tests: all passing
+- Docker integration tests (storage, controller): passing
 - Cross-platform builds: verified
+- E2E tests: not run by this gate
 ```
 
 ### If ANY tests fail:

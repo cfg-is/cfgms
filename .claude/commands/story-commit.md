@@ -1,18 +1,18 @@
 ---
 name: story-commit
-description: Commit changes with mandatory validation checks and story progress tracking. MUST use for ALL commits during story development — never use raw git commit. Use when the user says "commit", "save changes", "checkpoint", or wants to commit their work.
+description: Commit changes with mandatory validation checks. MUST use for ALL commits during story development — never use raw git commit. Use when the user says "commit", "save changes", "checkpoint", or wants to commit their work.
 parameters:
   - name: message
     description: The commit message (optional - auto-generates from diff if omitted)
     required: false
   - name: story_number
-    description: Story number for progress tracking (optional - auto-detects from branch)
+    description: Story number for the commit message reference (optional - auto-detects from branch)
     required: false
 ---
 
 # Story Commit Command
 
-Commit changes with all mandatory validation gates and intelligent story progress tracking.
+Commit changes with all mandatory validation gates.
 
 ## Execution Flow
 
@@ -69,18 +69,7 @@ git add [relevant files]
 git commit -m "[message]"
 ```
 
-### 4. Story Progress Report (invoke story-context skill)
-
-After successful commit, use the story-context skill to:
-- Auto-detect story number from branch name
-- Fetch issue details and acceptance criteria
-- Calculate and display progress (X/Y criteria, Z%)
-- Show remaining work items
-- Provide smart recommendation based on progress
-
 ## Error Handling
 
 - **Validation fails**: Report which step failed with specific details. Block commit.
 - **No staged changes**: Warn user, suggest files to stage based on `git status`.
-- **GitHub unavailable**: Commit succeeds, progress tracking skipped with warning.
-- **Not on story branch**: Commit succeeds, progress tracking skipped.
