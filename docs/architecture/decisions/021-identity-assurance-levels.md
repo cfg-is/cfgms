@@ -1177,6 +1177,9 @@ shipped for browser-authenticated CLI login, reused rather than re-invented:
    are validated at lodge time — a closed HTTP-method set, and a bounded
    printable-ASCII absolute path — because both are persisted and both are rendered as
    consent text.
+
+   > Note (2026-12-07): a query string in the lodged path must also parse as a standard form query (no `;` separator, no bad percent-escape), because a handler drops every query pair that does not parse, so the consent text would name a parameter that has no effect on the request; such a lodge is refused with `INVALID_ACTION`, and `POST /api/v1/webauthn/presence/begin` refuses the same target with `INVALID_REQUEST` (Issue #6704).
+
 2. **Relay page** — the controller serves `/cli/presence?request_id=<id>`
    (`web/src/pages/CliPresence.tsx`) under its own `rp_origins`. The page reads the
    lodged request's bound action and user code (`GET /api/v1/cli-presence/{id}`) and

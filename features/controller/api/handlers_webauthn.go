@@ -119,7 +119,9 @@ type presenceActionBinding struct {
 // string with parameters URL-decoded and sorted by key (values keep their order), so a
 // presence token is bound to the target tenant/resource chosen by query parameters as
 // well as the path. The path stays escaped because the decoded form cannot tell
-// "/a%2Fb" from "/a/b".
+// "/a%2Fb" from "/a/b". A query url.ParseQuery rejects is kept raw; that form is
+// reached only for a request at use, because canonicalizeBindingTarget refuses a binding
+// target with such a query, so no binding it accepted can equal it.
 func canonicalRequestTarget(escapedPath, rawQuery string) string {
 	if rawQuery == "" {
 		return escapedPath
@@ -138,7 +140,10 @@ func canonicalRequestTarget(escapedPath, rawQuery string) string {
 // the form checkPresenceAction computes at use: the path part is parsed the way
 // net/http parses a request line and taken as (*url.URL).EscapedPath(), so "/a b" and
 // "/a%20b" bind identically and "/a%2Fb" stays distinct from "/a/b". ok is false for a
-// target that is not an absolute path or does not parse.
+// target that is not an absolute path or does not parse, and for a query url.ParseQuery
+// rejects (a ";" separator, a bad percent-escape): a handler that reads r.URL.Query()
+// drops every pair that fails to parse, so such a binding would name a parameter with no
+// effect on the request it authorizes.
 func canonicalizeBindingTarget(target string) (canonical string, ok bool) {
 	path, rawQuery, _ := strings.Cut(target, "?")
 	if !strings.HasPrefix(path, "/") {
@@ -146,6 +151,9 @@ func canonicalizeBindingTarget(target string) (canonical string, ok bool) {
 	}
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
+		return "", false
+	}
+	if _, err := url.ParseQuery(rawQuery); err != nil {
 		return "", false
 	}
 	return canonicalRequestTarget(u.EscapedPath(), rawQuery), true

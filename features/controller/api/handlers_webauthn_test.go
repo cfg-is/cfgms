@@ -1312,8 +1312,11 @@ func TestWebAuthnPresenceBegin_UnparsableBindingPathRejected(t *testing.T) {
 		"bad percent escape": "/api/v1/test/presence-action/bad%zzid",
 		"relative path":      "api/v1/test/presence-action/x",
 		"absolute URL":       "https://controller.example/api/v1/test/presence-action/x",
+		"semicolon in query": "/api/v1/test/presence-action/x?a=1;b=2",
+		"bad query escape":   "/api/v1/test/presence-action/x?a=%zz",
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { server.webAuthnPresenceSessions.Delete(principal.ID) })
 			rec := doPresenceBeginWithAction(t, server, principal, presenceActionBinding{
 				Method: http.MethodPost, Path: path, BodyHash: emptyBodyHashHex, PermissionID: "module:approve",
 			})
