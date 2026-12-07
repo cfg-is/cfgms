@@ -211,6 +211,7 @@ describe('RunPanel — confirm-before-run gate [REQUIRED]', () => {
     const body = JSON.parse(init.body as string) as Record<string, unknown>
     expect(body.script_id).toBe('script-1')
     expect(body.target).toBe('id:steward-1')
+    expect(body.script_version).toBe('1.0.0')
   })
 
   it('posts correct params in request body', async () => {
@@ -770,5 +771,100 @@ describe('RunPanel — presence step-up on POST /api/v1/runs/script [REQUIRED]',
 
     await waitFor(() => expect(runPosts).toBe(2))
     await waitFor(() => expect(screen.queryByTestId('step-up-overlay')).not.toBeInTheDocument())
+  })
+})
+
+// ── Script version (confirm step shows it, request names it) ──────────────────
+
+async function resolveTargets(total: number) {
+  fetchMock.mockResolvedValueOnce(makeFleetResponse(total))
+  fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+    target: { value: 'id:steward-1' },
+  })
+  fireEvent.click(screen.getByTestId('resolve-btn'))
+  await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+}
+
+describe('RunPanel — script version', () => {
+  const versioned = () =>
+    makeScript({
+      version: { major: 1, minor: 2, patch: 3, prerelease: 'rc.1', build_meta: 'b7' },
+    })
+
+  it('confirm step shows the version without build metadata', async () => {
+    renderRunPanel(versioned())
+    await resolveTargets(2)
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(screen.getByTestId('run-confirm-version')).toHaveTextContent(/^1\.2\.3-rc\.1$/)
+  })
+
+  it('request body script_version equals the version shown in the dialog', async () => {
+    renderRunPanel(versioned())
+    await resolveTargets(2)
+    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-v'))
+    fetchMock.mockResolvedValue(makeRunStatusResponse('run-v', 'completed'))
+    fireEvent.click(screen.getByTestId('run-btn'))
+    const shown = screen.getByTestId('run-confirm-version').textContent
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2))
+
+    const init = fetchMock.mock.calls[1]![1]!
+    const body = JSON.parse(init.body as string) as Record<string, unknown>
+    expect(body.script_version).toBe('1.2.3-rc.1')
+    expect(body.script_version).toBe(shown)
+  })
+
+  it('sends the script and version that were shown even if the script changes under the dialog', async () => {
+    const { rerender } = renderRunPanel(versioned())
+    await resolveTargets(2)
+    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-v'))
+    fetchMock.mockResolvedValue(makeRunStatusResponse('run-v', 'completed'))
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(screen.getByTestId('run-confirm-version')).toHaveTextContent('1.2.3-rc.1')
+
+    const newer = makeScript({
+      id: 'script-2',
+      name: 'Other Script',
+      version: { major: 2, minor: 0, patch: 0, prerelease: '', build_meta: '' },
+    })
+    rerender(
+      <MemoryRouter>
+        <AuthProvider>
+          <RunPanel script={newer} onClose={vi.fn()} />
+        </AuthProvider>
+      </MemoryRouter>,
+    )
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByTestId('run-confirm-version')).toHaveTextContent('1.2.3-rc.1')
+    expect(within(dialog).getByText('Test Script')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2))
+    const post = fetchMock.mock.calls.find((c) => c[0] === '/api/v1/runs/script')!
+    const body = JSON.parse(post[1]!.body as string) as Record<string, unknown>
+    expect(body.script_id).toBe('script-1')
+    expect(body.script_version).toBe('1.2.3-rc.1')
+  })
+
+  it('a script with no version cannot be run as a script', async () => {
+    renderRunPanel(makeScript({ version: null }))
+    await resolveTargets(2)
+    expect(screen.getByTestId('run-no-version')).toBeInTheDocument()
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    const posts = fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/runs/script')
+    expect(posts).toHaveLength(0)
+  })
+
+  it('Run command mode still works for a script with no version', () => {
+    renderRunPanel(makeScript({ version: null }))
+    fireEvent.click(screen.getByTestId('mode-command-btn'))
+    expect(screen.queryByTestId('run-no-version')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'id:steward-1' },
+    })
+    fireEvent.change(screen.getByTestId('command-content'), { target: { value: 'uptime' } })
+    expect(screen.getByTestId('run-command-btn')).toBeEnabled()
   })
 })

@@ -13,7 +13,7 @@
  * Every value reaches the DOM as a JSX text node — never dangerouslySetInnerHTML.
  */
 import { useState } from 'react'
-import { useScriptList, type ScriptMetadata } from './useScripts.ts'
+import { formatScriptVersion, useScriptList, type ScriptMetadata } from './useScripts.ts'
 import RunPanel from './RunPanel.tsx'
 import ScriptPrivilegePanel from './ScriptPrivilegePanel.tsx'
 import ScriptApprovalPanel from './ScriptApprovalPanel.tsx'
@@ -46,12 +46,6 @@ function ScriptsEmpty() {
   )
 }
 
-function scriptVersionLabel(script: ScriptMetadata): string {
-  const v = script.version
-  if (!v) return '—'
-  return `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ''}`
-}
-
 function ScriptRow({
   script,
   selected,
@@ -71,7 +65,7 @@ function ScriptRow({
         <span className="nm">{script.name}</span>
       </td>
       <td>
-        <span className="mono2">{scriptVersionLabel(script)}</span>
+        <span className="mono2">{formatScriptVersion(script.version) ?? '—'}</span>
       </td>
       <td>
         <span className="mut">{script.description || '—'}</span>

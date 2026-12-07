@@ -17,6 +17,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import {
+  formatScriptVersion,
   parseScriptMetadata,
   parseScriptList,
   parseRunRecord,
@@ -1436,5 +1437,19 @@ describe('useScripts cancelRun', () => {
       }),
     )
     await expect(cancelRun('run-1')).rejects.toThrow('boom')
+  })
+})
+
+describe('formatScriptVersion', () => {
+  it('returns null when there is no version', () => {
+    expect(formatScriptVersion(null)).toBeNull()
+  })
+  it('includes prerelease and omits build metadata', () => {
+    expect(
+      formatScriptVersion({ major: 1, minor: 2, patch: 3, prerelease: 'rc.1', build_meta: 'b7' }),
+    ).toBe('1.2.3-rc.1')
+    expect(
+      formatScriptVersion({ major: 1, minor: 0, patch: 0, prerelease: '', build_meta: 'x' }),
+    ).toBe('1.0.0')
   })
 })

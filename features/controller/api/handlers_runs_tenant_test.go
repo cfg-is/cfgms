@@ -42,7 +42,7 @@ func setupNamedTenantRunServer(t *testing.T) (*Server, *controllerrun.Manager, *
 	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: namedRunOther, ParentID: testRootTenantID})
 	require.NoError(t, err)
 	rootScript := storeRunScript(t, server, testRootTenantID, namedRunScript, "1.0.0", "echo ROOT-CONTENT\n")
-	clientScript := storeRunScript(t, server, namedRunClient, namedRunScript, "2.0.0", "echo CLIENT-CONTENT\n")
+	clientScript := storeRunScript(t, server, namedRunClient, namedRunScript, "1.0.0", "echo CLIENT-CONTENT\n")
 	// The queue prepares from the library the server holds.
 	queue := newTestRunQueueWithLibrary(t, runLibrary(t, server))
 	server.SetRunManager(manager, queue)
@@ -50,7 +50,7 @@ func setupNamedTenantRunServer(t *testing.T) (*Server, *controllerrun.Manager, *
 }
 
 func runScriptBodyFor(target string) map[string]interface{} {
-	return map[string]interface{}{"target": target, "script_id": namedRunScript}
+	return map[string]interface{}{"target": target, "script_id": namedRunScript, "script_version": "1.0.0"}
 }
 
 func crossingGrantFor(id, tenantID string) *business.TenantCrossing {
@@ -103,7 +103,7 @@ func TestRunScript_RootScopedNamedTenantWithCrossing_RunsClientLibraryScript(t *
 	run, err := manager.GetRun(context.Background(), runID)
 	require.NoError(t, err)
 	assert.Equal(t, namedRunClient, run.TenantID)
-	assert.Equal(t, "2.0.0", run.ScriptVersion)
+	assert.Equal(t, "1.0.0", run.ScriptVersion)
 	assert.Equal(t, clientScript.Hash, run.ScriptHash)
 	assert.NotEqual(t, rootScript.Hash, run.ScriptHash)
 
@@ -112,7 +112,7 @@ func TestRunScript_RootScopedNamedTenantWithCrossing_RunsClientLibraryScript(t *
 	assertNoQueuedRuns(t, queue, namedDeviceRoot, namedDeviceOther)
 	prepared := deliverRunScript(t, queue, namedDeviceClient.ID)
 	assert.Equal(t, "echo CLIENT-CONTENT\n", prepared.ScriptContent)
-	assert.Equal(t, "2.0.0", prepared.ScriptVersion)
+	assert.Equal(t, "1.0.0", prepared.ScriptVersion)
 	jobs, err := manager.ListRunJobs(context.Background(), runID)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)

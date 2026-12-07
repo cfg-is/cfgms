@@ -185,19 +185,19 @@ Exits immediately (async) by default. Use --wait to block until completion.
 
 Examples:
   # Exact hostname target (bare token, no quotes needed)
-  cfg steward run-script --target web-01 --script my-script
+  cfg steward run-script --target web-01 --script my-script --version 1.2.0
 
   # Hostname glob — all hosts starting with 'web-' (must quote)
-  cfg steward run-script --target 'web-*' --script my-script --yes
+  cfg steward run-script --target 'web-*' --script my-script --version 1.2.0 --yes
 
   # Child-tenant scope (forward slash, no quotes needed for exact name)
-  cfg steward run-script --target acme-corp/web-01 --script my-script
+  cfg steward run-script --target acme-corp/web-01 --script my-script --version 1.2.0
 
   # Attribute filter
-  cfg steward run-script --target os:linux --script my-script
+  cfg steward run-script --target os:linux --script my-script --version 1.2.0
 
   # Wait for completion with a custom timeout
-  cfg steward run-script --target 'os:linux tag:prod' --script my-script --version v2 --wait --wait-timeout 10m`,
+  cfg steward run-script --target 'os:linux tag:prod' --script my-script --version 1.2.0 --wait --wait-timeout 10m`,
 	RunE: runRunScript,
 }
 
@@ -776,7 +776,7 @@ func init() {
 	// run-script flags
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunTarget, "target", "", "Fleet selector (e.g. os:linux, group:prod)")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunScript, "script", "", "Script ID from the controller library")
-	stewardRunScriptCmd.Flags().StringVar(&stewardRunVersion, "version", "", "Script version (default: latest)")
+	stewardRunScriptCmd.Flags().StringVar(&stewardRunVersion, "version", "", "Exact script version to run (required)")
 	stewardRunScriptCmd.Flags().StringArrayVar(&stewardRunParams, "param", nil, "Parameter key=value (repeatable)")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunWait, "wait", false, "Block until all jobs reach terminal state")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Skip offline stewards instead of queuing for them")
@@ -1682,8 +1682,56 @@ func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
 	return matches, nil
 }
 
+// runScriptInputs validates the flags that must hold before any request is made:
+// the exact script version is required, then the --param values are parsed.
+func runScriptInputs() (map[string]string, error) {
+	if strings.TrimSpace(stewardRunVersion) == "" {
+		return nil, fmt.Errorf("--version is required: name the exact script version to run")
+	}
+	return parseRunParams(stewardRunParams)
+}
+
+// submitRunScript posts the run-script request, naming the exact script version,
+// and returns the run ID the controller answers with.
+func submitRunScript(client *APIClient, params map[string]string) (string, error) {
+	reqBody := map[string]interface{}{
+		"target":         stewardRunTarget,
+		"script_id":      stewardRunScript,
+		"script_version": stewardRunVersion,
+		"params":         params,
+		"skip_offline":   stewardRunSkipOffline,
+	}
+
+	bodyJSON, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode request: %w", err)
+	}
+
+	resp, err := client.doRequest(context.Background(), http.MethodPost, runScriptPath(stewardRunTenant), bytes.NewReader(bodyJSON))
+	if err != nil {
+		return "", fmt.Errorf("failed to submit run: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+	}
+
+	var apiResp struct {
+		Data struct {
+			RunID string `json:"run_id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		return "", fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	return apiResp.Data.RunID, nil
+}
+
 func runRunScript(_ *cobra.Command, _ []string) error {
-	params, err := parseRunParams(stewardRunParams)
+	params, err := runScriptInputs()
 	if err != nil {
 		return err
 	}
@@ -1698,40 +1746,10 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return err
 	}
 
-	reqBody := map[string]interface{}{
-		"target":         stewardRunTarget,
-		"script_id":      stewardRunScript,
-		"script_version": stewardRunVersion,
-		"params":         params,
-		"skip_offline":   stewardRunSkipOffline,
-	}
-
-	bodyJSON, err := json.Marshal(reqBody)
+	runID, err := submitRunScript(client, params)
 	if err != nil {
-		return fmt.Errorf("failed to encode request: %w", err)
+		return err
 	}
-
-	resp, err := client.doRequest(context.Background(), http.MethodPost, runScriptPath(stewardRunTenant), bytes.NewReader(bodyJSON))
-	if err != nil {
-		return fmt.Errorf("failed to submit run: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
-	}
-
-	var apiResp struct {
-		Data struct {
-			RunID string `json:"run_id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	runID := apiResp.Data.RunID
 
 	if stewardRunScriptJSONOutput && len(matches) > 0 {
 		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID})
