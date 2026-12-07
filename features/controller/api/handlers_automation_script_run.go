@@ -212,7 +212,7 @@ func (s *Server) handleAutomationPostScriptRun(w http.ResponseWriter, r *http.Re
 		return
 	}
 	ev := &scriptRunEvidence{}
-	env, ok := s.requireScriptRunServices(w, r, run, ev)
+	env, runs, ok := s.requireScriptRunServices(w, r, run, ev)
 	if !ok {
 		return
 	}
@@ -235,23 +235,26 @@ func (s *Server) handleAutomationPostScriptRun(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	s.startGrantScriptRun(w, r, principal, run, res, params, devices, filter, ev)
+	s.startGrantScriptRun(w, r, principal, run, runs, res, params, devices, filter, ev)
 }
 
 // requireScriptRunServices answers 503 and audits the refusal when a service the run
-// needs is not wired, and returns the script environment otherwise.
-func (s *Server) requireScriptRunServices(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *scriptRunEvidence) (*automationScriptEnv, bool) {
-	if s.runManager == nil || s.runExecutionQueue == nil || s.fleetQuery == nil || s.automationRunStore() == nil {
+// needs is not wired. Otherwise it returns the script environment and the run store it
+// checked, which the start must use: the server's grant store may be cleared after this
+// check.
+func (s *Server) requireScriptRunServices(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *scriptRunEvidence) (*automationScriptEnv, *AutomationRunStore, bool) {
+	runs := s.automationRunStore()
+	if s.runManager == nil || s.runExecutionQueue == nil || s.fleetQuery == nil || runs == nil {
 		s.refuseScriptRun(w, r, run, ev, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE", "run_service_unavailable")
-		return nil, false
+		return nil, nil, false
 	}
 	env, err := s.automationScriptEnv()
 	if err != nil {
 		s.logger.Error("Automation script run: dependencies are not wired", "error", logging.SanitizeLogValue(err.Error()))
 		s.refuseScriptRun(w, r, run, ev, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE", "dependencies_unavailable")
-		return nil, false
+		return nil, nil, false
 	}
-	return env, true
+	return env, runs, true
 }
 
 // decodeAutomationScriptRun reads and validates the request body.
@@ -562,8 +565,9 @@ func (s *Server) admitGrantDevices(w http.ResponseWriter, r *http.Request, run *
 }
 
 // startGrantScriptRun queues the approved, pinned and guarded script on the devices,
-// records the run under the automation run so the read routes show it, and answers.
-func (s *Server) startGrantScriptRun(w http.ResponseWriter, r *http.Request, principal *Principal, run *RunBinding, res *scriptResolved, params map[string]string, devices []fleet.StewardResult, filter fleet.Filter, ev *scriptRunEvidence) {
+// records the run under the automation run on runs (the run store the caller read and
+// checked once) so the read routes show it, and answers.
+func (s *Server) startGrantScriptRun(w http.ResponseWriter, r *http.Request, principal *Principal, run *RunBinding, runs *AutomationRunStore, res *scriptResolved, params map[string]string, devices []fleet.StewardResult, filter fleet.Filter, ev *scriptRunEvidence) {
 	d := res.decision
 	s.registerAutomationQueueGuards()
 	resultRunID, err := controllerrun.SynthesizeScriptRunForDevicesPinned(
@@ -578,7 +582,7 @@ func (s *Server) startGrantScriptRun(w http.ResponseWriter, r *http.Request, pri
 		s.refuseScriptRun(w, r, run, ev, http.StatusInternalServerError, "Failed to create run", "INTERNAL_ERROR", "synthesis_failed")
 		return
 	}
-	if err := s.automationRunStore().RecordArtifact(r.Context(), run.ID, automationArtifactKindRun, resultRunID); err != nil {
+	if err := runs.RecordArtifact(r.Context(), run.ID, automationArtifactKindRun, resultRunID); err != nil {
 		s.logger.Error("Automation script run: artifact record failed", "error", logging.SanitizeLogValue(err.Error()))
 		// A run the grant cannot read back must not run: cancel what was queued.
 		if cerr := s.runManager.CancelRun(r.Context(), resultRunID); cerr != nil {

@@ -875,3 +875,35 @@ func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *te
 		assert.NotEqual(t, script.ScriptApprovalHash(runMSP, vs), out["script_hash"])
 	}
 }
+
+func TestStartGrantRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *testing.T) {
+	f := newWorkflowRunFixture(t)
+	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, delayStep("only-step", time.Millisecond)))
+	ctx := context.Background()
+
+	rs := f.srv.automationRunStore()
+	require.NotNil(t, rs)
+	run, err := rs.Begin(ctx, f.grant, runClient1, "test", "ticket-1")
+	require.NoError(t, err)
+
+	saved := f.srv.AutomationGrantStore()
+	t.Cleanup(func() { f.srv.SetAutomationGrantStore(saved) })
+	f.srv.SetAutomationGrantStore(nil)
+	require.Nil(t, f.srv.automationRunStore(), "the server no longer has a run store")
+
+	exec, err := f.srv.startGrantRun(ctx, f.engine, rs, run, stored.Workflow, workflow.RunRecord{
+		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
+		Authority:   workflow.RunAuthorityGrant,
+		Version:     stored.SemanticVersion.String(),
+		OwnerTenant: runMSP,
+	}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, exec)
+
+	// The run guard fails closed without the grant store; wait so no work outlives the test.
+	f.waitStatus(t, exec.ID, finished)
+
+	has, err := rs.HasArtifact(ctx, run.ID, automationArtifactKindExecution, exec.ID)
+	require.NoError(t, err)
+	assert.True(t, has, "the execution is recorded on the run store that opened the run")
+}
