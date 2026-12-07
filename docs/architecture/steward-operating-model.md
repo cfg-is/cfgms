@@ -1652,7 +1652,15 @@ unresolvable or missing steward binary, no previous version to roll back to, a f
 rollback, a child that keeps failing) is written to stderr and retried after a delay of 1 s that doubles to a 5 min cap; the default sleeper adds up to
 10% jitter. The delay resets to 1 s after a child outlives the startup window (30 s by
 default), after a rollback and after an upgrade self-exit. A binary already marked
-known-good is restarted in place when it fails and is never rolled back. The tests
+known-good is restarted in place when it fails and is never rolled back. The launcher
+marks a version known-good as soon as it has stayed running for the startup window,
+while it is still running, so a later failure of that version restarts it in place
+(`TestSupervise_LateCrashAfterCommitWhileRunning_RestartsInPlace`). The same commit
+resets the failure counter, prunes old version directories and writes the
+`upgrade-committed` flag; the steward publishes `steward.upgrade.committed` from that
+flag at its next start. A commit applies only to the version that is still current: a
+version staged during the run is committed on its own run
+(`TestSupervise_CommitSkipsWhenCurrentChanged`). The tests
 assert the seven former give-up points keep retrying with non-decreasing, capped delays
 (`TestSupervise_NeverGivesUp`) and the sequence 1 s, 2 s, 4 s, 1 s, 2 s across a
 healthy run (`TestSupervise_BackoffResetsAfterHealthyRun`).

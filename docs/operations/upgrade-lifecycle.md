@@ -85,13 +85,36 @@ its local `state.json`. Inspect an installed launcher's configured root:
 cfgms-steward-launcher status --root /opt/cfgms
 ```
 
-`ConsecutiveFailures` increments on startup-window failures or non-zero exits,
-and resets after a clean startup. Repeated failures require local service/log
-inspection; a counter alone does not identify the underlying defect.
+The launcher commits a steward version once that version has stayed running for
+the startup window (`--startup-window`, default 30 s). The commit runs while the
+steward is still running; the steward does not have to exit first. A commit does
+four things, in this order:
 
-After a clean startup, the launcher prunes old version directories. The active
-version and versions younger than the quarantine window are retained. Older
-versions are subject to both count and byte limits:
+1. It resets `ConsecutiveFailures` to 0.
+2. It records the version and the SHA-256 of its binary as known-good
+   (`known_good` and `known_good_hash` in `state.json`).
+3. It prunes old version directories (see the limits below).
+4. It writes the `upgrade-committed` flag file.
+
+A known-good version that fails later is restarted in place and is not rolled
+back. A version that is not known-good and fails (a non-zero exit, or an exit
+inside the startup window that staged no new version) is rolled back to the
+previous version when one is recorded and the rollback budget
+(`--max-rollbacks`, default 1) is not used up.
+
+A commit applies only to the version that is still `current` in `state.json`.
+When the steward staged a new version before the startup window ended, the
+launcher commits nothing for the running version, and the new version is
+committed on its own run. The launcher and the `swap` and `rollback` subcommands
+take the lock file `state.lock` in the launcher root for every update of
+`state.json` and wait up to 10 s for it.
+
+`ConsecutiveFailures` increments on startup-window failures or non-zero exits.
+Repeated failures require local service/log inspection; a counter alone does not
+identify the underlying defect.
+
+Pruning keeps the active version and versions younger than the quarantine
+window. Older versions are subject to both count and byte limits:
 
 | Flag | Default |
 |---|---|
@@ -102,8 +125,12 @@ versions are subject to both count and byte limits:
 This is launcher-local pruning, not a controller scheduled sweep. Configure the
 flags on the installed launcher service when overriding these defaults.
 
-The launcher writes flag files that the steward publishes on reconnect as
-`steward.upgrade.committed` or `steward.upgrade.rolled_back`. The controller's
+The launcher writes the flag files `upgrade-committed` and `upgrade-rolled-back`
+into its `--cert-store-dir`. The steward reads them once at each start, after it
+has connected and attempted its first DNA publish: it publishes
+`steward.upgrade.committed` or `steward.upgrade.rolled_back` and deletes the
+file. A flag written while the steward runs is therefore published at the next
+steward start. The controller's
 current event handler does not persist these event types into upgrade history.
 Do not equate their publication with a completed end-to-end event history view;
 the durable upgrade dispatch/status API is a separate mechanism.
