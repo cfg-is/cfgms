@@ -1336,8 +1336,9 @@ func TestKeychainSet_RoundTripsMaxSizeValue(t *testing.T) {
 	assert.Equal(t, []byte(second), got)
 }
 
-// TestKeychainSet_FailureIsReported checks that a write the tool cannot do is
-// an error that does not carry the value.
+// TestKeychainSet_FailureIsReported checks that a write to a named keychain
+// that is not a keychain is an error that does not carry the value, and that
+// the value is not stored in another keychain instead.
 func TestKeychainSet_FailureIsReported(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1345,6 +1346,7 @@ func TestKeychainSet_FailureIsReported(t *testing.T) {
 	}{
 		{"file that is not a keychain", writeNotKeychain},
 		{"missing file", func(*testing.T, string) {}},
+		{"directory", func(t *testing.T, path string) { require.NoError(t, os.Mkdir(path, 0o700)) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1355,12 +1357,26 @@ func TestKeychainSet_FailureIsReported(t *testing.T) {
 			b := &keychainBackend{bin: bin, keychain: path, defaultKeychain: path}
 			marker := "MARK" + randHex(t, 12)
 			value := "secret-" + marker
+			key := "cfgms/session/fail-" + randHex(t, 6)
 
-			err = setWithin(t, b, "cfgms/session/fail-"+randHex(t, 6), []byte(value))
+			err = setWithin(t, b, key, []byte(value))
 			require.Error(t, err)
 			t.Logf("backend error for set: %v", err)
 			assert.NotContains(t, err.Error(), value)
 			assert.NotContains(t, err.Error(), marker)
+
+			// Given a keychain it cannot open, the tool writes to the user's
+			// default keychain. An attribute-only search of the user's search
+			// list shows whether that happened; a stray item is removed again.
+			// A search list that cannot be searched proves nothing either way.
+			out, findErr := securityOutput(bin, "find-generic-password", "-s", serviceName, "-a", key)
+			switch {
+			case findErr == nil:
+				_, _ = securityOutput(bin, "delete-generic-password", "-s", serviceName, "-a", key)
+				t.Error("the item was stored in a keychain of the user's search list although the named keychain is not a keychain")
+			case !isItemNotFound(exitStatus(findErr), out):
+				t.Logf("the user's search list could not be searched for a stray item: %v: %s", findErr, out)
+			}
 		})
 	}
 }

@@ -112,7 +112,8 @@ func (b *keychainBackend) available() bool { return b.bin != "" }
 // The tool is started with the arguments securityAddInvocation returns and
 // nothing else; the key and the value reach it on its standard input only, so
 // neither is in the argument list of any process. A key or value the tool
-// cannot take that way is refused before the tool is started.
+// cannot take that way is refused before the tool is started, and so is a named
+// keychain that is not a keychain file (checkNamedKeychain).
 //
 // set is not bounded: it returns when the tool does, and the tool can wait for
 // a person to unlock the keychain.
@@ -121,11 +122,34 @@ func (b *keychainBackend) set(key string, value []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := b.checkNamedKeychain(); err != nil {
+		return err
+	}
 	cmd := exec.Command(b.bin, args...) //nolint:gosec // the security tool found on PATH; args is the interactive-mode switch alone, the key and the value go to stdin
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	return securityAddFailure(cmd.Run(), stderr.Bytes(), value)
+}
+
+// checkNamedKeychain refuses a write to b.keychain when that is not a keychain
+// file: it does not exist, cannot be opened, or does not start with the
+// keychain file header. Given a keychain it cannot open, the tool stores the
+// item in the user's default keychain instead, exits with status 0 and prints
+// nothing, so the value would land in a keychain the caller did not name. With
+// no keychain named there is nothing to check.
+func (b *keychainBackend) checkNamedKeychain() error {
+	if b.keychain == "" {
+		return nil
+	}
+	file, ok := keychainFile(b.keychain)
+	if !ok {
+		return fmt.Errorf("macOS keychain write refused: the keychain %q does not exist", b.keychain)
+	}
+	if err := checkKeychainFile(file); err != nil {
+		return fmt.Errorf("macOS keychain write refused: the keychain %q %w", b.keychain, err)
+	}
+	return nil
 }
 
 // get returns the value stored under key. It answers errSecretNotFound only
@@ -396,9 +420,10 @@ func checkKeychainFile(file string) error {
 	if info, err := os.Stat(file); err == nil && !info.Mode().IsRegular() {
 		return errors.New("is not a keychain file")
 	}
-	// The file is the default keychain the `security` tool reported (or a
-	// test's file); the caller has checked that its name is an absolute path.
-	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // reads the header of the default keychain file, an absolute path checked by the caller
+	// The file is the default keychain the `security` tool reported, or the
+	// keychain the backend names; its name was checked to be an absolute path
+	// before this call.
+	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // reads the header of a keychain file, an absolute path checked before the call
 	if err != nil {
 		return fmt.Errorf("cannot be opened: %w", err)
 	}
