@@ -586,8 +586,8 @@ func (m *windowsManager) Uninstall(purge bool) error {
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *windowsManager) purgeInstalledBinaries() error {
-	// Launcher binary + versioned layout (versions\, state.json and the
-	// legacy pointer files) for launcher-managed installs. Remove the
+	// Launcher binary + versioned layout (versions\, state.json, its lock file
+	// and the legacy pointer files) for launcher-managed installs. Remove the
 	// specific known paths only — windowsInstallDir also holds MSI-owned
 	// files (cfgms-steward.exe, modules\), so never RemoveAll the root.
 	if _, err := os.Stat(windowsLauncherPath); err == nil {
@@ -603,20 +603,31 @@ func (m *windowsManager) purgeInstalledBinaries() error {
 			return fmt.Errorf("failed to remove launcher versions dir: %w", err)
 		}
 	}
-	for _, stateFile := range []string{"state.json", "current.txt", "previous.txt"} {
-		p := filepath.Join(windowsInstallDir, stateFile)
-		if _, err := os.Stat(p); err == nil {
-			fmt.Printf("Removing %s...\n", p)
-			if err := os.Remove(p); err != nil {
-				return fmt.Errorf("failed to remove launcher state file: %w", err)
-			}
-		}
+	if err := removeLauncherStateFiles(windowsInstallDir); err != nil {
+		return err
 	}
 	// Legacy bare-steward binary (pre-launcher direct-service installs).
 	if _, err := os.Stat(windowsInstallPath); err == nil {
 		fmt.Printf("Removing %s...\n", windowsInstallPath)
 		if err := os.Remove(windowsInstallPath); err != nil {
 			return fmt.Errorf("failed to remove binary: %w", err)
+		}
+	}
+	return nil
+}
+
+// launcherStateFiles are the files the launcher keeps directly under its root.
+var launcherStateFiles = []string{"state.json", "state.lock", "current.txt", "previous.txt"}
+
+// removeLauncherStateFiles removes the launcher's state files from root and leaves every other file there.
+func removeLauncherStateFiles(root string) error {
+	for _, stateFile := range launcherStateFiles {
+		p := filepath.Join(root, stateFile)
+		if _, err := os.Stat(p); err == nil {
+			fmt.Printf("Removing %s...\n", p)
+			if err := os.Remove(p); err != nil {
+				return fmt.Errorf("failed to remove launcher state file: %w", err)
+			}
 		}
 	}
 	return nil

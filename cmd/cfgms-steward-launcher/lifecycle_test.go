@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -29,6 +31,21 @@ type fakeClock struct {
 
 func (f *fakeClock) Now() time.Time                { return f.now }
 func (f *fakeClock) Since(time.Time) time.Duration { return f.sinceResult }
+
+// After fires at once when the reported run time reaches d, and never otherwise.
+func (f *fakeClock) After(d time.Duration) <-chan time.Time {
+	if f.sinceResult >= d {
+		return firedChan()
+	}
+	return nil
+}
+
+// firedChan returns a channel that is ready to receive at once.
+func firedChan() <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	ch <- time.Time{}
+	return ch
+}
 
 // TestHelperProcess is the canonical Go pattern for testing exec.Cmd-based
 // code without shipping separate fake binaries. The launcher test re-exec's
@@ -48,6 +65,13 @@ func (f *fakeClock) Since(time.Time) time.Duration { return f.sinceResult }
 //	                               "killed by the Job Object when the parent
 //	                               died." If absent on file system after the
 //	                               sleep budget, the kill landed.
+//	FAKE_STEWARD_EXIT_AFTER_STAGE  With FAKE_STEWARD_STAGE_VERSION, exit 0 right
+//	                               after the stage when it changed the current
+//	                               version, as the real steward self-exits after
+//	                               a swap.
+//	FAKE_STEWARD_WAIT_FILE         After the stage step and before the sleep,
+//	                               wait until this file exists, so a test decides
+//	                               when the child exits.
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
@@ -74,7 +98,19 @@ func TestHelperProcess(t *testing.T) {
 			Root:              os.Getenv("FAKE_STEWARD_STAGE_ROOT"),
 			StewardBinaryName: os.Getenv("FAKE_STEWARD_STAGE_BINARY"),
 		}
+		before, _ := wl.ReadCurrent()
 		_ = wl.WriteCurrent(sv)
+		if os.Getenv("FAKE_STEWARD_EXIT_AFTER_STAGE") == "1" && before != sv {
+			os.Exit(0)
+		}
+	}
+	if wf := os.Getenv("FAKE_STEWARD_WAIT_FILE"); wf != "" {
+		for {
+			if _, err := os.Stat(wf); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	if sleepMs := os.Getenv("FAKE_STEWARD_SLEEP_MS"); sleepMs != "" {
 		if n, err := strconv.Atoi(sleepMs); err == nil && n > 0 {
@@ -236,6 +272,7 @@ func TestSupervise_BrokenChild_RollsBackWhenPreviousExists(t *testing.T) {
 		Layout:            l,
 		StartupWindow:     50 * time.Millisecond,
 		MaxRollbackCycles: 1,
+		clock:             &fakeClock{sinceResult: 0}, // a loaded host can take over 50ms to start and exit the child
 		Stdout:            &bytes.Buffer{},
 		Stderr:            stderr,
 		ExtraArgs:         []string{"-test.run=TestHelperProcess"},
@@ -500,12 +537,13 @@ func TestExecOnce_CancelledContext_TagsChildNeverStarted(t *testing.T) {
 		Stdout:    &bytes.Buffer{},
 		Stderr:    &bytes.Buffer{},
 		ExtraArgs: []string{"-test.run=TestHelperProcess"},
+		clock:     &scriptedClock{},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	execErr := s.execOnce(ctx, exe)
+	execErr := s.execOnce(ctx, "v1", exe)
 	if !errors.Is(execErr, errChildNeverStarted) {
 		t.Errorf("execOnce on a cancelled context returned %v; want an error wrapping errChildNeverStarted", execErr)
 	}
@@ -519,7 +557,7 @@ func TestExecOnce_CancelledContext_TagsChildNeverStarted(t *testing.T) {
 	// A genuine start failure on a live context must NOT carry the tag —
 	// otherwise a broken binary would be excused as a shutdown.
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	if realErr := s.execOnce(context.Background(), missing); errors.Is(realErr, errChildNeverStarted) {
+	if realErr := s.execOnce(context.Background(), "v1", missing); errors.Is(realErr, errChildNeverStarted) {
 		t.Errorf("a genuine exec failure (%v) was tagged as a cancellation", realErr)
 	}
 }
@@ -686,6 +724,7 @@ func TestExecOnce_RespectsContextCancel(t *testing.T) {
 		Stdout:    &bytes.Buffer{},
 		Stderr:    &bytes.Buffer{},
 		ExtraArgs: []string{"-test.run=TestHelperProcess"},
+		clock:     &scriptedClock{},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -694,7 +733,7 @@ func TestExecOnce_RespectsContextCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		started.Store(1)
-		execErr = s.execOnce(ctx, exe)
+		execErr = s.execOnce(ctx, "v1", exe)
 		close(done)
 	}()
 
@@ -768,11 +807,12 @@ func TestExecOnce_SetsLauncherManagedEnvOnChild(t *testing.T) {
 		Stdout:    &bytes.Buffer{},
 		Stderr:    &bytes.Buffer{},
 		ExtraArgs: []string{"-test.run=TestHelperProcess"},
+		clock:     &scriptedClock{},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := s.execOnce(ctx, helperExe(t)); err != nil {
+	if err := s.execOnce(ctx, "v1", helperExe(t)); err != nil {
 		t.Fatalf("execOnce returned error: %v", err)
 	}
 
@@ -1073,6 +1113,14 @@ type upgradeClock struct {
 }
 
 func (c *upgradeClock) Now() time.Time { return time.Now() }
+
+// After never fires during the first child run and fires at once afterwards.
+func (c *upgradeClock) After(time.Duration) <-chan time.Time {
+	if c.calls.Load() == 0 {
+		return nil
+	}
+	return firedChan()
+}
 func (c *upgradeClock) Since(_ time.Time) time.Duration {
 	if c.calls.Add(1) == 1 {
 		return 10 * time.Millisecond // first child: within startup window
@@ -1517,9 +1565,10 @@ func TestSupervise_KnownGood_MarkedAfterHealthyRun(t *testing.T) {
 //  3. The pre-existing KnownGood marker in state.json is left untouched, not
 //     cleared, when the hash of the just-exited binary cannot be computed.
 //
-// The hash failure is induced by chmod-ing the binary to 0o000 after the child
-// has started (the in-memory child is unaffected) but before it exits. This
-// causes computeBinaryHash to return an error without ever aborting the child.
+// The hash failure is induced by FAKE_STEWARD_RENAME_SELF: the child renames
+// its own binary out of the way just before its clean exit, so the launcher's
+// computeBinaryHash fails on every platform (chmod-to-000 is a no-op on Windows
+// and for root).
 func TestSupervise_HashFailureAfterCleanRun_SkipsKnownGoodUpdate(t *testing.T) {
 	l := newLayout(t)
 	installFakeSteward(t, l, "v1")
@@ -1537,14 +1586,10 @@ func TestSupervise_HashFailureAfterCleanRun_SkipsKnownGoodUpdate(t *testing.T) {
 		t.Fatal("premarkKnownGood must set a non-empty hash for this test to be meaningful")
 	}
 
-	markerFile := filepath.Join(t.TempDir(), "started")
 	certStoreDir := t.TempDir()
-	// Child sleeps long enough for the test goroutine to chmod the binary
-	// before the child exits. After the sleep it exits cleanly (code 0).
 	envForChild(t, map[string]string{
 		"FAKE_STEWARD_EXIT_CODE":   "0",
-		"FAKE_STEWARD_SLEEP_MS":    "300",
-		"FAKE_STEWARD_MARKER_FILE": markerFile,
+		"FAKE_STEWARD_RENAME_SELF": "1",
 	})
 
 	s := &Supervisor{
@@ -1552,7 +1597,7 @@ func TestSupervise_HashFailureAfterCleanRun_SkipsKnownGoodUpdate(t *testing.T) {
 		StartupWindow:     50 * time.Millisecond,
 		MaxRollbackCycles: 0,
 		CertStoreDir:      certStoreDir,
-		clock:             &fakeClock{sinceResult: time.Minute}, // past startup window → clean exit
+		clock:             &scriptedClock{since: func() time.Duration { return time.Minute }}, // After never fires: the only commit follows the exit, when the binary is unreadable
 		Stdout:            &bytes.Buffer{},
 		Stderr:            &bytes.Buffer{},
 		ExtraArgs:         []string{"-test.run=TestHelperProcess"},
@@ -1562,21 +1607,6 @@ func TestSupervise_HashFailureAfterCleanRun_SkipsKnownGoodUpdate(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.Supervise(ctx) }()
-
-	// Wait for the child to start, then make the binary unreadable so
-	// computeBinaryHash fails on the post-exec hash call.
-	if !waitForFile(markerFile, 5*time.Second) {
-		t.Fatal("child never started (marker absent within 5s)")
-	}
-	exe, exeErr := l.StewardExeFor("v1")
-	if exeErr != nil {
-		t.Fatalf("StewardExeFor v1: %v", exeErr)
-	}
-	if chErr := os.Chmod(exe, 0o000); chErr != nil {
-		t.Fatalf("chmod 000 binary: %v", chErr)
-	}
-	// Restore permissions so t.TempDir cleanup can remove the tree.
-	t.Cleanup(func() { _ = os.Chmod(exe, 0o755) })
 
 	// upgrade-committed must be written even when the post-exec hash fails.
 	// It is written at the END of the clean-startup branch, so its presence
@@ -1676,13 +1706,16 @@ func TestSupervise_HashFailureAfterFailedStartup_TreatsAsNotKnownGood(t *testing
 }
 
 // scriptedClock reports a fixed Since for every child run unless since is set,
-// in which case since decides per call (and may run test hooks).
+// in which case since decides per call (and may run test hooks). After returns
+// the after channel; nil never fires.
 type scriptedClock struct {
 	since func() time.Duration
+	after <-chan time.Time
 }
 
-func (c *scriptedClock) Now() time.Time                { return time.Unix(0, 0) }
-func (c *scriptedClock) Since(time.Time) time.Duration { return c.since() }
+func (c *scriptedClock) Now() time.Time                       { return time.Unix(0, 0) }
+func (c *scriptedClock) Since(time.Time) time.Duration        { return c.since() }
+func (c *scriptedClock) After(time.Duration) <-chan time.Time { return c.after }
 
 // sleepRecorder is the Supervisor.sleep seam: it records each requested delay,
 // runs onSleep (to heal or re-break the fixture), and cancels the context once
@@ -1943,7 +1976,7 @@ func TestSupervise_KnownGood_LateNonZeroExit_RestartsInPlace(t *testing.T) {
 		Stderr:            stderr,
 		ExtraArgs:         []string{"-test.run=TestHelperProcess"},
 		sleep:             rec.sleep,
-		clock:             &fakeClock{sinceResult: time.Minute},
+		clock:             &scriptedClock{since: func() time.Duration { return time.Minute }},
 	}
 	if err := s.Supervise(ctx); err != nil {
 		t.Fatalf("Supervise = %v, want nil", err)
@@ -2008,5 +2041,364 @@ func TestSupervise_BackoffResetsAfterHealthyRun(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("delays = %v, want %v", got, want)
 		}
+	}
+}
+
+// bgSupervise runs Supervise in a goroutine; the test cleanup cancels and joins
+// it, because Windows cannot remove the temp dir while the child runs.
+type bgSupervise struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+func newBGSupervise(t *testing.T) *bgSupervise {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &bgSupervise{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	t.Cleanup(func() { _ = b.stop() })
+	return b
+}
+
+func (b *bgSupervise) start(s *Supervisor) {
+	go func() {
+		b.err = s.Supervise(b.ctx)
+		close(b.done)
+	}()
+}
+
+// stop cancels Supervise and returns its result once it has returned.
+func (b *bgSupervise) stop() error {
+	b.cancel()
+	<-b.done
+	return b.err
+}
+
+// waitForFlag polls the flag file until it holds want, returning false after
+// deadline. It reads with share flags so it never blocks the launcher's rename.
+func waitForFlag(path, want string, deadline time.Duration) bool {
+	expire := time.Now().Add(deadline)
+	for time.Now().Before(expire) {
+		if data, err := atomicfile.ReadFile(path); err == nil && strings.TrimSpace(string(data)) == want {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+func seedFailures(t *testing.T, l Layout, n int) {
+	t.Helper()
+	ps, err := l.loadState()
+	if err != nil {
+		t.Fatalf("loadState: %v", err)
+	}
+	ps.ConsecutiveFailures = n
+	if err := l.saveState(ps); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+}
+
+func assertAbsent(t *testing.T, path, why string) {
+	t.Helper()
+	if _, err := os.Stat(path); err == nil {
+		t.Errorf("%s exists: %s", path, why)
+	}
+}
+
+func TestSupervise_CommitsWhileChildRunsPastStartupWindow(t *testing.T) {
+	l := newLayout(t)
+	exe := installFakeSteward(t, l, "v1")
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	seedFailures(t, l, 1)
+	exitMarker := filepath.Join(t.TempDir(), "exited")
+	envForChild(t, map[string]string{
+		"FAKE_STEWARD_SLEEP_MS":         "60000",
+		"FAKE_STEWARD_EXIT_CODE":        "0",
+		"FAKE_STEWARD_EXIT_MARKER_FILE": exitMarker,
+	})
+	certStoreDir := t.TempDir()
+	s := &Supervisor{
+		Layout:        l,
+		StartupWindow: 50 * time.Millisecond,
+		CertStoreDir:  certStoreDir,
+		Stdout:        &bytes.Buffer{},
+		Stderr:        &hookWriter{},
+		ExtraArgs:     []string{"-test.run=TestHelperProcess"},
+	}
+	b := newBGSupervise(t)
+	b.start(s)
+
+	flagPath := filepath.Join(certStoreDir, "upgrade-committed")
+	if !waitForFile(flagPath, 15*time.Second) {
+		t.Fatal("upgrade-committed never appeared while the child was running")
+	}
+	assertAbsent(t, exitMarker, "the commit must happen while the child is still running")
+	if data, err := os.ReadFile(flagPath); err != nil || strings.TrimSpace(string(data)) != "v1" { //nolint:gosec // test temp path
+		t.Errorf("upgrade-committed = %q (%v), want v1", data, err)
+	}
+	wantHash, err := computeBinaryHash(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := l.loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.KnownGood != "v1" || ps.KnownGoodHash != wantHash || ps.ConsecutiveFailures != 0 {
+		t.Errorf("state = %+v, want known-good v1 with hash %s and zero failures", ps, wantHash)
+	}
+	if err := b.stop(); err != nil {
+		t.Errorf("Supervise = %v, want nil", err)
+	}
+}
+
+// runAdvanceAndCommit installs old1..old3, v1 (current) and v2, lets v1 stage v2
+// and exit, and waits until v2 is committed while it keeps running.
+func runAdvanceAndCommit(t *testing.T, policy RetentionPolicy, age bool) Layout {
+	t.Helper()
+	l := newLayout(t)
+	names := []string{"old1", "old2", "old3", "v1", "v2"}
+	for _, v := range names {
+		installFakeSteward(t, l, v)
+	}
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if age {
+		now := time.Now()
+		for i, v := range names[:4] {
+			mt := now.Add(-time.Duration(len(names)-i) * time.Hour)
+			if err := os.Chtimes(filepath.Join(l.VersionsDir(), v), mt, mt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	exitMarker := filepath.Join(t.TempDir(), "exited")
+	envForChild(t, map[string]string{
+		"FAKE_STEWARD_STAGE_ROOT":       l.Root,
+		"FAKE_STEWARD_STAGE_VERSION":    "v2",
+		"FAKE_STEWARD_STAGE_BINARY":     l.StewardBinaryName,
+		"FAKE_STEWARD_EXIT_AFTER_STAGE": "1",
+		"FAKE_STEWARD_SLEEP_MS":         "60000",
+		"FAKE_STEWARD_EXIT_CODE":        "0",
+		"FAKE_STEWARD_EXIT_MARKER_FILE": exitMarker,
+	})
+	certStoreDir := t.TempDir()
+	s := &Supervisor{
+		Layout:          l,
+		StartupWindow:   50 * time.Millisecond,
+		RetentionPolicy: policy,
+		CertStoreDir:    certStoreDir,
+		clock:           &upgradeClock{},
+		Stdout:          &bytes.Buffer{},
+		Stderr:          &hookWriter{},
+		ExtraArgs:       []string{"-test.run=TestHelperProcess"},
+	}
+	b := newBGSupervise(t)
+	b.start(s)
+	if !waitForFlag(filepath.Join(certStoreDir, "upgrade-committed"), "v2", 15*time.Second) {
+		t.Fatal("upgrade-committed never held v2")
+	}
+	assertAbsent(t, exitMarker, "v2 must still be running when it is committed")
+	if cur, err := l.ReadCurrent(); err != nil || cur != "v2" {
+		t.Errorf("current = %q (%v), want v2", cur, err)
+	}
+	return l
+}
+
+func TestSupervise_PrunesAfterAdvanceWhileRunning(t *testing.T) {
+	t.Run("past quarantine", func(t *testing.T) {
+		l := runAdvanceAndCommit(t, RetentionPolicy{QuarantineWindow: 0, MaxVersions: 1}, true)
+		if _, err := os.Stat(filepath.Join(l.VersionsDir(), "v2")); err != nil {
+			t.Errorf("active v2 pruned: %v", err)
+		}
+		for _, v := range []string{"old1", "old2", "old3"} {
+			assertAbsent(t, filepath.Join(l.VersionsDir(), v), "older versions past MaxVersions must be pruned")
+		}
+		entries, err := os.ReadDir(l.VersionsDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		others := 0
+		for _, e := range entries {
+			if e.IsDir() && e.Name() != "v2" {
+				others++
+			}
+		}
+		if others > 1 {
+			t.Errorf("%d non-active version directories remain, want at most 1", others)
+		}
+	})
+	t.Run("inside quarantine", func(t *testing.T) {
+		l := runAdvanceAndCommit(t, RetentionPolicy{QuarantineWindow: time.Hour, MaxVersions: 1}, false)
+		for _, v := range []string{"old1", "old2", "old3", "v1", "v2"} {
+			if _, err := os.Stat(filepath.Join(l.VersionsDir(), v)); err != nil {
+				t.Errorf("version %s inside the quarantine window was pruned: %v", v, err)
+			}
+		}
+	})
+}
+
+func TestSupervise_LateCrashAfterCommitWhileRunning_RestartsInPlace(t *testing.T) {
+	l := stageTwoVersions(t)
+	release := filepath.Join(t.TempDir(), "release")
+	envForChild(t, map[string]string{
+		"FAKE_STEWARD_EXIT_CODE": "1",
+		"FAKE_STEWARD_WAIT_FILE": release,
+	})
+	certStoreDir := t.TempDir()
+	stderr := &hookWriter{}
+	b := newBGSupervise(t)
+	s := &Supervisor{
+		Layout:            l,
+		StartupWindow:     30 * time.Second,
+		MaxRollbackCycles: 1,
+		CertStoreDir:      certStoreDir,
+		clock:             &fakeClock{sinceResult: time.Minute},
+		sleep:             (&sleepRecorder{n: 2, cancel: b.cancel}).sleep,
+		Stdout:            &bytes.Buffer{},
+		Stderr:            stderr,
+		ExtraArgs:         []string{"-test.run=TestHelperProcess"},
+	}
+	b.start(s)
+	if !waitForFile(filepath.Join(certStoreDir, "upgrade-committed"), 15*time.Second) {
+		t.Fatal("upgrade-committed never appeared while the child was running")
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Supervise did not return after two restarts")
+	}
+	if b.err != nil {
+		t.Errorf("Supervise = %v, want nil", b.err)
+	}
+	if cur, _ := l.ReadCurrent(); cur != "v2" {
+		t.Errorf("current = %q, want v2 (no rollback)", cur)
+	}
+	if prev, _ := l.ReadPrevious(); prev != "v1" {
+		t.Errorf("previous = %q, want v1", prev)
+	}
+	assertAbsent(t, filepath.Join(certStoreDir, "upgrade-rolled-back"), "a committed version must not roll back")
+	out := stderr.String()
+	if !strings.Contains(out, "restarting in place") || strings.Contains(out, "rolled back") {
+		t.Errorf("want restart in place and no rollback:\n%s", out)
+	}
+}
+
+func TestSupervise_CommitSkipsWhenCurrentChanged(t *testing.T) {
+	l := newLayout(t)
+	installFakeSteward(t, l, "v1")
+	installFakeSteward(t, l, "v2")
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	seedFailures(t, l, 2)
+	envForChild(t, map[string]string{
+		"FAKE_STEWARD_STAGE_ROOT":    l.Root,
+		"FAKE_STEWARD_STAGE_VERSION": "v2",
+		"FAKE_STEWARD_STAGE_BINARY":  l.StewardBinaryName,
+		"FAKE_STEWARD_SLEEP_MS":      "60000",
+	})
+	tick := make(chan time.Time, 1)
+	skipped := make(chan struct{})
+	var once sync.Once
+	certStoreDir := t.TempDir()
+	s := &Supervisor{
+		Layout:        l,
+		StartupWindow: 50 * time.Millisecond,
+		CertStoreDir:  certStoreDir,
+		clock:         &scriptedClock{since: func() time.Duration { return time.Minute }, after: tick},
+		Stdout:        &bytes.Buffer{},
+		Stderr:        &hookWriter{needle: "not committing", hook: func() { once.Do(func() { close(skipped) }) }},
+		ExtraArgs:     []string{"-test.run=TestHelperProcess"},
+	}
+	b := newBGSupervise(t)
+	b.start(s)
+
+	expire := time.Now().Add(15 * time.Second)
+	for readStateShared(l).Current != "v2" {
+		if time.Now().After(expire) {
+			t.Fatal("the child's swap to v2 never landed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tick <- time.Now()
+	select {
+	case <-skipped:
+	case <-time.After(15 * time.Second):
+		t.Fatal("commit did not report the skip")
+	}
+
+	ps, err := l.loadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Current != "v2" || ps.Previous != "v1" || ps.KnownGood != "" || ps.KnownGoodHash != "" || ps.ConsecutiveFailures != 2 {
+		t.Errorf("state = %+v, want current v2, previous v1, no marker, 2 failures", ps)
+	}
+	assertAbsent(t, filepath.Join(certStoreDir, "upgrade-committed"), "a skipped commit writes no flag")
+	if err := b.stop(); err != nil {
+		t.Errorf("Supervise = %v, want nil", err)
+	}
+}
+
+// readStateShared reads state.json with share flags, so polling it never makes a
+// child's rename over it fail on Windows. A read or parse error yields the zero state.
+func readStateShared(l Layout) pointerState {
+	var ps pointerState
+	if raw, err := atomicfile.ReadFile(l.StatePath()); err == nil {
+		_ = json.Unmarshal(raw, &ps)
+	}
+	return ps
+}
+
+func TestCommitVersion_StateLockTimeout_LogsAndWritesNothing(t *testing.T) {
+	l := newLayout(t)
+	exe := installFakeSteward(t, l, "v1")
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	l.lockTimeout = 50 * time.Millisecond
+	certStoreDir := t.TempDir()
+	stderr := &hookWriter{}
+	s := &Supervisor{Layout: l, Stderr: stderr, CertStoreDir: certStoreDir, clock: &fakeClock{}}
+	before := readStateBytes(t, l)
+	unlock := holdStateLock(t, l)
+	s.commitVersion("v1", exe)
+	unlock()
+	if !strings.Contains(stderr.String(), `launcher: commit version "v1":`) {
+		t.Errorf("stderr missing the commit lock failure:\n%s", stderr.String())
+	}
+	assertAbsent(t, filepath.Join(certStoreDir, "upgrade-committed"), "a commit that never got the lock writes no flag")
+	if after := readStateBytes(t, l); !bytes.Equal(after, before) {
+		t.Errorf("state.json changed:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+func TestRecordFailure_StateLockTimeout_LogsAndKeepsCounter(t *testing.T) {
+	l := newLayout(t)
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	seedFailures(t, l, 3)
+	l.lockTimeout = 50 * time.Millisecond
+	stderr := &hookWriter{}
+	s := &Supervisor{Layout: l, Stderr: stderr, clock: &fakeClock{}}
+	before := readStateBytes(t, l)
+	unlock := holdStateLock(t, l)
+	(&superviseLoop{s: s, ctx: context.Background()}).recordFailure(childRun{current: "v1"})
+	unlock()
+	if !strings.Contains(stderr.String(), "launcher: record failure:") {
+		t.Errorf("stderr missing the record-failure lock error:\n%s", stderr.String())
+	}
+	if after := readStateBytes(t, l); !bytes.Equal(after, before) {
+		t.Errorf("state.json changed:\nbefore %s\nafter  %s", before, after)
 	}
 }

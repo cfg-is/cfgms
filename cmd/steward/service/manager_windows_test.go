@@ -564,3 +564,20 @@ func TestConfigureServiceRecovery_AppliesToNonCrashFailures(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, nonCrash, "recovery must apply to non-crash failures")
 }
+
+func TestRemoveLauncherStateFiles_RemovesStateAndLockOnly(t *testing.T) {
+	root := t.TempDir()
+	msiOwned := filepath.Join(root, "cfgms-steward.exe")
+	for _, name := range []string{"state.json", "state.lock", "current.txt", "previous.txt", filepath.Base(msiOwned)} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), nil, 0o600))
+	}
+
+	require.NoError(t, removeLauncherStateFiles(root))
+
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "only the file the launcher does not own may remain")
+	assert.Equal(t, filepath.Base(msiOwned), entries[0].Name())
+
+	require.NoError(t, removeLauncherStateFiles(root), "a root with no state files is not an error")
+}
