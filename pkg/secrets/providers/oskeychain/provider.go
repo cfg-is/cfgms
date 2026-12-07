@@ -3,15 +3,20 @@
 //
 // Package oskeychain implements a cross-platform OS-native secret-store provider
 // for CFGMS. It holds small `cfg` operator secrets in the operating system's own
-// credential store so they are never written to disk as cleartext: the
-// short-lived session token and, in a native-only store, long-lived secrets such
-// as the cfg software authenticator key.
+// credential store so they are never written to disk as cleartext: session
+// tokens and, in a native-only store, long-lived secrets such as the cfg
+// software authenticator key.
 //
 // Backends (selected at build time):
 //   - Windows: Credential Manager (CredRead/CredWrite/CredDelete, CRED_TYPE_GENERIC)
 //   - macOS:   Keychain (security add/find/delete-generic-password)
 //   - Linux:   Secret Service (libsecret) with a kernel session-keyring (keyctl)
 //     fallback for headless hosts with no Secret Service.
+//
+// No backend passes a secret value on a process command line. Windows and the
+// Linux kernel keyring take the value in a system call of this process. The
+// macOS `security` tool and the Linux `secret-tool` read it from their standard
+// input.
 //
 // How long an item lives depends on the platform and on how the store was
 // opened. A caller that stores a long-lived secret passes ConfigNativeOnly to
@@ -140,9 +145,11 @@ func (p *Provider) Name() string { return providerName }
 
 // Description returns a human-readable description.
 func (p *Provider) Description() string {
-	return "OS-native keychain secret storage (Windows Credential Manager, macOS Keychain, Linux Secret Service/keyring). " +
+	return "OS-native keychain secret storage (Windows Credential Manager, macOS Keychain, Linux Secret Service/keyring) " +
+		"for session tokens and long-lived secrets such as the cfg authenticator key. " +
+		"No backend passes a secret value on a process command line. " +
 		"A native-only store keeps long-lived secrets: on Windows its items persist per user and machine. " +
-		"Any other store is for short-lived session tokens and on Windows stays scoped to the logon session"
+		"Any other store is for session tokens and on Windows stays scoped to the logon session"
 }
 
 // GetVersion returns the provider version.

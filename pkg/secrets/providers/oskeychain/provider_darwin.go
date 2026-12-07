@@ -61,15 +61,16 @@ const (
 type keychainBackend struct {
 	bin string // resolved path to `security`, "" when unavailable
 
-	// keychain is the keychain file get and del address. Empty, as
-	// platformNewBackend leaves it, means the user's default search list. Tests
-	// point it at a temporary keychain. set does not read it.
+	// keychain is the keychain file get, del and set address. Empty, as
+	// platformNewBackend leaves it, means the user's default search list for
+	// get and del, and the user's default keychain for set. Tests point it at a
+	// temporary keychain.
 	keychain string
 
 	// defaultKeychain is the keychain a "not found" answer is confirmed against:
-	// the user's default keychain, which is where set writes. Empty, as
-	// platformNewBackend leaves it, means ask the tool (`security
-	// default-keychain`). Tests name a keychain file here.
+	// the user's default keychain, which is where set writes when keychain is
+	// empty. Empty, as platformNewBackend leaves it, means ask the tool
+	// (`security default-keychain`). Tests name a keychain file here.
 	defaultKeychain string
 
 	// timeout is the bound for the lookup, for the delete and for the
@@ -103,23 +104,50 @@ func (b *keychainBackend) name() string { return "macos-keychain" }
 
 func (b *keychainBackend) available() bool { return b.bin != "" }
 
+// set stores value under key. The tool first looks for an item stored under
+// key, in b.keychain or, when none is named, in the user's keychain search
+// list, and updates it. When there is none it creates the item in b.keychain
+// or, when none is named, in the user's default keychain.
+//
+// The tool is started with the arguments securityAddInvocation returns and
+// nothing else; the key and the value reach it on its standard input only, so
+// neither is in the argument list of any process. A key or value the tool
+// cannot take that way is refused before the tool is started, and so is a named
+// keychain that is not a keychain file (checkNamedKeychain).
+//
+// set is not bounded: it returns when the tool does, and the tool can wait for
+// a person to unlock the keychain.
 func (b *keychainBackend) set(key string, value []byte) error {
-	// -U updates an existing generic-password item instead of failing.
-	//
-	// Security note: add-generic-password takes the secret via -w on argv, so
-	// the token is briefly visible in the process table (`ps`) to other
-	// processes of the SAME user for the sub-second lifetime of this exec. The
-	// `security` CLI has no stdin-fed equivalent for add-generic-password
-	// (unlike libsecret's secret-tool, which the Linux backend feeds via stdin).
-	// Exposure is same-UID only — an attacker already at this UID can read the
-	// Keychain directly — and momentary. Accepted, documented limitation; do not
-	// assume this is leak-free.
-	cmd := exec.Command(b.bin, "add-generic-password", //nolint:gosec // fixed binary + discrete args, no shell
-		"-U", "-s", serviceName, "-a", key, "-w", string(value))
+	args, stdin, err := securityAddInvocation(key, value, b.keychain)
+	if err != nil {
+		return err
+	}
+	if err := b.checkNamedKeychain(); err != nil {
+		return err
+	}
+	cmd := exec.Command(b.bin, args...) //nolint:gosec // the security tool found on PATH; args is the interactive-mode switch alone, the key and the value go to stdin
+	cmd.Stdin = bytes.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("security add-generic-password: %w: %s", err, stderr.String())
+	return securityAddFailure(cmd.Run(), stderr.Bytes(), value)
+}
+
+// checkNamedKeychain refuses a write to b.keychain when that is not a keychain
+// file: it does not exist, cannot be opened, or does not start with the
+// keychain file header. Given a keychain it cannot open, the tool stores the
+// item in the user's default keychain instead, exits with status 0 and prints
+// nothing, so the value would land in a keychain the caller did not name. With
+// no keychain named there is nothing to check.
+func (b *keychainBackend) checkNamedKeychain() error {
+	if b.keychain == "" {
+		return nil
+	}
+	file, ok := keychainFile(b.keychain)
+	if !ok {
+		return fmt.Errorf("macOS keychain write refused: the keychain %q does not exist", b.keychain)
+	}
+	if err := checkKeychainFile(file); err != nil {
+		return fmt.Errorf("macOS keychain write refused: the keychain %q %w", b.keychain, err)
 	}
 	return nil
 }
@@ -392,9 +420,10 @@ func checkKeychainFile(file string) error {
 	if info, err := os.Stat(file); err == nil && !info.Mode().IsRegular() {
 		return errors.New("is not a keychain file")
 	}
-	// The file is the default keychain the `security` tool reported (or a
-	// test's file); the caller has checked that its name is an absolute path.
-	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // reads the header of the default keychain file, an absolute path checked by the caller
+	// The file is the default keychain the `security` tool reported, or the
+	// keychain the backend names; its name was checked to be an absolute path
+	// before this call.
+	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // reads the header of a keychain file, an absolute path checked before the call
 	if err != nil {
 		return fmt.Errorf("cannot be opened: %w", err)
 	}
@@ -446,17 +475,6 @@ func parseDefaultKeychain(out []byte) string {
 		line = line[1 : len(line)-1]
 	}
 	return string(line)
-}
-
-// stderrSuffix returns what the tool printed on stderr as ": <text>" for the end
-// of an error message, or "" when it printed nothing (a tool that did not
-// start prints nothing).
-func stderrSuffix(stderr []byte) string {
-	text := bytes.TrimSpace(stderr)
-	if len(text) == 0 {
-		return ""
-	}
-	return ": " + string(text)
 }
 
 // exitStatus returns the exit status of a `security` run that failed, or -1

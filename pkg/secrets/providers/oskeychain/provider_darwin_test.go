@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1263,4 +1264,181 @@ func TestShippedConfig_DefaultKeychainOutsideSearchList(t *testing.T) {
 
 	err = within(t, "del", func() error { return b.del(key) })
 	assertDelOutcome(t, err, bin, def, key, value)
+}
+
+// setWithin runs b.set(key, value) under the within guard.
+func setWithin(t *testing.T, b *keychainBackend, key string, value []byte) error {
+	t.Helper()
+	return within(t, "set", func() error { return b.set(key, value) })
+}
+
+// TestKeychainSet_RoundTripsQuotedValue checks that values and keys that need
+// quoting on the tool's command line are stored and read back byte for byte.
+func TestKeychainSet_RoundTripsQuotedValue(t *testing.T) {
+	b := newTestKeychain(t)
+
+	printable := make([]byte, 0, 95)
+	for c := byte(0x20); c <= 0x7E; c++ {
+		printable = append(printable, c)
+	}
+
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"epic value", "", ` lead "dq" 'sq' back\slash $HOME #hash ;semi ` + randHex(t, 8) + ` trail `},
+		{"every printable byte", "", string(printable)},
+		{"quotes and backslashes at the ends", "", `"\` + randHex(t, 8) + `\"`},
+		{"only spaces", "", "   "},
+		{"key with a quote and a space", `cfgms/session/q "k" \x-` + randHex(t, 6), "plain-" + randHex(t, 12)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := tc.key
+			if key == "" {
+				key = "cfgms/session/" + strings.ReplaceAll(tc.name, " ", "-") + "-" + randHex(t, 6)
+			}
+			require.NoError(t, setWithin(t, b, key, []byte(tc.value)))
+			got, err := getWithin(t, b, key)
+			require.NoError(t, err)
+			assert.Equal(t, []byte(tc.value), got)
+		})
+	}
+}
+
+// TestKeychainSet_RoundTripsMaxSizeValue checks that a value of maxSecretSize
+// bytes is stored, read back, and updated in place under the same key.
+func TestKeychainSet_RoundTripsMaxSizeValue(t *testing.T) {
+	b := newTestKeychain(t)
+	key := "cfgms/session/max-" + randHex(t, 6)
+
+	maxValue := func() string {
+		raw := make([]byte, 1920)
+		_, err := rand.Read(raw)
+		require.NoError(t, err)
+		value := base64.StdEncoding.EncodeToString(raw)
+		require.Len(t, value, maxSecretSize)
+		return value
+	}
+
+	first := maxValue()
+	require.NoError(t, setWithin(t, b, key, []byte(first)))
+	got, err := getWithin(t, b, key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(first), got)
+
+	second := maxValue()
+	require.NotEqual(t, first, second)
+	require.NoError(t, setWithin(t, b, key, []byte(second)))
+	got, err = getWithin(t, b, key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(second), got)
+}
+
+// TestKeychainSet_FailureIsReported checks that a write to a named keychain
+// that is not a keychain is an error that does not carry the value, and that
+// the value is not stored in another keychain instead.
+func TestKeychainSet_FailureIsReported(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T, path string)
+	}{
+		{"file that is not a keychain", writeNotKeychain},
+		{"missing file", func(*testing.T, string) {}},
+		{"directory", func(t *testing.T, path string) { require.NoError(t, os.Mkdir(path, 0o700)) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "not-a-keychain.keychain-db")
+			tc.build(t, path)
+			bin, err := exec.LookPath("security")
+			require.NoError(t, err)
+			b := &keychainBackend{bin: bin, keychain: path, defaultKeychain: path}
+			marker := "MARK" + randHex(t, 12)
+			value := "secret-" + marker
+			key := "cfgms/session/fail-" + randHex(t, 6)
+
+			err = setWithin(t, b, key, []byte(value))
+			require.Error(t, err)
+			t.Logf("backend error for set: %v", err)
+			assert.NotContains(t, err.Error(), value)
+			assert.NotContains(t, err.Error(), marker)
+
+			// Given a keychain it cannot open, the tool writes to the user's
+			// default keychain. An attribute-only search of the user's search
+			// list shows whether that happened; a stray item is removed again.
+			// A search list that cannot be searched proves nothing either way.
+			out, findErr := securityOutput(bin, "find-generic-password", "-s", serviceName, "-a", key)
+			switch {
+			case findErr == nil:
+				_, _ = securityOutput(bin, "delete-generic-password", "-s", serviceName, "-a", key)
+				t.Error("the item was stored in a keychain of the user's search list although the named keychain is not a keychain")
+			case !isItemNotFound(exitStatus(findErr), out):
+				t.Logf("the user's search list could not be searched for a stray item: %v: %s", findErr, out)
+			}
+		})
+	}
+}
+
+// TestKeychainSet_OptionLikeValuesRoundTrip checks that values that look like
+// options of the tool are stored as values.
+func TestKeychainSet_OptionLikeValuesRoundTrip(t *testing.T) {
+	b := newTestKeychain(t)
+	for _, value := range []string{"-w", "--", "-U -s other -a x", "-" + randHex(t, 8)} {
+		t.Run(value, func(t *testing.T) {
+			key := "cfgms/session/option-" + randHex(t, 6)
+			require.NoError(t, setWithin(t, b, key, []byte(value)))
+			got, err := getWithin(t, b, key)
+			require.NoError(t, err)
+			assert.Equal(t, []byte(value), got)
+		})
+	}
+}
+
+// TestKeychainSet_RefusedBeforeTheToolStarts checks that a key or value the
+// tool cannot take is refused without starting the tool.
+func TestKeychainSet_RefusedBeforeTheToolStarts(t *testing.T) {
+	b := &keychainBackend{bin: filepath.Join(t.TempDir(), "no-such-tool")}
+
+	for _, tc := range []struct{ name, key, value string }{
+		{"value with a line break", "cfgms/session/k", "line1\nline2"},
+		{"key with a line break", "cfgms/session/k\n", "v"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := b.set(tc.key, []byte(tc.value))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "printable ASCII")
+			assert.NotContains(t, err.Error(), "no-such-tool", "a start failure would name the tool")
+		})
+	}
+}
+
+// TestKeychainSet_StartFailureIsAnError checks that a tool that cannot be
+// started is an error that does not carry the value.
+func TestKeychainSet_StartFailureIsAnError(t *testing.T) {
+	b := &keychainBackend{bin: filepath.Join(t.TempDir(), "no-such-tool")}
+	value := "secret-" + randHex(t, 12)
+
+	err := b.set("cfgms/session/k", []byte(value))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no-such-tool")
+	assert.NotContains(t, err.Error(), value)
+}
+
+// TestKeychainSet_WritesToTheNamedKeychain checks that set writes to the
+// keychain the backend names and to no other.
+func TestKeychainSet_WritesToTheNamedKeychain(t *testing.T) {
+	a := newTestKeychain(t)
+	c := newTestKeychain(t)
+	key := "cfgms/session/named-" + randHex(t, 6)
+	value := "NAMED-" + randHex(t, 24)
+
+	require.NoError(t, setWithin(t, a, key, []byte(value)))
+	got, err := getWithin(t, a, key)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(value), got)
+
+	_, err = getWithin(t, c, key)
+	assert.True(t, errors.Is(err, errSecretNotFound), "the other keychain must not hold the item, got: %v", err)
 }
