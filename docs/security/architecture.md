@@ -380,6 +380,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `osquery:execute` | `POST /api/v1/osquery/query` | — | `403` |
 | `steward:execute-scripts` | `POST /api/v1/runs/script`, `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` | `POST /api/v1/runs/command`, `DELETE /api/v1/runs/{run_id}` | `403` |
 | `script:admin` | `PUT /api/v1/scripts/{id}/privilege` | `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` | `403` |
+| `script:publish` | `POST /api/v1/scripts`, `POST /api/v1/scripts/{id}/versions` | — | `403` |
 | `hyperv-profile:create` | `POST /api/v1/hyperv/profiles` | — | `403` |
 | `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
 | `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |

@@ -1034,6 +1034,7 @@ Code-delivery permissions (every `requirePermission` route in `features/controll
 | `jobs:write` | `routes_jobs.go` | rolling config rollout (`CommandSyncConfig` batches) |
 | `steward:execute-scripts` | `routes_runs.go`, `routes_stewards.go` | scripts and commands |
 | `script:admin` | `routes_scripts.go` | script library privilege |
+| `script:publish` | `routes_scripts.go` | script library versions |
 | `module:approve` | `routes_module_approvals.go` | module bundles |
 | `terminal:create` | `routes_terminal.go` | terminal session |
 | `installer:upload` | `routes_installer_artifacts.go` | installer artifacts |

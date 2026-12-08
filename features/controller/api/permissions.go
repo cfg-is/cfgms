@@ -342,6 +342,7 @@ var automationPermissions = []string{
 	"content-library:set-mode",
 	"content-library:read",
 	"workflow:publish",
+	"script:publish",
 	"rollout-automation:set",
 	"rollout-automation:read",
 	"rollout-credential:create",

@@ -79,7 +79,17 @@ var (
 	ErrVersionExists = errors.New("script version already exists")
 	// ErrBeforeStoreRequired is returned when PublishOptions.BeforeStore is nil.
 	ErrBeforeStoreRequired = errors.New("publish requires a BeforeStore hook")
+	// ErrPublishIncomplete is returned, wrapping the cause, when the version entry
+	// is in the store with this request's content but a later step failed: moving
+	// the latest pointer, decoding the stored record or reading it back. The
+	// version is in the library; an identical re-publish completes the publish.
+	ErrPublishIncomplete = errors.New("script version stored but the publish did not complete")
 )
+
+// publishIncomplete wraps cause as ErrPublishIncomplete, keeping cause in the chain.
+func publishIncomplete(cause error) error {
+	return fmt.Errorf("%w: %w", ErrPublishIncomplete, cause)
+}
 
 const (
 	maxPublishContentBytes   = 1 << 20
@@ -139,9 +149,11 @@ func (t *TenantScriptRepository) Publish(ctx context.Context, tenantID string, i
 	if err != nil {
 		return PublishResult{}, err
 	}
+	// The version entry is stored from here on, so a failed read-back is an
+	// incomplete publish rather than a failed one.
 	stored, err := tenantRepo.Get(vs.Metadata.ID, vs.Metadata.Version.String())
 	if err != nil {
-		return PublishResult{}, fmt.Errorf("failed to read the published version: %w", err)
+		return PublishResult{}, publishIncomplete(fmt.Errorf("failed to read the published version: %w", err))
 	}
 	return PublishResult{Script: stored, Created: created}, nil
 }
