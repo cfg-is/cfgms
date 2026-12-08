@@ -285,13 +285,7 @@ raftIsLeader := haManager.IsRaftLeader() //architecture:allow-raw-leader -- <rea
 
 ### Architecture Checker: No Python Under Core Product Paths
 
-`make check-architecture` runs `scripts/check-no-python-in-core.sh`, which fails if any tracked `.py` file exists under `cmd/`, `pkg/`, `features/`, `api/`, `web/`, or `test/` — the core-product/shipped path set (`api/` is the proto contract, `web/` the shipped frontend, `test/` the product test tree).
-
-**The rule:** a `.py` file may not be tracked under any of those six trees. There is no annotation escape hatch — unlike the raw-leader rule above, there is no legitimate reason for Python in a shipped or product-test surface. Tracked Python belongs under `.claude/` (agent tooling) or `scripts/` (dev tooling) instead.
-
-**Why:** CFGMS's core product and shipped surfaces are Go (and, for `web/`, TypeScript). A stray `.py` file under one of these trees signals tooling that leaked into product code rather than staying in the dev-tooling trees where it belongs.
-
-**Where enforced:** locally via `make check-architecture`; in CI via `.github/workflows/test-suite.yml`'s `changes` job, which runs the check unconditionally on every `pull_request` and publishes a `no_python_ok` output that the `unit-tests` aggregator gates on.
+Never track a `.py` file under `cmd/`, `pkg/`, `features/`, `api/`, `web/` or `test/`; there is no annotation escape hatch. Python tooling belongs under `scripts/` or `.claude/`. Enforced by `scripts/check-no-python-in-core.sh` in `make check-architecture` and CI.
 
 ### Modules
 
@@ -344,20 +338,6 @@ Tests MUST be placed in the correct location based on what they test.
 `test/integration/transport/` and `test/e2e/` filenames must NEVER reference a specific protocol. If a test is protocol-specific, it belongs in `pkg/*/providers/{name}/`.
 
 ## Code Organization
-
-```text
-cmd/           # CLI applications (controller, steward, cfg)
-api/proto/     # Protocol buffer definitions
-pkg/           # Shared packages and central providers
-  transport/quic/    # QUIC transport adapter for gRPC
-  controlplane/      # Control plane provider (gRPC)
-  dataplane/         # Data plane provider (gRPC)
-  storage/interfaces/  # Storage contracts (import these)
-  storage/providers/   # Storage implementations (don't import directly)
-features/      # Business logic
-test/          # Integration and E2E tests
-docs/          # Documentation
-```
 
 ### Anti-Patterns
 
