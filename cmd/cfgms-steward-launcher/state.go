@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
 // Layout describes the on-disk binary layout the launcher manages.
@@ -18,6 +22,7 @@ import (
 //	<Root>/
 //	    cfgms-steward-launcher.exe   ← the OS service binary
 //	    state.json                    ← {current, previous} written atomically
+//	    state.lock                    ← cross-process lock for state.json updates
 //	    versions/
 //	        <name1>/cfgms-steward(.exe)
 //	        <name2>/cfgms-steward(.exe)
@@ -51,6 +56,9 @@ type Layout struct {
 	// never opens this file directly — only exec's it — so the lookup
 	// happens just before fork.
 	StewardBinaryName string
+
+	// lockTimeout bounds the wait for the state lock; zero means stateLockTimeout.
+	lockTimeout time.Duration
 }
 
 // pointerState is the JSON document persisted to state.json. Older
@@ -74,6 +82,9 @@ type pointerState struct {
 // StatePath returns the path of the single JSON document that records
 // both the active version and the previous-good version.
 func (l Layout) StatePath() string { return filepath.Join(l.Root, "state.json") }
+
+// StateLockPath returns the path of the lock file that serialises state.json updates.
+func (l Layout) StateLockPath() string { return filepath.Join(l.Root, "state.lock") }
 
 // CurrentPath returns the path of the legacy single-line pointer file
 // recording the active version name. Kept for the one-time migration
@@ -209,6 +220,32 @@ func (l Layout) saveState(ps pointerState) error {
 	return nil
 }
 
+// stateLockTimeout bounds how long a state.json update waits for another holder.
+const stateLockTimeout = 10 * time.Second
+
+// withStateLock runs fn while holding the cross-process state lock, so a
+// read-modify-write of state.json in the launcher and one in a swap never
+// interleave and lose an update.
+func (l Layout) withStateLock(fn func() error) error {
+	// #nosec G301 -- the launcher root holds public executable versions and
+	// pointer metadata that the steward service must traverse/read.
+	if err := os.MkdirAll(l.Root, 0o755); err != nil {
+		return fmt.Errorf("launcher: lock state: %w", err)
+	}
+	timeout := l.lockTimeout
+	if timeout <= 0 {
+		timeout = stateLockTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	unlock, err := atomicfile.LockFile(ctx, l.StateLockPath())
+	if err != nil {
+		return fmt.Errorf("launcher: lock state: %w", err)
+	}
+	defer unlock()
+	return fn()
+}
+
 // readLegacyPointer reads a deprecated single-line pointer file.
 // Returns "" on os.IsNotExist so callers can treat "no legacy file"
 // as "no pointer" without distinguishing it from "couldn't read."
@@ -250,21 +287,23 @@ func (l Layout) WriteCurrent(version string) error {
 	if err := validateVersion(version); err != nil {
 		return err
 	}
-	ps, err := l.loadState()
-	if err != nil {
-		return err
-	}
-	if ps.Current != "" && ps.Current != version {
-		ps.Previous = ps.Current
-		// Changing to a new version: the incoming binary enters probation
-		// regardless of any prior known-good marker. Clearing here ensures
-		// a controller-pushed security patch (vB) cannot be rolled back to
-		// a known-good-but-vulnerable vA if vB fast-exits (Issue #2033 AC6).
-		ps.KnownGood = ""
-		ps.KnownGoodHash = ""
-	}
-	ps.Current = version
-	return l.saveState(ps)
+	return l.withStateLock(func() error {
+		ps, err := l.loadState()
+		if err != nil {
+			return err
+		}
+		if ps.Current != "" && ps.Current != version {
+			ps.Previous = ps.Current
+			// Changing to a new version: the incoming binary enters probation
+			// regardless of any prior known-good marker. Clearing here ensures
+			// a controller-pushed security patch (vB) cannot be rolled back to
+			// a known-good-but-vulnerable vA if vB fast-exits (Issue #2033 AC6).
+			ps.KnownGood = ""
+			ps.KnownGoodHash = ""
+		}
+		ps.Current = version
+		return l.saveState(ps)
+	})
 }
 
 // Rollback swaps current and previous: the previously-recorded version
@@ -274,20 +313,28 @@ func (l Layout) WriteCurrent(version string) error {
 //
 // Returns the name of the newly-active version on success.
 func (l Layout) Rollback() (string, error) {
-	ps, err := l.loadState()
+	var newCurrent string
+	err := l.withStateLock(func() error {
+		ps, err := l.loadState()
+		if err != nil {
+			return err
+		}
+		if ps.Previous == "" {
+			return errors.New("launcher: no previous version recorded — nothing to roll back to")
+		}
+		newPS := pointerState{
+			Current:             ps.Previous,
+			Previous:            ps.Current,
+			ConsecutiveFailures: ps.ConsecutiveFailures, // preserve counter across rollback
+		}
+		if err := l.saveState(newPS); err != nil {
+			return err
+		}
+		newCurrent = newPS.Current
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	if ps.Previous == "" {
-		return "", errors.New("launcher: no previous version recorded — nothing to roll back to")
-	}
-	newPS := pointerState{
-		Current:             ps.Previous,
-		Previous:            ps.Current,
-		ConsecutiveFailures: ps.ConsecutiveFailures, // preserve counter across rollback
-	}
-	if err := l.saveState(newPS); err != nil {
-		return "", err
-	}
-	return newPS.Current, nil
+	return newCurrent, nil
 }
