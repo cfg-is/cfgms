@@ -21,6 +21,12 @@ import (
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
+// requeueEveryDispatched is a RequeueStale timeout that every dispatched
+// entry exceeds, even when the clock has not moved since the dispatch
+// (Windows clock ticks are coarse). RequeueStale re-queues an entry only
+// when its age is strictly greater than the timeout, so 0 is not enough.
+const requeueEveryDispatched = -time.Nanosecond
+
 // pinPrepareEnv is a dispatcher over a real tenant script library, a real queue
 // (its store is kept so the test can run the stale re-queue pass) and a real run
 // manager as the completion sink.
@@ -158,7 +164,7 @@ func (e *pinPrepareEnv) requireEnded(t *testing.T, runID, device, reason string,
 func (e *pinPrepareEnv) requireNothingQueued(t *testing.T, device string) {
 	t.Helper()
 	assert.Zero(t, e.q.GetQueueDepth(device))
-	_, err := e.qstore.RequeueStale(0)
+	_, err := e.qstore.RequeueStale(requeueEveryDispatched)
 	require.NoError(t, err)
 	assert.Zero(t, e.q.GetQueueDepth(device), "a maintenance pass finds nothing to re-queue")
 	assert.False(t, e.lockHeld(device), "the device slot is free")
@@ -186,7 +192,7 @@ func (e *pinPrepareEnv) requireRetryable(t *testing.T, runID, device string) {
 	assert.Empty(t, job.ResultCode)
 	require.Equal(t, 1, e.q.GetQueueDepth(device), "the entry stays")
 	assert.False(t, e.lockHeld(device))
-	n, err := e.qstore.RequeueStale(0)
+	n, err := e.qstore.RequeueStale(requeueEveryDispatched)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "maintenance re-queues it")
 }
