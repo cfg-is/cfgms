@@ -331,7 +331,9 @@ func containsFold(slice []string, s string) bool {
 // ValidateJSON validates JSON content for safety, tracking structural depth via
 // json.Decoder token walking. String literals containing bracket characters do
 // not contribute to depth. Per-string length is measured against the
-// post-unescape decoded rune count.
+// post-unescape decoded rune count. The optional rule "max_string_length:<n>"
+// replaces the default per-string cap for this call; a malformed or non-positive
+// <n> keeps the default cap.
 func (v *Validator) ValidateJSON(result *ValidationResult, field, value string, rules ...string) {
 	if value == "" && v.hasRule(rules, "required") {
 		result.AddError(field, value, "required", "field is required")
@@ -342,6 +344,7 @@ func (v *Validator) ValidateJSON(result *ValidationResult, field, value string, 
 		return
 	}
 
+	maxString := v.jsonStringCap(rules)
 	dec := json.NewDecoder(strings.NewReader(value))
 	depth := 0
 	for {
@@ -353,24 +356,42 @@ func (v *Validator) ValidateJSON(result *ValidationResult, field, value string, 
 			result.AddError(field, "", "json_syntax", "invalid JSON: "+err.Error())
 			return
 		}
-		switch t := tok.(type) {
-		case json.Delim:
-			if t == '{' || t == '[' {
-				depth++
-				if depth > v.maxJSONDepth {
-					result.AddError(field, "", "max_depth", "JSON structure too deeply nested")
-					return
-				}
-			} else {
-				depth--
-			}
-		case string:
-			if utf8.RuneCountInString(t) > v.maxJSONStringLength {
-				result.AddError(field, "", "json_string_length", "JSON contains oversized string values")
-				return
-			}
+		if !v.checkJSONToken(result, field, tok, &depth, maxString) {
+			return
 		}
 	}
+}
+
+// checkJSONToken applies the depth and string-length limits to one token and
+// reports whether the walk may continue; it records the error when it may not.
+func (v *Validator) checkJSONToken(result *ValidationResult, field string, tok json.Token, depth *int, maxString int) bool {
+	switch t := tok.(type) {
+	case json.Delim:
+		if t == '{' || t == '[' {
+			*depth++
+			if *depth > v.maxJSONDepth {
+				result.AddError(field, "", "max_depth", "JSON structure too deeply nested")
+				return false
+			}
+		} else {
+			*depth--
+		}
+	case string:
+		if utf8.RuneCountInString(t) > maxString {
+			result.AddError(field, "", "json_string_length", "JSON contains oversized string values")
+			return false
+		}
+	}
+	return true
+}
+
+// jsonStringCap returns the per-string rune cap of one ValidateJSON call: the
+// "max_string_length:<n>" rule when it holds a positive integer, else the default.
+func (v *Validator) jsonStringCap(rules []string) int {
+	if n := v.getRuleInt(rules, "max_string_length"); n > 0 {
+		return n
+	}
+	return v.maxJSONStringLength
 }
 
 // Helper methods for rule processing
