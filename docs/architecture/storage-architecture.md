@@ -454,7 +454,11 @@ renames or narrows it. The contract has four rules:
    across a rolling deploy:
    - a new index on an existing table uses `CREATE INDEX CONCURRENTLY`, as its own
      statement and never inside a transaction, because Postgres refuses
-     `CREATE INDEX CONCURRENTLY` inside a transaction block;
+     `CREATE INDEX CONCURRENTLY` inside a transaction block. A store constructor issues
+     it only in the online phase of `createSchemaUnderAdvisoryLockThenOnline`
+     (`schema_advisory_lock.go`), never in a create phase: no `CONCURRENTLY` statement
+     runs while a schema advisory lock is held or awaited (see
+     [Online index builds at start-up](#online-index-builds-at-start-up));
    - a new foreign key or check constraint is added `NOT VALID` and validated in a later
      statement; a unique or primary key constraint uses `USING INDEX` on an index built
      beforehand with `CONCURRENTLY`;
@@ -466,6 +470,38 @@ renames or narrows it. The contract has four rules:
 A failed `CREATE INDEX CONCURRENTLY` leaves an INVALID index. `CREATE INDEX IF NOT
 EXISTS` then skips it, because the name exists. An invalid index must be dropped and
 rebuilt as its own contract-class change; start-up does not repair it.
+
+### Online index builds at start-up
+
+A store constructor creates its schema under a session advisory lock taken with a
+blocking `pg_advisory_lock`, so nodes that start together create a store's tables one
+at a time. A concurrent index build cannot run there. It waits for every session that
+holds an older snapshot, a session blocked in `pg_advisory_lock` holds one, and the
+node running the build releases the lock only after the build returns. Postgres sees no
+cycle and nothing times out, so every starting node stalls.
+
+`createSchemaUnderAdvisoryLockThenOnline` therefore runs a store's schema in two
+phases:
+
+1. The create phase runs under the store's schema lock, as
+   `createSchemaUnderAdvisoryLock` does, and releases the lock.
+2. The online phase then runs the store's `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT
+   EXISTS` statements, each as its own statement, under `pg_try_advisory_lock` on a
+   second key that must differ from the schema lock. The try-lock never waits. A node
+   that does not obtain it skips the phase and starts while another node builds the
+   index, so an index added this way is one the store does not depend on for
+   correctness. Statements go through `lockSafe`, so a valid existing index issues
+   nothing.
+
+No `CONCURRENTLY` statement runs while a schema advisory lock is held or awaited by the
+node that issues it, and nothing ever waits on the online lock. A build can still wait
+briefly for another node that is blocked on a different store's schema lock; the holder
+of that lock never waits on the build, so the wait ends when that store's create phase
+does. A store that takes its schema lock inline moves to this helper in the change that gives
+it an online index. `TestCreateSchemaThenOnline_ConcurrentStartOnFreshSchema` starts
+four nodes at once on a fresh schema with a time limit, and
+`TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls` shows that a build inside
+the lock runs into that limit.
 
 ### Contract steps and the floor
 
@@ -513,7 +549,11 @@ only when the change that adds it records it at a `SchemaVersion` above 1.
 
 A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
-is not a way around that, because it may only shrink.
+is not a way around that, because it may only shrink. In a store constructor the online
+form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
+`createSchemaUnderAdvisoryLockThenOnline`, which runs after the store's schema advisory
+lock is released; no `CONCURRENTLY` statement runs while a schema advisory lock is held
+or awaited.
 
 ### Grandfathering
 
@@ -554,6 +594,9 @@ Review-only:
 - Rule 1 beyond what the existing test suites exercise: the compat run proves the two
   revisions pass each other's tests, not that every column access is compatible.
 - Whether a contract step's `UnusedSince` names the right version.
+- Whether a `CONCURRENTLY` statement sits in a create phase (under a schema advisory
+  lock) rather than in the online phase of `createSchemaUnderAdvisoryLockThenOnline`:
+  no tool checks it.
 
 The operator view of this contract is in the
 [rolling cluster upgrade runbook](../operations/rolling-cluster-upgrade.md#mixed-version-rollout-n-and-n-1).
