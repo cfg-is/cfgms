@@ -239,7 +239,7 @@ func (r *authenticatorRecord) setKeychainKey(ctx context.Context, store secretsi
 		Key:   item,
 		Value: base64.StdEncoding.EncodeToString(der),
 	}); err != nil {
-		return fmt.Errorf("failed to write the authenticator key to the OS keychain: %w", err)
+		return newSecretStoreError("failed to write the authenticator key to the OS keychain", err)
 	}
 	r.KeyPKCS8, r.KeyProvider, r.KeyName = nil, "", ""
 	r.KeychainKey = item
@@ -268,7 +268,7 @@ func (r *authenticatorRecord) keychainSigner() (crypto.Signer, error) {
 			return nil, fmt.Errorf("authenticator %q: its key is missing from the OS keychain; delete it with "+
 				"'cfg authenticator delete %s --force' and create it again", r.Name, r.Name)
 		}
-		return nil, fmt.Errorf("authenticator %q: read OS keychain: %w", r.Name, err)
+		return nil, newSecretStoreError(fmt.Sprintf("authenticator %q: read OS keychain", r.Name), err)
 	}
 	der, err := base64.StdEncoding.DecodeString(secret.Value)
 	if err != nil {
@@ -291,7 +291,7 @@ func (r *authenticatorRecord) deleteKeychainKey() error {
 		return fmt.Errorf("authenticator %q: the OS keychain that holds its key is not available now", r.Name)
 	}
 	if err := store.DeleteSecret(context.Background(), r.KeychainKey); err != nil && !errors.Is(err, secretsif.ErrSecretNotFound) {
-		return fmt.Errorf("authenticator %q: delete OS keychain item: %w", r.Name, err)
+		return newSecretStoreError(fmt.Sprintf("authenticator %q: delete OS keychain item", r.Name), err)
 	}
 	return nil
 }
