@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -624,4 +625,17 @@ func TestCredentialRequestSigningCertCmd_BundlePresenceStillRelays(t *testing.T)
 func TestCredentialRequestSigningCertCmd_HelpNamesBundle(t *testing.T) {
 	assert.Contains(t, credentialRequestSigningCertCmd.Long, "--bundle")
 	assert.NotContains(t, credentialRequestSigningCertCmd.Long, "or active session")
+}
+
+func TestResolveSigningCredentialRef_StoreErrorTextIsEscaped(t *testing.T) {
+	origSelector := signingCredentialSelector
+	signingCredentialSelector = ""
+	t.Cleanup(func() { signingCredentialSelector = origSelector })
+	fault := errors.New(storeFaultText)
+	store := newFaultingSessionStore()
+	store.getErr = fault
+	overrideSessionStore(t, store)
+
+	_, err := resolveSigningCredentialRef()
+	assertStoreTextEscaped(t, err, fault)
 }

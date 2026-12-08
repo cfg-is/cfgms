@@ -54,8 +54,9 @@ const keyringProbePrefix = "cfgms/probe/"
 // runtime.Goexit: that would end the worker.
 var addKey = unix.AddKey
 
-// keyctlSearch is the keyctl(KEYCTL_SEARCH) call behind keyringBackend.get. It
-// is a package variable so that a test can make the kernel refuse the lookup.
+// keyctlSearch is the keyctl(KEYCTL_SEARCH) call behind keyringBackend.get and
+// keyringBackend.del. It is a package variable so that a test can make the
+// kernel refuse the lookup.
 // Like addKey, it is called on the keyring worker thread, so a replacement must
 // not call t.FailNow or runtime.Goexit.
 var keyctlSearch = unix.KeyctlSearch
@@ -497,10 +498,15 @@ func (b *keyringBackend) del(key string) error {
 
 // unlinkKeyringKey is the body of del; it runs on the keyring worker.
 func unlinkKeyringKey(key string) error {
-	id, err := unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
+	id, err := keyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
 	if err != nil {
-		// Absent key is not an error.
-		return nil
+		// Only ENOKEY means the key is absent, which is not an error. Any other
+		// error (access denied, a refused syscall, a revoked or expired key)
+		// leaves the key possibly in place, so the delete has failed.
+		if errors.Is(err, unix.ENOKEY) {
+			return nil
+		}
+		return fmt.Errorf("keyctl search: %w", err)
 	}
 	if _, err := unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0); err != nil {
 		return fmt.Errorf("keyctl unlink: %w", err)
