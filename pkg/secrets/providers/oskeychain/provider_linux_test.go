@@ -99,10 +99,64 @@ func TestLinuxKeyringFallback(t *testing.T) {
 	assert.Error(t, err, "secret must be gone after delete")
 }
 
-// sessionKeyringContents returns the raw key-ID listing of the kernel session
-// keyring, and false when the keyring cannot be read on this host.
+// workerSessionKeyringID looks up the session keyring of the keyring worker
+// thread, the keyring the backend really uses. Session keyrings are per thread,
+// so the same lookup from a test goroutine could see another keyring.
+func workerSessionKeyringID(create bool) (int, error) {
+	var id int
+	var err error
+	onKeyringThread(func() { id, err = unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, create) })
+	return id, err
+}
+
+// workerKeyringSearch searches the keyring worker's session keyring for a
+// "user" key with description.
+func workerKeyringSearch(description string) error {
+	var err error
+	onKeyringThread(func() {
+		_, err = unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, description, 0)
+	})
+	return err
+}
+
+// skipUnlessKeyringTakesWrite adds and unlinks a test-owned throwaway key in the
+// keyring worker's session keyring, through the unwrapped syscall, and skips the
+// test when the add is refused. Both steps run as one job on the worker, so they
+// address the keyring the backend writes to.
+func skipUnlessKeyringTakesWrite(t *testing.T, purpose string) {
+	t.Helper()
+	own := "cfgms/test/write-precheck-" + randHex(t, 8)
+	var addErr, unlinkErr error
+	onKeyringThread(func() {
+		var id int
+		if id, addErr = unix.AddKey(keyringType, own, []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING); addErr != nil {
+			return
+		}
+		_, unlinkErr = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
+	})
+	if addErr != nil {
+		// Justified skip: whether the kernel session keyring takes a write is a
+		// property of the host and its seccomp filter (the agent containers
+		// refuse add_key), not of the test. The GitHub-hosted Linux runners take
+		// the write and run the test.
+		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise %s", addErr, purpose)
+	}
+	require.NoError(t, unlinkErr, "the test's own throwaway key must unlink")
+}
+
+// sessionKeyringContents returns the raw key-ID listing of the keyring worker's
+// session keyring, and false when the keyring cannot be read on this host.
 func sessionKeyringContents(t *testing.T) ([]byte, bool) {
 	t.Helper()
+	var raw []byte
+	var ok bool
+	onKeyringThread(func() { raw, ok = readSessionKeyringListing() })
+	return raw, ok
+}
+
+// readSessionKeyringListing is the body of sessionKeyringContents; it runs on
+// the keyring worker and must not call t.FailNow or onKeyringThread.
+func readSessionKeyringListing() ([]byte, bool) {
 	id, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true)
 	if err != nil {
 		return nil, false
@@ -238,7 +292,7 @@ func TestKeyringAvailable_RefusedAddKeyIsUnavailable(t *testing.T) {
 
 	assert.False(t, kr.available(), "a keyring that refuses add_key must report unavailable")
 
-	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err == nil {
+	if _, err := workerSessionKeyringID(true); err == nil {
 		// Where the lookup succeeds, the answer above can only come from the
 		// write probe.
 		assert.Equal(t, 1, *refused, "the probe must try exactly one write")
@@ -296,18 +350,9 @@ type addKeyCall struct {
 // adding one throwaway "user" key, and leaves the keyring as it found it.
 func TestKeyringAvailable_ProbeWritesAndLeavesNoKey(t *testing.T) {
 	// The test's own throwaway key, through the unwrapped syscall, decides
-	// whether this host can run the success path at all.
-	own := "cfgms/test/probe-precheck-" + randHex(t, 8)
-	id, err := unix.AddKey(keyringType, own, []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING)
-	if err != nil {
-		// Justified skip: whether the kernel session keyring takes a write is a
-		// property of the host and its seccomp filter, not of the test. The
-		// GitHub-hosted Linux runners take the write and run this test; the
-		// refusal path is covered on every host by the two tests around it.
-		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise the write probe's success path", err)
-	}
-	_, err = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
-	require.NoError(t, err, "the test's own throwaway key must unlink")
+	// whether this host can run the success path at all. The refusal path is
+	// covered on every host by the two tests around this one.
+	skipUnlessKeyringTakesWrite(t, "the write probe's success path")
 
 	var calls []addKeyCall
 	old := addKey
@@ -335,7 +380,7 @@ func TestKeyringAvailable_ProbeWritesAndLeavesNoKey(t *testing.T) {
 		assert.Positive(t, probe.payloadLen, "a user key needs a non-empty payload")
 		assert.Equal(t, unix.KEY_SPEC_SESSION_KEYRING, probe.ringID)
 
-		_, err := unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, probe.description, 0)
+		err := workerKeyringSearch(probe.description)
 		require.ErrorIs(t, err, unix.ENOKEY, "the probe key must be gone from the session keyring")
 	})
 	require.True(t, readable, "the session keyring must be readable where it takes a write")
@@ -345,7 +390,7 @@ func TestKeyringAvailable_ProbeWritesAndLeavesNoKey(t *testing.T) {
 // TestKeyringAvailable_ProbeNamesAreUnique pins that two probes never share a
 // key description, so concurrent probes cannot unlink each other's key.
 func TestKeyringAvailable_ProbeNamesAreUnique(t *testing.T) {
-	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err != nil {
+	if _, err := workerSessionKeyringID(true); err != nil {
 		// Justified skip: the probe stops at the lookup on a host without a
 		// session keyring, so it never names a key there.
 		t.Skipf("kernel session keyring cannot be looked up on this host (%v); the probe never reaches add_key", err)
@@ -388,29 +433,31 @@ func TestProviderUnavailableWhenKeyringRefusesWrites(t *testing.T) {
 	assert.Nil(t, store)
 }
 
+// joinAnonymousSessionKeyring makes the calling thread join a new anonymous
+// session keyring and returns its serial: KEYCTL_JOIN_SESSION_KEYRING with a
+// NULL name. unix.KeyctlJoinSessionKeyring cannot do this: it always passes a
+// name pointer, and the kernel refuses an empty name with EINVAL.
+func joinAnonymousSessionKeyring() (int, error) {
+	id, _, errno := unix.Syscall(unix.SYS_KEYCTL, unix.KEYCTL_JOIN_SESSION_KEYRING, 0, 0)
+	if errno != 0 {
+		return -1, errno
+	}
+	return int(id), nil
+}
+
 // TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings is the
 // [REQUIRED TEST] that a secret stored from one goroutine is found from another
 // even when the two calling threads have different session keyrings: set is
-// called from a thread that joined a session keyring of its own, and get and
-// del from the test's thread.
+// called from a thread that joined a new anonymous session keyring of its own,
+// and get and del from the test's thread.
 func TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings(t *testing.T) {
-	// Locked so the precheck's add and unlink, and the session keyring compared
-	// below, all belong to one thread. Its credentials change only through
-	// keyring lookups, as any keyring caller's do, so it may be unlocked again.
+	skipUnlessKeyringTakesWrite(t, "a keyring round trip")
+
+	// Locked and never unlocked. On a thread with no session keyring, even a
+	// lookup that may not create installs the per-user session keyring on it,
+	// so the test goroutine returns still locked and the runtime ends its
+	// thread rather than handing the changed credentials to another goroutine.
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	own := "cfgms/test/thread-precheck-" + randHex(t, 8)
-	id, err := unix.AddKey(keyringType, own, []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING)
-	if err != nil {
-		// Justified skip: whether the kernel session keyring takes a write is a
-		// property of the host and its seccomp filter, not of the test. The
-		// GitHub-hosted Linux runners take the write and run this test.
-		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise a keyring round trip", err)
-	}
-	_, err = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
-	require.NoError(t, err, "the test's own throwaway key must unlink")
-
 	testRing, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false)
 	require.NoError(t, err)
 
@@ -436,7 +483,7 @@ func TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings(t *testing.
 		runtime.LockOSThread()
 		var o otherThread
 		defer func() { res <- o }()
-		if _, o.joinErr = unix.KeyctlJoinSessionKeyring(""); o.joinErr != nil {
+		if _, o.joinErr = joinAnonymousSessionKeyring(); o.joinErr != nil {
 			return
 		}
 		if o.ring, o.ringErr = unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false); o.ringErr != nil {
@@ -449,10 +496,10 @@ func TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings(t *testing.
 	o := <-res
 
 	if o.joinErr != nil {
-		// Justified skip: joining a new session keyring is refused by some
-		// kernels and seccomp filters; without it the two threads share one
-		// session keyring and the test cannot show anything.
-		t.Skipf("cannot join a new session keyring on this host (keyctl join: %v)", o.joinErr)
+		// Justified skip: a host may refuse KEYCTL_JOIN_SESSION_KEYRING (a
+		// seccomp filter, or a key quota that is full); without the join the two
+		// threads share one session keyring and the test cannot show anything.
+		t.Skipf("cannot join a new anonymous session keyring on this host (keyctl join: %v)", o.joinErr)
 	}
 	require.NoError(t, o.ringErr, "the joined session keyring must be readable")
 	require.True(t, o.finished)
