@@ -2153,3 +2153,326 @@ describe('TriggerPanel — create while the tenant list is loading', () => {
     expect(posts(sent, '/api/v1/triggers')).toHaveLength(0)
   })
 })
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
+function sentBody(method: string): Record<string, unknown> {
+  const call = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === method)
+  expect(call).toBeDefined()
+  return JSON.parse(String((call?.[1] as RequestInit).body)) as Record<string, unknown>
+}
+
+const grantedTrigger = {
+  ...makeTrigger(),
+  workflow_version: '1.0.0',
+  setup_grant: { permissions: ['workflow:read', 'device:read'], set_by: 'acct-9', set_at: '2026-03-01T10:00:00Z' },
+}
+
+async function openEditOf(trigger: object) {
+  fetchMock.mockResolvedValueOnce(makeTriggersResponse([trigger]))
+  renderTriggerPanel()
+  await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+  fetchMock.mockResolvedValueOnce(jsonResponse(trigger))
+  fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+  await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+}
+
+describe('TriggerPanel — set-up grant (script API access)', () => {
+  it('shows who set the grant and when, and marks the row', async () => {
+    await openEditOf(grantedTrigger)
+    expect(screen.getByTestId('trigger-setup-grant-stamp')).toHaveTextContent('Set by acct-9 at 2026-03-01T10:00:00Z')
+    expect(screen.getAllByTestId('trigger-setup-grant-permission').map((e) => e.textContent)).toEqual([
+      'workflow:read',
+      'device:read',
+    ])
+    expect(screen.getByTestId('trigger-setup-grant-marker')).toHaveTextContent('set-up grant: 2')
+  })
+
+  it('sends the stored permissions back on an unchanged edit', async () => {
+    await openEditOf(grantedTrigger)
+    fetchMock.mockResolvedValueOnce(jsonResponse(grantedTrigger))
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([grantedTrigger]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    expect(sentBody('PUT').setup_grant).toEqual({ permissions: ['workflow:read', 'device:read'] })
+  })
+
+  it('adds and removes permissions and sends the changed list', async () => {
+    await openEditOf(grantedTrigger)
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: 'script:read' } })
+    fireEvent.click(screen.getByTestId('trigger-setup-grant-add'))
+    fetchMock.mockResolvedValueOnce(jsonResponse(grantedTrigger))
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([grantedTrigger]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    expect(sentBody('PUT').setup_grant).toEqual({ permissions: ['device:read', 'script:read'] })
+  })
+
+  it('sends no setup_grant once every permission is removed', async () => {
+    await openEditOf(grantedTrigger)
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    expect(screen.getByTestId('trigger-setup-grant-none')).toBeInTheDocument()
+    fetchMock.mockResolvedValueOnce(jsonResponse(grantedTrigger))
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([grantedTrigger]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    expect('setup_grant' in sentBody('PUT')).toBe(false)
+  })
+
+  it('refuses a blank, spaced or repeated permission id and one past 32', async () => {
+    await openEditOf(grantedTrigger)
+    const input = screen.getByTestId('trigger-setup-grant-input')
+    const add = screen.getByTestId('trigger-setup-grant-add')
+    fireEvent.click(add)
+    expect(screen.getByTestId('trigger-setup-grant-problem')).toHaveTextContent('Type a permission id')
+    fireEvent.change(input, { target: { value: 'a b' } })
+    fireEvent.click(add)
+    expect(screen.getByTestId('trigger-setup-grant-problem')).toHaveTextContent('no spaces')
+    fireEvent.change(input, { target: { value: 'device:read' } })
+    fireEvent.click(add)
+    expect(screen.getByTestId('trigger-setup-grant-problem')).toHaveTextContent('already listed')
+    for (let i = 0; i < 30; i++) {
+      fireEvent.change(input, { target: { value: `p:${i}` } })
+      fireEvent.click(add)
+    }
+    fireEvent.change(input, { target: { value: 'one:more' } })
+    fireEvent.click(add)
+    expect(screen.getByTestId('trigger-setup-grant-problem')).toHaveTextContent('at most 32')
+  })
+
+  it('creates a trigger with the typed permissions', async () => {
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-empty')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /new trigger/i }))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'n' } })
+    fireEvent.change(screen.getByTestId('trigger-workflow-input'), { target: { value: 'wf-1' } })
+    fireEvent.change(screen.getByTestId('trigger-version-input'), { target: { value: '1.0.0' } })
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: 'device:read' } })
+    fireEvent.click(screen.getByTestId('trigger-setup-grant-add'))
+    fetchMock.mockResolvedValueOnce(jsonResponse(makeTrigger(), 201))
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    expect(sentBody('POST').setup_grant).toEqual({ permissions: ['device:read'] })
+  })
+
+  it('shows a refusal reason in plain words and keeps the form open', async () => {
+    await openEditOf(grantedTrigger)
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: 'x', code: 'setup_grant_never_list' }, 403))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-error')).toBeInTheDocument())
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(/can never be in a set-up grant/i)
+    expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument()
+  })
+
+  it('has a plain sentence for every setup grant reason code', () => {
+    for (const code of [
+      'setup_grant_too_many',
+      'setup_grant_permission_invalid',
+      'setup_grant_with_grant_authority',
+      'setup_grant_unknown_permission',
+      'setup_grant_never_list',
+      'setup_grant_needs_presence',
+      'setup_grant_permission_held',
+      'setup_grant_permission_missing',
+      'setup_grant_unavailable',
+      'setup_grant_owner_only',
+    ]) {
+      expect(triggerReasonSentence(code)).not.toBe(code)
+    }
+  })
+
+  it('claims with the permissions typed in the claim dialog', async () => {
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([grantedTrigger]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-setup-grant-input'), { target: { value: 'device:read' } })
+    fireEvent.click(screen.getByTestId('claim-setup-grant-add'))
+    fetchMock.mockResolvedValueOnce(jsonResponse(grantedTrigger))
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(screen.queryByTestId('claim-confirm-btn')).toBeNull())
+    const body = sentBody('POST')
+    expect(body.workflow_version).toBe('1.0.0')
+    expect(body.setup_grant).toEqual({ permissions: ['device:read'] })
+  })
+})
+
+// ── Set-up grant edits never drop a grant silently (Epic #6621) ──────────────
+
+const storedGrant = { permissions: ['workflow:read', 'device:read'], set_by: 'acct-9', set_at: '2026-03-01T10:00:00Z' }
+const grantedStored = makeTrigger({ ...base, setup_grant: storedGrant })
+const shownPermissions = () => screen.getAllByTestId('trigger-setup-grant-permission').map((e) => e.textContent)
+
+async function switchToGrant(grantId: string) {
+  fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'grant' } })
+  await waitFor(() => expect(screen.getByTestId('trigger-grant-select')).not.toBeDisabled())
+  fireEvent.change(screen.getByTestId('trigger-grant-select'), { target: { value: grantId } })
+}
+
+describe('TriggerPanel — switching Runs as to a grant with a stored set-up grant', () => {
+  it('keeps showing the stored list and who set it, says saving removes it, and refuses the save', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    await switchToGrant('g-ok')
+    expect(shownPermissions()).toEqual(['workflow:read', 'device:read'])
+    expect(screen.getByTestId('trigger-setup-grant-stamp')).toHaveTextContent('Set by acct-9 at 2026-03-01T10:00:00Z')
+    expect(screen.getByTestId('trigger-setup-grant-blocked-stored')).toHaveTextContent(
+      'A trigger that runs as an automation grant cannot have a set-up grant: saving would remove this one.',
+    )
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent(/Remove set-up grant/)
+    expect(putBody(sent)).toBeUndefined()
+  })
+
+  it('saves the grant authority with no set-up grant only after Remove set-up grant is used', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    await switchToGrant('g-ok')
+    fireEvent.click(screen.getByRole('button', { name: 'Remove set-up grant' }))
+    expect(screen.queryByTestId('trigger-setup-grant-permission')).toBeNull()
+    expect(screen.getByTestId('trigger-setup-grant-removed')).toHaveTextContent(
+      'Saving removes the set-up grant set by acct-9 at 2026-03-01T10:00:00Z.',
+    )
+    const put = await save(sent)
+    expect(put).toEqual(expectedPut({ authority: { kind: 'grant', grant_id: 'g-ok' } }))
+    expect(put).not.toHaveProperty('setup_grant')
+  })
+
+  it('switching back to Me (the owner) keeps the stored grant and sends it', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    await switchToGrant('g-ok')
+    fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'owner' } })
+    expect(await save(sent)).toEqual(expectedPut({ setup_grant: { permissions: ['workflow:read', 'device:read'] } }))
+  })
+
+  it('refuses a claim as a grant while permissions are listed in the claim dialog', async () => {
+    const sent = routeFetch(() => [grantedStored], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/automation/grants') return grantList(GRANTS)
+      if (method === 'POST' && url === '/api/v1/triggers/trig-1/claim') return json(200, grantedStored)
+      return undefined
+    })
+    render(panelWith({ tenantOptions: OPTS }))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-setup-grant-input'), { target: { value: 'device:read' } })
+    fireEvent.click(screen.getByTestId('claim-setup-grant-add'))
+    fireEvent.change(screen.getByTestId('claim-runs-as-select'), { target: { value: 'grant' } })
+    await waitFor(() => expect(screen.getByTestId('claim-grant-select')).not.toBeDisabled())
+    fireEvent.change(screen.getByTestId('claim-grant-select'), { target: { value: 'g-ok' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    expect(screen.getByTestId('claim-error')).toHaveTextContent(/Remove set-up grant/)
+    expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(0)
+  })
+})
+
+describe('TriggerPanel — a typed permission that was not added', () => {
+  it('is added on Save when it passes the same checks', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: ' script:read ' } })
+    expect(await save(sent)).toEqual(
+      expectedPut({ setup_grant: { permissions: ['workflow:read', 'device:read', 'script:read'] } }),
+    )
+  })
+
+  it('blocks Save with the problem when it fails the checks, and sends nothing', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: 'device:read' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('device:read is already listed.')
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: 'a b' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    expect(screen.getByTestId('trigger-create-error')).toHaveTextContent('no spaces')
+    expect(putBody(sent)).toBeUndefined()
+  })
+
+  it('is added on Claim', async () => {
+    const sent = routeFetch(() => [grantedStored], (method, url) => {
+      if (method === 'POST' && url === '/api/v1/triggers/trig-1/claim') return json(200, grantedStored)
+      return undefined
+    })
+    render(panelWith({ tenantOptions: OPTS }))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-claim-btn'))
+    fireEvent.change(screen.getByTestId('claim-setup-grant-input'), { target: { value: 'device:read' } })
+    fireEvent.click(screen.getByTestId('claim-confirm-btn'))
+    await waitFor(() => expect(posts(sent, '/api/v1/triggers/trig-1/claim')).toHaveLength(1))
+    const body = posts(sent, '/api/v1/triggers/trig-1/claim')[0]!.body as Record<string, unknown>
+    expect(body.setup_grant).toEqual({ permissions: ['device:read'] })
+  })
+})
+
+describe('TriggerPanel — the set-up grant stamp follows the list', () => {
+  it('says saving keeps the list while it is unchanged, and that saving re-stamps it once it differs', async () => {
+    await openEdit(grantedStored, { tenantOptions: OPTS })
+    const stamp = () => screen.getByTestId('trigger-setup-grant-stamp')
+    expect(stamp()).toHaveTextContent('Set by acct-9 at 2026-03-01T10:00:00Z. Saving keeps this list.')
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    expect(stamp()).not.toHaveTextContent('Saving keeps this list')
+    expect(stamp()).toHaveTextContent('You changed the list: saving stores the new list as set by you, now.')
+    // The same permissions in another order are the same list.
+    fireEvent.change(screen.getByTestId('trigger-setup-grant-input'), { target: { value: 'workflow:read' } })
+    fireEvent.click(screen.getByTestId('trigger-setup-grant-add'))
+    expect(stamp()).toHaveTextContent('Saving keeps this list.')
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    fireEvent.click(screen.getAllByTestId('trigger-setup-grant-remove')[0]!)
+    expect(stamp()).toHaveTextContent('You removed every permission: saving removes the set-up grant.')
+  })
+})
+
+describe('TriggerPanel — set-up grant field accessibility', () => {
+  const labelsPointAtElements = () => {
+    for (const label of Array.from(document.querySelectorAll('label[for]'))) {
+      expect(document.getElementById(label.getAttribute('for')!)).not.toBeNull()
+    }
+  }
+
+  it('ties the help, the stamp and the problem to the input', async () => {
+    await openEdit(grantedStored, { tenantOptions: OPTS })
+    const input = screen.getByTestId('trigger-setup-grant-input')
+    const described = () => (input.getAttribute('aria-describedby') ?? '').split(' ').map((id) => document.getElementById(id))
+    expect(described()).toContain(screen.getByTestId('trigger-setup-grant-help'))
+    expect(described()).toContain(screen.getByTestId('trigger-setup-grant-stamp'))
+    expect(input).not.toHaveAttribute('aria-invalid')
+    fireEvent.click(screen.getByTestId('trigger-setup-grant-add'))
+    expect(described()).toContain(screen.getByTestId('trigger-setup-grant-problem'))
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByLabelText('Set-up grant')).toBe(input)
+    labelsPointAtElements()
+  })
+
+  it('has no label pointing at a missing input while the trigger runs as a grant', async () => {
+    await openEdit(grantedStored, { tenantOptions: OPTS })
+    await switchToGrant('g-ok')
+    expect(screen.queryByTestId('trigger-setup-grant-input')).toBeNull()
+    labelsPointAtElements()
+  })
+})
+
+describe('TriggerPanel — edit prefill of the set-up grant', () => {
+  it('an edit of a trigger with a grant sends the grant back unchanged', async () => {
+    const { sent } = await openEdit(grantedStored, { tenantOptions: OPTS })
+    expect(shownPermissions()).toEqual(['workflow:read', 'device:read'])
+    expect(await save(sent)).toEqual(expectedPut({ setup_grant: { permissions: ['workflow:read', 'device:read'] } }))
+  })
+
+  it('refuses to open the edit of a trigger whose set-up grant cannot be read', async () => {
+    const stored = makeTrigger({ ...base, setup_grant: { permissions: 'workflow:read' } })
+    const sent = routeFetch(() => [stored], (method, url) => {
+      if (method === 'GET' && url === '/api/v1/triggers/trig-1') return json(200, stored)
+      return undefined
+    })
+    render(panelWith({ tenantOptions: OPTS }))
+    await screen.findAllByTestId('trigger-row')
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() =>
+      expect(screen.getByText("This trigger's set-up grant could not be read, so it cannot be edited here.")).toBeInTheDocument(),
+    )
+    expect(screen.queryByTestId('trigger-create-form')).toBeNull()
+    expect(sent.some((s) => s.method === 'PUT')).toBe(false)
+  })
+})

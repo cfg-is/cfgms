@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resumed runs). Run now of such a trigger is owner-only. Script runs do not receive API access
   from it yet: a schedule or trigger, with or without a set-up grant, gives its script runs no
   API access, and automation runs keep refusing a script that requires an API scope (Epic #6621).
+- `cfg workflow trigger claim` and `set` gain `--grant-permission <id>` (repeatable, at most 32) and
+  `set` gains `--clear-grant`, to choose a trigger's set-up grant; `list` has a SETUP GRANT column
+  and `show` prints the permissions (`setup_grant`) with who set them and when. The web trigger
+  form and claim dialog gain a "Set-up grant" list, and the trigger list marks a trigger that has
+  one ("set-up grant: N"). An edit keeps the grant unless it is changed, and a claim starts with
+  none unless it names one. A permission typed but not added goes with the save or claim when it
+  passes the same checks as Add and blocks it otherwise. Choosing an automation grant for a
+  trigger that has a set-up grant keeps the list and who set it on screen and refuses the save
+  until "Remove set-up grant" is used, so a grant is never dropped silently. An edit of a trigger
+  whose set-up grant cannot be read is refused instead of sent without it. Refusal and fire-drop
+  reason codes print in words. Script runs do not receive the access yet.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
   trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still

@@ -153,9 +153,9 @@ func TestWorkflowTriggerList_PrintsStatusAndNextRun(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers", ""}}, ts.requests())
-	assert.Regexp(t, `^ID\s+NAME\s+TYPE\s+STATUS\s+WORKFLOW\s+NEXT RUN\s+VERSION\s+OWNER\s+RUNS IN\s+RUNS AS\s+ATTENTION\n`, out)
+	assert.Regexp(t, `^ID\s+NAME\s+TYPE\s+STATUS\s+WORKFLOW\s+NEXT RUN\s+VERSION\s+OWNER\s+RUNS IN\s+RUNS AS\s+SETUP GRANT\s+ATTENTION\n`, out)
 	// An old controller reports no ownership: each new column is "-".
-	const noOwnership = `\s+-\s+-\s+-\s+-\s+-$`
+	const noOwnership = `\s+-\s+-\s+-\s+-\s+-\s+-$`
 	assert.Regexp(t, `trg-sched\s+nightly\s+schedule\s+active\s+backup-wf\s+2030-05-06T06:08:09Z`+noOwnership, rowWith(t, out, "trg-sched"))
 	assert.Regexp(t, `trg-hook\s+on-alert\s+webhook\s+inactive\s+alert-wf\s+-`+noOwnership, rowWith(t, out, "trg-hook"))
 	assert.Regexp(t, `trg-nonext\s+paused-sched\s+schedule\s+active\s+backup-wf\s+-`+noOwnership, rowWith(t, out, "trg-nonext"))
@@ -296,7 +296,7 @@ func TestWorkflowTriggerShow_PrintsFields(t *testing.T) {
 		want := []string{`id:\s+trg-1`, `name:\s+nightly`, `type:\s+schedule`, `status:\s+active`, `workflow:\s+backup-wf`,
 			`cron:\s+0 2 \* \* \*`, `schedule_enabled:\s+true`, `last_run:\s+2030-05-05T07:08:09Z`, `next_run:\s+2030-05-06T07:08:09Z`,
 			// An old controller reports no ownership: each ownership row is "-".
-			`owner:\s+-`, `version:\s+-`, `runs_in:\s+-`, `runs_as:\s+-`, `authorized_by:\s+-`, `authorized_at:\s+-`,
+			`owner:\s+-`, `version:\s+-`, `runs_in:\s+-`, `runs_as:\s+-`, `authorized_by:\s+-`, `authorized_at:\s+-`, `setup_grant:\s+-`,
 			`attention:\s+-`, `stopped:\s+-`, `last_fire:\s+-`}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		require.Len(t, lines, len(want))

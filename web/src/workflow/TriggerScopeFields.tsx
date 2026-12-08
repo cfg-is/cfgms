@@ -16,10 +16,11 @@
  *
  * Security A9.1: tenant labels, grant names and IDs are rendered as JSX text only.
  */
-import { useEffect, useId, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useId, useState, type Dispatch, type SetStateAction } from 'react'
 import { grantStatus, useAutomationGrantList } from '../automation/useAutomationGrants.ts'
 import { MAX_FANOUT_TARGETS, decodeRunIn, encodeRunIn, type RunTenantOption } from './runTenants.ts'
-import type { TriggerAuthority, TriggerScope } from './useWorkflows.ts'
+import { MAX_SETUP_GRANT_PERMISSIONS } from './useTriggers.ts'
+import type { TriggerAuthority, TriggerScope, TriggerSetupGrant } from './useWorkflows.ts'
 
 export const SCOPE_HELP =
   'The trigger starts one run in each tenant, each on its own. A tenant you can no longer act in is left out of that run.'
@@ -342,5 +343,240 @@ export default function TriggerScopeFields({
         <GrantSelect value={value} onChange={onChange} testPrefix={testPrefix} />
       )}
     </>
+  )
+}
+
+export const SETUP_GRANT_HELP =
+  'The permissions you choose for scripts this trigger starts to call the API through the steward relay, only in the run’s tenant and only while that run lasts. The grant is stored, checked and audited now, but script runs do not receive this access yet. Permissions that need a presence tap are not allowed, and neither are config push, service control, terminal, or creating keys and grants. You can only list permissions you hold.'
+const SETUP_GRANT_WITH_AUTHORITY =
+  'A set-up grant is not available while the trigger runs as an automation grant. Choose Me (the owner) to use it.'
+const SETUP_GRANT_BLOCKED_STORED =
+  'A trigger that runs as an automation grant cannot have a set-up grant: saving would remove this one. Use Remove set-up grant to remove it on purpose, or choose Me (the owner) to keep it.'
+export const SETUP_GRANT_REMOVE_FIRST =
+  'A trigger that runs as an automation grant cannot have a set-up grant. Use Remove set-up grant under Set-up grant first, or choose Me (the owner) to keep it.'
+
+/* A permission id as typed: no whitespace or control characters. Whether it exists is the controller's call. */
+export function setupGrantEntryProblem(entry: string, current: readonly string[]): string | null {
+  if (entry === '') return 'Type a permission id first.'
+  // eslint-disable-next-line no-control-regex
+  if (/[\s\u0000-\u001f\u007f]/.test(entry)) return 'A permission id has no spaces or control characters.'
+  if (current.includes(entry)) return `${entry} is already listed.`
+  if (current.length >= MAX_SETUP_GRANT_PERMISSIONS)
+    return `A set-up grant can name at most ${MAX_SETUP_GRANT_PERMISSIONS} permissions.`
+  return null
+}
+
+/*
+ * The set-up grant a save or claim sends, or why it cannot be sent. A permission typed
+ * but not added goes with it when it passes the same checks as Add; one that fails
+ * blocks the save. Under a grant authority the list must have been emptied on purpose
+ * (Remove set-up grant): a listed or typed permission is never dropped silently.
+ */
+export function setupGrantToSend(
+  permissions: readonly string[],
+  entry: string,
+  blocked: boolean,
+): { permissions: string[]; problem: null } | { permissions: null; problem: string } {
+  const typed = entry.trim()
+  if (blocked) {
+    return permissions.length > 0 || typed !== ''
+      ? { permissions: null, problem: SETUP_GRANT_REMOVE_FIRST }
+      : { permissions: [], problem: null }
+  }
+  if (typed === '') return { permissions: [...permissions], problem: null }
+  const problem = setupGrantEntryProblem(typed, permissions)
+  return problem !== null
+    ? { permissions: null, problem: `Set-up grant: ${problem}` }
+    : { permissions: [...permissions, typed], problem: null }
+}
+
+/* The same permissions, in any order: the controller compares them as a set. */
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  // Permission ids are unique within a list (Add refuses a repeat), so equal size and containment is equality.
+  if (a.length !== b.length) return false
+  const inB = new Set(b)
+  return a.every((v) => inB.has(v))
+}
+
+function stampText(stored: TriggerSetupGrant, permissions: readonly string[], blocked: boolean): string {
+  const who = `Set by ${stored.set_by || 'unknown'}${stored.set_at ? ` at ${stored.set_at}` : ''}.`
+  if (blocked) return who
+  if (sameList(permissions, stored.permissions)) return `${who} Saving keeps this list.`
+  if (permissions.length === 0) return `${who} You removed every permission: saving removes the set-up grant.`
+  return `${who} You changed the list: saving stores the new list as set by you, now.`
+}
+
+function PermissionList({
+  permissions,
+  onChange,
+  testPrefix,
+}: {
+  permissions: string[]
+  onChange: (next: string[]) => void
+  testPrefix: string
+}) {
+  return (
+    <ul className="wf-run-tenants" data-testid={`${testPrefix}-setup-grant-list`}>
+      {permissions.map((perm) => (
+        <li key={perm}>
+          <span className="mono2" data-testid={`${testPrefix}-setup-grant-permission`}>
+            {perm}
+          </span>{' '}
+          <button
+            type="button"
+            className="wf-btn-sm-danger"
+            aria-label={`Remove permission ${perm}`}
+            onClick={() => onChange(permissions.filter((x) => x !== perm))}
+            data-testid={`${testPrefix}-setup-grant-remove`}
+          >
+            ✕
+          </button>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/*
+ * "Set-up grant": the permissions chosen for scripts the trigger starts (stored and
+ * checked; script runs do not use them yet). `stored` is the grant the trigger has now
+ * (set by, set at); the list starts as its permissions and is sent back on save unless
+ * the person changes it. `entry` is the permission being typed: the save adds it or
+ * refuses (setupGrantToSend). Under a grant authority a listed grant stays visible and
+ * the save waits until Remove set-up grant is used. Permission ids are JSX text only
+ * (Security A9.1).
+ */
+export function SetupGrantField({
+  permissions,
+  onChange,
+  entry,
+  onEntryChange,
+  stored,
+  blocked,
+  testPrefix,
+}: {
+  permissions: string[]
+  onChange: (next: string[]) => void
+  entry: string
+  onEntryChange: (next: string) => void
+  stored?: TriggerSetupGrant
+  /** The trigger runs as an automation grant: no set-up grant. */
+  blocked: boolean
+  testPrefix: string
+}) {
+  const inputId = useId()
+  const labelId = useId()
+  const helpId = useId()
+  const stampId = useId()
+  const problemId = useId()
+  const [problem, setProblem] = useState<string | null>(null)
+  const hasStored = stored !== undefined && stored.permissions.length > 0
+
+  function add() {
+    const value = entry.trim()
+    const p = setupGrantEntryProblem(value, permissions)
+    if (p !== null) {
+      setProblem(p)
+      return
+    }
+    setProblem(null)
+    onEntryChange('')
+    onChange([...permissions, value])
+  }
+
+  const stamp = hasStored && (
+    <span className="mut" id={stampId} data-testid={`${testPrefix}-setup-grant-stamp`}>
+      {stampText(stored, permissions, blocked)}
+    </span>
+  )
+
+  if (blocked) {
+    const listed = permissions.length > 0 || entry.trim() !== ''
+    return (
+      <div className="wf-form-field wf-trigger-version-field" role="group" aria-labelledby={labelId}>
+        <span className="wf-form-label" id={labelId}>
+          Set-up grant
+        </span>
+        {listed ? (
+          <>
+            <span className="wf-form-error" role="status" data-testid={`${testPrefix}-setup-grant-blocked-stored`}>
+              {SETUP_GRANT_BLOCKED_STORED}
+            </span>
+            {permissions.length > 0 && (
+              <PermissionList permissions={permissions} onChange={onChange} testPrefix={testPrefix} />
+            )}
+            {stamp}
+            <button
+              type="button"
+              className="wf-btn-sm-danger"
+              onClick={() => {
+                setProblem(null)
+                onEntryChange('')
+                onChange([])
+              }}
+              data-testid={`${testPrefix}-setup-grant-remove-all`}
+            >
+              Remove set-up grant
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="mut" data-testid={`${testPrefix}-setup-grant-blocked`}>
+              {SETUP_GRANT_WITH_AUTHORITY}
+            </span>
+            {hasStored && (
+              <span className="mut" role="status" data-testid={`${testPrefix}-setup-grant-removed`}>
+                Saving removes the set-up grant set by {stored.set_by || 'unknown'}
+                {stored.set_at ? ` at ${stored.set_at}` : ''}.
+              </span>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const describedBy = [helpId, hasStored ? stampId : '', problem !== null ? problemId : ''].filter((id) => id !== '')
+  return (
+    <div className="wf-form-field wf-trigger-version-field">
+      <label className="wf-form-label" htmlFor={inputId}>
+        Set-up grant
+      </label>
+      <span className="mut" id={helpId} data-testid={`${testPrefix}-setup-grant-help`}>
+        {SETUP_GRANT_HELP}
+      </span>
+      {permissions.length === 0 ? (
+        <span className="mut" data-testid={`${testPrefix}-setup-grant-none`}>
+          None.
+        </span>
+      ) : (
+        <PermissionList permissions={permissions} onChange={onChange} testPrefix={testPrefix} />
+      )}
+      <input
+        id={inputId}
+        type="text"
+        placeholder="permission id"
+        value={entry}
+        aria-invalid={problem !== null ? true : undefined}
+        aria-describedby={describedBy.join(' ')}
+        onChange={(e) => onEntryChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            add()
+          }
+        }}
+        data-testid={`${testPrefix}-setup-grant-input`}
+      />
+      <button type="button" className="wf-btn-sm" onClick={add} data-testid={`${testPrefix}-setup-grant-add`}>
+        Add permission
+      </button>
+      {problem !== null && (
+        <span className="wf-form-error" id={problemId} role="alert" data-testid={`${testPrefix}-setup-grant-problem`}>
+          {problem}
+        </span>
+      )}
+      {stamp}
+    </div>
   )
 }

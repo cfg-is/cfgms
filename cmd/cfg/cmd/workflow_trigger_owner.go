@@ -30,7 +30,23 @@ var (
 	workflowTriggerOwnTenants        []string
 	workflowTriggerOwnGrant          string
 	workflowTriggerOwnOwnerAuthority bool
+	workflowTriggerOwnGrantPerms     []string
+	workflowTriggerOwnClearGrant     bool
 )
+
+// maxTriggerSetupGrantPermissions is the most permissions a set-up grant may name.
+const maxTriggerSetupGrantPermissions = 32
+
+// triggerSetupGrantHelp is what --grant-permission does, for the claim and set help text.
+const triggerSetupGrantHelp = "A set-up grant is the permissions you choose for scripts this schedule or trigger starts to call the API through the steward relay, only in the run's tenant and only while that run lasts. The grant is stored, checked and audited now, but script runs do not receive this access yet. Permissions that need a presence tap are not allowed, and neither are config push, service control, terminal, or creating keys and grants; you can only name permissions you hold."
+
+// triggerSetupGrantView is the set-up grant of a trigger: the permissions chosen for its scripts,
+// who set them and when (the controller stamps the last two).
+type triggerSetupGrantView struct {
+	Permissions []string   `json:"permissions"`
+	SetBy       string     `json:"set_by,omitempty"`
+	SetAt       *time.Time `json:"set_at,omitempty"`
+}
 
 // triggerScopeView is the scope of a trigger: the tenants it runs in.
 type triggerScopeView struct {
@@ -91,25 +107,38 @@ var triggerCodeSentences = map[string]string{
 	"scope_tenant_unavailable": "one of the named tenants is not available to you",
 	"grant_unavailable":        "that automation grant is not available to you",
 	"audit_failed":             "the controller could not record the change, so nothing changed; try again",
+	// Set-up grant codes.
+	"setup_grant_too_many":             "a set-up grant may name at most " + strconv.Itoa(maxTriggerSetupGrantPermissions) + " permissions",
+	"setup_grant_permission_invalid":   "one of the --grant-permission values is not a valid permission id",
+	"setup_grant_with_grant_authority": "a trigger that runs as an automation grant cannot also have a set-up grant; use --owner-authority or --clear-grant",
+	"setup_grant_unknown_permission":   "one of the --grant-permission values is not a permission that exists",
+	"setup_grant_never_list":           "one of the permissions can never be in a set-up grant (config push, service control, terminal, or creating keys and grants)",
+	"setup_grant_needs_presence":       "one of the permissions needs a presence tap each time, so a set-up grant cannot hold it",
+	"setup_grant_permission_held":      "a set-up grant can only name permissions you hold yourself",
+	"setup_grant_permission_missing":   "you do not have the permission needed to set a set-up grant",
+	"setup_grant_unavailable":          "the set-up grant could not be checked right now, so nothing changed; try again",
+	"setup_grant_owner_only":           "this trigger has a set-up grant, so only its owner can run it now",
 	// Fire-time codes.
-	"trigger_not_active":         "the trigger is not active",
-	"owner_unknown":              "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
-	"no_pinned_version":          "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
-	"owner_deleted":              "the owner's account was deleted",
-	"owner_disabled":             "the owner's account is disabled",
-	"owner_lost_access":          "the owner no longer has access to run this workflow",
-	"version_not_verified":       "the pinned version no longer verifies",
-	"authorization_unavailable":  "the controller could not check the authorization, so nothing ran",
-	"tenant_unavailable":         "a tenant the trigger runs in is not available",
-	"over_limit":                 "the trigger reaches more tenants than allowed",
-	"no_target":                  "the trigger's scope reaches no tenant",
-	"record_unavailable":         "the controller could not record the run, so nothing ran",
-	"grant_revoked":              "the automation grant the trigger runs as was revoked",
-	"grant_expired":              "the automation grant the trigger runs as has expired",
-	"outside_grant_reach":        "the trigger's scope reaches beyond what its automation grant allows",
-	"event_tenant_outside_scope": "the event came from a tenant outside the trigger's scope",
-	"grant_run_refused":          "the automation grant refused the run",
-	"start_failed":               "the workflow failed to start",
+	"trigger_not_active":          "the trigger is not active",
+	"owner_unknown":               "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
+	"no_pinned_version":           "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
+	"owner_deleted":               "the owner's account was deleted",
+	"owner_disabled":              "the owner's account is disabled",
+	"owner_lost_access":           "the owner no longer has access to run this workflow",
+	"version_not_verified":        "the pinned version no longer verifies",
+	"authorization_unavailable":   "the controller could not check the authorization, so nothing ran",
+	"tenant_unavailable":          "a tenant the trigger runs in is not available",
+	"over_limit":                  "the trigger reaches more tenants than allowed",
+	"no_target":                   "the trigger's scope reaches no tenant",
+	"record_unavailable":          "the controller could not record the run, so nothing ran",
+	"grant_revoked":               "the automation grant the trigger runs as was revoked",
+	"grant_expired":               "the automation grant the trigger runs as has expired",
+	"outside_grant_reach":         "the trigger's scope reaches beyond what its automation grant allows",
+	"event_tenant_outside_scope":  "the event came from a tenant outside the trigger's scope",
+	"grant_run_refused":           "the automation grant refused the run",
+	"setup_grant_permission_lost": "the owner no longer holds a permission of the set-up grant in a tenant the trigger runs in",
+	"setup_grant_not_allowed":     "the controller no longer allows a permission of the set-up grant in a tenant the trigger runs in",
+	"start_failed":                "the workflow failed to start",
 }
 
 // triggerCodeSentence is the sentence of a refusal code, or the controller's text with control
@@ -247,14 +276,43 @@ func triggerOwnershipRows(t triggerRecord) [][]string {
 		{"owner:", triggerCell(t.Owner)}, {"version:", triggerCell(t.WorkflowVersion)},
 		{"runs_in:", scope}, {"runs_as:", authority},
 		{"authorized_by:", triggerCell(t.AuthorizedBy)}, {"authorized_at:", triggerTime(t.AuthorizedAt)},
-		{"attention:", triggerAttentionText(t.Attention)},
 	}
+	rows = append(rows, triggerSetupGrantRows(t.SetupGrant)...)
+	rows = append(rows, []string{"attention:", triggerAttentionText(t.Attention)})
 	if s := t.Stopped; s != nil {
 		rows = append(rows, []string{"stopped:", triggerCodeSentence(s.Reason, "") + " (" + triggerTime(s.At) + ")"})
 	} else {
 		rows = append(rows, []string{"stopped:", "-"})
 	}
 	return append(rows, triggerLastFireRows(t.LastFire)...)
+}
+
+// setupGrantPerms is the permissions of a set-up grant, nil for none.
+func setupGrantPerms(g *triggerSetupGrantView) []string {
+	if g == nil {
+		return nil
+	}
+	return g.Permissions
+}
+
+// triggerSetupGrantCount is the SETUP GRANT column: the number of permissions, or "-" for none.
+func triggerSetupGrantCount(g *triggerSetupGrantView) string {
+	if g == nil || len(g.Permissions) == 0 {
+		return "-"
+	}
+	return strconv.Itoa(len(g.Permissions))
+}
+
+// triggerSetupGrantRows are the set-up grant rows of show: the permissions, who set them and when.
+func triggerSetupGrantRows(g *triggerSetupGrantView) [][]string {
+	if g == nil || len(g.Permissions) == 0 {
+		return [][]string{{"setup_grant:", "-"}}
+	}
+	return [][]string{
+		{"setup_grant:", triggerAttentionText(g.Permissions)},
+		{"setup_grant_set_by:", triggerCell(g.SetBy)},
+		{"setup_grant_set_at:", triggerTime(g.SetAt)},
+	}
 }
 
 // triggerLastFireRows are the last fire rows of show.
@@ -308,6 +366,10 @@ Without --scope, --tenants or --grant the trigger runs in your own tenant with y
 clients runs it in your client tenants; --tenants a,b runs it in exactly those tenants (at most 200);
 --grant runs it with a named automation grant instead of your own authority.
 
+--grant-permission <id> (repeat it, at most 32) stores a set-up grant on the trigger. ` + triggerSetupGrantHelp + `
+A claim starts with no set-up grant unless you name permissions; it is never carried over from the previous
+owner. A trigger bound to a named automation grant (--grant) cannot also have a set-up grant.
+
 The controller asks for a presence tap for this action, and cfg answers the challenge through its normal
 step-up path.
 
@@ -327,6 +389,11 @@ controller returned it, so a change someone else made between the read and the w
 included) is overwritten. The controller re-checks owner, version, scope and grant on every write and
 every time the trigger fires.
 Only the owner can change a trigger; anyone else takes it over with 'cfg workflow trigger claim'.
+
+--grant-permission <id> (repeat it, at most 32) replaces the trigger's set-up grant with the
+permissions named; --clear-grant removes it; with neither the current set-up grant is kept.
+` + triggerSetupGrantHelp + ` A trigger bound to a named
+automation grant (--grant) cannot also have a set-up grant: clear it first or use --owner-authority.
 
 The controller asks for a presence tap for this action, and cfg answers the challenge through its normal
 step-up path.
@@ -369,10 +436,14 @@ func init() {
 		f.StringSliceVar(&workflowTriggerOwnTenants, "tenants", nil, "Run in exactly these tenants (comma list, at most 200)")
 		f.StringVar(&workflowTriggerOwnGrant, "grant", "", "Run with this automation grant instead of the owner's authority")
 		c.MarkFlagsMutuallyExclusive("scope", "tenants")
+		f.StringArrayVar(&workflowTriggerOwnGrantPerms, "grant-permission", nil,
+			"Set-up grant permission id (stored and checked; script runs do not use it yet; repeat for more, at most 32)")
 	}
 	_ = workflowTriggerClaimCmd.MarkFlagRequired("version")
 	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnOwnerAuthority, "owner-authority", false, "Run with the owner's own authority")
 	workflowTriggerSetCmd.MarkFlagsMutuallyExclusive("grant", "owner-authority")
+	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnClearGrant, "clear-grant", false, "Remove the set-up grant of the trigger")
+	workflowTriggerSetCmd.MarkFlagsMutuallyExclusive("grant-permission", "clear-grant")
 }
 
 // triggerScopeFromFlags is the scope the --scope and --tenants flags name, or nil when neither was given.
@@ -405,6 +476,29 @@ func triggerScopeFromFlags(cmd *cobra.Command) (*triggerScopeView, error) {
 	return &triggerScopeView{Mode: workflowTriggerOwnScope}, nil
 }
 
+// triggerSetupGrantFromFlags is the set-up grant the --grant-permission flags name, or nil when
+// none was given. Each id must be non-empty and free of whitespace and control characters, listed once.
+func triggerSetupGrantFromFlags(cmd *cobra.Command) (*triggerSetupGrantView, error) {
+	if !cmd.Flags().Changed("grant-permission") {
+		return nil, nil
+	}
+	perms := workflowTriggerOwnGrantPerms
+	if len(perms) > maxTriggerSetupGrantPermissions {
+		return nil, fmt.Errorf("--grant-permission names %d permissions; at most %d are allowed", len(perms), maxTriggerSetupGrantPermissions)
+	}
+	seen := make(map[string]bool, len(perms))
+	for _, p := range perms {
+		if err := validateTriggerRef("--grant-permission", p); err != nil {
+			return nil, err
+		}
+		if seen[p] {
+			return nil, fmt.Errorf("--grant-permission names %q twice", p)
+		}
+		seen[p] = true
+	}
+	return &triggerSetupGrantView{Permissions: append([]string(nil), perms...)}, nil
+}
+
 // validateTriggerVersion refuses a version that is not MAJOR.MINOR.PATCH.
 func validateTriggerVersion(v string) error {
 	if !workflowShareVersionRE.MatchString(v) {
@@ -415,9 +509,10 @@ func validateTriggerVersion(v string) error {
 
 // triggerClaimBody is the body of the claim route.
 type triggerClaimBody struct {
-	WorkflowVersion string                `json:"workflow_version"`
-	Scope           *triggerScopeView     `json:"scope,omitempty"`
-	Authority       *triggerAuthorityView `json:"authority,omitempty"`
+	WorkflowVersion string                 `json:"workflow_version"`
+	Scope           *triggerScopeView      `json:"scope,omitempty"`
+	Authority       *triggerAuthorityView  `json:"authority,omitempty"`
+	SetupGrant      *triggerSetupGrantView `json:"setup_grant,omitempty"`
 }
 
 func runWorkflowTriggerClaim(cmd *cobra.Command, args []string) error {
@@ -439,6 +534,9 @@ func runWorkflowTriggerClaim(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		body.Authority = &triggerAuthorityView{Kind: "grant", GrantID: workflowTriggerOwnGrant}
+	}
+	if body.SetupGrant, err = triggerSetupGrantFromFlags(cmd); err != nil {
+		return err
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -466,6 +564,7 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	return writeTriggerRows(cmd.OutOrStdout(), [][]string{
 		{"id:", triggerCell(t.ID)}, {"owner:", triggerCell(t.Owner)}, {"version:", triggerCell(t.WorkflowVersion)},
 		{"runs_in:", triggerRunsIn(t.Scope)}, {"runs_as:", triggerRunsAs(t.Authority)}, {"status:", triggerCell(t.Status)},
+		{"setup_grant:", triggerAttentionText(setupGrantPerms(t.SetupGrant))},
 	})
 }
 
@@ -485,19 +584,37 @@ func triggerSetChanges(cmd *cobra.Command) (map[string]any, error) {
 	if scope != nil {
 		changes["scope"] = scope
 	}
+	if err := triggerAuthorityAndGrantChanges(cmd, changes); err != nil {
+		return nil, err
+	}
+	if len(changes) == 0 {
+		return nil, fmt.Errorf("nothing to change: give at least one of --version, --scope, --tenants, --grant, --owner-authority, --grant-permission or --clear-grant")
+	}
+	return changes, nil
+}
+
+// triggerAuthorityAndGrantChanges adds the authority and set-up grant changes the flags name.
+func triggerAuthorityAndGrantChanges(cmd *cobra.Command, changes map[string]any) error {
 	switch {
 	case cmd.Flags().Changed("grant"):
 		if err := validateTriggerRef("--grant", workflowTriggerOwnGrant); err != nil {
-			return nil, err
+			return err
 		}
 		changes["authority"] = triggerAuthorityView{Kind: "grant", GrantID: workflowTriggerOwnGrant}
 	case workflowTriggerOwnOwnerAuthority:
 		changes["authority"] = triggerAuthorityView{Kind: "owner"}
 	}
-	if len(changes) == 0 {
-		return nil, fmt.Errorf("nothing to change: give at least one of --version, --scope, --tenants, --grant or --owner-authority")
+	grant, err := triggerSetupGrantFromFlags(cmd)
+	if err != nil {
+		return err
 	}
-	return changes, nil
+	switch {
+	case grant != nil:
+		changes["setup_grant"] = grant
+	case workflowTriggerOwnClearGrant:
+		changes["setup_grant"] = nil // removed from the written trigger, see applyTriggerChanges
+	}
+	return nil
 }
 
 // encodeTriggerFields encodes fields without HTML escaping, so a fetched value goes back as it came.
@@ -511,6 +628,33 @@ func encodeTriggerFields(fields map[string]json.RawMessage) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
+// keepSetupGrantPermissions reduces the fetched setup_grant to its permissions: a write without
+// setup_grant removes the grant, so the current permissions must go back, and the controller stamps
+// set_by and set_at itself.
+func keepSetupGrantPermissions(fields map[string]json.RawMessage) error {
+	raw, ok := fields["setup_grant"]
+	if !ok || string(raw) == "null" {
+		delete(fields, "setup_grant")
+		return nil
+	}
+	var g struct {
+		Permissions []string `json:"permissions"`
+	}
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return fmt.Errorf("failed to parse the trigger's set-up grant")
+	}
+	if len(g.Permissions) == 0 {
+		delete(fields, "setup_grant")
+		return nil
+	}
+	kept, err := json.Marshal(triggerSetupGrantView{Permissions: g.Permissions})
+	if err != nil {
+		return fmt.Errorf("failed to encode the trigger's set-up grant: %w", err)
+	}
+	fields["setup_grant"] = kept
+	return nil
+}
+
 // applyTriggerChanges replaces the changed fields in the fetched trigger and returns the PUT body; every
 // other field, including those the CLI does not know, goes back as the controller returned it.
 func applyTriggerChanges(id string, fetched []byte, changes map[string]any) ([]byte, error) {
@@ -522,7 +666,14 @@ func applyTriggerChanges(id string, fetched []byte, changes map[string]any) ([]b
 	if err := json.Unmarshal(fields["id"], &gotID); err != nil || gotID != id {
 		return nil, fmt.Errorf("controller did not return trigger %q", triggerText(id))
 	}
+	if err := keepSetupGrantPermissions(fields); err != nil {
+		return nil, err
+	}
 	for k, v := range changes {
+		if v == nil {
+			delete(fields, k)
+			continue
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, fmt.Errorf("failed to encode %s: %w", k, err)

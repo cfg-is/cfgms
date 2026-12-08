@@ -237,6 +237,14 @@ export interface TriggerItem {
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
   stopped?: { reason: string; at: string }
   last_fire?: TriggerLastFire
+  /** The set-up grant (script API access, not yet used by script runs); absent = none. set_by/set_at are stamped by the controller. */
+  setup_grant?: TriggerSetupGrant
+}
+
+export interface TriggerSetupGrant {
+  permissions: string[]
+  set_by?: string
+  set_at?: string
 }
 
 export interface TriggerLastFire {
@@ -537,7 +545,27 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   if (stopped !== null) t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
   const lastFire = parseLastFire(r.last_fire)
   if (lastFire !== null) t.last_fire = lastFire
+  const grant = parseTriggerSetupGrant(r.setup_grant)
+  if (grant) t.setup_grant = grant
   return t
+}
+
+/*
+ * The set-up grant of a trigger answer: undefined when it has none (absent or null), null
+ * when one is there but cannot be read in full (not an object, or permissions that are
+ * not a list of strings). An unreadable grant is never read as an empty list, because an
+ * update that sends no setup_grant removes the stored one.
+ */
+export function parseTriggerSetupGrant(value: unknown): TriggerSetupGrant | null | undefined {
+  if (value === undefined || value === null) return undefined
+  const grant = obj(value)
+  if (grant === null || !Array.isArray(grant.permissions)) return null
+  const permissions = strings(grant.permissions)
+  if (permissions.length !== grant.permissions.length) return null
+  const parsed: TriggerSetupGrant = { permissions }
+  if (str(grant.set_by) !== '') parsed.set_by = str(grant.set_by)
+  if (str(grant.set_at) !== '') parsed.set_at = str(grant.set_at)
+  return parsed
 }
 
 export function parseTriggerItem(value: unknown): TriggerItem | null {
