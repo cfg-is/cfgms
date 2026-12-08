@@ -869,3 +869,49 @@ func TestAutomationScriptRun_ApprovalIsTheOwners(t *testing.T) {
 	assert.Equal(t, "APPROVAL_PENDING", codeOf(t, rec))
 	f.assertNothingStarted(t)
 }
+
+func TestStartGrantScriptRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *testing.T) {
+	f := newScriptRunFixture(t)
+	f.setMode(t, runMSP, ApprovalModeApprove)
+	vs := f.publish(t, runMSP, "s1", requestedBody, nil)
+	f.approve(t, runMSP, vs)
+	ctx := context.Background()
+
+	rs := f.srv.automationRunStore()
+	require.NotNil(t, rs)
+	run, err := rs.Begin(ctx, f.grant, runClient1, "test", "ticket-1")
+	require.NoError(t, err)
+	principal := &Principal{ID: "admin-1"}
+
+	raw, err := json.Marshal(f.runBody("s1", nil))
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, f.runPath(run.ID, "/scripts"), strings.NewReader(string(raw)))
+	req = req.WithContext(context.WithValue(req.Context(), principalContextKey, principal))
+	rec := httptest.NewRecorder()
+	ev := &scriptRunEvidence{}
+
+	env, err := f.srv.automationScriptEnv()
+	require.NoError(t, err)
+	body, ok := f.srv.decodeAutomationScriptRun(rec, req, run, ev)
+	require.True(t, ok, rec.Body.String())
+	res, ok := f.srv.resolveGrantScript(rec, req, run, env, body, ev)
+	require.True(t, ok, rec.Body.String())
+	require.True(t, f.srv.requireApprovedScript(rec, req, run, env, res, ev), rec.Body.String())
+	params, ok := f.srv.grantRunParams(rec, req, run, res.vs.Metadata, body.Params, ev)
+	require.True(t, ok, rec.Body.String())
+	devices, filter, ok := f.srv.resolveGrantRunTargets(rec, req, principal, run, body.Target, ev)
+	require.True(t, ok, rec.Body.String())
+
+	saved := f.srv.AutomationGrantStore()
+	t.Cleanup(func() { f.srv.SetAutomationGrantStore(saved) })
+	f.srv.SetAutomationGrantStore(nil)
+	require.Nil(t, f.srv.automationRunStore(), "the server no longer has a run store")
+
+	f.srv.startGrantScriptRun(rec, req, principal, run, rs, res, params, devices, filter, ev)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	resp := dataOf[AutomationScriptRunResponse](t, rec)
+
+	has, err := rs.HasArtifact(ctx, run.ID, automationArtifactKindRun, resp.RunID)
+	require.NoError(t, err)
+	assert.True(t, has, "the run is recorded on the run store that opened the run")
+}

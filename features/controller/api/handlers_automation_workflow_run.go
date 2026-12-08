@@ -147,7 +147,7 @@ func (s *Server) handleAutomationPostWorkflowRun(w http.ResponseWriter, r *http.
 		return
 	}
 	ev := &workflowRunEvidence{name: mux.Vars(r)["name"]}
-	env, ok := s.requireWorkflowRunServices(w, r, run, ev)
+	env, runs, ok := s.requireWorkflowRunServices(w, r, run, ev)
 	if !ok {
 		return
 	}
@@ -167,23 +167,26 @@ func (s *Server) handleAutomationPostWorkflowRun(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	s.startGrantWorkflow(w, r, run, env, res, decision, inputs, ev)
+	s.startGrantWorkflow(w, r, run, env, runs, res, decision, inputs, ev)
 }
 
 // requireWorkflowRunServices answers 503 and audits the refusal when a service the
-// start needs is not wired, and returns the workflow environment otherwise.
-func (s *Server) requireWorkflowRunServices(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *workflowRunEvidence) (*automationWorkflowEnv, bool) {
-	if s.automationRunStore() == nil {
+// start needs is not wired. Otherwise it returns the workflow environment and the run
+// store it checked, which the start must use: the server's grant store may be cleared
+// after this check.
+func (s *Server) requireWorkflowRunServices(w http.ResponseWriter, r *http.Request, run *RunBinding, ev *workflowRunEvidence) (*automationWorkflowEnv, *AutomationRunStore, bool) {
+	runs := s.automationRunStore()
+	if runs == nil {
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable, "Workflow service not available", "SERVICE_UNAVAILABLE", "run_service_unavailable")
-		return nil, false
+		return nil, nil, false
 	}
 	env, err := s.automationWorkflowEnv()
 	if err != nil {
 		s.logger.Error("Automation workflow run: dependencies are not wired", "error", logging.SanitizeLogValue(err.Error()))
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable, "Workflow service not available", "SERVICE_UNAVAILABLE", "dependencies_unavailable")
-		return nil, false
+		return nil, nil, false
 	}
-	return env, true
+	return env, runs, true
 }
 
 // validWorkflowPathSegment reports whether v can name a workflow or a version: not
@@ -340,10 +343,10 @@ func inputFieldNames(e *workflow.InputsError) string {
 // run tenant and the run's guard, records the execution against the run so the read
 // routes show it, and answers. The workflow handed to the engine is res.vw.Workflow, the
 // very object that was evaluated: there is no second load between the two.
-func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, res *workflowResolved, decision Decision, inputs map[string]interface{}, ev *workflowRunEvidence) {
+func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, runs *AutomationRunStore, res *workflowResolved, decision Decision, inputs map[string]interface{}, ev *workflowRunEvidence) {
 	// The run record names the grant, the pinned version and the owner tenant of an
 	// inherited version; the engine drops the owner when it is the run tenant.
-	exec, err := s.startGrantRun(r.Context(), env.handler.engine, run, res.vw.Workflow, workflow.RunRecord{
+	exec, err := s.startGrantRun(r.Context(), env.handler.engine, runs, run, res.vw.Workflow, workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     res.vw.SemanticVersion.String(),
@@ -375,9 +378,9 @@ var errGrantArtifactRecord = errors.New("grant run artifact record failed")
 // ctx's values but not its cancellation and always runs under the run binding's tenant
 // (Issue #4658), never a tenant taken from a request or payload. It runs restricted
 // (read plus pre-approved content, the grant tenant as ceiling) with the run guard, and
-// is recorded as an artifact of the binding; an execution that cannot be recorded is
-// cancelled (errGrantArtifactRecord).
-func (s *Server) startGrantRun(ctx context.Context, engine *workflow.Engine, run *RunBinding, wf workflow.Workflow, record workflow.RunRecord, inputs map[string]interface{}) (*workflow.WorkflowExecution, error) {
+// is recorded as an artifact of the binding on runs, the run store the caller read and
+// checked once; an execution that cannot be recorded is cancelled (errGrantArtifactRecord).
+func (s *Server) startGrantRun(ctx context.Context, engine *workflow.Engine, runs *AutomationRunStore, run *RunBinding, wf workflow.Workflow, record workflow.RunRecord, inputs map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	if s.runExecutionQueue != nil {
 		s.registerAutomationQueueGuards()
 	}
@@ -389,7 +392,7 @@ func (s *Server) startGrantRun(ctx context.Context, engine *workflow.Engine, run
 	if err != nil {
 		return exec, err
 	}
-	if err := s.automationRunStore().RecordArtifact(ctx, run.ID, automationArtifactKindExecution, exec.ID); err != nil {
+	if err := runs.RecordArtifact(ctx, run.ID, automationArtifactKindExecution, exec.ID); err != nil {
 		s.logger.Error("Automation workflow run: artifact record failed", "error", logging.SanitizeLogValue(err.Error()))
 		// An execution the grant cannot read back must not run: stop it.
 		if cerr := engine.CancelExecution(exec.ID); cerr != nil {

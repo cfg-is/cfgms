@@ -21,9 +21,12 @@ import (
 //
 // The lifecycle contract is intentionally simple for the Phase-1 launcher:
 //
-//   - Exit code 0 after at least StartupWindow elapsed → restart (operator
-//     stopped the steward intentionally, or the service manager sent stop;
-//     normal restart in either case).
+//   - A child still running once StartupWindow has elapsed → commit its
+//     version (reset the failure counter, set the known-good marker, prune,
+//     write upgrade-committed) while it keeps running.
+//   - Exit code 0 after at least StartupWindow elapsed → commit and restart
+//     (operator stopped the steward intentionally, or the service manager
+//     sent stop; normal restart in either case).
 //   - Exit code != 0 or any exit BEFORE StartupWindow elapsed → consider
 //     the current version "broken." A known-good version is restarted in
 //     place and never rolled back. Otherwise, if a previous version is
@@ -37,9 +40,9 @@ type Supervisor struct {
 	// Layout describes the on-disk binary layout.
 	Layout Layout
 
-	// StartupWindow is the time a child must stay running before we
-	// consider its start "healthy." A child that exits inside this window
-	// is treated as a failed upgrade — auto-rollback fires.
+	// StartupWindow is the time a child must stay running before its
+	// version is committed. A child that exits inside this window is
+	// treated as a failed upgrade — auto-rollback fires.
 	StartupWindow time.Duration
 
 	// MaxRollbackCycles caps how many times we will roll back per Supervise
@@ -69,8 +72,8 @@ type Supervisor struct {
 	sleep func(ctx context.Context, d time.Duration)
 
 	// CertStoreDir is the directory where upgrade flag files (upgrade-committed,
-	// upgrade-rolled-back) are written so the steward process can emit the
-	// corresponding lifecycle events to the controller on reconnect.
+	// upgrade-rolled-back) are written; the steward reads them once at its next
+	// start, after it has connected, and reports the matching lifecycle events.
 	// Set from --cert-store-dir in production; tests set it directly via t.TempDir().
 	// If empty, flag-file writes are skipped (no cert store configured).
 	CertStoreDir string
@@ -132,12 +135,14 @@ func sleepWithJitter(ctx context.Context, d time.Duration) {
 type clock interface {
 	Now() time.Time
 	Since(time.Time) time.Duration
+	After(d time.Duration) <-chan time.Time
 }
 
 type realClock struct{}
 
-func (realClock) Now() time.Time                  { return time.Now() }
-func (realClock) Since(t time.Time) time.Duration { return time.Since(t) }
+func (realClock) Now() time.Time                         { return time.Now() }
+func (realClock) Since(t time.Time) time.Duration        { return time.Since(t) }
+func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // runServiceRegistrationRepair runs check on its own ticker until ctx is
 // cancelled. Supervise launches it in a goroutine so the SCM
@@ -172,7 +177,8 @@ const (
 	outcomeShutdown childOutcome = iota
 	// outcomeAdvance: the steward staged a new version and exited cleanly.
 	outcomeAdvance
-	// outcomeHealthy: the child outlived the startup window and exited cleanly.
+	// outcomeHealthy: the child outlived the startup window and exited cleanly;
+	// its version is committed (again).
 	outcomeHealthy
 	// outcomeRestartInPlace: a known-good version failed; restart it, never roll back.
 	outcomeRestartInPlace
@@ -183,10 +189,9 @@ const (
 // childRun is the record of one finished child execution.
 type childRun struct {
 	current     string
+	exe         string
 	exitErr     error
 	ranFor      time.Duration
-	exeHash     string
-	hashErr     error
 	isKnownGood bool
 }
 
@@ -327,7 +332,7 @@ func (l *superviseLoop) resolveChild() (current, exe string, ok bool) {
 // the binary that ran is the recorded known-good one.
 func (s *Supervisor) runChild(ctx context.Context, current, exe string) childRun {
 	started := s.clock.Now()
-	exitErr := s.execOnce(ctx, exe)
+	exitErr := s.execOnce(ctx, current, exe)
 	ranFor := s.clock.Since(started)
 
 	// Compute the binary hash AFTER the child exits. Hashing before exec
@@ -349,7 +354,7 @@ func (s *Supervisor) runChild(ctx context.Context, current, exe string) childRun
 	// stays false — conservative treatment applies probation rules. This does
 	// not abort supervision; the stat check at the top of the next iteration
 	// will surface a missing-binary error if the file is truly gone.
-	return childRun{current: current, exitErr: exitErr, ranFor: ranFor, exeHash: exeHash, hashErr: hashErr, isKnownGood: isKnownGood}
+	return childRun{current: current, exe: exe, exitErr: exitErr, ranFor: ranFor, isKnownGood: isKnownGood}
 }
 
 // classifyRun maps a finished child run to the action the loop takes.
@@ -426,33 +431,60 @@ func (s *Supervisor) classifyCancelledRun(run childRun) childOutcome {
 }
 
 // handleHealthy runs after a child stayed up past the startup window then
-// exited cleanly. Reset the failure counter, persist the known-good marker,
-// and prune old version directories. Write the committed flag file last so its
-// presence is a reliable completion signal for tests and the steward process.
+// exited cleanly: it commits the version and resets the backoff.
 func (l *superviseLoop) handleHealthy(run childRun) {
-	s := l.s
-	if ps, loadErr := s.Layout.loadState(); loadErr == nil {
+	l.s.commitVersion(run.current, run.exe)
+	l.backoff = initialRestartBackoff
+}
+
+// commitVersion marks version as proven: it resets the failure counter, sets
+// the known-good marker to exe's hash and prunes old versions under the state
+// lock, then writes the upgrade-committed flag last so its presence signals a
+// finished commit. It commits nothing when current has moved to another
+// version since the child started.
+func (s *Supervisor) commitVersion(version, exe string) {
+	hash, hashErr := computeBinaryHash(exe)
+	committed := false
+	if err := s.Layout.withStateLock(func() error {
+		committed = s.commitLocked(version, hash, hashErr)
+		return nil
+	}); err != nil {
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: commit version %q: %v\n", version, err)
+		return
+	}
+	if !committed {
+		return
+	}
+	if flagErr := s.writeFlagFile("upgrade-committed", version); flagErr != nil {
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: write upgrade-committed flag: %v\n", flagErr)
+	}
+}
+
+// commitLocked is the state.json and prune part of commitVersion; the caller
+// holds the state lock. It reports false when the commit was skipped.
+func (s *Supervisor) commitLocked(version, hash string, hashErr error) bool {
+	ps, loadErr := s.Layout.loadState()
+	switch {
+	case loadErr != nil:
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for counter reset: %v\n", loadErr)
+	case ps.Current != version:
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: version %q ran past the startup window but current is now %q — not committing\n", version, ps.Current)
+		return false
+	default:
 		ps.ConsecutiveFailures = 0
-		// Only update the known-good marker if the post-exec hash
-		// succeeded; if it failed (binary deleted/unreadable after
-		// run) leave any existing marker untouched.
-		if run.hashErr == nil {
-			ps.KnownGood = run.current
-			ps.KnownGoodHash = run.exeHash
+		// A binary that cannot be hashed leaves any existing marker untouched.
+		if hashErr == nil {
+			ps.KnownGood = version
+			ps.KnownGoodHash = hash
 		}
 		if saveErr := s.Layout.saveState(ps); saveErr != nil {
 			_, _ = fmt.Fprintf(s.Stderr, "launcher: save state after commit: %v\n", saveErr)
 		}
-	} else {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for counter reset: %v\n", loadErr)
 	}
-	if _, pruneErr := pruneVersions(s.Layout.VersionsDir(), run.current, s.RetentionPolicy, s.clock.Now()); pruneErr != nil {
+	if _, pruneErr := pruneVersions(s.Layout.VersionsDir(), version, s.RetentionPolicy, s.clock.Now()); pruneErr != nil {
 		_, _ = fmt.Fprintf(s.Stderr, "launcher: retention prune: %v\n", pruneErr)
 	}
-	if flagErr := s.writeFlagFile("upgrade-committed", run.current); flagErr != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: write upgrade-committed flag: %v\n", flagErr)
-	}
-	l.backoff = initialRestartBackoff
+	return true
 }
 
 // recordFailure increments the consecutive-failure counter on any non-clean
@@ -460,13 +492,18 @@ func (l *superviseLoop) handleHealthy(run childRun) {
 // the child was healthy for a while before failing.
 func (l *superviseLoop) recordFailure(run childRun) {
 	s := l.s
-	if ps, loadErr := s.Layout.loadState(); loadErr == nil {
-		ps.ConsecutiveFailures++
-		if saveErr := s.Layout.saveState(ps); saveErr != nil {
-			_, _ = fmt.Fprintf(s.Stderr, "launcher: save state on failure: %v\n", saveErr)
+	if err := s.Layout.withStateLock(func() error {
+		if ps, loadErr := s.Layout.loadState(); loadErr == nil {
+			ps.ConsecutiveFailures++
+			if saveErr := s.Layout.saveState(ps); saveErr != nil {
+				_, _ = fmt.Fprintf(s.Stderr, "launcher: save state on failure: %v\n", saveErr)
+			}
+		} else {
+			_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for failure counter: %v\n", loadErr)
 		}
-	} else {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for failure counter: %v\n", loadErr)
+		return nil
+	}); err != nil {
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: record failure: %v\n", err)
 	}
 
 	// A child that ran past the startup window was healthy for a while, so
@@ -508,8 +545,8 @@ func (l *superviseLoop) handleRollback(run childRun) {
 	}
 
 	// Rollback is going to fire: write the flag file with the version we
-	// are rolling back TO (previous), which will be the version the steward
-	// process is running when it reconnects and reads the flag.
+	// are rolling back TO (previous), which is the version that reads the flag
+	// once at its next start.
 	if flagErr := s.writeFlagFile("upgrade-rolled-back", previous); flagErr != nil {
 		_, _ = fmt.Fprintf(s.Stderr, "launcher: write upgrade-rolled-back flag: %v\n", flagErr)
 	}
@@ -525,16 +562,16 @@ func (l *superviseLoop) handleRollback(run childRun) {
 }
 
 // execOnce runs the child to completion, returning any non-nil error from
-// Wait. The child inherits the launcher's stdin/stdout/stderr (overridable
-// in tests via Supervisor.Stdout / .Stderr). The child also receives any
-// ExtraArgs.
+// Wait, and commits current once the child has run for StartupWindow. The
+// child inherits the launcher's stdin/stdout/stderr (overridable in tests via
+// Supervisor.Stdout / .Stderr). The child also receives any ExtraArgs.
 //
 // On Windows, the child is assigned to a Job Object with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so that an abnormal launcher exit
 // (SCM TerminateProcess, crash, panic-without-defer) takes the steward
 // with it (#1928). attachChildToJobObject is a no-op on POSIX —
 // process-group / pdeathsig semantics already cover that case.
-func (s *Supervisor) execOnce(ctx context.Context, exe string) error {
+func (s *Supervisor) execOnce(ctx context.Context, current, exe string) error {
 	cmd := exec.CommandContext(ctx, exe, s.ExtraArgs...) //#nosec G204 -- exe path is validated via Layout
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = s.Stdout
@@ -571,7 +608,27 @@ func (s *Supervisor) execOnce(ctx context.Context, exe string) error {
 		}
 		return fmt.Errorf("attachChildToJobObject failed: %w", err)
 	}
-	return cmd.Wait()
+	return s.awaitChild(cmd, current, exe)
+}
+
+// awaitChild waits for the started child and commits current if the child is
+// still running when StartupWindow elapses.
+func (s *Supervisor) awaitChild(cmd *exec.Cmd, current, exe string) error {
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		return err
+	case <-s.clock.After(s.StartupWindow):
+	}
+	// A child that exited at the window boundary is judged by its exit, not committed.
+	select {
+	case err := <-exited:
+		return err
+	default:
+	}
+	s.commitVersion(current, exe)
+	return <-exited
 }
 
 // writeFlagFile atomically writes a version string to a named flag file in

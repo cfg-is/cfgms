@@ -263,30 +263,29 @@ func TestMiddlewareRequirePermissionChar_NoAuthorizationService(t *testing.T) {
 		assert.Equal(t, "ERROR", entry.level)
 	})
 
-	t.Run("relay principal holding the permission is admitted", func(t *testing.T) {
+	// A relay principal gets the same fail-closed 503: without the authorization
+	// service there is no assurance, presence or tenant isolation check to hold it to.
+	t.Run("relay principal holding the permission fails closed with 503", func(t *testing.T) {
 		c := middlewarerequirepermissionCharPerm("steward", "read")
-		c.principal = &Principal{ID: "relay-1", Permissions: []string{"steward:read"}}
+		c.principal = &Principal{ID: "relay-1", Channel: AuthChannelRelay, Permissions: []string{"steward:read"}}
 		c.relay = true
 
 		res := middlewarerequirepermissionCharServe(srv, c)
 
-		middlewarerequirepermissionCharRequireAdmitted(t, res)
-		_, hasDecision := res.seen.Context().Value(authDecisionContextKey).(*AuthorizationDecision)
-		assert.False(t, hasDecision, "the relay path hands the request on without an authorization decision")
+		middlewarerequirepermissionCharRequireReject(t, res, http.StatusServiceUnavailable, "AUTHORIZATION_UNAVAILABLE")
 	})
 
-	t.Run("relay principal lacking the permission gets 403", func(t *testing.T) {
+	t.Run("relay principal lacking the permission fails closed with 503", func(t *testing.T) {
 		c := middlewarerequirepermissionCharPerm("steward", "write")
-		c.principal = &Principal{ID: "relay-1", Permissions: []string{"steward:read"}}
+		c.principal = &Principal{ID: "relay-1", Channel: AuthChannelRelay, Permissions: []string{"steward:read"}}
 		c.relay = true
 
 		res := middlewarerequirepermissionCharServe(srv, c)
 
-		middlewarerequirepermissionCharRequireReject(t, res, http.StatusForbidden, "INSUFFICIENT_PERMISSIONS")
-		assert.Contains(t, res.rec.Body.String(), "Insufficient permissions")
+		middlewarerequirepermissionCharRequireReject(t, res, http.StatusServiceUnavailable, "AUTHORIZATION_UNAVAILABLE")
 	})
 
-	t.Run("relay marker without a principal in context gets 403", func(t *testing.T) {
+	t.Run("relay marker without a principal in context fails closed with 503", func(t *testing.T) {
 		c := middlewarerequirepermissionCharPerm("steward", "read")
 		req := c.request()
 		req = req.WithContext(context.WithValue(req.Context(), relayPrincipalKey, &Principal{ID: "relay-1"}))
@@ -295,7 +294,7 @@ func TestMiddlewareRequirePermissionChar_NoAuthorizationService(t *testing.T) {
 			res.seen = req
 		})).ServeHTTP(res.rec, req)
 
-		middlewarerequirepermissionCharRequireReject(t, res, http.StatusForbidden, "INSUFFICIENT_PERMISSIONS")
+		middlewarerequirepermissionCharRequireReject(t, res, http.StatusServiceUnavailable, "AUTHORIZATION_UNAVAILABLE")
 	})
 }
 
