@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -383,6 +384,133 @@ func TestProviderUnavailableWhenKeyringRefusesWrites(t *testing.T) {
 	store, err := p.CreateSecretStore(nil)
 	require.Error(t, err, "no store may be handed out when every write would fail")
 	assert.Nil(t, store)
+}
+
+// TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings is the
+// [REQUIRED TEST] that a secret stored from one goroutine is found from another
+// even when the two calling threads have different session keyrings: set is
+// called from a thread that joined a session keyring of its own, and get and
+// del from the test's thread.
+func TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings(t *testing.T) {
+	// Locked so the precheck's add and unlink, and the session keyring compared
+	// below, all belong to one thread. Its credentials change only through
+	// keyring lookups, as any keyring caller's do, so it may be unlocked again.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	own := "cfgms/test/thread-precheck-" + randHex(t, 8)
+	id, err := unix.AddKey(keyringType, own, []byte{'1'}, unix.KEY_SPEC_SESSION_KEYRING)
+	if err != nil {
+		// Justified skip: whether the kernel session keyring takes a write is a
+		// property of the host and its seccomp filter, not of the test. The
+		// GitHub-hosted Linux runners take the write and run this test.
+		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise a keyring round trip", err)
+	}
+	_, err = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
+	require.NoError(t, err, "the test's own throwaway key must unlink")
+
+	testRing, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false)
+	require.NoError(t, err)
+
+	kr := newKeyringBackend()
+	key := "cfgms/session/thread-roundtrip-" + randHex(t, 8)
+	value := []byte("thread-tok-" + randHex(t, 16))
+	t.Cleanup(func() { _ = kr.del(key) })
+
+	// The other thread reports what it saw; the test goroutine asserts on it.
+	type otherThread struct {
+		joinErr  error
+		ringErr  error
+		ring     int
+		setErr   error
+		ownErr   error
+		finished bool
+	}
+	res := make(chan otherThread, 1)
+	go func() {
+		// Locked and never unlocked: the goroutine returns still locked, so the
+		// runtime ends this thread and its changed session keyring never serves
+		// another goroutine.
+		runtime.LockOSThread()
+		var o otherThread
+		defer func() { res <- o }()
+		if _, o.joinErr = unix.KeyctlJoinSessionKeyring(""); o.joinErr != nil {
+			return
+		}
+		if o.ring, o.ringErr = unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, false); o.ringErr != nil {
+			return
+		}
+		o.setErr = kr.set(key, value)
+		_, o.ownErr = unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
+		o.finished = true
+	}()
+	o := <-res
+
+	if o.joinErr != nil {
+		// Justified skip: joining a new session keyring is refused by some
+		// kernels and seccomp filters; without it the two threads share one
+		// session keyring and the test cannot show anything.
+		t.Skipf("cannot join a new session keyring on this host (keyctl join: %v)", o.joinErr)
+	}
+	require.NoError(t, o.ringErr, "the joined session keyring must be readable")
+	require.True(t, o.finished)
+	require.NotEqual(t, testRing, o.ring, "the other thread must have a session keyring of its own")
+	require.NoError(t, o.setErr, "set from the other thread must succeed")
+	require.ErrorIs(t, o.ownErr, unix.ENOKEY,
+		"the value must not land in the calling thread's own session keyring")
+
+	got, err := kr.get(key)
+	require.NoError(t, err, "a value set from another thread must be found")
+	assert.Equal(t, value, got)
+
+	require.NoError(t, kr.del(key))
+	_, err = kr.get(key)
+	assert.ErrorIs(t, err, errSecretNotFound, "the value must be gone after del")
+}
+
+// TestKeyringBackend_EveryCallRunsOnOneThread is the [REQUIRED TEST] that every
+// kernel keyring call runs on the one keyring worker thread, never on the
+// caller's thread. add_key is replaced by a recorder that refuses the write, so
+// it needs no working keyring and runs on every Linux host.
+func TestKeyringBackend_EveryCallRunsOnOneThread(t *testing.T) {
+	var mu sync.Mutex
+	var tids []int
+	old := addKey
+	addKey = func(string, string, []byte, int) (int, error) {
+		mu.Lock()
+		tids = append(tids, unix.Gettid())
+		mu.Unlock()
+		return -1, unix.ENOSYS
+	}
+	t.Cleanup(func() { addKey = old })
+
+	kr := newKeyringBackend()
+	key := "cfgms/session/one-thread-" + randHex(t, 6)
+
+	require.ErrorIs(t, kr.set(key, []byte("tok")), unix.ENOSYS)
+
+	type lockedCall struct {
+		tid int
+		err error
+	}
+	res := make(chan lockedCall, 1)
+	go func() {
+		// Returns still locked, so the runtime ends this thread.
+		runtime.LockOSThread()
+		c := lockedCall{tid: unix.Gettid()}
+		c.err = kr.set(key, []byte("tok"))
+		res <- c
+	}()
+	c := <-res
+	require.ErrorIs(t, c.err, unix.ENOSYS)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, tids, 2, "each set is one add_key call")
+	for _, tid := range tids {
+		assert.Equal(t, tids[0], tid, "every add_key call must run on the same thread")
+		assert.NotEqual(t, c.tid, tid, "add_key must not run on the caller's locked thread")
+	}
 }
 
 // helperEnv switches the re-executed test binary into the never-exiting
