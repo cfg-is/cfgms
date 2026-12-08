@@ -34,7 +34,15 @@ import (
 // plane provider over QUIC with mTLS, and relay a request the way a steward does,
 // so a wiring line removed from server.go fails a named assertion.
 
-const relayWiringExec = "exec-relay-wiring"
+// The execution ids of the relay wiring checks. Each check also registers its own
+// steward, so the checks sharing one controller do not see each other's grants,
+// relay responses or per-run request slots.
+const (
+	relayWiringExecDispatch = "exec-relay-wiring-dispatch"
+	relayWiringExecChain    = "exec-relay-wiring-chain"
+	relayWiringExecRestart  = "exec-relay-wiring-restart"
+	relayWiringExecTerm     = "exec-relay-wiring-term"
+)
 
 // relayWiringConfig is the config of a startable controller with a transport,
 // initialized in a fresh data root. The same config is used again for a restart
@@ -135,15 +143,16 @@ func relayWiringTenant(t *testing.T, srv *Server) {
 		&business.TenantData{ID: capWiringTenant, Name: capWiringTenant, Status: business.TenantStatusActive}))
 }
 
-// relayWiringCall publishes one relay_request from the connected steward and
-// returns the relay_response command the controller sends back.
-func relayWiringCall(t *testing.T, st *capWiringSteward, seq int, path string) receivedCommand {
+// relayWiringCall publishes one relay_request for execution exec from the
+// connected steward and returns the relay_response command the controller sends
+// back.
+func relayWiringCall(t *testing.T, st *capWiringSteward, exec string, seq int, path string) receivedCommand {
 	t.Helper()
 	before := len(st.inbox.byType(controlplaneTypes.CommandRelayResponse))
 	require.NoError(t, st.provider.PublishEvent(context.Background(), &controlplaneTypes.Event{
 		ID: uuid.NewString(), Type: controlplaneTypes.EventRelayRequest, StewardID: st.id, Timestamp: time.Now(),
 		Details: map[string]interface{}{
-			"execution_id": relayWiringExec, "sequence": seq, "method": "GET", "path": path,
+			"execution_id": exec, "sequence": seq, "method": "GET", "path": path,
 			"headers": map[string]interface{}{}, "body": controlplaneTypes.EncodeRelayBody(nil),
 		},
 	}))
@@ -159,23 +168,56 @@ func relayWiringCall(t *testing.T, st *capWiringSteward, seq int, path string) r
 	return got
 }
 
-// TestRelayWiring_StartedAndServesAGrant proves a started controller has built the
-// relay handler, set the dispatcher's grant manager (a dispatched run that needs
-// API access gets its grant) and answers a relay_request on the node holding the
-// steward's stream, signed and stamped like a dispatcher command.
-func TestRelayWiring_StartedAndServesAGrant(t *testing.T) {
+// TestRelayWiring runs the relay wiring checks of one controller and one restart.
+// Starting a controller is the slow part of these checks, so the file starts only
+// two: the first serves every check of a started controller as a subtest, each with
+// its own steward and execution id, and is then stopped; the second is started on
+// the same config and data directory for the restart and term-source checks.
+func TestRelayWiring(t *testing.T) {
 	cfg := relayWiringConfig(t)
-	srv, _ := relayWiringStart(t, cfg)
+	srv, stop := relayWiringStart(t, cfg)
 	require.NotNil(t, srv.relayHandler, "a controller with a transport and a run manager builds the relay handler")
 	require.NotNil(t, srv.runManager)
-
 	relayWiringTenant(t, srv)
+
+	// The restart check's grant is created on the first controller, before it stops.
+	restartSteward := capWiringRegister(t, srv)
+	require.NoError(t, srv.runManager.CreateGrant(restartSteward, capWiringTenant, relayWiringExecRestart, []string{"steward:list"}, time.Hour))
+
+	t.Run("StartedAndServesAGrant", func(t *testing.T) { relayWiringServesAGrant(t, srv) })
+	t.Run("RelayResponseCarriesTheCommandSignerChain", func(t *testing.T) { relayWiringCarriesSignerChain(t, srv) })
+
+	stop()
+
+	// The restarted controller is built with New on the same data directory. Before
+	// Start, the relay handler New built is checked and then rebuilt by the
+	// production builder (newRelayHandler) over a term source that reports 7; Start
+	// subscribes that handler, which serves both checks below.
+	srv2, _ := relayWiringStartWith(t, cfg, func(srv2 *Server) {
+		require.NotNil(t, srv2.relayHandler, "a controller restarted on the same data directory builds the relay handler again")
+		require.NotNil(t, srv2.haManager)
+		assert.Equal(t, ha.CommandTermSource{Manager: srv2.haManager}, srv2.relaySources.terms,
+			"the relay handler's term source is the HA manager's command-term source")
+		srv2.relaySources.terms = fixedRelayTerm(7)
+		srv2.relayHandler = srv2.newRelayHandler(srv2.runManager)
+		require.NotNil(t, srv2.relayHandler)
+	})
+
+	t.Run("SubscribesAgainAfterRestart", func(t *testing.T) { relayWiringServesAfterRestart(t, srv2, restartSteward) })
+	t.Run("RelayResponseTakesTheSharedTermSource", func(t *testing.T) { relayWiringTakesSharedTermSource(t, srv2) })
+}
+
+// relayWiringServesAGrant proves a started controller has built the relay handler,
+// set the dispatcher's grant manager (a dispatched run that needs API access gets
+// its grant) and answers a relay_request on the node holding the steward's stream,
+// signed and stamped like a dispatcher command.
+func relayWiringServesAGrant(t *testing.T, srv *Server) {
 	id := capWiringRegister(t, srv)
 	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
 
 	// The dispatcher creates the run's grant (SetGrantManager) when it dispatches.
 	require.NoError(t, srv.executionQueue.QueueExecution(id, &scriptmodule.QueuedExecution{
-		ExecutionID: relayWiringExec,
+		ExecutionID: relayWiringExecDispatch,
 		Shell:       scriptmodule.ShellBash,
 		Timeout:     time.Minute,
 		Metadata: map[string]interface{}{
@@ -186,11 +228,11 @@ func TestRelayWiring_StartedAndServesAGrant(t *testing.T) {
 	}))
 	srv.jobDispatcher.OnHeartbeat(id)
 	require.Eventually(t, func() bool {
-		_, err := srv.runManager.LookupGrant(id, relayWiringExec)
+		_, err := srv.runManager.LookupGrant(id, relayWiringExecDispatch)
 		return err == nil
 	}, capWiringWait, capWiringTick, "dispatching a run with a required API scope must create its grant (Dispatcher.SetGrantManager)")
 
-	got := relayWiringCall(t, st, 1, "/api/v1/stewards")
+	got := relayWiringCall(t, st, relayWiringExecDispatch, 1, "/api/v1/stewards")
 	assert.Equal(t, float64(200), got.params["status"], "a permitted read is served")
 	_, ok := controlplaneTypes.DecodeRelayBody(got.params["body"])
 	assert.True(t, ok, "the body crosses the transport in the relay body form")
@@ -199,7 +241,7 @@ func TestRelayWiring_StartedAndServesAGrant(t *testing.T) {
 	// steward's own command handler accepts its signature under the controller's
 	// command signing certificate. (The transport strips the signer chain from
 	// commands to a steward that is not locked down, so the chain is checked in
-	// TestRelayWiring_RelayResponseCarriesTheCommandSignerChain.)
+	// the RelayResponseCarriesTheCommandSignerChain subtest.)
 	var dispatched []receivedCommand
 	require.Eventually(t, func() bool {
 		dispatched = st.inbox.byType(controlplaneTypes.CommandExecuteScript)
@@ -212,57 +254,26 @@ func TestRelayWiring_StartedAndServesAGrant(t *testing.T) {
 
 	stewardHandler := relayWiringStewardHandler(t, srv, id)
 	tampered := *got.signed
-	tampered.RawParams = map[string]string{"execution_id": relayWiringExec, "status": "500"}
+	tampered.RawParams = map[string]string{"execution_id": relayWiringExecDispatch, "status": "500"}
 	assert.ErrorIs(t, stewardHandler.HandleCommand(context.Background(), &tampered), stewardcommands.ErrUnauthenticatedCommand,
 		"the steward verifier refuses a relay_response whose params were changed")
 	assert.NoError(t, stewardHandler.HandleCommand(context.Background(), got.signed),
 		"the steward verifies the relay_response under the controller's command signing certificate")
 
-	denied := relayWiringCall(t, st, 2, "/api/v1/runs")
+	denied := relayWiringCall(t, st, relayWiringExecDispatch, 2, "/api/v1/runs")
 	assert.Equal(t, float64(403), denied.params["status"], "a route outside the grant is refused")
 }
 
-// TestRelayWiring_RelayResponseTakesTheSharedTermSource proves the term seam
-// two ways. New fills relaySources.terms with the HA manager's command-term
-// source, the one value server.go also gives the dispatcher. And the relay
-// handler New builds (newRelayHandler) stamps every relay_response from
-// relaySources.terms: the handler is rebuilt by that builder over a source that
-// reports term 7, and the response carries 7. A single-node controller's own
-// term is 0, so without the injected source a missing SetTermSource would still
-// stamp a matching 0.
-func TestRelayWiring_RelayResponseTakesTheSharedTermSource(t *testing.T) {
-	cfg := relayWiringConfig(t)
-	srv, _ := relayWiringStartWith(t, cfg, func(srv *Server) {
-		require.NotNil(t, srv.haManager)
-		assert.Equal(t, ha.CommandTermSource{Manager: srv.haManager}, srv.relaySources.terms,
-			"the relay handler's term source is the HA manager's command-term source")
-		srv.relaySources.terms = fixedRelayTerm(7)
-		srv.relayHandler = srv.newRelayHandler(srv.runManager)
-		require.NotNil(t, srv.relayHandler)
-	})
-	relayWiringTenant(t, srv)
-	id := capWiringRegister(t, srv)
-	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExec, []string{"steward:list"}, time.Minute))
-	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
-
-	got := relayWiringCall(t, st, 1, "/api/v1/stewards")
-	assert.Equal(t, float64(200), got.params["status"])
-	assert.Equal(t, uint64(7), got.term, "the relay_response is stamped from the relay sources' term source")
-}
-
-// TestRelayWiring_RelayResponseCarriesTheCommandSignerChain builds the relay
-// handler with the production builder (newRelayHandler) over the relay sources
-// New filled, on a memory control plane that delivers commands with their signer
-// chain (the QUIC transport sends the chain only to a locked-down steward). The
-// relay_response carries the chain of the controller's command signer, the chain
-// the dispatcher attaches from the same builder, and the steward's handler
-// accepts its signature.
-func TestRelayWiring_RelayResponseCarriesTheCommandSignerChain(t *testing.T) {
-	srv, _ := relayWiringStart(t, relayWiringConfig(t))
+// relayWiringCarriesSignerChain builds the relay handler with the production
+// builder (newRelayHandler) over the relay sources New filled, on a memory control
+// plane that delivers commands with their signer chain (the QUIC transport sends
+// the chain only to a locked-down steward). The relay_response carries the chain
+// of the controller's command signer, the chain the dispatcher attaches from the
+// same builder, and the steward's handler accepts its signature.
+func relayWiringCarriesSignerChain(t *testing.T, srv *Server) {
 	require.NotNil(t, srv.relaySources.chains, "New hands the relay handler the command signer-chain builder")
-	relayWiringTenant(t, srv)
 	id := capWiringRegister(t, srv)
-	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExec, []string{"steward:list"}, time.Minute))
+	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExecChain, []string{"steward:list"}, time.Minute))
 
 	ctx := context.Background()
 	bus := memory.NewBus()
@@ -286,7 +297,7 @@ func TestRelayWiring_RelayResponseCarriesTheCommandSignerChain(t *testing.T) {
 	require.NoError(t, steward.PublishEvent(ctx, &controlplaneTypes.Event{
 		ID: uuid.NewString(), Type: controlplaneTypes.EventRelayRequest, StewardID: id, Timestamp: time.Now(),
 		Details: map[string]interface{}{
-			"execution_id": relayWiringExec, "sequence": float64(1), "method": "GET", "path": "/api/v1/stewards",
+			"execution_id": relayWiringExecChain, "sequence": float64(1), "method": "GET", "path": "/api/v1/stewards",
 			"headers": map[string]interface{}{}, "body": controlplaneTypes.EncodeRelayBody(nil),
 		},
 	}))
@@ -309,22 +320,32 @@ func TestRelayWiring_RelayResponseCarriesTheCommandSignerChain(t *testing.T) {
 		"the steward verifies the relay_response under the controller's command signing certificate")
 }
 
-// TestRelayWiring_SubscribesAgainAfterRestart proves that a controller restarted
-// on the same data directory subscribes the relay handler again and still serves
-// a grant created before the restart.
-func TestRelayWiring_SubscribesAgainAfterRestart(t *testing.T) {
-	cfg := relayWiringConfig(t)
-	srv, stop := relayWiringStart(t, cfg)
-	relayWiringTenant(t, srv)
-	id := capWiringRegister(t, srv)
-	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExec, []string{"steward:list"}, time.Hour))
-	stop()
-
-	srv2, _ := relayWiringStart(t, cfg)
-	require.NotNil(t, srv2.relayHandler)
+// relayWiringServesAfterRestart proves that a controller restarted on the same
+// data directory subscribes the relay handler again (Start subscribes it on every
+// start) and still serves a grant the first controller created before it stopped.
+func relayWiringServesAfterRestart(t *testing.T, srv2 *Server, id string) {
 	st := capWiringConnect(t, srv2, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
-	got := relayWiringCall(t, st, 1, "/api/v1/stewards")
+	got := relayWiringCall(t, st, relayWiringExecRestart, 1, "/api/v1/stewards")
 	assert.Equal(t, float64(200), got.params["status"], "a grant created before the restart is served after it")
+}
+
+// relayWiringTakesSharedTermSource proves the term seam two ways. New fills
+// relaySources.terms with the HA manager's command-term source, the one value
+// server.go also gives the dispatcher (checked on the restarted controller before
+// Start, in TestRelayWiring). And the relay handler New builds (newRelayHandler)
+// stamps every relay_response from relaySources.terms: the restarted controller's
+// handler was rebuilt by that builder over a source that reports term 7, and the
+// response carries 7 over the QUIC transport. A single-node controller's own term
+// is 0, so without the injected source a missing SetTermSource would still stamp a
+// matching 0.
+func relayWiringTakesSharedTermSource(t *testing.T, srv2 *Server) {
+	id := capWiringRegister(t, srv2)
+	require.NoError(t, srv2.runManager.CreateGrant(id, capWiringTenant, relayWiringExecTerm, []string{"steward:list"}, time.Minute))
+	st := capWiringConnect(t, srv2, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
+
+	got := relayWiringCall(t, st, relayWiringExecTerm, 1, "/api/v1/stewards")
+	assert.Equal(t, float64(200), got.params["status"])
+	assert.Equal(t, uint64(7), got.term, "the relay_response is stamped from the relay sources' term source")
 }
 
 // TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream proves
