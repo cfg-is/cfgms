@@ -31,6 +31,34 @@ var errSessionRecordUndecodable = errors.New("session token: decode")
 // errSessionStoreUnavailable reports that this host has no usable OS keychain.
 var errSessionStoreUnavailable = errors.New("session token: OS secret store unavailable")
 
+// secretStoreError is an error returned by the OS secret store, with the cfg operation
+// that met it. Its text is op, ": " and the store's text with control characters
+// escaped (only the escaped store text when op is empty): the store text can be what a
+// store tool printed on stderr (another process of the same user), and cmd/cfg/main.go
+// prints a command error as it is. Unwrap keeps errors.Is and errors.As on the store
+// error working.
+type secretStoreError struct {
+	op  string
+	err error
+}
+
+// newSecretStoreError wraps err, an error returned by the OS secret store, for op.
+// Every store error that the session, device-key and authenticator-key helpers return
+// is built here. An empty op keeps the message of a helper that has always returned
+// the store error with no prefix.
+func newSecretStoreError(op string, err error) error {
+	return &secretStoreError{op: op, err: err}
+}
+
+func (e *secretStoreError) Error() string {
+	if e.op == "" {
+		return escapeControl(e.err.Error())
+	}
+	return e.op + ": " + escapeControl(e.err.Error())
+}
+
+func (e *secretStoreError) Unwrap() error { return e.err }
+
 // sessionRecord holds the active session state stored in the OS-native secret store.
 // No token material is ever written to a file on disk.
 //
@@ -165,10 +193,13 @@ func storeSessionRecord(key string, rec *sessionRecord) error {
 	if store == nil {
 		return errSessionStoreUnavailable
 	}
-	return store.StoreSecret(context.Background(), &interfaces.SecretRequest{
+	if err := store.StoreSecret(context.Background(), &interfaces.SecretRequest{
 		Key:   key,
 		Value: string(data),
-	})
+	}); err != nil {
+		return newSecretStoreError("", err)
+	}
+	return nil
 }
 
 // loadSessionRecord reads and deserialises the record stored under key.
@@ -183,7 +214,7 @@ func loadSessionRecord(key string) (*sessionRecord, error) {
 		if errors.Is(err, interfaces.ErrSecretNotFound) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("session token: get: %w", err)
+		return nil, newSecretStoreError("session token: get", err)
 	}
 	var rec sessionRecord
 	if err := json.Unmarshal([]byte(secret.Value), &rec); err != nil {
@@ -201,7 +232,7 @@ func updateSessionRecord(key string, mutate func(rec *sessionRecord) bool) error
 	}
 	secret, err := store.GetSecret(context.Background(), key)
 	if err != nil {
-		return fmt.Errorf("session token: load for update: %w", err)
+		return newSecretStoreError("session token: load for update", err)
 	}
 	var rec sessionRecord
 	if err := json.Unmarshal([]byte(secret.Value), &rec); err != nil {
@@ -214,10 +245,13 @@ func updateSessionRecord(key string, mutate func(rec *sessionRecord) bool) error
 	if err != nil {
 		return fmt.Errorf("session token: marshal for update: %w", err)
 	}
-	return store.StoreSecret(context.Background(), &interfaces.SecretRequest{
+	if err := store.StoreSecret(context.Background(), &interfaces.SecretRequest{
 		Key:   key,
 		Value: string(data),
-	})
+	}); err != nil {
+		return newSecretStoreError("", err)
+	}
+	return nil
 }
 
 // deleteSessionRecord removes the record stored under key.
@@ -231,7 +265,7 @@ func deleteSessionRecord(key string) error {
 		if errors.Is(err, interfaces.ErrSecretNotFound) {
 			return nil
 		}
-		return fmt.Errorf("session token: delete: %w", err)
+		return newSecretStoreError("session token: delete", err)
 	}
 	return nil
 }
