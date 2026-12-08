@@ -125,7 +125,9 @@ type RunRecord struct {
 
 	ScriptVersion string `json:"script_version,omitempty"`
 	ScriptHash    string `json:"script_hash,omitempty"`
-	// ScriptVersionRequested is the version the caller named; empty means the caller asked for the latest.
+	// ScriptVersionRequested is the version the caller of POST /api/v1/runs/script named (the route
+	// requires one); it is empty on a run under an automation grant and on a run created before the
+	// route required a version.
 	ScriptVersionRequested string `json:"script_version_requested,omitempty"`
 }
 

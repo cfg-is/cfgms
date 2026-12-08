@@ -17,6 +17,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import {
+  formatScriptVersion,
   parseScriptMetadata,
   parseScriptList,
   parseRunRecord,
@@ -288,6 +289,37 @@ describe('parseJobRecord', () => {
   it('coerces non-string stderr to empty string', () => {
     const j = parseJobRecord({ job_id: 'j-1', stderr: 42 })
     expect(j!.stderr).toBe('')
+  })
+
+  it('has no exit code for a job without a result', () => {
+    for (const status of ['pending', 'running', 'dispatched', 'cancelled', 'expired', 'no_result']) {
+      const j = parseJobRecord(makeJobRecord({ status, exit_code: undefined }))
+      expect(j!.status).toBe(status)
+      expect(j!.exit_code).toBeNull()
+    }
+    expect(parseJobRecord(makeJobRecord({ status: 'expired', exit_code: 0 }))!.exit_code).toBeNull()
+  })
+
+  it('has no exit code for a record whose status is missing or unknown', () => {
+    expect(parseJobRecord({ job_id: 'j-1', exit_code: 3 })!.exit_code).toBeNull()
+    expect(parseJobRecord(makeJobRecord({ status: 'queued', exit_code: 3 }))!.exit_code).toBeNull()
+  })
+
+  it('reads the exit code of a job with a result', () => {
+    const withoutExitCode: Record<string, unknown> = makeJobRecord({ status: 'completed' })
+    delete withoutExitCode.exit_code
+    expect('exit_code' in withoutExitCode).toBe(false)
+    expect(parseJobRecord(withoutExitCode)!.exit_code).toBe(0)
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 7 }))!.exit_code).toBe(7)
+  })
+
+  it('keeps result_detail', () => {
+    const detailed = parseJobRecord(
+      makeJobRecord({ status: 'expired', result_detail: 'expired, not run' }),
+    )
+    expect(detailed!.result_detail).toBe('expired, not run')
+    expect(parseJobRecord(makeJobRecord())!.result_detail).toBe('')
+    expect(parseJobRecord(makeJobRecord({ result_detail: 42 }))!.result_detail).toBe('')
   })
 })
 
@@ -1436,5 +1468,19 @@ describe('useScripts cancelRun', () => {
       }),
     )
     await expect(cancelRun('run-1')).rejects.toThrow('boom')
+  })
+})
+
+describe('formatScriptVersion', () => {
+  it('returns null when there is no version', () => {
+    expect(formatScriptVersion(null)).toBeNull()
+  })
+  it('includes prerelease and omits build metadata', () => {
+    expect(
+      formatScriptVersion({ major: 1, minor: 2, patch: 3, prerelease: 'rc.1', build_meta: 'b7' }),
+    ).toBe('1.2.3-rc.1')
+    expect(
+      formatScriptVersion({ major: 1, minor: 0, patch: 0, prerelease: '', build_meta: 'x' }),
+    ).toBe('1.0.0')
   })
 })

@@ -306,12 +306,20 @@ cfg steward move 'acme-corp/web-*' --to-tenant acme-corp/us-east --yes
 # Decommission stewards matching a tag, with JSON output
 cfg steward decommission 'tag:decom' --yes --json
 
+# Run an exact library script version on every matched steward
+cfg steward run-script --target 'os:linux tag:prod' --script disk-cleanup --version 1.2.0 --yes
+
 # Restart a service on every matched steward (prompts: more than one match)
 cfg steward service 'tag:print' restart --name spooler --justification "stuck queue"
 
 # End a process on one steward (prompts: end always asks)
 cfg steward process web-01 end --pid 4120 --image notepad.exe --justification "hung"
 ```
+
+`run-script` requires `--version`: the exact library version to run, in the form
+`major.minor.patch` or `major.minor.patch-prerelease`. It names no "latest", so a
+version published after you chose one never runs in its place. Without `--version`
+the command fails before it sends any request.
 
 `service <selector> <start|stop|restart> --name <service>` and
 `process <selector> <end|suspend|resume> --pid <n> --image <name>` sign one

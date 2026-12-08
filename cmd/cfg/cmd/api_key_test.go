@@ -4,9 +4,11 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -529,8 +532,10 @@ func TestAPIKeyCreate_InvalidInputMakesNoRequest(t *testing.T) {
 		{"past time", append(append([]string{}, base...), "--name", "n", "--expires", "2020-01-01T00:00:00Z"), "--expires"},
 		{"empty tenant", append(append([]string{}, base...), "--name", "n", "--tenant", ""), "--tenant"},
 	}
+	cases = append(cases, invalidStoreCredentialCases(base)...)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			useAPIKeyStore(t, newTestSessionStore())
 			h := newAPIKeyHarness(t, func(w http.ResponseWriter, r *http.Request, _ recordedRequest) {
 				t.Errorf("no request may be sent, got %s %s", r.Method, r.URL.Path)
 				w.WriteHeader(http.StatusTeapot)
@@ -741,4 +746,199 @@ func TestAPIKeyCreate_EmptyKeyIsAnError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "key-1")
 	assert.Empty(t, out.stdout)
+}
+
+type invalidAPIKeyCase = struct {
+	name    string
+	args    []string
+	wantErr string
+}
+
+// invalidStoreCredentialCases are --store-credential targets that fail the target
+// check; the tests inject a working store so only the target can be at fault.
+func invalidStoreCredentialCases(base []string) []invalidAPIKeyCase {
+	targets := []struct{ name, target string }{
+		{"empty", ""},
+		{"slash", "a/b"},
+		{"dot-dot", ".."},
+		{"dot", "."},
+		{"129 characters", strings.Repeat("a", 129)},
+		{"space", "my key"},
+	}
+	var out []invalidAPIKeyCase
+	for _, tt := range targets {
+		args := append(append([]string{}, base...), "--name", "n", "--store-credential", tt.target)
+		out = append(out, invalidAPIKeyCase{"store-credential " + tt.name, args, "--store-credential"})
+	}
+	return out
+}
+
+// useAPIKeyStore injects store as the OS secret store for --store-credential.
+func useAPIKeyStore(t *testing.T, store secretsif.SecretStore) {
+	t.Helper()
+	orig := apiKeyStoreFn
+	t.Cleanup(func() { apiKeyStoreFn = orig })
+	apiKeyStoreFn = func() (secretsif.SecretStore, error) { return store, nil }
+}
+
+func useUnavailableAPIKeyStore(t *testing.T) {
+	t.Helper()
+	orig := apiKeyStoreFn
+	t.Cleanup(func() { apiKeyStoreFn = orig })
+	apiKeyStoreFn = func() (secretsif.SecretStore, error) { return nil, nil }
+}
+
+func storedAPIKey(t *testing.T, store *testSessionStore, target string) (string, bool) {
+	t.Helper()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	v, ok := store.secrets[apiKeyStoreItemPrefix+target]
+	return v, ok
+}
+
+func storeCreateArgs(target string, extra ...string) []string {
+	return append([]string{"create", "--name", "nightly", "--permission", "steward:read", "--store-credential", target}, extra...)
+}
+
+func TestAPIKeyCreate_StoreCredential(t *testing.T) {
+	t.Run("text", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		store := newTestSessionStore()
+		useAPIKeyStore(t, store)
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report")...)
+		require.NoError(t, err)
+		got, ok := storedAPIKey(t, store, "nightly-report")
+		require.True(t, ok)
+		assert.Equal(t, secret, got)
+		assert.Equal(t, "key-1 "+apiKeyTestExpires+"\n", out.stdout)
+		assert.NotContains(t, out.all(), secret)
+		assert.Contains(t, out.stderr, "cfgms/api-key/nightly-report")
+		assert.Equal(t, 1, h.reqs.count("POST"))
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		assert.Equal(t, secret, store.secrets["cfgms/api-key/nightly-report"], "the item name is fixed by the spec")
+	})
+	t.Run("json", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		store := newTestSessionStore()
+		useAPIKeyStore(t, store)
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report", "--output", "json")...)
+		require.NoError(t, err)
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(out.stdout), &rec))
+		assert.NotContains(t, rec, "key")
+		assert.Equal(t, "key-1", rec["id"])
+		assert.NotContains(t, out.all(), secret)
+		got, ok := storedAPIKey(t, store, "nightly-report")
+		require.True(t, ok)
+		assert.Equal(t, secret, got)
+	})
+}
+
+// apiKeyWriteFailStore fails every write with an error message that contains message.
+type apiKeyWriteFailStore struct {
+	*testSessionStore
+	message string
+}
+
+func (s apiKeyWriteFailStore) StoreSecret(context.Context, *secretsif.SecretRequest) error {
+	return errors.New(s.message)
+}
+
+// apiKeyAppearingStore reports the item absent on the first read and present after.
+type apiKeyAppearingStore struct {
+	*testSessionStore
+	mu2   sync.Mutex
+	reads int
+}
+
+func (s *apiKeyAppearingStore) GetSecret(ctx context.Context, key string) (*secretsif.Secret, error) {
+	s.mu2.Lock()
+	s.reads++
+	first := s.reads == 1
+	s.mu2.Unlock()
+	if first {
+		return nil, secretsif.ErrSecretNotFound
+	}
+	return s.testSessionStore.GetSecret(ctx, key)
+}
+
+// apiKeyReadFailStore fails every read with something other than not-found.
+type apiKeyReadFailStore struct{ *testSessionStore }
+
+func (apiKeyReadFailStore) GetSecret(context.Context, string) (*secretsif.Secret, error) {
+	return nil, errors.New("keychain is locked")
+}
+
+func assertStoreFailure(t *testing.T, secret string, out apiKeyRun, err error) {
+	t.Helper()
+	require.Error(t, err)
+	assertSecretNowhere(t, secret, out, err)
+	assert.Empty(t, out.stdout, "a failed create prints nothing on stdout")
+}
+
+func TestAPIKeyCreate_StoreFailureNeverPrintsSecret(t *testing.T) {
+	t.Run("write fails and the error contains the secret", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		store := apiKeyWriteFailStore{newTestSessionStore(), "cannot write " + secret}
+		useAPIKeyStore(t, store)
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report")...)
+		assertStoreFailure(t, secret, out, err)
+		assert.Contains(t, err.Error(), "cfg api-key revoke key-1")
+		assert.Equal(t, 1, h.reqs.count("POST"))
+		assert.Zero(t, secretCount(store.testSessionStore), "nothing is stored")
+	})
+	t.Run("store unavailable", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		useUnavailableAPIKeyStore(t)
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report")...)
+		assertStoreFailure(t, secret, out, err)
+		assert.Empty(t, h.reqs.all())
+	})
+	t.Run("item appears between the check and the write", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		store := &apiKeyAppearingStore{testSessionStore: newTestSessionStore()}
+		store.secrets[apiKeyStoreItemPrefix+"nightly-report"] = "pre-existing"
+		useAPIKeyStore(t, store)
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report")...)
+		assertStoreFailure(t, secret, out, err)
+		assert.Contains(t, err.Error(), "cfg api-key revoke key-1")
+		got, _ := storedAPIKey(t, store.testSessionStore, "nightly-report")
+		assert.Equal(t, "pre-existing", got)
+		assert.Equal(t, 1, h.reqs.count("POST"))
+	})
+	t.Run("read fails", func(t *testing.T) {
+		secret := newTestAPIKeySecret(t)
+		useAPIKeyStore(t, apiKeyReadFailStore{newTestSessionStore()})
+		h := newAPIKeyHarness(t, createdHandler(secret))
+
+		out, err := h.run(storeCreateArgs("nightly-report")...)
+		assertStoreFailure(t, secret, out, err)
+		assert.Empty(t, h.reqs.all())
+	})
+}
+
+func TestAPIKeyCreate_StoreCredentialExistingItemMakesNoRequest(t *testing.T) {
+	secret := newTestAPIKeySecret(t)
+	store := newTestSessionStore()
+	store.secrets[apiKeyStoreItemPrefix+"nightly-report"] = "pre-existing"
+	useAPIKeyStore(t, store)
+	h := newAPIKeyHarness(t, createdHandler(secret))
+
+	out, err := h.run(storeCreateArgs("nightly-report")...)
+	assertStoreFailure(t, secret, out, err)
+	assert.Contains(t, err.Error(), apiKeyStoreItemPrefix+"nightly-report")
+	assert.Empty(t, h.reqs.all())
+	got, _ := storedAPIKey(t, store, "nightly-report")
+	assert.Equal(t, "pre-existing", got)
 }

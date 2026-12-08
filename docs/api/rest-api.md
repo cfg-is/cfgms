@@ -755,7 +755,9 @@ request
 `DELETE /api/v1/runs/{run_id}` share the permission and need a Strong session, but take
 no tap.
 
-Body fields: `target` (fleet selector), `script_id` (required), `script_version` (optional; empty means the latest version at the time of the request), `shell` (optional shell override) and `params` (script parameters).
+Body fields: `target` (fleet selector), `script_id` (required), `script_version` (required: the exact library version to run, `major.minor.patch` or `major.minor.patch-prerelease`), `shell` (optional shell override) and `params` (script parameters).
+
+A human run names the version it runs. There is no default and no `latest`: a request with an empty or missing `script_version` is refused with `400` `MISSING_SCRIPT_VERSION`, and one whose `script_version` is not a single exact version (for example `latest`, a leading `v`, a range, a missing part or build metadata) with `400` `INVALID_SCRIPT_VERSION`. Both refusals come after authentication, the permission check and the `script_id` check, and before the shell, target, tenant and library are checked; nothing is created. A stored record whose own version is not the one named is answered as `SCRIPT_NOT_FOUND`, so the run never executes another version. The web Run panel sends the version its confirm step showed, and `cfg steward run-script` requires `--version`, so a version published between the moment an operator chose a script and the run never runs in its place.
 
 **Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant, and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
 
@@ -766,12 +768,14 @@ The controller reads the script once, from the library of the tenant the run act
 | Status | Code | Meaning |
 |--------|------|---------|
 | 400 | `MISSING_SCRIPT_ID` | `script_id` is empty |
+| 400 | `MISSING_SCRIPT_VERSION` | `script_version` is empty or missing; no run is created |
+| 400 | `INVALID_SCRIPT_VERSION` | `script_version` is not one exact version (`latest`, a leading `v`, a range, a missing part, build metadata or any other form); no run is created |
 | 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
 | 400 | `TENANT_REQUIRED` | The caller is root-scoped and named no tenant with `?tenant=`, so there is no tenant library to read the script from |
 | 401 | | A root-scoped caller named a tenant below the root, or the selector matches a device in one, without an active crossing: the crossing challenge described above; no run is created |
 | 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
 | 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
-| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` or `script_version` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, a drive-letter prefix, or a length that does not fit one 255-byte file name together with the version); no run is created |
+| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, a drive-letter prefix, or a length that does not fit one 255-byte file name together with the version); no run is created |
 | 500 | `INTERNAL_ERROR` | The library could not be read, for a reason other than the script not existing (for example a stored version that cannot be parsed or fails its integrity check). The message is the generic `Failed to read script`; the cause is logged on the controller only. No run is created |
 | 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library could not be read: its store failed the read before it returned a stored version (a stored version that was read and cannot be used is the `500` above). The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
 
@@ -781,7 +785,7 @@ A run of a library script carries the version it was pinned to. The run record r
 
 - `script_version`: the library version the run is pinned to.
 - `script_hash`: the library's content hash of that version.
-- `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named. It is absent when the caller named none and the latest version at that time was pinned, and on a run started under an automation grant.
+- `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named; it equals `script_version`. It is absent on a run started under an automation grant, and on a run created before the route required a version when its caller named none.
 
 Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
 
@@ -1705,17 +1709,20 @@ callers may delete any key.
 |---|---|---|
 | `cfg api-key list` | `GET /api/v1/api-keys` | `api-key:list` |
 | `cfg api-key get <id>` | `GET /api/v1/api-keys/{id}` | `api-key:read` |
-| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>]` | `POST /api/v1/api-keys` | `api-key:create` |
+| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>] [--store-credential <target>]` | `POST /api/v1/api-keys` | `api-key:create` |
 | `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
 
 **Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` no agent account completes it: a tenant-scoped agent account cannot give presence (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)), and the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
 
 **Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
 
+With `--store-credential <target>` the key goes to the OS secret store instead, as the item `cfgms/api-key/<target>` (service `cfgms` in the macOS keychain and a Linux Secret Service; a generic credential of that name in the Windows Credential Manager, kept across logoff). `<target>` is 1 to 128 letters, digits, `.`, `_` or `-`, and not `.` or `..`. stdout then carries only the key id and expiry; with `--output json`, the create response without `key`. Before it calls the controller, `cfg` checks that a persistent OS secret store is open and that the item does not exist, and refuses otherwise, so no key is created that cannot be stored. Right before the write it checks the item again and does not replace an item it finds then. If the write fails after the key was created, `cfg` does not show the key: it exits non-zero with the key id and the `cfg api-key revoke <id>` command to remove it.
+
 `list` and `get` never show the key. `--expires` takes a duration such as `720h` or an RFC 3339 time in the future; without it the key has no expiry. A refusal from the controller is reported as its HTTP status and error code, for example `403 PERMISSION_ESCALATION` or `404 KEY_NOT_FOUND`.
 
 ```bash
 cfg api-key create --name example-report --permission steward:read --expires 720h
+cfg api-key create --name example-report --permission steward:read --store-credential example-report
 cfg api-key list
 cfg api-key revoke key-1
 ```

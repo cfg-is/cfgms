@@ -198,7 +198,7 @@ func SynthesizeScriptRunForDevices(
 // Version and ApprovalHash pin every queued command to exactly that owner-library
 // version; ContentHash is the library's content hash of that version (not the
 // approval hash) and is recorded on the run and its jobs; RequestedVersion is the
-// version the caller named, empty when the caller asked for the latest. A pin
+// version the operator named (the run route requires one), empty on a grant run. A pin
 // without guard fields is an operator run; with both GuardRunID and GuardGrantID
 // it is a grant run (ADR-036), and the guard reference is what the queue re-checks
 // at dequeue and before dispatch.

@@ -7,10 +7,10 @@
  * until the run is terminal) and cancels with DELETE /api/v1/runs/{run_id}
  * after a confirm dialog.
  *
- * Security A9.1: run IDs, device IDs, statuses, output, stderr, and server
- * error messages are untrusted-origin data — rendered as JSX text nodes only,
- * never dangerouslySetInnerHTML, and never placed in an attribute other than
- * a React key.
+ * Security A9.1: run IDs, device IDs, statuses, result_detail, output, stderr,
+ * and server error messages are untrusted-origin data — rendered as JSX text
+ * nodes only, never dangerouslySetInnerHTML, and never placed in an attribute
+ * other than a React key.
  */
 import { useEffect, useRef, useState } from 'react'
 import ConfirmCancelDialog from './ConfirmCancelDialog.tsx'
@@ -46,6 +46,10 @@ const OUTPUT_STYLE = {
 } as const
 
 const hashStyle = { wordBreak: 'break-all' as const, whiteSpace: 'normal' as const }
+
+// `.tbl td` is nowrap; an unwrapped detail text makes the table wider than its
+// container at narrow widths and squeezes the Output and Stderr columns.
+const RESULT_DETAIL_STYLE = { marginLeft: 'var(--space-2)', whiteSpace: 'normal' } as const
 
 export default function RunDetail({ runId, onClose }: RunDetailProps) {
   const { run, error: runError } = useRunStatus(runId)
@@ -188,8 +192,21 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
                       <span className="dot" />
                       {j.status}
                     </span>
+                    {j.result_detail !== '' && (
+                      <span
+                        className="mono2"
+                        style={RESULT_DETAIL_STYLE}
+                        data-testid="run-job-result-detail"
+                      >
+                        {j.result_detail}
+                      </span>
+                    )}
                   </td>
-                  <td><span className="mono2">{j.exit_code}</span></td>
+                  <td>
+                    <span className="mono2" data-testid="run-job-exit-code">
+                      {j.exit_code === null ? '—' : j.exit_code}
+                    </span>
+                  </td>
                   {jobsVersioned && (
                     <td>
                       <span className="mono2" data-testid="run-job-version">{j.script_version}</span>

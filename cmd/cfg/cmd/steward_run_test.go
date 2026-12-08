@@ -156,6 +156,8 @@ func saveStewardRunGlobals(t *testing.T) {
 	origYes := stewardYes
 	origScriptJSON := stewardRunScriptJSONOutput
 	origCommandJSON := stewardRunCommandJSONOutput
+	// Every run-script test names an exact version unless it clears it on purpose.
+	stewardRunVersion = "1.0.0"
 	t.Cleanup(func() {
 		stewardURL = origURL
 		stewardTLSInsecure = origInsecure
@@ -211,7 +213,7 @@ func TestStewardRunScript_AsyncReturnsRunID(t *testing.T) {
 	stewardTLSInsecure = true
 	stewardRunScript = "my-script"
 	stewardRunTarget = "os:linux"
-	stewardRunVersion = "v2"
+	stewardRunVersion = "1.2.0"
 	stewardRunWait = false
 
 	output := captureStdout(t, func() {
@@ -228,7 +230,34 @@ func TestStewardRunScript_AsyncReturnsRunID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(requestBody, &body))
 	assert.Equal(t, "my-script", body["script_id"])
 	assert.Equal(t, "os:linux", body["target"])
-	assert.Equal(t, "v2", body["script_version"])
+	assert.Equal(t, "1.2.0", body["script_version"])
+}
+
+// [REQUIRED TEST] a run-script without --version fails before any request: the
+// controller never sees the call, so no version can be resolved to latest.
+func TestStewardRunScript_MissingVersionFailsBeforeAnyRequest(t *testing.T) {
+	for name, version := range map[string]string{"empty": "", "whitespace": "  \t"} {
+		t.Run(name, func(t *testing.T) {
+			var requests int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&requests, 1)
+				writeRunAPIResponse(w, map[string]string{"run_id": "run-should-not-exist"})
+			}))
+			defer server.Close()
+
+			saveStewardRunGlobals(t)
+			stewardURL = server.URL
+			stewardTLSInsecure = true
+			stewardRunScript = "my-script"
+			stewardRunTarget = "os:linux"
+			stewardRunVersion = version
+
+			err := runRunScript(stewardRunScriptCmd, []string{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--version")
+			assert.Zero(t, atomic.LoadInt32(&requests), "no request may be made without --version")
+		})
+	}
 }
 
 func TestStewardRunScript_TenantFlagSentAsEscapedQuery(t *testing.T) {
