@@ -144,6 +144,15 @@ export interface BatchStep {
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
 
+/**
+ * Canonical display/request form of a script version: major.minor.patch with
+ * an optional -prerelease, never build metadata. Null when there is no version.
+ */
+export function formatScriptVersion(v: ScriptVersion | null): string | null {
+  if (!v) return null
+  return `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ''}`
+}
+
 function parseScriptVersion(value: unknown): ScriptVersion | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>

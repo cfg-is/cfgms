@@ -100,7 +100,7 @@ func TestHandlersrunsChar_IDTargetOutsideTenantDenied(t *testing.T) {
 		assert.Equal(t, "FORBIDDEN", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
 	t.Run("script", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-other", "script_id": "scripts/x.sh"})
+		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-other", "script_id": "scripts/x.sh", "script_version": "1.0.0"})
 		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Equal(t, "FORBIDDEN", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
@@ -122,7 +122,7 @@ func TestHandlersrunsChar_UnverifiableScopeDeniedDistinctly(t *testing.T) {
 		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
 	t.Run("script", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-1", "script_id": "scripts/x.sh"})
+		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-1", "script_id": "scripts/x.sh", "script_version": "1.0.0"})
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
@@ -171,14 +171,14 @@ func TestHandlersrunsChar_RequestValidation(t *testing.T) {
 	}
 
 	t.Run("script/bad target", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"script_id": "s", "target": "bogus:::"})
+		rec := postRunScript(t, server, p, map[string]interface{}{"script_id": "s", "script_version": "1.0.0", "target": "bogus:::"})
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Equal(t, "INVALID_TARGET", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
 	t.Run("script/fleet unavailable", func(t *testing.T) {
 		s2, _, _ := setupRunServer(t, nil)
 		s2.fleetQuery = nil
-		rec := postRunScript(t, s2, p, map[string]interface{}{"script_id": "s", "target": "all"})
+		rec := postRunScript(t, s2, p, map[string]interface{}{"script_id": "s", "script_version": "1.0.0", "target": "all"})
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})

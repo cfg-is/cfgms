@@ -15,7 +15,10 @@
  *
  * Destructive-action confirm gate (AC): the Run button only fires after the
  * user sees the resolved steward count and explicitly clicks "Confirm run" —
- * matching the PushPanel pattern (cfg-overlay/cfg-modal).
+ * matching the PushPanel pattern (cfg-overlay/cfg-modal). The confirm step also
+ * shows the script and version captured when the operator pressed "Run script", and
+ * the request names exactly that script and version (script_id, script_version) so
+ * the run executes only the version the operator was shown. A script with no version cannot be run.
  *
  * "Run command" mode runs an inline ad-hoc command. The admin's passkey signs the
  * envelope (content, shell, resolved targets, nonce, expiry) through signContent; the
@@ -33,7 +36,7 @@ import {
   signContent,
 } from '../fleet/signAction.ts'
 import RunDetail from './RunDetail.tsx'
-import type { ScriptMetadata } from './useScripts.ts'
+import { formatScriptVersion, type ScriptMetadata } from './useScripts.ts'
 
 interface RunPanelProps {
   script: ScriptMetadata
@@ -44,6 +47,9 @@ interface ConfirmState {
   targetCount: number
   selector: string
   params: Record<string, string>
+  scriptId: string
+  scriptName: string
+  version: string
 }
 
 interface CommandConfirmState {
@@ -116,6 +122,11 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setRunError('Resolve target count first')
       return
     }
+    const version = formatScriptVersion(script.version)
+    if (version === null) {
+      setRunError('This script has no version and cannot be run')
+      return
+    }
     setRunError(null)
     const activeParams = Object.fromEntries(
       Object.entries(params).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()])
@@ -124,6 +135,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       targetCount: resolvedCount,
       selector: selector.trim(),
       params: activeParams,
+      scriptId: script.id,
+      scriptName: script.name,
+      version,
     })
   }
 
@@ -136,8 +150,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     try {
       const body = {
         target: confirm.selector,
-        script_id: script.id,
+        script_id: confirm.scriptId,
         params: confirm.params,
+        script_version: confirm.version,
       }
       const response = await apiFetch('/api/v1/runs/script', {
         method: 'POST',
@@ -226,7 +241,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     selector.trim().length > 0 && commandText.trim().length > 0 && !running && !activeRunId
 
   const canResolve = selector.trim().length > 0 && !resolving
+  const hasVersion = script.version !== null
   const canRequestRun =
+    hasVersion &&
     selector.trim().length > 0 &&
     resolvedCount !== null &&
     !running &&
@@ -350,6 +367,12 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             </span>
           )}
 
+          {mode === 'script' && !hasVersion && (
+            <span className="cfg-validation-err" data-testid="run-no-version">
+              This script has no version and cannot be run
+            </span>
+          )}
+
           {mode === 'script' ? (
             <button
               type="button"
@@ -447,7 +470,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
           <div className="cfg-modal">
             <h3 id="run-confirm-title">Confirm script run</h3>
             <p>
-              This will run script <b>{script.name}</b> against stewards matching{' '}
+              This will run script <b>{confirm.scriptName}</b> version{' '}
+              <code data-testid="run-confirm-version">{confirm.version}</code> against stewards
+              matching{' '}
               <code>{confirm.selector}</code>.
             </p>
             <div className="cfg-modal-count" data-testid="run-confirm-count">
