@@ -2382,6 +2382,43 @@ func TestCommitVersion_StateLockTimeout_LogsAndWritesNothing(t *testing.T) {
 	}
 }
 
+func TestCommitVersion_UnreadableState_SkipsCommit(t *testing.T) {
+	l := newLayout(t)
+	var exe string
+	for _, v := range []string{"v1", "v2", "v3"} {
+		exe = installFakeSteward(t, l, v)
+	}
+	if err := l.WriteCurrent("v3"); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(l.VersionsDir(), "v1"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.StatePath(), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	certStoreDir := t.TempDir()
+	stderr := &hookWriter{}
+	s := &Supervisor{
+		Layout:          l,
+		Stderr:          stderr,
+		CertStoreDir:    certStoreDir,
+		RetentionPolicy: RetentionPolicy{MaxVersions: 1},
+		clock:           &fakeClock{},
+	}
+	s.commitVersion("v3", exe)
+	assertAbsent(t, filepath.Join(certStoreDir, "upgrade-committed"), "a commit skipped on an unreadable state.json writes no flag")
+	for _, v := range []string{"v1", "v2"} {
+		if _, err := os.Stat(filepath.Join(l.VersionsDir(), v)); err != nil {
+			t.Errorf("version %s was pruned by a skipped commit: %v", v, err)
+		}
+	}
+	if !strings.Contains(stderr.String(), "launcher: load state for counter reset:") {
+		t.Errorf("stderr missing the load-state error:\n%s", stderr.String())
+	}
+}
+
 func TestRecordFailure_StateLockTimeout_LogsAndKeepsCounter(t *testing.T) {
 	l := newLayout(t)
 	if err := l.WriteCurrent("v1"); err != nil {
