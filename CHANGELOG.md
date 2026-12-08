@@ -23,6 +23,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the run reports done, when the send fails, when the run is cancelled and when the lock sweep
   gives up on it. A later send of the same execution never revives an ended grant or extends a
   live one.
+- A schedule or trigger that runs a script stores a set-up grant: `setup_grant: {"permissions": [...]}`
+  on create, update and claim, the API permissions its script runs are meant to get. The server
+  stamps `set_by` and `set_at`, again on every change of a set-up field, and refuses a permission
+  that is unknown, on the never list of ADR-036 Amendment 3, asks for a presence tap, is held
+  back, or that the person does not hold in a target tenant, and a grant together with an
+  automation grant authority; every set-up is audited. The fire-time check asks the same rule
+  again and drops a target tenant where the owner lost a permission
+  (`setup_grant_permission_lost`) or the rule no longer allows it (`setup_grant_not_allowed`).
+  An allowed fire records the list on the run record of the run it starts (not on nested or
+  resumed runs). Run now of such a trigger is owner-only. Script runs do not receive API access
+  from it yet: a schedule or trigger, with or without a set-up grant, gives its script runs no
+  API access, and automation runs keep refusing a script that requires an API scope (Epic #6621).
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
   trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still

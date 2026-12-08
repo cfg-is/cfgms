@@ -62,6 +62,97 @@ type TriggerAuthority struct {
 	GrantTenant string `json:"grant_tenant,omitempty" yaml:"grant_tenant,omitempty"`
 }
 
+// SetupGrant is the API permissions a trigger's script runs get, chosen by the person
+// who set the trigger up. SetBy and SetAt are server-stamped: values in a request body
+// are ignored.
+type SetupGrant struct {
+	Permissions []string  `json:"permissions" yaml:"permissions"`
+	SetBy       string    `json:"set_by,omitempty" yaml:"set_by,omitempty"`
+	SetAt       time.Time `json:"set_at,omitempty" yaml:"set_at,omitempty"`
+}
+
+// MaxSetupGrantPermissions caps the permissions of one set-up grant.
+const MaxSetupGrantPermissions = 32
+
+// Reason codes of a refused set-up grant. The first three are structural (400); the
+// controller's set-up check adds the policy ones.
+const (
+	SetupReasonGrantTooMany       = "setup_grant_too_many"
+	SetupReasonGrantPermissionBad = "setup_grant_permission_invalid"
+	SetupReasonGrantWithAuthority = "setup_grant_with_grant_authority"
+	SetupReasonGrantUnknown       = "setup_grant_unknown_permission" // 400
+	SetupReasonGrantNeverList     = "setup_grant_never_list"         // 403
+	SetupReasonGrantNeedsPresence = "setup_grant_needs_presence"     // 403
+	SetupReasonGrantHeld          = "setup_grant_permission_held"    // 403
+	SetupReasonGrantMissing       = "setup_grant_permission_missing" // 403
+	SetupReasonGrantOwnerOnly     = "setup_grant_owner_only"         // 403 (run-now)
+	SetupReasonGrantUnavailable   = "setup_grant_unavailable"        // 503
+)
+
+// ErrSetupGrantUnavailable marks a set-up grant that could not be checked (a policy or
+// permission read failed); the REST handlers answer 503.
+var ErrSetupGrantUnavailable = errors.New("the set-up grant could not be checked")
+
+// setupGrantPermissionPattern is the form of a permission ID in a set-up grant.
+var setupGrantPermissionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9:_-]{0,63}$`)
+
+// validateSetupGrant checks a set-up grant structurally: at most
+// MaxSetupGrantPermissions entries, each a well-formed permission ID, none twice, and
+// not together with a grant authority.
+func validateSetupGrant(t *Trigger) error {
+	g := t.SetupGrant
+	if g == nil || len(g.Permissions) == 0 {
+		return nil
+	}
+	if len(g.Permissions) > MaxSetupGrantPermissions {
+		return invalidSetup(SetupReasonGrantTooMany, "a set-up grant names at most %d permissions", MaxSetupGrantPermissions)
+	}
+	seen := make(map[string]struct{}, len(g.Permissions))
+	for _, p := range g.Permissions {
+		if !setupGrantPermissionPattern.MatchString(p) {
+			return invalidSetup(SetupReasonGrantPermissionBad, "a set-up grant permission is empty or malformed")
+		}
+		if _, dup := seen[p]; dup {
+			return invalidSetup(SetupReasonGrantPermissionBad, "a set-up grant names a permission more than once")
+		}
+		seen[p] = struct{}{}
+	}
+	if t.EffectiveAuthorityKind() == AuthorityGrant {
+		return invalidSetup(SetupReasonGrantWithAuthority, "a set-up grant cannot be combined with an automation grant authority")
+	}
+	return nil
+}
+
+// normalizeSetupGrant makes an empty grant no grant and copies the permissions, so the
+// stored value never aliases a request body. SetBy and SetAt are cleared: only
+// stampSetupGrant sets them.
+func normalizeSetupGrant(t *Trigger) {
+	if t.SetupGrant == nil || len(t.SetupGrant.Permissions) == 0 {
+		t.SetupGrant = nil
+		return
+	}
+	t.SetupGrant = &SetupGrant{Permissions: slices.Clone(t.SetupGrant.Permissions)}
+}
+
+// stampSetupGrant records who set the grant and when. A grant equal to the stored one
+// 's permissions is restamped by the manager; one whose set-up fields are all unchanged keeps the stored stamp (UpdateTrigger).
+func stampSetupGrant(t *Trigger, principal string, now time.Time) {
+	if t.SetupGrant != nil {
+		t.SetupGrant.SetBy, t.SetupGrant.SetAt = principal, now.UTC()
+	}
+}
+
+// setupGrantsEqual reports whether a and b grant the same permissions (order-free).
+func setupGrantsEqual(a, b *SetupGrant) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	pa, pb := slices.Clone(a.Permissions), slices.Clone(b.Permissions)
+	slices.Sort(pa)
+	slices.Sort(pb)
+	return slices.Equal(pa, pb)
+}
+
 // Attention markers computed on returned triggers (never stored).
 const (
 	AttentionOwnerUnknown = "owner_unknown"
@@ -163,6 +254,9 @@ type ClaimRequest struct {
 	Scope           *TriggerScope     `json:"scope,omitempty"`
 	Authority       *TriggerAuthority `json:"authority,omitempty"`
 	WorkflowVersion string            `json:"workflow_version,omitempty"`
+	// SetupGrant replaces the stored set-up grant; none removes it. Only Permissions is
+	// read: the claimant is stamped as who set it.
+	SetupGrant *SetupGrant `json:"setup_grant,omitempty"`
 }
 
 // TriggerClaimer is implemented by a trigger manager that supports claim.
@@ -274,6 +368,9 @@ func validateSetupFields(t *Trigger) error {
 	if err := validateAuthority(t.Authority); err != nil {
 		return err
 	}
+	if err := validateSetupGrant(t); err != nil {
+		return err
+	}
 	if t.WorkflowVersion != "" {
 		if _, err := workflow.ParseSemanticVersion(t.WorkflowVersion); err != nil {
 			return invalidSetup("version_invalid", "workflow_version must be an exact semantic version")
@@ -352,10 +449,13 @@ func setupFieldsEqual(a, b *Trigger) bool {
 		a.EffectiveScopeMode() != b.EffectiveScopeMode() || a.EffectiveAuthorityKind() != b.EffectiveAuthorityKind() {
 		return false
 	}
-	if a.Authority != nil && b.Authority != nil && a.Authority.GrantID != b.Authority.GrantID {
-		return false
-	}
-	return slices.Equal(a.ScopeTenants(), b.ScopeTenants())
+	return authorityGrantsEqual(a, b) && setupGrantsEqual(a.SetupGrant, b.SetupGrant) &&
+		slices.Equal(a.ScopeTenants(), b.ScopeTenants())
+}
+
+// authorityGrantsEqual reports whether a and b name the same grant when both carry an authority.
+func authorityGrantsEqual(a, b *Trigger) bool {
+	return a.Authority == nil || b.Authority == nil || a.Authority.GrantID == b.Authority.GrantID
 }
 
 // authorizeSetup runs the installed SetupAuthorizer. A manager without one (built by
@@ -366,6 +466,9 @@ func setupFieldsEqual(a, b *Trigger) bool {
 // a grant authority are refused.
 func (tm *TriggerManagerImpl) authorizeSetup(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
 	if tm.setupAuthorizer == nil {
+		if proposed.SetupGrant != nil {
+			return NewSetupError(ErrSetupForbidden, "no_authorizer", errSetupAuthorizerRequired)
+		}
 		if action == SetupActionClaim || proposed.EffectiveScopeMode() != ScopeModeOwn || proposed.EffectiveAuthorityKind() != AuthorityOwner {
 			return NewSetupError(ErrSetupForbidden, "no_authorizer", errSetupAuthorizerRequired)
 		}
@@ -473,9 +576,11 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 // claimedCopy is existing as claimed by principal at now with req applied.
 func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now time.Time) *Trigger {
 	next := *existing
-	next.Scope, next.Authority, next.WorkflowHash = nil, nil, ""
+	next.Scope, next.Authority, next.WorkflowHash, next.SetupGrant = nil, nil, "", nil
 	applyClaimRequest(&next, req)
 	clearServerSetAuthority(&next)
+	normalizeSetupGrant(&next)
+	stampSetupGrant(&next, principal, now)
 	next.Owner = principal
 	next.AuthorizedBy = principal
 	next.AuthorizedAt = now
@@ -517,5 +622,8 @@ func applyClaimRequest(next *Trigger, req *ClaimRequest) {
 	}
 	if req.WorkflowVersion != "" {
 		next.WorkflowVersion = req.WorkflowVersion
+	}
+	if req.SetupGrant != nil {
+		next.SetupGrant = &SetupGrant{Permissions: slices.Clone(req.SetupGrant.Permissions)}
 	}
 }

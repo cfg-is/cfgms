@@ -140,6 +140,11 @@ type Trigger struct {
 	// Authority is whose authority the trigger's runs act under; nil means the owner's.
 	Authority *TriggerAuthority `json:"authority,omitempty" yaml:"authority,omitempty"`
 
+	// SetupGrant is the set of API permissions the person who set the trigger up chose
+	// for its script runs (ADR-036 Amendment 3). nil means the runs get no API access.
+	// The request body carries only Permissions; the manager stamps SetBy and SetAt.
+	SetupGrant *SetupGrant `json:"setup_grant,omitempty" yaml:"setup_grant,omitempty"`
+
 	// WorkflowVersion is the pinned semantic version of WorkflowName.
 	WorkflowVersion string `json:"workflow_version,omitempty" yaml:"workflow_version,omitempty"`
 
