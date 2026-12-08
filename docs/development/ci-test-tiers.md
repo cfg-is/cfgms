@@ -79,6 +79,7 @@ right after the change that introduced them merges). See
 | `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
 | `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
 | `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch, pull request to main |
+| `validator` (not in the ruleset yet) | passing stub (`validator-queue-stub.yml`, `merge_group` only) | commit status from the host-side PR validator; no workflow posts it | none (not a workflow) |
 | Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
 
 **Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their

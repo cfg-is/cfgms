@@ -28,6 +28,15 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | `fleet-e2e-tests` | `fleet-e2e.yml` (queue) or `fleet-e2e-pr-stub.yml` (PR) |
 | `steward-compat-e2e` | `steward-compat-e2e.yml` gate job: queue stub; the suite runs daily on develop, on `release/**` and `v*` tag pushes and on dispatch. `fleet-e2e-pr-stub.yml` on PRs |
 
+**`validator` (not in the ruleset yet).** On a PR head the host-side PR validator
+posts `validator` as a commit status, not a check run; no workflow posts it on a PR.
+The host validator does not run on merge-queue commits, so
+`validator-queue-stub.yml` (trigger `merge_group` only) posts a passing `validator`
+check run there. `po-act.sh enqueue` refuses a head whose `validator` status is not
+`success` while the validator gate is live. `test_ci_required_context_posters` holds
+the stub's trigger list to `merge_group` and rejects any other workflow job named
+`validator`.
+
 Docs-only PRs are served by stub jobs in `documentation.yml` for the four contexts
 whose real workflow is paths-ignored for documentation (`Build Gate`,
 `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan`),
@@ -500,6 +509,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `production-gates.yml` | ✅ | ✅ (stubs) | ✅ (path-gated) | Daily | ✅ |
 | `license-check.yml` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `cla-check.yml` | ❌ | pull_request_target | ✅ | ❌ | ❌ |
+| `validator-queue-stub.yml` | ❌ | ❌ (deliberate) | stub only | ❌ | ❌ |
 | `label-decommission-gate.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `documentation.yml` | push main (paths) | ✅ (paths) | ❌ (deliberate) | ❌ | ✅ |
 | `develop-sanity.yml` | ✅ (cache warm only on `go.sum` changes) | ❌ | ❌ | Daily (cache warm) | ✅ |

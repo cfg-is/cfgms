@@ -1,0 +1,42 @@
+name: Validator (merge queue stub)
+
+# Queue-side half of the `validator` context.
+#
+# `validator` is not a workflow on a pull request: the host-side PR validator
+# posts it as a commit status (context `validator`, pending -> success /
+# failure / error) on every PR head. The merge queue builds its own
+# merge_group commit, and the host validator does not run on it, so without
+# this stub a required `validator` context would never report in the queue
+# and every queued PR would stall.
+#
+# The stub stands in for a check that already ran: `po-act.sh enqueue` refuses
+# a PR head whose `validator` status is not `success` while the validator
+# gate is live, so nothing reaches the queue without a passing host run.
+#
+# A workflow with no `pull_request` trigger cannot post anything on a PR --
+# not even a skipped run, which GitHub accepts as satisfying a required
+# check (see unit-tests-queue-stub.yml and the "Stub exclusivity" section of
+# CLAUDE.md). That is an invariant of the trigger list, not of an `if:`
+# expression a later edit can weaken.
+#
+# DO NOT add `pull_request:` (or any other trigger) to this file, and do not
+# name a job `validator` in any other workflow. On a PR the `validator`
+# context must come only from the host validator's commit status.
+# scripts/test-scripts.sh (test_ci_required_context_posters) checks both.
+
+on:
+  merge_group:
+
+# Deny by default; the stub needs no token scope.
+permissions: {}
+
+jobs:
+  validator:
+    name: validator
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge-queue stub (the host validator already passed the PR head)
+        run: |
+          echo "validator: the host-side PR validator posted success on the PR head before enqueue."
+          echo "po-act.sh enqueue refuses a head without validator=success; this stub posts the context for the merge_group commit."
