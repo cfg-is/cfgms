@@ -107,7 +107,8 @@ export interface JobRecord {
   completed_at: string
   output: string
   stderr: string
-  exit_code: number
+  exit_code: number | null
+  result_detail: string
   script_version: string
   script_hash: string
 }
@@ -256,22 +257,29 @@ export function parseRunList(data: unknown): RunRecord[] {
   return list
 }
 
+// The job statuses for which the controller has recorded a result. Only then
+// does exit_code mean anything; the controller omits the key when it is 0, so
+// a missing key reads as 0 for these statuses and as "no exit code" otherwise.
+export const JOB_RESULT_STATUSES = new Set(['completed', 'failed'])
+
 export function parseJobRecord(value: unknown): JobRecord | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
   const job_id = str(r.job_id)
   if (!job_id) return null
+  const status = str(r.status)
   return {
     job_id,
     run_id: str(r.run_id),
     device_id: str(r.device_id),
     execution_id: str(r.execution_id),
-    status: str(r.status),
+    status,
     created_at: str(r.created_at),
     completed_at: r.completed_at !== undefined ? str(r.completed_at) : '',
     output: str(r.output),
     stderr: str(r.stderr),
-    exit_code: num(r.exit_code),
+    exit_code: JOB_RESULT_STATUSES.has(status) ? num(r.exit_code) : null,
+    result_detail: str(r.result_detail),
     script_version: str(r.script_version),
     script_hash: str(r.script_hash),
   }

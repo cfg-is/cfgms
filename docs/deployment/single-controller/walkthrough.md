@@ -337,10 +337,10 @@ WARN  API key holds permissions that overlap Tier-3 (mTLS-only) endpoints;
 
    ```bash
    # Revoke the over-privileged key
-   cfg api-keys delete --id <key_id>
+   cfg api-key revoke <key_id>
 
    # Issue a replacement with only the permissions the caller needs
-   cfg api-keys create --name <name> --permissions <perm1,perm2,...>
+   cfg api-key create --name <name> --permission <perm1> --permission <perm2>
    ```
 
 3. If the key legitimately needs to call a Tier-3 operation, the caller must use an mTLS admin credential bundle instead. Issue a bundle with `cfgms-controller bootstrap-admin` and update the caller to use it.

@@ -2227,30 +2227,18 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 
 	// Publish DNA update carrying the config hash so the controller can verify
 	// delivery via heartbeats (Issue #1316). A config apply IS a convergence, so
-	// refresh the FULL composite DNA (hardware facts + freshly-observed module
-	// state that ExecuteConfiguration just captured) rather than replaying the
-	// stale last-published host-only snapshot — this is how module/cluster DNA
-	// reaches the controller promptly instead of only on the 30m refresh tick
-	// (#2520 mechanism 1). Falls back to the cached snapshot if the composite
-	// collect is unavailable or empty.
-	var currentDNA map[string]string
+	// re-collect the full composite DNA (hardware facts plus the module state the
+	// apply just captured) and store the fragments as the current host set before
+	// publishing: the event then carries the post-apply fragments, and the
+	// aggregate root the next heartbeat reports covers that same set. Same order
+	// as runDNARefreshTick.
 	c.mu.RLock()
 	collector := c.dnaCollector
 	c.mu.RUnlock()
+	currentDNA := c.dnaAttrsAfterApply(applyCtx, collector)
 	if collector != nil {
-		if attrs, err := collector.CollectAttributes(applyCtx); err == nil && len(attrs) > 0 {
-			c.setCurrentDNAFromAttrs(attrs)
-			currentDNA = attrs
-		} else if err != nil {
-			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot", "error", err)
-		}
-	}
-	if currentDNA == nil {
-		c.dnaMu.RLock()
-		currentDNA = copyStringMap(c.lastPublishedDNA)
-		c.dnaMu.RUnlock()
-		if currentDNA == nil {
-			currentDNA = make(map[string]string)
+		if frags := collector.CollectFragments(applyCtx); len(frags) > 0 {
+			c.setCurrentHostDNAFragments(frags)
 		}
 	}
 	currentDNA["config_hash"] = configHash
@@ -2763,6 +2751,30 @@ func (c *TransportClient) triggerVersionConvergence(ctx context.Context, desired
 	if launcherManaged {
 		c.scheduleGracefulShutdownAfterSwap()
 	}
+}
+
+// dnaAttrsAfterApply returns the attribute map syncConfigNow publishes after a
+// successful apply: a fresh composite collect, stored as the current snapshot,
+// or a copy of the last published snapshot when the collect fails or is empty.
+func (c *TransportClient) dnaAttrsAfterApply(ctx context.Context, collector DNACollector) map[string]string {
+	if collector != nil {
+		attrs, err := collector.CollectAttributes(ctx)
+		if err == nil && len(attrs) > 0 {
+			c.setCurrentDNAFromAttrs(attrs)
+			return attrs
+		}
+		if err != nil {
+			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	c.dnaMu.RLock()
+	cached := copyStringMap(c.lastPublishedDNA)
+	c.dnaMu.RUnlock()
+	if cached == nil {
+		cached = make(map[string]string)
+	}
+	return cached
 }
 
 // setCurrentDNAFromAttrs enriches raw collected attributes with the running

@@ -20,16 +20,22 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 )
 
 const (
 	apiKeysPath = "/api/v1/api-keys"
 
 	apiKeyErrorBodyLimit = 64 << 10
+
+	// apiKeyStoreItemPrefix is the namespace of the OS secret store items that
+	// --store-credential writes: cfgms/api-key/<target>.
+	apiKeyStoreItemPrefix = "cfgms/api-key/"
 )
 
 var (
-	apiKeyErrorCodePattern = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
+	apiKeyErrorCodePattern   = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
+	apiKeyStoreTargetPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 	errAPIKeyResponse = errors.New("failed to parse the controller's response")
 )
@@ -43,7 +49,14 @@ var (
 	apiKeyPermissions []string
 	apiKeyExpires     string
 	apiKeyTenant      string
+	apiKeyStoreTarget string
 )
+
+// apiKeyStoreFn opens the OS secret store that --store-credential writes to: the
+// oskeychain provider in native-only mode, as for authenticator keys, because the
+// stored item is the only copy of the key and must survive logout. It returns
+// (nil, nil) when no such store is available. Tests replace it.
+var apiKeyStoreFn = openAuthenticatorKeychain
 
 var apiKeyCmd = &cobra.Command{
 	Use:   "api-key",
@@ -83,11 +96,21 @@ The key is shown once and cannot be read again. It is written to stdout alone,
 on one line, and the human text goes to stderr. With --output json stdout gets
 the controller's response, including the key.
 
+With --store-credential <target> the key is written to the OS secret store as
+the item cfgms/api-key/<target> instead, and stdout gets only the key id and
+expiry (with --output json, the response without the key). The store must be a
+persistent OS keychain: the macOS keychain, the Windows Credential Manager or a
+Linux Secret Service. cfg checks that the store is open and that the item does
+not exist before it asks the controller for the key, and checks the item again
+right before the write. If the write fails after the key was created, the key is
+not shown: revoke it with 'cfg api-key revoke'.
+
 --expires takes a Go duration such as 720h or an RFC 3339 time; without it the
 key has no expiry and lasts until it is revoked.
 
 Examples:
-  cfg api-key create --name example-report --permission steward:read --expires 720h`,
+  cfg api-key create --name example-report --permission steward:read --expires 720h
+  cfg api-key create --name example-report --permission steward:read --store-credential example-report`,
 	Args: cobra.NoArgs,
 	RunE: runAPIKeyCreate,
 }
@@ -116,6 +139,7 @@ func init() {
 	cf.StringArrayVar(&apiKeyPermissions, "permission", nil, "Permission the key holds; repeat for more (at least one)")
 	cf.StringVar(&apiKeyExpires, "expires", "", "Optional lifetime (Go duration, for example 720h) or end time (RFC 3339); without it the key has no expiry")
 	cf.StringVar(&apiKeyTenant, "tenant", "", "Tenant the key belongs to (default: the caller's tenant)")
+	cf.StringVar(&apiKeyStoreTarget, "store-credential", "", "Write the key to the OS secret store as cfgms/api-key/<target> instead of stdout (target: 1 to 128 letters, digits, '.', '_' or '-'; not '.' or '..')")
 	_ = apiKeyCreateCmd.MarkFlagRequired("name")
 	_ = apiKeyCreateCmd.MarkFlagRequired("permission")
 
@@ -279,6 +303,10 @@ func runAPIKeyCreate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	sink, err := openAPIKeyStoreSink(cmd.Flags())
+	if err != nil {
+		return err
+	}
 	client, err := getAPIKeyClient()
 	if err != nil {
 		return err
@@ -287,7 +315,74 @@ func runAPIKeyCreate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create API key: %w", err)
 	}
+	if sink != nil {
+		return sink.deliver(cmd, created)
+	}
 	return deliverAPIKeyToOutput(cmd, created)
+}
+
+// apiKeyStoreSink is the OS secret store item a new key is written to.
+type apiKeyStoreSink struct {
+	store secretsif.SecretStore
+	item  string
+}
+
+// openAPIKeyStoreSink resolves --store-credential before any request is sent: nil
+// when the flag is absent, otherwise an open store whose item does not exist yet,
+// so no key is minted that cannot be stored.
+func openAPIKeyStoreSink(flags *pflag.FlagSet) (*apiKeyStoreSink, error) {
+	if !apiKeyFlagGiven(flags, "store-credential", apiKeyStoreTarget) {
+		return nil, nil
+	}
+	target := apiKeyStoreTarget
+	if !apiKeyStoreTargetPattern.MatchString(target) || target == "." || target == ".." {
+		return nil, errors.New("invalid --store-credential target: use 1 to 128 letters, digits, '.', '_' or '-', not '.' or '..'")
+	}
+	store, err := apiKeyStoreFn()
+	if err != nil || store == nil {
+		return nil, errors.New("--store-credential needs a persistent OS secret store (the macOS keychain, the Windows Credential Manager or a Linux Secret Service), and none is available; no API key was created")
+	}
+	sink := &apiKeyStoreSink{store: store, item: apiKeyStoreItemPrefix + target}
+	if err := sink.checkFree(); err != nil {
+		return nil, fmt.Errorf("%w; no API key was created", err)
+	}
+	return sink, nil
+}
+
+// checkFree reports an error unless the item is absent and the store answered.
+func (s *apiKeyStoreSink) checkFree() error {
+	_, err := s.store.GetSecret(context.Background(), s.item)
+	switch {
+	case err == nil:
+		return fmt.Errorf("the OS secret store already holds %s", s.item)
+	case errors.Is(err, secretsif.ErrSecretNotFound):
+		return nil
+	default:
+		return fmt.Errorf("the OS secret store could not be read for %s: %s", s.item, escapeControl(err.Error()))
+	}
+}
+
+// deliver checks the item again, writes the key to it and prints the key id and
+// expiry. An item found by that second check is not replaced; the check and the
+// write are not one atomic step. When the key cannot be stored it is not shown
+// anywhere: the error names the key id and how to revoke it.
+func (s *apiKeyStoreSink) deliver(cmd *cobra.Command, created *apiKeyCreated) error {
+	err := s.checkFree()
+	if err == nil {
+		err = s.store.StoreSecret(context.Background(), &secretsif.SecretRequest{Key: s.item, Value: created.Key})
+	}
+	if err != nil {
+		reason := strings.ReplaceAll(err.Error(), created.Key, "[redacted]")
+		return fmt.Errorf("API key %s was created but could not be written to the OS secret store (%s); the key is not shown. Revoke it with 'cfg api-key revoke %s'",
+			escapeControl(created.ID), escapeControl(reason), escapeControl(created.ID))
+	}
+	if automationJSON() {
+		return printAPIKeyJSON(cmd, created.apiKeyRecord)
+	}
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "API key %s (%s) created for tenant %s and stored in the OS secret store as %s.\n",
+		escapeControl(created.ID), escapeControl(created.Name), escapeControl(created.TenantID), s.item)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", escapeControl(created.ID), created.expiry())
+	return nil
 }
 
 func deliverAPIKeyToOutput(cmd *cobra.Command, created *apiKeyCreated) error {
