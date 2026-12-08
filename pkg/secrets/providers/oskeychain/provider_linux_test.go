@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/testutil/secretservice"
+	"github.com/godbus/dbus/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -397,7 +399,96 @@ func TestMain(m *testing.M) {
 		time.Sleep(time.Hour)
 		os.Exit(0)
 	}
+	switch os.Getenv(lookupHelperEnv) {
+	case lookupHelperFails:
+		// What secret-tool does when the lookup itself fails: the reason on
+		// stderr, exit status 1, nothing on stdout.
+		_, _ = os.Stderr.WriteString("secret-tool: Cannot get secret of a locked object\n")
+		os.Exit(1)
+	case lookupHelperOtherStatus:
+		os.Exit(2)
+	}
 	os.Exit(m.Run())
+}
+
+// lookupHelperEnv switches the re-executed test binary into a secret-tool
+// stand-in that ends a lookup the way its value names.
+const (
+	lookupHelperEnv         = "CFGMS_OSKEYCHAIN_LOOKUP_HELPER"
+	lookupHelperFails       = "fails"
+	lookupHelperOtherStatus = "other-status"
+)
+
+func lookupHelperBackend(t *testing.T, mode string) *secretServiceBackend {
+	t.Helper()
+	t.Setenv(lookupHelperEnv, mode)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	return &secretServiceBackend{bin: exe}
+}
+
+// TestSecretServiceGet_FailedLookupIsNotNotFound: a lookup that fails with a
+// reason on stderr, or ends with an exit status other than 1, is an error. Only a
+// silent exit 1 means the item is absent, so a caller that checks for an item
+// before it writes never reads a failure as "absent".
+func TestSecretServiceGet_FailedLookupIsNotNotFound(t *testing.T) {
+	for _, mode := range []string{lookupHelperFails, lookupHelperOtherStatus} {
+		t.Run(mode, func(t *testing.T) {
+			b := lookupHelperBackend(t, mode)
+			_, err := b.get("cfgms/api-key/lookup-fails")
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, errSecretNotFound), "a failed lookup is not 'not found'")
+			var te *toolError
+			require.ErrorAs(t, err, &te)
+			if mode == lookupHelperFails {
+				assert.Contains(t, err.Error(), "locked object", "the error carries secret-tool's reason")
+			}
+
+			_, err = newStore(b).GetSecret(context.Background(), "cfgms/api-key/lookup-fails")
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound), "the store must not report a failed lookup as not found")
+
+			v, ok, err := newStore(b).CompareAndSwapSecret(context.Background(), "cfgms/session/cas-fails",
+				0, &interfaces.SecretRequest{Key: "cfgms/session/cas-fails", Value: "v"})
+			require.Error(t, err, "a failed version lookup must fail the swap, not read as version 0")
+			assert.False(t, ok)
+			assert.Equal(t, 0, v)
+		})
+	}
+}
+
+// refuseKeyctlSearch makes keyringBackend's lookup answer errno.
+func refuseKeyctlSearch(t *testing.T, errno unix.Errno) {
+	t.Helper()
+	orig := keyctlSearch
+	t.Cleanup(func() { keyctlSearch = orig })
+	keyctlSearch = func(int, string, string, int) (int, error) { return 0, errno }
+}
+
+// TestKeyringGet_OnlyENOKEYIsNotFound: the kernel keyring reports an absent key
+// with ENOKEY. Every other search error is a failed lookup and must not read as
+// "not found".
+func TestKeyringGet_OnlyENOKEYIsNotFound(t *testing.T) {
+	t.Run("ENOKEY", func(t *testing.T) {
+		refuseKeyctlSearch(t, unix.ENOKEY)
+		_, err := newKeyringBackend().get("cfgms/session/absent")
+		assert.ErrorIs(t, err, errSecretNotFound)
+		_, err = newStore(newKeyringBackend()).GetSecret(context.Background(), "cfgms/session/absent")
+		assert.ErrorIs(t, err, interfaces.ErrSecretNotFound)
+	})
+	for _, errno := range []unix.Errno{unix.EACCES, unix.EPERM, unix.ENOSYS, unix.EKEYREVOKED, unix.EKEYEXPIRED, unix.ENOMEM} {
+		t.Run(unix.ErrnoName(errno), func(t *testing.T) {
+			refuseKeyctlSearch(t, errno)
+			_, err := newKeyringBackend().get("cfgms/session/refused")
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errno)
+			assert.False(t, errors.Is(err, errSecretNotFound), "a refused search is not 'not found'")
+
+			_, err = newStore(newKeyringBackend()).GetSecret(context.Background(), "cfgms/session/refused")
+			require.Error(t, err)
+			assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+		})
+	}
 }
 
 func shortTimeouts(t *testing.T) {
@@ -489,10 +580,217 @@ func TestSecretServiceGet_StartFailureIsNotNotFound(t *testing.T) {
 	assert.False(t, errors.Is(err, errSecretNotFound))
 }
 
-func TestSecretServiceGet_CleanExitNoOutputIsNotFound(t *testing.T) {
-	b := &secretServiceBackend{bin: "/bin/false"}
-	_, err := b.get("k")
-	assert.ErrorIs(t, err, errSecretNotFound)
+// fixtureStore is the store over the real Secret Service backend, which
+// newSecretServiceBackend finds on the fixture's PATH.
+func fixtureStore(t *testing.T) (*secretservice.Fixture, *Store) {
+	t.Helper()
+	fx := secretservice.Start(t)
+	b := newSecretServiceBackend()
+	require.True(t, b.available(), "the fixture's bus and secret-tool must be selected")
+	return fx, newStore(b)
+}
+
+const fixtureKey = "cfgms/api-key/fixture"
+
+// TestSecretServiceGet_AbsentItemIsNotFound replaces a test that read a clean
+// exit without output as not found with no bus: not found now needs the Secret
+// Service to confirm the item is absent.
+func TestSecretServiceGet_AbsentItemIsNotFound(t *testing.T) {
+	fx, store := fixtureStore(t)
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.ErrorIs(t, err, interfaces.ErrSecretNotFound)
+	assert.Equal(t, 1, fx.SearchCalls(), "the absence was confirmed over D-Bus")
+	assert.Equal(t, 1, fx.CollectionListReads(), "every collection was checked")
+}
+
+func TestSecretServiceGet_WhitespaceStderrAndAbsentIsNotFound(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.BlankStderrLookups()
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.ErrorIs(t, err, interfaces.ErrSecretNotFound)
+}
+
+func TestSecretServiceGet_PresentItemReturnsValue(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.PutItem(fixtureKey, "the-value")
+	got, err := store.GetSecret(context.Background(), fixtureKey)
+	require.NoError(t, err)
+	assert.Equal(t, "the-value", got.Value)
+	assert.Zero(t, fx.SearchCalls(), "a found item needs no confirmation")
+}
+
+func TestSecretServiceGet_LockedCollectionItemIsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.PutLockedItem(fixtureKey, "hidden")
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound), "an item in a locked collection is not absent")
+	assert.Contains(t, err.Error(), "locked collection")
+	assert.NotContains(t, err.Error(), "hidden")
+	assert.Equal(t, 1, fx.SearchCalls())
+
+	// A swap reads the version record; one in a locked collection is not version 0.
+	fx.PutLockedItem(fixtureKey+casVersionKeySuffix, "3")
+	_, ok, err := store.CompareAndSwapSecret(context.Background(), fixtureKey, 0,
+		&interfaces.SecretRequest{Key: fixtureKey, Value: "v"})
+	require.Error(t, err, "a swap must not treat a locked version record as version 0")
+	assert.False(t, ok)
+}
+
+func TestSecretServiceGet_ListedUnlockedButSilentIsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.PutItem(fixtureKey, "v")
+	fx.SilentLookups()
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Contains(t, err.Error(), "returned no value for an item the Secret Service lists")
+}
+
+// A Secret Service backed by a locked password-manager database leaves the
+// locked items out of SearchItems; the locked collection is the only sign.
+func TestSecretServiceGet_HiddenLockedItemIsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.AddLockedCollection()
+	fx.HideLockedItems()
+	fx.PutLockedItem(fixtureKey, "hidden")
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Contains(t, err.Error(), "a locked collection could hold the item")
+}
+
+func TestSecretServiceGet_AbsentItemWithLockedSecondCollectionIsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.AddLockedCollection()
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Contains(t, err.Error(), "a locked collection could hold the item")
+	assert.Equal(t, 1, fx.CollectionListReads())
+}
+
+// TestFixtureRoutesStrictly: the fixture answers a call only when destination,
+// path, interface and signature match what a real Secret Service expects.
+func TestFixtureRoutesStrictly(t *testing.T) {
+	secretservice.Start(t)
+	conn, err := dbus.SessionBusPrivateNoAutoStartup()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.Auth(nil))
+	require.NoError(t, conn.Hello())
+
+	attrs := map[string]string{"service": serviceName, "account": fixtureKey}
+	var unlocked, locked []dbus.ObjectPath
+	good := conn.Object("org.freedesktop.secrets", "/org/freedesktop/secrets")
+	require.NoError(t, good.Call("org.freedesktop.Secret.Service.SearchItems", 0, attrs).Store(&unlocked, &locked))
+
+	for name, call := range map[string]*dbus.Call{
+		"wrong interface":   good.Call("org.freedesktop.Secret.Collection.SearchItems", 0, attrs),
+		"wrong path":        conn.Object("org.freedesktop.secrets", "/org/freedesktop/other").Call("org.freedesktop.Secret.Service.SearchItems", 0, attrs),
+		"wrong destination": conn.Object("org.example.other", "/org/freedesktop/secrets").Call("org.freedesktop.Secret.Service.SearchItems", 0, attrs),
+		"wrong signature":   good.Call("org.freedesktop.Secret.Service.SearchItems", 0, "service"),
+		"unknown property":  good.Call("org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.Secret.Service", "Nope"),
+		"unknown collection": conn.Object("org.freedesktop.secrets", "/org/freedesktop/secrets/collection/none").
+			Call("org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.Secret.Collection", "Locked"),
+	} {
+		assert.Error(t, call.Err, name)
+	}
+}
+
+func TestSecretServiceGet_LookupFailureOnStderrIsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.FailLookups()
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Contains(t, err.Error(), "locked object")
+	assert.Zero(t, fx.SearchCalls(), "a failed lookup is not confirmed as absent")
+}
+
+func TestSecretServiceGet_StdoutWithExit1IsAnError(t *testing.T) {
+	fx, store := fixtureStore(t)
+	fx.NoisyLookups()
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Zero(t, fx.SearchCalls())
+}
+
+func TestSecretServiceGet_BusGoneAfterLookupIsAnError(t *testing.T) {
+	_, store := fixtureStore(t)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "gone.sock"))
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound), "an unconfirmed absence is not 'not found'")
+}
+
+func TestSecretServiceGet_SilentBusAfterLookupIsAnError(t *testing.T) {
+	_, store := fixtureStore(t)
+	shortTimeouts(t)
+	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "silent.sock"))
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+l.Addr().String())
+	start := time.Now()
+	_, err = store.GetSecret(context.Background(), fixtureKey)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, interfaces.ErrSecretNotFound))
+	assert.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestSecretServiceStoredValueRoundTrips(t *testing.T) {
+	fx, store := fixtureStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreSecret(ctx, &interfaces.SecretRequest{Key: fixtureKey, Value: "round-trip value"}))
+	got, err := store.GetSecret(ctx, fixtureKey)
+	require.NoError(t, err)
+	assert.Equal(t, "round-trip value", got.Value)
+	stored, ok := fx.Item(fixtureKey)
+	require.True(t, ok)
+	assert.Equal(t, "round-trip value", stored)
+	for _, line := range fx.ArgvLog() {
+		assert.NotContains(t, line, "round-trip value", "the value goes over stdin, never argv")
+	}
+}
+
+func TestSecretToolRunsWithoutGLibDebugVariables(t *testing.T) {
+	for _, name := range []string{"G_MESSAGES_DEBUG", "G_DBUS_DEBUG", "G_DEBUG", "DEBUG_INVOCATION"} {
+		t.Setenv(name, "all")
+	}
+	t.Setenv("CFGMS_KEEP_ME", "yes")
+	fx, store := fixtureStore(t)
+	fx.PutItem(fixtureKey, "v")
+	_, err := store.GetSecret(context.Background(), fixtureKey)
+	require.NoError(t, err)
+
+	env := fx.ToolEnv()
+	assert.Contains(t, env, "CFGMS_KEEP_ME=yes", "the rest of the environment is kept")
+	for _, kv := range env {
+		for _, name := range []string{"G_MESSAGES_DEBUG=", "G_DBUS_DEBUG=", "G_DEBUG=", "DEBUG_INVOCATION="} {
+			assert.False(t, strings.HasPrefix(kv, name), "%s must not reach secret-tool", name)
+		}
+	}
 }
 
 // TestCompareAndSwap_TimedOutLookupIsNotVersionZero: a version lookup that

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -48,6 +49,10 @@ const keyringProbePrefix = "cfgms/probe/"
 // make the kernel refuse the write; the probe and the store go through the same
 // call, so such a test covers both.
 var addKey = unix.AddKey
+
+// keyctlSearch is the keyctl(KEYCTL_SEARCH) call behind keyringBackend.get. It
+// is a package variable so that a test can make the kernel refuse the lookup.
+var keyctlSearch = unix.KeyctlSearch
 
 // platformNewBackend selects the Linux backend in fallback order: the Secret
 // Service (libsecret) if a session bus exposes one, otherwise the kernel
@@ -112,52 +117,136 @@ func (b *secretServiceBackend) available() bool {
 	return defaultCollectionUnlocked(ctx)
 }
 
-// defaultCollectionUnlocked reads the Locked property of the default collection
-// over D-Bus. Reading the property never triggers an unlock prompt.
-func defaultCollectionUnlocked(ctx context.Context) bool {
-	conn, err := dbus.SessionBusPrivate(dbus.WithContext(ctx))
+// withSessionBus opens a private session bus connection, authenticates and
+// says Hello, then runs fn on it. The whole sequence is bounded by ctx: when ctx
+// ends first, the connection is closed (which also unblocks a silent bus), the
+// sequence is waited for, so fn never runs on after the return, and ctx.Err()
+// is returned, joined with the sequence's own error. Every failure is an error.
+func withSessionBus(ctx context.Context, fn func(ctx context.Context, conn *dbus.Conn) error) error {
+	// SessionBusPrivateNoAutoStartup: a missing bus address is an error here, not
+	// a reason to launch dbus-launch, a helper binary this code does not declare.
+	conn, err := dbus.SessionBusPrivateNoAutoStartup(dbus.WithContext(ctx))
 	if err != nil {
-		return false
+		return err
 	}
 	// Closing the connection also unblocks the goroutine below if the bus is silent.
 	defer func() { _ = conn.Close() }()
 
-	result := make(chan bool, 1)
+	result := make(chan error, 1)
 	go func() {
 		if err := conn.Auth(nil); err != nil {
-			result <- false
+			result <- err
 			return
 		}
 		if err := conn.Hello(); err != nil {
-			result <- false
+			result <- err
 			return
 		}
-		var alias dbus.ObjectPath
-		svc := conn.Object("org.freedesktop.secrets", "/org/freedesktop/secrets")
-		if err := svc.CallWithContext(ctx, "org.freedesktop.Secret.Service.ReadAlias", 0, "default").Store(&alias); err != nil {
-			result <- false
-			return
-		}
-		if alias == "/" || alias == "" {
-			result <- false
-			return
-		}
-		prop, err := conn.Object("org.freedesktop.secrets", alias).
-			GetProperty("org.freedesktop.Secret.Collection.Locked")
-		if err != nil {
-			result <- false
-			return
-		}
-		locked, ok := prop.Value().(bool)
-		result <- ok && !locked
+		result <- fn(ctx, conn)
 	}()
 
 	select {
-	case ok := <-result:
-		return ok
+	case err := <-result:
+		return err
 	case <-ctx.Done():
-		return false
+		_ = conn.Close()
+		return errors.Join(ctx.Err(), <-result)
 	}
+}
+
+const secretServiceName = "org.freedesktop.secrets"
+
+// defaultCollectionUnlocked reads the Locked property of the default collection
+// over D-Bus. Reading the property never triggers an unlock prompt.
+func defaultCollectionUnlocked(ctx context.Context) bool {
+	unlocked := false
+	err := withSessionBus(ctx, func(ctx context.Context, conn *dbus.Conn) error {
+		var alias dbus.ObjectPath
+		svc := conn.Object(secretServiceName, "/org/freedesktop/secrets")
+		if err := svc.CallWithContext(ctx, "org.freedesktop.Secret.Service.ReadAlias", 0, "default").Store(&alias); err != nil {
+			return err
+		}
+		if alias == "/" || alias == "" {
+			return errors.New("no default collection")
+		}
+		prop, err := conn.Object(secretServiceName, alias).
+			GetProperty("org.freedesktop.Secret.Collection.Locked")
+		if err != nil {
+			return err
+		}
+		locked, ok := prop.Value().(bool)
+		unlocked = ok && !locked
+		return nil
+	})
+	return err == nil && unlocked
+}
+
+// confirmAbsent returns nil only when the Secret Service shows the item absent:
+// SearchItems lists it neither as unlocked nor as locked, and no collection is
+// locked. The second condition is there because some Secret Service
+// implementations (a password manager with a locked database, for one) leave
+// the items of a locked collection out of SearchItems entirely. Nothing here
+// triggers an unlock prompt. Every D-Bus failure is an error.
+func confirmAbsent(ctx context.Context, attrs map[string]string) error {
+	return withSessionBus(ctx, func(ctx context.Context, conn *dbus.Conn) error {
+		svc := conn.Object(secretServiceName, "/org/freedesktop/secrets")
+		var unlocked, locked []dbus.ObjectPath
+		call := svc.CallWithContext(ctx, "org.freedesktop.Secret.Service.SearchItems", 0, attrs)
+		if err := call.Store(&unlocked, &locked); err != nil {
+			return err
+		}
+		switch {
+		case len(locked) > 0:
+			return errors.New("the item is in a locked collection; unlock the collection and try again")
+		case len(unlocked) > 0:
+			return errors.New("secret-tool returned no value for an item the Secret Service lists")
+		}
+		return noLockedCollection(ctx, conn, svc)
+	})
+}
+
+// noLockedCollection errors unless every collection the Service lists reports
+// Locked false.
+func noLockedCollection(ctx context.Context, conn *dbus.Conn, svc dbus.BusObject) error {
+	var collections []dbus.ObjectPath
+	call := svc.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0,
+		"org.freedesktop.Secret.Service", "Collections")
+	var v dbus.Variant
+	if err := call.Store(&v); err != nil {
+		return err
+	}
+	if err := v.Store(&collections); err != nil {
+		return err
+	}
+	for _, path := range collections {
+		prop, err := conn.Object(secretServiceName, path).
+			GetProperty("org.freedesktop.Secret.Collection.Locked")
+		if err != nil {
+			return err
+		}
+		if locked, ok := prop.Value().(bool); !ok || locked {
+			return errors.New("a locked collection could hold the item; unlock it and try again")
+		}
+	}
+	return nil
+}
+
+// toolEnv is the parent environment without the GLib debug switches. secret-tool
+// is a GLib program: with G_MESSAGES_DEBUG, G_DBUS_DEBUG or G_DEBUG set it writes
+// debug output to stdout or stderr, which would corrupt a secret value or turn
+// an absent item into a failed lookup. Newer GLib also enables debug output when
+// DEBUG_INVOCATION is set, which systemd does.
+func toolEnv() []string {
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "G_MESSAGES_DEBUG", "G_DBUS_DEBUG", "G_DEBUG", "DEBUG_INVOCATION":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
 }
 
 // runTool runs secret-tool under toolTimeout, killing the child on expiry. A
@@ -169,6 +258,7 @@ func (b *secretServiceBackend) runTool(op string, stdin []byte, args ...string) 
 	// structure is fixed, the key is a discrete attribute value, and no shell runs.
 	cmd := exec.CommandContext(ctx, b.bin, args...)
 	cmd.WaitDelay = time.Second
+	cmd.Env = toolEnv()
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -209,17 +299,30 @@ func (b *secretServiceBackend) set(key string, value []byte) error {
 
 func (b *secretServiceBackend) get(key string) ([]byte, error) {
 	out, err := b.runTool("lookup", nil, "lookup", "service", serviceName, "account", key)
-	if err != nil {
-		// secret-tool exits non-zero with no output when the item is absent. Only
-		// that case is "not found"; a timeout or start failure is a real error.
-		var te *toolError
-		var ee *exec.ExitError
-		if errors.As(err, &te) && errors.As(err, &ee) && len(out) == 0 {
-			return nil, errSecretNotFound
-		}
+	if err == nil {
+		return out, nil
+	}
+	// secret-tool exits 1 with nothing on stdout and nothing but whitespace on
+	// stderr when no unlocked item matches, but that is also what it does for an
+	// item in a locked collection it could not unlock. Only that silent exit 1
+	// is checked further; a stderr reason, any other exit status, a timeout or a
+	// start failure stays an error. errSecretNotFound is returned only when
+	// confirmAbsent finds the item neither listed as unlocked nor as locked and
+	// no collection locked; any other outcome, a D-Bus failure included, is an
+	// error.
+	var te *toolError
+	var ee *exec.ExitError
+	silentExit1 := errors.As(err, &te) && errors.As(err, &ee) && ee.ExitCode() == 1 &&
+		len(out) == 0 && strings.TrimSpace(te.stderr) == ""
+	if !silentExit1 {
 		return nil, err
 	}
-	return out, nil
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	if err := confirmAbsent(ctx, map[string]string{"service": serviceName, "account": key}); err != nil {
+		return nil, fmt.Errorf("secret-tool lookup found nothing and the Secret Service did not confirm the item is absent: %w", err)
+	}
+	return nil, errSecretNotFound
 }
 
 func (b *secretServiceBackend) del(key string) error {
@@ -280,10 +383,14 @@ func (b *keyringBackend) set(key string, value []byte) error {
 }
 
 func (b *keyringBackend) get(key string) ([]byte, error) {
-	id, err := unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
+	id, err := keyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
 	if err != nil {
-		// ENOKEY (and friends) mean the key is absent.
-		return nil, errSecretNotFound
+		// Only ENOKEY means the key is absent. Any other error (access denied, a
+		// refused syscall, a revoked or expired key) is a failed lookup.
+		if errors.Is(err, unix.ENOKEY) {
+			return nil, errSecretNotFound
+		}
+		return nil, fmt.Errorf("keyctl search: %w", err)
 	}
 
 	// First call sizes the payload, second reads it.
