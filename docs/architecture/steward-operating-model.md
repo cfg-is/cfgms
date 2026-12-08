@@ -560,6 +560,7 @@ snapshot.
 DNA is a deterministic, hashable dataset with a **two-level (Merkle-style) hash**: a per-fragment hash over each fragment's canonical bytes, and an **aggregate root** over the sorted `(fragment_id, fragment_hash)` manifest. The steward includes the aggregate root in every heartbeat, keeping the controller aware of DNA currency with near-zero bandwidth.
 
 - **Heartbeats** carry the aggregate root (control plane, every heartbeat interval)
+- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root
 - **Partial sync**: on a root mismatch the controller diffs manifests and requests only the changed/added/removed fragments' bytes (data plane), then recomputes the root to prove its copy is fully in sync — no whole-DNA re-transfer
 - **Full sync** is required only on initial registration
 
