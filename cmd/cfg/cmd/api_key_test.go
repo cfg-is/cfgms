@@ -928,6 +928,27 @@ func TestAPIKeyCreate_StoreFailureNeverPrintsSecret(t *testing.T) {
 	})
 }
 
+func TestAPIKeyCreate_InvalidPermission(t *testing.T) {
+	h := newAPIKeyHarness(t, func(w http.ResponseWriter, _ *http.Request, _ recordedRequest) {
+		writeAPIKeyError(w, http.StatusBadRequest, "INVALID_PERMISSION", "unknown permission")
+	})
+
+	out, err := h.run("create", "--name", "nightly", "--permission", "bogus:perm")
+	require.Error(t, err, "main exits 1 on any error returned from Execute")
+	assert.Equal(t, "failed to create API key: the controller answered 400 INVALID_PERMISSION", err.Error())
+	assert.Empty(t, out.stdout)
+
+	reqs := h.reqs.all()
+	require.Len(t, reqs, 1, "a 400 is not retried")
+	assert.Equal(t, http.MethodPost, reqs[0].method)
+	assert.Equal(t, "/api/v1/api-keys", reqs[0].path)
+	var body struct {
+		Permissions []string `json:"permissions"`
+	}
+	require.NoError(t, json.Unmarshal(reqs[0].body, &body))
+	assert.Equal(t, []string{"bogus:perm"}, body.Permissions)
+}
+
 func TestAPIKeyCreate_StoreCredentialExistingItemMakesNoRequest(t *testing.T) {
 	secret := newTestAPIKeySecret(t)
 	store := newTestSessionStore()
