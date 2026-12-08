@@ -619,6 +619,29 @@ func TestKeyringGet_OnlyENOKEYIsNotFound(t *testing.T) {
 	}
 }
 
+// TestKeyringDel_OnlyENOKEYIsAbsent: del treats only ENOKEY as an absent key.
+// Every other search error means the key may still be in the session keyring,
+// so del and Store.DeleteSecret must report it instead of claiming the delete.
+func TestKeyringDel_OnlyENOKEYIsAbsent(t *testing.T) {
+	t.Run("ENOKEY", func(t *testing.T) {
+		refuseKeyctlSearch(t, unix.ENOKEY)
+		assert.NoError(t, newKeyringBackend().del("cfgms/session/absent"))
+		assert.NoError(t, newStore(newKeyringBackend()).DeleteSecret(context.Background(), "cfgms/session/absent"))
+	})
+	for _, errno := range []unix.Errno{unix.EACCES, unix.EPERM, unix.ENOSYS, unix.EKEYREVOKED, unix.EKEYEXPIRED, unix.ENOMEM} {
+		t.Run(unix.ErrnoName(errno), func(t *testing.T) {
+			refuseKeyctlSearch(t, errno)
+			err := newKeyringBackend().del("cfgms/session/refused")
+			require.Error(t, err, "a refused search must not read as a completed delete")
+			assert.ErrorIs(t, err, errno)
+
+			err = newStore(newKeyringBackend()).DeleteSecret(context.Background(), "cfgms/session/refused")
+			require.Error(t, err, "DeleteSecret must pass the refused search on")
+			assert.ErrorIs(t, err, errno)
+		})
+	}
+}
+
 func shortTimeouts(t *testing.T) {
 	t.Helper()
 	oldProbe, oldTool := probeTimeout, toolTimeout
