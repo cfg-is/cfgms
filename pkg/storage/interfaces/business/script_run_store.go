@@ -85,6 +85,11 @@ type ExecutionGrant struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	Consumed    bool
+	// MaxLifetime bounds a grant revived after a failed send (see
+	// ScriptRunStore.CreateExecutionGrant): its expiry never passes the first
+	// CreatedAt + MaxLifetime. Zero bounds it by its own lifetime,
+	// ExpiresAt - CreatedAt. Only read by CreateExecutionGrant; not stored.
+	MaxLifetime time.Duration
 }
 
 // ScriptRunStore persists script runs, their per-steward jobs, and execution
@@ -128,9 +133,26 @@ type ScriptRunStore interface {
 	ExpireJobIfStatus(ctx context.Context, jobID, fromStatus, resultCode string, at time.Time) (changed bool, err error)
 	UpdateRunStatus(ctx context.Context, runID, status string) error
 	UpdateRunCounts(ctx context.Context, runID string, completedJobs, failedJobs int) error
+	// CreateExecutionGrant records the grant of one execution. A grant lives for
+	// one run and is never stretched: when a grant for the execution id already
+	// exists the call never changes its created_at, its expiry, its scope or its
+	// device, and never clears an end set by EndGrant or by expiry. The one
+	// exception is a grant of the same device ended by EndGrantAfterFailedSend:
+	// it is made valid again with expires_at = min(grant.ExpiresAt, first
+	// created_at + grant.MaxLifetime), keeping the first created_at, so repeated
+	// failed sends never extend access past MaxLifetime from the first creation.
 	CreateExecutionGrant(ctx context.Context, grant *ExecutionGrant) error
 	// LookupGrant returns ErrExecutionGrantNotFound when no grant exists or it
-	// has expired, and ErrExecutionGrantConsumed when it has been consumed.
+	// has expired, and ErrExecutionGrantConsumed when it has been ended.
 	LookupGrant(ctx context.Context, deviceID, executionID string) (*ExecutionGrant, error)
-	ConsumeGrant(ctx context.Context, executionID string) error
+	// EndGrant ends the grant of executionID held by deviceID for good (the run
+	// completed, was cancelled, or its device lock lapsed): CreateExecutionGrant
+	// never revives it. It never ends another device's grant.
+	EndGrant(ctx context.Context, deviceID, executionID string) error
+	// EndGrantAfterFailedSend ends a valid grant of executionID held by deviceID
+	// because the command of the execution could not be sent; a later
+	// CreateExecutionGrant for the re-sent execution may revive it. A grant
+	// already ended is left as it is, so this never turns an EndGrant end into a
+	// revivable one.
+	EndGrantAfterFailedSend(ctx context.Context, deviceID, executionID string) error
 }

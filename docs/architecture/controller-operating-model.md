@@ -85,7 +85,7 @@ After initialization, the controller starts normally. If required infrastructure
 4. **Initialize RBAC** — Load permissions, roles, subjects from storage
 5. **Start transport server** — Unified gRPC-over-QUIC server for the control and data planes (port 4433, mTLS). Serves control plane (heartbeats, commands, status) and data plane (cfg delivery, DNA sync) over multiplexed QUIC streams. **Exception — installer/steward-binary distribution:** steward binary payloads (both the controller push and the steward self-fetch, Issue #2833) transfer over the **HTTPS REST listener** (port 9080, step 9), not the QUIC transport — matching how installers and package managers are fetched everywhere and keeping large-file transfer off the control/data-plane streams. The QUIC transport carries control/data-plane messages, not binary payloads. Deployment consequence: a managed steward needs reachability to **both** port 4433 (QUIC) and port 9080 (HTTPS) on the controller — the "single port for everything" goal holds for the control+data plane, not for binary distribution
 6. **Build the directory manager** (Issue #5431) — `NewServer` builds a `DirectoryProviderManager` over the controller's secret store and registers the Entra ID provider on it without calling `Connect` or `HealthCheck`. The provider holds no tenant: its OAuth2 provider has no default config and reads each CFGMS tenant's M365 connection from the secret store on every call, so a call for tenant X uses tenant X's credential and a tenant with no connection fails. The manager connects the provider lazily on first use, and provider calls go through `ExecuteProviderOp` so statistics move. With no secret store the registration is skipped with a warning and startup continues. The manager is closed on `Stop`. Active Directory is not registered.
-7. **Start services** — Heartbeat monitoring, command publisher, registration handler, tenant manager
+7. **Start services** — Heartbeat monitoring, command publisher, registration handler, tenant manager, then the script job dispatcher and the script API relay handler (see [Script API relay](#script-api-relay))
 8. **Start HA** (if clustered) — Begin contending for the cluster leadership lease (`pkg/lease`, ADR-031 Decision 5) against the shared database, and begin self-registering this node in the shared controller-node registry (Issue #3763) so peers can resolve it for cluster-to-cluster delivery. `GET /api/v1/ha/nodes` and `GET /api/v1/ha/leader` converge once the node's own registration and lease-acquisition loops complete their first cycle — both are independent background loops with no cross-node log to replay.
 9. **Start REST API and Web UI** — A single TLS HTTP server (port 9080) serves both the REST API and the embedded web UI from the same listener. Owned exclusively by `server.Server` (`httpServer` field); `controller.go` does not create a second instance. The web UI is embedded in the controller binary via `//go:embed all:dist` in the `web/` package — no separate server, no second port, no Node toolchain at runtime. A committed placeholder (`web/dist/index.html`) keeps `go build` self-contained; a real Vite build (`npm run build` inside `web/`) writes to `web/dist/app/`, which the controller prefers over the placeholder when producing a release binary. The placeholder carries the `CFGMS_DIST_PLACEHOLDER` sentinel: a binary built without a frontend build refuses to route `/` and logs the reason, rather than serving an empty shell as if it were the application. The SPA is served as a lowest-priority catch-all route: REST API (`/api/*`) routes always take precedence. In `ClusterMode` the TLS listener is configured with `ClientAuth = tls.RequestClientCert`: HA peers that present a client certificate will have it recorded in `r.TLS.PeerCertificates` for application-layer CN verification, while non-cluster API clients (operators, curl, stewards, browsers) that do not present a client certificate are accepted without modification
 10. **Start workflow engine** — Begin processing scheduled and queued workflows
@@ -1797,26 +1797,60 @@ the **controller-side half** of the command fencing scheme defined in ADR-029:
   across restarts requires story #3437 as well. No capability flag or new field is
   introduced — binary version is the sufficient discriminant.
 
-**Unstamped command paths (known gap for #3436).** Three controller-side emitters
-build a `SignedCommand` directly instead of going through `commands.Publisher`, and
-therefore send `term = 0`:
+**Script dispatcher and relay handler stamp the term.** Both controller-side
+emitters that build a `SignedCommand` outside `commands.Publisher` take the same
+term source the publisher uses (`ha.CommandTermSource`, the manager's
+`CommandTerm`): the script dispatcher stamps `execute_script` and the relay
+handler stamps every `relay_response` (`RelayHandler.SetTermSource`). A steward
+that has seen a stamped command refuses an unstamped one, so a `relay_response`
+with term 0 would never reach the script waiting for it. Both are built in
+`server.New` from the one signer, signing-version source and term source.
 
-| Emitter | Command type | Location |
-|---------|--------------|----------|
-| Script dispatcher | `execute_script` | `features/controller/dispatcher/dispatcher.go:567` |
-| Relay handler | `relay_response` | `features/controller/api/relay_handler.go:210` |
-| HA manager, on leadership acquisition | `reconnect` | `pkg/ha/manager.go:556` |
+### Script API relay
 
-These are unfenced today, and `execute_script` is the highest-privilege command in
-the system: a deposed-but-still-running leader's dispatcher would land scripts on
-endpoints that #3436's fence could not reject on term grounds. The inverse also
-matters — under #3436's fail-closed downgrade rule (a steward that has observed a
-non-zero term rejects a subsequent unstamped command), these three paths would start
-being *rejected* by fence-enforcing stewards, breaking ad-hoc script execution and
-relay responses. #3436 must resolve both directions: either these emitters take a
-`TermSource` and stamp the term, or the enforcement rule exempts them explicitly.
-Stamping them is out of scope for #3390, which is confined to the schema, the
-publisher, and its wiring.
+A script a steward runs for a library run that declares an API scope calls the cfg
+API through the steward's relay (a unix socket or named pipe per execution, with the
+`cfgms_api` / `Invoke-CfgApi` helper injected into the script); no API key reaches
+the device. The steward sends each call as a `relay_request` event and waits for a
+`relay_response` command.
+
+- **Built and started with the transport.** `server.New` builds one
+  `api.RelayHandler` when the controller has a transport and a run manager: it holds
+  the run manager (the per-run grants), the full API router (so the injected relay
+  principal passes `authenticationMiddleware`), the dispatcher's signer, signing-version
+  source and term source, the API server as the run permission filter and the
+  dispatcher as the operator-origin source. `Dispatcher.SetGrantManager` gets the same
+  run manager, so the dispatcher creates a run's grant when it dispatches the run and
+  ends it when the run completes. With no transport nothing is built or started.
+- **Started after the dispatcher, on every start.** `startTransportServices` starts
+  the relay handler after the dispatcher. `SubscribeEvents` only appends a handler
+  and a control plane restart clears its handlers, so the handler subscribes again on
+  every start of the transport services.
+- **Served where the steward's stream is.** The `relay_request` event arrives on the
+  node holding the steward's session, and that node routes the request through its
+  own router and answers on its own control plane. In cluster mode the run manager is
+  built on the shared script run store, so a grant written by the node that
+  dispatched the run is read by the node holding the stream; a cluster without a
+  shared run store logs a warning at start and a grant is then known only to the node
+  that created it. Single-node uses the local SQLite run store.
+- **Wire form.** The `body` of a request and of a response is `b64:<base64>`
+  (`types.EncodeRelayBody` / `DecodeRelayBody`); a request body in any other form is
+  answered 400. A `relay_response` whose params would exceed the steward's 64 KiB
+  command params limit is answered as a 502 with a short body instead.
+- **What a call may do.** The principal holds only the run-grantable part of the
+  grant's scope, is locked to the grant's tenant and ends with the grant; the rule is
+  ADR-036 Amendment 3.
+- **How long a grant lives.** The dispatcher creates the grant when it sends the
+  run's `execute_script`, with one lifetime: the script's declared timeout, else the
+  steward's default script timeout, never above 60 minutes
+  (`script.EffectiveScriptTimeout`, also sent as `timeout_seconds`). It ends the grant
+  when the steward reports the run done, when signing or sending the command fails,
+  when the run is cancelled and when the dispatcher's lock sweep gives up on the run.
+  An ended grant is never made live again by a later send of the same execution; the
+  one exception is a grant ended because its own send failed, which the next send may
+  renew, never beyond 60 minutes after the grant was first created. A completion that
+  names another execution does not free the device's dispatch slot. Grants are stored
+  rows, so a controller restart keeps them.
 
 ### Steward Auto-Upgrade via `desired_version` (Issue #2260)
 

@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -137,12 +136,12 @@ func (e *relayScopeEnv) call(t *testing.T, device, exec, method, path, bodyB64 s
 	params := cmds[len(cmds)-1].Command.Params
 	status, _ := params["status"].(float64)
 	raw, _ := params["body"].(string)
-	body, err := base64.StdEncoding.DecodeString(raw)
-	require.NoError(t, err)
+	body, ok := cpTypes.DecodeRelayBody(raw)
+	require.True(t, ok, "relay_response body must be in the relay body form")
 	return relayResult{status: int(status), body: body}
 }
 
-func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func b64(s string) string { return cpTypes.EncodeRelayBody([]byte(s)) }
 
 // relayRunGrantableKnownPermissions is every known permission the run rule allows
 // in tenantID: the widest scope a run can be given.

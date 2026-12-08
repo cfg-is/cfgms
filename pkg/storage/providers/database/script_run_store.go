@@ -315,19 +315,86 @@ func (s *DatabaseScriptRunStore) UpdateRunCounts(ctx context.Context, runID stri
 	return nil
 }
 
-// CreateExecutionGrant implements business.ScriptRunStore.
+// grantEndSendFailed is the end_reason of a grant ended because its command was
+// not sent; it is the only end CreateExecutionGrant revives.
+const grantEndSendFailed = "send_failed"
+
+// grantEndFinal is the end_reason EndGrant writes. Any end_reason other than
+// grantEndSendFailed is final.
+const grantEndFinal = "ended"
+
+// CreateExecutionGrant implements business.ScriptRunStore. An existing grant for
+// the execution id is left untouched unless it belongs to the same device and
+// was ended by EndGrantAfterFailedSend; that one is revived by a compare-and-set
+// on the failed-send mark, so a concurrent EndGrant keeps it ended.
 func (s *DatabaseScriptRunStore) CreateExecutionGrant(ctx context.Context, g *business.ExecutionGrant) error {
+	inserted, err := s.insertExecutionGrant(ctx, g)
+	if err != nil || inserted {
+		return err
+	}
+	return s.reviveExecutionGrant(ctx, g)
+}
+
+// insertExecutionGrant inserts g unless a grant for its execution id exists,
+// and reports whether it inserted the row.
+func (s *DatabaseScriptRunStore) insertExecutionGrant(ctx context.Context, g *business.ExecutionGrant) (bool, error) {
 	scope, err := json.Marshal(g.Scope)
 	if err != nil {
-		return fmt.Errorf("database: marshal grant scope: %w", err)
+		return false, fmt.Errorf("database: marshal grant scope: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_execution_grants
+	res, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_execution_grants
 		(execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed)
-		VALUES ($1, $2, $3, $4, $5, $6, false)`,
-		g.ExecutionID, g.DeviceID, g.TenantID, string(scope), g.CreatedAt.UTC(), g.ExpiresAt.UTC()); err != nil {
-		return fmt.Errorf("database: create execution grant: %w", err)
+		VALUES ($1, $2, $3, $4, $5, $6, false)
+		ON CONFLICT (execution_id) DO NOTHING`,
+		g.ExecutionID, g.DeviceID, g.TenantID, string(scope), g.CreatedAt.UTC(), g.ExpiresAt.UTC())
+	if err != nil {
+		return false, fmt.Errorf("database: create execution grant: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("database: create execution grant: %w", err)
+	}
+	return n == 1, nil
+}
+
+// reviveExecutionGrant revives the existing grant of g's execution id when it
+// belongs to g's device and was ended by EndGrantAfterFailedSend; any other
+// existing grant is left untouched.
+func (s *DatabaseScriptRunStore) reviveExecutionGrant(ctx context.Context, g *business.ExecutionGrant) error {
+	var firstCreated time.Time
+	var consumed bool
+	var endReason string
+	err := s.db.QueryRowContext(ctx, `SELECT created_at, consumed, end_reason FROM cfgms_execution_grants
+		WHERE execution_id = $1 AND device_id = $2`, g.ExecutionID, g.DeviceID).Scan(&firstCreated, &consumed, &endReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // another device's grant: never moved
+	}
+	if err != nil {
+		return fmt.Errorf("database: create execution grant: read existing: %w", err)
+	}
+	if !consumed || endReason != grantEndSendFailed {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = false, end_reason = '', expires_at = $1
+		WHERE execution_id = $2 AND device_id = $3 AND consumed AND end_reason = $4`,
+		revivedGrantExpiry(g, firstCreated), g.ExecutionID, g.DeviceID, grantEndSendFailed); err != nil {
+		return fmt.Errorf("database: revive execution grant: %w", err)
 	}
 	return nil
+}
+
+// revivedGrantExpiry is the expiry of a revived grant: g's expiry, capped at the
+// grant's maximum lifetime counted from when it was first created.
+func revivedGrantExpiry(g *business.ExecutionGrant, firstCreated time.Time) time.Time {
+	maxLifetime := g.MaxLifetime
+	if maxLifetime <= 0 {
+		maxLifetime = g.ExpiresAt.Sub(g.CreatedAt)
+	}
+	expires := g.ExpiresAt.UTC()
+	if limit := firstCreated.Add(maxLifetime).UTC(); expires.After(limit) {
+		expires = limit
+	}
+	return expires
 }
 
 // LookupGrant implements business.ScriptRunStore.
@@ -356,10 +423,22 @@ func (s *DatabaseScriptRunStore) LookupGrant(ctx context.Context, deviceID, exec
 	return g, nil
 }
 
-// ConsumeGrant implements business.ScriptRunStore.
-func (s *DatabaseScriptRunStore) ConsumeGrant(ctx context.Context, executionID string) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = true WHERE execution_id = $1`, executionID); err != nil {
-		return fmt.Errorf("database: consume execution grant: %w", err)
+// EndGrant implements business.ScriptRunStore. It overrides a failed-send end,
+// so the grant is never revived.
+func (s *DatabaseScriptRunStore) EndGrant(ctx context.Context, deviceID, executionID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = true, end_reason = $1
+		WHERE execution_id = $2 AND device_id = $3`, grantEndFinal, executionID, deviceID); err != nil {
+		return fmt.Errorf("database: end execution grant: %w", err)
+	}
+	return nil
+}
+
+// EndGrantAfterFailedSend implements business.ScriptRunStore. Only a valid grant
+// is marked; an ended one keeps its end.
+func (s *DatabaseScriptRunStore) EndGrantAfterFailedSend(ctx context.Context, deviceID, executionID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = true, end_reason = $1
+		WHERE execution_id = $2 AND device_id = $3 AND NOT consumed`, grantEndSendFailed, executionID, deviceID); err != nil {
+		return fmt.Errorf("database: end execution grant after failed send: %w", err)
 	}
 	return nil
 }

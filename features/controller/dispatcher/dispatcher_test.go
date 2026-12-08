@@ -1185,13 +1185,21 @@ func TestDispatcher_CommandFailedMarksRunFailedAndReleasesLock(t *testing.T) {
 	// While the lock is held, the second execution must NOT have dispatched yet.
 	require.Equal(t, 1, cp.sentCount(), "second execution must wait for the device lock")
 
+	// The queue does not order a device's entries, so either execution may be the
+	// one sent first. Only a report for the execution holding the lock frees it,
+	// so the failure is reported for the one that was actually sent.
+	first, second := struct{ exec, run string }{"exec-cmdfail", runID}, struct{ exec, run string }{"exec-second", runID2}
+	if cp.lastSent().Command.Params["execution_id"] == second.exec {
+		first, second = second, first
+	}
+
 	// Steward reports the executor failed before producing a result.
-	require.NoError(t, cp.injectCommandFailed(context.Background(), "device-1", "exec-cmdfail",
+	require.NoError(t, cp.injectCommandFailed(context.Background(), "device-1", first.exec,
 		"unsupported shell on Windows: pwsh"))
 
 	// The run transitions to failed (not stuck 0/1).
 	require.Eventually(t, func() bool {
-		r, err := manager.GetRun(context.Background(), runID)
+		r, err := manager.GetRun(context.Background(), first.run)
 		return err == nil && r.Status == run.RunStatusFailed && r.FailedJobs == 1
 	}, 2*time.Second, 10*time.Millisecond, "command_failed must drive the run to failed")
 
@@ -1201,20 +1209,20 @@ func TestDispatcher_CommandFailedMarksRunFailedAndReleasesLock(t *testing.T) {
 
 	// Complete the second execution and assert ITS run/job reaches a terminal state
 	// end-to-end — proving the lock release genuinely enabled the next dispatch.
-	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", "exec-second", 0))
+	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", second.exec, 0))
 	require.Eventually(t, func() bool {
-		r, err := manager.GetRun(context.Background(), runID2)
+		r, err := manager.GetRun(context.Background(), second.run)
 		return err == nil && r.Status == run.RunStatusCompleted && r.CompletedJobs == 1
 	}, 2*time.Second, 10*time.Millisecond, "second run must reach completed after dispatch")
 
-	secondJobs, err := store.ListRunJobs(runID2)
+	secondJobs, err := store.ListRunJobs(second.run)
 	require.NoError(t, err)
 	require.Len(t, secondJobs, 1)
 	assert.Equal(t, run.JobStatusCompleted, secondJobs[0].Status,
 		"second job must reach a terminal state (not stuck pending)")
 
 	// The failed job carries the error text as stderr for the CLI.
-	jobs, err := store.ListRunJobs(runID)
+	jobs, err := store.ListRunJobs(first.run)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	assert.Equal(t, run.JobStatusFailed, jobs[0].Status)
@@ -1578,7 +1586,9 @@ func (g *testGrantManager) CreateGrant(deviceID, tenantID, executionID string, s
 	return nil
 }
 
-func (g *testGrantManager) ConsumeGrant(_ string) error { return nil }
+func (g *testGrantManager) EndGrant(_, _ string) error { return nil }
+
+func (g *testGrantManager) EndGrantAfterFailedSend(_, _ string) error { return nil }
 
 func (g *testGrantManager) createdGrants() []grantRecord {
 	g.mu.Lock()
@@ -1686,7 +1696,12 @@ func TestDispatcher_Harden_ValidTenantID_CreatesGrant(t *testing.T) {
 		},
 	}
 
-	err := d.sendCommand(context.Background(), "device-1", exec, minimalPrepared())
+	// sendCommand sends only the device's dispatched entry.
+	require.NoError(t, d.queue.QueueExecution("device-1", exec))
+	_, err := d.queue.DequeueForDevice("device-1")
+	require.NoError(t, err)
+
+	err = d.sendCommand(context.Background(), "device-1", exec, minimalPrepared())
 	require.NoError(t, err, "sendCommand must succeed with a valid tenant_id")
 	grants := gm.createdGrants()
 	require.Len(t, grants, 1)

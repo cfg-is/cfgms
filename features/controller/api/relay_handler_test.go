@@ -6,8 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +23,11 @@ import (
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/health"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
+	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -184,14 +188,14 @@ func TestRelayHandler_NoGrant_Returns403(t *testing.T) {
 	assert.Equal(t, float64(http.StatusForbidden), cmds[0].Command.Params["status"])
 }
 
-// TestRelayHandler_ConsumedGrant_Returns403 verifies AC2: after ConsumeGrant, relay returns 403.
+// TestRelayHandler_ConsumedGrant_Returns403 verifies AC2: after EndGrant, relay returns 403.
 func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 
 	// Create and immediately consume a grant.
 	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-consumed", []string{"runs:read"}, time.Hour))
-	require.NoError(t, manager.ConsumeGrant("exec-consumed"))
+	require.NoError(t, manager.EndGrant("device-1", "exec-consumed"))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
@@ -489,7 +493,7 @@ func TestRunStore_GrantLifecycle(t *testing.T) {
 	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
 
 	// Consume.
-	require.NoError(t, store.ConsumeGrant("exec-1"))
+	require.NoError(t, store.EndGrant("dev-1", "exec-1"))
 
 	// LookupGrant after consume — should return ErrGrantConsumed.
 	_, err = store.LookupGrant("dev-1", "exec-1")
@@ -589,6 +593,51 @@ func TestRelayHandler_ResponseSignedOverV2(t *testing.T) {
 		assert.NoError(t, verifier.Verify(b, got.Signature), "relay response must verify over payload v%d", want)
 		assert.Equal(t, cpTypes.CommandPayloadVersion(&got.Command), want)
 	}
+}
+
+// TestRelayHandler_ResponseCarriesTheSignerChain proves a relay_response carries
+// the signer certificate chain the dispatcher attaches to its commands (#5724),
+// built by the same builder for the same signer, and that the signature verifies
+// under the chain's leaf.
+func TestRelayHandler_ResponseCarriesTheSignerChain(t *testing.T) {
+	certMgr := newSharedTestCertManagerAt(t, filepath.Join(t.TempDir(), "certs"))
+	ensureSharedSigningCertificate(t, certMgr)
+	signer := configsignature.NewDynamicSigner(service.NewSigningResolver(certMgr))
+	chains := signerchain.NewSignerChainBuilder(certMgr)
+
+	cp := &recordingControlPlane{}
+	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetSignerChains(chains)
+	ctx := context.Background()
+	require.NoError(t, handler.Start(ctx))
+
+	require.NoError(t, cp.TriggerEvent(ctx, &cpTypes.Event{
+		Type: cpTypes.EventRelayRequest, StewardID: "device-a", Timestamp: time.Now(),
+		Details: map[string]interface{}{
+			"execution_id": "exec-chain", "sequence": float64(1), "method": "GET", "path": "/api/v1/runs",
+			"headers": map[string]interface{}{}, "body": "",
+		},
+	}))
+	cmds := cp.SentCommands()
+	require.Len(t, cmds, 1)
+	got := cmds[0]
+
+	want, err := chains.Build(signer)
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+	assert.Equal(t, want, got.SignerChainPEM, "the relay_response carries the chain the dispatcher attaches")
+
+	leaf, err := cert.ParseCertificateChainFromPEM(got.SignerChainPEM)
+	require.NoError(t, err)
+	require.NotEmpty(t, leaf)
+	verifier, err := configsignature.NewVerifier(&configsignature.VerifierConfig{
+		CertificatePEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf[0].Raw}),
+	})
+	require.NoError(t, err)
+	b, err := cpTypes.CommandSigningBytesVersion(&got.Command, cpTypes.InterfaceParamsToStringMap(got.Command.Params), cpTypes.CommandPayloadVersion(&got.Command))
+	require.NoError(t, err)
+	assert.NoError(t, verifier.Verify(b, got.Signature), "the signature verifies under the chain's leaf")
 }
 
 type relayNopSender struct{}

@@ -660,9 +660,9 @@ const (
 	defaultCommandTimeout = 30 * time.Second
 	// defaultInlineScriptTimeout is the execution timeout of a CommandExecuteScript
 	// that arrives without timeout_seconds.
-	defaultInlineScriptTimeout = 5 * time.Minute
+	defaultInlineScriptTimeout = script.DefaultScriptTimeout
 	// maxScriptTimeout caps the timeout a controller may request for a script.
-	maxScriptTimeout = 60 * time.Minute
+	maxScriptTimeout = script.MaxScriptTimeout
 	// scriptReportGrace is how long the command context outlives the script deadline.
 	scriptReportGrace = 30 * time.Second
 )

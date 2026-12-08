@@ -248,6 +248,8 @@ type Server struct {
 	manualReviewHook        *api.ManualReviewApprovalHook            // Issue #1599: manual-review approval hook (nil if not in use)
 	executionQueue          *scriptmodule.ExecutionQueue             // Issue #1672: persistent queue for script executions
 	jobDispatcher           *dispatcher.Dispatcher                   // Issue #1672: job dispatcher for script executions
+	relaySources            relaySources                             // signer, signing versions and term source the relay handler shares with the dispatcher
+	relayHandler            *api.RelayHandler                        // serves script API relay requests on the node holding the steward's session; nil without transport or run manager
 	runManager              *controllerrun.Manager                   // Issue #1673: run/job tracking (must be closed on Stop to release SQLite handle)
 	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (must be closed on Stop to release SQLite handle)
 	sessionStore            session.Store                            // Issue #2774: durable session token store (must be closed on Stop to release SQLite handle)
@@ -1452,6 +1454,19 @@ func sanitizeLogValues(values []string) string {
 	return strings.Join(sanitized, ",")
 }
 
+// validateNewConfig runs the config checks New makes before it opens anything:
+// a config is present, its execution security settings hold and the transport
+// has an external address to advertise.
+func validateNewConfig(cfg *config.Config) error {
+	if cfg == nil {
+		return ErrNilConfig
+	}
+	if err := cfg.ValidateExecutionSecurity(); err != nil {
+		return fmt.Errorf("execution security validation failed: %w", err)
+	}
+	return validateTransportExternalAddress(cfg)
+}
+
 // validateTransportExternalAddress refuses to start when the transport binds
 // 0.0.0.0 without an external address to advertise.
 func validateTransportExternalAddress(cfg *config.Config) error {
@@ -1470,14 +1485,7 @@ func validateTransportExternalAddress(cfg *config.Config) error {
 
 // New creates a new server instance
 func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
-	if cfg == nil {
-		return nil, ErrNilConfig
-	}
-	if err := cfg.ValidateExecutionSecurity(); err != nil {
-		return nil, fmt.Errorf("execution security validation failed: %w", err)
-	}
-
-	if err := validateTransportExternalAddress(cfg); err != nil {
+	if err := validateNewConfig(cfg); err != nil {
 		return nil, err
 	}
 
@@ -1620,6 +1628,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	var scriptMonitor *scriptmodule.ExecutionMonitor
 	var scriptLibrary *scriptmodule.TenantScriptRepository
 	var jobDispatcher *dispatcher.Dispatcher
+	var relaySrc relaySources
 	// ADR-031 Decision 3, Issue #3764: internal controller-to-controller delivery
 	// RPC service handler and the dispatch-path cluster fallback it backs. Both
 	// stay nil outside cluster mode (see the wiring block below).
@@ -1719,6 +1728,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// replay set re-run. The same resolver and the same slotted hooks as the
 		// composite on-connect hook are used.
 		lateReplay.Set(service.NewLateDeclarationReplay(logger, storageManager.GetCommandStore(), drainHook.FloorSent(), signingVersions, cpStage.slottedHooks...))
+		// One fencing-term source for every command the dispatcher and the relay
+		// handler send (Issue #4510): the same as the command publisher's.
+		commandTerms := ha.CommandTermSource{Manager: haManager}
 		// Initialize execution queue and job dispatcher (Issue #1672).
 		logger.Info("Initializing execution queue and job dispatcher...")
 		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
@@ -1731,7 +1743,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			Lockdown: lockdown,
 			// Issue #4510: same term source as the command publisher below, so
 			// execute_script passes the steward fence like every other command.
-			TermSource: ha.CommandTermSource{Manager: haManager},
+			TermSource: commandTerms,
 			// Issue #4625: steward actions the expiry sweep closes without a
 			// result ("expired" / "no_result") go to the durable audit log.
 			ActionAudit: dispatcher.NewAuditManagerSink(auditManager, logger),
@@ -1740,6 +1752,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		if scriptStageErr != nil {
 			return nil, scriptStageErr
 		}
+		// The relay handler signs, chains and stamps relay_response commands with
+		// the same signer, version source, chain builder and term source as the
+		// dispatcher's commands.
+		relaySrc = relaySources{signer: commandSigner, versions: signingVersions, chains: signerChains, terms: commandTerms}
 		scriptMonitor, scriptLibrary = scriptStage.monitor, scriptStage.library
 		executionQueue, jobDispatcher = scriptStage.queue, scriptStage.dispatcher
 		logger.Info("Execution queue and job dispatcher initialized")
@@ -1860,9 +1876,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		lockdown:                lockdownChecker(lockdown),
 		repairGuard:             repairGuard,
 		storageManager:          storageManager,
-		tagStore:                tagStoreInstance,  // Issue #2542: closed in Stop() to release SQLite handle on Windows
-		executionQueue:          executionQueue,    // Issue #1672
-		jobDispatcher:           jobDispatcher,     // Issue #1672
+		tagStore:                tagStoreInstance, // Issue #2542: closed in Stop() to release SQLite handle on Windows
+		executionQueue:          executionQueue,   // Issue #1672
+		jobDispatcher:           jobDispatcher,    // Issue #1672
+		relaySources:            relaySrc,
 		egProvider:              egProvider,        // Issue #3253: closed in Stop() to release DB handle
 		configSyncService:       configSyncService, // Issue #4408: Run() started in Start(), Stop()ped in Stop()
 		routerSecretStore:       routerSecretStore, // Issue #4408: closed in Stop()
@@ -2583,7 +2600,11 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 		// completion events advance run/job status to terminal (Issue #1673).
 		if s.jobDispatcher != nil {
 			s.jobDispatcher.SetRunCompletionSink(runManager)
+			// Per-run relay grants: the dispatcher creates one at dispatch time and
+			// ends it at completion; the relay handler below looks it up.
+			s.jobDispatcher.SetGrantManager(runManager)
 		}
+		s.relayHandler = s.newRelayHandler(runManager)
 		logger.Info("Run manager wired to HTTP API server and job dispatcher")
 	}
 
@@ -3729,6 +3750,15 @@ func (s *Server) startTransportServices() error {
 			return fmt.Errorf("failed to start job dispatcher: %w", err)
 		}
 		s.logger.Info("Job dispatcher started")
+	}
+
+	// Start the script relay handler after the dispatcher. A control plane
+	// restart clears its event handlers, so it subscribes again on every start.
+	if s.relayHandler != nil {
+		if err := s.relayHandler.Start(ctxkeys.WithSystem(context.Background())); err != nil {
+			return fmt.Errorf("failed to start script relay handler: %w", err)
+		}
+		s.logger.Info("Script relay handler started")
 	}
 	return nil
 }

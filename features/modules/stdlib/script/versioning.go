@@ -115,7 +115,7 @@ type ScriptMetadata struct {
 	CreatedAt   time.Time         `json:"created_at" yaml:"created_at"`                     // Creation timestamp
 	UpdatedAt   time.Time         `json:"updated_at" yaml:"updated_at"`                     // Last update timestamp
 	Idempotent  bool              `json:"idempotent,omitempty" yaml:"idempotent,omitempty"` // Whether the script is idempotent (safe to run multiple times)
-	Timeout     time.Duration     `json:"timeout,omitempty" yaml:"timeout,omitempty"`       // Maximum execution time; zero means use system default (15 min)
+	Timeout     time.Duration     `json:"timeout,omitempty" yaml:"timeout,omitempty"`       // Maximum execution time; zero means DefaultScriptTimeout
 }
 
 // ScriptParameter defines a parameter that can be passed to the script

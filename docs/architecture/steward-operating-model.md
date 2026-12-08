@@ -815,6 +815,22 @@ The controller can push a one-off script for immediate execution, outside the cf
 
 Results are reported back to the controller. Ad-hoc scripts do not modify the cfg.
 
+#### Script API Relay
+
+A library script that declares an API scope reaches the cfg API through the steward's
+relay (`features/steward/script_relay`), never with an API key. The steward opens a
+unix socket (a named pipe on Windows) for the one execution, points
+`CFGMS_API_SOCKET` at it and prepends a helper to the script: `cfgms_api METHOD PATH
+[curl args...]` for bash and POSIX sh (output is the body; the return code is 0 below
+HTTP 400 and 22 from 400; `CFGMS_API_STATUS` holds the last status, which is not
+visible inside `$(...)`) and `Invoke-CfgApi -Method -Path [-Body]` for PowerShell
+(returns the body, throws from 400; `$global:CfgApiStatus` holds the last status).
+Each call is sent as a `relay_request` event; the controller answers with a signed,
+term-stamped `relay_response` command, and the relay writes it to the script. A call
+the controller does not answer within 30 seconds returns 504. The controller serves
+the call only while the run's grant lasts, only in the run's tenant and only for the
+permissions the grant holds; see [Script API relay](controller-operating-model.md#script-api-relay).
+
 #### Operator Payload Signature Verification (Issues #3694/#3696/#3697)
 
 An inline ad-hoc command is verified in `preflightScriptSignature`
