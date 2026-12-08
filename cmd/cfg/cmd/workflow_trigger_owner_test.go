@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,7 +25,8 @@ var (
 	triggerFireCodes = []string{"trigger_not_active", "owner_unknown", "no_pinned_version", "owner_deleted", "owner_disabled",
 		"owner_lost_access", "version_not_found", "version_not_verified", "authorization_unavailable", "tenant_unavailable",
 		"over_limit", "no_target", "record_unavailable", "grant_revoked", "grant_expired", "grant_unavailable",
-		"outside_grant_reach", "version_not_approved", "event_tenant_outside_scope", "grant_run_refused", "start_failed"}
+		"outside_grant_reach", "version_not_approved", "event_tenant_outside_scope", "grant_run_refused", "start_failed",
+		"setup_grant_permission_lost", "setup_grant_not_allowed"}
 )
 
 // ownedTrigger is a trigger with every ownership field the controller can report.
@@ -35,8 +37,9 @@ func ownedTrigger(id string) map[string]any {
 		"scope":         map[string]any{"mode": "tenants", "tenants": []string{"client-1", "client-2"}},
 		"authority":     map[string]any{"kind": "grant", "grant_id": "grant-7", "grant_tenant": "msp-a"},
 		"authorized_by": "bob", "authorized_at": "2030-01-02T03:04:05Z",
-		"attention": []string{"stopped"},
-		"stopped":   map[string]any{"reason": "owner_disabled", "at": "2030-01-03T00:00:00Z"},
+		"setup_grant": map[string]any{"permissions": []string{"workflow:read", "device:read"}, "set_by": "carol", "set_at": "2030-01-02T03:05:06Z"},
+		"attention":   []string{"stopped"},
+		"stopped":     map[string]any{"reason": "owner_disabled", "at": "2030-01-03T00:00:00Z"},
 		"last_fire": map[string]any{
 			"at": "2030-01-04T00:00:00Z", "outcome": "failed", "reason": "grant_expired", "since": "2030-01-01T00:00:00Z",
 			"targets": []string{"client-1", "client-2", "client-3"},
@@ -83,8 +86,8 @@ func TestWorkflowTriggerList_OwnershipColumnsAndAttention(t *testing.T) {
 	out, err := runTriggerCmd(t, "workflow", "trigger", "list", "--attention", "any", "--url", ts.URL)
 	require.NoError(t, err)
 	assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers", "attention=any"}}, ts.requests())
-	assert.Regexp(t, `1\.2\.0\s+alice\s+2 tenants\s+grant grant-7\s+stopped$`, rowWith(t, out, "trg-grant"))
-	assert.Regexp(t, `2\.0\.0\s+carol\s+clients\s+owner\s+-$`, rowWith(t, out, "trg-own"))
+	assert.Regexp(t, `1\.2\.0\s+alice\s+2 tenants\s+grant grant-7\s+2\s+stopped$`, rowWith(t, out, "trg-grant"))
+	assert.Regexp(t, `2\.0\.0\s+carol\s+clients\s+owner\s+-\s+-$`, rowWith(t, out, "trg-own"))
 
 	for _, v := range []string{"owner_unknown", "not_pinned", "stopped"} {
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{}}))
@@ -116,6 +119,8 @@ func TestWorkflowTriggerShow_EveryOwnershipField(t *testing.T) {
 	for _, want := range []string{
 		`(?m)^owner:\s+alice$`, `(?m)^version:\s+1\.2\.0$`, `(?m)^runs_in:\s+2 tenants \(client-1,client-2\)$`,
 		`(?m)^runs_as:\s+grant grant-7 \(tenant msp-a\)$`, `(?m)^authorized_by:\s+bob$`, `(?m)^authorized_at:\s+2030-01-02T03:04:05Z$`,
+		`(?m)^setup_grant:\s+workflow:read,device:read$`, `(?m)^setup_grant_set_by:\s+carol$`,
+		`(?m)^setup_grant_set_at:\s+2030-01-02T03:05:06Z$`,
 		`(?m)^attention:\s+stopped$`, `(?m)^stopped:\s+the owner's account is disabled \(2030-01-03T00:00:00Z\)$`,
 		`(?m)^last_fire:\s+2030-01-04T00:00:00Z failed: the automation grant the trigger runs as has expired$`,
 		`(?m)^  since:\s+2030-01-01T00:00:00Z$`, `(?m)^  run:\s+client-1 execution exec-1$`,
@@ -591,4 +596,167 @@ func TestWorkflowTrigger_NextRunOnlyWhenActive(t *testing.T) {
 			assert.Regexp(t, `(?m)^next_run:\s+`+regexp.QuoteMeta(want)+`$`, out)
 		})
 	}
+}
+
+// grantedFetched is a fetched trigger that carries script API access, as the controller stamps it.
+const grantedFetched = `{"id":"trg-1","name":"nightly","owner":"alice","workflow_version":"1.2.0",` +
+	`"scope":{"mode":"own"},"authority":{"kind":"owner"},` +
+	`"setup_grant":{"permissions":["workflow:read","device:read"],"set_by":"carol","set_at":"2030-01-02T03:05:06Z"}}`
+
+func grantedServer(t *testing.T) *bodyServer {
+	var bs *bodyServer
+	bs = newBodyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(grantedFetched))
+			return
+		}
+		_, _ = w.Write([]byte(bs.lastBody()))
+	})
+	return bs
+}
+
+func sentSetupGrant(t *testing.T, body string) (json.RawMessage, bool) {
+	var sent map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &sent))
+	g, ok := sent["setup_grant"]
+	return g, ok
+}
+
+func TestWorkflowTriggerClaim_SendsGrantPermissions(t *testing.T) {
+	bs := newBodyServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "claim", "trg-1", "--version", "1.2.0",
+		"--grant-permission", "workflow:read", "--grant-permission", "device:read", "--url", bs.URL)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"workflow_version":"1.2.0","setup_grant":{"permissions":["workflow:read","device:read"]}}`, bs.lastBody())
+	assert.Regexp(t, `(?m)^setup_grant:\s+workflow:read,device:read$`, out)
+}
+
+func TestWorkflowTriggerSet_GrantPermissionsReplaceTheList(t *testing.T) {
+	bs := grantedServer(t)
+	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--grant-permission", "script:read", "--url", bs.URL)
+	require.NoError(t, err)
+	g, ok := sentSetupGrant(t, bs.lastBody())
+	require.True(t, ok)
+	assert.JSONEq(t, `{"permissions":["script:read"]}`, string(g))
+}
+
+func TestWorkflowTriggerSet_KeepsCurrentGrantWhenNotNamed(t *testing.T) {
+	bs := grantedServer(t)
+	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--version", "1.3.0", "--url", bs.URL)
+	require.NoError(t, err)
+	g, ok := sentSetupGrant(t, bs.lastBody())
+	require.True(t, ok, "an update without setup_grant would remove it")
+	// Only the permissions go back: the controller stamps set_by and set_at.
+	assert.JSONEq(t, `{"permissions":["workflow:read","device:read"]}`, string(g))
+}
+
+func TestWorkflowTriggerSet_ClearGrantRemovesIt(t *testing.T) {
+	bs := grantedServer(t)
+	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--clear-grant", "--url", bs.URL)
+	require.NoError(t, err)
+	_, ok := sentSetupGrant(t, bs.lastBody())
+	assert.False(t, ok)
+	assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1", ""},
+		{http.MethodPut, "/api/v1/triggers/trg-1", ""}}, bs.requests())
+}
+
+func TestWorkflowTriggerSet_GrantFlagsRefusedLocally(t *testing.T) {
+	many := make([]string, 0, 66)
+	for i := 0; i < 33; i++ {
+		many = append(many, "--grant-permission", "p:"+strconv.Itoa(i))
+	}
+	cases := map[string][]string{
+		"both flags":   {"--grant-permission", "a:b", "--clear-grant"},
+		"empty id":     {"--grant-permission", ""},
+		"space in id":  {"--grant-permission", "a b"},
+		"duplicate id": {"--grant-permission", "a:b", "--grant-permission", "a:b"},
+		"more than 32": many,
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			bs := grantedServer(t)
+			_, err := runTriggerCmd(t, append([]string{"workflow", "trigger", "set", "trg-1", "--url", bs.URL}, args...)...)
+			require.Error(t, err)
+			assert.Empty(t, bs.requests())
+		})
+	}
+}
+
+func TestWorkflowTriggerSet_GrantRefusalReasonShown(t *testing.T) {
+	codes := []string{"setup_grant_too_many", "setup_grant_permission_invalid", "setup_grant_with_grant_authority",
+		"setup_grant_unknown_permission", "setup_grant_never_list", "setup_grant_needs_presence", "setup_grant_permission_held",
+		"setup_grant_permission_missing", "setup_grant_unavailable", "setup_grant_owner_only"}
+	for _, code := range codes {
+		t.Run(code, func(t *testing.T) {
+			bs := newBodyServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(grantedFetched))
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"raw controller text","code":"` + code + `"}`))
+			})
+			_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--grant-permission", "a:b", "--url", bs.URL)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), triggerCodeSentences[code])
+			assert.Contains(t, err.Error(), code)
+			assert.NotContains(t, err.Error(), "raw controller text")
+		})
+	}
+}
+
+func TestWorkflowTriggerRun_GrantOwnerOnlyRefusalShown(t *testing.T) {
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusForbidden, map[string]any{"error": "raw", "code": "setup_grant_owner_only"}))
+	_, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", ts.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "only its owner can run it now")
+}
+
+// TestWorkflowTrigger_SetupGrantFireDropsShownInWords renders the two set-up grant fire-time reasons
+// where cfg shows a fire-time code: a last fire's reason and dropped tenants in show, and a refused run.
+func TestWorkflowTrigger_SetupGrantFireDropsShownInWords(t *testing.T) {
+	lost := "the owner no longer holds a permission of the set-up grant in a tenant the trigger runs in"
+	notAllowed := "the controller no longer allows a permission of the set-up grant in a tenant the trigger runs in"
+
+	trg := ownedTrigger("trg-1")
+	trg["last_fire"] = map[string]any{
+		"at": "2030-01-04T00:00:00Z", "outcome": "refused", "reason": "setup_grant_permission_lost",
+		"dropped": []any{
+			map[string]any{"tenant": "client-1", "reason": "setup_grant_permission_lost"},
+			map[string]any{"tenant": "client-2", "reason": "setup_grant_not_allowed"},
+		},
+	}
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, trg))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^last_fire:\s+2030-01-04T00:00:00Z refused: `+regexp.QuoteMeta(lost)+`$`, out)
+	assert.Regexp(t, `(?m)^  dropped:\s+client-1 `+regexp.QuoteMeta(lost)+`$`, out)
+	assert.Regexp(t, `(?m)^  dropped:\s+client-2 `+regexp.QuoteMeta(notAllowed)+`$`, out)
+	assert.NotContains(t, out, "setup_grant_permission_lost")
+	assert.NotContains(t, out, "setup_grant_not_allowed")
+
+	for code, sentence := range map[string]string{"setup_grant_permission_lost": lost, "setup_grant_not_allowed": notAllowed} {
+		t.Run("run refused with "+code, func(t *testing.T) {
+			refused := newTriggerServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{"error": "raw controller text", "code": code}))
+			_, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", refused.URL)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), sentence)
+			assert.NotContains(t, err.Error(), "raw controller text")
+		})
+	}
+}
+
+// TestWorkflowTriggerFlags_SetupGrantTextClaimsNoAccessNow checks the flag and column words never say
+// scripts are given API access now: the grant is stored and checked, and script runs do not use it yet.
+func TestWorkflowTriggerFlags_SetupGrantTextClaimsNoAccessNow(t *testing.T) {
+	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd} {
+		usage := c.Flags().Lookup("grant-permission").Usage
+		assert.NotContains(t, strings.ToLower(usage), "give scripts", c.Name())
+		assert.Contains(t, usage, "script runs do not use it yet", c.Name())
+	}
+	assert.NotContains(t, strings.ToLower(workflowTriggerSetCmd.Flags().Lookup("clear-grant").Usage), "script api access")
+	assert.NotContains(t, workflowTriggerListCmd.Long, "SCRIPT API")
+	assert.Contains(t, workflowTriggerListCmd.Long, "SETUP GRANT")
 }
