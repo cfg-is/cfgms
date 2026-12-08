@@ -212,8 +212,13 @@ type ActionAuditSink interface {
 type GrantManager interface {
 	// CreateGrant records a JIT relay grant at dispatch time.
 	CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error
-	// ConsumeGrant marks the grant consumed when the execution completes.
-	ConsumeGrant(executionID string) error
+	// EndGrant ends the grant of the execution held by the device for good: a
+	// later CreateGrant never revives it. It never ends another device's grant.
+	EndGrant(deviceID, executionID string) error
+	// EndGrantAfterFailedSend ends a valid grant of the execution held by the
+	// device because its command was not sent; the CreateGrant of the re-send
+	// may revive it, never past the script timeout cap from its first creation.
+	EndGrantAfterFailedSend(deviceID, executionID string) error
 }
 
 // Config holds Dispatcher configuration.
@@ -716,11 +721,20 @@ func (d *Dispatcher) abortScriptSend(ctx context.Context, deviceID string, exec 
 		d.skipScriptStatusUnavailable(deviceID, exec, err)
 		return
 	}
+	if errors.Is(err, errExecutionNotDispatched) {
+		d.logger.Info("Execution left the dispatched state before its send (cancelled); not sent",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(exec.ExecutionID))
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
+		return
+	}
 	d.logger.Error("Failed to send execute_script command",
 		"device_id", logging.SanitizeLogValue(deviceID),
 		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
 		"error", logging.SanitizeLogValue(err.Error()))
-	d.releaseDevice(deviceID)
+	// Free the lock only while this execution still holds it: a cancel may already
+	// have released it and another execution taken it.
+	d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
 }
 
 // releaseDevice drains the device's channel and clears its lock metadata,
@@ -770,6 +784,8 @@ func (d *Dispatcher) releaseDeviceIfExecution(deviceID, executionID string) bool
 // Returns true if the lock was released; false if the lock is held by a different
 // (newer) execution or is not currently held.
 func (d *Dispatcher) ReleaseDeviceForCancelledExecution(deviceID, executionID string) bool {
+	// The cancelled execution has no further use of its grant, lock held or not.
+	d.endGrant(deviceID, executionID, grantEndFinal)
 	released := d.releaseDeviceIfExecution(deviceID, executionID)
 	if released {
 		d.logger.Info("Device lock released for cancelled execution",
@@ -805,6 +821,10 @@ func (d *Dispatcher) sweepExpiredLocks() {
 	d.lockMetaMu.Unlock()
 
 	for _, e := range expired {
+		// The execution's lock lifetime is over, so is its grant's: end it even
+		// when a completion or cancel released the lock first. The grant is keyed
+		// by device and execution, so a newer execution's grant is untouched.
+		d.endGrant(e.deviceID, e.executionID, grantEndFinal)
 		if d.releaseDeviceIfExecution(e.deviceID, e.executionID) {
 			d.logger.Warn("Device lock TTL exceeded; releasing wedged lock",
 				"event", "device_lock_ttl_released",
@@ -1041,9 +1061,9 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 		params["execution_context"] = string(exec.ExecutionContext)
 	}
 
-	if exec.Timeout > 0 {
-		params["timeout_seconds"] = int64(exec.Timeout.Seconds())
-	}
+	// One timeout per execution: the steward bounds the run by it and the relay
+	// grant lives exactly as long (sendCommand uses the same value).
+	params["timeout_seconds"] = int64(script.EffectiveScriptTimeout(exec.Timeout).Seconds())
 
 	if len(prepared.Environment) > 0 {
 		params["environment"] = prepared.Environment
@@ -1066,30 +1086,13 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 	}
 
 	params := BuildScriptCommandParams(exec, prepared)
-	if d.requireSignedAdhoc && exec.ScriptRef == "" {
-		// Exactly the credential the operator presented must be complete: the full
-		// X.509 set or the full WebAuthn set (roster manifest included). A partial
-		// set of either is refused.
-		if !hasParams(params, adhocX509Keys) && !hasParams(params, adhocWebAuthnKeys) {
-			return fmt.Errorf("signed ad-hoc execution missing a complete operator credential")
-		}
+	if err := d.checkAdhocCredential(exec, params); err != nil {
+		return err
 	}
 
-	// Issue #1675: create JIT relay grant when the script requires API access.
-	// The scope comes from QueuedExecution.Metadata["required_api_scope"] which is set
-	// by SynthesizeScriptRun from the stored ScriptPrivilegeMetadata — never from runtime input.
-	if scope := extractMetaStringSlice(exec.Metadata, "required_api_scope"); len(scope) > 0 && d.grantManager != nil {
-		tenantID, ok := exec.Metadata["tenant_id"].(string)
-		if !ok || tenantID == "" {
-			return fmt.Errorf("create execution grant: missing or invalid tenant_id in script metadata")
-		}
-		ttl := exec.Timeout
-		if ttl <= 0 {
-			ttl = 15 * time.Minute // library-script grant lifetime; independent of the steward inline default
-		}
-		if err := d.grantManager.CreateGrant(deviceID, tenantID, exec.ExecutionID, scope, ttl); err != nil {
-			return fmt.Errorf("create execution grant: %w", err)
-		}
+	grantCreated, err := d.createRunGrant(deviceID, exec)
+	if err != nil {
+		return err
 	}
 
 	cmd := &controlplaneTypes.Command{
@@ -1101,18 +1104,25 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 		Term:      d.currentTerm(),
 	}
 
-	signed, err := d.signCommand(cmd)
-	if err != nil {
+	// A command that is not sent leaves no use for the grant: end it before
+	// returning so a failed dispatch does not leave a live relay credential. It
+	// is ended as not sent, so the re-send of the re-queued entry revives it.
+	notSent := func(err error) error {
+		if grantCreated {
+			d.endGrant(deviceID, exec.ExecutionID, grantEndSendFailed)
+		}
 		return err
 	}
-	if d.requireSignedAdhoc && (signed.Signature == nil ||
-		signed.Signature.Signature == "" ||
-		!signed.Signature.Algorithm.IsValid()) {
-		return fmt.Errorf("signed ad-hoc execution refused unsigned command")
+	signed, err := d.signCommand(cmd)
+	if err != nil {
+		return notSent(err)
+	}
+	if err := d.checkAdhocSigned(signed); err != nil {
+		return notSent(err)
 	}
 
 	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
-		return fmt.Errorf("send command: %w", err)
+		return notSent(fmt.Errorf("send command: %w", err))
 	}
 
 	d.logger.Info("Sent execute_script command",
@@ -1121,6 +1131,114 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 		"shell", logging.SanitizeLogValue(string(exec.Shell)))
 
 	return nil
+}
+
+// checkAdhocCredential refuses an ad-hoc execution, when signed ad-hoc is
+// required, whose params do not carry a complete operator credential.
+func (d *Dispatcher) checkAdhocCredential(exec *script.QueuedExecution, params map[string]interface{}) error {
+	if d.requireSignedAdhoc && exec.ScriptRef == "" {
+		// Exactly the credential the operator presented must be complete: the full
+		// X.509 set or the full WebAuthn set (roster manifest included). A partial
+		// set of either is refused.
+		if !hasParams(params, adhocX509Keys) && !hasParams(params, adhocWebAuthnKeys) {
+			return fmt.Errorf("signed ad-hoc execution missing a complete operator credential")
+		}
+	}
+	return nil
+}
+
+// checkAdhocSigned refuses, when signed ad-hoc is required, a command that
+// came back from signing without a usable signature.
+func (d *Dispatcher) checkAdhocSigned(signed *controlplaneTypes.SignedCommand) error {
+	if d.requireSignedAdhoc && (signed.Signature == nil ||
+		signed.Signature.Signature == "" ||
+		!signed.Signature.Algorithm.IsValid()) {
+		return fmt.Errorf("signed ad-hoc execution refused unsigned command")
+	}
+	return nil
+}
+
+// createRunGrant creates the per-run relay grant of exec when its script
+// requires API access, then confirms the entry is still dispatched. It reports
+// whether a grant was created; on a failed confirm the grant is already ended.
+func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecution) (bool, error) {
+	// Issue #1675: create JIT relay grant when the script requires API access.
+	// The scope comes from QueuedExecution.Metadata["required_api_scope"] which is set
+	// by SynthesizeScriptRun from the stored ScriptPrivilegeMetadata — never from runtime input.
+	scope := extractMetaStringSlice(exec.Metadata, "required_api_scope")
+	if len(scope) == 0 || d.grantManager == nil {
+		return false, nil
+	}
+	tenantID, ok := exec.Metadata["tenant_id"].(string)
+	if !ok || tenantID == "" {
+		return false, fmt.Errorf("create execution grant: missing or invalid tenant_id in script metadata")
+	}
+	ttl := script.EffectiveScriptTimeout(exec.Timeout)
+	if err := d.grantManager.CreateGrant(deviceID, tenantID, exec.ExecutionID, scope, ttl); err != nil {
+		return false, fmt.Errorf("create execution grant: %w", err)
+	}
+	// A cancel may have marked the entry between the dequeue and CreateGrant,
+	// when its EndGrant found no grant to end. Re-read the entry now that the
+	// grant exists: a cancel that lands after this check ends the grant itself.
+	if err := d.confirmDispatched(deviceID, exec.ExecutionID); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// errExecutionNotDispatched reports that the execution left the dispatched
+// state (a cancel) between its dequeue and its send, so it is not sent.
+var errExecutionNotDispatched = errors.New("execution is no longer dispatched to the device")
+
+// confirmDispatched re-reads the queue entry of executionID after its grant was
+// created and returns nil only when it is still deviceID's dispatched entry.
+// Otherwise it ends the grant and returns an error so the command is not sent:
+// for good when the entry is no longer active (cancelled), as not sent when it
+// is still active but no longer dispatched or the read failed, so the entry's
+// next send revives the grant.
+func (d *Dispatcher) confirmDispatched(deviceID, executionID string) error {
+	state, err := d.queue.ActiveEntryState(deviceID, executionID)
+	switch {
+	case err != nil:
+		d.endGrant(deviceID, executionID, grantEndSendFailed)
+		return fmt.Errorf("confirm dispatch: %w", err)
+	case state == script.QueueStateDispatched:
+		return nil
+	case state == "":
+		d.endGrant(deviceID, executionID, grantEndFinal)
+	default:
+		d.endGrant(deviceID, executionID, grantEndSendFailed)
+	}
+	return errExecutionNotDispatched
+}
+
+// grantEnd says how a relay grant ends.
+type grantEnd int
+
+const (
+	// grantEndFinal ends the grant for good (completion, cancel, lock sweep).
+	grantEndFinal grantEnd = iota
+	// grantEndSendFailed ends the grant because its command was not sent; the
+	// re-send may revive it.
+	grantEndSendFailed
+)
+
+// endGrant ends the relay grant of (deviceID, executionID). Best-effort: a
+// failure is logged and never masks the error that ended the use.
+func (d *Dispatcher) endGrant(deviceID, executionID string, how grantEnd) {
+	if d.grantManager == nil {
+		return
+	}
+	end := d.grantManager.EndGrant
+	if how == grantEndSendFailed {
+		end = d.grantManager.EndGrantAfterFailedSend
+	}
+	if err := end(deviceID, executionID); err != nil {
+		d.logger.Warn("Failed to end relay grant",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // handleCompletionEvent processes EventScriptCompleted from stewards and calls
@@ -1425,20 +1543,19 @@ func (d *Dispatcher) recordScriptOutcome(ctx context.Context, deviceID, executio
 	}
 }
 
-// finishCompletion consumes the relay grant, releases the per-device lock and
-// triggers dispatch of the device's next queued execution.
+// finishCompletion ends the device's relay grant of the execution, releases the
+// per-device lock when that execution holds it and triggers dispatch of the
+// device's next queued execution.
 func (d *Dispatcher) finishCompletion(executionID, deviceID string) {
-	// Issue #1675: consume the relay grant on execution completion so further
-	// relay requests return 403. Best-effort — a failure must not stall dispatch.
-	if d.grantManager != nil {
-		if err := d.grantManager.ConsumeGrant(executionID); err != nil {
-			d.logger.Debug("ConsumeGrant: no grant for execution (inline or no API scope)",
-				"execution_id", logging.SanitizeLogValue(executionID))
-		}
-	}
+	// Issue #1675: end the relay grant on execution completion so further relay
+	// requests return 403. Best-effort — a failure must not stall dispatch.
+	d.endGrant(deviceID, executionID, grantEndFinal)
 
-	// Release the per-device lock so the next queued execution can be dispatched.
-	d.releaseDevice(deviceID)
+	// Release the per-device lock only for the execution holding it. A
+	// completion naming another execution id (made up, or one whose lock was
+	// already swept) must not free the slot of the running execution: that
+	// would let its dispatched entry be sent again.
+	d.releaseDeviceIfExecution(deviceID, executionID)
 
 	// Immediately try to dispatch the next queued execution for this device.
 	// Use d.ctx (not the subscription ctx) so the goroutine exits on Stop.

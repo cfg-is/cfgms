@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A running controller, single-node and cluster, now serves script API relay calls: `server.New`
+  builds the relay handler with the run manager, the full API router and the same signer, signing
+  version source and fencing term source the script dispatcher uses, gives the dispatcher the run
+  manager as its grant manager, and `startTransportServices` starts the handler after the dispatcher
+  on every start (a control plane restart drops its subscription). The call is served on the node
+  holding the steward's session; in a cluster the run's grant is read from the shared script run
+  store. A `relay_response` carries the current term, request and response bodies use the
+  `b64:<base64>` form the steward sends, and an answer the steward would refuse for size (over its
+  64 KiB command params limit) is sent as a 502 with a short body.
+- A script run's relay grant now lives as long as the script may run (its declared timeout, else
+  the steward's default, at most 60 minutes, the same value sent as `timeout_seconds`) and ends
+  when the run reports done, when the send fails, when the run is cancelled and when the lock sweep
+  gives up on it. A later send of the same execution never revives an ended grant or extends a
+  live one.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
   trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still

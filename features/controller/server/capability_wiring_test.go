@@ -54,6 +54,9 @@ type receivedCommand struct {
 	cmdType controlplaneTypes.CommandType
 	version uint32
 	at      time.Time
+	term    uint64
+	params  map[string]interface{}
+	signed  *controlplaneTypes.SignedCommand // as received, for signature and signer-chain checks
 }
 
 func (b *capWiringInbox) handle(_ context.Context, sc *controlplaneTypes.SignedCommand) error {
@@ -64,6 +67,9 @@ func (b *capWiringInbox) handle(_ context.Context, sc *controlplaneTypes.SignedC
 		cmdType: sc.Command.Type,
 		version: sc.Command.SigningPayloadVersion,
 		at:      time.Now(),
+		term:    sc.Command.Term,
+		params:  sc.Command.Params,
+		signed:  sc,
 	})
 	return nil
 }

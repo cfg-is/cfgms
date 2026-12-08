@@ -246,6 +246,33 @@ func TestExecutionQueueCancellation(t *testing.T) {
 	assert.NotContains(t, ids, "exec-002")
 }
 
+func TestExecutionQueueActiveEntryState(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+
+	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-a", "script-a")))
+	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-b", "script-b")))
+
+	state, err := queue.ActiveEntryState("device-001", "exec-a")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateQueued, state)
+
+	_, err = queue.DequeueForDevice("device-001")
+	require.NoError(t, err)
+	state, err = queue.ActiveEntryState("device-001", "exec-a")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateDispatched, state)
+
+	require.NoError(t, queue.CancelExecution("device-001", "exec-a"))
+	state, err = queue.ActiveEntryState("device-001", "exec-a")
+	require.NoError(t, err)
+	assert.Empty(t, state, "a cancelled entry is not active")
+
+	state, err = queue.ActiveEntryState("device-002", "exec-b")
+	require.NoError(t, err)
+	assert.Empty(t, state, "an entry of another device is not reported")
+}
+
 func TestExecutionQueueCancelNonExistent(t *testing.T) {
 	monitor := NewExecutionMonitor()
 	queue := newTestQueue(monitor, 1*time.Hour)

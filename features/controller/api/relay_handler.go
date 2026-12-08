@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +23,7 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	cpInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -47,6 +48,10 @@ type RelayHandler struct {
 	runManager   *controllerrun.Manager
 	apiHandler   http.Handler
 	signer       signature.Signer // optional; nil = unsigned commands (test mode)
+	// signerChains attaches the signer certificate chain to each signed
+	// relay_response, as the dispatcher does for its commands (#5724), so a
+	// steward that checks the chain accepts the response. Nil attaches none.
+	signerChains *signerchain.SignerChainBuilder
 	logger       logging.Logger
 	// origins stamps the operator-origin marker onto a relay_response whose
 	// execution an operator started and which is still open (Issue #5665). Nil
@@ -58,6 +63,9 @@ type RelayHandler struct {
 	// permissions narrows each grant's scope to what a script run may hold in the
 	// grant's tenant (ADR-036 Amendment 3). Nil refuses every relay request.
 	permissions RunPermissionFilter
+	// terms stamps every relay_response with the current fencing term, exactly as
+	// the dispatcher stamps its commands. Nil stamps term 0.
+	terms RelayTermSource
 	// requestTimeout bounds each relayed request; the steward stops waiting for an
 	// answer after relayRequestTimeout.
 	requestTimeout time.Duration
@@ -84,6 +92,26 @@ const relayRequestTimeout = 30 * time.Second
 type RelayOriginSource interface {
 	OperatorOriginForRelay(ctx context.Context, deviceID, executionID string) context.Context
 }
+
+// RelayTermSource provides the current fencing term for outbound relay_response
+// commands (ha.CommandTermSource satisfies it). A steward that has seen a stamped
+// command refuses an unstamped one in cluster mode.
+type RelayTermSource interface {
+	GetTerm() uint64
+}
+
+// SetTermSource binds the source of the fencing term stamped on each relay_response.
+func (h *RelayHandler) SetTermSource(src RelayTermSource) { h.terms = src }
+
+// SetSignerChains binds the builder of the signer certificate chain attached to
+// each signed relay_response: the same builder the dispatcher attaches with.
+func (h *RelayHandler) SetSignerChains(b *signerchain.SignerChainBuilder) { h.signerChains = b }
+
+// maxRelayResponseParamsBytes is the size the steward accepts for a command's
+// JSON-serialized params (features/steward/commands defaultMaxParamBytes). A
+// relay_response whose params would exceed it is answered as a 502 with a short
+// body instead.
+const maxRelayResponseParamsBytes = 64 * 1024
 
 // SetRelayOriginSource binds the source of the operator-origin marker.
 func (h *RelayHandler) SetRelayOriginSource(src RelayOriginSource) { h.origins = src }
@@ -118,8 +146,10 @@ func NewRelayHandler(
 }
 
 // Start subscribes handleRelayEvent to EventRelayRequest events and returns at
-// once: the subscription is registered with the control plane, which does not tie
-// it to ctx. A control plane restart drops it, so Start is called on each start.
+// once. The subscription is only appended to the control plane's handler list and
+// is not tied to ctx, so Start does not stop on cancellation. A control plane
+// restart clears its handlers, so Start must be called again on every start of the
+// transport services.
 func (h *RelayHandler) Start(ctx context.Context) error {
 	return h.controlPlane.SubscribeEvents(ctx, &cpTypes.EventFilter{
 		EventTypes: []cpTypes.EventType{cpTypes.EventRelayRequest},
@@ -134,7 +164,7 @@ type relayRequest struct {
 	seq         float64
 	method      string
 	path        string
-	bodyB64     string
+	rawBody     interface{}
 	body        []byte
 	headers     map[string]interface{}
 }
@@ -205,7 +235,7 @@ func (h *RelayHandler) readRelayRequest(event *cpTypes.Event) (*relayRequest, bo
 	rr.seq, _ = event.Details["sequence"].(float64)
 	rr.method, _ = event.Details["method"].(string)
 	rr.path, _ = event.Details["path"].(string)
-	rr.bodyB64, _ = event.Details["body"].(string)
+	rr.rawBody = event.Details["body"]
 	rr.headers, _ = event.Details["headers"].(map[string]interface{})
 	return rr, true
 }
@@ -224,11 +254,7 @@ func (h *RelayHandler) validateRelayRequest(rr *relayRequest) int {
 	case !relayPathAllowed(rr.path):
 		status, reason = http.StatusBadRequest, "path_not_relayable"
 	default:
-		body, err := base64.StdEncoding.DecodeString(rr.bodyB64)
-		if err != nil {
-			status, reason = http.StatusBadRequest, "body_not_base64"
-		}
-		rr.body = body
+		status, reason = decodeRelayRequestBody(rr)
 	}
 	if status != 0 {
 		h.logger.Warn("relay: relay_request refused",
@@ -237,6 +263,21 @@ func (h *RelayHandler) validateRelayRequest(rr *relayRequest) int {
 			"reason", reason)
 	}
 	return status
+}
+
+// decodeRelayRequestBody decodes rr.rawBody, in the form the steward sends
+// (cpTypes.EncodeRelayBody), into rr.body. An absent or empty value is an empty
+// body. It returns the refusing status and reason, or 0.
+func decodeRelayRequestBody(rr *relayRequest) (int, string) {
+	if rr.rawBody == nil || rr.rawBody == "" {
+		return 0, ""
+	}
+	body, ok := cpTypes.DecodeRelayBody(rr.rawBody)
+	if !ok {
+		return http.StatusBadRequest, "body_not_relay_encoded"
+	}
+	rr.body = body
+	return 0, ""
 }
 
 // acquireExecution marks rr's (device, execution) as in flight and returns the
@@ -410,7 +451,38 @@ func (h *RelayHandler) sendRelayResponse(
 	if headers == nil {
 		headers = map[string]interface{}{}
 	}
-	cmd := &cpTypes.Command{
+	cmd := h.relayResponseCommand(targetSteward, executionID, seq, statusCode, headers, body)
+	if paramsTooLarge(cmd.Params) {
+		// The steward refuses a command whose params exceed its limit, which would
+		// leave the script waiting for an answer that never comes. Answer 502 with a
+		// short body instead.
+		h.logger.Warn("relay: response too large for the steward; answering 502",
+			"target_steward", logging.SanitizeLogValue(targetSteward),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"status", statusCode)
+		statusCode = http.StatusBadGateway
+		cmd = h.relayResponseCommand(targetSteward, executionID, seq, statusCode, nil, []byte("relay response too large"))
+	}
+	return h.signAndSend(ctx, cmd, targetSteward, executionID, statusCode)
+}
+
+// paramsTooLarge reports whether params, JSON-serialized, exceed what the steward accepts.
+func paramsTooLarge(params map[string]interface{}) bool {
+	b, err := json.Marshal(params)
+	return err != nil || len(b) > maxRelayResponseParamsBytes
+}
+
+// relayResponseCommand builds the unsigned relay_response command, stamped with the
+// current fencing term.
+func (h *RelayHandler) relayResponseCommand(targetSteward, executionID string, seq float64, statusCode int, headers map[string]interface{}, body []byte) *cpTypes.Command {
+	if headers == nil {
+		headers = map[string]interface{}{}
+	}
+	var term uint64
+	if h.terms != nil {
+		term = h.terms.GetTerm()
+	}
+	return &cpTypes.Command{
 		ID:        uuid.New().String(),
 		Type:      cpTypes.CommandRelayResponse,
 		StewardID: targetSteward,
@@ -420,13 +492,26 @@ func (h *RelayHandler) sendRelayResponse(
 			"sequence":     seq,
 			"status":       float64(statusCode),
 			"headers":      headers,
-			"body":         base64.StdEncoding.EncodeToString(body),
+			"body":         cpTypes.EncodeRelayBody(body),
 		},
+		Term: term,
 	}
+}
 
+// signAndSend signs cmd for its steward and sends it.
+func (h *RelayHandler) signAndSend(ctx context.Context, cmd *cpTypes.Command, targetSteward, executionID string, statusCode int) error {
 	signed, err := cpTypes.SignCommandForSteward(ctx, h.versions, cmd, h.signer)
 	if err != nil {
 		return fmt.Errorf("relay: sign response: %w", err)
+	}
+	// Fail closed, as the dispatcher does: a chain that cannot be built stops the
+	// response rather than sending it unchained.
+	if err := h.signerChains.Attach(signed, h.signer); err != nil {
+		h.logger.Error("relay: signer certificate chain unavailable; response not sent",
+			"target_steward", logging.SanitizeLogValue(targetSteward),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fmt.Errorf("relay: attach signer chain: %w", err)
 	}
 
 	// The marker is never taken from the relay request itself: it comes from the
