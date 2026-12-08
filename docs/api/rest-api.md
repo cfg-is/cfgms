@@ -1705,17 +1705,20 @@ callers may delete any key.
 |---|---|---|
 | `cfg api-key list` | `GET /api/v1/api-keys` | `api-key:list` |
 | `cfg api-key get <id>` | `GET /api/v1/api-keys/{id}` | `api-key:read` |
-| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>]` | `POST /api/v1/api-keys` | `api-key:create` |
+| `cfg api-key create --name <name> --permission <permission>... [--expires <duration \| RFC 3339>] [--tenant <id>] [--store-credential <target>]` | `POST /api/v1/api-keys` | `api-key:create` |
 | `cfg api-key revoke <id>` | `DELETE /api/v1/api-keys/{id}` | `api-key:delete` |
 
 **Credentials.** `create` and `revoke` need a Strong credential: the admin mTLS bundle or a `--authenticator` passkey session. `create` also needs a presence check: with the admin bundle `cfg` prints a code and a confirmation URL and retries once you touch your key in the browser; with `--authenticator` no agent account completes it: a tenant-scoped agent account cannot give presence (see [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions)), and the root agent account does not hold `api-key:create`. A `cfg login` or `cfg connect` browser session is Basic: it can `list` and `get`, and the controller refuses `create` and `revoke` from it with a step-up challenge that `cfg` reports as an error.
 
 **Where the key goes.** `create` writes the key to stdout, alone on one line, and the id, name, tenant and expiry to stderr. With `--output json` stdout carries the create response, including `key`. The key is shown once.
 
+With `--store-credential <target>` the key goes to the OS secret store instead, as the item `cfgms/api-key/<target>` (service `cfgms` in the macOS keychain and a Linux Secret Service; a generic credential of that name in the Windows Credential Manager, kept across logoff). `<target>` is 1 to 128 letters, digits, `.`, `_` or `-`, and not `.` or `..`. stdout then carries only the key id and expiry; with `--output json`, the create response without `key`. Before it calls the controller, `cfg` checks that a persistent OS secret store is open and that the item does not exist, and refuses otherwise, so no key is created that cannot be stored. Right before the write it checks the item again and does not replace an item it finds then. If the write fails after the key was created, `cfg` does not show the key: it exits non-zero with the key id and the `cfg api-key revoke <id>` command to remove it.
+
 `list` and `get` never show the key. `--expires` takes a duration such as `720h` or an RFC 3339 time in the future; without it the key has no expiry. A refusal from the controller is reported as its HTTP status and error code, for example `403 PERMISSION_ESCALATION` or `404 KEY_NOT_FOUND`.
 
 ```bash
 cfg api-key create --name example-report --permission steward:read --expires 720h
+cfg api-key create --name example-report --permission steward:read --store-credential example-report
 cfg api-key list
 cfg api-key revoke key-1
 ```
