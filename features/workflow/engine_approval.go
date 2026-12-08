@@ -176,7 +176,8 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		StepResults:      results,
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
-		RunRecord:        execution.Record,
+		// A resumed run does not keep the trigger's set-up grant: no API access after a pause.
+		RunRecord: withoutSetupGrant(execution.Record),
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint could not be encoded: %w", err)
@@ -342,7 +343,7 @@ func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalC
 		ID:           rec.ExecutionID,
 		WorkflowName: cp.Workflow.Name,
 		TenantID:     rec.TenantID,
-		Record:       copyRunRecord(cp.RunRecord),
+		Record:       withoutSetupGrant(cp.RunRecord),
 		Status:       StatusPending,
 		StartTime:    cp.StartTime,
 		StepResults:  cp.StepResults,

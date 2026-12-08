@@ -40,7 +40,7 @@ const (
 	// FireReasonOverLimit drops a clients candidate past workflow.MaxRunFanoutTargets.
 	FireReasonOverLimit = "over_limit"
 	// FireReasonNoTarget refuses a fire whose every tenant was dropped, not all of them
-	// for owner_lost_access.
+	// for one of owner_lost_access, setup_grant_permission_lost or setup_grant_not_allowed.
 	FireReasonNoTarget = "no_target"
 	// FireReasonRecordUnavailable refuses a fan-out fire whose fan-out record could not
 	// be created or first stored: nothing starts without it.
@@ -53,6 +53,25 @@ const (
 	FireReasonVersionNotApproved      = "version_not_approved"
 	FireReasonEventTenantOutsideScope = "event_tenant_outside_scope"
 	FireReasonGrantRunRefused         = "grant_run_refused"
+	// FireReasonSetupGrantPermissionLost drops a target tenant in which the owner no
+	// longer holds a permission of the set-up grant; a fire with every tenant dropped for
+	// it is refused with it.
+	FireReasonSetupGrantPermissionLost = "setup_grant_permission_lost"
+	// FireReasonSetupGrantNotAllowed drops a target tenant in which the run-permission
+	// rule no longer allows a permission of the set-up grant; a fire with every tenant
+	// dropped for it is refused with it. It also refuses a fire whose set-up grant goes
+	// with a grant authority.
+	FireReasonSetupGrantNotAllowed = "setup_grant_not_allowed"
+	// FireReasonSetupGrantRemoved is the reason a run's relay access ends when the
+	// trigger's current set-up grant no longer lists a permission the run was fired
+	// with (or no longer exists). It is a run-time reason only: a fire never meets it,
+	// because a fire reads the grant it is about to use.
+	FireReasonSetupGrantRemoved = "setup_grant_removed"
+	// FireReasonTenantOutsideScope is the reason a run's relay access ends when the
+	// trigger's scope, resolved now, no longer names the run's tenant (an administrator
+	// narrowed it after the fire). It is a run-time reason only: a fire runs in the
+	// tenants its scope names, so it never meets it.
+	FireReasonTenantOutsideScope = "tenant_outside_scope"
 )
 
 // Outcomes of a FireRecord.
@@ -85,6 +104,10 @@ type FirePlan struct {
 	// grant: a restricted run bound to the grant). Nil means the default engine start
 	// on the owner's authority.
 	Starter RunStarter
+	// SetupGrant is the set-up grant's permissions the fire-time check verified for every
+	// target (the owner holds each and the rule allows it). The default start carries
+	// them onto the run it starts. Nil when the trigger has no set-up grant.
+	SetupGrant []string
 }
 
 // RunStarter starts the run of one target of a fire with vars (a per-run copy) and the
@@ -109,6 +132,21 @@ func WithEventTenant(ctx context.Context, tenantID string) context.Context {
 func EventTenant(ctx context.Context) (string, bool) {
 	tenantID, ok := ctx.Value(eventTenantKey{}).(string)
 	return tenantID, ok
+}
+
+// runNowKey marks the context of a run now (ExecuteTrigger): the fire is started by the
+// authenticated caller the context names, not by a schedule, webhook or SIEM event.
+type runNowKey struct{}
+
+// withRunNow returns ctx marked as a run now by its authenticated caller.
+func withRunNow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runNowKey{}, true)
+}
+
+// isRunNow reports whether ctx is a run now (withRunNow).
+func isRunNow(ctx context.Context) bool {
+	v, _ := ctx.Value(runNowKey{}).(bool)
+	return v
 }
 
 // ErrGrantRunRefused is a target's start refused because its grant run could not be
@@ -227,7 +265,8 @@ var firerLogger = logging.ForModule("workflow.trigger.fire").WithField("componen
 
 // Fire authorizes the trigger trig names and starts the pinned version in every target
 // tenant. Only trig's ID is used: the trigger is re-read from the store and the private
-// copy is authorized and run. It returns the first started execution. A refusal returns
+// copy is authorized and run. For a run now (ExecuteTrigger) the owner-only rule of a
+// trigger with a set-up grant is checked on that copy first and returns its SetupError. It returns the first started execution. A refusal returns
 // a *FireRefusedError. The tenants and the version come only from the plan, never from
 // data or the trigger's variables.
 func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
@@ -245,6 +284,14 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		c := *trig
 		f.recordRefusal(ctx, &c, nil, &FireRefusal{Reason: FireReasonAuthorizationUnavailable})
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
+	}
+	if isRunNow(ctx) {
+		// The owner-only rule of a run now is decided on the trigger as stored now, so a
+		// set-up grant added after the caller's copy was read never goes out with another
+		// person's run now. A refused caller is not a fire refusal: nothing is recorded.
+		if err := checkRunNowOwner(ctx, cur); err != nil {
+			return nil, err
+		}
 	}
 	plan, refusal := f.authorize(ctx, cur)
 	if refusal == nil {
@@ -464,6 +511,9 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		Version:     version,
 		OwnerTenant: owner,
 		FanoutID:    fanoutID,
+		// Only the run this fire starts carries the verified set-up grant.
+		SetupGrantPermissions: append([]string(nil), plan.SetupGrant...),
+		SetupGrantTriggerID:   setupGrantTriggerID(trig.ID, plan.SetupGrant),
 	})
 	wf := RunWorkflow(trig, plan.Version)
 	exec, err := f.Engine.ExecuteWorkflow(execCtx, wf, vars)
@@ -676,4 +726,13 @@ func (tm *TriggerManagerImpl) recordFireInMemoryLocked(ctx context.Context, trig
 		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
 	}
 	return nil
+}
+
+// setupGrantTriggerID is the trigger id the run carries for its set-up grant: trigID
+// when the fire verified a grant, "" otherwise.
+func setupGrantTriggerID(trigID string, grant []string) string {
+	if len(grant) == 0 {
+		return ""
+	}
+	return trigID
 }

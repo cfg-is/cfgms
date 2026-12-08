@@ -3425,6 +3425,25 @@ owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and 
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
 `permission_missing`). Each fire runs on the owner's authority.
 
+**Set-up grant:** create, update and claim accept `setup_grant: {"permissions": ["steward:list"]}`,
+the API permissions the trigger's script runs get; a trigger without one gives its script
+runs no API access. Only `permissions` is read: `set_by` (the caller's account id) and
+`set_at` are set by the server, are returned by `GET /api/v1/triggers/{id}`, and are set
+again whenever any set-up field changes. `PUT` without `setup_grant` removes it, and a
+claim keeps none unless it names one. Refusals carry a `code`: `400`
+`setup_grant_too_many` (more than 32), `setup_grant_permission_invalid` (empty, malformed
+or repeated), `setup_grant_with_grant_authority` and `setup_grant_unknown_permission`;
+`403` `setup_grant_never_list`, `setup_grant_needs_presence`, `setup_grant_permission_held`
+(a permission no script run may hold), `setup_grant_permission_missing` (the caller does not
+hold it in a target tenant) and, for `POST /api/v1/triggers/{id}/execute` by anyone but the
+owner, `setup_grant_owner_only`; `503` `setup_grant_unavailable`. At a fire, a target
+tenant in which the owner lost a permission or the rule no longer allows it is dropped
+(`setup_grant_permission_lost`, `setup_grant_not_allowed`, recorded in the fire's
+`dropped` list) and the other targets fire; with no target left the fire is refused
+with that reason (the `409` reason of run now), or `no_target` when the tenants were
+dropped for different reasons. See
+[Automation Grants](../security/automation-grants.md).
+
 **Trigger fields set by the server:**
 
 - `owner` — the owner's account ID; absent when unknown.
