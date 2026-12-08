@@ -64,6 +64,9 @@ var exemptCases = []exemptCase{
 	// workflow:share (Epic #6490): sharing takes a tap; withdrawing a share does not.
 	{http.MethodPut, "/api/v1/workflows/{id}/share", "/api/v1/workflows/wf-1/share", "workflow:share", "workflow", "share", true},
 	{http.MethodDelete, "/api/v1/workflows/{id}/share", "/api/v1/workflows/wf-1/share", "workflow:share", "workflow", "share", false},
+	// script:publish (Epic #6537): both publish routes take a tap.
+	{http.MethodPost, "/api/v1/scripts", "/api/v1/scripts", "script:publish", "script", "publish", true},
+	{http.MethodPost, "/api/v1/scripts/{id}/versions", "/api/v1/scripts/s1/versions", "script:publish", "script", "publish", true},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {

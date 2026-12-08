@@ -176,7 +176,7 @@ func (s *sharedRunStore) CreateExecutionGrant(deviceID, tenantID, executionID st
 	now := time.Now().UTC()
 	return s.store.CreateExecutionGrant(context.Background(), &business.ExecutionGrant{
 		DeviceID: deviceID, TenantID: tenantID, ExecutionID: executionID, Scope: scope,
-		CreatedAt: now, ExpiresAt: now.Add(ttl),
+		CreatedAt: now, ExpiresAt: now.Add(ttl), MaxLifetime: scriptmodule.MaxScriptTimeout,
 	})
 }
 
@@ -196,8 +196,12 @@ func (s *sharedRunStore) LookupGrant(deviceID, executionID string) (*ExecutionGr
 	}, nil
 }
 
-func (s *sharedRunStore) ConsumeGrant(executionID string) error {
-	return s.store.ConsumeGrant(context.Background(), executionID)
+func (s *sharedRunStore) EndGrant(deviceID, executionID string) error {
+	return s.store.EndGrant(context.Background(), deviceID, executionID)
+}
+
+func (s *sharedRunStore) EndGrantAfterFailedSend(deviceID, executionID string) error {
+	return s.store.EndGrantAfterFailedSend(context.Background(), deviceID, executionID)
 }
 
 // sharedQueueStore adapts a business.ExecutionQueueStore — the cluster-shared

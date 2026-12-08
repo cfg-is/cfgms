@@ -510,6 +510,7 @@ func addColumnLockCases() []struct {
 	}{
 		{"cases", s.CreateCaseTables},
 		{"cfgms_batch_jobs", s.CreateBatchJobTables},
+		{"cfgms_execution_grants", s.CreateScriptRunTables},
 		{"cfgms_node_registry", s.CreateNodeRegistryTable},
 		{"cfgms_pending_registrations", s.CreatePendingRegistrationsTable},
 		{"cfgms_push_records", s.CreatePushRecordsTable},

@@ -225,6 +225,23 @@ func (q *ExecutionQueue) PeekForDevice(deviceID string) []*QueuedExecution {
 	return result
 }
 
+// ActiveEntryState returns the state of executionID among deviceID's active
+// (queued + dispatched) entries, or "" when it is not active: cancelled,
+// completed, failed, expired or never queued for that device. Unlike
+// PeekForDevice it reports a store failure instead of an empty result.
+func (q *ExecutionQueue) ActiveEntryState(deviceID, executionID string) (QueueState, error) {
+	entries, err := q.store.List(deviceID)
+	if err != nil {
+		return "", fmt.Errorf("failed to list executions for device %s: %w", deviceID, err)
+	}
+	for _, entry := range entries {
+		if entry.ExecutionID == executionID && entry.DeviceID == deviceID {
+			return entry.State, nil
+		}
+	}
+	return "", nil
+}
+
 // GetQueueDepth returns the number of active (queued + dispatched) executions for a device.
 func (q *ExecutionQueue) GetQueueDepth(deviceID string) int {
 	entries, err := q.store.List(deviceID)

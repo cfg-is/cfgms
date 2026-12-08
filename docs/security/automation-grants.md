@@ -4,7 +4,7 @@ This guide covers the security properties of automation grants and pre-approved 
 
 Every script runs as SYSTEM on the endpoint. The question this design answers is which approval a script or workflow needs before it runs with no human tap. A pre-approved version can be run by an automation grant. Nothing else is available to a grant: it reads, and it runs pre-approved content.
 
-**Wiring status.** The controller composition root installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver and the tenant notify channel resolver for restricted workflow runs, on every controller node. A grant-started run of a pinned, approved workflow queues a script step whose exact version is approved for the run tenant, and refuses one that is pending, changed or not approved; each refusal is recorded on the run with its reason. A missing approval store, script library or tenant manager makes the approver deny, so a script step fails closed. A notify step of a grant-started workflow is delivered only to a channel registered in the run tenant and is refused for every other destination; with no notify channel store wired, every notify step is refused.
+**Wiring status.** The controller composition root installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver and the tenant notify channel resolver for restricted workflow runs, on every controller node that has a config store. A grant-started run of a pinned, approved workflow queues a script step whose exact version is approved for the run tenant, and refuses one that is pending, changed or not approved; each refusal is recorded on the run with its reason. A missing approval store, script library or tenant manager makes the approver deny, so a script step fails closed. A notify step of a grant-started workflow is delivered only to a channel registered in the run tenant and is refused for every other destination; with no notify channel store wired, every notify step is refused.
 
 ## What a grant can and cannot do
 
@@ -17,6 +17,15 @@ Every script runs as SYSTEM on the endpoint. The question this design answers is
 | Tenant | Each run is locked to one tenant, which must be the grant tenant or a descendant. Devices must be in exactly the run tenant. |
 | Content | Only content that passes the evaluator for the exact version: the header declaration or `preapproved_for_automation` must be present in every mode, and the owner tenant's library mode decides the rest. Scripts that require API scopes are never run by a grant. |
 | Endpoint | The steward verifies the library script signature against its own trusted keys. |
+
+## Publishing a script version
+
+An operator adds a script to a tenant's library with `POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions` ([REST API](../api/rest-api.md#script-publication)). Publishing a version approves nothing. It stores one immutable version, with its optional signature, in the caller's own tenant library; whether that version may then run under a grant is decided exactly as before, by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`), and the steward still verifies the signature against its own trusted keys. A signature is checked at publish only against its own public key, so a version signed with an untrusted key is stored and then denied (`signed` mode) or left to the approval record (`approve` mode).
+
+- **Who can publish.** Permission `script:publish`, strong assurance, a presence tap on every call, human channels only. No default role holds it; the implicit administrator holds it, and any other account holds it only when an operator grants it. An API key or a grant principal cannot publish.
+- **Where.** The caller's own tenant only; a root-scoped caller writes the root library only. A grant resolves a script through the run tenant and then each ancestor up to the grant tenant, so a version published in a client tenant under an id the MSP library also uses shadows the MSP's script for runs in that client tenant. A newly published version under `comment` mode with the header declaration is pre-approved by the declaration alone (see residual risk (c)).
+- **Versions.** Immutable. A lower version can be added after a higher one; the library's `latest` pointer only moves forward, so a grant run that names no version still resolves to the highest version (a person's run always names its version).
+- **Audit.** `script.publish`, queued before the version is stored; if it cannot be queued nothing is stored. A follow-up `script.publish` event always carries the detail `outcome`: result `failure` with the response status means this request stored nothing; result `success` with `already_stored` means a concurrent identical publish stored the version. A failure after the version is stored writes no follow-up event and answers `500` `PUBLISH_INCOMPLETE`: the version is in the library, `latest` may not have moved, and repeating the identical publish finishes it. A re-publish of a version that was already stored writes no event. The audit manager queues events and writes them in the background: the pre-store event is queued before the store, and if it cannot be queued nothing is stored, but a queued event can still be lost later (the controller logs the loss and counts it). Follow-up events are best effort. The library is the record of whether a version exists: check a lone success event against it.
 
 ## How a workflow opts in
 
@@ -93,7 +102,7 @@ Response: revoke the grant (`DELETE /api/v1/automation/grants/{id}`), which also
 
 ### Phished admin
 
-An admin account that is taken over for a short time can do what the admin can do with a presence tap. For this design that is: create a grant, approve a script or workflow version, change a library's approval mode and publish a workflow version. A grant created during the takeover lasts until it is revoked, or until its end date if the attacker set one.
+An admin account that is taken over for a short time can do what the admin can do with a presence tap. For this design that is: create a grant, approve a script or workflow version, change a library's approval mode, publish a workflow version and publish a script version. A grant created during the takeover lasts until it is revoked, or until its end date if the attacker set one.
 
 What bounds it:
 
@@ -103,7 +112,7 @@ What bounds it:
 - The controller holds no workflow-signing key, so a compromised controller cannot mint a published workflow version.
 - The steward's own trusted keys decide whether a library script runs on the endpoint, and they are not changed by an approval.
 
-Response: revoke the grants the account created, withdraw the approvals it made (`DELETE /api/v1/automation/approvals/{kind}s/...`), set the library modes back and review `content_library.mode_change`, `content_approval.approve`, `automation_grant.create` and `workflow.publish` events for the account. Withdrawing the account's `workflow:publish` permission or disabling the account makes every workflow publication it signed stop verifying.
+Response: revoke the grants the account created, withdraw the approvals it made (`DELETE /api/v1/automation/approvals/{kind}s/...`), set the library modes back and review `content_library.mode_change`, `content_approval.approve`, `automation_grant.create`, `script.publish` and `workflow.publish` events for the account. A script version the account published stays in the library (versions cannot be withdrawn); withdraw its approval and remove the account's `script:publish` permission or disable the account. Withdrawing the account's `workflow:publish` permission or disabling the account makes every workflow publication it signed stop verifying.
 
 ### Comment mode
 
@@ -160,6 +169,7 @@ Records of automation calls are filed under the run tenant with the grant id, ru
 | `automation_grant.create`, `automation_grant.revoke` | A grant you did not expect, a grant with no end date where one was expected, a grant at a broad tenant. The `expires_at` detail is the end date or `none`. |
 | `notify_channel.create`, `notify_channel.delete` | A channel you did not expect, and its display host (scheme and host only; the audit event never carries the URL). Filed under the channel's tenant. |
 | `content_library.mode_change` | Any change to `comment` or `approve`, especially for a client tenant's library. |
+| `script.publish` | A script version you did not expect, the actor, `signed` false where signing is expected, and a follow-up event with result `failure` and detail `outcome` (a publish that was recorded but stored nothing; `already_stored` with result `success` means a concurrent identical publish stored it). Filed under the publishing tenant. Publishing approves nothing, so a new version alone does not run under a grant. |
 | `content_approval.approve`, `content_approval.revoke` | Approvals outside the normal change window, and the actor. |
 | `workflow.publish` | A publication of a workflow that opts in to automation. |
 | `automation.run.begin` (denied) | Reasons `tenant_outside_grant_subtree`, `event_bound_to_other_tenant`, `open_run_cap` and `begin_rate_limit` mean a holder is declaring wrong tenants or events, or is looping. |

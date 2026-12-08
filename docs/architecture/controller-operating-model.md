@@ -85,7 +85,7 @@ After initialization, the controller starts normally. If required infrastructure
 4. **Initialize RBAC** — Load permissions, roles, subjects from storage
 5. **Start transport server** — Unified gRPC-over-QUIC server for the control and data planes (port 4433, mTLS). Serves control plane (heartbeats, commands, status) and data plane (cfg delivery, DNA sync) over multiplexed QUIC streams. **Exception — installer/steward-binary distribution:** steward binary payloads (both the controller push and the steward self-fetch, Issue #2833) transfer over the **HTTPS REST listener** (port 9080, step 9), not the QUIC transport — matching how installers and package managers are fetched everywhere and keeping large-file transfer off the control/data-plane streams. The QUIC transport carries control/data-plane messages, not binary payloads. Deployment consequence: a managed steward needs reachability to **both** port 4433 (QUIC) and port 9080 (HTTPS) on the controller — the "single port for everything" goal holds for the control+data plane, not for binary distribution
 6. **Build the directory manager** (Issue #5431) — `NewServer` builds a `DirectoryProviderManager` over the controller's secret store and registers the Entra ID provider on it without calling `Connect` or `HealthCheck`. The provider holds no tenant: its OAuth2 provider has no default config and reads each CFGMS tenant's M365 connection from the secret store on every call, so a call for tenant X uses tenant X's credential and a tenant with no connection fails. The manager connects the provider lazily on first use, and provider calls go through `ExecuteProviderOp` so statistics move. With no secret store the registration is skipped with a warning and startup continues. The manager is closed on `Stop`. Active Directory is not registered.
-7. **Start services** — Heartbeat monitoring, command publisher, registration handler, tenant manager
+7. **Start services** — Heartbeat monitoring, command publisher, registration handler, tenant manager, then the script job dispatcher and the script API relay handler (see [Script API relay](#script-api-relay))
 8. **Start HA** (if clustered) — Begin contending for the cluster leadership lease (`pkg/lease`, ADR-031 Decision 5) against the shared database, and begin self-registering this node in the shared controller-node registry (Issue #3763) so peers can resolve it for cluster-to-cluster delivery. `GET /api/v1/ha/nodes` and `GET /api/v1/ha/leader` converge once the node's own registration and lease-acquisition loops complete their first cycle — both are independent background loops with no cross-node log to replay.
 9. **Start REST API and Web UI** — A single TLS HTTP server (port 9080) serves both the REST API and the embedded web UI from the same listener. Owned exclusively by `server.Server` (`httpServer` field); `controller.go` does not create a second instance. The web UI is embedded in the controller binary via `//go:embed all:dist` in the `web/` package — no separate server, no second port, no Node toolchain at runtime. A committed placeholder (`web/dist/index.html`) keeps `go build` self-contained; a real Vite build (`npm run build` inside `web/`) writes to `web/dist/app/`, which the controller prefers over the placeholder when producing a release binary. The placeholder carries the `CFGMS_DIST_PLACEHOLDER` sentinel: a binary built without a frontend build refuses to route `/` and logs the reason, rather than serving an empty shell as if it were the application. The SPA is served as a lowest-priority catch-all route: REST API (`/api/*`) routes always take precedence. In `ClusterMode` the TLS listener is configured with `ClientAuth = tls.RequestClientCert`: HA peers that present a client certificate will have it recorded in `r.TLS.PeerCertificates` for application-layer CN verification, while non-cluster API clients (operators, curl, stewards, browsers) that do not present a client certificate are accepted without modification
 10. **Start workflow engine** — Begin processing scheduled and queued workflows
@@ -1797,26 +1797,60 @@ the **controller-side half** of the command fencing scheme defined in ADR-029:
   across restarts requires story #3437 as well. No capability flag or new field is
   introduced — binary version is the sufficient discriminant.
 
-**Unstamped command paths (known gap for #3436).** Three controller-side emitters
-build a `SignedCommand` directly instead of going through `commands.Publisher`, and
-therefore send `term = 0`:
+**Script dispatcher and relay handler stamp the term.** Both controller-side
+emitters that build a `SignedCommand` outside `commands.Publisher` take the same
+term source the publisher uses (`ha.CommandTermSource`, the manager's
+`CommandTerm`): the script dispatcher stamps `execute_script` and the relay
+handler stamps every `relay_response` (`RelayHandler.SetTermSource`). A steward
+that has seen a stamped command refuses an unstamped one, so a `relay_response`
+with term 0 would never reach the script waiting for it. Both are built in
+`server.New` from the one signer, signing-version source and term source.
 
-| Emitter | Command type | Location |
-|---------|--------------|----------|
-| Script dispatcher | `execute_script` | `features/controller/dispatcher/dispatcher.go:567` |
-| Relay handler | `relay_response` | `features/controller/api/relay_handler.go:210` |
-| HA manager, on leadership acquisition | `reconnect` | `pkg/ha/manager.go:556` |
+### Script API relay
 
-These are unfenced today, and `execute_script` is the highest-privilege command in
-the system: a deposed-but-still-running leader's dispatcher would land scripts on
-endpoints that #3436's fence could not reject on term grounds. The inverse also
-matters — under #3436's fail-closed downgrade rule (a steward that has observed a
-non-zero term rejects a subsequent unstamped command), these three paths would start
-being *rejected* by fence-enforcing stewards, breaking ad-hoc script execution and
-relay responses. #3436 must resolve both directions: either these emitters take a
-`TermSource` and stamp the term, or the enforcement rule exempts them explicitly.
-Stamping them is out of scope for #3390, which is confined to the schema, the
-publisher, and its wiring.
+A script a steward runs for a library run that declares an API scope calls the cfg
+API through the steward's relay (a unix socket or named pipe per execution, with the
+`cfgms_api` / `Invoke-CfgApi` helper injected into the script); no API key reaches
+the device. The steward sends each call as a `relay_request` event and waits for a
+`relay_response` command.
+
+- **Built and started with the transport.** `server.New` builds one
+  `api.RelayHandler` when the controller has a transport and a run manager: it holds
+  the run manager (the per-run grants), the full API router (so the injected relay
+  principal passes `authenticationMiddleware`), the dispatcher's signer, signing-version
+  source and term source, the API server as the run permission filter and the
+  dispatcher as the operator-origin source. `Dispatcher.SetGrantManager` gets the same
+  run manager, so the dispatcher creates a run's grant when it dispatches the run and
+  ends it when the run completes. With no transport nothing is built or started.
+- **Started after the dispatcher, on every start.** `startTransportServices` starts
+  the relay handler after the dispatcher. `SubscribeEvents` only appends a handler
+  and a control plane restart clears its handlers, so the handler subscribes again on
+  every start of the transport services.
+- **Served where the steward's stream is.** The `relay_request` event arrives on the
+  node holding the steward's session, and that node routes the request through its
+  own router and answers on its own control plane. In cluster mode the run manager is
+  built on the shared script run store, so a grant written by the node that
+  dispatched the run is read by the node holding the stream; a cluster without a
+  shared run store logs a warning at start and a grant is then known only to the node
+  that created it. Single-node uses the local SQLite run store.
+- **Wire form.** The `body` of a request and of a response is `b64:<base64>`
+  (`types.EncodeRelayBody` / `DecodeRelayBody`); a request body in any other form is
+  answered 400. A `relay_response` whose params would exceed the steward's 64 KiB
+  command params limit is answered as a 502 with a short body instead.
+- **What a call may do.** The principal holds only the run-grantable part of the
+  grant's scope, is locked to the grant's tenant and ends with the grant; the rule is
+  ADR-036 Amendment 3.
+- **How long a grant lives.** The dispatcher creates the grant when it sends the
+  run's `execute_script`, with one lifetime: the script's declared timeout, else the
+  steward's default script timeout, never above 60 minutes
+  (`script.EffectiveScriptTimeout`, also sent as `timeout_seconds`). It ends the grant
+  when the steward reports the run done, when signing or sending the command fails,
+  when the run is cancelled and when the dispatcher's lock sweep gives up on the run.
+  An ended grant is never made live again by a later send of the same execution; the
+  one exception is a grant ended because its own send failed, which the next send may
+  renew, never beyond 60 minutes after the grant was first created. A completion that
+  names another execution does not free the device's dispatch slot. Grants are stored
+  rows, so a controller restart keeps them.
 
 ### Steward Auto-Upgrade via `desired_version` (Issue #2260)
 
@@ -2363,7 +2397,17 @@ For the operator-facing CLI workflow (first connect, reconnect, session status, 
 
 Content (a library script or a workflow version) needs a per-action human tap to run unless it is pre-approved. An **automation grant** is the one machine principal that may run pre-approved content with no human present. Every route a grant can reach is listed in the [REST API guide](../api/rest-api.md#automation-grants-and-approvals).
 
-**Wiring status.** The controller composition root (`features/controller/server/server.go`) installs the grant store, the approval store, library modes, approvals, workflow publication and the script-step approver and the tenant notify channel resolver that restricted workflow runs use. With no notify channel store wired, a notify step of a grant-started workflow is refused.
+**Wiring status.** The controller composition root (`features/controller/server/server.go`) installs the grant store (`SetAutomationGrantStore`), the content-approval store, library modes and the notify channel store when the controller has a config store (`wireHTTPConfigNamespaceStores`); without one the grant and approval routes answer `503` and the approval checks fail closed. It passes the content-approval approver (`AutomationScriptApprover()`) and the tenant notify channel resolver (`NotifyChannelResolver()`) to the workflow executor and engine, so a script step of a grant-started workflow is evaluated against the run tenant's approvals and a notify step is delivered only to a channel registered in the run tenant. A missing approval store, script library or tenant manager makes the approver deny, so a script step fails closed; a missing notify channel store makes every restricted notify step refused. The tenant script library is written only by the publish routes (see below), so a tenant has library scripts to run once an operator has published one.
+
+#### How scripts enter the library
+
+A script version enters a tenant's library through `POST /api/v1/scripts` or `POST /api/v1/scripts/{id}/versions` ([REST API guide](../api/rest-api.md#script-publication)). Both take the caller's own tenant (a root-scoped caller writes the root library only), never a tenant named in the request, and both end in the one server-side library writer, `(*TenantScriptRepository).Publish`, which is the only code that writes the library.
+
+- **Permission and tap.** `script:publish` at strong assurance with a presence tap on every call; no default role holds it. Only a human channel (web cookie, `cfg` bearer, mTLS) may publish; an API key or a grant principal is refused.
+- **What is stored.** One immutable version: the content, the metadata and, optionally, the detached signature from `cfg script sign`. The controller computes the content hash. A signature is verified against its own public key only; trust in that key is not checked at publish.
+- **Order.** The request is validated, then the `script.publish` audit event (high severity) is queued, then the version is stored. If the event cannot be queued nothing is stored (`AUDIT_UNAVAILABLE`). The store writes the version only if it is absent, so when several controller nodes publish the same version one wins; a store that cannot make that write atomic answers `503`. Once the event is written the store runs detached from the request, so a client that disconnects does not stop it. A follow-up `script.publish` event always carries the detail `outcome`: result `failure` with the response status means this request stored nothing (the version write failed, or a different version won the race and the answer is `409`); result `success` with `already_stored` means a concurrent identical publish stored the version (`200`, `created: false`). A failure after the version is stored (moving `latest` or reading it back) writes no follow-up event, because the first event is true, and answers `500` `PUBLISH_INCOMPLETE` (`script.ErrPublishIncomplete`); `latest` may not have moved, and repeating the identical publish finishes it. The audit manager queues events and writes them in the background: the pre-store event is queued before the store, and if it cannot be queued nothing is stored, but a queued event can still be lost later (the controller logs the loss and counts it). Follow-up events are best effort. The library is the record of whether a version exists: check a lone success event against it.
+- **Versions.** Re-publishing an already stored version with identical content is a no-op (`200`, no event); different content under an existing version is `409`. A lower version can be added after a higher one, and the `latest` pointer moves only forward.
+- **No approval.** Publishing approves nothing. The content-approval evaluator and the library mode below decide whether a version may run under a grant, and the steward still verifies the signature against its own trusted keys. A child tenant's script with the same id shadows a parent's for a grant run in that child tenant, because a run resolves through the run tenant first.
 
 #### Principal type
 
@@ -2921,7 +2965,7 @@ An expired or unknown request, a code mismatch, a ceremony failure, an unconfigu
 
 **Fresh passkey tap for every presence-gated action (Issue #5297, ADR-021 Amendment 9).** Every presence-gated action is confirmed by a fresh passkey tap, either in the browser step-up flow or through the `cfg` relay; both are equal paths, so a web-only admin without `cfg` installed can run every action. The presence token is bound server-side to one exact action (method, canonical path with query, body hash and permission), is single-use and short-lived; `requirePermission` refuses a token presented for any other action with `presence_token_action_mismatch`. Two relay rules stay in force: only a cfg session or an mTLS admin certificate can lodge a relay request (`WEB_SESSION_CANNOT_LODGE` for a web-cookie session; the principal carries an explicit authentication channel, and an unknown channel is refused), and a relay request ID attaches only to the ceremony that named it at `presence/begin` (`REQUEST_CEREMONY_MISMATCH` otherwise). Tenant deletion approval can also be run with `cfg tenant approve-delete <tenant-id>`.
 
-**Script runs and script privilege changes (Issue #5416).** `steward:execute-scripts` and `script:admin` carry `RequireUserPresence: true` on top of `AssuranceStrong`, so every route they gate needs a fresh, action-bound passkey tap (browser step-up or `cfg` relay) unless the route is listed in the requirement's `PresenceExemptRoutes`. The default is a tap: a new route under either permission is gated without anyone remembering to add it. Each exemption is `"<METHOD> <mux path template>"`, matched against `mux.CurrentRoute(r).GetPathTemplate()`; a request with no readable current route is never exempt. The exempt routes skip only the presence check and still pass every other check:
+**Script runs, script privilege changes and script publication (Issue #5416).** `steward:execute-scripts`, `script:admin` and `script:publish` carry `RequireUserPresence: true` on top of `AssuranceStrong`, so every route they gate needs a fresh, action-bound passkey tap (browser step-up or `cfg` relay) unless the route is listed in the requirement's `PresenceExemptRoutes`. `script:publish` gates `POST /api/v1/scripts` and `POST /api/v1/scripts/{id}/versions` and has no exemption. The default is a tap: a new route under any of these permissions is gated without anyone remembering to add it. Each exemption is `"<METHOD> <mux path template>"`, matched against `mux.CurrentRoute(r).GetPathTemplate()`; a request with no readable current route is never exempt. The exempt routes skip only the presence check and still pass every other check:
 
 | Permission | Exempt route | Reason |
 |------------|--------------|--------|

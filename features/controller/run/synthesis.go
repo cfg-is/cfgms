@@ -303,6 +303,10 @@ func synthesizeScriptRun(
 	}
 
 	idempotent := scriptMeta != nil && scriptMeta.Idempotent
+	var declaredTimeout time.Duration
+	if scriptMeta != nil {
+		declaredTimeout = scriptMeta.Timeout
+	}
 
 	progress := &synthesisProgress{}
 	for _, device := range devices {
@@ -328,6 +332,7 @@ func synthesizeScriptRun(
 			executionID: executionID, runID: runID, jobID: jobID, tenantID: tenantID, createdBy: createdBy,
 			scriptRef: scriptRef, shell: shell, params: resolvedByDevice[device.ID],
 			idempotent: idempotent, requiredAPIScope: requiredAPIScope, pin: pin,
+			timeout: declaredTimeout,
 		})
 		if err := progress.enqueue(executionQueue, device.ID, qe); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err))
@@ -365,6 +370,7 @@ type scriptExecutionSpec struct {
 	idempotent                                     bool
 	requiredAPIScope                               []string
 	pin                                            ScriptRunPin
+	timeout                                        time.Duration // the script's declared timeout; zero means the default
 }
 
 // newScriptExecution builds the queue entry of one device. Every entry carries the
@@ -393,6 +399,7 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		Shell:         spec.shell,
 		Parameters:    spec.params,
 		Metadata:      meta,
+		Timeout:       spec.timeout,
 	}
 	qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
 	if spec.pin.guarded() {

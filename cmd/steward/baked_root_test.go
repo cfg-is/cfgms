@@ -22,7 +22,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -165,8 +164,8 @@ func TestBakedRootSourceReadsNothingExternal(t *testing.T) {
 }
 
 // buildStewardForStatus builds the steward binary with the given ldflags into
-// its own temporary directory. It is safe to call from one goroutine per
-// build: it returns the error so the caller reports it from the test goroutine.
+// the given directory and returns the binary path, or the build error with
+// the compiler output.
 func buildStewardForStatus(dir, ldflags string) (string, error) {
 	name := "steward-under-test"
 	if runtime.GOOS == "windows" {
@@ -204,35 +203,34 @@ func statusRootLine(t *testing.T, bin string) string {
 	return ""
 }
 
+// TestStatusPrintsBakedRootFingerprints builds one stamped steward binary: it
+// is the only case that proves the -X link stamp reaches the status output.
+// The missing and malformed cases differ only in the package variable, so
+// TestBakedRootStatusLine covers them in-process without another build.
 func TestStatusPrintsBakedRootFingerprints(t *testing.T) {
 	a := strings.Repeat("ab", 32)
 	b := strings.Repeat("01", 32)
 
-	variants := []struct {
-		name, ldflags, want string
-	}{
-		{"stamped", "-X main.ControllerRootFingerprints=" + a + "," + b, a + "," + b},
-		{"plain", "", "none"},
-		{"malformed", "-X main.ControllerRootFingerprints=NOTHEX", "none"},
-	}
+	bin, err := buildStewardForStatus(t.TempDir(), "-X main.ControllerRootFingerprints="+a+","+b)
+	require.NoError(t, err)
+	assert.Equal(t, a+","+b, statusRootLine(t, bin))
+}
 
-	// The three builds are independent compile-and-link runs; build them
-	// concurrently, each into its own temp directory, then assert serially.
-	bins := make([]string, len(variants))
-	errs := make([]error, len(variants))
-	var wg sync.WaitGroup
-	for i, v := range variants {
-		dir := t.TempDir()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			bins[i], errs[i] = buildStewardForStatus(dir, v.ldflags)
-		}()
-	}
-	wg.Wait()
+// TestBakedRootStatusLine asserts the value runStatus prints on the status
+// Root CA: line for a missing, a malformed and a valid baked value.
+func TestBakedRootStatusLine(t *testing.T) {
+	a := strings.Repeat("ab", 32)
+	b := strings.Repeat("01", 32)
 
-	for i, v := range variants {
-		require.NoErrorf(t, errs[i], "build %s", v.name)
-		assert.Equal(t, v.want, statusRootLine(t, bins[i]), v.name)
+	cases := []struct{ name, baked, want string }{
+		{"missing", "", "none"},
+		{"malformed", "NOTHEX", "none"},
+		{"two entries", a + "," + b, a + "," + b},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setBaked(t, c.baked)
+			assert.Equal(t, c.want, bakedRootStatusLine())
+		})
 	}
 }

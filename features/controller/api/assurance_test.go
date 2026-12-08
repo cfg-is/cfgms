@@ -392,6 +392,7 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"directory:credential-reveal":         true, // Issue #5559: returns a password once, per-action tap
 		"steward:execute-scripts":             true, // Issue #5416: per-action tap, cancel and inline command exempt
 		"script:admin":                        true, // Issue #5416: per-action tap, reads exempt
+		"script:publish":                      true, // Epic #6537: a tap to publish a script version into the tenant library
 		"refresh:set-policy":                  true, // Issue #5419: can switch a tenant to auto_accept
 		"installer:upload":                    true, // Issue #5298: per-action tap for human sessions
 		"installer:delete":                    true, // Issue #5298

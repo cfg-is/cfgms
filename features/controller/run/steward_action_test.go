@@ -131,8 +131,15 @@ func (a sqliteScriptRunStore) UpdateRunCounts(_ context.Context, runID string, c
 	return a.s.UpdateRunCounts(runID, completed, failed)
 }
 
+// CreateExecutionGrant passes the caller's creation time and MaxLifetime through,
+// as the database provider stores them, so the contract can check the revival cap.
 func (a sqliteScriptRunStore) CreateExecutionGrant(_ context.Context, g *business.ExecutionGrant) error {
-	return a.s.CreateExecutionGrant(g.DeviceID, g.TenantID, g.ExecutionID, g.Scope, time.Until(g.ExpiresAt))
+	maxLifetime := g.MaxLifetime
+	if maxLifetime <= 0 {
+		maxLifetime = g.ExpiresAt.Sub(g.CreatedAt)
+	}
+	return a.s.createExecutionGrantAt(g.CreatedAt.UTC(), g.DeviceID, g.TenantID, g.ExecutionID, g.Scope,
+		g.ExpiresAt.Sub(g.CreatedAt), maxLifetime)
 }
 
 func (a sqliteScriptRunStore) LookupGrant(_ context.Context, deviceID, executionID string) (*business.ExecutionGrant, error) {
@@ -149,8 +156,12 @@ func (a sqliteScriptRunStore) LookupGrant(_ context.Context, deviceID, execution
 		Scope: g.Scope, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Consumed: g.Consumed}, nil
 }
 
-func (a sqliteScriptRunStore) ConsumeGrant(_ context.Context, executionID string) error {
-	return a.s.ConsumeGrant(executionID)
+func (a sqliteScriptRunStore) EndGrant(_ context.Context, deviceID, executionID string) error {
+	return a.s.EndGrant(deviceID, executionID)
+}
+
+func (a sqliteScriptRunStore) EndGrantAfterFailedSend(_ context.Context, deviceID, executionID string) error {
+	return a.s.EndGrantAfterFailedSend(deviceID, executionID)
 }
 
 // TestRunStoreSQL_ScriptRunStoreContract runs the shared ScriptRunStoreContract

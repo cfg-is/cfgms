@@ -209,7 +209,11 @@ type RunStore interface {
 
 	// CreateExecutionGrant records a JIT grant keyed on (deviceID, executionID).
 	// tenantID is stored with the grant so the relay handler can construct a scoped Principal.
-	// The grant expires after ttl elapses and is also invalidated by ConsumeGrant.
+	// The grant expires after ttl elapses and is also ended by EndGrant.
+	// A grant already recorded for the execution id is never stretched, moved or
+	// revived, except one of the same device ended by EndGrantAfterFailedSend: it
+	// is made valid again, expiring no later than its first creation +
+	// script.MaxScriptTimeout.
 	CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error
 
 	// LookupGrant returns the grant for (deviceID, executionID).
@@ -217,9 +221,15 @@ type RunStore interface {
 	// Returns ErrGrantConsumed when the grant has been consumed.
 	LookupGrant(deviceID, executionID string) (*ExecutionGrant, error)
 
-	// ConsumeGrant marks the grant for executionID as consumed so further relay
-	// requests return ErrGrantConsumed. Called when AcknowledgeCompletion fires.
-	ConsumeGrant(executionID string) error
+	// EndGrant ends the grant of executionID held by deviceID for good, so further
+	// relay requests return ErrGrantConsumed and CreateExecutionGrant never revives
+	// it. It never ends another device's grant.
+	EndGrant(deviceID, executionID string) error
+
+	// EndGrantAfterFailedSend ends a valid grant of executionID held by deviceID
+	// because its command was not sent; the re-send's CreateExecutionGrant may
+	// revive it. An ended grant keeps its end.
+	EndGrantAfterFailedSend(deviceID, executionID string) error
 }
 
 // RunStoreSQL is the SQLite-backed implementation of RunStore.
@@ -784,18 +794,76 @@ func (s *RunStoreSQL) UpdateRunCounts(runID string, completedJobs, failedJobs in
 	return err
 }
 
-// CreateExecutionGrant stores a JIT relay grant keyed on (deviceID, executionID).
+// Values of execution_grants.consumed. N-1 code reads any non-zero value as
+// ended, so a grant ended by a failed send is refused by every version.
+const (
+	grantLive            = 0 // valid until expires_at
+	grantEnded           = 1 // ended for good: completion, cancel, lock sweep
+	grantEndedSendFailed = 2 // ended because the command was not sent; a re-send may revive it
+)
+
+// CreateExecutionGrant stores a JIT relay grant for executionID that lives ttl.
+// An existing grant for the execution id is never stretched or moved: see
+// createExecutionGrantAt.
 func (s *RunStoreSQL) CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error {
+	return s.createExecutionGrantAt(time.Now().UTC(), deviceID, tenantID, executionID, scope, ttl, scriptmodule.MaxScriptTimeout)
+}
+
+// createExecutionGrantAt stores a grant created at now that expires at now+ttl.
+// When the execution id already has a grant the row is left as it is (its
+// created_at, expiry, scope, device and end mark), except that a grant of the
+// same device ended by EndGrantAfterFailedSend is made valid again with
+// expires_at = min(now+ttl, first created_at + maxLifetime). The revival is a
+// compare-and-set on the failed-send mark, so an EndGrant that lands between
+// the read and the update keeps the grant ended.
+func (s *RunStoreSQL) createExecutionGrantAt(now time.Time, deviceID, tenantID, executionID string, scope []string, ttl, maxLifetime time.Duration) error {
 	scopeJSON, err := json.Marshal(scope)
 	if err != nil {
 		return fmt.Errorf("run store create grant: marshal scope: %w", err)
 	}
-	now := time.Now().UTC()
-	const q = `
+	const insert = `
 INSERT INTO execution_grants (execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed)
-VALUES (?, ?, ?, ?, ?, ?, 0)`
-	_, err = s.db.Exec(q, executionID, deviceID, tenantID, string(scopeJSON), now, now.Add(ttl))
-	return err
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(execution_id) DO NOTHING`
+	res, err := s.db.Exec(insert, executionID, deviceID, tenantID, string(scopeJSON), now, now.Add(ttl), grantLive)
+	if err != nil {
+		return fmt.Errorf("run store create grant: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("run store create grant: %w", err)
+	} else if n == 1 {
+		return nil
+	}
+
+	var firstCreated time.Time
+	var consumed int
+	err = s.db.QueryRow(`SELECT created_at, consumed FROM execution_grants WHERE execution_id = ? AND device_id = ?`,
+		executionID, deviceID).Scan(&firstCreated, &consumed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // another device's grant: never moved
+	}
+	if err != nil {
+		return fmt.Errorf("run store create grant: read existing: %w", err)
+	}
+	if consumed != grantEndedSendFailed {
+		return nil
+	}
+	const revive = `UPDATE execution_grants SET consumed = ?, expires_at = ?
+WHERE execution_id = ? AND device_id = ? AND consumed = ?`
+	if _, err := s.db.Exec(revive, grantLive, revivedGrantExpiry(now.Add(ttl), firstCreated, maxLifetime),
+		executionID, deviceID, grantEndedSendFailed); err != nil {
+		return fmt.Errorf("run store create grant: revive: %w", err)
+	}
+	return nil
+}
+
+// revivedGrantExpiry is the expiry of a grant revived after a failed send: the
+// requested expiry, never past the first creation + maxLifetime.
+func revivedGrantExpiry(requested, firstCreated time.Time, maxLifetime time.Duration) time.Time {
+	if limit := firstCreated.Add(maxLifetime); requested.After(limit) {
+		return limit
+	}
+	return requested
 }
 
 // LookupGrant returns the grant for (deviceID, executionID).
@@ -831,10 +899,21 @@ WHERE execution_id = ? AND device_id = ?`
 	return g, nil
 }
 
-// ConsumeGrant marks the grant for executionID as consumed.
-func (s *RunStoreSQL) ConsumeGrant(executionID string) error {
-	const q = `UPDATE execution_grants SET consumed = 1 WHERE execution_id = ?`
-	_, err := s.db.Exec(q, executionID)
+// EndGrant ends the grant of executionID held by deviceID for good; it
+// overrides a failed-send end so the grant is never revived. A grant of another
+// device, or none, is left untouched.
+func (s *RunStoreSQL) EndGrant(deviceID, executionID string) error {
+	const q = `UPDATE execution_grants SET consumed = ? WHERE execution_id = ? AND device_id = ?`
+	_, err := s.db.Exec(q, grantEnded, executionID, deviceID)
+	return err
+}
+
+// EndGrantAfterFailedSend ends a valid grant of executionID held by deviceID as
+// not sent, which a later CreateExecutionGrant may revive. A grant already
+// ended keeps its end.
+func (s *RunStoreSQL) EndGrantAfterFailedSend(deviceID, executionID string) error {
+	const q = `UPDATE execution_grants SET consumed = ? WHERE execution_id = ? AND device_id = ? AND consumed = ?`
+	_, err := s.db.Exec(q, grantEndedSendFailed, executionID, deviceID, grantLive)
 	return err
 }
 
@@ -914,6 +993,13 @@ func (m *Manager) ListRunJobs(_ context.Context, runID string) ([]*JobRecord, er
 // Returns a wrapped error, leaving the failed job and the run non-terminal, when
 // the queue cancel fails for any reason other than the entry being absent; a retry
 // skips jobs already cancelled and retries the rest.
+//
+// A grant that cannot be ended does not stop the cancel: the queue entry is
+// already cancelled, so the job's lock is still released and the job and run are
+// still marked cancelled, and the grant-end errors are returned joined once the
+// run is cancelled. Stopping midway instead would leave the device locked and
+// the run running for a failure the cancel cannot repair; the grant still ends
+// at its expiry (at most script.MaxScriptTimeout) or when the steward reports.
 func (m *Manager) CancelRun(_ context.Context, runID string) error {
 	run, err := m.store.GetRun(runID)
 	if err != nil {
@@ -928,27 +1014,48 @@ func (m *Manager) CancelRun(_ context.Context, runID string) error {
 		return fmt.Errorf("cancel run: list jobs: %w", err)
 	}
 
+	var grantErrs []error
 	for _, job := range jobs {
 		if job.Status.IsTerminal() {
 			continue
 		}
-		if m.executionQueue != nil && job.ExecutionID != "" {
-			// A missing entry is already gone; any other failure leaves the
-			// execution dispatchable, so the job must not be marked cancelled.
-			if cancelErr := m.executionQueue.CancelExecution(job.DeviceID, job.ExecutionID); cancelErr != nil &&
-				!errors.Is(cancelErr, business.ErrExecutionQueueEntryNotFound) {
-				return fmt.Errorf("cancel run: cancel queued execution for job %s: %w", job.JobID, cancelErr)
-			}
-		}
-		if m.lockReleaser != nil && job.ExecutionID != "" {
-			m.lockReleaser.ReleaseDeviceForCancelledExecution(job.DeviceID, job.ExecutionID)
-		}
-		if updateErr := m.store.UpdateJobStatus(job.JobID, JobStatusCancelled, ""); updateErr != nil {
-			return fmt.Errorf("cancel run: update job %s: %w", job.JobID, updateErr)
+		if grantErrs, err = m.cancelRunJob(job, grantErrs); err != nil {
+			return err
 		}
 	}
 
-	return m.store.UpdateRunStatus(runID, RunStatusCancelled)
+	if err := m.store.UpdateRunStatus(runID, RunStatusCancelled); err != nil {
+		return errors.Join(append(grantErrs, err)...)
+	}
+	return errors.Join(grantErrs...)
+}
+
+// cancelRunJob cancels one non-terminal job of CancelRun: its queue entry, its
+// relay grant, its device lock and its status. A grant-end error is appended to
+// grantErrs and does not stop the cancel. The returned error stops CancelRun: a
+// queue cancel failure on its own, a job update failure joined with grantErrs.
+func (m *Manager) cancelRunJob(job *JobRecord, grantErrs []error) ([]error, error) {
+	if m.executionQueue != nil && job.ExecutionID != "" {
+		// A missing entry is already gone; any other failure leaves the
+		// execution dispatchable, so the job must not be marked cancelled.
+		if cancelErr := m.executionQueue.CancelExecution(job.DeviceID, job.ExecutionID); cancelErr != nil &&
+			!errors.Is(cancelErr, business.ErrExecutionQueueEntryNotFound) {
+			return grantErrs, fmt.Errorf("cancel run: cancel queued execution for job %s: %w", job.JobID, cancelErr)
+		}
+	}
+	if job.ExecutionID != "" {
+		// The cancelled execution has no further use of a relay grant.
+		if endErr := m.store.EndGrant(job.DeviceID, job.ExecutionID); endErr != nil {
+			grantErrs = append(grantErrs, fmt.Errorf("cancel run: end grant for job %s: %w", job.JobID, endErr))
+		}
+	}
+	if m.lockReleaser != nil && job.ExecutionID != "" {
+		m.lockReleaser.ReleaseDeviceForCancelledExecution(job.DeviceID, job.ExecutionID)
+	}
+	if updateErr := m.store.UpdateJobStatus(job.JobID, JobStatusCancelled, ""); updateErr != nil {
+		return grantErrs, errors.Join(append(grantErrs, fmt.Errorf("cancel run: update job %s: %w", job.JobID, updateErr))...)
+	}
+	return grantErrs, nil
 }
 
 // RecordJobCompletion records a terminal state for one job and advances the
@@ -1197,47 +1304,76 @@ func (m *Manager) ExpireActionJobs(ctx context.Context, now time.Time) ([]script
 			errs = append(errs, ctx.Err())
 			break
 		}
-		code := ResultCodeExpired
-		if job.Status == JobStatusDispatched {
-			code = ResultCodeNoResult
+		expired, jobErrs := m.expireActionJob(job, now)
+		errs = append(errs, jobErrs...)
+		if expired != nil {
+			closed = append(closed, *expired)
 		}
-		detail := ResultCodeDetail(code)
-		changed, err := m.store.ExpireJobIfStatus(job.JobID, job.Status, code, now)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("expire action job %s: %w", job.JobID, err))
-			continue
-		}
-		if !changed {
-			continue
-		}
-
-		// The entry must not be re-dispatched, and the device slot is freed.
-		if job.ExecutionID != "" {
-			if m.executionQueue != nil {
-				_ = m.executionQueue.CancelExecution(job.DeviceID, job.ExecutionID) //nolint:errcheck // entry may already be gone from the active queue
-			}
-			if m.lockReleaser != nil {
-				m.lockReleaser.ReleaseDeviceForCancelledExecution(job.DeviceID, job.ExecutionID)
-			}
-		}
-		if err := m.refreshRun(job.RunID); err != nil {
-			errs = append(errs, err)
-		}
-
-		expired := scriptmodule.ExpiredActionJob{
-			RunID: job.RunID, JobID: job.JobID, DeviceID: job.DeviceID, ExecutionID: job.ExecutionID,
-			ResultCode: code, Detail: detail, At: now,
-		}
-		if run, err := m.store.GetRun(job.RunID); err == nil {
-			expired.TenantID = run.TenantID
-			expired.CreatedBy = run.CreatedBy
-			if len(run.ActionJSON) > 0 {
-				_ = json.Unmarshal(run.ActionJSON, &expired.Action) //nolint:errcheck // a malformed action leaves the audit fields empty
-			}
-		}
-		closed = append(closed, expired)
 	}
 	return closed, errors.Join(errs...)
+}
+
+// expireActionJob closes one stale steward-action job for ExpireActionJobs. It
+// returns the closed job's audit record, or nil when this caller did not change
+// the row, and the errors met on the way.
+func (m *Manager) expireActionJob(job *JobRecord, now time.Time) (*scriptmodule.ExpiredActionJob, []error) {
+	code := ResultCodeExpired
+	if job.Status == JobStatusDispatched {
+		code = ResultCodeNoResult
+	}
+	changed, err := m.store.ExpireJobIfStatus(job.JobID, job.Status, code, now)
+	if err != nil {
+		return nil, []error{fmt.Errorf("expire action job %s: %w", job.JobID, err)}
+	}
+	if !changed {
+		return nil, nil
+	}
+
+	var errs []error
+	if err := m.releaseExpiredActionJob(job); err != nil {
+		errs = append(errs, err)
+	}
+	if err := m.refreshRun(job.RunID); err != nil {
+		errs = append(errs, err)
+	}
+	return m.expiredActionRecord(job, code, now), errs
+}
+
+// releaseExpiredActionJob tears down an expired action job's execution: the
+// entry must not be re-dispatched, its relay grant ends and the device slot is
+// freed. It returns the grant-end error, if any.
+func (m *Manager) releaseExpiredActionJob(job *JobRecord) error {
+	if job.ExecutionID == "" {
+		return nil
+	}
+	if m.executionQueue != nil {
+		_ = m.executionQueue.CancelExecution(job.DeviceID, job.ExecutionID) //nolint:errcheck // entry may already be gone from the active queue
+	}
+	var grantErr error
+	if err := m.store.EndGrant(job.DeviceID, job.ExecutionID); err != nil {
+		grantErr = fmt.Errorf("expire action job %s: end grant: %w", job.JobID, err)
+	}
+	if m.lockReleaser != nil {
+		m.lockReleaser.ReleaseDeviceForCancelledExecution(job.DeviceID, job.ExecutionID)
+	}
+	return grantErr
+}
+
+// expiredActionRecord builds the audit record of an expired action job,
+// filling the tenant, creator and action from its run when the run reads.
+func (m *Manager) expiredActionRecord(job *JobRecord, code string, now time.Time) *scriptmodule.ExpiredActionJob {
+	expired := &scriptmodule.ExpiredActionJob{
+		RunID: job.RunID, JobID: job.JobID, DeviceID: job.DeviceID, ExecutionID: job.ExecutionID,
+		ResultCode: code, Detail: ResultCodeDetail(code), At: now,
+	}
+	if run, err := m.store.GetRun(job.RunID); err == nil {
+		expired.TenantID = run.TenantID
+		expired.CreatedBy = run.CreatedBy
+		if len(run.ActionJSON) > 0 {
+			_ = json.Unmarshal(run.ActionJSON, &expired.Action) //nolint:errcheck // a malformed action leaves the audit fields empty
+		}
+	}
+	return expired
 }
 
 // CreateGrant creates a JIT relay grant. Called by the dispatcher at dispatch time.
@@ -1251,9 +1387,16 @@ func (m *Manager) LookupGrant(deviceID, executionID string) (*ExecutionGrant, er
 	return m.store.LookupGrant(deviceID, executionID)
 }
 
-// ConsumeGrant marks the grant consumed. Called by the dispatcher on AcknowledgeCompletion.
-func (m *Manager) ConsumeGrant(executionID string) error {
-	return m.store.ConsumeGrant(executionID)
+// EndGrant ends the grant of executionID held by deviceID for good. Called by
+// the dispatcher when the run's use of it is over.
+func (m *Manager) EndGrant(deviceID, executionID string) error {
+	return m.store.EndGrant(deviceID, executionID)
+}
+
+// EndGrantAfterFailedSend ends the grant of executionID held by deviceID because
+// the dispatcher could not send its command; the re-send may revive it.
+func (m *Manager) EndGrantAfterFailedSend(deviceID, executionID string) error {
+	return m.store.EndGrantAfterFailedSend(deviceID, executionID)
 }
 
 // Close releases resources held by the Manager's store. If the store does not

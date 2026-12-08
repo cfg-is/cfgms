@@ -170,6 +170,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"GET", "/api/v1/scripts", "script:admin"},
 	{"GET", "/api/v1/scripts/test-script-id", "script:admin"},
 	{"PUT", "/api/v1/scripts/test-script-id/privilege", "script:admin"},
+	// Publishing a script version into the tenant library (Epic #6537): strong, tapped.
+	{"POST", "/api/v1/scripts", "script:publish"},
+	{"POST", "/api/v1/scripts/test-script-id/versions", "script:publish"},
 	// CSR-based payload-signing credential issuance (Issue #3693) — mints a credential
 	// distinguishable from the mTLS admin bundle by cert.PayloadSigningMarkerOID.
 	{"POST", "/api/v1/signing-credential/request", "signing-credential:request"},
