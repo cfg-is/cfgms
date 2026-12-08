@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/gorilla/mux"
+
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+)
+
+// auditActionScriptPublish is the audit action of a script version publish.
+const auditActionScriptPublish = "script.publish"
+
+// maxPublishBodyBytes bounds the publish request body.
+const maxPublishBodyBytes = 8 << 20
+
+// scriptPublisher is implemented by the tenant script repository: the one
+// server-side writer of the library.
+type scriptPublisher interface {
+	Publish(ctx context.Context, tenantID string, in script.PublishInput, opts script.PublishOptions) (script.PublishResult, error)
+}
+
+// ScriptPublishResponse is the body of a successful script publish.
+type ScriptPublishResponse struct {
+	ScriptID     string `json:"script_id"`
+	Version      string `json:"version"`
+	ContentHash  string `json:"content_hash"`
+	ApprovalHash string `json:"approval_hash"`
+	Created      bool   `json:"created"`
+}
+
+// publishDeps returns the wired writer and the caller's own tenant, or writes the
+// refusal. The publish never names a tenant: a tenant or tenant_id query is refused.
+func (s *Server) publishDeps(w http.ResponseWriter, r *http.Request) (scriptPublisher, string, bool) {
+	s.mu.RLock()
+	repo := s.scriptRepo
+	s.mu.RUnlock()
+	pub, isPublisher := repo.(scriptPublisher)
+	if !isPublisher {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script publishing not available", "SERVICE_UNAVAILABLE")
+		return nil, "", false
+	}
+	tenant, ok := callerOwnTenant(r.Context())
+	if !ok {
+		s.writeErrorResponse(w, http.StatusForbidden, "No tenant scope", "NO_TENANT_SCOPE")
+		return nil, "", false
+	}
+	q := r.URL.Query()
+	if q.Has("tenant") || q.Has("tenant_id") {
+		s.writeErrorResponse(w, http.StatusBadRequest, "A script is published into the caller's own tenant; tenant cannot be named", "INVALID_REQUEST")
+		return nil, "", false
+	}
+	return pub, tenant, true
+}
+
+// decodePublishBody reads the publish body: one JSON object, no unknown fields, no
+// trailing data, at most maxPublishBodyBytes.
+func (s *Server) decodePublishBody(w http.ResponseWriter, r *http.Request) (script.PublishInput, bool) {
+	var in script.PublishInput
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPublishBodyBytes))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&in)
+	if err == nil {
+		// A second value, or a read error past the first object, is refused. The
+		// token read keeps the size-limit error so an oversized body is a 413.
+		if _, tokErr := dec.Token(); tokErr != io.EOF {
+			err = tokErr
+			if err == nil {
+				err = errors.New("unexpected data after the JSON object")
+			}
+		}
+	}
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.writeErrorResponse(w, http.StatusRequestEntityTooLarge, "Request body too large", "REQUEST_TOO_LARGE")
+			return in, false
+		}
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
+		return in, false
+	}
+	return in, true
+}
+
+// resolvePublishID applies the path id of the /versions route: an empty body id
+// takes it, a different one is refused.
+func (s *Server) resolvePublishID(w http.ResponseWriter, r *http.Request, in *script.PublishInput) bool {
+	pathID, ok := mux.Vars(r)["id"]
+	if !ok {
+		return true
+	}
+	if in.Metadata.ID == "" {
+		in.Metadata.ID = pathID
+		return true
+	}
+	if in.Metadata.ID != pathID {
+		s.writeErrorResponse(w, http.StatusBadRequest, "metadata.id does not match the script id in the path", "ID_MISMATCH")
+		return false
+	}
+	return true
+}
+
+// publishOutcomeAlreadyStored is the outcome of a follow-up event when a concurrent
+// identical publish stored the version after this request's pre-store event.
+const publishOutcomeAlreadyStored = "already_stored"
+
+// scriptPublishEvent builds the audit event of a publish. outcome is empty for the
+// pre-store event (result success). A follow-up event carries an outcome: the
+// response code with result failure when this request stored nothing, or
+// publishOutcomeAlreadyStored with result success when a concurrent identical
+// publish stored the version.
+func scriptPublishEvent(tenant string, p *Principal, vs *script.VersionedScript, signed bool, result business.AuditResult, outcome string) *audit.AuditEventBuilder {
+	b := audit.NewEventBuilder().
+		Tenant(tenant).
+		Type(business.AuditEventConfiguration).
+		Action(auditActionScriptPublish).
+		User(p.ID, business.AuditUserTypeHuman).
+		Resource("script", vs.Metadata.ID, "").
+		Result(result).
+		Severity(business.AuditSeverityHigh).
+		Detail("id", logging.SanitizeLogValue(vs.Metadata.ID)).
+		Detail("version", logging.SanitizeLogValue(vs.Metadata.Version.String())).
+		Detail("content_hash", logging.SanitizeLogValue(vs.Hash)).
+		Detail("signed", signed).
+		Detail("actor", logging.SanitizeLogValue(p.ID))
+	if outcome != "" {
+		b = b.Detail("outcome", logging.SanitizeLogValue(outcome))
+	}
+	return b
+}
+
+// recordPublishFollowUp writes a follow-up event after the pre-store event, best
+// effort, detached from the request so a cancelled request still records it, and
+// bounded by auditWriteTimeout so a full audit queue cannot hold the handler.
+func (s *Server) recordPublishFollowUp(r *http.Request, tenant string, p *Principal, vs *script.VersionedScript, result business.AuditResult, outcome string) {
+	if s.auditManager == nil {
+		return
+	}
+	ev := scriptPublishEvent(tenant, p, vs, vs.Signature != nil, result, outcome)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+	defer cancel()
+	if err := s.auditManager.RecordEvent(ctx, ev); err != nil {
+		s.logger.Error("Failed to record script publish follow-up event", "outcome", logging.SanitizeLogValue(outcome), "error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// recordScriptPublishAudit writes the pre-store event. It runs in the writer's
+// BeforeStore, so a failure stores nothing.
+func (s *Server) recordScriptPublishAudit(ctx context.Context, tenant string, p *Principal, vs *script.VersionedScript) error {
+	if s.auditManager == nil {
+		return errors.New("audit manager not configured")
+	}
+	return s.auditManager.RecordEvent(ctx, scriptPublishEvent(tenant, p, vs, vs.Signature != nil, business.AuditResultSuccess, ""))
+}
+
+// publishAuditError marks an error that came from the audit step, so the handler
+// answers AUDIT_UNAVAILABLE rather than a store error.
+type publishAuditError struct{ err error }
+
+func (e *publishAuditError) Error() string { return e.err.Error() }
+func (e *publishAuditError) Unwrap() error { return e.err }
+
+// publishErrorResponse maps a writer error to its status and code.
+func publishErrorResponse(err error) (int, string) {
+	switch {
+	case errors.Is(err, script.ErrPublishIncomplete):
+		return http.StatusInternalServerError, "PUBLISH_INCOMPLETE"
+	case errors.Is(err, script.ErrInvalidScript):
+		return http.StatusBadRequest, "INVALID_SCRIPT"
+	case errors.Is(err, script.ErrInvalidSignature):
+		return http.StatusBadRequest, "INVALID_SIGNATURE"
+	case errors.Is(err, script.ErrVersionExists):
+		return http.StatusConflict, "VERSION_EXISTS"
+	case errors.Is(err, cfgconfig.ErrNotClusterAtomic):
+		return http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE"
+	}
+	return http.StatusInternalServerError, "INTERNAL_ERROR"
+}
+
+// publishIncompleteMessage tells the caller how to finish an incomplete publish.
+const publishIncompleteMessage = "The script version was stored but the publish did not complete; publish the same version again to finish"
+
+// failPublish answers a publish the writer did not complete.
+//
+//   - An audit error: AUDIT_UNAVAILABLE, nothing stored.
+//   - ErrPublishIncomplete: the version is stored with this request's content, so
+//     the pre-store success event is true and no failure event follows.
+//   - Any other error after the pre-store event: this request stored nothing, so a
+//     failure event carrying the response code follows.
+func (s *Server) failPublish(w http.ResponseWriter, r *http.Request, tenant string, p *Principal, preStored *script.VersionedScript, err error) {
+	var auditErr *publishAuditError
+	if errors.As(err, &auditErr) {
+		s.writeAuditFailure(w, auditActionScriptPublish, auditErr.err)
+		return
+	}
+	status, code := publishErrorResponse(err)
+	if errors.Is(err, script.ErrPublishIncomplete) {
+		s.logger.Error("Script publish stored the version but did not complete", "code", code, "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, status, publishIncompleteMessage, code)
+		return
+	}
+	if preStored != nil {
+		s.recordPublishFollowUp(r, tenant, p, preStored, business.AuditResultFailure, strconv.Itoa(status))
+	}
+	if status >= http.StatusInternalServerError {
+		s.logger.Error("Script publish failed", "code", code, "error", logging.SanitizeLogValue(err.Error()))
+	} else {
+		s.logger.Info("Script publish refused", "code", code, "error", logging.SanitizeLogValue(err.Error()))
+	}
+	msg := "Script publish failed"
+	if status == http.StatusBadRequest || status == http.StatusConflict {
+		msg = err.Error()
+	}
+	s.writeErrorResponse(w, status, msg, code)
+}
+
+// handlePublishScript handles POST /api/v1/scripts and
+// POST /api/v1/scripts/{id}/versions: one immutable version into the caller's own
+// tenant library. Publishing approves nothing.
+func (s *Server) handlePublishScript(w http.ResponseWriter, r *http.Request) {
+	pub, tenant, ok := s.publishDeps(w, r)
+	if !ok {
+		return
+	}
+	p, ok := s.humanApprover(w, r)
+	if !ok {
+		return
+	}
+	in, ok := s.decodePublishBody(w, r)
+	if !ok || !s.resolvePublishID(w, r, &in) {
+		return
+	}
+	var preStored *script.VersionedScript
+	result, err := pub.Publish(r.Context(), tenant, in, script.PublishOptions{
+		BeforeStore: func(vs *script.VersionedScript) error {
+			if aerr := s.recordScriptPublishAudit(r.Context(), tenant, p, vs); aerr != nil {
+				return &publishAuditError{err: aerr}
+			}
+			preStored = vs
+			return nil
+		},
+	})
+	if err != nil {
+		s.failPublish(w, r, tenant, p, preStored, err)
+		return
+	}
+	status := http.StatusOK
+	if result.Created {
+		status = http.StatusCreated
+	} else if preStored != nil {
+		// The pre-store event was written, but a concurrent identical publish
+		// stored the version first: say that this request stored nothing.
+		s.recordPublishFollowUp(r, tenant, p, preStored, business.AuditResultSuccess, publishOutcomeAlreadyStored)
+	}
+	s.writeResponse(w, status, ScriptPublishResponse{
+		ScriptID:     result.Script.Metadata.ID,
+		Version:      result.Script.Metadata.Version.String(),
+		ContentHash:  result.Script.Hash,
+		ApprovalHash: script.ScriptApprovalHash(tenant, result.Script),
+		Created:      result.Created,
+	})
+}

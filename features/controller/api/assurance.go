@@ -218,6 +218,9 @@ var permissionAssurance = map[string]Requirement{
 		RequireUserPresence:  true,
 		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}"},
 	},
+	// script:publish: POST /scripts and POST /scripts/{id}/versions add a version to
+	// the caller's tenant library. Every route under it takes a tap, none is exempt.
+	"script:publish": {Min: session.AssuranceStrong, RequireUserPresence: true},
 
 	// Steward config push (Issue #3792): PUT /stewards/{id}/config applies the
 	// submitted resources as declared state on the target host — root-equivalent,
