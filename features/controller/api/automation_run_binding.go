@@ -691,6 +691,10 @@ func (s *Server) conflictingTenantReason(r *http.Request, runTenant string) stri
 	return bodyTenantReason(r, runTenant)
 }
 
+// bodyUnreadableReason is bodyTenantReason's reason for a body it could not read in
+// full within the peek limit.
+const bodyUnreadableReason = "body_unreadable"
+
 // bodyTenantReason inspects a JSON object body for a tenant other than the run
 // tenant. A body that cannot be read in full within the peek limit is refused; the
 // body is restored for the handler otherwise.
@@ -701,7 +705,7 @@ func bodyTenantReason(r *http.Request, runTenant string) string {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, automationRequestBodyPeekLimit+1))
 	_ = r.Body.Close()
 	if err != nil || len(raw) > automationRequestBodyPeekLimit {
-		return "body_unreadable"
+		return bodyUnreadableReason
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	var obj map[string]json.RawMessage

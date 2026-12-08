@@ -60,19 +60,12 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	contentBytes, err := base64.StdEncoding.DecodeString(scriptContentB64)
 	if err != nil {
 		h.logger.Error("execute_script: invalid script_content encoding",
-			"command_id", cmd.ID,
-			"execution_id", executionID,
-			"error", err)
-		h.sendStatus(ctx, &cpTypes.Event{
-			ID:        newEventID(),
-			Type:      cpTypes.EventCommandFailed,
-			StewardID: h.stewardID,
-			CommandID: cmd.ID,
-			Timestamp: time.Now(),
-			Details: map[string]interface{}{
-				"execution_id": executionID,
-				"error":        "invalid script_content encoding: " + err.Error(),
-			},
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
+			"execution_id": executionID,
+			"error":        "invalid script_content encoding: " + err.Error(),
 		})
 		return nil
 	}
@@ -109,52 +102,22 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 		// Anomaly: an inline command carrying required_api_scope indicates a
 		// dispatcher bug or tampering. Drop the scope and proceed without a relay.
 		h.logger.Warn("execute_script: ignoring required_api_scope on inline command — relay sockets are library-script only",
-			"command_id", cmd.ID,
-			"execution_id", executionID)
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"execution_id", logging.SanitizeLogValue(executionID))
 	}
 	var relay *scriptrelay.Relay
 	if isLibraryScript && len(requiredAPIScope) > 0 {
-		// Resolve the UID the script will run as so the relay socket can be
-		// chowned to it — a logged_in_user script (launched via `sudo -u`)
-		// otherwise cannot connect to the 0700/0600 socket owned by the
-		// steward process.
-		relayUID := resolveRelayUID(execCtx, h.logger)
-		r, err := scriptrelay.NewRelay(executionID, h.stewardID, relayUID, h.sendStatus, h.logger)
+		r, err := h.startScriptRelay(ctx, executionID, cfg)
 		if err != nil {
 			h.logger.Error("execute_script: failed to start relay",
-				"command_id", cmd.ID,
-				"execution_id", executionID,
-				"error", err)
-			h.sendStatus(ctx, &cpTypes.Event{
-				ID:        newEventID(),
-				Type:      cpTypes.EventCommandFailed,
-				StewardID: h.stewardID,
-				CommandID: cmd.ID,
-				Timestamp: time.Now(),
-				Details: map[string]interface{}{
-					"execution_id": executionID,
-					"error":        "relay start failed: " + err.Error(),
-				},
+				"command_id", logging.SanitizeLogValue(cmd.ID),
+				"execution_id", logging.SanitizeLogValue(executionID),
+				"error", logging.SanitizeLogValue(err.Error()))
+			h.sendScriptFailed(ctx, cmd, map[string]interface{}{
+				"execution_id": executionID,
+				"error":        "relay start failed",
 			})
 			return nil
-		}
-		if err := r.Start(ctx); err != nil {
-			h.logger.Error("execute_script: failed to start relay listener",
-				"execution_id", executionID,
-				"error", err)
-			r.Stop()
-			return nil
-		}
-		h.registerRelay(executionID, r)
-		cfg.Environment = mergeEnv(cfg.Environment, map[string]string{
-			"CFGMS_API_SOCKET": r.SocketPath(),
-		})
-		// Inject the shell helper function so the script can call cfgms_api / Invoke-CfgApi.
-		switch cfg.Shell {
-		case script.ShellBash, script.ShellSh, script.ShellZsh:
-			cfg.Content = scriptrelay.InjectBashPreamble(cfg.Content, r.SocketPath())
-		case script.ShellPowerShell:
-			cfg.Content = scriptrelay.InjectPowerShellPreamble(cfg.Content, r.SocketPath())
 		}
 		relay = r
 	}
@@ -162,9 +125,9 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	// Log only non-sensitive correlation data: SHA-256 prefix + byte length, never content.
 	contentHash := sha256.Sum256(contentBytes)
 	h.logger.Info("execute_script: starting",
-		"command_id", cmd.ID,
-		"execution_id", executionID,
-		"shell", shellStr,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
+		"execution_id", logging.SanitizeLogValue(executionID),
+		"shell", logging.SanitizeLogValue(shellStr),
 		"content_sha256_prefix", fmt.Sprintf("%x", contentHash[:4]),
 		"content_bytes", len(contentBytes),
 		"timeout_seconds", int(timeoutSecs))
@@ -185,20 +148,13 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 
 	if execErr != nil {
 		h.logger.Error("execute_script: executor failed",
-			"command_id", cmd.ID,
-			"execution_id", executionID,
-			"error", execErr)
-		h.sendStatus(ctx, &cpTypes.Event{
-			ID:        newEventID(),
-			Type:      cpTypes.EventCommandFailed,
-			StewardID: h.stewardID,
-			CommandID: cmd.ID,
-			Timestamp: time.Now(),
-			Details: map[string]interface{}{
-				"execution_id":    executionID,
-				"error":           execErr.Error(),
-				"timeout_seconds": int(timeoutSecs),
-			},
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(execErr.Error()))
+		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
+			"execution_id":    executionID,
+			"error":           execErr.Error(),
+			"timeout_seconds": int(timeoutSecs),
 		})
 		return nil
 	}
@@ -212,8 +168,8 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	stderrPreview := truncatePreview(result.Stderr, scriptPreviewMaxBytes)
 
 	h.logger.Info("execute_script: completed",
-		"command_id", cmd.ID,
-		"execution_id", executionID,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
+		"execution_id", logging.SanitizeLogValue(executionID),
 		"exit_code", result.ExitCode,
 		"duration_ms", result.Duration.Milliseconds(),
 		"stdout_bytes", len(result.Stdout),
@@ -242,6 +198,46 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	h.emitScriptOutput(cmd.ID, scriptID, executionID, result.ExitCode, result.Duration, stdoutPreview, stderrPreview)
 
 	return nil
+}
+
+// sendScriptFailed reports an execute_script run that did not complete as
+// EventCommandFailed with the given details.
+func (h *Handler) sendScriptFailed(ctx context.Context, cmd *cpTypes.Command, details map[string]interface{}) {
+	h.sendStatus(ctx, &cpTypes.Event{
+		ID:        newEventID(),
+		Type:      cpTypes.EventCommandFailed,
+		StewardID: h.stewardID,
+		CommandID: cmd.ID,
+		Timestamp: time.Now(),
+		Details:   details,
+	})
+}
+
+// startScriptRelay opens and starts the per-execution API relay, registers it
+// for CommandRelayResponse dispatch, and points cfg at it: CFGMS_API_SOCKET in
+// the environment and the shell's helper function prepended to the content.
+// On error nothing is left running or registered.
+func (h *Handler) startScriptRelay(ctx context.Context, executionID string, cfg *script.ScriptConfig) (*scriptrelay.Relay, error) {
+	// The socket is chowned to the UID the script runs as: a logged_in_user
+	// script (launched via sudo -u) could not otherwise connect to the 0700/0600
+	// socket owned by the steward process.
+	relayUID := resolveRelayUID(cfg.ExecutionContext, h.logger)
+	r, err := scriptrelay.NewRelay(executionID, h.stewardID, relayUID, h.sendStatus, h.logger)
+	if err != nil {
+		return nil, err
+	}
+	r.Start(ctx)
+	h.registerRelay(executionID, r)
+	cfg.Environment = mergeEnv(cfg.Environment, map[string]string{
+		"CFGMS_API_SOCKET": r.SocketPath(),
+	})
+	switch cfg.Shell {
+	case script.ShellBash, script.ShellSh, script.ShellZsh:
+		cfg.Content = scriptrelay.InjectBashPreamble(cfg.Content, r.SocketPath())
+	case script.ShellPowerShell, script.ShellPwsh:
+		cfg.Content = scriptrelay.InjectPowerShellPreamble(cfg.Content, r.SocketPath())
+	}
+	return r, nil
 }
 
 // emitScriptOutput enqueues a script_output LogEntry on the S3 EventEmitter when one is
@@ -297,8 +293,8 @@ func resolveRelayUID(execCtx script.ExecutionContext, logger logging.Logger) int
 	uid, err := script.ResolveExecutionUID(execCtx)
 	if err != nil {
 		logger.Debug("execute_script: relay UID resolution fell back to process UID",
-			"execution_context", string(execCtx),
-			"error", err)
+			"execution_context", logging.SanitizeLogValue(string(execCtx)),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return os.Getuid()
 	}
 	return uid

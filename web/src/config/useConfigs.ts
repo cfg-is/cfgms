@@ -428,7 +428,7 @@ export function useStewardConfig(stewardId: string | null): UseStewardConfigResu
 
 // ── usePushStatus (polls until terminal) ─────────────────────────────────────
 
-const PUSH_POLL_INTERVAL = 3000
+export const PUSH_POLL_INTERVAL = 3000
 const PUSH_TERMINAL = new Set(['completed', 'failed', 'cancelled'])
 
 export interface UsePushStatusResult {
@@ -437,59 +437,64 @@ export interface UsePushStatusResult {
   error: string | null
 }
 
+// An answer is matched to its push, so the last one stays in use while the
+// next poll is in flight.
+interface PushOutcome {
+  pushId: string
+  data: PushStatus | undefined
+  error: string | undefined
+}
+
 export function usePushStatus(pushId: string | null): UsePushStatusResult {
-  const [outcome, setOutcome] = useState<FetchOutcome<PushStatus> | null>(null)
-  const [pollTick, setPollTick] = useState(0)
-  const key = `push-status:${pushId ?? ''}:${pollTick}`
+  const [outcome, setOutcome] = useState<PushOutcome | null>(null)
 
-  const current = outcome?.key === key ? outcome : null
-  const isTerminal =
-    current?.data !== undefined && PUSH_TERMINAL.has(current.data.status)
+  const current = outcome !== null && outcome.pushId === pushId ? outcome : null
 
-  // Polling ticker — fires every PUSH_POLL_INTERVAL while push is non-terminal
-  useEffect(() => {
-    if (!pushId || isTerminal) return
-    const timer = setInterval(
-      () => setPollTick((n) => n + 1),
-      PUSH_POLL_INTERVAL,
-    )
-    return () => clearInterval(timer)
-  }, [pushId, isTerminal])
-
-  // Fetch on pushId change or poll tick
   useEffect(() => {
     if (!pushId) return
     let cancelled = false
-    apiFetch(`/api/v1/config/push/${encodeURIComponent(pushId)}`)
-      .then(async (response) => {
-        if (!response.ok)
-          throw new Error(
-            `GET /api/v1/config/push/${pushId} — ${response.status}`,
-          )
-        const body: unknown = await response.json()
-        if (cancelled) return
-        setOutcome({ key, data: parsePushStatus(body), fetchedAtMs: Date.now() })
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return
-        setOutcome({
-          key,
-          error:
-            cause instanceof Error && cause.message
-              ? cause.message
-              : 'request failed',
-          fetchedAtMs: Date.now(),
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // The next request is scheduled when the previous one answered or failed,
+    // so a slow answer is used and only one request is in flight.
+    const load = () => {
+      apiFetch(`/api/v1/config/push/${encodeURIComponent(pushId)}`)
+        .then(async (response) => {
+          if (!response.ok)
+            throw new Error(
+              `GET /api/v1/config/push/${pushId} — ${response.status}`,
+            )
+          const body: unknown = await response.json()
+          const data = parsePushStatus(body)
+          if (cancelled) return
+          setOutcome({ pushId, data, error: undefined })
+          if (!PUSH_TERMINAL.has(data.status))
+            timer = setTimeout(load, PUSH_POLL_INTERVAL)
         })
-      })
+        .catch((cause: unknown) => {
+          if (cancelled) return
+          // A failed poll keeps what the same push last returned.
+          setOutcome((prev) => ({
+            pushId,
+            data: prev?.pushId === pushId ? prev.data : undefined,
+            error:
+              cause instanceof Error && cause.message
+                ? cause.message
+                : 'request failed',
+          }))
+          timer = setTimeout(load, PUSH_POLL_INTERVAL)
+        })
+    }
+    load()
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
-  }, [key, pushId, pollTick])
+  }, [pushId])
 
   return {
-    status: pushId ? (current?.data ?? null) : null,
+    status: current?.data ?? null,
     loading: pushId !== null && current === null,
-    error: pushId ? (current?.error ?? null) : null,
+    error: current?.error ?? null,
   }
 }
 

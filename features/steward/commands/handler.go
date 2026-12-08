@@ -433,8 +433,10 @@ func (h *Handler) RegisterHandler(cmdType cpTypes.CommandType, handler CommandFu
 }
 
 // RegisterRelayResponseHandler registers a command handler for CommandRelayResponse
-// that dispatches incoming relay responses to the waiting per-execution Relay.
-// Call once after creating the Handler (Issue #1675).
+// that dispatches incoming relay responses to the per-execution Relay named by
+// execution_id; the Relay matches the answer to its waiting request. Call once
+// after creating a normal Handler (Issue #1675); a locked handler refuses
+// relay_response before dispatch and does not register it.
 func (h *Handler) RegisterRelayResponseHandler() {
 	h.RegisterHandler(cpTypes.CommandRelayResponse, func(_ context.Context, cmd *cpTypes.Command) error {
 		execID, _ := cmd.Params["execution_id"].(string)

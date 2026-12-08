@@ -76,6 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A person's library script run names the exact version it runs. `POST /api/v1/runs/script`
+  refuses a request with an empty or missing `script_version` (`400` `MISSING_SCRIPT_VERSION`)
+  and one that is not a single exact version, such as `latest`, a leading `v` or build metadata
+  (`400` `INVALID_SCRIPT_VERSION`), before anything is created. The web Run panel's confirm step
+  shows the version and the request sends it; a script with no version cannot be run from the
+  panel. `cfg steward run-script` requires `--version` and fails before any request without it.
+  A version published between the operator's choice and the run never runs in its place
+  (Issue #6857).
+
 - Creating and changing a workflow trigger have their own permissions. `POST /api/v1/triggers`
   needs `trigger:create` and `PUT /api/v1/triggers/{id}` needs `trigger:update`; the other eight
   trigger routes keep `trigger:manage`. Holders of `trigger:manage` need `trigger:create` and

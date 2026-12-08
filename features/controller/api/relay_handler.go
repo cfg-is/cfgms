@@ -5,12 +5,17 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	pathpkg "path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,7 +55,27 @@ type RelayHandler struct {
 	// versions chooses the signing payload version from the target steward's
 	// connection. Nil signs every relay_response over v2.
 	versions cpTypes.SigningVersionSource
+	// permissions narrows each grant's scope to what a script run may hold in the
+	// grant's tenant (ADR-036 Amendment 3). Nil refuses every relay request.
+	permissions RunPermissionFilter
+	// requestTimeout bounds each relayed request; the steward stops waiting for an
+	// answer after relayRequestTimeout.
+	requestTimeout time.Duration
+
+	// inFlight holds the (device, execution) pairs with a relayed request being
+	// served. A steward relays one request at a time per execution, so a second
+	// concurrent one is never legitimate and would only hold another stream and
+	// admission slot.
+	inFlightMu sync.Mutex
+	inFlight   map[relayExecutionKey]struct{}
 }
+
+// relayExecutionKey names one script execution on one device.
+type relayExecutionKey struct{ deviceID, executionID string }
+
+// relayRequestTimeout is how long a relayed request may run: the steward stops
+// waiting for its answer after 30 seconds.
+const relayRequestTimeout = 30 * time.Second
 
 // RelayOriginSource decides whether a relay_response belongs to an open
 // execution an operator started on that steward. The dispatcher implements it.
@@ -62,6 +87,11 @@ type RelayOriginSource interface {
 
 // SetRelayOriginSource binds the source of the operator-origin marker.
 func (h *RelayHandler) SetRelayOriginSource(src RelayOriginSource) { h.origins = src }
+
+// SetRunPermissionFilter binds the rule that narrows each relay principal's
+// permissions to the run-grantable part of its grant (the controller's *Server).
+// Unset, every relay request is refused.
+func (h *RelayHandler) SetRunPermissionFilter(f RunPermissionFilter) { h.permissions = f }
 
 // SetSigningVersionSource binds the source that chooses each relay_response's
 // signing payload version from the target steward's connection: v1 for a
@@ -78,111 +108,254 @@ func NewRelayHandler(
 	logger logging.Logger,
 ) *RelayHandler {
 	return &RelayHandler{
-		controlPlane: controlPlane,
-		runManager:   runManager,
-		apiHandler:   apiHandler,
-		signer:       signer,
-		logger:       logger,
+		controlPlane:   controlPlane,
+		runManager:     runManager,
+		apiHandler:     apiHandler,
+		signer:         signer,
+		logger:         logger,
+		requestTimeout: relayRequestTimeout,
 	}
 }
 
-// Start subscribes to EventRelayRequest events. Returns when ctx is cancelled.
+// Start subscribes handleRelayEvent to EventRelayRequest events and returns at
+// once: the subscription is registered with the control plane, which does not tie
+// it to ctx. A control plane restart drops it, so Start is called on each start.
 func (h *RelayHandler) Start(ctx context.Context) error {
 	return h.controlPlane.SubscribeEvents(ctx, &cpTypes.EventFilter{
 		EventTypes: []cpTypes.EventType{cpTypes.EventRelayRequest},
 	}, h.handleRelayEvent)
 }
 
+// relayRequest is one relay_request read from its event. deviceID is the
+// mTLS-verified event.StewardID, never a field of the message body.
+type relayRequest struct {
+	deviceID    string
+	executionID string
+	seq         float64
+	method      string
+	path        string
+	bodyB64     string
+	body        []byte
+	headers     map[string]interface{}
+}
+
+// relayMethods are the HTTP methods a script may relay.
+var relayMethods = map[string]bool{
+	http.MethodGet: true, http.MethodPost: true, http.MethodPut: true,
+	http.MethodPatch: true, http.MethodDelete: true,
+}
+
+// relayPathPrefix is the only path space a script may relay to.
+const relayPathPrefix = "/api/v1/"
+
 // handleRelayEvent processes a single EventRelayRequest:
-//  1. Extracts deviceID (from event.StewardID — trusted) and executionID.
-//  2. Validates the grant keyed on (deviceID, executionID).
-//  3. Constructs a scoped, non-admin Principal from the grant.
-//  4. Routes the embedded HTTP request through the REST handler.
+//  1. Reads deviceID (from event.StewardID — trusted) and the request fields.
+//  2. Refuses a method, path or body a script may not relay.
+//  3. Validates the grant keyed on (deviceID, executionID) and builds a scoped,
+//     non-admin Principal holding only the run-grantable part of its scope.
+//  4. Routes the embedded HTTP request through the REST handler, locked to the
+//     grant's tenant.
 //  5. Sends the response back as CommandRelayResponse.
 func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Event) error {
 	if event.Type != cpTypes.EventRelayRequest {
 		return nil
 	}
-
-	// Device identity from mTLS-verified StewardID — never from the message body.
-	deviceID := event.StewardID
-	if deviceID == "" {
-		h.logger.Warn("relay: received relay_request with empty steward_id — ignoring")
+	rr, ok := h.readRelayRequest(event)
+	if !ok {
 		return nil
 	}
-
-	if event.Details == nil {
-		h.logger.Warn("relay: relay_request has no details", "device_id", logging.SanitizeLogValue(deviceID))
-		return nil
+	if status := h.validateRelayRequest(rr); status != 0 {
+		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, status)
 	}
-
-	executionID, _ := event.Details["execution_id"].(string)
-	seq, _ := event.Details["sequence"].(float64)
-	method, _ := event.Details["method"].(string)
-	path, _ := event.Details["path"].(string)
-	bodyB64, _ := event.Details["body"].(string)
-
-	if executionID == "" || method == "" || path == "" {
-		h.logger.Warn("relay: missing required fields in relay_request",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"execution_id", logging.SanitizeLogValue(executionID))
-		return h.sendErrorResponse(ctx, deviceID, event.StewardID, executionID, seq, http.StatusBadRequest)
+	release, ok := h.acquireExecution(rr)
+	if !ok {
+		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, http.StatusTooManyRequests)
 	}
-
-	// Validate grant — keyed on (deviceID, executionID) so cross-device spoofing fails.
-	grant, err := h.runManager.LookupGrant(deviceID, executionID)
-	if err != nil {
-		h.logger.Info("relay: grant not found or consumed",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"execution_id", logging.SanitizeLogValue(executionID),
-			"error", err)
-		return h.sendErrorResponse(ctx, deviceID, event.StewardID, executionID, seq, http.StatusForbidden)
+	defer release()
+	principal, status := h.relayPrincipal(ctx, rr)
+	if principal == nil {
+		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, status)
 	}
-
-	// Construct scope-limited Principal. TenantID comes from the grant
-	// (set at dispatch time from device registration) — not from the event body.
-	// AssuranceMachine is deliberate: it makes the relay-script principal fail every
-	// Assurance >= AssuranceBasic check by construction (ADR-021, Issue #2780).
-	// GlobalScope: false confines the relay principal to its tenant subtree.
-	principal := &Principal{
-		Channel:     AuthChannelRelay,
-		ID:          fmt.Sprintf("relay:%s:%s", deviceID, executionID),
-		Name:        fmt.Sprintf("relay-script:%s", deviceID),
-		Assurance:   session.AssuranceMachine,
-		GlobalScope: false,
-		Permissions: grant.Scope,
-		TenantID:    grant.TenantID,
-	}
-
-	// Decode request body.
-	body, _ := base64.StdEncoding.DecodeString(bodyB64)
-
-	// Build the synthetic HTTP request.
-	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
-	} else {
-		bodyReader = http.NoBody
-	}
-	req, err := http.NewRequestWithContext(ctx, method, path, bodyReader)
+	reqCtx, cancel := context.WithTimeout(ctx, h.requestTimeout)
+	defer cancel()
+	req, err := h.buildRelayHTTPRequest(reqCtx, rr, principal)
 	if err != nil {
 		h.logger.Error("relay: build request failed",
-			"device_id", logging.SanitizeLogValue(deviceID),
-			"path", logging.SanitizeLogValue(path),
-			"error", err)
-		return h.sendErrorResponse(ctx, deviceID, event.StewardID, executionID, seq, http.StatusInternalServerError)
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"path", logging.SanitizeLogValue(rr.path),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return h.sendErrorResponse(ctx, rr.deviceID, rr.executionID, rr.seq, http.StatusInternalServerError)
 	}
+	return h.serveRelayRequest(ctx, rr, req)
+}
 
-	// Copy only safe headers from the relay event. Auth tokens, correlation IDs, and
-	// routing headers are stripped so a script cannot forge audit entries or widen scope.
-	safeHeaders := map[string]bool{"content-type": true, "accept": true}
-	if headers, ok := event.Details["headers"].(map[string]interface{}); ok {
-		for k, v := range headers {
-			if safeHeaders[strings.ToLower(k)] {
-				if vs, ok := v.(string); ok {
-					req.Header.Set(k, vs)
-				}
-			}
+// readRelayRequest reads the relay fields from event. It reports false, after
+// logging, for an event with no steward id or no details: there is no one to answer.
+func (h *RelayHandler) readRelayRequest(event *cpTypes.Event) (*relayRequest, bool) {
+	if event.StewardID == "" {
+		h.logger.Warn("relay: received relay_request with empty steward_id — ignoring")
+		return nil, false
+	}
+	if event.Details == nil {
+		h.logger.Warn("relay: relay_request has no details", "device_id", logging.SanitizeLogValue(event.StewardID))
+		return nil, false
+	}
+	rr := &relayRequest{deviceID: event.StewardID}
+	rr.executionID, _ = event.Details["execution_id"].(string)
+	rr.seq, _ = event.Details["sequence"].(float64)
+	rr.method, _ = event.Details["method"].(string)
+	rr.path, _ = event.Details["path"].(string)
+	rr.bodyB64, _ = event.Details["body"].(string)
+	rr.headers, _ = event.Details["headers"].(map[string]interface{})
+	return rr, true
+}
+
+// validateRelayRequest returns the status that refuses rr, or 0 when it may be
+// routed: every required field is present, the method is a relayable one, the path
+// is an origin-form request URI under /api/v1/ and the body is valid base64. It
+// decodes the body into rr.body.
+func (h *RelayHandler) validateRelayRequest(rr *relayRequest) int {
+	status, reason := 0, ""
+	switch {
+	case rr.executionID == "" || rr.method == "" || rr.path == "":
+		status, reason = http.StatusBadRequest, "missing_field"
+	case !relayMethods[rr.method]:
+		status, reason = http.StatusMethodNotAllowed, "method_not_relayable"
+	case !relayPathAllowed(rr.path):
+		status, reason = http.StatusBadRequest, "path_not_relayable"
+	default:
+		body, err := base64.StdEncoding.DecodeString(rr.bodyB64)
+		if err != nil {
+			status, reason = http.StatusBadRequest, "body_not_base64"
+		}
+		rr.body = body
+	}
+	if status != 0 {
+		h.logger.Warn("relay: relay_request refused",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"reason", reason)
+	}
+	return status
+}
+
+// acquireExecution marks rr's (device, execution) as in flight and returns the
+// function that clears it. It reports false, after logging, when a request for the
+// same pair is already in flight.
+func (h *RelayHandler) acquireExecution(rr *relayRequest) (func(), bool) {
+	key := relayExecutionKey{deviceID: rr.deviceID, executionID: rr.executionID}
+	h.inFlightMu.Lock()
+	defer h.inFlightMu.Unlock()
+	if _, busy := h.inFlight[key]; busy {
+		h.logger.Warn("relay: concurrent relay_request for one execution refused",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID))
+		return nil, false
+	}
+	if h.inFlight == nil {
+		h.inFlight = make(map[relayExecutionKey]struct{})
+	}
+	h.inFlight[key] = struct{}{}
+	return func() {
+		h.inFlightMu.Lock()
+		delete(h.inFlight, key)
+		h.inFlightMu.Unlock()
+	}, true
+}
+
+// relayPathAllowed reports whether path is an origin-form request URI (a path and
+// optional query, no scheme, no host) whose path lies under /api/v1/.
+func relayPathAllowed(path string) bool {
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	u, err := url.ParseRequestURI(path)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" {
+		return false
+	}
+	return strings.HasPrefix(u.Path, relayPathPrefix) && strings.HasPrefix(pathpkg.Clean(u.Path)+"/", relayPathPrefix)
+}
+
+// relayPrincipal looks up the grant for (deviceID, executionID) and builds the
+// relay principal from it. On refusal it returns nil and the status to answer:
+// 403 for a missing, consumed or expired grant, 503 when the run permission rule
+// is not wired or the tenant's assurance policy cannot be read.
+func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*Principal, int) {
+	grant, err := h.runManager.LookupGrant(rr.deviceID, rr.executionID)
+	if err != nil {
+		h.logger.Info("relay: grant not found or consumed",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, http.StatusForbidden
+	}
+	if h.permissions == nil {
+		h.logger.Error("relay: run permission rule not wired; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID))
+		return nil, http.StatusServiceUnavailable
+	}
+	// Decided on every call, so a tenant policy that adds a presence tap to a
+	// permission takes it away from running scripts on their next call.
+	perms, err := h.permissions.RunGrantablePermissions(ctx, grant.TenantID, grant.Scope)
+	if err != nil {
+		h.logger.Error("relay: run permissions could not be decided; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, http.StatusServiceUnavailable
+	}
+	if perms == nil {
+		perms = []string{}
+	}
+	// TenantID comes from the grant (set at dispatch time from device registration),
+	// not from the event body. AssuranceMachine is deliberate: it makes the
+	// relay-script principal fail every Assurance >= AssuranceBasic check by
+	// construction (ADR-021, Issue #2780). GlobalScope: false and the exact-tenant
+	// lock confine it to the grant's tenant alone.
+	return &Principal{
+		Channel:     AuthChannelRelay,
+		ID:          fmt.Sprintf("relay:%s:%s", rr.deviceID, rr.executionID),
+		Name:        fmt.Sprintf("relay-script:%s", rr.deviceID),
+		Assurance:   session.AssuranceMachine,
+		GlobalScope: false,
+		Permissions: perms,
+		TenantID:    grant.TenantID,
+	}, 0
+}
+
+// relaySafeHeaders are the only request headers copied from a relay event. Auth
+// tokens, correlation IDs and routing headers are dropped so a script cannot forge
+// audit entries or widen scope.
+var relaySafeHeaders = map[string]bool{"content-type": true, "accept": true}
+
+// relayRemoteAddrPrefix starts the synthetic RemoteAddr of a relay request. It
+// contains no colon and is not an IP, so no real client address equals it and the
+// address parsers return it whole.
+const relayRemoteAddrPrefix = "relay-device-"
+
+// relayRemoteAddr is the synthetic RemoteAddr of a relay request from deviceID: one
+// auth-defense bucket per device, so one script's failures do not throttle the
+// relay calls of every other steward. The id is hashed, so a script cannot choose
+// the value beyond its own device id.
+func relayRemoteAddr(deviceID string) string {
+	sum := sha256.Sum256([]byte(deviceID))
+	return relayRemoteAddrPrefix + hex.EncodeToString(sum[:16])
+}
+
+// buildRelayHTTPRequest builds the synthetic HTTP request for rr carrying principal,
+// locked to the principal's tenant.
+func (h *RelayHandler) buildRelayHTTPRequest(ctx context.Context, rr *relayRequest, principal *Principal) (*http.Request, error) {
+	var bodyReader io.Reader = http.NoBody
+	if len(rr.body) > 0 {
+		bodyReader = bytes.NewReader(rr.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, rr.method, rr.path, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.RemoteAddr = relayRemoteAddr(rr.deviceID)
+	for k, v := range rr.headers {
+		if vs, ok := v.(string); ok && relaySafeHeaders[strings.ToLower(k)] {
+			req.Header.Set(k, vs)
 		}
 	}
 
@@ -196,9 +369,12 @@ func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Even
 	// authentication middleware sets for every other credential, so scope-based
 	// tenant checks judge it the same way (Issue #4665).
 	reqCtx = context.WithValue(reqCtx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(principal.TenantID))
-	req = req.WithContext(reqCtx)
+	reqCtx = ctxkeys.WithExactTenantLock(reqCtx, principal.TenantID)
+	return req.WithContext(reqCtx), nil
+}
 
-	// Route through the existing REST handler (requirePermission checks Permissions).
+// serveRelayRequest routes req through the REST handler and sends its response.
+func (h *RelayHandler) serveRelayRequest(ctx context.Context, rr *relayRequest, req *http.Request) error {
 	rw := httptest.NewRecorder()
 	h.apiHandler.ServeHTTP(rw, req)
 	resp := rw.Result()
@@ -206,7 +382,6 @@ func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Even
 
 	respBody, _ := io.ReadAll(resp.Body)
 
-	// Flatten response headers to map[string]interface{}.
 	respHeaders := make(map[string]interface{}, len(resp.Header))
 	for k, vs := range resp.Header {
 		if len(vs) > 0 {
@@ -214,12 +389,12 @@ func (h *RelayHandler) handleRelayEvent(ctx context.Context, event *cpTypes.Even
 		}
 	}
 
-	return h.sendRelayResponse(ctx, deviceID, executionID, seq, resp.StatusCode, respHeaders, respBody)
+	return h.sendRelayResponse(ctx, rr.deviceID, rr.executionID, rr.seq, resp.StatusCode, respHeaders, respBody)
 }
 
 // sendErrorResponse sends a CommandRelayResponse with the given HTTP status code
 // and no body. Used for grant validation failures and malformed requests.
-func (h *RelayHandler) sendErrorResponse(ctx context.Context, targetSteward, _, executionID string, seq float64, statusCode int) error {
+func (h *RelayHandler) sendErrorResponse(ctx context.Context, targetSteward, executionID string, seq float64, statusCode int) error {
 	return h.sendRelayResponse(ctx, targetSteward, executionID, seq, statusCode, nil, []byte(http.StatusText(statusCode)))
 }
 

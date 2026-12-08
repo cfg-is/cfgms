@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -345,6 +346,25 @@ func (s *Server) validateRequestBody(validator *security.EnhancedValidator, resu
 	return nil
 }
 
+// publishJSONStringRunes is the per-string cap of the script publish bodies. The
+// writer allows 1 MiB of content, so the default 64 KiB cap would make a larger
+// script unpublishable; the handler and the writer enforce the real limits, this
+// only has to stay above them.
+const publishJSONStringRunes = 2 << 20
+
+// scriptPublishPathPattern matches POST /api/v1/scripts and
+// POST /api/v1/scripts/{id}/versions, anchored so no other path gets the raised cap.
+var scriptPublishPathPattern = regexp.MustCompile(`^/api/v1/scripts$|^/api/v1/scripts/[^/]+/versions$`)
+
+// jsonBodyRules returns the ValidateJSON rules for a request path.
+func jsonBodyRules(path string) []string {
+	rules := []string{"required"}
+	if scriptPublishPathPattern.MatchString(path) {
+		rules = append(rules, "max_string_length:"+strconv.Itoa(publishJSONStringRunes))
+	}
+	return rules
+}
+
 // validateJSONBody validates JSON request bodies with endpoint-specific rules
 func (s *Server) validateJSONBody(validator *security.EnhancedValidator, result *security.ValidationResult, body []byte, path string) error {
 	// Parse JSON for field-level validation
@@ -356,7 +376,7 @@ func (s *Server) validateJSONBody(validator *security.EnhancedValidator, result 
 	}
 
 	// First validate JSON structure after successful parsing
-	validator.ValidateJSON(result, "body", string(body), "required")
+	validator.ValidateJSON(result, "body", string(body), jsonBodyRules(path)...)
 
 	if !result.Valid {
 		return nil // Don't continue with invalid JSON structure

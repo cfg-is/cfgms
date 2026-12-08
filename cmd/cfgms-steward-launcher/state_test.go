@@ -3,10 +3,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
 // TestKnownGood_PersistsAndReloads verifies AC1: the known-good marker
@@ -350,5 +357,117 @@ func TestLayout_StateJSONCorruption_DoesNotFallBack(t *testing.T) {
 	_, err := l.ReadCurrent()
 	if err == nil {
 		t.Fatal("ReadCurrent must surface the state.json parse error, not silently fall back to current.txt")
+	}
+}
+
+// holdStateLock takes the state lock as another process would and returns its
+// release; cleanup releases it too if the test fails first.
+func holdStateLock(t *testing.T, l Layout) func() {
+	t.Helper()
+	unlock, err := atomicfile.LockFile(context.Background(), l.StateLockPath())
+	if err != nil {
+		t.Fatalf("LockFile: %v", err)
+	}
+	t.Cleanup(unlock)
+	return unlock
+}
+
+// readStateBytes reads state.json with share flags that never block a writer's rename.
+func readStateBytes(t *testing.T, l Layout) []byte {
+	t.Helper()
+	raw, err := atomicfile.ReadFile(l.StatePath())
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	return raw
+}
+
+// runWhileStateLocked holds the state lock, starts op, checks that for about
+// 300ms op neither returns nor changes state.json, then releases the lock and
+// requires op to return nil. op has always returned before a failure is reported.
+func runWhileStateLocked(t *testing.T, l Layout, op func() error) {
+	t.Helper()
+	before := readStateBytes(t, l)
+	unlock := holdStateLock(t, l)
+	done := make(chan error, 1)
+	go func() { done <- op() }()
+	var failure string
+	returned := false
+	var opErr error
+	for end := time.Now().Add(300 * time.Millisecond); failure == "" && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		select {
+		case opErr = <-done:
+			returned = true
+			failure = fmt.Sprintf("op returned %v while the state lock was held", opErr)
+			continue
+		default:
+		}
+		if raw, err := atomicfile.ReadFile(l.StatePath()); err != nil || !bytes.Equal(raw, before) {
+			failure = fmt.Sprintf("state.json changed while the state lock was held (read error %v):\n%s", err, raw)
+		}
+	}
+	unlock()
+	if !returned {
+		select {
+		case opErr = <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("op did not return after the state lock was released")
+		}
+	}
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	if opErr != nil {
+		t.Fatalf("op after unlock: %v", opErr)
+	}
+}
+
+func assertPointers(t *testing.T, l Layout, wantCurrent, wantPrevious string) {
+	t.Helper()
+	cur, _ := l.ReadCurrent()
+	prev, _ := l.ReadPrevious()
+	if cur != wantCurrent || prev != wantPrevious {
+		t.Errorf("current/previous = %q/%q, want %q/%q", cur, prev, wantCurrent, wantPrevious)
+	}
+}
+
+func TestWriteCurrent_WaitsForStateLock(t *testing.T) {
+	l := newLayout(t)
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	runWhileStateLocked(t, l, func() error { return l.WriteCurrent("v2") })
+	assertPointers(t, l, "v2", "v1")
+}
+
+func TestRollback_WaitsForStateLock(t *testing.T) {
+	l := newLayout(t)
+	for _, v := range []string{"v1", "v2"} {
+		if err := l.WriteCurrent(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runWhileStateLocked(t, l, func() error { _, err := l.Rollback(); return err })
+	assertPointers(t, l, "v1", "v2")
+}
+
+func TestWriteCurrent_StateLockTimeout_ReturnsErrorAndWritesNothing(t *testing.T) {
+	l := newLayout(t)
+	for _, v := range []string{"v1", "v2"} {
+		if err := l.WriteCurrent(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.lockTimeout = 50 * time.Millisecond
+	before := readStateBytes(t, l)
+	holdStateLock(t, l)
+	if err := l.WriteCurrent("v3"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WriteCurrent under a held lock = %v, want context.DeadlineExceeded", err)
+	}
+	if _, err := l.Rollback(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Rollback under a held lock = %v, want context.DeadlineExceeded", err)
+	}
+	if after := readStateBytes(t, l); !bytes.Equal(after, before) {
+		t.Errorf("state.json changed:\nbefore %s\nafter  %s", before, after)
 	}
 }

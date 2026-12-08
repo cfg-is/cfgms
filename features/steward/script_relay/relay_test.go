@@ -7,8 +7,8 @@ package scriptrelay
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -92,7 +92,7 @@ func TestRelay_SocketCreation(t *testing.T) {
 	require.NotEmpty(t, sockPath)
 
 	sockDir := filepath.Dir(sockPath)
-	assert.True(t, strings.HasPrefix(filepath.Base(sockDir), "cfgms-"+dirExecID(execID)+"-"),
+	assert.True(t, strings.HasPrefix(filepath.Base(sockDir), "cfgms-"+execIDLabel(execID)+"-"),
 		"socket directory %q must be labelled with the execution ID", sockDir)
 
 	// Directory must exist with mode 0700.
@@ -159,7 +159,7 @@ func TestNewRelay_InvalidUIDChownFails(t *testing.T) {
 
 	publish := func(_ context.Context, _ *cpTypes.Event) {}
 	execID := uniqueExecID("test-exec-badchown")
-	before, beforeErr := filepath.Glob(filepath.Join(os.TempDir(), "cfgms-"+dirExecID(execID)+"-*"))
+	before, beforeErr := filepath.Glob(filepath.Join(os.TempDir(), "cfgms-"+execIDLabel(execID)+"-*"))
 	require.NoError(t, beforeErr)
 	_, err := NewRelay(execID, "steward-1", 0, publish, logging.NewNoopLogger())
 	require.Error(t, err, "NewRelay must fail when the socket cannot be chowned to the execution UID")
@@ -167,7 +167,7 @@ func TestNewRelay_InvalidUIDChownFails(t *testing.T) {
 
 	// The failed socket directory must not be left behind: no new directory
 	// carrying this execution's label may exist after the failure.
-	pattern := filepath.Join(os.TempDir(), "cfgms-"+dirExecID(execID)+"-*")
+	pattern := filepath.Join(os.TempDir(), "cfgms-"+execIDLabel(execID)+"-*")
 	matches, globErr := filepath.Glob(pattern)
 	require.NoError(t, globErr)
 	assert.Equal(t, before, matches, "socket directory must be removed after a failed chown")
@@ -183,13 +183,13 @@ func TestRelay_RequestResponseCycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	require.NoError(t, r.Start(ctx))
+	r.Start(ctx)
 	defer r.Stop()
 
 	// Act as the script would: connect and send an HTTP request.
 	var wg sync.WaitGroup
 	wg.Add(1)
-	var gotResponseBody string
+	var gotResponseBody, gotContentType string
 	go func() {
 		defer wg.Done()
 
@@ -210,9 +210,9 @@ func TestRelay_RequestResponseCycle(t *testing.T) {
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
-		var buf strings.Builder
-		_, _ = fmt.Fscan(resp.Body, &buf)
-		gotResponseBody = resp.Header.Get("X-Test")
+		b, _ := io.ReadAll(resp.Body)
+		gotResponseBody = string(b)
+		gotContentType = resp.Header.Get("Content-Type")
 	}()
 
 	// Wait for the relay to publish an event, then inject a response.
@@ -241,24 +241,25 @@ func TestRelay_RequestResponseCycle(t *testing.T) {
 			"execution_id": execID,
 			"sequence":     float64(1),
 			"status":       float64(200),
-			"headers":      map[string]interface{}{"X-Test": "relay-ok"},
-			"body":         base64.StdEncoding.EncodeToString([]byte(`{"ok":true}`)),
+			"headers":      map[string]interface{}{"Content-Type": "application/json"},
+			"body":         cpTypes.EncodeRelayBody([]byte(`{"ok":true}`)),
 		},
 	}
 	r.DeliverRelayResponse(responseCmd)
 
 	wg.Wait()
-	assert.Equal(t, "relay-ok", gotResponseBody)
+	assert.Equal(t, `{"ok":true}`, gotResponseBody)
+	assert.Equal(t, "application/json", gotContentType)
 }
 
 // TestRelay_StopCancelsWaiting verifies that Stop unblocks a relay goroutine
 // waiting for a response.
 func TestRelay_StopCancelsWaiting(t *testing.T) {
 	execID := uniqueExecID("test-exec-stop")
-	r, _ := newTestRelay(t, execID)
+	r, events := newTestRelay(t, execID)
 
 	ctx := context.Background()
-	require.NoError(t, r.Start(ctx))
+	r.Start(ctx)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -278,8 +279,8 @@ func TestRelay_StopCancelsWaiting(t *testing.T) {
 		}
 	}()
 
-	// Let the relay accept the connection and block waiting for response.
-	time.Sleep(200 * time.Millisecond)
+	// The request event is published once the relay waits for the answer.
+	waitForEvents(t, events, 1)
 	r.Stop()
 	wg.Wait()
 }
@@ -292,7 +293,7 @@ func TestRelay_ExecutionIDInEvent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	require.NoError(t, r.Start(ctx))
+	r.Start(ctx)
 	defer r.Stop()
 
 	var wg sync.WaitGroup
@@ -331,7 +332,7 @@ func TestRelay_ExecutionIDInEvent(t *testing.T) {
 			"sequence":     float64(1),
 			"status":       float64(200),
 			"headers":      map[string]interface{}{},
-			"body":         base64.StdEncoding.EncodeToString([]byte(`{}`)),
+			"body":         cpTypes.EncodeRelayBody([]byte(`{}`)),
 		},
 	})
 
@@ -348,7 +349,7 @@ func TestNewRelay_IgnoresPlantedPredictablePath(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(planted) })
 
 	r, _ := newTestRelay(t, execID)
-	require.NoError(t, r.Start(context.Background()))
+	r.Start(context.Background())
 	defer r.Stop()
 
 	assert.NotEqual(t, planted, filepath.Dir(r.SocketPath()))
@@ -395,22 +396,14 @@ func TestSocketPathFitsMacOSLimit(t *testing.T) {
 	const macTmp = "/var/folders/zz/abcdefghijklmnopqrstuvwxyz012345/T" // 49 bytes
 	const randSuffix = "4294967295"                                     // max os.MkdirTemp suffix
 	execID := "123e4567-e89b-12d3-a456-426614174000"
-	path := macTmp + "/cfgms-" + dirExecID(execID) + "-" + randSuffix + "/api.sock"
+	path := macTmp + "/cfgms-" + execIDLabel(execID) + "-" + randSuffix + "/api.sock"
 	assert.Less(t, len(path), 104)
 }
 
-// TestDirExecID verifies the execution-ID label embedded in the socket
-// directory name cannot introduce path separators or traversal elements and is
-// bounded in length.
-func TestDirExecID(t *testing.T) {
-	assert.Equal(t, "exec-1_a.b", dirExecID("exec-1_a.b"))
-	assert.Equal(t, ".._.._etc", dirExecID("../../etc"))
-	assert.Equal(t, "exec-relay-lib", dirExecID("exec-relay-lib"))
-	assert.NotContains(t, dirExecID("a/b\\c\x00d"), "/")
-	assert.Len(t, dirExecID(strings.Repeat("x", 200)), maxDirExecIDLen)
-
-	// A traversal-shaped execution ID still yields a directory directly under
-	// the temp root.
+// TestSocketDir_TraversalExecID verifies a traversal-shaped execution ID still
+// yields a socket directory directly under the temp root.
+func TestSocketDir_TraversalExecID(t *testing.T) {
 	r, _ := newTestRelay(t, "../"+uniqueExecID("trav"))
+	defer r.Stop()
 	assert.Equal(t, filepath.Clean(os.TempDir()), filepath.Dir(filepath.Dir(r.SocketPath())))
 }

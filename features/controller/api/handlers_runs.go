@@ -89,7 +89,7 @@ type execCommandSignature struct {
 type postRunScriptRequest struct {
 	Target        string            `json:"target"`         // fleet selector string
 	ScriptID      string            `json:"script_id"`      // script identifier in the library
-	ScriptVersion string            `json:"script_version"` // optional; empty = latest
+	ScriptVersion string            `json:"script_version"` // required: the exact library version to run; never resolved to latest
 	Shell         string            `json:"shell"`          // optional shell override
 	Params        map[string]string `json:"params"`         // script parameters
 }
@@ -514,12 +514,45 @@ func (s *Server) decodeRunScriptRequest(w http.ResponseWriter, r *http.Request) 
 		s.writeErrorResponse(w, http.StatusBadRequest, "script_id is required", "MISSING_SCRIPT_ID")
 		return req, filter, false
 	}
+	if strings.TrimSpace(req.ScriptVersion) == "" {
+		s.writeMissingRunScriptVersion(w, req.ScriptID)
+		return req, filter, false
+	}
+	if !isExactScriptVersion(req.ScriptVersion) {
+		s.writeInvalidRunScriptVersion(w, req.ScriptID, req.ScriptVersion)
+		return req, filter, false
+	}
 	if req.Shell != "" && !allowedShells[req.Shell] {
 		s.writeUnsupportedRunShell(w, req.Shell)
 		return req, filter, false
 	}
 	filter, ok = s.parseRunTargetAndRequireFleet(w, req.Target)
 	return req, filter, ok
+}
+
+// writeMissingRunScriptVersion refuses a library run that names no script
+// version: a run executes only the exact version the operator named, never the
+// latest, so nothing is created.
+func (s *Server) writeMissingRunScriptVersion(w http.ResponseWriter, scriptID string) {
+	s.logger.Warn("Refusing library script run without a script_version",
+		"script_id", logging.SanitizeLogValue(scriptID))
+	s.writeErrorResponse(w, http.StatusBadRequest, "script_version is required", "MISSING_SCRIPT_VERSION")
+}
+
+// isExactScriptVersion reports whether v is one exact canonical library version:
+// it parses, carries no build metadata and prints back unchanged, so a tag such as
+// "latest", a range, a "v" prefix or a padded number never names a version.
+func isExactScriptVersion(v string) bool {
+	parsed, err := scriptmodule.ParseVersion(v)
+	return err == nil && parsed.BuildMeta == "" && parsed.String() == v
+}
+
+// writeInvalidRunScriptVersion refuses a script_version that is not one exact version.
+func (s *Server) writeInvalidRunScriptVersion(w http.ResponseWriter, scriptID, version string) {
+	s.logger.Warn("Refusing library script run with a script_version that is not an exact version",
+		"script_id", logging.SanitizeLogValue(scriptID),
+		"script_version", logging.SanitizeLogValue(version))
+	s.writeErrorResponse(w, http.StatusBadRequest, "script_version must be an exact version", "INVALID_SCRIPT_VERSION")
 }
 
 // resolveRunScriptTenant decides the tenant a library run acts in. A tenant-scoped
@@ -596,7 +629,8 @@ const scriptFileNameMax = 255
 const scriptFileNameSuffixMax = 1 + len(".yaml")
 
 // scriptRefFitsFileName reports whether the flat-file store's one file name for the
-// id and version (empty version reads "latest") fits scriptFileNameMax; a longer one
+// id and version (an empty version would read "latest"; the run route refuses one
+// before this check) fits scriptFileNameMax; a longer one
 // makes the file system fail with a name-too-long error rather than "not found".
 func scriptRefFitsFileName(id, version string) bool {
 	if version == "" {
@@ -611,7 +645,8 @@ func scriptRefFitsFileName(id, version string) bool {
 // failure, and one the store accepts (an interior "..", for instance) is never hidden.
 // The store refuses a NUL, leading or trailing whitespace, a leading or trailing dot,
 // a path separator, an absolute path (always led by a separator, so the separator
-// rule covers it) and a Windows drive-letter prefix. An empty version names the latest.
+// rule covers it) and a Windows drive-letter prefix. An empty value passes here; the
+// run route refuses an empty script_version before this check.
 //
 // This restates keysafe.ValidateLeafField (pkg/storage/providers/internal/keysafe/keysafe.go):
 // business code may not import a storage provider's internal package, and the handler
@@ -671,8 +706,10 @@ func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *po
 // readRunScript reads the version the run delivers from the tenant's library once.
 // It writes the refusal and returns ok=false when the tenant is empty (400), no
 // library is wired or its store failed the read (503), the script or version does
-// not exist (404, only for ErrScriptNotFound) or the stored record is damaged or
-// incomplete (500). Every message is generic.
+// not exist (404, for ErrScriptNotFound and for a stored record whose own version is
+// not the one named, as a case-insensitive file system or a misfiled record can
+// return) or the stored record is damaged or incomplete (500). Every message is
+// generic. The run is pinned only to the exact version the request named.
 func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
 	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
 		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
@@ -698,15 +735,30 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 	case err != nil:
 		s.writeRunScriptLibraryUnavailable(w, req, err.Error())
 		return nil, false
-	case vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil:
-		s.writeRunScriptReadFailed(w, req, "the library returned an incomplete script")
+	case !s.acceptRunScriptRecord(w, req, vs):
 		return nil, false
 	}
 	return vs, true
 }
 
+// acceptRunScriptRecord checks the record the library returned for the named key: an
+// incomplete record is a failed read (500), and a record whose own version is not the
+// one the request named is not found (404). It writes the refusal and returns false.
+func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *postRunScriptRequest, vs *scriptmodule.VersionedScript) bool {
+	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
+		s.writeRunScriptReadFailed(w, req, "the library returned an incomplete script")
+		return false
+	}
+	if vs.Metadata.Version.String() != req.ScriptVersion {
+		s.writeRunScriptNotFound(w, req, "the library returned another version than the one named")
+		return false
+	}
+	return true
+}
+
 // handlePostRunScript handles POST /api/v1/runs/script.
-// Reads the requested script version from the caller tenant's library once, pins
+// The request must name the exact script version (script_version is required and
+// never resolved to latest). Reads that version from the caller tenant's library once, pins
 // the run to it and fans out one QueuedExecution per matched steward.
 func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 	if s.runManager == nil || s.runExecutionQueue == nil {

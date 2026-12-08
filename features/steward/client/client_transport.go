@@ -1737,6 +1737,12 @@ func (c *TransportClient) setupCommandHandler(ctx context.Context, stewardID str
 	// the script module executor and publishes EventScriptCompleted (Issue #1669).
 	handler.RegisterExecuteScriptHandler()
 
+	// Register relay_response handler — delivers the controller's answer to a
+	// library script's API call to the per-execution relay waiting for it
+	// (Issue #1675). Not registered on a locked steward, which refuses
+	// relay_response and library scripts.
+	handler.RegisterRelayResponseHandler()
+
 	// Register open_terminal handler — steward dials out Terminal RPC and bridges
 	// it to a local PTY for an interactive admin session. (Issue #2760)
 	//

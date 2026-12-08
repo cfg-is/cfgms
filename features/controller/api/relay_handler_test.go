@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,6 +109,13 @@ func newRelayRunManager(t *testing.T) *controllerrun.Manager {
 	return controllerrun.NewManager(store, nil)
 }
 
+// relayRuleServer is a bare Server whose run permission rule reads the built-in
+// assurance registry only (no tenant policy store), for relay tests that do not
+// exercise tenant policy.
+func relayRuleServer() *Server {
+	return &Server{logger: logging.NewNoopLogger()}
+}
+
 // newRelayTestHandler returns an http.Handler that records the received
 // Principal and returns a 200 response with the principal's permissions as JSON.
 func newRelayTestHandler() http.Handler {
@@ -150,6 +158,7 @@ func TestRelayHandler_NoGrant_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -185,6 +194,7 @@ func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 	require.NoError(t, manager.ConsumeGrant("exec-consumed"))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -219,6 +229,7 @@ func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
 	require.NoError(t, manager.CreateGrant("device-B", "tenant-1", "exec-B", []string{"runs:read"}, time.Hour))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -255,6 +266,7 @@ func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 	// Use a handler that enforces "runs:write" permission.
 	apiHandler := newRelayForbiddenHandler("runs:write")
 	handler := NewRelayHandler(cp, manager, apiHandler, nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -289,6 +301,7 @@ func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 
 	// Use the test handler that returns the principal's permissions.
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -330,6 +343,7 @@ func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 	})
 
 	handler := NewRelayHandler(cp, manager, captureHandler, nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -362,6 +376,7 @@ func TestRelayHandler_ExpiredGrant_Returns403(t *testing.T) {
 	time.Sleep(10 * time.Millisecond) // ensure TTL has elapsed
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -405,6 +420,7 @@ func TestRelayHandler_AuthMiddlewareBypass(t *testing.T) {
 	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-bypass", []string{"runs:read"}, time.Hour))
 
 	handler := NewRelayHandler(cp, manager, wrapped, nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -434,6 +450,7 @@ func TestRelayHandler_IgnoresNonRelayEvents(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -495,11 +512,11 @@ func TestRunStore_GrantExpiry(t *testing.T) {
 	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
 }
 
-// TestRequirePermission_RelayPrincipal_ScopeEnforcedWhenRBACNil is a regression
-// guard for the Fix #2 (Issue #1675): relay scope must be enforced by requirePermission
-// even when s.rbacService is nil (OSS mode). Before the fix, the nil-rbacService
-// early-return bypassed all permission checks, granting relay scripts full access.
-func TestRequirePermission_RelayPrincipal_ScopeEnforcedWhenRBACNil(t *testing.T) {
+// TestRequirePermission_RelayPrincipal_RefusedWhenRBACNil: with no authorization
+// service a relay principal is refused like every other principal, never served on
+// "holds the permission" alone (which would skip the assurance floor, presence and
+// tenant isolation).
+func TestRequirePermission_RelayPrincipal_RefusedWhenRBACNil(t *testing.T) {
 	s := &Server{rbacService: nil, logger: logging.NewNoopLogger()}
 
 	var reached bool
@@ -507,21 +524,19 @@ func TestRequirePermission_RelayPrincipal_ScopeEnforcedWhenRBACNil(t *testing.T)
 		reached = true
 		w.WriteHeader(http.StatusOK)
 	})
-	handler := s.requirePermission("steward", "execute-scripts")(inner)
+	handler := s.requirePermission("steward", "read-scripts")(inner)
 
-	// Relay principal has only read-scripts — not execute-scripts.
-	relay := &Principal{Assurance: session.AssuranceMachine, Permissions: []string{"steward:read-scripts"}, TenantID: "t1"}
+	relay := &Principal{Channel: AuthChannelRelay, Assurance: session.AssuranceMachine, Permissions: []string{"steward:read-scripts"}, TenantID: "t1"}
 	ctx := context.WithValue(
 		context.WithValue(context.Background(), relayPrincipalKey, relay),
 		principalContextKey, relay)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/runs/script", nil).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/s1/scripts", nil).WithContext(ctx)
 
 	rw := httptest.NewRecorder()
 	handler.ServeHTTP(rw, req)
 
-	assert.Equal(t, http.StatusForbidden, rw.Code,
-		"relay scope must be enforced even when rbacService is nil")
-	assert.False(t, reached, "inner handler must not be reached when scope is insufficient")
+	assert.Equal(t, http.StatusServiceUnavailable, rw.Code)
+	assert.False(t, reached, "inner handler must not be reached without the authorization service")
 }
 
 // noopResponseRecorder satisfies httptest.ResponseRecorder contract for tests
@@ -545,6 +560,7 @@ func TestRelayHandler_ResponseSignedOverV2(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -605,6 +621,7 @@ func TestRelayHandler_ResponseVersionFollowsTheStewardConnection(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	handler := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), signer, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	handler.SetSigningVersionSource(commands.NewCapabilityResolver(reg, nil, logging.NewNoopLogger()))
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -673,6 +690,7 @@ func newRelaySignalsEnv(t *testing.T, stewardID string) *relaySignalsEnv {
 	manager := newRelayRunManager(t)
 	require.NoError(t, manager.CreateGrant(stewardID, "tenant-1", "exec-relay-signals", []string{"runs:read"}, time.Hour))
 	handler := NewRelayHandler(tracker.Track(server), manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
 	require.NoError(t, handler.Start(ctx))
 
 	return &relaySignalsEnv{client: client, handler: handler, tracker: tracker, reg: reg, received: received}
@@ -728,4 +746,101 @@ func TestRelayHandlerSignals_UndeliverableResponseCountsSendFailed(t *testing.T)
 	assert.Contains(t, out, `cfgms_command_send_total{command_type="relay_response",outcome="send_failed"} 1`+"\n")
 	assert.NotContains(t, out, `outcome="sent"`)
 	assert.Equal(t, 0, env.tracker.InFlight())
+}
+
+// TestRelayHandler_RequestHasDeadline: each relayed request runs under a deadline
+// (30 s by default, matching how long the steward waits), and a handler that
+// outlives it sees its context end.
+func TestRelayHandler_RequestHasDeadline(t *testing.T) {
+	assert.Equal(t, 30*time.Second, NewRelayHandler(&recordingControlPlane{}, newRelayRunManager(t), nil, nil, logging.NewNoopLogger()).requestTimeout)
+
+	cp := &recordingControlPlane{}
+	manager := newRelayRunManager(t)
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-deadline", []string{"steward:list"}, time.Hour))
+
+	var deadline time.Time
+	var hasDeadline bool
+	var ctxErr error
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadline, hasDeadline = r.Context().Deadline()
+		<-r.Context().Done()
+		ctxErr = r.Context().Err()
+		w.WriteHeader(http.StatusGatewayTimeout)
+	})
+	handler := NewRelayHandler(cp, manager, slow, nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.requestTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	require.NoError(t, handler.handleRelayEvent(context.Background(), &cpTypes.Event{
+		Type: cpTypes.EventRelayRequest, StewardID: "device-1", Timestamp: time.Now(),
+		Details: map[string]interface{}{
+			"execution_id": "exec-deadline", "sequence": float64(1), "method": "GET",
+			"path": "/api/v1/stewards", "headers": map[string]interface{}{}, "body": "",
+		},
+	}))
+	require.True(t, hasDeadline, "the relayed request must carry a deadline")
+	assert.WithinDuration(t, start.Add(50*time.Millisecond), deadline, 40*time.Millisecond)
+	assert.ErrorIs(t, ctxErr, context.DeadlineExceeded)
+	cmds := cp.SentCommands()
+	require.Len(t, cmds, 1, "the response is still sent after the request's deadline")
+	assert.Equal(t, float64(http.StatusGatewayTimeout), cmds[0].Command.Params["status"])
+}
+
+// TestRelayHandler_SecondConcurrentRequestForSameExecutionRefused: a steward relays
+// one request at a time per execution, so a second one in flight for the same
+// device and execution is refused with 429 without being routed; another execution
+// is not affected, and the slot frees when the first returns.
+func TestRelayHandler_SecondConcurrentRequestForSameExecutionRefused(t *testing.T) {
+	cp := &recordingControlPlane{}
+	manager := newRelayRunManager(t)
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-busy", []string{"steward:list"}, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-other", []string{"steward:list"}, time.Hour))
+
+	entered := make(chan string, 4)
+	release := make(chan struct{})
+	var routed atomic.Int64
+	blocking := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routed.Add(1)
+		entered <- r.URL.Path
+		if r.URL.Path == "/api/v1/block" {
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := NewRelayHandler(cp, manager, blocking, nil, logging.NewNoopLogger())
+	handler.SetRunPermissionFilter(relayRuleServer())
+
+	event := func(exec, path string) *cpTypes.Event {
+		return &cpTypes.Event{Type: cpTypes.EventRelayRequest, StewardID: "device-1", Timestamp: time.Now(),
+			Details: map[string]interface{}{"execution_id": exec, "sequence": float64(1), "method": "GET",
+				"path": path, "headers": map[string]interface{}{}, "body": ""}}
+	}
+	statusOf := func(exec string) []float64 {
+		var out []float64
+		for _, c := range cp.SentCommands() {
+			if c.Command.Params["execution_id"] == exec {
+				out = append(out, c.Command.Params["status"].(float64))
+			}
+		}
+		return out
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- handler.handleRelayEvent(context.Background(), event("exec-busy", "/api/v1/block")) }()
+	require.Equal(t, "/api/v1/block", <-entered)
+
+	require.NoError(t, handler.handleRelayEvent(context.Background(), event("exec-busy", "/api/v1/second")))
+	assert.Equal(t, []float64{http.StatusTooManyRequests}, statusOf("exec-busy"))
+	assert.Equal(t, int64(1), routed.Load(), "the second request must not be routed")
+
+	require.NoError(t, handler.handleRelayEvent(context.Background(), event("exec-other", "/api/v1/other")))
+	assert.Equal(t, []float64{http.StatusOK}, statusOf("exec-other"), "another execution is not affected")
+	<-entered
+
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, handler.handleRelayEvent(context.Background(), event("exec-busy", "/api/v1/third")))
+	assert.Equal(t, []float64{http.StatusTooManyRequests, http.StatusOK, http.StatusOK}, statusOf("exec-busy"),
+		"the slot frees when the first request returns")
 }

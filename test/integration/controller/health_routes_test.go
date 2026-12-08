@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -44,31 +43,31 @@ func repoRoot(t *testing.T) string {
 	return root
 }
 
-// freePort returns an available TCP port on localhost.
-func freePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return port
-}
+// healthTestControllerStartTimeout bounds how long the helper waits for ctrl.Start
+// to return and for the public API to answer its first health probe.
+const healthTestControllerStartTimeout = 30 * time.Second
 
 // newHealthTestControllerConfig builds a minimal real controller config (flatfile
 // storage, auto-generated certs) under t.TempDir(), mirroring
 // test/integration/session_store_test.go's newTestControllerConfig.
-func newHealthTestControllerConfig(t *testing.T, httpPort int) *controllerConfig.Config {
+//
+// The public API listener is "127.0.0.1:0": the controller binds it once in Start and
+// the caller reads the bound address back from ctrl.GetHTTPListenAddr(). The private
+// metrics listener needs a fixed port (config.ValidatePrivateListenerAddress), so
+// MetricsListenAddr is left empty here and startHealthTestControllerWithConfig fills
+// it from a listener it binds itself and hands to the controller. Only the hostname
+// of ExternalURL is checked, so it carries no port.
+func newHealthTestControllerConfig(t *testing.T) *controllerConfig.Config {
 	t.Helper()
 	root := t.TempDir()
 	certPath := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(certPath, 0755))
 	return &controllerConfig.Config{
-		ListenAddr:        fmt.Sprintf("127.0.0.1:%d", httpPort),
-		ExternalURL:       fmt.Sprintf("https://127.0.0.1:%d", httpPort),
-		MetricsListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)),
-		CertPath:          certPath,
-		DataDir:           filepath.Join(root, "data"),
-		AdminBundlePath:   filepath.Join(root, "admin.bundle.yaml"),
+		ListenAddr:      "127.0.0.1:0",
+		ExternalURL:     "https://127.0.0.1",
+		CertPath:        certPath,
+		DataDir:         filepath.Join(root, "data"),
+		AdminBundlePath: filepath.Join(root, "admin.bundle.yaml"),
 		Storage: &controllerConfig.StorageConfig{
 			Provider:     "flatfile",
 			FlatfileRoot: filepath.Join(root, "storage"),
@@ -90,25 +89,13 @@ func newHealthTestControllerConfig(t *testing.T, httpPort int) *controllerConfig
 	}
 }
 
-// waitForHealthControllerReadyOrErr polls GET /api/v1/health until the controller
-// answers, or fails fast if ctrl.Start returns a non-nil error early. ctrl.Start
-// itself returns nil once startup completes (the HTTP server keeps serving on its
-// own goroutine), so a nil read from errCh just means "startup finished" — not a
-// failure — and errCh must not be selected on again afterwards.
-func waitForHealthControllerReadyOrErr(t *testing.T, client *http.Client, base string, timeout time.Duration, errCh <-chan error) {
+// waitForHealthControllerReady polls GET /api/v1/health on base until the controller
+// answers below 500. It runs after ctrl.Start has returned nil, so the listeners are
+// already bound; the poll covers the serving goroutines coming up.
+func waitForHealthControllerReady(t *testing.T, client *http.Client, base string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if errCh != nil {
-			select {
-			case err := <-errCh:
-				if err != nil {
-					t.Fatalf("controller Start returned early: %v", err)
-				}
-				errCh = nil // already consumed the single buffered value
-			default:
-			}
-		}
 		resp, err := client.Get(base + "/api/v1/health")
 		if err == nil {
 			_ = resp.Body.Close()
@@ -141,13 +128,23 @@ func startHealthTestController(t *testing.T) (*server.Server, string, string, *h
 func startHealthTestControllerWithConfig(t *testing.T, beforeStart func(cfg *controllerConfig.Config)) (*server.Server, *controllerConfig.Config, string, string, *http.Client) {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
-	cfg := newHealthTestControllerConfig(t, freePort(t))
+	cfg := newHealthTestControllerConfig(t)
+
+	// Bind the private metrics listener here, once, and hand it to the controller
+	// below: picking a port, closing it and letting Start bind it again would leave a
+	// window in which another process on the host can take it. Once Start succeeds the
+	// controller owns the listener; if Start fails the test still does. Closing it a
+	// second time after the controller closed it is harmless.
+	metricsListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err, "bind private metrics listener")
+	t.Cleanup(func() { _ = metricsListener.Close() })
+	cfg.MetricsListenAddr = metricsListener.Addr().String()
 
 	// First-run initialization (`controller --init`, features/controller/initialization.Run)
 	// creates the CA and writes the init marker server.New's guard requires — real
 	// controllers refuse to start without it (Issue #4208's test must go through the
 	// same bootstrap a production controller does, not bypass it).
-	_, err := initialization.Run(cfg, logging.NewNoopLogger())
+	_, err = initialization.Run(cfg, logging.NewNoopLogger())
 	require.NoError(t, err, "initialization.Run")
 
 	if beforeStart != nil {
@@ -157,8 +154,32 @@ func startHealthTestControllerWithConfig(t *testing.T, beforeStart func(cfg *con
 	ctrl, err := server.New(cfg, logging.NewNoopLogger())
 	require.NoError(t, err, "server.New")
 
+	apiServer := ctrl.GetAPIServer()
+	require.NotNil(t, apiServer, "controller API server")
+	apiServer.SetMetricsListener(metricsListener)
+
+	// ctrl.Start binds both listeners synchronously and returns nil once startup is
+	// done, so the bound public address is only readable after it has returned.
 	errCh := make(chan error, 1)
 	go func() { errCh <- ctrl.Start() }()
+	select {
+	case err := <-errCh:
+		require.NoError(t, err, "controller Start")
+	case <-time.After(healthTestControllerStartTimeout):
+		t.Fatalf("controller Start did not return within %v", healthTestControllerStartTimeout)
+	}
+	t.Cleanup(func() {
+		if err := ctrl.Stop(); err != nil && !strings.Contains(err.Error(), "not running") {
+			t.Logf("controller Stop: %v", err)
+		}
+	})
+
+	publicAddr := ctrl.GetHTTPListenAddr()
+	_, publicPort, err := net.SplitHostPort(publicAddr)
+	require.NoError(t, err, "parse bound public API address %q", publicAddr)
+	require.NotEqual(t, "0", publicPort, "public API listener must report its bound port")
+	base := "https://" + publicAddr
+	metricsBase := "https://" + apiServer.GetMetricsListenAddr()
 
 	certMgr := ctrl.GetCertificateManager()
 	require.NotNil(t, certMgr, "controller certificate manager")
@@ -189,17 +210,39 @@ func startHealthTestControllerWithConfig(t *testing.T, beforeStart func(cfg *con
 		},
 	}
 
-	base := fmt.Sprintf("https://%s", cfg.ListenAddr)
-	metricsBase := fmt.Sprintf("https://%s", cfg.MetricsListenAddr)
-	waitForHealthControllerReadyOrErr(t, client, base, 30*time.Second, errCh)
-
-	t.Cleanup(func() {
-		if err := ctrl.Stop(); err != nil && !strings.Contains(err.Error(), "not running") {
-			t.Logf("controller Stop: %v", err)
-		}
-	})
+	waitForHealthControllerReady(t, client, base, healthTestControllerStartTimeout)
 
 	return ctrl, cfg, base, metricsBase, client
+}
+
+// TestStartHealthTestController_BindsListenersOnce pins how the shared helper starts
+// the controller: the public API listener is configured as port 0 and bound once by
+// Start, the URLs the helper returns come from the addresses the controller actually
+// bound, and both listeners serve. A helper that picks a port, closes it and writes it
+// into the config (so another process can take it before Start) fails the first check.
+func TestStartHealthTestController_BindsListenersOnce(t *testing.T) {
+	ctrl, cfg, base, metricsBase, client := startHealthTestControllerWithConfig(t, nil)
+
+	_, configuredPort, err := net.SplitHostPort(cfg.ListenAddr)
+	require.NoError(t, err, "parse configured ListenAddr %q", cfg.ListenAddr)
+	assert.Equal(t, "0", configuredPort, "the public listener must be configured as port 0 so Start binds it once")
+
+	assert.Equal(t, "https://"+ctrl.GetHTTPListenAddr(), base, "public base URL must come from the bound address")
+	_, boundPort, err := net.SplitHostPort(strings.TrimPrefix(base, "https://"))
+	require.NoError(t, err, "parse public base URL %q", base)
+	assert.NotEqual(t, "0", boundPort, "public base URL must carry the bound port")
+
+	assert.Equal(t, "https://"+cfg.MetricsListenAddr, metricsBase, "metrics base URL must be the listener the helper bound")
+
+	health, err := client.Get(base + "/api/v1/health")
+	require.NoError(t, err)
+	_ = health.Body.Close()
+	assert.Less(t, health.StatusCode, http.StatusInternalServerError, "public health route must answer")
+
+	metrics, err := client.Get(metricsBase + "/api/v1/health/metrics")
+	require.NoError(t, err)
+	_ = metrics.Body.Close()
+	assert.Equal(t, http.StatusOK, metrics.StatusCode, "private metrics route must answer")
 }
 
 // TestHealthDetailRoutes_EndToEnd is the AC2 [REQUIRED TEST]: cfg controller status,

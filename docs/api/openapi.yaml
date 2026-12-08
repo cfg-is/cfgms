@@ -783,7 +783,13 @@ paths:
         optional shell must be one of bash, sh, powershell, pwsh or cmd; any other
         value is rejected with 400 UNSUPPORTED_SHELL. The error message lists the
         allowed shells and never echoes control characters from the submitted
-        value. A missing script_id is 400 MISSING_SCRIPT_ID. The script is read
+        value. A missing script_id is 400 MISSING_SCRIPT_ID. script_version is
+        required and names the exact version to run; there is no latest. An
+        empty or missing script_version is 400 MISSING_SCRIPT_VERSION, and one
+        that is not a single exact version (latest, a leading v, a range, a
+        missing part or build metadata) is 400 INVALID_SCRIPT_VERSION; both are
+        refused after the script_id check and before the shell, target, tenant
+        and library are checked, and nothing is created. The script is read
         once from the caller's tenant library before the run is created, and the
         run is pinned to the version read: every matched steward receives exactly
         that version or nothing. A tenant-scoped caller runs in its own tenant
@@ -798,7 +804,8 @@ paths:
         outside the tenant's subtree is 403 FORBIDDEN. A root-scoped caller that
         names no tenant is 400 TENANT_REQUIRED. The run is authorized when it is queued: a crossing that ends before an
         offline device connects does not withdraw an execution already queued. A script or script_version that
-        does not exist, or that cannot name a stored script, is 404
+        does not exist, a stored record whose own version is not the one named,
+        or a script_id that cannot name a stored script, is 404
         SCRIPT_NOT_FOUND and creates no run. A library read that fails for any
         other reason is 500 INTERNAL_ERROR with the generic message Failed to
         read script. A controller with no script library configured answers 503
@@ -825,7 +832,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [script_id]
+              required: [script_id, script_version]
               properties:
                 target:
                   type: string
@@ -834,7 +841,13 @@ paths:
                   type: string
                 script_version:
                   type: string
-                  description: Empty means the latest version at the time of the request
+                  pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+                  example: 1.2.0
+                  description: >-
+                    Required. The exact library version to run, major.minor.patch
+                    or major.minor.patch-prerelease. Empty or missing is 400
+                    MISSING_SCRIPT_VERSION; any other form (latest, a leading v,
+                    a range, build metadata) is 400 INVALID_SCRIPT_VERSION.
                 shell:
                   type: string
                   enum: [bash, sh, powershell, pwsh, cmd]
@@ -847,7 +860,15 @@ paths:
         '200':
           description: Run created; data.run_id identifies it
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >-
+            Refused before anything is created: MISSING_SCRIPT_ID,
+            MISSING_SCRIPT_VERSION (script_version empty or missing),
+            INVALID_SCRIPT_VERSION (script_version is not one exact version),
+            UNSUPPORTED_SHELL, INVALID_TARGET or TENANT_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -873,7 +894,8 @@ paths:
         script_version (the library version the run is pinned to), script_hash
         (the library's content hash of that version) and
         script_version_requested (the version the caller of POST /runs/script
-        named; absent when the caller named none).
+        named; absent on a run under an automation grant and on a run created
+        before the route required a version).
       operationId: getRun
       tags:
         - Steward Actions

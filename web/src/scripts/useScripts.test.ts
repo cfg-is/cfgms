@@ -17,6 +17,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import {
+  formatScriptVersion,
   parseScriptMetadata,
   parseScriptList,
   parseRunRecord,
@@ -588,6 +589,15 @@ describe('useRunList', () => {
 
 // ── useRunStatus — polling to terminal state [REQUIRED] ───────────────────────
 
+// A request whose answer the test gives itself, later than the poll interval.
+function heldResponse() {
+  let answer: (response: Response) => void = () => {}
+  const promise = new Promise<Response>((resolve) => {
+    answer = resolve
+  })
+  return { promise, answer: (response: Response) => answer(response) }
+}
+
 describe('useRunStatus', () => {
   it('returns null run and not-loading when runId is null', () => {
     const { result } = renderHook(() => useRunStatus(null))
@@ -729,6 +739,130 @@ describe('useRunStatus', () => {
     expect(result.current.error).toBeNull()
   })
 
+  it('uses an answer that is slower than the poll interval', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    const second = heldResponse()
+    fetchMock.mockReturnValueOnce(second.promise)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 2 + 500)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      second.answer(
+        makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })),
+      )
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts no new request while one is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+
+    const second = heldResponse()
+    fetchMock.mockReturnValueOnce(second.promise)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    await act(async () => {
+      second.answer(
+        makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+      )
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL - 1000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('asks again after a body that is not a run', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({ status: 'completed' }))
+    const { result } = renderHook(() => useRunStatus('run-poll'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result.current.run).toBeNull()
+    expect(result.current.loading).toBe(true)
+
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'completed' })),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.run?.status).toBe('completed'))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops polling when unmounted with a poll pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(
+      makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+    )
+    const { result, unmount } = renderHook(() => useRunStatus('run-poll'))
+    await waitFor(() => expect(result.current.run?.status).toBe('running'))
+    unmount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not poll after an answer that arrives after unmount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const first = heldResponse()
+    fetchMock.mockReturnValueOnce(first.promise)
+    const { unmount } = renderHook(() => useRunStatus('run-poll'))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    unmount()
+    await act(async () => {
+      first.answer(
+        makeSuccessResponse(makeRunRecord({ run_id: 'run-poll', status: 'running' })),
+      )
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('shows nothing of the previous run after the run ID changes', async () => {
     fetchMock.mockResolvedValueOnce(
       makeSuccessResponse(makeRunRecord({ run_id: 'run-a', status: 'completed' })),
@@ -841,6 +975,96 @@ describe('useRunJobs', () => {
       await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
     })
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('uses an answer that is slower than the poll interval', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const first = heldResponse()
+    fetchMock.mockReturnValueOnce(first.promise)
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 2 + 500)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      first.answer(makeSuccessResponse([makeJobRecord()]))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+    expect(result.current.jobs[0]!.job_id).toBe('job-1')
+  })
+
+  it('asks again after a failed poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    const { result } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.error).toContain('502'))
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL)
+    })
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+    expect(result.current.error).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not ask again after a failed request for a finished run', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({}, 502))
+    const { result } = renderHook(() => useRunJobs('run-1', true))
+    await waitFor(() => expect(result.current.error).toContain('502'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks again at once when the run turns terminal while a request is in flight', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const stale = heldResponse()
+    fetchMock.mockReturnValueOnce(stale.promise)
+    const { result, rerender } = renderHook(({ terminal }) => useRunJobs('run-1', terminal), {
+      initialProps: { terminal: false },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    const last = heldResponse()
+    fetchMock.mockReturnValueOnce(last.promise)
+    rerender({ terminal: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      stale.answer(makeSuccessResponse([makeJobRecord({ status: 'running', output: '' })]))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(result.current.jobs).toEqual([])
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      last.answer(makeSuccessResponse([makeJobRecord({ status: 'completed', output: 'done' })]))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe('completed'))
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops polling when unmounted with a poll pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse([makeJobRecord()]))
+    const { result, unmount } = renderHook(() => useRunJobs('run-1', false))
+    await waitFor(() => expect(result.current.jobs).toHaveLength(1))
+    unmount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RUN_POLL_INTERVAL * 3)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('shows no jobs of the previous run after the run ID changes', async () => {
@@ -1244,5 +1468,19 @@ describe('useScripts cancelRun', () => {
       }),
     )
     await expect(cancelRun('run-1')).rejects.toThrow('boom')
+  })
+})
+
+describe('formatScriptVersion', () => {
+  it('returns null when there is no version', () => {
+    expect(formatScriptVersion(null)).toBeNull()
+  })
+  it('includes prerelease and omits build metadata', () => {
+    expect(
+      formatScriptVersion({ major: 1, minor: 2, patch: 3, prerelease: 'rc.1', build_meta: 'b7' }),
+    ).toBe('1.2.3-rc.1')
+    expect(
+      formatScriptVersion({ major: 1, minor: 0, patch: 0, prerelease: '', build_meta: 'x' }),
+    ).toBe('1.0.0')
   })
 })

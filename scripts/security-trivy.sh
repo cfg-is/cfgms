@@ -36,12 +36,18 @@ echo "🔍 Comprehensive Security Scan (Blocking Issues):"
 tmp_file="$(mktemp)"
 trap 'rm -f "$tmp_file"' EXIT
 
+# .claude/tooling is the cfgms-tooling submodule: a separate repository. The
+# GitHub trivy-scan job checks out without submodules, so it never scans it.
+# Skip it here too, so a checkout with the submodule (the PR validator) scans the
+# same files as CI. Its testcell steward image runs as root on purpose, which
+# trips DS-0002 on every run.
 vuln_exit=0
 "$TRIVY_CMD" fs "$SCAN_TARGET" \
     --scanners vuln,secret,misconfig \
     --format table \
     --severity UNKNOWN,CRITICAL,HIGH,MEDIUM \
     --skip-dirs .cache \
+    --skip-dirs .claude/tooling \
     --exit-code 1 2>&1 | tee "$tmp_file" || vuln_exit=$?
 
 vuln_output=$(cat "$tmp_file")

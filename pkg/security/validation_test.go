@@ -1274,3 +1274,39 @@ func TestValidator_hasRuleWithValue(t *testing.T) {
 		})
 	}
 }
+
+func TestValidator_ValidateJSON_MaxStringLengthRule(t *testing.T) {
+	validator := NewValidator()
+	big := func(n int) string { return `{"k":"` + strings.Repeat("a", n) + `"}` }
+
+	tests := []struct {
+		name    string
+		value   string
+		rules   []string
+		wantErr bool
+	}{
+		{"default cap unchanged without the rule", big(65537), []string{"required"}, true},
+		{"default cap accepts the limit", big(65536), []string{"required"}, false},
+		{"raised cap accepts a larger string", big(200 << 10), []string{"required", "max_string_length:2097152"}, false},
+		{"raised cap still refuses above it", big(1001), []string{"max_string_length:1000"}, true},
+		{"raised cap counts runes not bytes", `{"k":"` + strings.Repeat("é", 1000) + `"}`, []string{"max_string_length:1000"}, false},
+		{"malformed value falls back to the default", big(65537), []string{"max_string_length:abc"}, true},
+		{"zero falls back to the default", big(65537), []string{"max_string_length:0"}, true},
+		{"negative falls back to the default", big(65537), []string{"max_string_length:-5"}, true},
+		{"empty value falls back to the default", big(65537), []string{"max_string_length:"}, true},
+		// Only the first max_string_length rule is read: a malformed first value keeps
+		// the default cap even when a valid one follows.
+		{"rule given twice, first malformed: default cap applies", big(65537), []string{"max_string_length:abc", "max_string_length:2097152"}, true},
+		{"overflowing number falls back to the default", big(65537), []string{"max_string_length:99999999999999999999"}, true},
+		{"overflowing number keeps the default, not zero", big(65536), []string{"max_string_length:99999999999999999999"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := &ValidationResult{Valid: true}
+			validator.ValidateJSON(result, "data", tt.value, tt.rules...)
+			if tt.wantErr == result.Valid {
+				t.Errorf("wantErr=%v but Valid=%v: %v", tt.wantErr, result.Valid, result.Errors)
+			}
+		})
+	}
+}

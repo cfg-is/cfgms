@@ -343,6 +343,43 @@ func TestHandleLodgeCliPresenceRequest_StoresCanonicalEscapedPath(t *testing.T) 
 	}
 }
 
+// [REQUIRED TEST] Issue #6704: a handler drops the query pairs url.ParseQuery rejects, so consent text holding them would name a parameter with no effect.
+func TestHandleLodgeCliPresenceRequest_RejectsUnparseableQuery_400(t *testing.T) {
+	const target = "/api/v1/test/presence-action/x"
+	principal := testAdminPrincipal()
+
+	for name, query := range map[string]string{
+		"semicolon separator":     "?a=1;b=2",
+		"bad escape in a value":   "?a=%zz",
+		"bad escape in a key":     "?%zz=1",
+		"escape cut short":        "?a=%2",
+		"semicolon after a valid": "?a=1&b=2;c=3",
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			body := validLodgeBody()
+			body.Path = target + query
+			rec := doLodgeCliPresence(t, setupTestServer(t), principal, body)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Equal(t, "INVALID_ACTION", errCode(t, rec.Body.Bytes()))
+		})
+	}
+
+	for name, tc := range map[string]struct{ query, stored string }{
+		"unordered query":   {"?b=1&a=2", "?a=2&b=1"},
+		"empty query":       {"?", ""},
+		"encoded semicolon": {"?a=1%3Bb", "?a=1%3Bb"},
+	} {
+		t.Run(name+" is stored canonical", func(t *testing.T) {
+			server := setupTestServer(t)
+			body := validLodgeBody()
+			body.Path = target + tc.query
+			out := lodgeAndDecode(t, server, principal, body)
+			got := decodeGetCliPresence(t, doGetCliPresence(t, server, principal, out.RequestID))
+			assert.Equal(t, target+tc.stored, got.Path)
+		})
+	}
+}
+
 // --- read ---
 
 func TestHandleGetCliPresenceRequest_Success(t *testing.T) {

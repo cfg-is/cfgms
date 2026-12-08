@@ -48,7 +48,7 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	if g.trig.TenantID != target {
 		owner = g.trig.TenantID
 	}
-	exec, err := g.s.startGrantRun(ctx, g.engine, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
+	exec, err := g.s.startGrantRun(ctx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     g.version.SemanticVersion.String(),
@@ -57,7 +57,7 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 		GrantID:     g.grant.ID,
 	}, vars)
 	if err != nil || exec == nil {
-		g.endRun(context.WithoutCancel(ctx), run)
+		g.endRun(context.WithoutCancel(ctx), store, run)
 		return exec, err
 	}
 	// The binding is ended when the run ends, which is after this fire has returned: the
@@ -65,15 +65,16 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	endCtx := context.WithoutCancel(ctx)
 	go func() {
 		<-exec.Done
-		g.endRun(endCtx, run)
+		g.endRun(endCtx, store, run)
 	}()
 	return exec, nil
 }
 
-// endRun ends the run binding; a failure is logged (the binding still expires after
-// MaxAutomationRunLifetime).
-func (g *grantFireStarter) endRun(ctx context.Context, run *RunBinding) {
-	if _, err := g.s.automationRunStore().End(ctx, run.GrantTenantID, run.ID); err != nil {
+// endRun ends the run binding on store, the run store that opened it with Begin: the
+// server's grant store may have been cleared or replaced since the run started. A failure
+// is logged (the binding still expires after MaxAutomationRunLifetime).
+func (g *grantFireStarter) endRun(ctx context.Context, store *AutomationRunStore, run *RunBinding) {
+	if _, err := store.End(ctx, run.GrantTenantID, run.ID); err != nil {
 		g.s.logger.Warn("Trigger grant run binding could not be ended",
 			"trigger_id", logging.RedactedID(g.trig.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
