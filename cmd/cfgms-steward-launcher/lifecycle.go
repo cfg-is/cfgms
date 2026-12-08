@@ -467,6 +467,7 @@ func (s *Supervisor) commitLocked(version, hash string, hashErr error) bool {
 	switch {
 	case loadErr != nil:
 		_, _ = fmt.Fprintf(s.Stderr, "launcher: load state for counter reset: %v\n", loadErr)
+		return false
 	case ps.Current != version:
 		_, _ = fmt.Fprintf(s.Stderr, "launcher: version %q ran past the startup window but current is now %q — not committing\n", version, ps.Current)
 		return false
