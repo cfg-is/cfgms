@@ -1886,6 +1886,11 @@ ci_context_posters() {
 # merge_group: exactly one poster per context. A job skipped by its `if:`
 # posts its raw name text, so test-suite.yml's PR aggregator (skipped in the
 # queue) does not post `unit-tests` beside unit-tests-queue-stub.yml's stub.
+#
+# `validator` is listed here and in no pull_request table: on a PR head the
+# host-side validator posts it as a commit status, so no workflow job may
+# post it on any event but merge_group (validator_stub_trigger_ok below
+# also holds the stub's trigger list to merge_group alone).
 CI_POSTERS_MERGE_GROUP='Build Gate|cross-platform-build.yml|build-gate
 CLA signature check|cla-check.yml|cla-check
 CodeQL|codeql-analysis.yml|codeql-summary
@@ -1897,6 +1902,7 @@ security-deployment-gate|production-gates.yml|security-deployment-gate-result
 steward-compat-e2e|steward-compat-e2e.yml|steward-compat-e2e-gate
 trivy-scan|security-scan.yml|trivy-scan-gate
 unit-tests|unit-tests-queue-stub.yml|unit-tests-mq-stub
+validator|validator-queue-stub.yml|validator
 zizmor|zizmor.yml|zizmor-gate'
 # pull_request (and pull_request_target): every job that may post, across
 # all pull requests. The second poster of a context is documentation.yml's
@@ -2042,6 +2048,23 @@ docs_only_job_ok() {
         || { echo "docs-only: a rename from code into docs/ and a docs-only rename gave '${out}', want 'nondocs=true nondocs=false'" >&2; return 1; }
 }
 
+# validator_stub_trigger_ok <validator-queue-stub.yml>: the workflow's `on:`
+# block lists exactly one event, merge_group (block form; a flow-form `on:`
+# line such as `on: [merge_group, pull_request]` is rejected). The posters
+# tables cover pull_request, pull_request_target, schedule, workflow_dispatch
+# and push; this also refuses every other trigger.
+validator_stub_trigger_ok() {
+    local f="$1" evs
+    [[ -f "$f" ]] || { echo "validator stub: $f not found" >&2; return 1; }
+    grep -qx 'on:' "$f" || { echo "validator stub: $f has no block-form 'on:' line" >&2; return 1; }
+    evs=$(awk '
+        /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
+        top == "on" && /^  [^ #]/ { e = $0; sub(/^  /, "", e); sub(/:.*/, "", e); print e }
+    ' "$f" | tr '\n' ' ')
+    [[ "$evs" == "merge_group " ]] \
+        || { echo "validator stub: $f triggers on '${evs% }', want only 'merge_group'" >&2; return 1; }
+}
+
 # ci_posters_ok <dir>: the posters of every required context match the
 # tables above, and no workflow defines two jobs with the same required
 # context name (a same-file sibling posts `skipped` while a needs:-delayed
@@ -2131,6 +2154,7 @@ ci_posters_ok() {
     done
     release_gate_jobs_ok "$dir" || return 1
     docs_only_job_ok "$dir/documentation.yml" || return 1
+    validator_stub_trigger_ok "$dir/validator-queue-stub.yml" || return 1
     # Outside the pull-request and queue events no job may post a required
     # context at all: the develop head is also a develop -> main PR head.
     local ev bad
@@ -2208,6 +2232,11 @@ test_ci_required_context_posters() {
         "release-gate-security passes a skipped need|security-scan.yml|s/all(.\[\]; .result == \"success\")/all(.[]; .result != \"failure\")/"
         "release-gate-tests posted on every pull request|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'release-gate-tests' || format('release-gate-tests ({0})', github.event_name) }}/;s/^    if: .*/    if: always() \&\& github.event_name == 'pull_request'/}"
         "release-gate-zizmor job removed|zizmor.yml|/^  release-gate-zizmor:\$/,\$d"
+        "pull_request added to the validator queue stub (posts validator on every PR)|validator-queue-stub.yml|s/^  merge_group:\$/  merge_group:\n  pull_request:/"
+        "workflow_run added to the validator queue stub|validator-queue-stub.yml|s/^  merge_group:\$/  merge_group:\n  workflow_run:\n    workflows: [Test Suite]/"
+        "validator queue stub renamed (the queue gets no validator context)|validator-queue-stub.yml|s/^    name: validator\$/    name: validator (stub)/"
+        "a pull_request workflow gains a job named validator|license-check.yml|s/^jobs:\$/jobs:\n  validator:\n    name: validator\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n/"
+        "a pull_request workflow gains a skipped job named validator (a skipped plain name still posts)|license-check.yml|s/^jobs:\$/jobs:\n  validator:\n    name: validator\n    if: github.event_name == 'merge_group'\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n/"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label src expr <<< "$m"
