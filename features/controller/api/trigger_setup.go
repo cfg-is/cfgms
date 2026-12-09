@@ -59,12 +59,8 @@ func (a *triggerSetupAuthorizer) authorizeSetup(ctx context.Context, action trig
 	if err != nil {
 		return err
 	}
-	if action == trigger.SetupActionUpdate {
-		caller, _ := ctx.Value(ctxkeys.UserIDKey).(string)
-		if stored == nil || stored.Owner == "" || caller == "" || stored.Owner != caller {
-			return trigger.NewSetupError(trigger.ErrNotTriggerOwner, "not_owner",
-				"only the trigger's owner can change it; claim the trigger first")
-		}
+	if err := checkSetupOwnerRule(ctx, action, stored); err != nil {
+		return err
 	}
 	if err := a.checkScope(ctx, p, acct, proposed); err != nil {
 		return err
@@ -75,7 +71,23 @@ func (a *triggerSetupAuthorizer) authorizeSetup(ctx context.Context, action trig
 	if err := a.checkVersion(ctx, proposed); err != nil {
 		return err
 	}
-	return a.checkOwner(ctx, acct, proposed)
+	if err := a.checkOwner(ctx, acct, proposed); err != nil {
+		return err
+	}
+	return a.checkSetupGrant(ctx, acct, proposed)
+}
+
+// checkSetupOwnerRule requires, for an update, that the caller is the stored trigger's owner.
+func checkSetupOwnerRule(ctx context.Context, action trigger.SetupAction, stored *trigger.Trigger) error {
+	if action != trigger.SetupActionUpdate {
+		return nil
+	}
+	caller, _ := ctx.Value(ctxkeys.UserIDKey).(string)
+	if stored == nil || stored.Owner == "" || caller == "" || stored.Owner != caller {
+		return trigger.NewSetupError(trigger.ErrNotTriggerOwner, "not_owner",
+			"only the trigger's owner can change it; claim the trigger first")
+	}
+	return nil
 }
 
 // checkOwner refuses an owner the fire-time check would refuse at once: the owner
@@ -398,6 +410,7 @@ func triggerAuditDetails(t *trigger.Trigger, reason string) map[string]interface
 	if t.Authority != nil && t.Authority.GrantID != "" {
 		d["grant_id"] = logging.SanitizeLogValue(t.Authority.GrantID)
 	}
+	setupGrantAuditDetails(d, t)
 	if reason != "" {
 		d["reason"] = logging.SanitizeLogValue(reason)
 	}

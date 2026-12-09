@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -47,11 +49,16 @@ const keyringProbePrefix = "cfgms/probe/"
 // addKey is the add_key(2) call behind both the kernel keyring availability
 // probe and keyringBackend.set. It is a package variable so that a test can
 // make the kernel refuse the write; the probe and the store go through the same
-// call, so such a test covers both.
+// call, so such a test covers both. It is called on the keyring worker thread
+// (see onKeyringThread), so a replacement must not call t.FailNow or
+// runtime.Goexit: that would end the worker.
 var addKey = unix.AddKey
 
-// keyctlSearch is the keyctl(KEYCTL_SEARCH) call behind keyringBackend.get. It
-// is a package variable so that a test can make the kernel refuse the lookup.
+// keyctlSearch is the keyctl(KEYCTL_SEARCH) call behind keyringBackend.get and
+// keyringBackend.del. It is a package variable so that a test can make the
+// kernel refuse the lookup.
+// Like addKey, it is called on the keyring worker thread, so a replacement must
+// not call t.FailNow or runtime.Goexit.
 var keyctlSearch = unix.KeyctlSearch
 
 // platformNewBackend selects the Linux backend in fallback order: the Secret
@@ -332,9 +339,60 @@ func (b *secretServiceBackend) del(key string) error {
 
 // ---- Kernel session keyring (keyctl) ----
 
+// keyringJobs carries jobs to the keyring worker; see onKeyringThread.
+var keyringJobs = make(chan func())
+
+// keyringWorkerOnce starts the keyring worker on first kernel keyring use.
+var keyringWorkerOnce sync.Once
+
+// onKeyringThread runs job on the keyring worker, the one goroutine of the
+// process that makes kernel keyring calls, and returns when job has finished.
+// The worker is started on first use and runs for the life of the process,
+// locked to its OS thread; it is idle while no job is queued. Jobs run one at a
+// time in arrival order. A job must make all of its keyring calls itself and
+// must never call onKeyringThread: the worker would wait on itself forever.
+func onKeyringThread(job func()) {
+	keyringWorkerOnce.Do(func() { go runKeyringWorker() })
+	done := make(chan struct{})
+	keyringJobs <- func() {
+		defer close(done)
+		job()
+	}
+	<-done
+}
+
+// runKeyringWorker locks the worker goroutine to its OS thread and never
+// unlocks it, so every job runs on that same thread and with its credentials.
+// The worker's session keyring is the one its thread has when the worker
+// starts or, when the thread has none yet, the one the first keyring call of a
+// job resolves on it. Once the thread is locked, only the jobs' keyring calls
+// touch its credentials, and none of them changes the session keyring, so that
+// keyring serves every later call of the process.
+func runKeyringWorker() {
+	runtime.LockOSThread()
+	for job := range keyringJobs {
+		job()
+	}
+}
+
 // keyringBackend stores secrets in the kernel session keyring. It is
 // headless-safe and the token dies with the login session — acceptable for a
 // short-lived session token.
+//
+// Every kernel keyring call of this backend (the availability probe, set, get
+// and del) runs on one OS thread, the keyring worker (see onKeyringThread).
+// Linux keyring credentials are per thread. In a process that inherited no
+// session keyring, the kernel resolves KEY_SPEC_SESSION_KEYRING for each
+// calling thread separately: a call that may create gives that thread a new
+// anonymous session keyring of its own, and a lookup that may not create gives
+// it the per-user session keyring. The Go runtime moves goroutines between
+// threads, so without the worker a set could write into one keyring and a later
+// get search another and report a stored secret as not found. Addressing a
+// once-resolved keyring serial from other threads is not enough either: a
+// "user" key can be found and read only by a possessor, and a thread possesses
+// a keyring only through its own thread, process or session keyrings. With one
+// thread, the session keyring is resolved once (the inherited one, or the one
+// the kernel installs on the worker) and then used by every call.
 type keyringBackend struct{}
 
 func newKeyringBackend() *keyringBackend { return &keyringBackend{} }
@@ -353,10 +411,21 @@ func (b *keyringBackend) sessionScoped() bool { return true }
 // seccomp filter), where access is denied (EPERM, EACCES), where the user's key
 // quota is full (EDQUOT), and when the throwaway key cannot be removed.
 //
+// The three steps run as one job on the keyring worker thread, the thread every
+// other call of this backend uses, so the probe tests the keyring a store
+// really writes to (see keyringBackend).
+//
 // Every call runs its own probe under a fresh random key description, so
 // concurrent probes never touch each other's key or a stored one. The answer is
 // not cached: it describes the host at the time of the call.
 func (b *keyringBackend) available() bool {
+	var ok bool
+	onKeyringThread(func() { ok = probeKeyring() })
+	return ok
+}
+
+// probeKeyring is the body of available; it runs on the keyring worker.
+func probeKeyring() bool {
 	if _, err := unix.KeyctlGetKeyringID(unix.KEY_SPEC_SESSION_KEYRING, true); err != nil {
 		return false
 	}
@@ -374,15 +443,27 @@ func (b *keyringBackend) available() bool {
 }
 
 func (b *keyringBackend) set(key string, value []byte) error {
-	// add_key updates the payload in place when a "user" key with this
-	// description already exists in the session keyring.
-	if _, err := addKey(keyringType, key, value, unix.KEY_SPEC_SESSION_KEYRING); err != nil {
+	var err error
+	onKeyringThread(func() {
+		// add_key updates the payload in place when a "user" key with this
+		// description already exists in the session keyring.
+		_, err = addKey(keyringType, key, value, unix.KEY_SPEC_SESSION_KEYRING)
+	})
+	if err != nil {
 		return fmt.Errorf("add_key: %w", err)
 	}
 	return nil
 }
 
 func (b *keyringBackend) get(key string) ([]byte, error) {
+	var value []byte
+	var err error
+	onKeyringThread(func() { value, err = readKeyringKey(key) })
+	return value, err
+}
+
+// readKeyringKey is the body of get; it runs on the keyring worker.
+func readKeyringKey(key string) ([]byte, error) {
 	id, err := keyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
 	if err != nil {
 		// Only ENOKEY means the key is absent. Any other error (access denied, a
@@ -410,10 +491,22 @@ func (b *keyringBackend) get(key string) ([]byte, error) {
 }
 
 func (b *keyringBackend) del(key string) error {
-	id, err := unix.KeyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
+	var err error
+	onKeyringThread(func() { err = unlinkKeyringKey(key) })
+	return err
+}
+
+// unlinkKeyringKey is the body of del; it runs on the keyring worker.
+func unlinkKeyringKey(key string) error {
+	id, err := keyctlSearch(unix.KEY_SPEC_SESSION_KEYRING, keyringType, key, 0)
 	if err != nil {
-		// Absent key is not an error.
-		return nil
+		// Only ENOKEY means the key is absent, which is not an error. Any other
+		// error (access denied, a refused syscall, a revoked or expired key)
+		// leaves the key possibly in place, so the delete has failed.
+		if errors.Is(err, unix.ENOKEY) {
+			return nil
+		}
+		return fmt.Errorf("keyctl search: %w", err)
 	}
 	if _, err := unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0); err != nil {
 		return fmt.Errorf("keyctl unlink: %w", err)

@@ -59,6 +59,10 @@ export function triggerReasonSentence(code: string): string {
       return 'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.'
     case 'start_failed':
       return 'The run could not be started.'
+    case 'setup_grant_permission_lost':
+      return 'The owner no longer holds a permission of the set-up grant in a tenant this trigger runs in.'
+    case 'setup_grant_not_allowed':
+      return 'The controller no longer allows a permission of the set-up grant in a tenant this trigger runs in.'
     case 'authorization_unavailable':
       return 'The controller could not check the owner’s authority right now. Try again shortly.'
     // Set-up
@@ -114,6 +118,27 @@ export function triggerReasonSentence(code: string): string {
       return 'The event came from a tenant the trigger does not run in, so nothing was started.'
     case 'grant_run_refused':
       return 'The grant run was refused: a grant run can only read and run pre-approved content.'
+    // Set-up: the set-up grant (script API access, not yet used by script runs)
+    case 'setup_grant_too_many':
+      return 'A set-up grant can name at most 32 permissions.'
+    case 'setup_grant_permission_invalid':
+      return 'One of the set-up grant permissions is not a valid permission id.'
+    case 'setup_grant_with_grant_authority':
+      return 'A trigger that runs as an automation grant cannot also have a set-up grant. Remove one of them.'
+    case 'setup_grant_unknown_permission':
+      return 'One of the set-up grant permissions does not exist.'
+    case 'setup_grant_never_list':
+      return 'One of the set-up grant permissions can never be in a set-up grant (for example config push, service control, terminal, or creating keys and grants).'
+    case 'setup_grant_needs_presence':
+      return 'One of the set-up grant permissions needs a presence tap each time, so a set-up grant cannot hold it.'
+    case 'setup_grant_permission_held':
+      return 'A set-up grant can only name permissions you hold yourself.'
+    case 'setup_grant_permission_missing':
+      return 'You do not have the permission needed to set a set-up grant.'
+    case 'setup_grant_unavailable':
+      return 'The set-up grant could not be checked right now, so nothing was changed. Try again shortly.'
+    case 'setup_grant_owner_only':
+      return 'This trigger has a set-up grant, so only its owner can run it now.'
     default:
       return code
   }
@@ -179,6 +204,19 @@ export function addScopeAndAuthority(
   }
 }
 
+/* The most permissions a script API access list may name. */
+export const MAX_SETUP_GRANT_PERMISSIONS = 32
+
+/*
+ * Adds the script API access (setup_grant) to a create, update or claim body. The
+ * controller stamps set_by and set_at, so only the permissions go. An empty list sends
+ * nothing: an update without setup_grant removes the grant, so a caller that wants to
+ * keep one passes its current permissions.
+ */
+export function addSetupGrant(body: Record<string, unknown>, permissions: readonly string[]): void {
+  if (permissions.length > 0) body.setup_grant = { permissions: [...permissions] }
+}
+
 function triggerPath(id: string): string {
   return `/api/v1/triggers/${encodeURIComponent(id)}`
 }
@@ -198,9 +236,11 @@ export async function claimTrigger(
   workflowVersion: string,
   scope?: TriggerScope,
   authority?: TriggerAuthority,
+  setupGrantPermissions: readonly string[] = [],
 ): Promise<TriggerItem | null> {
   const body: Record<string, unknown> = { workflow_version: workflowVersion }
   addScopeAndAuthority(body, scope, authority)
+  addSetupGrant(body, setupGrantPermissions)
   const response = await send(`${triggerPath(id)}/claim`, 'POST', body, 'Claim failed')
   const answer: unknown = await response.json().catch(() => null)
   return parseTriggerItem(answer)

@@ -70,6 +70,27 @@ type RunRecord struct {
 	// GrantID names the automation grant a trigger-started grant run acts under (the
 	// grant authority of a trigger bound to a grant). Empty for any other start.
 	GrantID string `json:"grant_id,omitempty"`
+	// SetupGrantPermissions is the API permissions the set-up grant of the trigger that
+	// fired the run gave it, verified at the fire (trigger.FireAuthorizer). It is set
+	// only by the trigger fire through WithRunRecord and never by Variables, a step's
+	// Config or a trigger payload. A nested run, a derived worker's nested runs and a run
+	// resumed after an approval pause do not carry it (withoutSetupGrant).
+	SetupGrantPermissions []string `json:"setup_grant_permissions,omitempty"`
+	// SetupGrantTriggerID is the trigger whose set-up grant gave the run
+	// SetupGrantPermissions: the id the controller reads that grant by again when the
+	// run's relay grant is created and on each relay call. Set and stripped together
+	// with SetupGrantPermissions.
+	SetupGrantTriggerID string `json:"setup_grant_trigger_id,omitempty"`
+}
+
+// withoutSetupGrant returns a copy of rec without the set-up grant permissions.
+func withoutSetupGrant(rec *RunRecord) *RunRecord {
+	c := copyRunRecord(rec)
+	if c != nil {
+		c.SetupGrantPermissions = nil
+		c.SetupGrantTriggerID = ""
+	}
+	return c
 }
 
 // runRecordKey keys the record a caller names for the execution it starts.
@@ -114,9 +135,9 @@ func withNestedRunRecord(ctx context.Context, rec *RunRecord) context.Context {
 	if rec == nil {
 		return ctx
 	}
-	nested := *rec
+	nested := withoutSetupGrant(rec)
 	nested.Version = ""
-	return context.WithValue(ctx, nestedRunRecordKey{}, &nested)
+	return context.WithValue(ctx, nestedRunRecordKey{}, nested)
 }
 
 // DefinitionTenant is the tenant that owns the definition the execution runs: the
@@ -137,6 +158,10 @@ func copyRunRecord(rec *RunRecord) *RunRecord {
 		return nil
 	}
 	c := *rec
+	c.SetupGrantPermissions = append([]string(nil), rec.SetupGrantPermissions...)
+	if len(c.SetupGrantPermissions) == 0 {
+		c.SetupGrantPermissions = nil
+	}
 	return &c
 }
 

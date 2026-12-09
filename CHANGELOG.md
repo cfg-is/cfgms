@@ -23,6 +23,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the run reports done, when the send fails, when the run is cancelled and when the lock sweep
   gives up on it. A later send of the same execution never revives an ended grant or extends a
   live one.
+- A schedule or trigger that runs a script stores a set-up grant: `setup_grant: {"permissions": [...]}`
+  on create, update and claim, the API permissions its script runs are meant to get. The server
+  stamps `set_by` and `set_at`, again on every change of a set-up field, and refuses a permission
+  that is unknown, on the never list of ADR-036 Amendment 3, asks for a presence tap, is held
+  back, or that the person does not hold in a target tenant, and a grant together with an
+  automation grant authority; every set-up is audited. The fire-time check asks the same rule
+  again and drops a target tenant where the owner lost a permission
+  (`setup_grant_permission_lost`) or the rule no longer allows it (`setup_grant_not_allowed`).
+  An allowed fire records the list on the run record of the run it starts (not on nested or
+  resumed runs). Run now of such a trigger is owner-only. Script runs do not receive API access
+  from it yet: a schedule or trigger, with or without a set-up grant, gives its script runs no
+  API access, and automation runs keep refusing a script that requires an API scope (Epic #6621).
+- `cfg workflow trigger claim` and `set` gain `--grant-permission <id>` (repeatable, at most 32) and
+  `set` gains `--clear-grant`, to choose a trigger's set-up grant; `list` has a SETUP GRANT column
+  and `show` prints the permissions (`setup_grant`) with who set them and when. The web trigger
+  form and claim dialog gain a "Set-up grant" list, and the trigger list marks a trigger that has
+  one ("set-up grant: N"). An edit keeps the grant unless it is changed, and a claim starts with
+  none unless it names one. A permission typed but not added goes with the save or claim when it
+  passes the same checks as Add and blocks it otherwise. Choosing an automation grant for a
+  trigger that has a set-up grant keeps the list and who set it on screen and refuses the save
+  until "Remove set-up grant" is used, so a grant is never dropped silently. An edit of a trigger
+  whose set-up grant cannot be read is refused instead of sent without it. Refusal and fire-drop
+  reason codes print in words. Script runs do not receive the access yet.
 - Every workflow trigger has an owner and one pinned, published workflow version, and every fire
   (schedule, webhook, SIEM event, run now) passes one fire-time check before a run starts: the
   trigger is active, owned and pinned, the owner's account exists and is enabled, the owner still

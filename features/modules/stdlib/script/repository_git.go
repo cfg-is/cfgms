@@ -417,7 +417,8 @@ var errLatestUnchanged = errors.New("latest version is not older than the publis
 // pointer only moves forward, and is repaired on an identical re-publish. A
 // store that cannot write atomically across a configured cluster is refused
 // before anything is read, so beforeStore never runs for a version that could
-// not be stored.
+// not be stored. An error after the version entry is known to hold this request's
+// content matches ErrPublishIncomplete.
 func (r *GitScriptRepository) storeImmutableVersion(ctx context.Context, vs *VersionedScript, beforeStore func(*VersionedScript) error) (*VersionedScript, bool, error) {
 	if cfgconfig.ClusterConfigured() && !cfgconfig.ClusterAtomic(r.configStore) {
 		return nil, false, cfgconfig.ErrNotClusterAtomic
@@ -438,8 +439,18 @@ func (r *GitScriptRepository) storeImmutableVersion(ctx context.Context, vs *Ver
 			return nil, false, err
 		}
 	}
-	return r.createVersion(ctx, vs, key)
+	// beforeStore has recorded the publish (the caller's audit event says it is
+	// happening), so the store does not follow the caller's cancellation: a client
+	// that goes away must not leave a recorded publish with no version or a version
+	// whose latest pointer never moved. The CAS attempt limit caps retries, not the
+	// time one store call takes, so publishStoreTimeout bounds the whole store.
+	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishStoreTimeout)
+	defer cancel()
+	return r.createVersion(storeCtx, vs, key)
 }
+
+// publishStoreTimeout bounds the detached store of one published version.
+const publishStoreTimeout = 30 * time.Second
 
 func (r *GitScriptRepository) createVersion(ctx context.Context, vs *VersionedScript, key *cfgconfig.ConfigKey) (*VersionedScript, bool, error) {
 	data, checksum, err := encodeScript(vs)
@@ -460,12 +471,14 @@ func (r *GitScriptRepository) createVersion(ctx context.Context, vs *VersionedSc
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to store script version: %w", err)
 	}
+	// The version entry is stored with this request's content: a failure from
+	// here on is an incomplete publish, not a failed one.
 	stored, err := decodeStoredScript(data)
 	if err != nil {
-		return nil, false, err
+		return nil, false, publishIncomplete(err)
 	}
 	if err := r.advanceLatest(ctx, stored, data, checksum); err != nil {
-		return nil, false, err
+		return nil, false, publishIncomplete(err)
 	}
 	return stored, true, nil
 }
@@ -540,8 +553,10 @@ func (r *GitScriptRepository) resolveExistingVersion(ctx context.Context, vs *Ve
 	if !same {
 		return nil, false, fmt.Errorf("%w: %s differs from the stored version", ErrVersionExists, vs.Metadata.Version.String())
 	}
+	// The stored record is identical to this request's, so a failure to move
+	// latest leaves this request's version stored: an incomplete publish.
 	if err := r.advanceLatest(ctx, existing.script, existing.entry.Data, existing.entry.Checksum); err != nil {
-		return nil, false, err
+		return nil, false, publishIncomplete(err)
 	}
 	return existing.script, false, nil
 }

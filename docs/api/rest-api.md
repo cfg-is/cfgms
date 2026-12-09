@@ -674,6 +674,82 @@ Get the current script execution status for a steward.
 
 - `id` (path): Steward ID
 
+### Script Publication
+
+Two routes add one immutable script version to the caller's tenant script library. This is how a library script comes to exist on the controller; a version published here can be listed with `GET /api/v1/scripts` and, once the content-approval evaluator and the library mode allow it, run.
+
+#### POST /api/v1/scripts
+
+Publishes a version; the script id is `metadata.id`. The script is created when it has no version yet and gains a version otherwise.
+
+#### POST /api/v1/scripts/{id}/versions
+
+Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
+
+**Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
+**Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
+
+**Tenant:** the caller's own tenant only. A caller with no tenant is refused with `403` `NO_TENANT_SCOPE`. A root-scoped caller publishes into the root tenant's own library only; publishing into a tenant below root is not supported. A `tenant_id` field in the body is an unknown field (`400` `INVALID_REQUEST`), and a `tenant` or `tenant_id` query parameter is refused with `400` `INVALID_REQUEST`.
+
+**Request body:**
+
+```json
+{
+  "metadata": {
+    "id": "disk-cleanup",
+    "name": "Disk cleanup",
+    "version": "1.2.0",
+    "platform": ["windows"],
+    "shell": "powershell",
+    "description": "Removes temporary files",
+    "tags": ["maintenance"],
+    "parameters": [{"name": "MinAgeDays", "type": "int", "required": false}],
+    "idempotent": true,
+    "timeout": "10m"
+  },
+  "content": "# cfgms-preapproved: automation\nGet-ChildItem ...",
+  "signature": {
+    "algorithm": "ecdsa-sha256",
+    "signature": "<base64>",
+    "public_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+  }
+}
+```
+
+- `metadata` fields: `id` (required on `POST /api/v1/scripts`), `name`, `version`, `platform` (one or more of `windows`, `linux`, `darwin`) and `shell` are required; `description`, `author`, `tags`, `category`, `parameters`, `idempotent` and `timeout` are optional. A parameter has `name`, `type`, `required`, and optionally `description`, `default`, `allowed_values` and `dna_path`.
+- `content` is the script text. The controller computes the content hash; a hash sent by the caller is an unknown field.
+- `signature` is optional: the detached signature produced by `cfg script sign` over the content bytes. `algorithm` is one of `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or `ecdsa-sha384`; `signature` is base64 (standard or URL-safe); `public_key` is PEM.
+
+**Validation.** Unknown JSON fields and data after the JSON object are refused with `400` `INVALID_REQUEST`. The body is limited to 8 MiB (`413` `REQUEST_TOO_LARGE`) and `content` to 1 MiB. `id` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` and is not a reserved device name (`CON`, `NUL`, `COM1` and the like). `version` is a canonical semantic version without a `v` prefix or build metadata. `shell` is one of `bash`, `zsh`, `sh`, `python`, `python3`, `powershell`, `pwsh` or `cmd`. `timeout`, when set, is a Go duration greater than 0 and at most 24h. At most 64 parameters; parameter names match `^[A-Za-z_][A-Za-z0-9_]{0,255}$` and are unique ignoring case. Text fields carry no control characters (a description may contain newlines and tabs). The metadata as a whole is at most 64 KiB, `public_key` at most 16 KiB and `signature` at most 8 KiB. A misspelled `cfgms-` header directive in the content is refused. A failed check is `400` `INVALID_SCRIPT` (or `INVALID_SIGNATURE` for the signature) with a bounded reason that names the field and never echoes content.
+
+**Signature.** A supplied signature is verified against its own `public_key` only. Whether that key is trusted is not checked at publish: the content-approval evaluator decides under the library mode, and the steward verifies the signature against its own trusted keys when the script runs. A script with no signature can be published.
+
+**Versions.** A version is immutable. Publishing a version that already exists with identical content, metadata and signature is a no-op. Any difference, including adding a signature to a stored unsigned version, is `409` `VERSION_EXISTS`; publish a new version instead. A lower version can be added after a higher one; the library's `latest` pointer only moves forward.
+
+**Publishing approves nothing.** Whether a published version may run under an automation grant is decided as before by the content-approval evaluator and the library mode (`signed`, `approve` or `comment`); see [Automation Grants and Approvals](#automation-grants-and-approvals). Pre-approval is a separate action. The response carries `approval_hash`, the hash a later approval names. In `comment` library mode a version whose content carries the pre-approval header declaration is pre-approved by the declaration alone, so publishing it makes it runnable under a grant ([residual risk (c)](../security/automation-grants.md#c-comment-mode-makes-repository-write-access-equal-to-system-execution-through-automation)).
+
+**Audit.** A new version queues the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) before anything is stored. If the event cannot be queued the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
+
+- Result `failure` with `outcome` set to the response status: this request stored nothing (the version write failed, or another node stored a different version under the same number first and the response is `409`).
+- Result `success` with `outcome` `already_stored`: a concurrent identical publish stored the version after this request's first event; the response is `200` with `"created": false`.
+
+A failure after the version is stored with this request's content (moving `latest` or reading the stored version back) writes no follow-up event, because the first event is true; the response is `500` `PUBLISH_INCOMPLETE` and `latest` may not have moved. Repeat the identical publish to finish: it answers `200` with `"created": false` and moves `latest` when the version is the highest. A re-publish of a version that was already stored before the request writes no event. The audit manager queues events and writes them in the background: the pre-store event is queued before the store, and if it cannot be queued nothing is stored, but a queued event can still be lost later (the controller logs the loss and counts it). Follow-up events are best effort. The library is the record of whether a version exists: check a lone success event against it.
+
+**Responses:**
+
+| Status | Meaning |
+|---|---|
+| `201` | New version stored. `{"data": {"script_id", "version", "content_hash", "approval_hash", "created": true}}` |
+| `200` | Identical version already stored; same body with `"created": false`. No audit event, except the `already_stored` follow-up when a concurrent identical publish stored it after this request's first event |
+| `400` | `INVALID_REQUEST`, `ID_MISMATCH`, `INVALID_SCRIPT` or `INVALID_SIGNATURE` |
+| `401` | Presence token missing or not bound to this request (step-up challenge naming `script:publish`) |
+| `403` | Missing permission, non-human channel, or `NO_TENANT_SCOPE` |
+| `409` | `VERSION_EXISTS` |
+| `413` | `REQUEST_TOO_LARGE` |
+| `500` | `AUDIT_UNAVAILABLE` (nothing stored), `PUBLISH_INCOMPLETE` (the version is stored, `latest` may not have moved; repeat the identical publish to finish) or `INTERNAL_ERROR` |
+| `503` | The controller has no script library that can publish, or its store cannot make the write atomic across controller nodes |
+
 ### Signed Action Envelope
 
 Steward-action endpoints accept an operator-signed envelope instead of trusting the
@@ -3424,6 +3500,25 @@ trigger runs, and a pinned version overwritten in place and published again does
 owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and claims it
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
 `permission_missing`). Each fire runs on the owner's authority.
+
+**Set-up grant:** create, update and claim accept `setup_grant: {"permissions": ["steward:list"]}`,
+the API permissions the trigger's script runs get; a trigger without one gives its script
+runs no API access. Only `permissions` is read: `set_by` (the caller's account id) and
+`set_at` are set by the server, are returned by `GET /api/v1/triggers/{id}`, and are set
+again whenever any set-up field changes. `PUT` without `setup_grant` removes it, and a
+claim keeps none unless it names one. Refusals carry a `code`: `400`
+`setup_grant_too_many` (more than 32), `setup_grant_permission_invalid` (empty, malformed
+or repeated), `setup_grant_with_grant_authority` and `setup_grant_unknown_permission`;
+`403` `setup_grant_never_list`, `setup_grant_needs_presence`, `setup_grant_permission_held`
+(a permission no script run may hold), `setup_grant_permission_missing` (the caller does not
+hold it in a target tenant) and, for `POST /api/v1/triggers/{id}/execute` by anyone but the
+owner, `setup_grant_owner_only`; `503` `setup_grant_unavailable`. At a fire, a target
+tenant in which the owner lost a permission or the rule no longer allows it is dropped
+(`setup_grant_permission_lost`, `setup_grant_not_allowed`, recorded in the fire's
+`dropped` list) and the other targets fire; with no target left the fire is refused
+with that reason (the `409` reason of run now), or `no_target` when the tenants were
+dropped for different reasons. See
+[Automation Grants](../security/automation-grants.md).
 
 **Trigger fields set by the server:**
 

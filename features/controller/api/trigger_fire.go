@@ -68,7 +68,9 @@ func fireRefused(reason string) *trigger.FireRefusal {
 // disabled owner stops the trigger); under owner authority the owner still holds
 // workflow:execute in each target tenant, and under grant authority the bound grant, read
 // fresh, is usable and its reach replaces the owner's workflow:execute (a tenant outside
-// it is dropped, and with none left the fire is refused);
+// it is dropped, and with none left the fire is refused); for a set-up grant, the rule
+// still allows each granted permission and the owner still holds it in each target (a
+// tenant that fails is dropped, and with none left the fire is refused);
 // the pinned version exists, its Publication verifies now and its content is the content
 // pinned at set-up. The trigger and the owner's account are the ones stored now: the
 // caller (trigger.Firer) re-reads the trigger, and the account is read from the durable
@@ -96,23 +98,31 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 	if refusal := narrowTargets(ctx, plan); refusal != nil {
 		return plan, refusal
 	}
+	if refusal := s.fireSetupAndVersion(ctx, acct, trig, grant, plan); refusal != nil {
+		return plan, refusal
+	}
+	return plan, nil
+}
 
-	// ---------------------------------------------------------------------------
-	// SET-UP-GRANT PERMISSION CHECK GOES HERE, AND ONLY HERE.
-	// Another epic adds "the set-up-grant permission check" exactly at this point:
-	// after the owner check above and before the version check below. It must not be
-	// added anywhere else; this function is the one fire-time authorization point.
-	// ---------------------------------------------------------------------------
+// fireSetupAndVersion runs the set-up-grant check of the one fire-time point (after
+// the owner check, before the version check; ADR-036 Amendment 3, no other place checks
+// it), then the pinned-version check, and records both on plan.
+func (s *Server) fireSetupAndVersion(ctx context.Context, acct *account, trig *trigger.Trigger, grant *AutomationGrant, plan *trigger.FirePlan) *trigger.FireRefusal {
+	setupGrant, refusal := s.fireSetupGrant(ctx, acct, trig, plan)
+	if refusal != nil {
+		return refusal
+	}
+	plan.SetupGrant = setupGrant
 
 	vw, refusal := s.firePinnedVersion(ctx, trig)
 	if refusal != nil {
-		return plan, refusal
+		return refusal
 	}
 	if refusal := s.setGrantStarter(ctx, plan, trig, grant, vw); refusal != nil {
-		return plan, refusal
+		return refusal
 	}
 	plan.Version = vw
-	return plan, nil
+	return nil
 }
 
 // narrowTargets narrows plan to the event's mapped tenant when ctx carries one, and
@@ -279,15 +289,25 @@ func missingLongEnough(last *trigger.FireRecord, reason string, now time.Time) b
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
-// noTargetReason is the refusal of a fire that kept no target: owner_lost_access when
-// every tenant was dropped for that reason, else no_target.
+// noTargetReason is the refusal of a fire that kept no target: the one reason every
+// tenant was dropped for when it is owner_lost_access, setup_grant_permission_lost or
+// setup_grant_not_allowed, else no_target.
 func noTargetReason(dropped []trigger.FireDroppedTenant) string {
-	for _, d := range dropped {
-		if d.Reason != trigger.FireReasonOwnerLostAccess {
+	if len(dropped) == 0 {
+		return trigger.FireReasonOwnerLostAccess
+	}
+	reason := dropped[0].Reason
+	switch reason {
+	case trigger.FireReasonOwnerLostAccess, trigger.FireReasonSetupGrantPermissionLost, trigger.FireReasonSetupGrantNotAllowed:
+	default:
+		return trigger.FireReasonNoTarget
+	}
+	for _, d := range dropped[1:] {
+		if d.Reason != reason {
 			return trigger.FireReasonNoTarget
 		}
 	}
-	return trigger.FireReasonOwnerLostAccess
+	return reason
 }
 
 // fireTargets resolves the trigger's scope into the tenants this fire runs in, read now,
@@ -300,18 +320,9 @@ func noTargetReason(dropped []trigger.FireDroppedTenant) string {
 // never comes from the event payload, the trigger's variables or workflow inputs.
 func (s *Server) fireTargets(ctx context.Context, acct *account, grant *AutomationGrant, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
 	unavailable := fireRefused(trigger.FireReasonAuthorizationUnavailable)
-	if trig.EffectiveScopeMode() != trigger.ScopeModeOwn && !s.wideScopeAllowed(ctx, acct, trig) {
-		return nil, nil, unavailable
-	}
-	candidates, dropped, err := s.scopeCandidates(ctx, trig)
-	if err != nil {
-		return nil, nil, unavailable
-	}
-	if len(candidates) > workflow.MaxRunFanoutTargets {
-		for _, c := range candidates[workflow.MaxRunFanoutTargets:] {
-			dropped = append(dropped, trigger.FireDroppedTenant{Tenant: c, Reason: trigger.FireReasonOverLimit})
-		}
-		candidates = candidates[:workflow.MaxRunFanoutTargets]
+	candidates, dropped, refusal := s.scopeTargetCandidates(ctx, acct, trig)
+	if refusal != nil {
+		return nil, nil, refusal
 	}
 	var targets []string
 	for _, c := range candidates {
@@ -326,6 +337,29 @@ func (s *Server) fireTargets(ctx context.Context, acct *account, grant *Automati
 		targets = append(targets, c)
 	}
 	return targets, dropped, nil
+}
+
+// scopeTargetCandidates is the scope part of fireTargets: the tenants the trigger's
+// scope names, read now, cut to the first workflow.MaxRunFanoutTargets, and the ones
+// dropped before any per-tenant decision (an inactive client, over_limit). A scope that
+// may not run or cannot be listed refuses (authorization_unavailable). The set-up grant
+// rule after the fire (setupGrantScopeReason) resolves the scope through it as well.
+func (s *Server) scopeTargetCandidates(ctx context.Context, acct *account, trig *trigger.Trigger) ([]string, []trigger.FireDroppedTenant, *trigger.FireRefusal) {
+	unavailable := fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	if trig.EffectiveScopeMode() != trigger.ScopeModeOwn && !s.wideScopeAllowed(ctx, acct, trig) {
+		return nil, nil, unavailable
+	}
+	candidates, dropped, err := s.scopeCandidates(ctx, trig)
+	if err != nil {
+		return nil, nil, unavailable
+	}
+	if len(candidates) > workflow.MaxRunFanoutTargets {
+		for _, c := range candidates[workflow.MaxRunFanoutTargets:] {
+			dropped = append(dropped, trigger.FireDroppedTenant{Tenant: c, Reason: trigger.FireReasonOverLimit})
+		}
+		candidates = candidates[:workflow.MaxRunFanoutTargets]
+	}
+	return candidates, dropped, nil
 }
 
 // wideScopeAllowed reports whether a scope beyond the trigger's own tenant may run: not

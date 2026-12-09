@@ -192,7 +192,7 @@ func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner s
 }
 
 func (s *Server) writeAuditFailure(w http.ResponseWriter, action string, err error) {
-	s.logger.Error("Failed to record content approval audit event",
+	s.logger.Error("Failed to record audit event before a privileged library change",
 		"action", action, "error", logging.SanitizeLogValue(err.Error()))
 	s.writeErrorResponse(w, http.StatusInternalServerError, "Audit unavailable; nothing was changed", "AUDIT_UNAVAILABLE")
 }

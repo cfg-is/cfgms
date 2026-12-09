@@ -112,10 +112,13 @@ func storeDeviceKey(k *deviceKey) error {
 	if err != nil {
 		return err
 	}
-	return store.StoreSecret(context.Background(), &interfaces.SecretRequest{
+	if err := store.StoreSecret(context.Background(), &interfaces.SecretRequest{
 		Key:   deviceKeyItem(k.thumbprint),
 		Value: value,
-	})
+	}); err != nil {
+		return newSecretStoreError("", err)
+	}
+	return nil
 }
 
 // loadDeviceKey reads the device key with the given thumbprint and algorithm from the
@@ -186,7 +189,7 @@ func deleteDeviceKey(thumbprint string) error {
 // release. It returns nil when there is no such item.
 func deleteDeviceKeyItem(store interfaces.SecretStore, thumbprint string) error {
 	if err := store.DeleteSecret(context.Background(), deviceKeyItem(thumbprint)); err != nil && !errors.Is(err, interfaces.ErrSecretNotFound) {
-		return fmt.Errorf("device key: delete: %w", err)
+		return newSecretStoreError("device key: delete", err)
 	}
 	return nil
 }

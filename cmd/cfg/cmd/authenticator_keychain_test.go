@@ -526,3 +526,49 @@ func TestAuthenticatorHelp_DescribesDefaultOrderAndRefusal(t *testing.T) {
 	require.NotNil(t, flag)
 	assert.NotContains(t, flag.Usage, "store elsewhere")
 }
+
+func TestAuthenticatorKeychain_StoreErrorTextIsEscaped(t *testing.T) {
+	newRecord := func() *authenticatorRecord {
+		return &authenticatorRecord{
+			Name:         "escape-test",
+			CredentialID: []byte("escape-test-credential"),
+			Protection:   authenticatorProtectionKeychain,
+			KeychainKey:  authenticatorKeychainItem([]byte("escape-test-credential")),
+		}
+	}
+
+	t.Run("reading the key fails", func(t *testing.T) {
+		fault := errors.New(storeFaultText)
+		store := newFaultingSessionStore()
+		store.getErr = fault
+		useAuthenticatorKeychain(t, store)
+
+		_, err := newRecord().keychainSigner()
+		assertStoreTextEscaped(t, err, fault)
+		assert.Contains(t, err.Error(), "read OS keychain: ")
+	})
+
+	t.Run("deleting the key fails", func(t *testing.T) {
+		fault := errors.New(storeFaultText)
+		store := newFaultingSessionStore()
+		store.deleteErr = fault
+		useAuthenticatorKeychain(t, store)
+
+		err := newRecord().deleteKeychainKey()
+		assertStoreTextEscaped(t, err, fault)
+		assert.Contains(t, err.Error(), "delete OS keychain item: ")
+	})
+
+	t.Run("writing the key fails", func(t *testing.T) {
+		fault := errors.New(storeFaultText)
+		store := newFaultingSessionStore()
+		store.storeErr = fault
+		rec := newRecord()
+		rec.KeychainKey, rec.Protection = "", ""
+
+		err := rec.setKeychainKey(context.Background(), store)
+		assertStoreTextEscaped(t, err, fault)
+		assert.True(t, strings.HasPrefix(err.Error(), "failed to write the authenticator key to the OS keychain: "), err.Error())
+		assert.Empty(t, rec.KeychainKey, "nothing is recorded when the write fails")
+	})
+}

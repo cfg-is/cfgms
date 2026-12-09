@@ -261,7 +261,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrNotTriggerOwner):
 		status = http.StatusConflict
-	case errors.Is(err, ErrSetupAuditUnavailable):
+	case errors.Is(err, ErrSetupAuditUnavailable), errors.Is(err, ErrSetupGrantUnavailable):
 		status = http.StatusServiceUnavailable
 	default:
 		return false
@@ -402,6 +402,9 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 
 	execution, err := api.triggerManager.ExecuteTrigger(ctx, triggerID, executionData)
 	if err != nil {
+		if api.sendSetupError(w, err) {
+			return
+		}
 		if reason := FireRefusalReason(err); reason != "" {
 			logger.WarnCtx(ctx, "Trigger run-now refused", "reason", logging.SanitizeLogValue(reason))
 			api.sendCodedErrorResponse(w, http.StatusConflict, "The trigger may not start a run now", reason)

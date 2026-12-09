@@ -31,6 +31,7 @@ import (
 	certbundle "github.com/cfgis/cfgms/pkg/cert/bundle"
 	"github.com/cfgis/cfgms/pkg/credential"
 	"github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/session/dpop"
 )
 
 // ── in-memory SecretStore for tests ──────────────────────────────────────────
@@ -1316,4 +1317,152 @@ func TestServerNameOverrideVerifiesWithoutDisablingVerification(t *testing.T) {
 		require.Error(t, err, "--server-name must not bypass verification for a name outside the SAN")
 		assert.Contains(t, err.Error(), "certificate is valid for "+sanHost)
 	})
+}
+
+// ── failing OS secret store (store error text) ──────────────────────────────
+
+// storeFaultText is the text a failing OS secret store returns in these tests: what a
+// store tool could print on stderr, with an ESC, a carriage return and a newline in it.
+const storeFaultText = "secret-tool: \x1b[2Jlookup failed\r\nError: forged line"
+
+// faultingSessionStore is a testSessionStore whose GetSecret, StoreSecret or
+// DeleteSecret fails with the given error when it is set.
+type faultingSessionStore struct {
+	*testSessionStore
+	getErr, storeErr, deleteErr error
+}
+
+func newFaultingSessionStore() *faultingSessionStore {
+	return &faultingSessionStore{testSessionStore: newTestSessionStore()}
+}
+
+func (s *faultingSessionStore) GetSecret(ctx context.Context, key string) (*interfaces.Secret, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.testSessionStore.GetSecret(ctx, key)
+}
+
+func (s *faultingSessionStore) StoreSecret(ctx context.Context, req *interfaces.SecretRequest) error {
+	if s.storeErr != nil {
+		return s.storeErr
+	}
+	return s.testSessionStore.StoreSecret(ctx, req)
+}
+
+func (s *faultingSessionStore) DeleteSecret(ctx context.Context, key string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.testSessionStore.DeleteSecret(ctx, key)
+}
+
+// assertStoreTextEscaped checks an error built from the store error fault: its text
+// holds no byte below 0x20 and no DEL, shows the ESC as the visible escape \x1b, and
+// errors.Is still reaches fault.
+func assertStoreTextEscaped(t *testing.T, err, fault error) {
+	t.Helper()
+	require.Error(t, err)
+	msg := err.Error()
+	for i := 0; i < len(msg); i++ {
+		if msg[i] < 0x20 || msg[i] == 0x7f {
+			t.Errorf("error text holds raw control byte 0x%02x at %d: %q", msg[i], i, msg)
+		}
+	}
+	assert.Contains(t, msg, `\x1b`, "the ESC from the store text is shown as a visible escape")
+	assert.ErrorIs(t, err, fault, "the store error stays reachable through the wrap")
+}
+
+// clearAuthenticatorSelection makes cfg act for the person, not a software authenticator.
+func clearAuthenticatorSelection(t *testing.T) {
+	t.Helper()
+	orig := authenticatorSelection
+	t.Cleanup(func() { authenticatorSelection = orig })
+	authenticatorSelection = ""
+	t.Setenv(authenticatorEnvVar, "")
+}
+
+func TestDisconnect_StoreErrorTextIsEscaped(t *testing.T) {
+	t.Run("reading the session fails", func(t *testing.T) {
+		clearAuthenticatorSelection(t)
+		fault := errors.New(storeFaultText)
+		store := newFaultingSessionStore()
+		store.getErr = fault
+		overrideSessionStore(t, store)
+
+		assertStoreTextEscaped(t, runDisconnect(disconnectCmd, nil), fault)
+	})
+
+	t.Run("deleting a session whose device key is gone fails", func(t *testing.T) {
+		clearAuthenticatorSelection(t)
+		store := newFaultingSessionStore()
+		overrideSessionStore(t, store)
+		// No device key item: runDisconnect cannot make a proof, sends no revoke and
+		// only deletes the local record.
+		require.NoError(t, storeSessionToken(&sessionRecord{
+			Token:          "tok",
+			SessionID:      "sess-escape",
+			ControllerURL:  "https://127.0.0.1:1",
+			ConnectionName: "escape-test",
+			AbsoluteExpiry: time.Now().Add(time.Hour),
+		}))
+		fault := errors.New(storeFaultText)
+		store.deleteErr = fault
+
+		assertStoreTextEscaped(t, runDisconnect(disconnectCmd, nil), fault)
+		_, getErr := store.testSessionStore.GetSecret(context.Background(), sessionTokenKey)
+		assert.NoError(t, getErr, "the record whose delete failed is still stored")
+	})
+}
+
+// TestSessionStoreHelpers_StoreErrorTextIsEscaped covers the store-error returns of the
+// session and device-key helpers that the command tests do not reach, and checks that
+// each keeps its message prefix (none for the writes, which have always returned the
+// store error as it is).
+func TestSessionStoreHelpers_StoreErrorTextIsEscaped(t *testing.T) {
+	key, err := newDeviceKey(dpop.AlgES256)
+	require.NoError(t, err)
+	failGet := func(s *faultingSessionStore, f error) { s.getErr = f }
+	failStore := func(s *faultingSessionStore, f error) { s.storeErr = f }
+	failDelete := func(s *faultingSessionStore, f error) { s.deleteErr = f }
+	updateAll := func(*faultingSessionStore) error {
+		return updateSessionRecord(sessionTokenKey, func(*sessionRecord) bool { return true })
+	}
+	cases := []struct {
+		name    string
+		prefix  string
+		seeded  bool // a session record is stored before the fault is set
+		setFail func(s *faultingSessionStore, fault error)
+		call    func(store *faultingSessionStore) error
+	}{
+		{"store a session record", "", false, failStore,
+			func(*faultingSessionStore) error {
+				return storeSessionRecord(sessionTokenKey, &sessionRecord{Token: "tok"})
+			}},
+		{"load a session record", "session token: get: ", false, failGet,
+			func(*faultingSessionStore) error { _, err := loadSessionRecord(sessionTokenKey); return err }},
+		{"load a session record for update", "session token: load for update: ", false, failGet, updateAll},
+		{"write an updated session record", "", true, failStore, updateAll},
+		{"delete a session record", "session token: delete: ", false, failDelete,
+			func(*faultingSessionStore) error { return deleteSessionRecord(sessionTokenKey) }},
+		{"store a device key", "", false, failStore,
+			func(*faultingSessionStore) error { return storeDeviceKey(key) }},
+		{"delete a device key item", "device key: delete: ", false, failDelete,
+			func(s *faultingSessionStore) error { return deleteDeviceKeyItem(s, key.thumbprint) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFaultingSessionStore()
+			overrideSessionStore(t, store)
+			if tc.seeded {
+				require.NoError(t, storeSessionToken(&sessionRecord{Token: "tok", SessionID: "s1"}))
+			}
+			fault := errors.New(storeFaultText)
+			tc.setFail(store, fault)
+
+			callErr := tc.call(store)
+			assertStoreTextEscaped(t, callErr, fault)
+			assert.Equal(t, tc.prefix+escapeControl(storeFaultText), callErr.Error())
+		})
+	}
 }

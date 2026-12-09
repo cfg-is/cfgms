@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -110,4 +111,13 @@ func TestConnectionsList_NoLastUsed(t *testing.T) {
 
 	assert.Contains(t, output, "dev")
 	assert.Contains(t, output, "-")
+}
+
+func TestConnectionsCurrent_StoreErrorTextIsEscaped(t *testing.T) {
+	fault := errors.New(storeFaultText)
+	store := newFaultingSessionStore()
+	store.getErr = fault
+	overrideSessionStore(t, store)
+
+	assertStoreTextEscaped(t, runConnectionsCurrent(connectionsCurrentCmd, nil), fault)
 }
