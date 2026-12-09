@@ -5,18 +5,20 @@ package dispatcher
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "modernc.org/sqlite"
 
 	"github.com/cfgis/cfgms/features/controller/run"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // grantEnv is a Dispatcher over a real memory control plane whose relay grants
@@ -37,7 +39,11 @@ func newGrantEnv(t *testing.T) *grantEnv {
 	t.Helper()
 	ctx := context.Background()
 
-	db, err := sql.Open("sqlite", t.TempDir()+"/runs.db")
+	// Open the run database the way the controller does (sqlitefile.Open via
+	// run.NewRunStoreSQLFromDSN): every pooled connection waits for a lock
+	// instead of failing at once with SQLITE_BUSY. The dispatcher's re-send
+	// goroutine after finishCompletion writes this file while the test does.
+	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := run.NewRunStoreSQL(db)
@@ -357,4 +363,43 @@ func TestGrantLifecycle_TimeoutIsGrantLifetimeAndCapped(t *testing.T) {
 			assert.InDelta(t, tc.want.Seconds(), g.ExpiresAt.Sub(g.CreatedAt).Seconds(), 1, "grant lifetime equals timeout_seconds")
 		})
 	}
+}
+
+// TestGrantLifecycle_StoreWaitsForTheWriteLock proves the run store of every
+// grant lifecycle test waits for a lock held by another pooled connection, as
+// the dispatcher's re-send goroutine holds one while the test reads or writes
+// grants. Without the lock wait the lookup fails at once with SQLITE_BUSY.
+// It relies on the rollback journal sqlitefile uses today: under WAL a reader
+// is not blocked by BEGIN EXCLUSIVE and the test would no longer prove the wait.
+func TestGrantLifecycle_StoreWaitsForTheWriteLock(t *testing.T) {
+	e := newGrantEnv(t)
+	ctx := context.Background()
+
+	holder, err := e.db.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Close() }()
+	_, err = holder.ExecContext(ctx, "BEGIN EXCLUSIVE")
+	require.NoError(t, err)
+
+	// Commit only once the lookup holds a pooled connection (two in use: the
+	// holder and the lookup), then hold the lock a little longer. A statement
+	// blocked in SQLite's busy handler keeps its connection, so with the lock
+	// wait the lookup is waiting when the commit lands; without it the lookup
+	// has already failed with SQLITE_BUSY. A fixed sleep alone could commit
+	// before the lookup starts and pass without proving any wait.
+	committed := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for e.db.Stats().InUse < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		_, err := holder.ExecContext(ctx, "COMMIT")
+		committed <- err
+	}()
+
+	_, err = e.mgr.LookupGrant("device-1", "exec-unknown")
+	require.NoError(t, <-committed)
+	assert.Truef(t, errors.Is(err, run.ErrGrantNotFound),
+		"the lookup waits for the exclusive lock and finds no grant, got %v", err)
 }
