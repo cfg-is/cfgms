@@ -259,6 +259,16 @@ func parsePublishVersion(s string) (*Version, error) {
 	if err != nil || v.String() != s || v.BuildMeta != "" {
 		return nil, invalidScript("version %q must be a canonical semver without a 'v' prefix or build metadata", truncateForError(s))
 	}
+	// ParseVersion keeps leading zeros in numeric pre-release identifiers so
+	// stored versions stay listable; semver 2.0.0 forbids them, and accepting
+	// them would let "1.0.0-01" and "1.0.0-1" publish as two look-alike versions.
+	if v.Prerelease != "" {
+		for _, id := range strings.Split(v.Prerelease, ".") {
+			if len(id) > 1 && id[0] == '0' && isNumericIdentifier(id) {
+				return nil, invalidScript("version %q has a numeric pre-release identifier with a leading zero", truncateForError(s))
+			}
+		}
+	}
 	return v, nil
 }
 

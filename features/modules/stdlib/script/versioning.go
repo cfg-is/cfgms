@@ -74,11 +74,69 @@ func (v *Version) Compare(other *Version) int {
 	if v.Prerelease != "" && other.Prerelease == "" {
 		return -1 // Prerelease < release version
 	}
-	if v.Prerelease != other.Prerelease {
-		return strings.Compare(v.Prerelease, other.Prerelease)
-	}
+	return comparePrerelease(v.Prerelease, other.Prerelease)
+}
 
-	return 0
+// comparePrerelease orders two non-empty pre-release tags by semver 2.0.0
+// precedence: dot-separated identifiers compared left to right, numeric
+// identifiers (digits only) numerically, numeric below alphanumeric,
+// alphanumeric in ASCII order, and a shorter set lower when all preceding
+// identifiers are equal.
+//
+// It returns 0 only for identical tags. Numeric identifiers that differ only
+// in leading zeros ("01" vs "1", which ParseVersion still accepts so that
+// stored versions stay listable) are tie-broken by string order, so two
+// distinct stored versions never compare equal.
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aIDs := strings.Split(a, ".")
+	bIDs := strings.Split(b, ".")
+	for i := 0; i < len(aIDs) && i < len(bIDs); i++ {
+		if c := comparePrereleaseIdentifier(aIDs[i], bIDs[i]); c != 0 {
+			return c
+		}
+	}
+	if c := compareInt(len(aIDs), len(bIDs)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+// comparePrereleaseIdentifier compares one pre-release identifier pair.
+// Numeric identifiers are compared by value without integer conversion, so an
+// arbitrarily long digit string cannot overflow.
+func comparePrereleaseIdentifier(a, b string) int {
+	aNum, bNum := isNumericIdentifier(a), isNumericIdentifier(b)
+	switch {
+	case aNum && bNum:
+		at, bt := strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		if c := compareInt(len(at), len(bt)); c != 0 {
+			return c
+		}
+		return strings.Compare(at, bt)
+	case aNum:
+		return -1
+	case bNum:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+// isNumericIdentifier reports whether a pre-release identifier is made only
+// of ASCII digits.
+func isNumericIdentifier(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func compareInt(a, b int) int {

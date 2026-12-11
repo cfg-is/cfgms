@@ -112,6 +112,62 @@ func TestVersionCompare(t *testing.T) {
 	}
 }
 
+func TestVersionCompare_PrereleasePrecedence(t *testing.T) {
+	mustParse := func(t *testing.T, s string) *Version {
+		t.Helper()
+		v, err := ParseVersion(s)
+		require.NoError(t, err)
+		return v
+	}
+
+	// Semver 2.0.0 section 11 example, ascending.
+	ordered := []string{
+		"1.0.0-alpha",
+		"1.0.0-alpha.1",
+		"1.0.0-alpha.beta",
+		"1.0.0-beta",
+		"1.0.0-beta.2",
+		"1.0.0-beta.11",
+		"1.0.0-rc.1",
+		"1.0.0",
+	}
+	for i := 0; i+1 < len(ordered); i++ {
+		lo, hi := ordered[i], ordered[i+1]
+		t.Run(lo+" < "+hi, func(t *testing.T) {
+			assert.Equal(t, -1, mustParse(t, lo).Compare(mustParse(t, hi)))
+			assert.Equal(t, 1, mustParse(t, hi).Compare(mustParse(t, lo)))
+		})
+	}
+
+	t.Run("rc.9 < rc.10", func(t *testing.T) {
+		assert.Equal(t, -1, mustParse(t, "1.0.0-rc.9").Compare(mustParse(t, "1.0.0-rc.10")))
+		assert.Equal(t, 1, mustParse(t, "1.0.0-rc.10").Compare(mustParse(t, "1.0.0-rc.9")))
+	})
+
+	t.Run("equal prereleases compare 0", func(t *testing.T) {
+		for _, s := range ordered {
+			assert.Equal(t, 0, mustParse(t, s).Compare(mustParse(t, s)), s)
+		}
+		assert.Equal(t, 0, mustParse(t, "1.0.0-rc.10").Compare(mustParse(t, "1.0.0-rc.10")))
+	})
+
+	t.Run("numeric identifiers do not overflow", func(t *testing.T) {
+		small := mustParse(t, "1.0.0-99999999999999999999")
+		big := mustParse(t, "1.0.0-100000000000000000000")
+		assert.Equal(t, -1, small.Compare(big))
+		assert.Equal(t, 1, big.Compare(small))
+	})
+
+	// ParseVersion still accepts leading zeros so stored versions stay
+	// listable; such look-alikes must stay distinct and ordered consistently.
+	t.Run("leading-zero look-alikes stay distinct", func(t *testing.T) {
+		a := mustParse(t, "1.0.0-01")
+		b := mustParse(t, "1.0.0-1")
+		assert.NotEqual(t, 0, a.Compare(b))
+		assert.Equal(t, -a.Compare(b), b.Compare(a))
+	})
+}
+
 func TestVersionIsCompatibleWith(t *testing.T) {
 	tests := []struct {
 		name     string

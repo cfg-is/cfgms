@@ -1076,3 +1076,52 @@ func TestPublish_CancelAfterBeforeStoreStillStores(t *testing.T) {
 	assertStoredVersion(t, tenantRepo, "hello", "1.0.0", in.Content)
 	assertLatestVersion(t, tenantRepo, "hello", "1.0.0")
 }
+
+func TestPublish_LatestFollowsPrereleasePrecedence(t *testing.T) {
+	tenantRepo, _ := newPublishRepo(t)
+	rc9 := "#!/bin/bash\necho rc9\n"
+	rc10 := "#!/bin/bash\necho rc10\n"
+
+	// Higher first: publishing the lower rc.9 afterwards must not move latest back.
+	mustPublish(t, tenantRepo, publishInput("down", "1.0.0-rc.10", rc10))
+	mustPublish(t, tenantRepo, publishInput("down", "1.0.0-rc.9", rc9))
+	latest, err := tenantRepo.GetForTenant(publishTenant, "down", "")
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0-rc.10", latest.Metadata.Version.String())
+	assert.Equal(t, rc10, latest.Content)
+
+	// Lower first: publishing rc.10 afterwards must move latest forward.
+	mustPublish(t, tenantRepo, publishInput("up", "1.0.0-rc.9", rc9))
+	mustPublish(t, tenantRepo, publishInput("up", "1.0.0-rc.10", rc10))
+	latest, err = tenantRepo.GetForTenant(publishTenant, "up", "")
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0-rc.10", latest.Metadata.Version.String())
+	assert.Equal(t, rc10, latest.Content)
+}
+
+func TestPublish_PrereleaseLeadingZeroRefused(t *testing.T) {
+	for _, version := range []string{"1.0.0-01", "1.0.0-rc.01"} {
+		t.Run("refused "+version, func(t *testing.T) {
+			tenantRepo, store := newPublishRepo(t)
+			called := false
+			_, err := tenantRepo.Publish(context.Background(), publishTenant,
+				publishInput("hello", version, "#!/bin/bash\necho hi\n"),
+				PublishOptions{BeforeStore: func(*VersionedScript) error { called = true; return nil }})
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrInvalidScript), "got %v", err)
+			assert.LessOrEqual(t, len(err.Error()), 300, "reason must stay bounded")
+			assert.False(t, called, "BeforeStore must not run")
+			assertLibraryEmpty(t, store, publishTenant)
+		})
+	}
+	for _, version := range []string{"1.0.0-0", "1.0.0-0a"} {
+		t.Run("accepted "+version, func(t *testing.T) {
+			tenantRepo, _ := newPublishRepo(t)
+			res := mustPublish(t, tenantRepo, publishInput("hello", version, "#!/bin/bash\necho hi\n"))
+			assert.True(t, res.Created)
+			got, err := tenantRepo.GetForTenant(publishTenant, "hello", version)
+			require.NoError(t, err)
+			assert.Equal(t, version, got.Metadata.Version.String())
+		})
+	}
+}
