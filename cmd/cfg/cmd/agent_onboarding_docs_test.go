@@ -318,7 +318,10 @@ func (c cfgCall) String() string {
 // of one code block, in the order it runs them (see shellCommands for how a
 // line splits into commands, and cfgCallOf for what counts as a call). An
 // `export CFGMS_AUTHENTICATOR=<name>` reaches the calls after it, so pass the
-// lines of several blocks through cfgCallsInBlocks. An error names the line.
+// lines of several blocks through cfgCallsInBlocks. It fails closed: a command
+// that is not a cfg call, an export or an unset but names cfg or the
+// authenticator variable among its words (see unfollowedCfgWord) is an error,
+// not a line without calls. An error names the line.
 func cfgCalls(lines []string) ([]cfgCall, error) {
 	var out []cfgCall
 	var exported []string
@@ -356,6 +359,10 @@ func cfgCallsInBlocks(blocks [][]string) ([]cfgCall, error) {
 // is the authenticator export in force before the first command (see
 // authenticatorExportAfter); the second result is the one in force after the
 // last. A $(...) runs in a subshell, so an export inside it ends with it.
+// A command that is neither a cfg call nor an export or unset, yet has a word
+// unfollowedCfgWord matches, is an error: the check cannot tell what a shell
+// runs from it (`( cfg ... )`, `time cfg ...`, `true |& cfg ...`, `./cfg ...`,
+// a plain CFGMS_AUTHENTICATOR=<name> line), so it does not guess.
 func cfgCallsOf(commands []shellCommand, exported []string) ([]cfgCall, []string, error) {
 	var out []cfgCall
 	for _, command := range commands {
@@ -376,9 +383,31 @@ func cfgCallsOf(commands []shellCommand, exported []string) ([]cfgCall, []string
 		}
 		if ok {
 			out = append(out, call)
+			continue
+		}
+		if err := unfollowedCfgWord(command.words); err != nil {
+			return nil, nil, err
 		}
 	}
 	return out, exported, nil
+}
+
+// unfollowedCfgWord returns an error when words, which are not a cfg call, run
+// something other than export or unset and have a word that is `cfg`, ends in
+// `/cfg`, is the authenticator variable or assigns it. Words are compared
+// whole after quote removal, so `echo "run cfg login"` passes.
+func unfollowedCfgWord(words []string) error {
+	if command, _ := exportOrUnset(words); command != "" {
+		return nil
+	}
+	for _, word := range words {
+		if word == "cfg" || strings.HasSuffix(word, "/cfg") ||
+			word == authenticatorEnvVar || strings.HasPrefix(word, authenticatorEnvVar+"=") {
+			return fmt.Errorf("command %q names cfg or %s in a form the check does not follow",
+				strings.Join(words, " "), authenticatorEnvVar)
+		}
+	}
+	return nil
 }
 
 // authenticatorExportAfter returns the authenticator export in force after the
@@ -990,7 +1019,6 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 		"echo $((1 + 2)) $(echo $((3 * 4)); cfg token list) && cfg authenticator list":          {"cfg token list", "cfg authenticator list"},
 		"echo 'a `b` $(cfg token list) | cfg token list' \"it's # no comment\"; cfg token list": {"cfg token list"},
 		`cfg token list "#no-comment" '' a#b`:                                                   {"cfg token list #no-comment  a#b"},
-		"echo cfg token list":                                                                   {},
 		"env | grep CFGMS; sudo true; export FOO=bar":                                           {},
 		"cfg":                {"cfg"},
 		"# cfg no-such-verb": {},
@@ -1062,6 +1090,29 @@ func TestAgentOnboardingDocChecks_RejectBadInput(t *testing.T) {
 			assert.Equal(t, tc.reported, reportedOf(t, tc.block...))
 		})
 	}
+	// Issue #6752: a command that names cfg or the authenticator variable in a
+	// shape the extraction does not classify is an error, not a line without calls.
+	t.Run("a command naming cfg or the authenticator in an unfollowed shape is an error", func(t *testing.T) {
+		for _, line := range []string{
+			"( cfg token list )",
+			"time cfg token list",
+			"true |& cfg token list",
+			"./cfg token list",
+			"echo cfg token list",
+			`echo "$(time cfg token list)"`,
+			"CFGMS_AUTHENTICATOR=agent-1",
+		} {
+			_, err := cfgCalls([]string{line})
+			require.Error(t, err, line)
+			assert.Contains(t, err.Error(), strconv.Quote(line), "the error must name the line")
+			assert.Contains(t, err.Error(), "in a form the check does not follow", line)
+		}
+	})
+	t.Run("cfg inside a quoted word is not a cfg word", func(t *testing.T) {
+		calls, err := cfgCalls([]string{"echo \"run cfg login\""})
+		require.NoError(t, err)
+		assert.Empty(t, calls)
+	})
 	t.Run("an export or unset the check cannot follow is an error", func(t *testing.T) {
 		for _, line := range []string{
 			"export -n CFGMS_AUTHENTICATOR=agent-1",
