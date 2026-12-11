@@ -18,7 +18,10 @@
 //
 // A session opened with --authenticator never uses the relay: authenticatorStepUpHandler
 // answers a presence challenge itself with the controller's direct presence begin/finish
-// calls and the software authenticator (Issue #6146).
+// calls and the software authenticator (Issue #6146). A challenge without
+// presence="required" means the authenticator's stored session has dropped to Basic;
+// it fails with errAuthenticatorSessionNeedsNewLogin, which names 'cfg disconnect' under
+// the same authenticator as the way to a new Strong session.
 //
 // When the server returns a 401 + WWW-Authenticate: CFGMS-StepUp response,
 // defaultStepUpHandler routes to one of three paths:
@@ -142,6 +145,12 @@ func presencePermissionFromChallenge(wwwAuthenticate string) (string, error) {
 	return permission, nil
 }
 
+// errAuthenticatorSessionNeedsNewLogin is returned when an --authenticator session gets
+// a step-up challenge without presence="required": its stored web session is Basic, and
+// only a new passkey login, after 'cfg disconnect' ends the stored one, is Strong.
+var errAuthenticatorSessionNeedsNewLogin = errors.New("this authenticator's stored session has dropped to basic assurance and cfg cannot raise it: " +
+	"run 'cfg disconnect' with the same --authenticator (or CFGMS_AUTHENTICATOR), then run this command again to start a new strong session")
+
 // presenceCeremonyTimeout bounds one direct presence begin/finish exchange. The
 // controller's presence token lives only presenceTokenTTL (30 s), and the ceremony
 // needs no human, so it either completes promptly or is not going to.
@@ -155,10 +164,16 @@ const presenceCeremonyTimeout = 30 * time.Second
 // request with. No browser and no human are involved, and nothing is cached: every
 // guarded request runs its own full ceremony.
 //
-// Challenges that are not presence challenges, or that name no permission, fail exactly
-// as they do for defaultStepUpHandler.
+// A challenge that is not a presence challenge means the stored session has dropped to
+// Basic (source address changed, or the re-proof interval passed). cfg cannot raise it,
+// so the handler fails at once with errAuthenticatorSessionNeedsNewLogin, with or without
+// a terminal, and makes no request. A presence challenge that names no permission fails
+// exactly as it does for defaultStepUpHandler.
 func authenticatorStepUpHandler(client *APIClient, auth *softauthn.Authenticator) func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
 	return func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+		if required, presenceRequired, _ := parseStepUpHeader(wwwAuthenticate); !presenceRequired {
+			return "", fmt.Errorf("step-up required: %s assurance needed for this action; %w", required, errAuthenticatorSessionNeedsNewLogin)
+		}
 		permission, err := presencePermissionFromChallenge(wwwAuthenticate)
 		if err != nil {
 			return "", err
