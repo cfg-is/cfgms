@@ -1129,22 +1129,51 @@ func TestAuthenticatorStepUp_NoPermissionFailsWithoutCeremony(t *testing.T) {
 	assert.Zero(t, finishes)
 }
 
-// A challenge that is not a presence challenge fails as it does for the default handler:
-// the authenticator cannot raise the session's assurance, and no ceremony starts.
-func TestAuthenticatorStepUp_NonPresenceChallengeKeepsActionableError(t *testing.T) {
-	pc := newPresenceController(t)
-	client := pc.authenticatorClient(t)
-	rec, err := loadRegisteredAuthenticator(context.Background(), pc.f.name)
-	require.NoError(t, err)
-	auth, err := rec.authenticator()
-	require.NoError(t, err)
+// [REQUIRED TEST] A challenge that is not a presence challenge means the stored
+// authenticator session has dropped to Basic. The error names the remedy that works for
+// that session (cfg disconnect under the same authenticator, then the command again),
+// never the web UI or an interactive re-run, and it is the same with and without a
+// terminal. No presence begin is sent and the browser relay does not start.
+func TestAuthenticatorStepUp_NonPresenceChallengeNamesDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+	}{{"terminal", true}, {"no terminal", false}} {
+		terminal := tc.terminal
+		t.Run(tc.name, func(t *testing.T) {
+			pc := newPresenceController(t)
+			client := pc.authenticatorClient(t)
+			rec, err := loadRegisteredAuthenticator(context.Background(), pc.f.name)
+			require.NoError(t, err)
+			auth, err := rec.authenticator()
+			require.NoError(t, err)
 
-	_, err = authenticatorStepUpHandler(client, auth)(`CFGMS-StepUp realm="cfgms", required="strong"`, http.MethodPost, guardedPresencePath, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "step-up required")
-	assert.Contains(t, err.Error(), "strong")
-	begins, _, _, _, _ := pc.snapshot()
-	assert.Empty(t, begins)
+			isTerminalFn = func() bool { return terminal }
+			relayCalls := 0
+			presenceBrowserFlowFn = func(*APIClient, string, string, []byte, string) (string, error) {
+				relayCalls++
+				return "", nil
+			}
+
+			_, err = authenticatorStepUpHandler(client, auth)(`CFGMS-StepUp realm="cfgms", required="strong"`, http.MethodPost, guardedPresencePath, nil)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errAuthenticatorSessionNeedsNewLogin)
+			assert.Equal(t, "step-up required: strong assurance needed for this action; "+
+				"this authenticator's stored session has dropped to basic assurance and cfg cannot raise it: "+
+				"run 'cfg disconnect' with the same --authenticator (or CFGMS_AUTHENTICATOR), "+
+				"then run this command again to start a new strong session", err.Error())
+			assert.Contains(t, err.Error(), "strong")
+			assert.Contains(t, err.Error(), "cfg disconnect")
+			assert.Contains(t, err.Error(), "--authenticator")
+			assert.NotContains(t, err.Error(), "web UI")
+			assert.NotContains(t, err.Error(), "re-run interactively")
+
+			begins, finishes, _, _, _ := pc.snapshot()
+			assert.Empty(t, begins, "no presence begin for a non-presence challenge")
+			assert.Zero(t, finishes)
+			assert.Zero(t, relayCalls, "the browser presence relay must not start")
+		})
+	}
 }
 
 // The authenticator is bound to the record's relying party: a begin response naming a
