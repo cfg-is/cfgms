@@ -1616,7 +1616,11 @@ The steps:
 - **Same RP ID check.** The presence ceremony is refused, and nothing is signed,
   when the controller's challenge names an RP ID different from the authenticator's.
 - **Fails closed.** A challenge that names no permission fails with an error and no
-  ceremony starts. A challenge that is not a presence challenge fails with the
-  usual step-up error: the authenticator cannot raise the session's assurance level.
+  ceremony starts. A challenge that is not a presence challenge means the
+  authenticator's stored session has dropped to Basic (its source address changed,
+  or the re-proof interval passed), and `cfg` cannot raise it. The error names the
+  remedy: run `cfg disconnect` with the same `--authenticator` (or
+  `CFGMS_AUTHENTICATOR`), then run the command again. That ends the stored session,
+  and the next command logs in with the passkey again and gets a Strong session.
 - **No relay.** The browser presence relay (`cfg` printing an approval URL) is used
   only by sessions that did not use `--authenticator`.
