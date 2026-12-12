@@ -49,7 +49,8 @@ For a service without systemd credential directives, the CLI example is:
 sudo cfg controller upgrade restart \
   --binary /opt/cfgms/cfgms-controller-new \
   --config /etc/cfgms/controller.cfg \
-  --canonical-api-addr 127.0.0.1:9080
+  --canonical-api-addr 127.0.0.1:9080 \
+  --candidate-metrics-addr 127.0.0.1:9101
 ```
 
 The canonical sealed-credential service must use the manual service-manager

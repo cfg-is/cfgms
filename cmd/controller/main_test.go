@@ -58,7 +58,7 @@ func TestBuildRootCommand(t *testing.T) {
 func TestBuildRootCommandFlags(t *testing.T) {
 	cmd := buildRootCommand()
 
-	for _, name := range []string{"config", "init", "listen-api-addr", "listen-transport-addr"} {
+	for _, name := range []string{"config", "init", "listen-api-addr", "listen-transport-addr", "listen-metrics-addr"} {
 		flag := cmd.Flags().Lookup(name)
 		assert.NotNil(t, flag, "expected flag %q to be registered", name)
 	}
@@ -70,7 +70,7 @@ func TestApplyListenOverrides(t *testing.T) {
 		originalAPI := cfg.ListenAddr
 		originalTransport := cfg.Transport.ListenAddr
 
-		applyListenOverrides(cfg, "", "")
+		applyListenOverrides(cfg, "", "", "")
 
 		assert.Equal(t, originalAPI, cfg.ListenAddr, "API addr should not change when override is empty")
 		assert.Equal(t, originalTransport, cfg.Transport.ListenAddr, "transport addr should not change when override is empty")
@@ -79,7 +79,7 @@ func TestApplyListenOverrides(t *testing.T) {
 	t.Run("non-empty override replaces config value", func(t *testing.T) {
 		cfg := config.DefaultConfig()
 
-		applyListenOverrides(cfg, "127.0.0.1:9081", "0.0.0.0:4434")
+		applyListenOverrides(cfg, "127.0.0.1:9081", "0.0.0.0:4434", "")
 
 		assert.Equal(t, "127.0.0.1:9081", cfg.ListenAddr)
 		assert.Equal(t, "0.0.0.0:4434", cfg.Transport.ListenAddr)
@@ -89,10 +89,28 @@ func TestApplyListenOverrides(t *testing.T) {
 		cfg := config.DefaultConfig()
 		originalTransport := cfg.Transport.ListenAddr
 
-		applyListenOverrides(cfg, ":9081", "")
+		applyListenOverrides(cfg, ":9081", "", "")
 
 		assert.Equal(t, ":9081", cfg.ListenAddr)
 		assert.Equal(t, originalTransport, cfg.Transport.ListenAddr)
+	})
+
+	t.Run("non-empty metrics override replaces config value", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.MetricsListenAddr = "127.0.0.1:9100"
+
+		applyListenOverrides(cfg, "", "", "127.0.0.1:9101")
+
+		assert.Equal(t, "127.0.0.1:9101", cfg.MetricsListenAddr)
+	})
+
+	t.Run("empty metrics override leaves metrics addr unchanged", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.MetricsListenAddr = "127.0.0.1:9100"
+
+		applyListenOverrides(cfg, "127.0.0.1:9081", "", "")
+
+		assert.Equal(t, "127.0.0.1:9100", cfg.MetricsListenAddr)
 	})
 
 	t.Run("nil Transport struct is materialised on override", func(t *testing.T) {
@@ -101,7 +119,7 @@ func TestApplyListenOverrides(t *testing.T) {
 		// must produce a populated TransportConfig with just the listen addr.
 		cfg := &config.Config{}
 
-		applyListenOverrides(cfg, "", "0.0.0.0:4434")
+		applyListenOverrides(cfg, "", "0.0.0.0:4434", "")
 
 		require.NotNil(t, cfg.Transport, "Transport must be allocated when an override is supplied")
 		assert.Equal(t, "0.0.0.0:4434", cfg.Transport.ListenAddr)
@@ -177,7 +195,7 @@ func TestRunControllerNoDebugOutput(t *testing.T) {
 	os.Stdout = w
 
 	// Fails immediately at config load — no server is started.
-	err = runController("/nonexistent/config/path/does-not-exist", false, "", "")
+	err = runController("/nonexistent/config/path/does-not-exist", false, "", "", "")
 	require.Error(t, err, "runController must fail when config path does not exist")
 
 	require.NoError(t, w.Close())

@@ -52,6 +52,8 @@ func saveRestartGlobals(t *testing.T) {
 	origConfig := upgradeConfigPath
 	origCandidateAPI := upgradeCandidateAPIAddr
 	origCandidateTrans := upgradeCandidateTransAdr
+	origCandidateMetrics := upgradeCandidateMetricsAddr
+	origStatePath := upgradeStatePath
 	origCanonicalAPI := upgradeCanonicalAPIAddr
 	origCanonicalTrans := upgradeCanonicalTransAdr
 	origSmoketestTO := upgradeSmoketestTimeout
@@ -59,11 +61,16 @@ func saveRestartGlobals(t *testing.T) {
 	origSpawnFn := upgradeRestartSpawnFn
 	origUnitPath := upgradeRestartUnitPath
 	upgradeRestartUnitPath = filepath.Join(t.TempDir(), "absent.service")
+	// Tests that run past the flag checks need a candidate metrics address;
+	// the RequiresCandidateMetricsAddr tests clear it.
+	upgradeCandidateMetricsAddr = "127.0.0.1:9101"
 	t.Cleanup(func() {
 		upgradeBinaryPath = origBinary
 		upgradeConfigPath = origConfig
 		upgradeCandidateAPIAddr = origCandidateAPI
 		upgradeCandidateTransAdr = origCandidateTrans
+		upgradeCandidateMetricsAddr = origCandidateMetrics
+		upgradeStatePath = origStatePath
 		upgradeCanonicalAPIAddr = origCanonicalAPI
 		upgradeCanonicalTransAdr = origCanonicalTrans
 		upgradeSmoketestTimeout = origSmoketestTO
@@ -167,6 +174,7 @@ func TestControllerUpgradeRun_RequiresConfig(t *testing.T) {
 // TestControllerUpgradeRun_BinaryNotAccessible verifies the
 // validation surface — a bogus path must error BEFORE any side effects.
 func TestControllerUpgradeRun_BinaryNotAccessible(t *testing.T) {
+	saveRestartGlobals(t)
 	dir := t.TempDir()
 	upgradeBinaryPath = filepath.Join(dir, "ghost-binary")
 	upgradeConfigPath = filepath.Join(dir, "ghost.cfg")
@@ -207,10 +215,10 @@ func TestControllerUpgradeCmd_FlagsRegistered(t *testing.T) {
 		name string
 		want []string
 	}{
-		{"upgrade run", []string{"binary", "config", "state", "canonical-api-addr", "canonical-transport-addr", "candidate-api-addr", "candidate-transport-addr", "quarantine-window", "smoketest-timeout"}},
+		{"upgrade run", []string{"binary", "config", "state", "canonical-api-addr", "canonical-transport-addr", "candidate-api-addr", "candidate-transport-addr", "candidate-metrics-addr", "quarantine-window", "smoketest-timeout"}},
 		{"upgrade status", []string{"state", "json"}},
 		{"upgrade rollback", []string{"state", "config", "canonical-api-addr", "canonical-transport-addr", "candidate-api-addr", "candidate-transport-addr"}},
-		{"upgrade restart", []string{"binary", "config", "canonical-api-addr", "canonical-transport-addr", "candidate-api-addr", "candidate-transport-addr", "smoketest-timeout"}},
+		{"upgrade restart", []string{"binary", "config", "canonical-api-addr", "canonical-transport-addr", "candidate-api-addr", "candidate-transport-addr", "candidate-metrics-addr", "smoketest-timeout"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			switch c.name {
@@ -473,4 +481,54 @@ func TestControllerUpgradeRollback_RejectsBadStateCanonicalBinary(t *testing.T) 
 	err := runControllerUpgradeRollback(controllerUpgradeRollbackCmd, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "CanonicalBinary")
+}
+
+// TestControllerUpgradeRestart_RequiresCandidateMetricsAddr verifies that
+// restart refuses an empty --candidate-metrics-addr before any backup or
+// process start.
+func TestControllerUpgradeRestart_RequiresCandidateMetricsAddr(t *testing.T) {
+	saveRestartGlobals(t)
+	dir := t.TempDir()
+	installPath := filepath.Join(dir, "cfgms-controller")
+	require.NoError(t, os.WriteFile(installPath, []byte("installed binary"), 0750))
+	newBinaryPath := filepath.Join(dir, "cfgms-controller-new")
+	require.NoError(t, os.WriteFile(newBinaryPath, []byte("new"), 0755))
+
+	fakeMgr := &fakeRestartManager{installPathVal: installPath}
+	upgradeRestartMgrFn = func() (service.Manager, error) { return fakeMgr, nil }
+	spawned := false
+	upgradeRestartSpawnFn = func(string, string) *cutover.ExecProcessHandle {
+		spawned = true
+		return cutover.NewExecProcessHandle("/bin/true", "")
+	}
+	upgradeBinaryPath = newBinaryPath
+	upgradeConfigPath = filepath.Join(dir, "controller.cfg")
+	upgradeCandidateMetricsAddr = ""
+
+	err := runControllerUpgradeRestart(controllerUpgradeRestartCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--candidate-metrics-addr")
+	assert.False(t, spawned, "candidate must not be started")
+	assert.Empty(t, fakeMgr.stagedBinary)
+	_, statErr := os.Stat(installPath + ".prev")
+	assert.True(t, os.IsNotExist(statErr), ".prev must not be created")
+}
+
+// TestControllerUpgradeRun_RequiresCandidateMetricsAddr verifies that run
+// refuses an empty --candidate-metrics-addr.
+func TestControllerUpgradeRun_RequiresCandidateMetricsAddr(t *testing.T) {
+	saveRestartGlobals(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "new-binary")
+	require.NoError(t, os.WriteFile(bin, []byte("x"), 0o700))
+	upgradeBinaryPath = bin
+	upgradeConfigPath = filepath.Join(dir, "controller.cfg")
+	upgradeStatePath = filepath.Join(dir, "state.json")
+	upgradeCandidateMetricsAddr = ""
+
+	err := runControllerUpgrade(controllerUpgradeRunCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--candidate-metrics-addr")
+	_, statErr := os.Stat(upgradeStatePath)
+	assert.True(t, os.IsNotExist(statErr), "state file must not be created")
 }

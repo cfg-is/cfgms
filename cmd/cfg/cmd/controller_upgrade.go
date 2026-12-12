@@ -75,11 +75,15 @@ var (
 	upgradeConfigPath        string
 	upgradeCandidateAPIAddr  string
 	upgradeCandidateTransAdr string
-	upgradeCanonicalAPIAddr  string
-	upgradeCanonicalTransAdr string
-	upgradeQuarantineWindow  time.Duration
-	upgradeSmoketestTimeout  time.Duration
-	upgradeStatusJSON        bool
+	// upgradeCandidateMetricsAddr is the candidate's own private metrics
+	// listener. It has no default: the candidate controller validates it at
+	// startup; the CLI only refuses an empty value.
+	upgradeCandidateMetricsAddr string
+	upgradeCanonicalAPIAddr     string
+	upgradeCanonicalTransAdr    string
+	upgradeQuarantineWindow     time.Duration
+	upgradeSmoketestTimeout     time.Duration
+	upgradeStatusJSON           bool
 )
 
 // controllerUpgradeCmd is the parent for the upgrade-flow subcommands.
@@ -134,7 +138,8 @@ the 10s AC bound. Configurable timeouts at every stage.
 
 Examples:
   cfg controller upgrade run --binary /opt/cfgms/cfgms-controller-v0.5.11 \
-      --config /etc/cfgms/controller.cfg`,
+      --config /etc/cfgms/controller.cfg \
+      --candidate-metrics-addr 127.0.0.1:9101`,
 	RunE: runControllerUpgrade,
 }
 
@@ -158,6 +163,7 @@ func init() {
 	controllerUpgradeRunCmd.Flags().StringVar(&upgradeCanonicalTransAdr, "canonical-transport-addr", ":4433", "Canonical transport listen address")
 	controllerUpgradeRunCmd.Flags().StringVar(&upgradeCandidateAPIAddr, "candidate-api-addr", ":8081", "Candidate API address used during smoketest")
 	controllerUpgradeRunCmd.Flags().StringVar(&upgradeCandidateTransAdr, "candidate-transport-addr", ":4434", "Candidate transport address used during smoketest")
+	controllerUpgradeRunCmd.Flags().StringVar(&upgradeCandidateMetricsAddr, "candidate-metrics-addr", "", "Candidate private metrics listener address (required); a loopback or private IP and port different from the running controller's metrics_listen_addr")
 	controllerUpgradeRunCmd.Flags().DurationVar(&upgradeQuarantineWindow, "quarantine-window", time.Hour, "How long the previous binary stays available for rollback")
 	controllerUpgradeRunCmd.Flags().DurationVar(&upgradeSmoketestTimeout, "smoketest-timeout", 30*time.Second, "Cap on the smoketest probe duration")
 	_ = controllerUpgradeRunCmd.MarkFlagRequired("binary")
@@ -232,20 +238,36 @@ func validateStateBinary(field, path string) error {
 	return nil
 }
 
-// runControllerUpgrade is the entry point for `cfg controller upgrade run`.
-func runControllerUpgrade(_ *cobra.Command, _ []string) error {
+// validateCandidateInputs checks the flags shared by `upgrade run` and
+// `upgrade restart` before anything is backed up, read or started: --binary,
+// --config and --candidate-metrics-addr must be set, and --binary must name a
+// file. The candidate metrics address is only checked for presence; the
+// candidate controller validates it as a private listener at startup. prefix
+// names the command in the file errors.
+func validateCandidateInputs(prefix string) error {
 	if upgradeBinaryPath == "" {
 		return fmt.Errorf("--binary is required")
 	}
 	if upgradeConfigPath == "" {
 		return fmt.Errorf("--config is required")
 	}
+	if upgradeCandidateMetricsAddr == "" {
+		return fmt.Errorf("--candidate-metrics-addr is required: the candidate needs its own private metrics address (a loopback or private IP and port, different from the running controller's metrics_listen_addr)")
+	}
 	info, err := os.Stat(upgradeBinaryPath)
 	if err != nil {
-		return fmt.Errorf("upgrade: --binary %s not accessible: %w", upgradeBinaryPath, err)
+		return fmt.Errorf("%s: --binary %s not accessible: %w", prefix, upgradeBinaryPath, err)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("upgrade: --binary %s is a directory, not an executable", upgradeBinaryPath)
+		return fmt.Errorf("%s: --binary %s is a directory, not an executable", prefix, upgradeBinaryPath)
+	}
+	return nil
+}
+
+// runControllerUpgrade is the entry point for `cfg controller upgrade run`.
+func runControllerUpgrade(_ *cobra.Command, _ []string) error {
+	if err := validateCandidateInputs("upgrade"); err != nil {
+		return err
 	}
 
 	previous, err := loadVerifiedState(upgradeStatePath)
@@ -394,6 +416,7 @@ func newOrchestrator(initial *cutover.ExecProcessHandle) (*cutover.Orchestrator,
 			CanonicalTransportAddr: upgradeCanonicalTransAdr,
 			CandidateAPIAddr:       upgradeCandidateAPIAddr,
 			CandidateTransportAddr: upgradeCandidateTransAdr,
+			CandidateMetricsAddr:   upgradeCandidateMetricsAddr,
 			QuarantineWindow:       upgradeQuarantineWindow,
 			SmoketestTimeout:       upgradeSmoketestTimeout,
 		},
@@ -425,7 +448,8 @@ and will be removed once this restart-gated path is the documented default.
 The upgrade proceeds as follows:
 
   1. Stage the new binary (validate it exists and is not a directory).
-  2. Start it on side ports (--candidate-api-addr / --candidate-transport-addr).
+  2. Start it on side ports (--candidate-api-addr / --candidate-transport-addr)
+     and its own private metrics listener (--candidate-metrics-addr, required).
   3. Probe GET /api/v1/ready — the real-state readiness gate (Issue #2012).
      /api/v1/ready round-trips durable storage; a 200 proves the candidate can
      actually serve. A 503 (storage unreachable) or any non-200 is a gate
@@ -441,7 +465,8 @@ the previous binary keeps serving.
 
 Examples:
   cfg controller upgrade restart --binary /opt/cfgms/cfgms-controller-v0.5.12 \
-      --config /etc/cfgms/controller.cfg`,
+      --config /etc/cfgms/controller.cfg \
+      --candidate-metrics-addr 127.0.0.1:9101`,
 	RunE: runControllerUpgradeRestart,
 }
 
@@ -452,6 +477,7 @@ func init() {
 	controllerUpgradeRestartCmd.Flags().StringVar(&upgradeCanonicalTransAdr, "canonical-transport-addr", ":4433", "Canonical transport address")
 	controllerUpgradeRestartCmd.Flags().StringVar(&upgradeCandidateAPIAddr, "candidate-api-addr", ":8081", "Side port for pre-restart smoketest")
 	controllerUpgradeRestartCmd.Flags().StringVar(&upgradeCandidateTransAdr, "candidate-transport-addr", ":4434", "Side transport port for pre-restart smoketest")
+	controllerUpgradeRestartCmd.Flags().StringVar(&upgradeCandidateMetricsAddr, "candidate-metrics-addr", "", "Candidate private metrics listener address (required); a loopback or private IP and port different from the running controller's metrics_listen_addr")
 	controllerUpgradeRestartCmd.Flags().DurationVar(&upgradeSmoketestTimeout, "smoketest-timeout", 30*time.Second, "Cap on the readiness probe duration")
 	_ = controllerUpgradeRestartCmd.MarkFlagRequired("binary")
 	_ = controllerUpgradeRestartCmd.MarkFlagRequired("config")
@@ -462,18 +488,8 @@ func init() {
 // runControllerUpgradeRestart implements the supported smoketest-gated in-place
 // restart upgrade. See controllerUpgradeRestartCmd.Long for the full algorithm.
 func runControllerUpgradeRestart(_ *cobra.Command, _ []string) error {
-	if upgradeBinaryPath == "" {
-		return fmt.Errorf("--binary is required")
-	}
-	if upgradeConfigPath == "" {
-		return fmt.Errorf("--config is required")
-	}
-	info, err := os.Stat(upgradeBinaryPath)
-	if err != nil {
-		return fmt.Errorf("restart: --binary %s not accessible: %w", upgradeBinaryPath, err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("restart: --binary %s is a directory, not an executable", upgradeBinaryPath)
+	if err := validateCandidateInputs("restart"); err != nil {
+		return err
 	}
 
 	if err := checkUnitCredentialsPreflight(); err != nil {
@@ -502,7 +518,7 @@ func runControllerUpgradeRestart(_ *cobra.Command, _ []string) error {
 	ctx, cancel := makeUpgradeContext(2 * time.Minute)
 	defer cancel()
 
-	if err := candidate.Start(ctx, upgradeCandidateAPIAddr, upgradeCandidateTransAdr); err != nil {
+	if err := candidate.Start(ctx, upgradeCandidateAPIAddr, upgradeCandidateTransAdr, upgradeCandidateMetricsAddr); err != nil {
 		cleanupRestartBackup(prevBinaryPath)
 		return fmt.Errorf("restart: start candidate on side ports: %w", err)
 	}

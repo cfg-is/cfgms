@@ -18,9 +18,10 @@ import (
 // exec.Cmd for the cfgms-controller binary. Lifecycle:
 //
 //   - Start spawns the binary with the supplied listen-addr overrides
-//     applied via Story #1919's --listen-api-addr / --listen-transport-addr
-//     flags. The child inherits the launcher's environment plus
-//     CFGMS_CONTROLLER_CONFIG for the shared cfg path.
+//     applied via the --listen-api-addr / --listen-transport-addr flags
+//     (Story #1919) and --listen-metrics-addr. The child inherits the
+//     launcher's environment plus CFGMS_CONTROLLER_CONFIG for the shared
+//     cfg path.
 //   - Drain sends SIGTERM (or os.Interrupt on Windows where SIGTERM is
 //     not delivered to console subsystems) and waits up to DrainTimeout
 //     for the process to exit on its own. The controller's signal
@@ -39,7 +40,8 @@ type ExecProcessHandle struct {
 
 	// ConfigPath is the controller.cfg path passed to the spawned
 	// process. Blue and green share the same config (per the Story B
-	// substrate); listen-addr overrides come from the Start args.
+	// substrate); the API, transport and metrics listen-addr overrides
+	// come from the Start args.
 	ConfigPath string
 
 	// ExtraEnv is appended to the child's env after the launcher's own
@@ -91,14 +93,18 @@ func (h *ExecProcessHandle) BinaryPath() string { return h.Binary }
 // cfgms-controller binary, which is heavyweight for unit tests).
 //
 // Format: --config <ConfigPath> [--listen-api-addr <X>] [--listen-transport-addr <Y>]
+// [--listen-metrics-addr <Z>]
 // — matches the precedence contract established by Story B (#1919).
-func (h *ExecProcessHandle) BuildArgs(listenAPIAddr, listenTransportAddr string) []string {
+func (h *ExecProcessHandle) BuildArgs(listenAPIAddr, listenTransportAddr, listenMetricsAddr string) []string {
 	args := []string{"--config", h.ConfigPath}
 	if listenAPIAddr != "" {
 		args = append(args, "--listen-api-addr", listenAPIAddr)
 	}
 	if listenTransportAddr != "" {
 		args = append(args, "--listen-transport-addr", listenTransportAddr)
+	}
+	if listenMetricsAddr != "" {
+		args = append(args, "--listen-metrics-addr", listenMetricsAddr)
 	}
 	return args
 }
@@ -113,7 +119,7 @@ func (h *ExecProcessHandle) BuildArgs(listenAPIAddr, listenTransportAddr string)
 // child — the production argv (--config / --listen-*) is not tolerated
 // by the Go testing.Main flag parser, but tests can supply their own
 // argv (e.g. -test.run=TestHelperProcess) instead.
-func (h *ExecProcessHandle) Start(ctx context.Context, listenAPIAddr, listenTransportAddr string) error {
+func (h *ExecProcessHandle) Start(ctx context.Context, listenAPIAddr, listenTransportAddr, listenMetricsAddr string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.cmd != nil {
@@ -124,7 +130,7 @@ func (h *ExecProcessHandle) Start(ctx context.Context, listenAPIAddr, listenTran
 	if h.ArgsOverride != nil {
 		args = h.ArgsOverride
 	} else {
-		args = h.BuildArgs(listenAPIAddr, listenTransportAddr)
+		args = h.BuildArgs(listenAPIAddr, listenTransportAddr, listenMetricsAddr)
 	}
 
 	// We deliberately do NOT use exec.CommandContext here: cancelling

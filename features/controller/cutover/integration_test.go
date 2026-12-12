@@ -255,7 +255,7 @@ func TestCutover_IntegrationLive(t *testing.T) {
 	initial.Stderr = stderrBuf
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	require.NoError(t, initial.Start(ctx, apiAddr, transportAddr))
+	require.NoError(t, initial.Start(ctx, apiAddr, transportAddr, ""))
 	t.Cleanup(func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c()
@@ -360,6 +360,7 @@ func TestCutover_IntegrationLive(t *testing.T) {
 			CanonicalTransportAddr: transportAddr,
 			CandidateAPIAddr:       candAPIAddr,
 			CandidateTransportAddr: candTransportAddr,
+			CandidateMetricsAddr:   freePortLocal(t),
 			QuarantineWindow:       30 * time.Second, // short for test
 			SmoketestTimeout:       30 * time.Second,
 		},
@@ -443,7 +444,7 @@ func TestCutover_IntegrationFailedSmoketest(t *testing.T) {
 	initial.Stderr = stderrBuf
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	require.NoError(t, initial.Start(ctx, apiAddr, transportAddr))
+	require.NoError(t, initial.Start(ctx, apiAddr, transportAddr, ""))
 	t.Cleanup(func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c()
@@ -479,6 +480,7 @@ func TestCutover_IntegrationFailedSmoketest(t *testing.T) {
 			CanonicalTransportAddr: transportAddr,
 			CandidateAPIAddr:       candAPIAddr,
 			CandidateTransportAddr: candTransportAddr,
+			CandidateMetricsAddr:   freePortLocal(t),
 			QuarantineWindow:       30 * time.Second,
 			SmoketestTimeout:       3 * time.Second,
 		},
@@ -539,7 +541,7 @@ func TestCutover_IntegrationAbortedMidflight(t *testing.T) {
 	initial.Stderr = stderrBuf
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer bgCancel()
-	require.NoError(t, initial.Start(bgCtx, apiAddr, transportAddr))
+	require.NoError(t, initial.Start(bgCtx, apiAddr, transportAddr, ""))
 	t.Cleanup(func() {
 		stopCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c()
@@ -572,6 +574,7 @@ func TestCutover_IntegrationAbortedMidflight(t *testing.T) {
 			CanonicalTransportAddr: transportAddr,
 			CandidateAPIAddr:       candAPIAddr,
 			CandidateTransportAddr: candTransportAddr,
+			CandidateMetricsAddr:   freePortLocal(t),
 			QuarantineWindow:       30 * time.Second,
 			SmoketestTimeout:       30 * time.Second,
 		},

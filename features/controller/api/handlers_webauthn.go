@@ -557,8 +557,8 @@ func NewWebAuthnFromConfig(rpID, rpDisplayName string, rpOrigins []string) (*web
 //
 // Issues a WebAuthn assertion challenge scoped to the authenticated principal's
 // credentials. The client must call this before performing a presence-gated action:
-// any permission whose permissionAssurance entry in assurance.go has
-// RequireUserPresence: true, except the routes in that entry's PresenceExemptRoutes.
+// every permission whose permissionAssurance entry has RequireUserPresence: true,
+// minus the routes in that entry's PresenceExemptRoutes.
 // A tenant assurance-policy override can also require presence for a permission.
 //
 // userVerification is always "required" — this is the one place where the

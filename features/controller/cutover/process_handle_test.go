@@ -111,6 +111,7 @@ func TestExecProcessHandle_BuildArgs(t *testing.T) {
 		configPath  string
 		apiAddr     string
 		transportAd string
+		metricsAddr string
 		want        []string
 	}{
 		{
@@ -135,11 +136,35 @@ func TestExecProcessHandle_BuildArgs(t *testing.T) {
 				"--listen-transport-addr", ":4434",
 			},
 		},
+		{
+			name:        "all three addresses set",
+			configPath:  "/etc/cfgms/controller.cfg",
+			apiAddr:     "127.0.0.1:9081",
+			transportAd: "127.0.0.1:4434",
+			metricsAddr: "127.0.0.1:9101",
+			want: []string{
+				"--config", "/etc/cfgms/controller.cfg",
+				"--listen-api-addr", "127.0.0.1:9081",
+				"--listen-transport-addr", "127.0.0.1:4434",
+				"--listen-metrics-addr", "127.0.0.1:9101",
+			},
+		},
+		{
+			name:        "empty metrics address emits no metrics flag",
+			configPath:  "/etc/cfgms/controller.cfg",
+			apiAddr:     "127.0.0.1:9081",
+			transportAd: "127.0.0.1:4434",
+			want: []string{
+				"--config", "/etc/cfgms/controller.cfg",
+				"--listen-api-addr", "127.0.0.1:9081",
+				"--listen-transport-addr", "127.0.0.1:4434",
+			},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			h := NewExecProcessHandle("/bin/cfgms-controller", c.configPath)
-			got := h.BuildArgs(c.apiAddr, c.transportAd)
+			got := h.BuildArgs(c.apiAddr, c.transportAd, c.metricsAddr)
 			assert.Equal(t, c.want, got)
 		})
 	}
@@ -166,7 +191,7 @@ func TestExecProcessHandle_StartAndStop_LiveSubprocess(t *testing.T) {
 	h.ArgsOverride = []string{"-test.run=TestHelperProcess"}
 
 	ctx := context.Background()
-	require.NoError(t, h.Start(ctx, listenAddr, ""))
+	require.NoError(t, h.Start(ctx, listenAddr, "", ""))
 
 	// Wait for the fake to actually accept connections.
 	require.NoError(t, waitForPortReady(ctx, listenAddr, 5*time.Second))
@@ -205,7 +230,7 @@ func TestExecProcessHandle_Drain_GracefulExit(t *testing.T) {
 	h.DrainTimeout = 5 * time.Second
 
 	ctx := context.Background()
-	require.NoError(t, h.Start(ctx, listenAddr, ""))
+	require.NoError(t, h.Start(ctx, listenAddr, "", ""))
 	require.NoError(t, waitForPortReady(ctx, listenAddr, 5*time.Second))
 
 	// Drain returns nil once the child exits.
@@ -279,7 +304,7 @@ type fakeHandle_Concurrent struct {
 	events []string
 }
 
-func (f *fakeHandle_Concurrent) Start(_ context.Context, _, _ string) error {
+func (f *fakeHandle_Concurrent) Start(_ context.Context, _, _, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, "start")
