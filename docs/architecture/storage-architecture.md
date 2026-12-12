@@ -399,7 +399,7 @@ only. The flat-file and SQLite providers are outside this contract.
 
 During a rolling controller upgrade two revisions share one database: the revision
 being rolled out (N) and the previous one (N-1). N-1 means the previous revision on
-`develop`, not a release tag. Every schema change is built so both revisions run
+`main`, not a release tag. Every schema change is built so both revisions run
 against the same database at the same time, and so one version of rollback needs no
 schema rollback.
 

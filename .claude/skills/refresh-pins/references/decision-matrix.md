@@ -82,7 +82,7 @@ Verdict: **BUMP NOW**. Audit log:
 - Pin: `trivy`, current `v0.70.0`
 - Latest: `v0.71.0`, published 2 days ago
 - CVEs in v0.70.0: none in GHSA
-- CI signal: none — docker-security gate is green on the latest develop runs
+- CI signal: none — docker-security gate is green on the latest main runs
 - Cooldown: NOT elapsed (2 < 3 days)
 
 Verdict: **HOLD**. Founder summary line: `trivy v0.70.0→v0.71.0 — released 2 days ago; waiting until <date>`

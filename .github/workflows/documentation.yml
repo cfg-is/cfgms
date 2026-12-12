@@ -87,7 +87,7 @@ jobs:
           check_content "Project overview" "CFGMS"
           check_content "Agent workflow" "CFGMS_AGENT_MODE"
           check_content "Slash commands" "story-start\|story-commit\|story-complete"
-          check_content "Git workflow (PRs target develop)" "base develop"
+          check_content "Git workflow (PRs target main)" "base main"
           check_content "Central providers" "central provider"
           check_content "Testing standards" "TDD\|real.*components\|no.*mock"
           check_content "DSD principles" "Desired State"

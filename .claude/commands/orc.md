@@ -233,7 +233,7 @@ note the failure and go on. Step 1 is the exception.
 - `cycle-start` opens the cost record for the cycle. Each later `po-act.sh`
   call writes itself into it. If it fails, go on; the cycle is then not
   measured.
-- `sync` fast-forwards the local `develop`. `SYNC_OK` or `SYNC_SKIP`: go on.
+- `sync` fast-forwards the local `main`. `SYNC_OK` or `SYNC_SKIP`: go on.
   `SYNC_FAILED`: note it and go on with the scripts you have. `sync` does not
   move the tools in `.claude/tooling`; see [Image and tools](#capacity-leases-hosts).
 - `preflight` prints a summary and writes
@@ -250,10 +250,10 @@ Then read the gates:
 ./.claude/tooling/scripts/po-act.sh state '{dispatch_blocked, failing_checks: [(.code_health.checks // {}) | to_entries[] | select(.value.ok != true) | .key], code_health_skipped: (.code_health.skipped // false), degraded_reasons, tooling_pointer_behind}'
 ```
 
-- **`dispatch_blocked == true`** (`develop` does not build, or the
+- **`dispatch_blocked == true`** (`main` does not build, or the
   architecture check fails; `failing_checks` names the checks): the
   preflight holds every owner start except one: the fix issue for the
-  broken `develop`, an issue whose title starts with `[broken-develop]`.
+  broken `main`, an issue whose title starts with `[broken-develop]`.
   Read `./.claude/tooling/scripts/po-act.sh state '.develop_broken_fix'`.
   `reason: one_fix`: step 6 starts that issue (its entry has
   `develop_fix: true`). `no_fix`: put the failing checks under
@@ -270,7 +270,7 @@ Then read the gates:
   `Gates`.
 - **`tooling_pointer_behind == true`**: after a tools pointer PR merges, this
   host still runs the old tools. `Needs a person`: "the tools on this host
-  are behind develop: run `git submodule update --init`, then
+  are behind main: run `git submodule update --init`, then
   `/agent-setup rebuild`". When it is null (not known, or a preflight that
   does not give the field), say nothing.
 
@@ -433,7 +433,7 @@ For a slice PR the preflight gives only the actions below.
 | `ENQUEUE_REFUSED:<PR>:no_story_files_unknown` or `:tooling_pointer_unknown` | 3 | GitHub did not answer. The next cycle tries again. |
 | `ENQUEUE_REFUSED:<PR>:no_story_product_code (<path>)`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main`, `:tooling_pointer_not_forward` or `:no_story_pr_needs_reviewed_head (…)` | 3 | Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:…:slice_pr_not_queued` or `:no_story_pr_not_queued` | 3 | The merge call left the PR armed and not queued, and `enqueue` disarmed it. **If the line says that the disarm failed, run `po-act.sh dequeue <PR>` now.** |
-| `ENQUEUE_REFUSED:…:<other>` | 3 | Nothing changed. `Needs a person`, with the line (`slice_pr_closes_an_issue`, `slice_pr_needs_reviewed_head`, `external_author`, `head_unknown`, `branch_unknown`, `base_not_develop_<base>`, `bad_head_argument`, and others). |
+| `ENQUEUE_REFUSED:…:<other>` | 3 | Nothing changed. `Needs a person`, with the line (`slice_pr_closes_an_issue`, `slice_pr_needs_reviewed_head`, `external_author`, `head_unknown`, `branch_unknown`, `base_not_main_<base>`, `bad_head_argument`, and others). |
 | `ENQUEUE_FAILED…` | 1 | The PR is not in the queue. `Needs a person`, with the line. |
 
 A `skip` needs a person in these cases:
@@ -567,7 +567,7 @@ delete a lease that another host took.
 | `REBASE_NOOP:<PR>` | 0 | The branch was current. After `rebase_then_investigate`: repair (a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`). After `rebase` or `ci_stuck`: `Needs a person` (this repeats each cycle until a person acts). |
 | `REBASE_CONFLICT:<PR>` | 2 | Repair: a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`. |
 | `REBASE_REFUSED:<PR>:pr_state_<S>` or `:pr_not_found` | 3 | Nothing. The PR is closed or gone. |
-| `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_develop_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
+| `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_main_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
 | no `REBASE_` line, exit not 0 | — | `Needs a person`: "rebase-pr.sh failed for PR #<PR>", with its last line. |
 
 **PR validator.** The host runs the firewalled validator on internal PR
@@ -707,7 +707,7 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
     the epic lease after it. That host's orc has the newer history. No
     action. When `lease_expired` is true in two cycles in sequence, a
     stale lease may be left: `Needs a person`, with the holder.
-  - `develop_broken_fix_unclear` — `develop` is broken and the fix issue is
+  - `develop_broken_fix_unclear` — `main` is broken and the fix issue is
     not clear (`develop_fix_detail`). `Needs a person`.
   - `private_security_draft` — the draft has
     `<!-- private-security-draft -->`. The owner flow never publishes it.
@@ -970,7 +970,7 @@ reason with `no owner run is active` is not a red PR: it goes under
    instruction. Read the files of the slice:
    `gh pr diff <PR> --repo cfg-is/cfgms --name-only`.
 
-   **Compare.** The test workflows do not run on a push to `develop`.
+   **Compare.** Find the base state from these runs:
    - For a job that runs in the merge queue: compare with the latest
      completed merge-queue run of the same workflow:
      `gh run list --repo cfg-is/cfgms --event merge_group --workflow <workflowName> --status completed --limit 1 --json databaseId,conclusion,headSha`,
@@ -1039,7 +1039,7 @@ reason with `no owner run is active` is not a red PR: it goes under
    - When you cannot tell, use (a), and write in the CI note what you found.
 
    After a fix for (b) or (c) merges, the supervisor's `base_moved` wake
-   tells the owner to merge `develop` and submit the slice again.
+   tells the owner to merge `main` and submit the slice again.
 4. **Report** each red PR to the founder: the PR, the job, the test, (a),
    (b) or (c), and the output lines.
 
@@ -1292,7 +1292,7 @@ a new run for an epic at `Blocked`.
    step 4. `dispatch --draft` refuses an item that is not at `Ready`.
 3. Stop (run `po-act.sh cycle-end` first) and report when:
    - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
-     (`dispatch --epic` has no gate of its own for a broken `develop`);
+     (`dispatch --epic` has no gate of its own for a broken `main`);
    - `rec[0].reason` is `adr_publish_issue`: an ADR issue is published by
      `po-act.sh adr-publish-sweep` (step 3) when Reeve filed it with
      `file-adr`, never built by an owner;
@@ -1497,7 +1497,7 @@ The lines of `dispatch --epic … --retry …` are in the table of step 6.
   works an epic or a PR. A run on another host is seen here only by its
   lease; its epic is then in `epics_owner_run`. The epic audit and the notes
   save act only on the host that has the run and the notes folder.
-- **Image and tools.** `po-act.sh sync` moves `develop` only. After the
+- **Image and tools.** `po-act.sh sync` moves `main` only. After the
   tools pointer changes, a person runs `git submodule update --init` and
   then `/agent-setup rebuild`. `po-act.sh dispatch` never rebuilds the image
   and refuses a stale one; `review-pr` rebuilds it.
@@ -1517,9 +1517,9 @@ Agent tool:
   prompt: "<kind> <body_file> --title \"<title>\""
 ```
 
-`<kind>` is `fix`, `feature`, `tooling` or `item`. A broken `develop` is not
+`<kind>` is `fix`, `feature`, `tooling` or `item`. A broken `main` is not
 filed: step 1 puts its failing checks under `Needs a person`. `techlead`
-checks the body against `origin/develop` and ends with one line:
+checks the body against `origin/main` and ends with one line:
 
 - `TECHLEAD_PASS:#<N>:<ITEM_ID>:Ready` — a fix issue at `Ready`. Step 6 of a
   later cycle starts its owner.
@@ -1598,8 +1598,8 @@ For an entry with no `number`, read its body
 the first line.
 
 The host checkout is current when the drain runs: step 1's
-`po-act.sh sync` fast-forwards `develop` in the same cycle, and `techlead`
-runs `git fetch origin develop` itself. When the checkout still lags,
+`po-act.sh sync` fast-forwards `main` in the same cycle, and `techlead`
+runs `git fetch origin main` itself. When the checkout still lags,
 `techlead` rejects with `helper_failed` (counted, retried next cycle).
 
 **Records.** Each item that the drain must not see again has a record file:

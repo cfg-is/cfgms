@@ -32,7 +32,7 @@ You are spawned by `/story-complete` with:
 - Story number: derivable from the branch (`feature/story-<N>-*`) or via `git config --get branch.$(git branch --show-current).description` if set
 - Project item ID: passed as `--project-item <ITEM_ID>` at invocation (retained alongside `STORY_NUM` which is used for reference only)
 - Story body: fetch via `./.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>` — returns JSON with `.body` (story body, ACs), `.title`, `.issue_num`
-- Changed files: `git diff --name-only develop...HEAD`
+- Changed files: `git diff --name-only main...HEAD`
 
 You do NOT have a PR number — the PR doesn't exist yet. That's the whole point of running here.
 
@@ -51,7 +51,7 @@ STORY_NUM=$(echo "$BRANCH" | sed -nE 's|^feature/story-([0-9]+)-.*|\1|p')
 # Returns JSON with .body (story body, ACs), .title, .issue_num
 
 # Identify changed files on this branch
-git diff --name-only develop...HEAD
+git diff --name-only main...HEAD
 ```
 
 If `$STORY_NUM` is empty, the branch doesn't follow the `feature/story-N-*` pattern. Report this to the team lead with `Acceptance Check: SKIPPED — branch name does not encode a story number; AC verification cannot run`.
@@ -91,7 +91,7 @@ For each reference recorded in Phase 2:
 
 3. **Line number**: Read the file at that line. If the AC said "replace stub at line N", line N (or the surrounding function) must no longer be the stub.
 
-4. **Required test**: `grep -nE "^func <TestName>\(" <test_file>` — the named test must exist as a `func` definition in the test file. The file must also appear in `git diff --name-only develop...HEAD`.
+4. **Required test**: `grep -nE "^func <TestName>\(" <test_file>` — the named test must exist as a `func` definition in the test file. The file must also appear in `git diff --name-only main...HEAD`.
 
 5. **Required-test execution**: spot-check that each named test passed in the most recent local run. Look for the test in `make test-quality` output or run it directly:
    ```bash
@@ -108,7 +108,7 @@ For each reference recorded in Phase 2:
    caught it. Report each unhandled site individually with its line.
 
 7. **Account for every declared file — do not require every one to be touched.**
-   Walk `## Files In Scope` against `git diff --name-only develop...HEAD` and, for
+   Walk `## Files In Scope` against `git diff --name-only main...HEAD` and, for
    each declared file NOT in the diff, decide which it is:
    - work the story required and the change omits → FAIL, naming the file; or
    - a file the story listed that genuinely needed no change → note it and move on.

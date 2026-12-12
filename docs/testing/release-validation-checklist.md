@@ -14,19 +14,9 @@ platform/backend/integration matrix before running checks.
   (`cross-platform-build.yml`) and Controller Integration (`production-gates.yml`)
   are green on the release SHA. In the merge queue these are stubbed or path-gated
   (see the [workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b)),
-  so a passing required context there is not evidence they ran. The develop -> main
-  release pull request runs the real `integration-tests`, `security-deployment-gate`,
-  `trivy-scan`, Controller Integration and `zizmor` jobs and its gates require them;
-  check their `(run)`/`(scan)`/`(audit)` jobs on that pull request. main's four
-  original contexts can already be green from the merge queue's runs on the same
-  SHA, so check that the four `release-gate-*` contexts (`release-gate-tests`,
-  `release-gate-production`, `release-gate-security`, `release-gate-zizmor`) passed
-  on the pull request itself, from a run of that pull request (see
-  [Release pull requests](../../.github/workflows/README.md#release-pull-requests)).
-  A pull request retargeted from develop to main has no `release-gate-*` run until
-  the next push or a close and reopen. `steward-compat-e2e`
-  and Postgres + schema-compat do not run on it: if the release SHA has no green
-  scheduled run of those, dispatch each workflow on it
+  so a passing required context there is not evidence they ran. A release is a
+  tag on a `main` commit and has no pull request of its own. If the release SHA has
+  no green scheduled run of one of these workflows, dispatch it on the release
   (`gh workflow run <workflow> --ref <release ref>`) and check the `(run)` jobs.
 - [ ] Relevant unit, integration, architecture, frontend, lint and security checks
   passed. Use [the validation map](testing-strategy.md) and current Makefile.

@@ -17,8 +17,8 @@ make test  # Must pass 100% before starting
 #### 2. **Create Feature Branch** (MANDATORY)
 
 ```bash
-git checkout develop
-git pull origin develop
+git checkout main
+git pull origin main
 git checkout -b feature/[brief-description]
 ```
 
@@ -156,7 +156,7 @@ make test-complete  # MUST be 100% green (10-20 min)
 git push origin feature/[brief-description]
 
 # Create pull request using GitHub CLI
-gh pr create --base develop --title "[Feature]: [description]" --body "$(cat <<'EOF'
+gh pr create --base main --title "[Feature]: [description]" --body "$(cat <<'EOF'
 ## Summary
 [Brief description of the changes]
 
@@ -179,8 +179,8 @@ EOF
 
 ```bash
 # Clean up local feature branch after merge
-git checkout develop
-git pull origin develop  # Get the merged changes
+git checkout main
+git pull origin main  # Get the merged changes
 git branch -D feature/[brief-description]  # Delete local feature branch
 ```
 

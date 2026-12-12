@@ -22,7 +22,7 @@ This document defines standards and best practices for GitHub Actions workflows 
 
 ## Branch Protection & Required Checks
 
-### Develop Branch
+### Main Branch
 
 **Required Status Checks** (all must pass for merge):
 - `unit-tests` - Core functionality validation (~3-5 min)
@@ -49,9 +49,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 - Merge queue enabled (Story #801) — replaces strict up-to-date enforcement; queue auto-rebases and re-validates before merge
 - No admin bypass needed (tests provide sufficient protection)
 
-### Main Branch
-
-Protected for releases only. Merges come from `develop` via release PRs.
+A release is an annotated `vX.Y.Z` tag on a `main` commit.
 
 ## Path Filtering Standards
 
@@ -62,7 +60,7 @@ Use this pattern for workflows that should run on code changes but skip docs-onl
 ```yaml
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -80,7 +78,7 @@ Use this pattern for workflows that only validate documentation:
 ```yaml
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main]
     paths:
       - 'docs/**'
       - '*.md'
@@ -93,7 +91,7 @@ Use this pattern for workflows triggered by dependency updates:
 ```yaml
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main]
     paths:
       - 'go.mod'
       - 'go.sum'
@@ -107,7 +105,7 @@ Use this pattern for workflows triggered by container changes:
 ```yaml
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main]
     paths:
       - '**/Dockerfile*'
       - 'docker-compose*.yml'

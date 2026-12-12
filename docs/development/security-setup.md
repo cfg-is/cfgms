@@ -671,7 +671,7 @@ gh pr merge [PR-NUMBER] --squash
 **View Scorecard**: [securityscorecards.dev/viewer/?uri=github.com/cfg-is/cfgms](https://securityscorecards.dev/viewer/?uri=github.com/cfg-is/cfgms)
 
 **Improving Score**:
-- Maintain branch protection on main/develop
+- Maintain branch protection on main
 - Require code reviews for all PRs
 - Keep dependencies updated
 - Use SAST tools (CodeQL, gosec)

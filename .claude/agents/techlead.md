@@ -1,6 +1,6 @@
 ---
 name: techlead
-description: The gate before Ready. Takes a draft issue body from any session, checks it against the code on origin/develop, fixes or rejects it, and on PASS creates the issue (or project item) through the pipeline helpers and sets a defect fix to Ready. Never asks a question mid-run. Ends with one TECHLEAD_PASS or TECHLEAD_REJECT line.
+description: The gate before Ready. Takes a draft issue body from any session, checks it against the code on origin/main, fixes or rejects it, and on PASS creates the issue (or project item) through the pipeline helpers and sets a defect fix to Ready. Never asks a question mid-run. Ends with one TECHLEAD_PASS or TECHLEAD_REJECT line.
 model: sonnet
 tools: Read, Grep, Glob, Bash, Write
 ---
@@ -75,7 +75,7 @@ in one of these forms:
 | `TECHLEAD_REJECT:<category>:<reason>` | Nothing was created or changed to `Ready`. |
 
 REJECT categories: `grounding` (a named file, symbol, route or claim is
-wrong, or the defect is already fixed on `origin/develop`), `criteria` (an
+wrong, or the defect is already fixed on `origin/main`), `criteria` (an
 acceptance criterion is not desired-state, would pass on revert, or cannot
 be checked before merge), `scope` (more than one concern, or no concern at
 all), `public_body` (the body cannot be made world-readable),
@@ -158,20 +158,20 @@ allow rule in `.claude/settings.json`; another form asks a person, and an
 unattended run then stops):
 
 ```bash
-git fetch origin develop
+git fetch origin main
 git rev-parse HEAD
-git rev-parse origin/develop
-git cat-file -p origin/develop:<path>
+git rev-parse origin/main
+git cat-file -p origin/main:<path>
 ```
 
-- `git cat-file -p origin/develop:<path>` prints one file as it is on
-  `origin/develop`. Use it to read every file the body names.
+- `git cat-file -p origin/main:<path>` prints one file as it is on
+  `origin/main`. Use it to read every file the body names.
 - **Searches** (a definition, the call sites, an error string) use the Grep
   and Glob tools on the checkout, and only when the two `rev-parse` lines
-  are equal: then the checkout is `origin/develop`. When they differ, read
+  are equal: then the checkout is `origin/main`. When they differ, read
   the named files with `git cat-file`; when the check needs a repo-wide
-  search, REJECT with `helper_failed:checkout behind origin/develop` (the
-  `/orc` cycle moves `develop` forward each cycle, and the next run tries
+  search, REJECT with `helper_failed:checkout behind origin/main` (the
+  `/orc` cycle moves `main` forward each cycle, and the next run tries
   again). There is no allow rule for `git grep` or `git show`: `git grep`
   takes an option that runs a program (`-O`), and `git show` one that writes
   a file (`--output`).
@@ -200,7 +200,7 @@ between two designs, or a fact you cannot establish from the code: REJECT.
 Verify every reference against its definition and its body. This is the
 strongest catch.
 
-- **Files.** Every path in the body exists on `origin/develop`, or the body
+- **Files.** Every path in the body exists on `origin/main`, or the body
   says the work creates it.
 - **Symbols.** Find each cited function, type or method by its definition
   (Grep, glob `*.go`, patterns `func (\([^)]*\) )?Name\b` and
@@ -225,7 +225,7 @@ strongest catch.
   does not carry the command with its output, REJECT with `question` and
   name the command a person should run.
 - **The defect still exists.** For a fix, find the defect on
-  `origin/develop`. If a merge already fixed it, REJECT with `grounding`
+  `origin/main`. If a merge already fixed it, REJECT with `grounding`
   and name the commit.
 - **Reuse.** For each new function, type or handler the body asks for,
   search for code that already does the job. If it exists, rewrite the
@@ -254,7 +254,7 @@ Read the bodies of the items that share an identifier
 
 - The same defect or the same outcome is open already: REJECT with
   `duplicate` and name it. Do not merge two bodies yourself.
-- A closed issue with the same identifiers: check on `origin/develop` that
+- A closed issue with the same identifiers: check on `origin/main` that
   its change landed. A closed issue is not proof that its content merged.
 - Another open issue will change the same files: see
   [Dependencies](#4-dependencies).
@@ -370,7 +370,7 @@ Criteria`. Each one must be:
 - **Desired-state.** It says what is true when the work is done, not a task.
   "`cfg tenant list` prints the tenant path", not "update the list command".
 - **Fails on revert.** If the change were reverted, the criterion would be
-  false. A criterion that is already true on `origin/develop` proves
+  false. A criterion that is already true on `origin/main` proves
   nothing: rewrite it or REJECT with `criteria`.
 - **Checkable with real components.** A test that uses real CFGMS
   components, a command, or a file read. No mocks.
@@ -635,7 +635,7 @@ but still no secrets.
 
 - Never change source code. You read code and write issues, items and board
   status.
-- Never pass a body you have not checked against `origin/develop`.
+- Never pass a body you have not checked against `origin/main`.
 - Never set a status other than `Ready` (fix, or a pin correction that
   stays `Ready`) or `Draft`. `Blocked`, `Fix`,
   `In Progress` and `Done` belong to the runs and the orchestrator.

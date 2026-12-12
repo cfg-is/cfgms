@@ -12,14 +12,12 @@ user-invocable: false
 - Tooling branches: `tooling/[description]`
 
 ## Merge Target Rules (CRITICAL)
-- `feature/*` → `develop` (ALWAYS — standard development)
-- `hotfix/*` → `main` (emergency fixes only)
-- `tooling/*` → `develop` (tooling/infrastructure changes)
-- `develop` → `main` (release PRs only)
-- `feature/*` → `main` — **BLOCKED** (violates GitFlow)
+- `feature/*`, `hotfix/*` and `tooling/*` → `main` (ALWAYS). Every PR squash-merges through the merge queue.
+- A release is an annotated `vX.Y.Z` tag on a `main` commit. A normal release has no release PR and no release branch.
+- A fix for an older release goes to a `release/vX.Y` line cut from that release's tag. A human merges it; the pipeline never does.
 
 ## PR Creation
-- Always use `--base develop` for feature and tooling branches
+- Always use `--base main`
 - Check for existing PR on branch before creating: `gh pr list --head [branch] --state=open`
 - If existing PR found, update it with `gh pr edit` instead of creating duplicate
 
@@ -31,8 +29,7 @@ user-invocable: false
 ## Branch Validation
 
 Determine the correct PR base branch from the current branch name:
-- `feature/*` or `tooling/*` → base is `develop`
-- `hotfix/*` → base is `main`
+- `feature/*`, `hotfix/*` or `tooling/*` → base is `main`
 - Anything else → ERROR: unexpected branch pattern
 
 Use `git branch --show-current` to get the current branch, then match the prefix.

@@ -460,7 +460,7 @@ chmod 750 /var/lib/cfgms /var/log/cfgms /etc/cfgms
 The script downloads the latest tagged release tarball from GitHub and extracts
 `cfgms-controller` and `cfg` to `/usr/local/bin/`. Manually for air-gapped:
 build from source (`make build-controller build-cli`) and copy to `/usr/local/bin/`.
-Never use the develop tip for Tier 1 — always use a tagged release.
+Never use an untagged main commit for Tier 1 — always use a tagged release.
 
 **Step 4 — Config**
 The script renders `/etc/cfgms/controller.cfg` from the canonical template

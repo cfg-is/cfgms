@@ -221,22 +221,22 @@ The S3-compatible test store (`s3-test` in `docker-compose.test.yml`) runs the V
 
 ### Filling and refreshing the mirror
 
-`.github/workflows/ci-image-mirror.yml` runs `scripts/mirror-ci-images.sh`, which copies each `<image>:<tag>@<digest>` with `docker buildx imagetools create`. The copy keeps the manifest digest and the full multi-arch index, so the Trivy image scan stays valid, and an entry whose digest is already in the mirror is skipped. A copy that fails but leaves the destination at the expected digest (another run mirrored the same ref first) counts as done; an unreachable upstream or a different digest still fails. The workflow has no `concurrency` group: a repository-wide group keeps one running and one pending run, and a newer pending run cancels the older one, so concurrent callers (`docker-security.yml`, `agent-image-build.yml`, `dependency-pin-check.yml`, push to `develop`) could cancel each other. Concurrent mirrors are safe because the copy is idempotent. `--dry-run` prints each copy without credentials.
+`.github/workflows/ci-image-mirror.yml` runs `scripts/mirror-ci-images.sh`, which copies each `<image>:<tag>@<digest>` with `docker buildx imagetools create`. The copy keeps the manifest digest and the full multi-arch index, so the Trivy image scan stays valid, and an entry whose digest is already in the mirror is skipped. A copy that fails but leaves the destination at the expected digest (another run mirrored the same ref first) counts as done; an unreachable upstream or a different digest still fails. The workflow has no `concurrency` group: a repository-wide group keeps one running and one pending run, and a newer pending run cancels the older one, so concurrent callers (`docker-security.yml`, `agent-image-build.yml`, `dependency-pin-check.yml`, push to `main`) could cancel each other. Concurrent mirrors are safe because the copy is idempotent. `--dry-run` prints each copy without credentials.
 
-Triggers: `push` to `develop` touching `.github/ci-images.yml` or the workflow file; `workflow_call`; `workflow_dispatch`. It has no `pull_request` trigger of its own, and `packages: write` is granted to the mirror job only.
+Triggers: `push` to `main` touching `.github/ci-images.yml` or the workflow file; `workflow_call`; `workflow_dispatch`. It has no `pull_request` trigger of its own, and `packages: write` is granted to the mirror job only.
 
 The weekly `dependency-pin-check.yml` compares each listed digest with its tag's current digest. For every drift it calls the mirror workflow with `upstream_ref` (`--only <ref>`) in the same run, so a pin-bump PR always points at a digest that is already mirrored. There is no separate mirror schedule.
 
 **Pin-bump PRs.** A PR that adds or changes an entry in `.github/ci-images.yml` mirrors the new image during its own CI, with no manual step. `docker-security.yml` and `agent-image-build.yml` each start with an unprivileged `pin-diff` job (`contents: read`) that runs `scripts/mirror-ci-images.sh --changed-refs <list at the PR base>` and outputs the `upstream:` refs that were added or changed (a removed entry yields none). A `mirror-pins` job (`packages: write`, that job only) calls `ci-image-mirror.yml` through `workflow_call` once per ref, one at a time, which runs `--only <ref>`; `--only` still refuses a ref that is not in the list. The image-pulling jobs (`Scan Controller Image`, `Scan Steward Image`, `Agent Image Build`) `needs:` `mirror-pins` with `if: !cancelled() && needs.mirror-pins.result != 'failure'`: a failed mirror fails or blocks them, while a skipped one (fork PR, or no list change) does not. The merge-queue jobs that pull mirrored images run after the PR-time mirror, so they need no edit. A same-repository PR runs its own copy of the mirror script with `packages: write`; that is no wider than what a same-repository author can already do, and the destination is fixed to `ghcr.io/cfg-is/ci-mirror/`.
 
-**Fork PRs** never get package write access: `mirror-pins` is skipped when `github.event.pull_request.head.repo.full_name != github.repository`. For a fork's bump, a maintainer runs `gh workflow run ci-image-mirror.yml -f upstream_ref=<ref>` from `develop` after the entry is in the list on `develop`, or on a maintainer-owned branch carrying the list change, then re-runs the failed jobs.
+**Fork PRs** never get package write access: `mirror-pins` is skipped when `github.event.pull_request.head.repo.full_name != github.repository`. For a fork's bump, a maintainer runs `gh workflow run ci-image-mirror.yml -f upstream_ref=<ref>` from `main` after the entry is in the list on `main`, or on a maintainer-owned branch carrying the list change, then re-runs the failed jobs.
 
 ### Adding a CI image
 
 1. Resolve the digest: `docker buildx imagetools inspect <image>:<tag> --format '{{.Manifest.Digest}}'`.
 2. Add the two-line entry to `.github/ci-images.yml` (`upstream` is the Docker Hub reference with its digest).
 3. Reference it as `ghcr.io/cfg-is/ci-mirror/<mirror>:<tag>@sha256:...` in the compose file, Dockerfile or workflow step.
-4. Run `scripts/mirror-ci-images.sh --check`. Merging to `develop` fills the mirror; set the new package public (below).
+4. Run `scripts/mirror-ci-images.sh --check`. Merging to `main` fills the mirror; set the new package public (below).
 
 ### One-time step after first publish
 
@@ -255,11 +255,11 @@ New `ghcr.io` packages are private. After the first mirror run, a person must op
 
 ### What it is
 
-`.github/workflows/develop-sanity.yml` triggers on every push to `develop` and runs `go build ./...` against the merged commit. It is the safety net for the rare case where a squash-merge lands a broken build on develop.
+`.github/workflows/develop-sanity.yml` triggers on every push to `main` and runs `go build ./...` against the merged commit. It is the safety net for the rare case where a squash-merge lands a broken build on main.
 
 ### When it triggers
 
-On every push to `develop` — which in practice means every squash-merge from a feature PR. It does not run on feature branches or PRs.
+On every push to `main` — which in practice means every squash-merge from a feature PR. It does not run on feature branches or PRs.
 
 ### What it runs
 
@@ -276,11 +276,11 @@ If the build fails, the workflow automatically opens a GitHub issue tagged `pipe
 
 The `pipeline:incident` label (color `#E11D48`) is created automatically if it does not yet exist.
 
-**When you see a `pipeline:incident` issue**: develop is broken and no one should merge new work until it is resolved. Fix the build on a feature branch, open a PR targeting `develop`, and close the incident issue once the post-merge sanity run is green.
+**When you see a `pipeline:incident` issue**: main is broken and no one should merge new work until it is resolved. Fix the build on a feature branch, open a PR targeting `main`, and close the incident issue once the post-merge sanity run is green.
 
 ### How this relates to pre-merge validation
 
-Pre-merge CI (the required status checks on the develop ruleset) validates that a PR's branch compiles and passes tests, and the merge queue re-validates each PR combined with what is queued ahead of it. The ruleset does not require a branch to be up to date with develop (`strict_required_status_checks_policy: false`). The post-merge sanity workflow is a complementary catch for anything that still breaks the build on develop itself.
+Pre-merge CI (the required status checks on the main ruleset) validates that a PR's branch compiles and passes tests, and the merge queue re-validates each PR combined with what is queued ahead of it. The ruleset does not require a branch to be up to date with main (`strict_required_status_checks_policy: false`). The post-merge sanity workflow is a complementary catch for anything that still breaks the build on main itself.
 
 ---
 

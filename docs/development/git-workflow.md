@@ -4,56 +4,56 @@ This document outlines the Git workflow, branching strategy, and PR process for 
 
 ## Branching Strategy
 
-CFGMS follows GitFlow with **MANDATORY feature branch workflow**:
+`main` is the only long-lived branch. Every change reaches it through a pull
+request that squash-merges through the merge queue.
 
 ### Branch Hierarchy
 
-- `main` - Production-ready code only (protected)
-- `develop` - Integration branch for features (never delete)
+- `main` - The working branch and the release source (protected, merge queue)
 - `feature/*` - New feature development (temporary)
 - `fix/*` - Bug fixes (temporary)
 - `docs/*` - Documentation updates (temporary)
 - `refactor/*` - Code improvements (temporary)
+- `release/vX.Y` - Hotfix line for an older release, cut from its tag (only when needed)
 
 ### Branch Protection Rules
 
-- `main`: Merge commits only (no squash/rebase), required status checks, no direct pushes
-- `develop`: Squash merge only, required status checks, cannot be deleted
-- `release/*`: No direct pushes (non-fast-forward only), no required checks (main handles that)
-- Feature branches: Created from and merged back to `develop`
+- `main`: pull requests only, squash merge through the merge queue, required status checks, cannot be deleted
+- `release/*`: no deletion, no non-fast-forward pushes
+- Work branches: created from and merged back to `main`
+
+See [branch protection rules](branch-protection-rules.md) for the rulesets.
 
 ## Feature Branch Workflow
 
 ### 1. Starting New Work
 
 ```bash
-# Always start from develop
-git checkout develop
-git pull origin develop
+# Always start from main
+git switch main
+git pull origin main
 
 # Create feature branch with proper naming
-git checkout -b feature/story-[NUMBER]-[brief-description]
+git switch -c feature/story-[NUMBER]-[brief-description]
 
 # Examples:
-git checkout -b feature/story-166-logging-migration
-git checkout -b feature/story-167-enhanced-security
+git switch -c feature/story-166-logging-migration
+git switch -c feature/story-167-enhanced-security
 ```
 
 ### 2. During Development
 
 ```bash
-# Regular commits to feature branch
-git add .
+# Regular commits to feature branch (stage specific files only)
+git add pkg/logging/provider.go pkg/logging/provider_test.go
 git commit -m "Implement core logging provider migration"
 
 # Push feature branch to remote
 git push origin feature/story-166-logging-migration
 
-# Keep feature branch updated with develop (if needed)
-git checkout develop
-git pull origin develop
-git checkout feature/story-166-logging-migration
-git merge develop  # or rebase if preferred
+# Keep feature branch updated with main (if needed)
+git fetch origin main
+git merge origin/main
 ```
 
 ### 3. Completing Work
@@ -62,12 +62,12 @@ git merge develop  # or rebase if preferred
 # Final push of feature branch
 git push origin feature/story-166-logging-migration
 
-# Create PR: feature → develop
-gh pr create --base develop --title "Implement Story #166: Logging Provider Migration"
+# Create PR: feature → main
+gh pr create --base main --title "Implement Story #166: Logging Provider Migration"
 
-# After PR approval and merge, cleanup
-git checkout develop
-git pull origin develop
+# After the PR merges, cleanup
+git switch main
+git pull origin main
 git branch -D feature/story-166-logging-migration
 ```
 
@@ -102,32 +102,13 @@ docs/updates
 
 ## Pull Request Process
 
-### CRITICAL RULE: Never Create Direct develop→main PRs
-
-**❌ WRONG (Will Delete Develop Branch):**
-
-```bash
-# On develop branch - DON'T DO THIS
-gh pr create --base main --title "Epic Complete"  # ❌ Will delete develop!
-```
-
-**✅ CORRECT (Release Branch Workflow):**
-
-```bash
-# For releases, create a release branch from develop
-git checkout develop
-git pull origin develop
-git checkout -b release/vX.Y.Z
-git push -u origin release/vX.Y.Z
-
-# Create PR: release → main (merge commit, not squash)
-gh pr create --base main --title "Release vX.Y.Z"
-```
+Every pull request targets `main`. A hotfix branch is an ordinary pull
+request to `main`; it goes through the same queue.
 
 ### PR Creation Template
 
 ```bash
-gh pr create --base develop --title "Implement Story #[NUMBER]: [description]" --body "$(cat <<'EOF'
+gh pr create --base main --title "Implement Story #[NUMBER]: [description]" --body "$(cat <<'EOF'
 ## Summary
 [Brief description of the changes]
 
@@ -152,39 +133,27 @@ EOF
 
 ### Keeping Your Branch Up to Date
 
-GitHub blocks the merge button if your branch is behind `develop`. This is enforced via `strict_required_status_checks_policy` on the develop ruleset (enabled after PR #777 broke develop by merging CI results validated against a stale base).
-
-When GitHub shows "This branch is out-of-date with the base branch":
+The merge queue tests each entry against the current `main` plus the entries
+ahead of it, so a pull request does not need to be current with `main` to
+merge. Update it when it has conflicts with `main`, or when you need a change
+that landed on `main`:
 
 ```bash
-# Rebase your branch onto the latest develop
-git fetch origin develop
-git rebase origin/develop
-
-# Push the rebased branch (force-with-lease is safe — it won't overwrite remote changes you haven't seen)
-git push --force-with-lease origin <your-branch>
+git fetch origin main
+git merge origin/main
+git push origin <your-branch>
 ```
-
-After the push, GitHub will re-run all required CI checks against the updated branch. The merge button will unblock only when all checks pass on the rebased state.
-
-**Why rebase instead of merge?** Develop enforces squash-merge, so a merge commit on your feature branch adds noise and can cause confusion. Rebasing keeps history clean and ensures CI validates exactly what will land in develop.
 
 ### PR Merge Settings
 
-Merge methods are enforced by branch protection rulesets — GitHub only shows allowed options:
-
-- **PRs to `develop`**: Squash merge only (enforced)
-- **PRs to `main`**: Merge commit only (enforced)
+`main` accepts squash merges through the merge queue only. Pipeline pull
+requests are queued with `.claude/tooling/scripts/po-act.sh enqueue <PR>` (see
+[merge protocol](merge-protocol.md)). A person queues a reviewed pull request
+with:
 
 ```bash
-# Merging a feature PR to develop (squash is the only option)
 gh pr merge [PR_NUMBER] --squash
-
-# Merging a release PR to main (merge commit is the only option)
-gh pr merge [PR_NUMBER] --merge
 ```
-
-See [Release Workflow](#release-workflow) for why different merge methods are used.
 
 ## PR Review Process
 
@@ -206,131 +175,64 @@ See [Release Workflow](#release-workflow) for why different merge methods are us
 
 ## Release Workflow
 
-CFGMS uses a manual release process with strict merge strategy rules to maintain clean history and enable reliable back-sync between main and develop.
-
-### Merge Strategy Rules (CRITICAL)
-
-Each merge target has a specific merge method enforced by branch protection:
-
-| Merge | Method | Why |
-|-------|--------|-----|
-| `feature/*` → `develop` | **Squash** | Clean atomic commits, one per story |
-| `release/*` → `main` | **Merge commit** | Preserves ancestry so main→develop back-sync works cleanly |
-| `main` → `develop` (post-release) | **Merge commit** | Syncs release fixes back without conflicts |
-
-**Why merge commits for releases?** Squash merging a release branch into main creates a new commit with no parent relationship to develop's history. This means git sees the entire codebase as "new" when trying to sync main back to develop, producing thousands of false conflicts. Merge commits preserve the parent chain, enabling clean back-sync.
-
-### Release Process
+A release is an annotated `vX.Y.Z` tag on a `main` commit. There is no
+release branch, no release pull request and no back-sync.
 
 ```
-feature/* → develop → release/vX.Y.Z → main → tag → back-sync to develop
-               ↑         (squash)           (merge commit)     (merge commit)
+feature/* → main (squash, merge queue) → CHANGELOG PR → tag vX.Y.Z on main
 ```
 
 **Step-by-step:**
 
 ```bash
-# 1. Ensure develop is clean
-git checkout develop
-git pull origin develop
-make test  # Must pass 100%
+# 1. Move the Unreleased CHANGELOG entries into a "## [X.Y.Z]" section.
+#    This is a normal pull request to main through the merge queue.
+git switch main
+git pull origin main
+git switch -c docs/changelog-vX.Y.Z
+git add CHANGELOG.md
+git commit -m "docs: CHANGELOG for vX.Y.Z (no story)"
+git push -u origin docs/changelog-vX.Y.Z
+gh pr create --base main --title "docs: CHANGELOG for vX.Y.Z (no story)"
 
-# 2. Create release branch
-git checkout -b release/vX.Y.Z
-
-# 3. Run full validation
-make test-complete
-
-# 4. Push release branch and create PR to main
-git push -u origin release/vX.Y.Z
-gh pr create --base main --title "Release vX.Y.Z" --body "Release description"
-
-# 5. Wait for all CI checks to pass
-# Required on main (4): unit-tests, integration-tests, security-deployment-gate, Build Gate
-# (develop requires eleven — see docs/development/branch-protection-rules.md)
-
-# 6. Merge PR using MERGE COMMIT (enforced by branch protection)
-# GitHub UI will only show "Create a merge commit" option
-gh pr merge [PR_NUMBER] --merge
-
-# 7. Tag the release on main (annotated; the tag must be canonical semver)
-# Pushing the tag publishes the GitHub release: .github/workflows/release.yml
-# builds the unsigned binaries, writes SHA256SUMS, and uses the CHANGELOG
-# section for vX.Y.Z as the notes. There is no manual `gh release create` step.
-# Make sure CHANGELOG.md has a "## [X.Y.Z]" section before tagging.
-git checkout main
+# 2. After that PR merges, tag the chosen main commit (annotated; the tag
+#    must be canonical semver).
+git switch main
 git pull origin main
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
-# The release is a DRAFT unless the repository variable CFGMS_PUBLIC_RELEASE_BINARIES
-# is exactly "true". Review the draft, then publish it by hand if intended.
-# If the tag already has a published release, the workflow fails and changes nothing.
-# Re-running the workflow on the same tag is idempotent (edits notes, replaces assets).
-
-# 8. Back-sync main to develop (brings release merge + any hotfixes)
-# Develop requires PRs, so create a sync branch:
-git checkout main
-git checkout -b sync/main-to-develop-vX.Y.Z
-git push -u origin sync/main-to-develop-vX.Y.Z
-gh pr create --base develop --title "Sync: main back to develop after vX.Y.Z"
-# This PR uses squash merge (develop's merge method) — that's fine for sync
-gh pr merge [PR_NUMBER] --squash
-
-# 9. Clean up
-git push origin --delete release/vX.Y.Z
-git push origin --delete sync/main-to-develop-vX.Y.Z
 ```
 
-### Handling Release Conflicts
+Pushing the tag runs `.github/workflows/release.yml`. It checks that the tag
+is annotated canonical semver and that its commit is reachable from
+`origin/main`, builds the unsigned binaries, writes `SHA256SUMS`, and uses the
+CHANGELOG section for `vX.Y.Z` as the notes. There is no manual
+`gh release create` step.
 
-If the PR from release→main has merge conflicts (e.g., from Dependabot PRs merged directly to main):
+- The release is a DRAFT unless the repository variable
+  `CFGMS_PUBLIC_RELEASE_BINARIES` is exactly `true`. Review the draft, then
+  publish it by hand if intended.
+- If the tag already has a published release, the workflow fails and changes
+  nothing.
+- Re-running the workflow on the same tag is idempotent (edits notes,
+  replaces assets).
+
+### Hotfix for an Older Release
+
+A fix for the current code is a normal pull request to `main`, followed by a
+new tag. A fix for an older release, when one is needed, goes to a
+`release/vX.Y` line cut from that release's tag:
 
 ```bash
-# On the release branch, merge main into it to resolve conflicts
-git checkout release/vX.Y.Z
-git merge origin/main
-# Resolve conflicts — develop's content is authoritative for application code
-# go.mod/go.sum: keep develop's versions, they're newer
-git add .
-git commit -m "Resolve merge conflicts with main"
-git push origin release/vX.Y.Z
+git fetch origin --tags
+git switch -c release/vX.Y vX.Y.Z
+git push -u origin release/vX.Y
 ```
 
-**Prevention:** Avoid merging Dependabot PRs directly to main. Instead, merge them to develop and include the dependency updates in the next release.
-
-### Branch Protection Summary
-
-All branch protection is enforced via GitHub rulesets.
-
-| Branch | Merge Method | Required Checks | Notes |
-|--------|-------------|-----------------|-------|
-| `main` | Merge commit only | unit-tests, integration-tests, security-deployment-gate, Build Gate | No squash/rebase allowed |
-| `develop` | Squash only | eleven contexts — unit-tests, integration-tests, Build Gate, Controller Integration Tests (Linux), security-deployment-gate, trivy-scan, CodeQL, zizmor, frontend-checks, CLA signature check, fleet-e2e-tests | Cannot be deleted |
-| `release/*` | N/A (no PRs into release branches) | None | Non-fast-forward only; main handles merge checks |
-
-### Hotfix Workflow
-
-```bash
-# 1. Create hotfix from main
-git checkout main
-git pull origin main
-git checkout -b hotfix/critical-security-fix
-
-# 2. Fix the issue
-# ... make changes ...
-git add .
-git commit -m "Fix critical security vulnerability"
-
-# 3. Create PRs to both main and develop
-gh pr create --base main --title "Hotfix: Critical Security Fix"
-gh pr create --base develop --title "Hotfix: Critical Security Fix"
-
-# 4. After both PRs merge, tag new version
-git checkout main
-git pull origin main
-git tag -a v0.4.7.1 -m "Release v0.4.7.1"
-git push origin v0.4.7.1
-```
+The fix lands on `main` first; a person cherry-picks it into a pull request to
+`release/vX.Y` and merges it. The pipeline never merges into `release/*`.
+`release.yml` refuses a tag whose commit is not reachable from `origin/main`,
+so it does not publish a tag on a `release/vX.Y` line.
 
 ## Commit Message Standards
 
@@ -447,13 +349,13 @@ git push origin --delete feature/old-branch
 #### Sync Issues
 
 ```bash
-# If local develop is behind remote
-git checkout develop
-git pull origin develop
+# If local main is behind remote
+git switch main
+git pull origin main
 
 # If feature branch needs updating
-git checkout feature/story-123-branch
-git merge develop  # or git rebase develop
+git switch feature/story-123-branch
+git merge origin/main
 ```
 
 ### Emergency Procedures

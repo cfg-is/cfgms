@@ -2,9 +2,9 @@
 
 This directory contains automated CI/CD workflows for CFGMS. All workflows are active for the public repository.
 
-## Required Status Checks (develop ruleset)
+## Required Status Checks (main ruleset)
 
-These are the exact context names configured as required checks in the develop
+These are the exact context names configured as required checks in the main
 branch ruleset. All twelve must pass (or be satisfied by a stub) before a PR can
 merge. Verify this list against the ruleset rather than trusting it:
 
@@ -26,7 +26,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | `trivy-scan` | `security-scan.yml` gate job: PR stub; queue scan only when a dependency or image input changed. `documentation.yml` stub on docs-only PRs |
 | `CodeQL` | `codeql-analysis.yml` or `codeql-stub.yml`; in the queue, the `CodeQL` job of `codeql-analysis.yml` as a stub (the analysis runs on the PR) |
 | `fleet-e2e-tests` | `fleet-e2e.yml` (queue) or `fleet-e2e-pr-stub.yml` (PR) |
-| `steward-compat-e2e` | `steward-compat-e2e.yml` gate job: queue stub; the suite runs daily on develop, on `release/**` and `v*` tag pushes and on dispatch. `fleet-e2e-pr-stub.yml` on PRs |
+| `steward-compat-e2e` | `steward-compat-e2e.yml` gate job: queue stub; the suite runs daily on the default branch, on `release/**` and `v*` tag pushes and on dispatch. `fleet-e2e-pr-stub.yml` on PRs |
 
 Docs-only PRs are served by stub jobs in `documentation.yml` for the four contexts
 whose real workflow is paths-ignored for documentation (`Build Gate`,
@@ -201,7 +201,7 @@ so a failed `changes` job runs them too. Suites:
 default branch: `test-suite.yml` 04:30 UTC (`integration-tests`), `steward-compat-e2e.yml`
 05:00, `production-gates.yml` 05:30 (Controller Integration and the
 security-deployment-gate scan; HA step skipped), `cross-platform-build.yml` 06:00
-(Postgres, and schema-compat against the develop head's first parent),
+(Postgres, and schema-compat against the default-branch head's first parent),
 `security-scan.yml` 06:30 (trivy and nancy) and `docker-security.yml` 07:00. Nothing
 notifies anyone of a failed scheduled run yet.
 
@@ -256,7 +256,7 @@ so it can post nothing in the queue, not even a skipped run.
 **Triggers**: Merge Group only (not pull_request — moved off PR per #2550 audit)
 
 **Jobs**:
-- `fleet-e2e-tests` — runs fleet end-to-end scenario tests; emits the `fleet-e2e-tests` context (required in the develop ruleset; `fleet-e2e-pr-stub.yml` posts it on PRs)
+- `fleet-e2e-tests` — runs fleet end-to-end scenario tests; emits the `fleet-e2e-tests` context (required in the main ruleset; `fleet-e2e-pr-stub.yml` posts it on PRs)
 
 **Runtime**: ~10–20 min
 
@@ -298,7 +298,7 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `codeql-analysis.yml` — CodeQL Security Analysis
 
-**Triggers**: Pull Requests (Go/CodeQL/web paths), Merge Group, push to main, daily schedule (develop), Manual dispatch
+**Triggers**: Pull Requests (Go/CodeQL/web paths), Merge Group, push to main, daily schedule (default branch), Manual dispatch
 
 **What it does**:
 - Semantic code analysis for Go (with `cfg-is/cfgms-go-extensions` data-extension pack) and `javascript-typescript` (web SPA), on pull requests, the daily schedule, pushes to main and manual runs

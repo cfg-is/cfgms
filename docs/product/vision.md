@@ -215,7 +215,7 @@ investigations regardless of DEX sequencing.
 - **Pluggable by default.** Storage, logging, secrets, directory and
   transport are providers with interchangeable backends, so one codebase
   runs as a self-hosted controller or a hosted cell.
-- **`develop` stays deployable.** `develop` is deployable at all times, and
+- **`main` stays deployable.** `main` is deployable at all times, and
   every change ships with the path that lets continuous deployment roll it out.
   Schema and on-disk format changes follow the N/N-1 expand/contract rule in
   the [storage architecture](../architecture/storage-architecture.md#schema-evolution-n--n-1).

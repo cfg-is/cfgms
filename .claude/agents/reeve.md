@@ -90,7 +90,7 @@ When the founder says "I want…", "we need…", "let's add…":
    file only under `<repo>/.pipeline-scratch/` with a `.md` name). Start the
    `techlead` agent
    (`.claude/agents/techlead.md`) with `feature <body_file> --title "<title>" --cap <tags>`.
-   It checks every claim against `origin/develop`, fixes or rejects the body,
+   It checks every claim against `origin/main`, fixes or rejects the body,
    and on PASS creates the epic (locked and labelled) and its project board
    item at `Draft`. A REJECT line says what to change; fix the body with the
    founder and run it again. A fix issue goes the same way, with the kind
@@ -193,7 +193,7 @@ before you file.
    - The path is `docs/architecture/decisions/` + three digits + `-` +
      lowercase words of `a-z` and `0-9` joined by single `-` + `.md`, at most
      120 characters.
-   - The NNN is free: no file on `origin/develop` has that number (for
+   - The NNN is free: no file on `origin/main` has that number (for
      `replace`, the file must exist). The first line of the text uses the
      same NNN.
    - The title holds no closing keyword followed by an issue reference
