@@ -45,9 +45,15 @@ The authenticator's account must hold
 workflow:publish for the workflow's tenant.
 
 The printed content hash is the canonical hash of the version the controller will
-publish. Compare it with the hash you expect; the signature covers that hash, the
-tenant, the workflow name and the version, so a version edited between begin and
-finish is refused by the controller and nothing is published.
+publish. Compare it with the hash you expect. The signature covers that hash, the
+tenant, the workflow name and the version. It also covers, for each library script
+version the version's script steps reference, that script version's approval hash in
+the workflow's tenant. The command does not print these bindings. A script step whose
+script version is not in the tenant's library, or that names no version, is refused at
+begin (SCRIPT_REFERENCE_UNRESOLVED). A version edited, or a referenced script version
+changed, between begin and finish is refused by the controller (VERSION_CHANGED; a
+reference that no longer resolves at finish is SCRIPT_REFERENCE_UNRESOLVED) and nothing
+is published.
 
 Examples:
   cfg workflow publish my-workflow 1.2.0 --authenticator agent-1

@@ -17,6 +17,7 @@ let credentialsGet: ReturnType<typeof vi.fn>
 let finishStatus: number
 let beginStatus: number
 let beginCode: string
+let finishCode: string
 
 function jsonResp(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -35,6 +36,7 @@ beforeEach(() => {
   finishStatus = 200
   beginStatus = 200
   beginCode = 'FORBIDDEN'
+  finishCode = 'CONTENT_CHANGED'
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
     const path = String(input)
     paths.push(path)
@@ -45,7 +47,7 @@ beforeEach(() => {
       })
     }
     if (path.endsWith('/publish/finish')) {
-      if (finishStatus !== 200) return jsonResp(finishStatus, { error: { code: 'CONTENT_CHANGED' } })
+      if (finishStatus !== 200) return jsonResp(finishStatus, { error: { code: finishCode } })
       return jsonResp(200, {
         data: { name: 'wf', version: '1.0.0', content_hash: 'h', signer_account_id: 'acct-7', signed_at: '2030-01-02T03:04:05Z' },
       })
@@ -159,6 +161,40 @@ describe('PublishButton', () => {
     const { onPublished } = view()
     fireEvent.click(screen.getByTestId('builder-publish'))
     expect(await screen.findByTestId('publish-error')).toHaveTextContent(/409/)
+    expect(onPublished).not.toHaveBeenCalled()
+  })
+
+  it('says why when begin refuses an unresolved script reference, and never prompts', async () => {
+    beginStatus = 400
+    beginCode = 'SCRIPT_REFERENCE_UNRESOLVED'
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    const error = await screen.findByTestId('publish-error')
+    expect(error).toHaveTextContent(/script version that is not in this tenant's script library/i)
+    expect(error).not.toHaveTextContent(/400/)
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(paths).toEqual(['/api/v1/workflows/wf/versions/1.0.0/publish/begin'])
+    expect(onPublished).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByTestId('builder-publish')).toBeEnabled())
+  })
+
+  it('says why when finish refuses a script reference that stopped resolving', async () => {
+    finishStatus = 400
+    finishCode = 'SCRIPT_REFERENCE_UNRESOLVED'
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    expect(await screen.findByTestId('publish-error')).toHaveTextContent(/not in this tenant's script library/i)
+    expect(onPublished).not.toHaveBeenCalled()
+  })
+
+  it('tells the admin to publish again when the workflow or a library script changed during the ceremony', async () => {
+    finishStatus = 409
+    finishCode = 'VERSION_CHANGED'
+    const { onPublished } = view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    const error = await screen.findByTestId('publish-error')
+    expect(error).toHaveTextContent(/changed while you were publishing/i)
+    expect(error).toHaveTextContent(/publish again/i)
     expect(onPublished).not.toHaveBeenCalled()
   })
 

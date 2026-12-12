@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -18,8 +19,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 const (
@@ -56,6 +59,11 @@ type publishServer struct {
 	begins, finishes  int
 	issuedChallenges  [][]byte
 	finishedOnVersion []string
+
+	library       *script.TenantScriptRepository // the workflow tenant's real script library
+	afterBegin    func() error                   // runs right after begin answers (library edits)
+	afterBeginErr error                          // what afterBegin returned; checked by the test
+	beginBindings [][]wfpkg.ScriptBinding        // script_bindings each begin response carried
 }
 
 func newPublishServer(t *testing.T) *publishServer {
@@ -71,6 +79,9 @@ func newPublishServer(t *testing.T) *publishServer {
 		},
 		pending: map[string]publishPending{},
 	}
+	library, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	require.NoError(t, err)
+	ps.library = library
 	f.srv.Config.Handler = http.HandlerFunc(ps.serve)
 	return ps
 }
@@ -136,7 +147,11 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 	_, _ = rand.Read(nonceBytes)
 	nonce := hex.EncodeToString(nonceBytes)
 	expires := time.Now().Add(operatorpayload.WorkflowEnvelopeMaxTTL).UTC().Truncate(time.Second)
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, nil, nonce, expires)
+	bindings, ok := ps.resolveBindings(w, vw)
+	if !ok {
+		return
+	}
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, nonce, expires)
 	if err != nil {
 		ps.apiError(w, http.StatusBadRequest, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return
@@ -155,20 +170,45 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 	}
 	ps.pending[session] = publishPending{session: *sd, nonce: nonce, expires: expires, hash: hash}
 	ps.issuedChallenges = append(ps.issuedChallenges, hash[:])
+	if bindings == nil {
+		bindings = []wfpkg.ScriptBinding{}
+	}
+	ps.beginBindings = append(ps.beginBindings, bindings)
 
 	named := vw.SemanticVersion.String()
 	if ps.beginVersion != "" {
 		named = ps.beginVersion
 	}
 	ps.reply(w, http.StatusOK, map[string]any{"data": map[string]any{
-		"assertion":    assertion,
-		"name":         vw.Name,
-		"version":      named,
-		"content_hash": contentHash,
+		"assertion":       assertion,
+		"name":            vw.Name,
+		"version":         named,
+		"content_hash":    contentHash,
+		"script_bindings": bindings,
 	}})
 	if ps.editAfterBegin {
 		vw.Steps[0].Name = "edited-after-begin"
 	}
+	if ps.afterBegin != nil {
+		ps.afterBeginErr = ps.afterBegin()
+	}
+}
+
+// resolveBindings resolves the script versions vw's script steps reference in the
+// workflow tenant's library, as the controller does at begin and again at finish. An
+// unresolved reference is answered with 400 SCRIPT_REFERENCE_UNRESOLVED.
+func (ps *publishServer) resolveBindings(w http.ResponseWriter, vw *wfpkg.VersionedWorkflow) ([]wfpkg.ScriptBinding, bool) {
+	bindings, err := wfpkg.ResolveScriptBindings(publishTestTenant, vw, ps.library)
+	if errors.Is(err, wfpkg.ErrScriptReferenceUnresolved) {
+		ps.apiError(w, http.StatusBadRequest, "SCRIPT_REFERENCE_UNRESOLVED",
+			"A script step references a script version that is not in the workflow tenant's library")
+		return nil, false
+	}
+	if err != nil {
+		ps.apiError(w, http.StatusInternalServerError, "STORE_ERROR", "Failed to resolve script references")
+		return nil, false
+	}
+	return bindings, true
 }
 
 func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session, name, version string) {
@@ -184,7 +224,11 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 		ps.apiError(w, http.StatusNotFound, "NOT_FOUND", "workflow version not found")
 		return
 	}
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, nil, pending.nonce, pending.expires)
+	bindings, ok := ps.resolveBindings(w, vw)
+	if !ok {
+		return
+	}
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, pending.nonce, pending.expires)
 	if err != nil {
 		ps.apiError(w, http.StatusConflict, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return
@@ -203,6 +247,7 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 	ps.published = append(ps.published, wfpkg.Publication{
 		ContentHash: contentHash, Nonce: pending.nonce, ExpiresAt: pending.expires,
 		SignerAccountID: publishTestSigner, SignedAt: time.Now().UTC(),
+		ScriptBindings: bindings,
 	})
 	ps.finishedOnVersion = append(ps.finishedOnVersion, vw.SemanticVersion.String())
 	reported := contentHash
@@ -226,6 +271,58 @@ func (ps *publishServer) storedHash(t *testing.T) string {
 	h, err := wfpkg.CanonicalWorkflowHash(ps.stored(publishTestName, publishTestSemver))
 	require.NoError(t, err)
 	return h
+}
+
+// libraryScript is a script version 1.0.0 with the given content.
+func libraryScript(id, content string) *script.VersionedScript {
+	return &script.VersionedScript{
+		Metadata: &script.ScriptMetadata{
+			ID: id, Name: id, Version: &script.Version{Major: 1},
+			Shell: script.ShellBash, Platform: []string{"linux"},
+		},
+		Content:   content,
+		Signature: &script.ScriptSignature{Algorithm: "rsa-sha256", Signature: "c2ln", PublicKey: "pem"},
+	}
+}
+
+// putLibraryScript adds script id at version 1.0.0 to the workflow tenant's library.
+func (ps *publishServer) putLibraryScript(t *testing.T, id, content string) {
+	t.Helper()
+	gr, err := ps.library.ForTenant(publishTestTenant)
+	require.NoError(t, err)
+	require.NoError(t, gr.Create(libraryScript(id, content)))
+}
+
+// replaceLibraryScript rewrites version 1.0.0 of script id with different content, or
+// only removes it when content is empty. It runs inside the HTTP handler (afterBegin),
+// so it returns its error for the test goroutine to check instead of failing the test.
+func (ps *publishServer) replaceLibraryScript(id, content string) error {
+	gr, err := ps.library.ForTenant(publishTestTenant)
+	if err != nil {
+		return err
+	}
+	if err := gr.Delete(id, "1.0.0"); err != nil {
+		return err
+	}
+	if content == "" {
+		return nil
+	}
+	return gr.Create(libraryScript(id, content))
+}
+
+// setSteps replaces the stored version's steps.
+func (ps *publishServer) setSteps(steps ...wfpkg.Step) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.stored(publishTestName, publishTestSemver).Steps = steps
+}
+
+func scriptStep(name, id, version string) wfpkg.Step {
+	cfg := map[string]interface{}{"script_id": id}
+	if version != "" {
+		cfg["script_version"] = version
+	}
+	return wfpkg.Step{Name: name, Type: wfpkg.StepTypeScript, Config: cfg}
 }
 
 func (ps *publishServer) counts() (begins, finishes int, published []wfpkg.Publication) {
@@ -374,47 +471,136 @@ func TestWorkflowPublish_RefusesBeforeAnyNetworkCall(t *testing.T) {
 	}
 }
 
+// A stored version with script steps publishes with the library script versions it
+// references bound into the signed envelope and recorded on the publication.
+func TestWorkflowPublish_WithScriptSteps(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putLibraryScript(t, "alpha", "echo alpha\n")
+	ps.putLibraryScript(t, "beta", "echo beta\n")
+	ps.setSteps(scriptStep("first", "alpha", "1.0.0"), scriptStep("second", "beta", "1.0.0"))
+
+	out, err := runPublish(t, publishTestName, publishTestSemver, "--authenticator", ps.name)
+	require.NoError(t, err, out)
+
+	_, finishes, published := ps.counts()
+	require.Equal(t, 1, finishes)
+	require.Len(t, published, 1)
+	var want []wfpkg.ScriptBinding
+	for _, id := range []string{"alpha", "beta"} {
+		vs, err := ps.library.GetForTenant(publishTestTenant, id, "1.0.0")
+		require.NoError(t, err)
+		b, ok := wfpkg.FindScriptBinding(published[0].ScriptBindings, id, "1.0.0")
+		require.True(t, ok, "binding for %s", id)
+		assert.Equal(t, script.ScriptApprovalHash(publishTestTenant, vs), b.ApprovalHash)
+		want = append(want, b)
+	}
+	require.Len(t, published[0].ScriptBindings, 2)
+
+	ps.mu.Lock()
+	sent := ps.beginBindings
+	ps.mu.Unlock()
+	require.Len(t, sent, 1)
+	assert.ElementsMatch(t, want, sent[0], "the begin response carried the same bindings")
+	assert.ElementsMatch(t, published[0].ScriptBindings, sent[0])
+}
+
 // Required: a server refusal exits non-zero (the command returns an error) carrying
 // the server's code, and nothing is published.
 func TestWorkflowPublish_ServerRefusals(t *testing.T) {
 	cases := []struct {
-		name     string
-		setup    func(ps *publishServer)
-		version  string
-		wantCode string
-		finishes int
+		name        string
+		setup       func(t *testing.T, ps *publishServer)
+		wantMessage string
+		version     string
+		wantCode    string
+		finishes    int
 	}{
 		{
-			name:     "publish policy off",
-			setup:    func(ps *publishServer) { ps.policyOff = true },
-			version:  publishTestSemver,
-			wantCode: "PUBLISH_DISABLED",
-			finishes: 0,
+			name:        "publish policy off",
+			setup:       func(t *testing.T, ps *publishServer) { ps.policyOff = true },
+			version:     publishTestSemver,
+			wantCode:    "PUBLISH_DISABLED",
+			wantMessage: "Workflow publishing is disabled",
+			finishes:    0,
 		},
 		{
-			name:     "version changed between begin and finish",
-			setup:    func(ps *publishServer) { ps.editAfterBegin = true },
-			version:  publishTestSemver,
-			wantCode: "VERSION_CHANGED",
-			finishes: 1,
+			name:        "version changed between begin and finish",
+			setup:       func(t *testing.T, ps *publishServer) { ps.editAfterBegin = true },
+			version:     publishTestSemver,
+			wantCode:    "VERSION_CHANGED",
+			wantMessage: "changed since the publish ceremony began",
+			finishes:    1,
 		},
 		{
-			name:     "version not stored",
-			setup:    func(ps *publishServer) {},
-			version:  "9.9.9",
-			wantCode: "NOT_FOUND",
-			finishes: 0,
+			name: "script reference unresolved",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.setSteps(scriptStep("run", "ghost", "1.0.0"))
+			},
+			version:     publishTestSemver,
+			wantCode:    "SCRIPT_REFERENCE_UNRESOLVED",
+			wantMessage: "not in the workflow tenant's library",
+			finishes:    0,
+		},
+		{
+			name: "script step names no version",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.putLibraryScript(t, "alpha", "echo alpha\n")
+				ps.setSteps(scriptStep("run", "alpha", ""))
+			},
+			version:     publishTestSemver,
+			wantCode:    "SCRIPT_REFERENCE_UNRESOLVED",
+			wantMessage: "not in the workflow tenant's library",
+			finishes:    0,
+		},
+		{
+			name: "library script changed between begin and finish",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.putLibraryScript(t, "alpha", "echo alpha\n")
+				ps.setSteps(scriptStep("run", "alpha", "1.0.0"))
+				ps.afterBegin = func() error { return ps.replaceLibraryScript("alpha", "echo changed\n") }
+			},
+			version:     publishTestSemver,
+			wantCode:    "VERSION_CHANGED",
+			wantMessage: "changed since the publish ceremony began",
+			finishes:    1,
+		},
+		{
+			name: "library script removed between begin and finish",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.putLibraryScript(t, "alpha", "echo alpha\n")
+				ps.setSteps(scriptStep("run", "alpha", "1.0.0"))
+				ps.afterBegin = func() error { return ps.replaceLibraryScript("alpha", "") }
+			},
+			version:     publishTestSemver,
+			wantCode:    "SCRIPT_REFERENCE_UNRESOLVED",
+			wantMessage: "not in the workflow tenant's library",
+			finishes:    1,
+		},
+		{
+			name:        "version not stored",
+			setup:       func(t *testing.T, ps *publishServer) {},
+			version:     "9.9.9",
+			wantCode:    "NOT_FOUND",
+			wantMessage: "workflow version not found",
+			finishes:    0,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ps := newPublishServer(t)
-			tc.setup(ps)
+			tc.setup(t, ps)
 
 			out, err := runPublish(t, publishTestName, tc.version, "--authenticator", ps.name)
 			require.Error(t, err, out)
 			assert.Contains(t, err.Error(), tc.wantCode, "the error carries the server's code")
+			require.NotEmpty(t, tc.wantMessage)
+			assert.Contains(t, err.Error(), tc.wantMessage, "the error carries the server's message")
 			assert.NotContains(t, out, "Workflow published")
+
+			ps.mu.Lock()
+			afterBeginErr := ps.afterBeginErr
+			ps.mu.Unlock()
+			require.NoError(t, afterBeginErr, "the library edit between begin and finish")
 
 			_, finishes, published := ps.counts()
 			assert.Equal(t, tc.finishes, finishes)
