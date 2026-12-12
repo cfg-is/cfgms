@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -77,6 +78,36 @@ func TestStoreValidation(t *testing.T) {
 		bigVal[i] = 'a'
 	}
 	assert.Error(t, store.StoreSecret(ctx, &interfaces.SecretRequest{Key: "k", Value: string(bigVal)}), "oversized value")
+}
+
+// TestStoreRefusesVersionSuffixKeys covers the rule on casVersionKeySuffix:
+// StoreSecret, GetSecret and DeleteSecret refuse a caller key that contains the
+// suffix, at the end or inside the key, with the error CompareAndSwapSecret
+// returns for the same key. Like TestStoreValidation it runs on every host,
+// including one with no usable keychain: the refusal comes before the backend,
+// so the exact error text is asserted (a backend failure has other text).
+func TestStoreRefusesVersionSuffixKeys(t *testing.T) {
+	store := newStore(platformBackend(t))
+	ctx := context.Background()
+	want := fmt.Sprintf("oskeychain: secret key must not contain %q", casVersionKeySuffix)
+
+	for _, key := range []string{
+		"cfgms/test/k" + casVersionKeySuffix,
+		"cfgms/test/k" + casVersionKeySuffix + "/x",
+	} {
+		err := store.StoreSecret(ctx, &interfaces.SecretRequest{Key: key, Value: "v"})
+		require.Error(t, err, "StoreSecret %q", key)
+		assert.Equal(t, want, err.Error(), "StoreSecret %q", key)
+
+		secret, err := store.GetSecret(ctx, key)
+		require.Error(t, err, "GetSecret %q", key)
+		assert.Equal(t, want, err.Error(), "GetSecret %q", key)
+		assert.Nil(t, secret, "GetSecret %q", key)
+
+		err = store.DeleteSecret(ctx, key)
+		require.Error(t, err, "DeleteSecret %q", key)
+		assert.Equal(t, want, err.Error(), "DeleteSecret %q", key)
+	}
 }
 
 // TestUnsupportedOps covers the contract methods the provider deliberately does
