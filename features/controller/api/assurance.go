@@ -159,7 +159,7 @@ var permissionAssurance = map[string]Requirement{
 	"steward:service-control": {Min: session.AssuranceStrong}, // POST /stewards/{id}/services/{name}/actions
 	"steward:process-control": {Min: session.AssuranceStrong}, // POST /stewards/{id}/processes/{pid}/actions
 
-	// Catastrophic permissions (no live REST routes yet — issue #2728/#2732 adds the routes).
+	// Catastrophic permissions: module bundle approval and publisher trust.
 	// RequireUserPresence: true is ENFORCED as of Issue #2784: requirePermission now validates
 	// the X-Presence-Token header (minted by POST /api/v1/webauthn/presence/finish) and rejects
 	// requests without a valid, fresh, single-use token with:
@@ -167,9 +167,9 @@ var permissionAssurance = map[string]Requirement{
 	// The presence mechanism: POST /webauthn/presence/begin → finish → attach X-Presence-Token.
 
 	// Module bundle approval (Issue #2728/#2732) — code that runs on every managed endpoint.
-	"module:approve":      {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"module:reject":       {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"publisher-trust:add": {Min: session.AssuranceStrong, RequireUserPresence: true},
+	"module:approve":      {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /modules/approvals/{address}/approve
+	"module:reject":       {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /modules/approvals/{address}/reject
+	"publisher-trust:add": {Min: session.AssuranceStrong, RequireUserPresence: true}, // no registered REST route
 
 	// Per-tenant assurance-policy admin (Issue #2839).
 	// Requires AssuranceStrong so only a strongly-authenticated admin can raise a tenant's
@@ -233,14 +233,12 @@ var permissionAssurance = map[string]Requirement{
 	// steward:move rather than those.
 	"steward:write-config": {Min: session.AssuranceStrong}, // PUT /stewards/{id}/config
 
-	// Forward-declared for stories consuming this registry entry — no live route yet.
-	// operator-payload:sign is consumed by story S6; signing-credential:request (with
-	// RequireUserPresence: true, mirroring module:approve/osquery:execute — the operation
-	// mints a CSR-signing credential) by story S10. Both are registered here, not by
-	// their consuming stories, per Issue #3687: this story is the sole owner of
-	// permissions.go, assurance.go, and knownFuturePermissions for the whole epic.
-	"operator-payload:sign":      {Min: session.AssuranceStrong},
-	"signing-credential:request": {Min: session.AssuranceStrong, RequireUserPresence: true},
+	// Operator payload signing and signing-credential issuance (Issue #3687).
+	// signing-credential:request carries RequireUserPresence: true, mirroring
+	// module:approve/osquery:execute, because the operation mints a CSR-signing
+	// credential.
+	"operator-payload:sign":      {Min: session.AssuranceStrong},                            // POST /operator-payload/sign/begin|finish
+	"signing-credential:request": {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /signing-credential/request
 
 	// Enrolment tokens (Issue #3717, Epic #3711): mint and revoke are credential-minting
 	// and credential-destroying surfaces, gated at AssuranceStrong like
@@ -361,18 +359,18 @@ var permissionAssurance = map[string]Requirement{
 		PresenceExemptRoutes: []string{"POST /api/v1/rollout/{rollout_id}/halt", "POST /api/v1/stewards/upgrade/{upgrade_id}/rollback"},
 	},
 
-	// Automation epic (Issue #5831, Epic #5421): registered once here, ahead of the routes
-	// that consume them (see knownFuturePermissions), so later stories do not edit this
-	// table. None sets AllowMachine: no API key may use any of them. The reads
-	// (automation-grant:read, automation-approval:read, content-library:read) are
-	// intentionally absent (ADR-021 Decision 2). content-approval:revoke has no presence
-	// tap: revoking approval is a de-escalation that must stay fast.
-	"automation-grant:create":  {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"automation-grant:revoke":  {Min: session.AssuranceStrong},
-	"content-approval:approve": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"workflow:publish":         {Min: session.AssuranceStrong},
-	"content-approval:revoke":  {Min: session.AssuranceStrong},
+	// Automation epic (Issue #5831, Epic #5421). None sets AllowMachine: no API key may
+	// use any of them. The reads (automation-grant:read, automation-approval:read,
+	// content-library:read) are intentionally absent (ADR-021 Decision 2).
+	// content-approval:revoke has no presence tap: revoking approval is a de-escalation
+	// that must stay fast. content-approval:approve and :revoke each gate the script and
+	// the workflow approval routes.
+	"automation-grant:create":  {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /automation/grants
+	"automation-grant:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/grants/{id}
+	"content-approval:approve": {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /automation/approvals/scripts|workflows
+	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT /automation/libraries/{kind}/mode
+	"workflow:publish":         {Min: session.AssuranceStrong},                            // POST /workflows/{id}/versions/{version}/publish/begin|finish
+	"content-approval:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/approvals/scripts|workflows/{id}/{version}/{approval_hash}
 
 	// notify-channel:create registers a destination restricted workflow runs may
 	// notify: a tap, no machine access, as for content-library:set-mode. Removing a

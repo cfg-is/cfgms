@@ -556,8 +556,10 @@ func NewWebAuthnFromConfig(rpID, rpDisplayName string, rpOrigins []string) (*web
 // handlePresenceBegin handles POST /api/v1/webauthn/presence/begin.
 //
 // Issues a WebAuthn assertion challenge scoped to the authenticated principal's
-// credentials. The client must call this before performing a RequireUserPresence-
-// gated action (module:approve, module:reject, publisher-trust:add).
+// credentials. The client must call this before performing a presence-gated action:
+// any permission whose permissionAssurance entry in assurance.go has
+// RequireUserPresence: true, except the routes in that entry's PresenceExemptRoutes.
+// A tenant assurance-policy override can also require presence for a permission.
 //
 // userVerification is always "required" — this is the one place where the
 // authenticator gesture must be visible to the user (ADR-021 Decision 4).
@@ -689,8 +691,8 @@ const cliPresenceRequestIDParam = "cli_presence_request_id"
 //     browser step-up flow, StepUpModal.tsx) the token carries the action named in the
 //     begin body (Issue #5142); a ceremony begun without one is refused at finish.
 //
-// Cross-reference: #2728/#2732 implementers consume permissionAssurance["module:approve"]
-// and ["module:reject"] — the presence mechanism built here is what gates those routes.
+// requirePermission checks the minted token on every route whose permissionAssurance
+// entry has RequireUserPresence: true (minus its PresenceExemptRoutes).
 func (s *Server) handlePresenceFinish(w http.ResponseWriter, r *http.Request) {
 	wa := s.getWebAuthn()
 	if wa == nil {
