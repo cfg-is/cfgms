@@ -1950,7 +1950,10 @@ func (c *TransportClient) sendPartialDNA(ctx context.Context, session dataplaneI
 	return nil
 }
 
-// syncDNAFull sends the full DNA snapshot over the data plane.
+// syncDNAFull sends the full DNA snapshot over the data plane. The fragment half
+// is the steward's stored host fragment set, the set whose aggregate root every
+// heartbeat carries, so the root the controller computes over the payload equals
+// the heartbeat root until the stored set changes.
 func (c *TransportClient) syncDNAFull(ctx context.Context, session dataplaneInterfaces.DataPlaneSession,
 	sid, tid string, cmd *cpTypes.Command) error {
 	c.logger.Info("Received sync_dna command, initiating full DNA sync via data plane", "command_id", cmd.ID)
@@ -1959,7 +1962,7 @@ func (c *TransportClient) syncDNAFull(ctx context.Context, session dataplaneInte
 	if err != nil {
 		return err
 	}
-	fragBytes := c.hostFragmentBytes(ctx)
+	fragBytes := c.storedHostFragmentBytes(ctx)
 
 	// Drain and encode accumulated drift-diff records for this sync.
 	driftBytes := c.encodeDriftDiffs()
@@ -2027,27 +2030,42 @@ func (c *TransportClient) currentDNAForFullSync(ctx context.Context) (map[string
 	return currentDNA, nil
 }
 
-// hostFragmentBytes collects module fragments (cluster:* resources) for the full DNA
-// sync. Without this the controller-side cluster registry (BuildRegistry) is
-// always empty in production because DNA.Fragments is never populated.
-func (c *TransportClient) hostFragmentBytes(ctx context.Context) [][]byte {
-	c.mu.RLock()
-	collector := c.dnaCollector
-	c.mu.RUnlock()
-	if collector == nil {
-		return nil
+// storedHostFragmentBytes marshals the stored host fragment set
+// (currentDNAFragments) for the full DNA sync. It never collects afresh: the
+// payload and the heartbeat aggregate root (currentDNAAggregateRoot, computed
+// over exactly this set in storeDNAFragments) must cover one set, or the
+// controller sees a root mismatch on every heartbeat. When no set is stored yet
+// it refreshes once; with still nothing stored the sync carries no fragments.
+// Bulk-lane fragments never enter currentDNAFragments, so they are never sent.
+func (c *TransportClient) storedHostFragmentBytes(ctx context.Context) [][]byte {
+	frags := c.storedHostFragments()
+	if len(frags) == 0 {
+		if err := c.RefreshCurrentDNA(ctx); err != nil {
+			c.logger.Warn("sync_dna: fragment refresh failed, sending no fragments",
+				"error", logging.SanitizeLogValue(err.Error()))
+			return nil
+		}
+		frags = c.storedHostFragments()
 	}
 	var fragBytes [][]byte
-	for _, frag := range c.hostFragmentsOnly(collector.CollectFragments(ctx)) {
+	for _, frag := range frags {
 		b, mErr := proto.Marshal(frag)
 		if mErr != nil {
 			c.logger.Warn("sync_dna: failed to marshal fragment, skipping",
-				"fragment_id", logging.SanitizeLogValue(frag.GetFragmentId()), "error", mErr)
+				"fragment_id", logging.SanitizeLogValue(frag.GetFragmentId()),
+				"error", logging.SanitizeLogValue(mErr.Error()))
 			continue
 		}
 		fragBytes = append(fragBytes, b)
 	}
 	return fragBytes
+}
+
+// storedHostFragments returns a copy of the stored host fragment slice.
+func (c *TransportClient) storedHostFragments() []*commonpb.Fragment {
+	c.dnaMu.RLock()
+	defer c.dnaMu.RUnlock()
+	return append([]*commonpb.Fragment(nil), c.currentDNAFragments...)
 }
 
 // syncConfigNow pulls the latest config from the controller via the data plane and
@@ -2851,23 +2869,6 @@ func (c *TransportClient) isBulkFragmentID(id string) bool {
 	}
 	kind, _, found := strings.Cut(id, ":")
 	return found && c.bulkKinds[kind]
-}
-
-// hostFragmentsOnly drops fragments of known per-object kinds from a freshly
-// collected set so the full-sync snapshot never carries bulk-lane fragments.
-func (c *TransportClient) hostFragmentsOnly(fragments []*commonpb.Fragment) []*commonpb.Fragment {
-	c.dnaMu.RLock()
-	defer c.dnaMu.RUnlock()
-	if len(c.bulkKinds) == 0 {
-		return fragments
-	}
-	out := make([]*commonpb.Fragment, 0, len(fragments))
-	for _, f := range fragments {
-		if !c.isBulkFragmentID(f.GetFragmentId()) {
-			out = append(out, f)
-		}
-	}
-	return out
 }
 
 // manifestOf builds the (fragment_id, fragment_hash) manifest of a fragment set.
