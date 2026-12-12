@@ -38,3 +38,33 @@ CVE-2026-56860 until=2026-11-15
 #                    agree, measured 2026-10-13 on PR #4971.
 # Expiry           : 2026-11-13 — if Sonatype still flags it then, re-check.
 CVE-2026-84445 until=2026-11-13
+
+# CVE-2026-119591 — modernc.org/sqlite (scanner database error, policy case 2)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.54.0. modernc.org/sqlite v1.64.0
+#                    vendors SQLite 3.54.1: lib/sqlite.go:4564 is
+#                    `const SQLITE_VERSION_NUMBER = 3054001` (read from the module
+#                    cache 2026-12-12, after `go get modernc.org/sqlite@v1.64.0`).
+#                    The fix commits are sqlite eff50a067c55 and 6932c59ee5c2, taken
+#                    from the OSV record by earlier revisions of this entry (see the
+#                    file history); the OSV record was not read again 2026-12-12.
+#                    GitHub's compare <commit>...version-3.54.1 on the sqlite/sqlite
+#                    mirror, run 2026-12-12, reports status=ahead, ahead_by=76,
+#                    behind_by=0 for eff50a067c55 and status=ahead, ahead_by=37,
+#                    behind_by=0 for 6932c59ee5c2: the 3.54.1 tag contains both.
+#                    Clean for v1.64.0, measured 2026-12-12: Trivy v0.76.1 (vulnerability
+#                    DB updated 2026-12-12 07:06 UTC), `trivy fs --scanners vuln
+#                    --severity UNKNOWN,CRITICAL,HIGH,MEDIUM,LOW` on this go.mod and
+#                    go.sum, detects modernc.org/sqlite v1.64.0 and reports 0
+#                    vulnerabilities; and the GitHub advisory database: the advisory
+#                    for this CVE, GHSA-24xm-6g3f-6mqq, names no affected package, and
+#                    the query advisories?ecosystem=go&affects=modernc.org/sqlite@1.64.0
+#                    returns 0.
+#                    nancy-scan (Sonatype) still flags the module after the bump: with
+#                    this entry removed, nancy-scan failed on PR 6939 (go.mod at
+#                    v1.64.0, 2026-12-12 10:46 UTC), while the scheduled scan of
+#                    develop before the bump, with this entry, passed 2026-12-11
+#                    23:50 UTC.
+# Expiry           : 2026-12-27 — 15 days after the measurements of 2026-12-12, the
+#                    most the policy allows. If Sonatype still flags it then, re-check.
+CVE-2026-119591 until=2026-12-27
