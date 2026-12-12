@@ -3168,6 +3168,60 @@ func TestAuthenticatorSession_NotStoredSessionIsNotSwapped(t *testing.T) {
 	assert.True(t, stored == f.storedRaw(), "its entry is unchanged")
 }
 
+// A client that holds a session of its own that could not be stored does not take the
+// session another process stored in the entry in the recovery after a session-invalid
+// 401 either (adoptStoredEntry): the request fails, and the closer registered for the
+// client logs out only the client's own session. The other session stays live and its
+// entry unchanged.
+func TestAuthenticatorSession_NotStoredClientNeverAdoptsStoredEntryOnRecovery(t *testing.T) {
+	f := newWebLoginFixture(t, nil)
+	client := f.reuseClient(t)
+	f.revoke(f.storedEntry(t).Token)
+	warn := captureWarnings(t)
+
+	overrideSessionStore(t, failingWriteStore{f.sessions}) // the re-login cannot be stored
+	require.NoError(t, probeRequest(io.Discard, client))
+	warn.mu.Lock()
+	notice := warn.w.(*bytes.Buffer).String()
+	warn.mu.Unlock()
+	require.Contains(t, notice, "could not store the session")
+
+	overrideSessionStore(t, f.sessions)
+	other := f.directSession(t)
+	require.NoError(t, storeSessionRecord(authenticatorSessionKey(f.name), other))
+	stored := f.storedRaw()
+	f.revoke(client.sessionCookie()) // the client's own session ends on the controller
+
+	// The CSRF token of the session each logout request carried, read when the logout
+	// arrives: after it, an ended session names no CSRF token. The hook runs under the
+	// server lock, so it resolves the cookie directly.
+	var logoutCSRF []string
+	var recordLogout func(s *webLoginServer)
+	recordLogout = func(s *webLoginServer) {
+		csrf := ""
+		if current, _, code := s.resolve(s.logoutCookies[len(s.logoutCookies)-1]); code == "" {
+			csrf = s.live[current]
+		}
+		logoutCSRF = append(logoutCSRF, csrf)
+		s.beforeLogout = recordLogout
+	}
+	f.configure(func(s *webLoginServer) { s.beforeLogout = recordLogout })
+
+	require.Error(t, probeRequest(io.Discard, client), "the 401 is not recovered")
+	assert.False(t, other.CSRFToken == f.csrfOfCookie(f.lastCommandCookie(t)),
+		"the last request did not carry the other process's session")
+
+	closeWebSessions()
+
+	f.configure(func(s *webLoginServer) { s.beforeLogout = nil })
+	require.NotEmpty(t, logoutCSRF, "the closer sent a logout")
+	for _, csrf := range logoutCSRF {
+		assert.False(t, other.CSRFToken == csrf, "no logout carried the other process's session")
+	}
+	assert.True(t, f.isLive(other.Token), "the other session stays live")
+	assert.True(t, stored == f.storedRaw(), "its entry is unchanged")
+}
+
 // The late answer of a request sent under session 1 cannot put session 1's rotated
 // cookie into the jar after the client adopted session 2 from the entry: the client
 // would then hold session 1's cookie beside session 2's CSRF token, and its next POST
