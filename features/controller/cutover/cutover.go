@@ -125,11 +125,12 @@ type Snapshot struct {
 // independently testable.
 type ProcessHandle interface {
 	// Start launches the backend process on the requested listen
-	// addresses. Returns an error only if the spawn itself fails (binary
-	// missing, permission denied, etc.). Successful return means the
-	// process is starting up; readiness is detected separately via the
-	// Smoketester.
-	Start(ctx context.Context, listenAPIAddr, listenTransportAddr string) error
+	// addresses (API, transport and private metrics; an empty string
+	// means no override for that listener). Returns an error only if the
+	// spawn itself fails (binary missing, permission denied, etc.).
+	// Successful return means the process is starting up; readiness is
+	// detected separately via the Smoketester.
+	Start(ctx context.Context, listenAPIAddr, listenTransportAddr, listenMetricsAddr string) error
 
 	// Drain asks the backend to stop accepting new requests and finish
 	// in-flight requests. Used during port-ownership swap so connected
@@ -204,6 +205,13 @@ type Config struct {
 	// typically set these to canonical_port + 1 so they're predictable.
 	CandidateAPIAddr       string
 	CandidateTransportAddr string
+
+	// CandidateMetricsAddr is the candidate's own private metrics
+	// listener. It must differ from the running controller's
+	// metrics_listen_addr, which the running controller still holds while
+	// the candidate starts. The orchestrator does not validate it; the
+	// candidate controller validates it at startup.
+	CandidateMetricsAddr string
 
 	// QuarantineWindow is how long a previously-canonical backend stays
 	// running on the candidate ports after a successful cutover, ready
@@ -394,7 +402,7 @@ func (o *Orchestrator) runUpgrade(ctx context.Context, candidateBinary string) e
 	o.emit(UpgradeEvent{EventType: EventStaged, BinaryPath: candidateBinary})
 
 	candidate := o.spawn(candidateBinary)
-	if err := candidate.Start(ctx, o.cfg.CandidateAPIAddr, o.cfg.CandidateTransportAddr); err != nil {
+	if err := candidate.Start(ctx, o.cfg.CandidateAPIAddr, o.cfg.CandidateTransportAddr, o.cfg.CandidateMetricsAddr); err != nil {
 		return fmt.Errorf("cutover: start candidate: %w", err)
 	}
 
