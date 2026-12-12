@@ -189,30 +189,28 @@ type actionOutcome struct {
 
 func (o actionOutcome) ok() bool { return o.Code == "ok" }
 
+// stewardActionResultTexts are the plain-words texts for the controller's result
+// codes.
+var stewardActionResultTexts = map[string]string{
+	"ok":              "ok",
+	"self_protect":    "refused: the steward will not act on itself",
+	"process_changed": "refused: the process at that PID is not the one named",
+	"unsupported":     "unsupported",
+	"refused":         "refused: locked down",
+	"not_delivered":   "not delivered",
+	"rejected":        "rejected by steward",
+	"failed":          "failed",
+	"expired":         "expired, not run",
+	"no_result":       "sent, no result reported: the action may have run",
+}
+
 // stewardActionResultText is the plain-words text for a controller result code.
+// An unknown code is quoted, never printed as it came.
 func stewardActionResultText(code string) string {
-	switch code {
-	case "ok":
-		return "ok"
-	case "self_protect":
-		return "refused: the steward will not act on itself"
-	case "process_changed":
-		return "refused: the process at that PID is not the one named"
-	case "unsupported":
-		return "unsupported"
-	case "refused":
-		return "refused: locked down"
-	case "not_delivered":
-		return "not delivered"
-	case "failed":
-		return "failed"
-	case "expired":
-		return "expired, not run"
-	case "no_result":
-		return "sent, no result reported: the action may have run"
-	default:
-		return "failed (unrecognised result " + strconv.Quote(code) + ")"
+	if text, ok := stewardActionResultTexts[code]; ok {
+		return text
 	}
+	return "failed (unrecognised result " + strconv.Quote(code) + ")"
 }
 
 // actionConfirmFn is the multi-host confirm gate; tests replace it.

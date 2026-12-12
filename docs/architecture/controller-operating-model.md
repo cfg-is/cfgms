@@ -1669,6 +1669,25 @@ returns `ErrDeliveryStatusTerminal`, which also settles the race where the
 steward's rejection arrives before the publisher's own `delivered` write.
 Commands with no delivery record (generated IDs) are counted, not recorded.
 
+The job dispatcher sends `execute_script` under a generated ID with no delivery
+record, and keeps that ID with the device slot the execution holds. A refusal of
+such a command is handed to the dispatcher
+(`CommandRejectionRecorder.SetUnrecordedRejectionHandler`,
+`Dispatcher.HandleUnrecordedRejection`), except `duplicate_id` (the steward already
+holds the command) and `term_fenced`, which keep the behaviour above. The
+dispatcher matches the refusal only to the execution holding the slot of the
+authenticated steward that refused, under that command ID. It then cancels the
+queue entry, so the execution is never sent again, ends the job `failed` with
+result code `rejected`, exit code 1 and the text `rejected by steward: <reason>`
+(`run.Manager.RecordJobRejected`), ends the relay grant and frees the slot, which
+starts the device's next queued execution without waiting for the lock TTL. If
+the queue store fails to cancel the entry, only the relay grant is ended: the slot
+is freed by the lock TTL, the entry is sent again under a new command ID, and that
+refusal is handled the same way. A
+refusal no handler claims (no matching execution, or one that arrives after a
+controller restart, when the slot record is gone) is counted and logged at Warn
+with the sanitized steward ID and reason.
+
 On-connect hooks run as soon as the ControlChannel stream registers, which is
 before the steward has subscribed its command handler: the steward opens the
 stream first and builds its handler after. The steward-side control-plane

@@ -15,6 +15,18 @@ const (
 	RejectionInvalidCommand  = "invalid_command"
 )
 
+// IsRejectionReason reports whether code is one of the closed set of rejection
+// reason codes above.
+func IsRejectionReason(code string) bool {
+	switch code {
+	case RejectionTermFenced, RejectionUnauthenticated, RejectionWrongSteward,
+		RejectionStaleTimestamp, RejectionDuplicateID, RejectionParamsTooLarge,
+		RejectionInvalidCommand:
+		return true
+	}
+	return false
+}
+
 // RejectionReason returns the reason code of a command rejection response, read
 // from Details["reason"] and falling back to Message, which carries the same
 // code by contract. It returns "" for a nil response.

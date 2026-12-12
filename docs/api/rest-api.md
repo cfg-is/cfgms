@@ -820,7 +820,7 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 #### POST /api/v1/runs/script
 
-Runs a library script on the stewards the `target` selector matches.
+Runs a library script on the stewards the `target` selector matches. For a tenant-scoped caller the selector matches stewards in the caller's tenant and its descendant tenants; `POST /api/v1/runs/command` resolves its `target` the same way. A selector that matches no steward is refused with `400` `NO_TARGETS_MATCHED` on both routes, and no run is created.
 
 **Required permission:** `steward:execute-scripts`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
@@ -835,7 +835,9 @@ Body fields: `target` (fleet selector), `script_id` (required), `script_version`
 
 A human run names the version it runs. There is no default and no `latest`: a request with an empty or missing `script_version` is refused with `400` `MISSING_SCRIPT_VERSION`, and one whose `script_version` is not a single exact version (for example `latest`, a leading `v`, a range, a missing part or build metadata) with `400` `INVALID_SCRIPT_VERSION`. Both refusals come after authentication, the permission check and the `script_id` check, and before the shell, target, tenant and library are checked; nothing is created. A stored record whose own version is not the one named is answered as `SCRIPT_NOT_FOUND`, so the run never executes another version. The web Run panel sends the version its confirm step showed, and `cfg steward run-script` requires `--version`, so a version published between the moment an operator chose a script and the run never runs in its place.
 
-**Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant, and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
+**Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant and of its descendant tenants. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant (not of the tenants beneath it), and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
+
+A script whose privilege metadata declares a required API scope runs only on stewards of the tenant the run acts in: the steward's API access during the run is granted on that tenant, so a request whose selector matches a steward in a descendant tenant is refused with `403` `API_SCOPE_TENANT_MISMATCH` and nothing is created.
 
 The controller reads the script once, from the library of the tenant the run acts in, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
 
@@ -848,8 +850,10 @@ The controller reads the script once, from the library of the tenant the run act
 | 400 | `INVALID_SCRIPT_VERSION` | `script_version` is not one exact version (`latest`, a leading `v`, a range, a missing part, build metadata or any other form); no run is created |
 | 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
 | 400 | `TENANT_REQUIRED` | The caller is root-scoped and named no tenant with `?tenant=`, so there is no tenant library to read the script from |
+| 400 | `NO_TARGETS_MATCHED` | The target selector matched no steward; no run is created |
 | 401 | | A root-scoped caller named a tenant below the root, or the selector matches a device in one, without an active crossing: the crossing challenge described above; no run is created |
 | 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
+| 403 | `API_SCOPE_TENANT_MISMATCH` | The script declares a required API scope and the selector matched a steward outside the tenant the run acts in; no run is created |
 | 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
 | 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, a drive-letter prefix, or a length that does not fit one 255-byte file name together with the version); no run is created |
 | 500 | `INTERNAL_ERROR` | The library could not be read, for a reason other than the script not existing (for example a stored version that cannot be parsed or fails its integrity check). The message is the generic `Failed to read script`; the cause is logged on the controller only. No run is created |
@@ -1154,10 +1158,21 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 `GET /api/v1/runs/{run_id}` returns `kind` (`script` or `steward_action`). `GET
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
-`failed`, `expired` or `no_result`. `result_detail` carries the controller's text for an outcome
-it assigned itself: `expired, not run` or `sent, no result reported`. The steward's raw error
+`failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
+controller ended it: `rejected`, `not_delivered` or `refused`. `result_detail` carries the
+controller's text for an outcome it assigned itself: `expired, not run`, `sent, no result
+reported`, `refused: locked down`, `steward too old: it does not support this action`, or
+`rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
+
+A script job whose `execute_script` the steward refused on receipt (for example as
+`unauthenticated`) ends
+`failed` with `result_code` `rejected`, exit code 1, and `result_detail`
+`rejected by steward: <reason>`, where `<reason>` is one of the steward's refusal codes
+(`unauthenticated`, `wrong_steward`, `stale_timestamp`, `params_too_large` or
+`invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
+execution is not sent again. Run the command again once the cause is fixed.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or the script requires an API scope the run may not use) ends `failed` with `result_code`

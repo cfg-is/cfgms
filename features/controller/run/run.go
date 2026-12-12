@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	_ "modernc.org/sqlite"
@@ -79,8 +81,10 @@ const (
 	RunKindStewardAction = "steward_action"
 )
 
-// Steward-action result codes recorded on JobRecord.ResultCode. The first five
-// are reported by the steward; the last two are recorded by the controller.
+// Result codes recorded on JobRecord.ResultCode. The steward-action codes from
+// "ok" to "failed" are reported by the steward; the others are recorded by the
+// controller. "refused", "not_delivered" and "rejected" can also end a script
+// job.
 const (
 	ResultCodeOK             = "ok"
 	ResultCodeSelfProtect    = "self_protect"
@@ -99,7 +103,15 @@ const (
 	// script can never be prepared for delivery and no attempt had run: nothing
 	// was sent, no script ran. Like "refused" it is never accepted from a steward.
 	ResultCodeNotDelivered = "not_delivered"
+	// ResultCodeRejected is recorded by the controller when the steward refused
+	// a dispatched execute_script on its receive path: nothing ran. Like
+	// "refused" it is never accepted from a steward as a result.
+	ResultCodeRejected = "rejected"
 )
+
+// rejectedDetailPrefix starts the controller text of a "rejected" job; the
+// steward's reason code follows it.
+const rejectedDetailPrefix = "rejected by steward"
 
 // RunRecord is the durable tracking record for a multi-steward script dispatch.
 // One RunRecord fans out to one JobRecord per matched steward.
@@ -148,7 +160,9 @@ type JobRecord struct {
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code,omitempty"`
 
-	// ResultCode is the steward-action outcome (Issue #4625); empty for scripts.
+	// ResultCode is the steward-action outcome (Issue #4625). A script job carries
+	// one only when the controller ended it: "rejected" when the steward refused
+	// the command, "refused" or "not_delivered"; otherwise it is empty for scripts.
 	// DispatchedAt is when an action job was handed to its steward.
 	ResultCode   string     `json:"result_code,omitempty"`
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
@@ -1209,14 +1223,22 @@ func (m *Manager) RecordActionResult(ctx context.Context, runID, jobID, executio
 // anything. The code is assigned here only: NormalizeResultCode still maps a
 // steward-reported "refused" to failed.
 func (m *Manager) RecordJobRefused(ctx context.Context, runID, jobID, executionID string) error {
-	changed, err := m.store.UpdateJobResultCode(jobID, ResultCodeRefused)
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeRefused, ResultCodeDetail(ResultCodeRefused))
+}
+
+// recordControllerFailure ends a job with a result code the controller assigns
+// itself: the code first, then the job failed with exit code 1 and text as its
+// stderr. A job that is already terminal is left as it is and reported with
+// ErrJobAlreadyTerminal.
+func (m *Manager) recordControllerFailure(ctx context.Context, runID, jobID, executionID, code, text string) error {
+	changed, err := m.store.UpdateJobResultCode(jobID, code)
 	if err != nil {
-		return fmt.Errorf("record refused job: update job %s: %w", jobID, err)
+		return fmt.Errorf("record %s job: update job %s: %w", code, jobID, err)
 	}
 	if !changed {
 		return m.alreadyTerminal(runID, jobID)
 	}
-	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", ResultCodeDetail(ResultCodeRefused), 1)
+	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", text, 1)
 }
 
 // RecordJobNotDelivered ends a job whose pinned library script the controller can
@@ -1227,14 +1249,7 @@ func (m *Manager) RecordJobRefused(ctx context.Context, runID, jobID, executionI
 // steward-reported "not_delivered" to failed. The retry of an idempotent run
 // follows an attempt that ran and is not recorded here.
 func (m *Manager) RecordJobNotDelivered(ctx context.Context, runID, jobID, executionID, reason string) error {
-	changed, err := m.store.UpdateJobResultCode(jobID, ResultCodeNotDelivered)
-	if err != nil {
-		return fmt.Errorf("record not delivered job: update job %s: %w", jobID, err)
-	}
-	if !changed {
-		return m.alreadyTerminal(runID, jobID)
-	}
-	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", reason, 1)
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeNotDelivered, reason)
 }
 
 // RecordJobUnsupported ends a job whose command type the target steward's
@@ -1243,14 +1258,44 @@ func (m *Manager) RecordJobNotDelivered(ctx context.Context, runID, jobID, execu
 // command was never sent, so no steward ran or rejected anything. It is separate
 // from RecordActionResult, whose "unsupported" is what a steward reported.
 func (m *Manager) RecordJobUnsupported(ctx context.Context, runID, jobID, executionID string) error {
-	changed, err := m.store.UpdateJobResultCode(jobID, ResultCodeUnsupported)
-	if err != nil {
-		return fmt.Errorf("record unsupported job: update job %s: %w", jobID, err)
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeUnsupported, ResultCodeDetail(ResultCodeUnsupported))
+}
+
+// RecordJobRejected ends a job whose execute_script the steward refused on its
+// receive path, so nothing ran. The job records result code "rejected", exit
+// code 1 and RejectedDetail(reason) as its stderr, and the run advances as for a
+// failed job. The code is assigned here only: NormalizeResultCode maps a
+// steward-reported "rejected" to failed.
+func (m *Manager) RecordJobRejected(ctx context.Context, runID, jobID, executionID, reason string) error {
+	return m.recordControllerFailure(ctx, runID, jobID, executionID, ResultCodeRejected, RejectedDetail(reason))
+}
+
+// RejectedDetail is the controller text of a "rejected" job: "rejected by
+// steward: <reason>". The reason comes from a steward that may be compromised,
+// so only a code of the closed rejection set is named; anything else is named
+// invalid_command.
+func RejectedDetail(reason string) string {
+	if !controlplaneTypes.IsRejectionReason(reason) {
+		reason = controlplaneTypes.RejectionInvalidCommand
 	}
-	if !changed {
-		return m.alreadyTerminal(runID, jobID)
+	return rejectedDetailPrefix + ": " + reason
+}
+
+// JobResultDetail is the operator-facing text for the outcome of job that the
+// controller assigned itself. For a "rejected" job it names the steward's reason
+// code, read back from the text RecordJobRejected stored, and only when that
+// text names a code of the closed set; every other code reads ResultCodeDetail.
+func JobResultDetail(job *JobRecord) string {
+	if job == nil {
+		return ""
 	}
-	return m.RecordJobResult(ctx, runID, jobID, executionID, true, "", ResultCodeDetail(ResultCodeUnsupported), 1)
+	if job.ResultCode == ResultCodeRejected {
+		reason, ok := strings.CutPrefix(job.Stderr, rejectedDetailPrefix+": ")
+		if ok && controlplaneTypes.IsRejectionReason(reason) {
+			return RejectedDetail(reason)
+		}
+	}
+	return ResultCodeDetail(job.ResultCode)
 }
 
 // NormalizeResultCode maps a steward-reported result code to the recorded set.
@@ -1274,6 +1319,8 @@ func ResultCodeDetail(code string) string {
 		return "refused: locked down"
 	case ResultCodeUnsupported:
 		return "steward too old: it does not support this action"
+	case ResultCodeRejected:
+		return rejectedDetailPrefix
 	}
 	return ""
 }

@@ -396,3 +396,119 @@ func TestCommandRejectionRecorder_NonRetryableNotRetried(t *testing.T) {
 	assert.Equal(t, int64(0), f.terms.calls.Load(), "a non-retryable rejection must not produce a send")
 	assert.Empty(t, f.accepted)
 }
+
+// unrecordedRejectionCall is one call the recorder made to its
+// unrecorded-rejection handler.
+type unrecordedRejectionCall struct {
+	stewardID, commandID, reason string
+}
+
+// recordingRejectionHandler is a service.UnrecordedRejectionHandler that keeps
+// every call and claims the refusal when claim is set. It is the consumer side
+// of the interface the recorder defines, not a stand-in for a CFGMS component;
+// the job dispatcher's own handling is tested end to end in its package.
+type recordingRejectionHandler struct {
+	claim bool
+	calls []unrecordedRejectionCall
+}
+
+func (h *recordingRejectionHandler) HandleUnrecordedRejection(_ context.Context, stewardID, commandID, reason string) bool {
+	h.calls = append(h.calls, unrecordedRejectionCall{stewardID, commandID, reason})
+	return h.claim
+}
+
+const unrecordedRejectionWarn = "Command rejection for a command with no delivery record"
+
+func TestCommandRejectionRecorder_UnrecordedRejectionGoesToHandler(t *testing.T) {
+	ctx := context.Background()
+	const stewardID = "steward-unrecorded"
+
+	t.Run("claimed_is_counted_and_not_warned", func(t *testing.T) {
+		logger := logging.NewCapturingLogger()
+		recorder := service.NewCommandRejectionRecorder(newRecorderCommandStore(t), logger)
+		handler := &recordingRejectionHandler{claim: true}
+		recorder.SetUnrecordedRejectionHandler(handler)
+
+		require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("cmd-no-record", stewardID, "unauthenticated")))
+
+		assert.Equal(t, []unrecordedRejectionCall{{stewardID, "cmd-no-record", "unauthenticated"}}, handler.calls)
+		assert.Equal(t, int64(1), recorder.RejectionCounts()["unauthenticated"])
+		_, warned := logger.FindWarn(unrecordedRejectionWarn)
+		assert.False(t, warned, "a claimed rejection is not logged as unclaimed")
+	})
+
+	t.Run("unclaimed_is_counted_and_warned", func(t *testing.T) {
+		logger := logging.NewCapturingLogger()
+		recorder := service.NewCommandRejectionRecorder(newRecorderCommandStore(t), logger)
+		handler := &recordingRejectionHandler{claim: false}
+		recorder.SetUnrecordedRejectionHandler(handler)
+
+		resp := rejectionResponse("cmd-no-record", "steward\nforged-line", "wrong_steward")
+		require.NoError(t, recorder.HandleResponse(ctx, resp))
+
+		assert.Equal(t, []unrecordedRejectionCall{{"steward\nforged-line", "cmd-no-record", "wrong_steward"}}, handler.calls)
+		assert.Equal(t, int64(1), recorder.RejectionCounts()["wrong_steward"])
+		entry, warned := logger.FindWarn(unrecordedRejectionWarn)
+		require.True(t, warned, "an unclaimed rejection is logged at Warn")
+		assert.Equal(t, logging.SanitizeLogValue("steward\nforged-line"), entry["steward_id"])
+		assert.NotContains(t, entry["steward_id"], "\n")
+		assert.Equal(t, "wrong_steward", entry["reason"])
+		_, debugged := logger.FindDebug(unrecordedRejectionWarn)
+		assert.False(t, debugged)
+	})
+
+	t.Run("no_handler_is_counted_and_warned", func(t *testing.T) {
+		logger := logging.NewCapturingLogger()
+		recorder := service.NewCommandRejectionRecorder(newRecorderCommandStore(t), logger)
+
+		require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("cmd-no-record", stewardID, "unauthenticated")))
+
+		assert.Equal(t, int64(1), recorder.RejectionCounts()["unauthenticated"])
+		entry, warned := logger.FindWarn(unrecordedRejectionWarn)
+		require.True(t, warned)
+		assert.Equal(t, stewardID, entry["steward_id"])
+		assert.Equal(t, "unauthenticated", entry["reason"])
+	})
+
+	for _, reason := range []string{"duplicate_id", "term_fenced"} {
+		t.Run(reason+"_is_never_offered", func(t *testing.T) {
+			logger := logging.NewCapturingLogger()
+			recorder := service.NewCommandRejectionRecorder(newRecorderCommandStore(t), logger)
+			handler := &recordingRejectionHandler{claim: true}
+			recorder.SetUnrecordedRejectionHandler(handler)
+
+			require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("cmd-no-record", stewardID, reason)))
+
+			assert.Empty(t, handler.calls)
+			assert.Equal(t, int64(1), recorder.RejectionCounts()[reason])
+			_, warned := logger.FindWarn(unrecordedRejectionWarn)
+			assert.True(t, warned)
+		})
+	}
+
+	t.Run("unknown_reason_is_never_offered", func(t *testing.T) {
+		recorder := service.NewCommandRejectionRecorder(newRecorderCommandStore(t), logging.NewNoopLogger())
+		handler := &recordingRejectionHandler{claim: true}
+		recorder.SetUnrecordedRejectionHandler(handler)
+
+		require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("cmd-no-record", stewardID, "made_up_reason")))
+
+		assert.Empty(t, handler.calls)
+		assert.Empty(t, recorder.RejectionCounts())
+	})
+
+	t.Run("recorded_command_keeps_the_record_path", func(t *testing.T) {
+		store := newRecorderCommandStore(t)
+		recorder := service.NewCommandRejectionRecorder(store, logging.NewNoopLogger())
+		handler := &recordingRejectionHandler{claim: true}
+		recorder.SetUnrecordedRejectionHandler(handler)
+		createRecord(t, store, "rec", stewardID, business.DeliveryStatusPending)
+
+		require.NoError(t, recorder.HandleResponse(ctx, rejectionResponse("rec", stewardID, "unauthenticated")))
+
+		assert.Empty(t, handler.calls, "a command with a delivery record is never offered")
+		rec, err := store.GetCommandRecord(ctx, "rec")
+		require.NoError(t, err)
+		assert.Equal(t, business.DeliveryStatusRejected, rec.DeliveryStatus)
+	})
+}

@@ -264,7 +264,8 @@ func (c *runCountingCrossingStore) HasActiveTenantCrossing(ctx context.Context, 
 }
 
 // The selected tenant is judged once per request: with no device matched, no
-// per-device check follows, so exactly one crossing lookup happens.
+// per-device check follows, so exactly one crossing lookup happens, and the run is
+// then refused because nothing matched.
 func TestRunScript_NamedTenantSelectionLooksUpCrossingOnce(t *testing.T) {
 	server, _, _, _, _ := setupNamedTenantRunServer(t)
 	counting := &runCountingCrossingStore{TenantCrossingStore: server.tenantCrossingStore}
@@ -273,6 +274,7 @@ func TestRunScript_NamedTenantSelectionLooksUpCrossingOnce(t *testing.T) {
 	grantRunCrossing(t, server, caller.ID, namedRunClient)
 
 	rec := postRunWithPrincipal(t, server.handlePostRunScript, namedRunPath(namedRunClient), caller, runScriptBodyFor("id:nobody"))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "NO_TARGETS_MATCHED", codeOf(t, rec))
 	assert.Equal(t, int32(1), counting.lookups.Load())
 }
