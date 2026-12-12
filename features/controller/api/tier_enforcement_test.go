@@ -238,22 +238,21 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// access; withdrawing a share is exempt from the tap but keeps the floor.
 	{"PUT", "/api/v1/workflows/test-workflow/share", "workflow:share"},
 	{"DELETE", "/api/v1/workflows/test-workflow/share", "workflow:share"},
+	// Automation grants (registerAutomationGrantRoutes): create is presence-gated, revoke needs Strong.
+	{"POST", "/api/v1/automation/grants", "automation-grant:create"},
+	{"DELETE", "/api/v1/automation/grants/test-grant-id", "automation-grant:revoke"},
+	// Content library mode write (registerContentLibraryModeRoutes): presence-gated, no machine access.
+	{"PUT", "/api/v1/automation/libraries/script/mode", "content-library:set-mode"},
+	// Workflow version publish (registerWorkflowPublishRoutes): both legs share workflow:publish.
+	{"POST", "/api/v1/workflows/test-workflow/versions/1/publish/begin", "workflow:publish"},
+	{"POST", "/api/v1/workflows/test-workflow/versions/1/publish/finish", "workflow:publish"},
 }
 
 // knownFuturePermissions lists permissionAssurance entries with Min > Machine
-// that have no REST routes yet — forward-declared for future stories.
+// that have no registered REST route. A permission leaves this map in the same
+// change that adds its route to strongAssuranceRouteTable.
 var knownFuturePermissions = map[string]bool{
 	"publisher-trust:add": true,
-	// Issue #5831 (Epic #5421): registered ahead of the routes that consume them; each route
-	// story proves its own Machine 403 and step-up behavior in its own tests.
-	"automation-grant:create":  true,
-	"automation-grant:revoke":  true,
-	"content-library:set-mode": true,
-	"workflow:publish":         true,
-	// Issue #3687: registered in permissionAssurance ahead of the route that will
-	// consume it. signing-credential:request's route landed in Issue #3693 and
-	// operator-payload:sign's routes landed in Issue #3695 — both now have real
-	// entries in strongAssuranceRouteTable above.
 }
 
 // allStrongAssurancePermissions collects the unique permission IDs from
