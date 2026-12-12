@@ -91,3 +91,79 @@ The controller *distributes* steward upgrades (pulling signed artifacts from the
 - The controller-side **enrollment-bundle UX** (`cfg controller ca-fingerprint` / bundle emit) for the install-pinned path — operators can fetch the CA manually in the interim.
 
 **Immediate scope (#1517).** The re-scoped story is the **steward install + compile options** only: the trust-source abstraction (§3) with `--controller-url` + `--controller-ca` install flags and compile-time bake flags, TOFU pin-on-first-contact with protected immutable storage, and a **regression guard that today's manual-unsigned-compile + registration dev flow is unchanged** (the new abstraction defaults to current behavior when no new flags are given). #2051 depends on it. Everything in "Deferred" above is explicitly out of scope for that story.
+
+---
+
+## Amendment 1 (2026-12-11): The launcher is its own signed artifact
+
+**Implementation status:** not yet built. Delivered by epic [#6896](https://github.com/cfg-is/cfgms/issues/6896).
+
+### Context
+
+The launcher (`cfgms-steward-launcher`) is the process the OS service runs. It starts the steward, swaps it to a staged version and rolls it back. Today it is written once, at install, and never again:
+
+- `cfgms-steward install` copies it to a fixed path: `/usr/local/bin/cfgms-launcher` on Linux and macOS, `C:\Program Files\CFGMS\cfgms-steward-launcher.exe` on Windows. The MSI runs the same `install` command.
+- A pushed upgrade calls the launcher's `swap` command, which stages only the steward binary under `<root>/versions/<version>/` and writes `current.txt`.
+
+So a launcher fix never reaches a steward that is already installed, and no one can see which launcher a steward runs. That breaks the rule that the controller can bring any steward to current, however old it is.
+
+Both the launcher and the steward run with full privilege on every OS:
+
+- Linux: the systemd unit `cfgms-steward.service` has no `User=` line, so the launcher runs as root.
+- macOS: the LaunchDaemon `com.cfgms.steward` has no `UserName` key, so the launcher runs as root.
+- Windows: the service is created with no account name, so the launcher runs as LocalSystem.
+- On all three, the launcher starts the steward with no change of user, so the steward runs as the same account. On Windows the steward is in the launcher's job object, which ends the steward when the launcher ends.
+
+### Decision
+
+1. **A separate artifact kind.** The launcher is a release artifact of its own kind, `launcher`, apart from the steward binary and the installer. It is published, approved and rolled out on its own. A launcher is never carried inside a steward binary, a steward bundle or a steward-binary release, not even once.
+
+2. **Signed coordinates.** The publisher signature on a launcher is an Ed25519 signature by the CFGMS publisher key over this message:
+
+   `cfgms-launcher-v1|contentHash|version|platform|arch`
+
+   The fields follow the same rules as the steward binary's message: the content hash is the hex SHA-256 of the bytes, the version is a semantic version, platform and arch come from the fixed lists, and a field that contains `|` is refused, not escaped. The prefix keeps the three kinds apart. A launcher signature never verifies as a steward binary (`contentHash|version|platform|arch`) or as an installer (`cfgms-installer-v2|...`), and the reverse. The steward binary's message does not change, so stewards already in the field keep verifying steward upgrades. The controller verifies the signature when the launcher is published. The steward verifies it again, with the publisher key built into the steward, before it places the launcher. The controller forwards the signature intact and never signs a launcher itself (§6).
+
+3. **Downgrade rule.** The steward refuses a launcher whose version is older than the launcher it runs, unless the rollout explicitly authorizes a rollback. An authorized launcher rollback is audited and follows the same rules as a steward-binary rollback. The automatic return to the previous launcher in point 6 is not a downgrade: it restores the bytes that ran before.
+
+4. **Publish, approve and roll out.** Each is its own action, in the API, the `cfg` CLI and the web UI:
+   - Publish uploads a signed launcher for one version, platform and arch.
+   - Approve records that those exact bytes (bound to their SHA-256) may be handed to stewards. Different bytes need a new approval.
+   - Roll out sets the launcher version a steward or a group should run, through the same rollout model the steward binary uses. A launcher rollout and a steward rollout are separate actions.
+
+   They use the same permissions as the steward binary: `installer:publish:steward` to publish, `installer:approve:steward` to approve, and `installer:dispatch:steward` to start, halt or roll back a rollout. Whoever may take an action for a steward binary may take it for a launcher. The ADR-021 rules for those permissions apply unchanged: a person needs a per-action passkey tap to publish, approve or start a rollout, and halting or rolling back a rollout needs no tap. The rollout credential of ADR-036 Amendment 1 holds `installer:publish:steward` and `installer:dispatch:steward`, so it may publish and roll out launchers, and the automatic approval of that amendment (its point 4) applies to a launcher it publishes. ADR-036 does not change.
+
+5. **The steward places the launcher.** A steward that knows launcher artifacts places a new launcher itself. Nothing is asked of the old launcher. A steward too old to know launcher artifacts first gets a steward upgrade, through the existing channel. Then it places the launcher. The steps are:
+   - Download the launcher from the steward-authenticated route, verify the signature (point 2) and the downgrade rule (point 3).
+   - Write it to `<root>/launchers/<version>/` under the launcher root, with the same owner and mode as the steward versions.
+   - Keep a copy of the running launcher as `<root>/launchers/previous/`.
+   - Re-check the SHA-256 of the staged file just before it is moved into place.
+   - Move the new launcher to the fixed path by rename on the same volume, then restart the service through a guard (point 6).
+
+   The paths are fixed in the steward. The controller sends only the version, platform and arch, never a path or a command line.
+
+6. **Guard and fallback, per OS.** A guard runs outside the service, so that it lives through the restart. The guard is the new steward binary from its versioned path, started with fixed arguments in a guard mode. It:
+   - restarts the service;
+   - waits for a commit marker that the new launcher writes after the steward under it has stayed up past the startup window;
+   - if the marker does not appear in time, puts `<root>/launchers/previous/` back at the fixed path and restarts the service again.
+
+   Then the steward reports which launcher it runs. The mechanisms by OS:
+   - **Linux:** the guard runs as a transient systemd unit (`systemd-run`). Renaming over a running executable is allowed.
+   - **macOS:** the guard runs as a one-shot LaunchDaemon. Renaming over a running executable is allowed.
+   - **Windows:** the guard runs as a one-time scheduled task as SYSTEM, outside the service's job object. Windows refuses to overwrite a running executable but allows renaming it. So the running launcher is first renamed aside, then the new one is renamed into the fixed path. The service's binary path in the service control manager does not change.
+
+   Each mechanism is a declared OS facility used with fixed arguments, as for all code that runs on a steward. If one of these OS facilities proves unusable on a supported OS version, the owner brings that back to the founder instead of choosing another mechanism.
+
+7. **Reporting.** Each steward reports the version of the launcher it runs, and whether a launcher change is pending, committed or rolled back. An admin sees this per steward in `cfg steward status` and in the web UI.
+
+### Consequences
+
+**Positive**
+- A launcher fix reaches every installed steward through the controller. No reinstall is needed, however old the steward.
+- Launcher and steward versions can move apart, and each has its own approval, audit trail and rollback.
+- A compromised controller can hand out only genuinely signed, approved launchers. It cannot pass a steward binary off as a launcher, or the reverse.
+
+**Costs / boundaries**
+- Three OS-specific guard mechanisms must be built and tested on native Windows and macOS runners.
+- Until a steward is upgraded to a version that knows launcher artifacts, its launcher cannot change.
+- A credential that may publish, approve or roll out steward binaries may do the same for launchers. That includes the ADR-036 rollout credential on a cell whose unattended-rollouts setting is on.
