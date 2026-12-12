@@ -37,6 +37,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
@@ -93,13 +94,23 @@ func isWindowsBuild() bool { return os.PathSeparator == '\\' }
 // `\U` / `\x` / etc. as escape-sequence starts ("did not find expected
 // hexadecimal number" errors). Go on Windows accepts forward slashes
 // in file paths natively.
+//
+// certificate.ca_path is certPath/ca: config.ValidateCAPath requires the
+// final component to be "ca", because the certificate manager derives its
+// CA directory as filepath.Join(filepath.Dir(ca_path), "ca"). cert_path
+// stays certPath, the parent of ca_path.
+//
+// metrics_listen_addr is a required key with no default, so the fixture
+// gives it a free loopback port.
 func writeMinimalConfig(t *testing.T, dataDir, certPath, apiAddr, transportAddr string) string {
 	t.Helper()
 	dataDir = filepath.ToSlash(dataDir)
+	caPath := filepath.ToSlash(filepath.Join(certPath, "ca"))
 	certPath = filepath.ToSlash(certPath)
 	cfgPath := filepath.Join(dataDir, "controller.cfg")
 	body := fmt.Sprintf(`
 listen_addr: "%s"
+metrics_listen_addr: "%s"
 external_url: "https://%s"
 cert_path: "%s"
 data_dir: "%s"
@@ -140,11 +151,12 @@ transport:
   idle_timeout: "5m"
 `,
 		apiAddr,
+		freePortLocal(t),
 		apiAddr,
 		certPath,
 		dataDir,
 		dataDir,
-		certPath,
+		caPath,
 		dataDir,
 		dataDir,
 		dataDir,
@@ -156,14 +168,42 @@ transport:
 
 // initController runs `cfgms-controller --init --config <path>` to
 // seed the CA + admin bundle.
+//
+// It first provisions the secret-store environment the controller requires
+// (CFGMS_SECRETS_KEY_FILE with a key generated at test time, plus a per-test
+// secrets path). The variables are set with t.Setenv, so they hold for the
+// rest of the test: the canonical controller and the cutover candidate,
+// which inherit os.Environ(), open the same secret store as --init.
 func initController(t *testing.T, exe, cfgPath string) {
 	t.Helper()
+	testutil.SetupSecretsEnvForTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--init", "--config", cfgPath) //nolint:gosec // test infra
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("--init failed: %v\noutput:\n%s", err, out)
+	}
+}
+
+// loggedSpawner returns the orchestrator's spawn factory for a test. Every
+// process it spawns (candidate, and re-spawned canonical) writes stdout and
+// stderr to one buffer, which is logged when the test fails. Without it a
+// candidate that exits at startup shows only as the smoketest's "candidate
+// API not listening", and its own error is lost.
+func loggedSpawner(t *testing.T, cfgPath string) func(binaryPath string) ProcessHandle {
+	t.Helper()
+	out := &threadSafeBuffer{}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("spawned controller output:\n%s", out.String())
+		}
+	})
+	return func(binaryPath string) ProcessHandle {
+		h := NewExecProcessHandle(binaryPath, cfgPath)
+		h.Stdout = out
+		h.Stderr = out
+		return h
 	}
 }
 
@@ -303,9 +343,7 @@ func TestCutover_IntegrationLive(t *testing.T) {
 	// same version, but the test exercises the cutover MECHANISM, not
 	// version delta — that's enough to prove the AC about client
 	// survival).
-	spawn := func(binaryPath string) ProcessHandle {
-		return NewExecProcessHandle(binaryPath, cfgPath)
-	}
+	spawn := loggedSpawner(t, cfgPath)
 	smoke := &HTTPSmoketester{
 		ReadyTimeout:   30 * time.Second,
 		RequestTimeout: 5 * time.Second,
@@ -513,9 +551,7 @@ func TestCutover_IntegrationAbortedMidflight(t *testing.T) {
 	})
 	require.NoError(t, waitForControllerHealthy(bgCtx, apiAddr, 30*time.Second))
 
-	spawn := func(binaryPath string) ProcessHandle {
-		return NewExecProcessHandle(binaryPath, cfgPath)
-	}
+	spawn := loggedSpawner(t, cfgPath)
 	// Use a deliberately-slow smoketester so the abort lands DURING
 	// smoketest, not after — the production HTTPSmoketester probes
 	// /api/v1/health in <500ms which leaves no realistic cancel
