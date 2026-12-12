@@ -81,9 +81,9 @@ func TestStoreValidation(t *testing.T) {
 }
 
 // TestStoreRefusesVersionSuffixKeys covers the rule on casVersionKeySuffix:
-// StoreSecret, GetSecret and DeleteSecret refuse a caller key that contains the
-// suffix, at the end or inside the key, with the error CompareAndSwapSecret
-// returns for the same key. Like TestStoreValidation it runs on every host,
+// StoreSecret, GetSecret, DeleteSecret and CompareAndSwapSecret all refuse a
+// caller key that contains the suffix, at the end or inside the key, with one
+// shared error text. Like TestStoreValidation it runs on every host,
 // including one with no usable keychain: the refusal comes before the backend,
 // so the exact error text is asserted (a backend failure has other text).
 func TestStoreRefusesVersionSuffixKeys(t *testing.T) {
@@ -107,6 +107,15 @@ func TestStoreRefusesVersionSuffixKeys(t *testing.T) {
 		err = store.DeleteSecret(ctx, key)
 		require.Error(t, err, "DeleteSecret %q", key)
 		assert.Equal(t, want, err.Error(), "DeleteSecret %q", key)
+
+		// The swap is keyed on key, so req.Key is a valid key without the
+		// suffix: only the lookup key can cause the refusal.
+		version, swapped, err := store.CompareAndSwapSecret(ctx, key, 0,
+			&interfaces.SecretRequest{Key: "cfgms/test/k", Value: "v"})
+		require.Error(t, err, "CompareAndSwapSecret %q", key)
+		assert.Equal(t, want, err.Error(), "CompareAndSwapSecret %q", key)
+		assert.False(t, swapped, "CompareAndSwapSecret %q", key)
+		assert.Equal(t, 0, version, "CompareAndSwapSecret %q", key)
 	}
 }
 
