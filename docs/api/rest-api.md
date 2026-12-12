@@ -5212,7 +5212,7 @@ file is a full controller compromise.
 
 ### Web Accounts
 
-Web accounts are browser-based admin principals authenticated via WebAuthn passkeys (Issue #2993 / ADR-021 Amendment 1) — human web login has no password credential. They are RBAC-equivalent to API-key principals — they carry explicit `permissions` and a tenant scope, and are not implicit global admins.
+Web accounts are browser-based admin principals authenticated via WebAuthn passkeys (Issue #2993 / ADR-021 Amendment 1) — human web login has no password credential. A tenant-scoped account is held to its explicit `permissions` within its tenant scope, as an API-key principal is. For root-scope accounts, see [Principal Model and Implicit Admin](../security/architecture.md#principal-model-and-implicit-admin-adr-025-amendment-3).
 
 #### Passkey login finish response
 

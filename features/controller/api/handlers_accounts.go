@@ -62,9 +62,10 @@ const (
 var usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$`)
 
 // account is a web-admin account record.
-// Accounts carry the same principal fields the session path builds (Principal):
-// they are RBAC-equivalent to API-key principals (ADR-014 §7 parity), NOT
-// implicit global admins.
+// Accounts carry the same principal fields the session path builds (Principal).
+// A tenant-scoped account is held to its explicit Permissions, as an API-key
+// principal is (ADR-014 §7 parity). For root-scope accounts, see the section
+// "Principal Model and Implicit Admin" in docs/security/architecture.md.
 //
 // RootScope: true means this account has no tenant restriction (TenantID == "").
 // It must be set explicitly at creation — an empty TenantID alone never grants
