@@ -309,6 +309,9 @@ var stewardRunResultCmd = &cobra.Command{
 
 Use --device to filter output to a single steward.
 
+The RESULT column shows the controller's text for a job's outcome when it sends
+one (for example "expired, not run"), else the CLI's words for the result code.
+
 Examples:
   cfg steward run-result 550e8400-e29b-41d4-a716-446655440000
   cfg steward run-result 550e8400-e29b-41d4-a716-446655440000 --device steward-abc`,
@@ -1648,6 +1651,10 @@ type runJobRecord struct {
 	Output      string `json:"output,omitempty"`
 	ExitCode    int    `json:"exit_code,omitempty"`
 	ResultCode  string `json:"result_code,omitempty"`
+	// ResultDetail is the controller's text for an outcome it assigned itself
+	// (for example "expired, not run"). It is shown in place of the CLI's words
+	// for ResultCode.
+	ResultDetail string `json:"result_detail,omitempty"`
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
@@ -2202,9 +2209,29 @@ func anyJobHasResultCode(jobs []runJobRecord) bool {
 	return false
 }
 
+func anyJobHasResultDetail(jobs []runJobRecord) bool {
+	for _, j := range jobs {
+		if j.ResultDetail != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// jobResultCell is a job's RESULT cell. The controller owns the operator-facing
+// text for an outcome, so its result_detail wins, with every control character
+// (ESC, tab, newline) replaced so it can neither reach the terminal nor break the
+// table. Without one, the CLI words the result code.
+func jobResultCell(j runJobRecord) string {
+	if j.ResultDetail != "" {
+		return sanitizeTerminal(j.ResultDetail)
+	}
+	return jobResultText(j.ResultCode)
+}
+
 // jobResultText words a job's result code: a known code maps to fixed words, and
-// an unknown one is printed quoted by stewardActionResultText. No text a
-// controller or steward supplied is printed.
+// an unknown one is printed quoted by stewardActionResultText. It is the RESULT
+// cell only for a job with no result_detail (see jobResultCell).
 func jobResultText(code string) string {
 	if code == "" {
 		return "-"
@@ -2221,7 +2248,7 @@ func dashIfEmpty(s string) string {
 
 func printRunJobsTable(out io.Writer, jobs []runJobRecord) error {
 	versioned := anyJobHasVersion(jobs)
-	coded := anyJobHasResultCode(jobs)
+	coded := anyJobHasResultCode(jobs) || anyJobHasResultDetail(jobs)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	header := "DEVICE\tSTATUS\tJOB ID\tEXECUTION ID"
 	rule := "------\t------\t------\t------------"
@@ -2245,7 +2272,7 @@ func printRunJobsTable(out io.Writer, jobs []runJobRecord) error {
 			row += fmt.Sprintf("\t%s\t%s", dashIfEmpty(j.ScriptVersion), dashIfEmpty(j.ScriptHash))
 		}
 		if coded {
-			row += "\t" + jobResultText(j.ResultCode)
+			row += "\t" + jobResultCell(j)
 		}
 		if _, err := fmt.Fprintln(w, row); err != nil {
 			return err

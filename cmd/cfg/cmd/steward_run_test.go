@@ -781,6 +781,89 @@ func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
 	assert.Equal(t, legacy.String(), output, "a job list without versions prints the table as before")
 }
 
+func TestStewardRunResult_ResultColumnPrefersResultDetail(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "failed", "result_code": "unsupported", "result_detail": "steward too old: it does not support this action"},
+		{"job_id": "job-002", "device_id": "device-beta", "execution_id": "exec-222", "status": "failed", "result_code": "future_code", "result_detail": "controller words"},
+		{"job_id": "job-003", "device_id": "device-gamma", "execution_id": "exec-333", "status": "failed", "result_code": "refused"},
+		{"job_id": "job-004", "device_id": "device-delta", "execution_id": "exec-444", "status": "completed"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 6)
+	assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID", "RESULT"}, strings.Fields(lines[0]))
+	want := map[string]string{
+		"device-alpha": "steward too old: it does not support this action",
+		"device-beta":  "controller words",
+		"device-gamma": "refused: locked down",
+		"device-delta": "-",
+	}
+	for _, line := range lines[2:] {
+		device := strings.Fields(line)[0]
+		suffix, ok := want[device]
+		require.True(t, ok, "unexpected row %q", line)
+		assert.True(t, strings.HasSuffix(strings.TrimRight(line, " "), suffix), "%s row %q does not end with %q", device, line, suffix)
+		delete(want, device)
+	}
+	assert.Empty(t, want, "every job prints one row")
+	assert.NotContains(t, output, "unrecognised", "the controller's sentence replaces the CLI words for a code it does not know")
+	assert.NotContains(t, output, "DETAIL")
+}
+
+func TestStewardRunResult_ResultDetailHasNoControlCharacters(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "expired", "result_detail": "expired\x1b[31m\tnot run\n"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 3, "a newline in the detail does not start a new table line")
+	assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID", "RESULT"}, strings.Fields(lines[0]))
+	assert.NotContains(t, output, "\x1b")
+	assert.NotContains(t, output, "\t")
+	assert.Contains(t, output, "expired?[31m?not run?")
+}
+
+func TestStewardRunResult_PrintsVersionHashAndResultDetail(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "failed", "script_version": "1.2.0", "script_hash": "1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d", "result_detail": "sent, no result reported"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 3)
+	assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID", "VERSION", "HASH", "RESULT"}, strings.Fields(lines[0]))
+	assert.True(t, strings.HasSuffix(strings.TrimRight(lines[2], " "), "sent, no result reported"), lines[2])
+	assert.Contains(t, lines[2], "1.2.0")
+}
+
+func TestStewardRunResult_DeviceFilterDecidesResultColumn(t *testing.T) {
+	jobs := []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"},
+		{"job_id": "job-002", "device_id": "device-beta", "execution_id": "exec-222", "status": "expired", "result_detail": "expired, not run"},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, jobs)
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+	stewardRunResultDevice = "device-alpha"
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
+	})
+
+	assert.NotContains(t, output, "RESULT", "a filtered-out job's detail adds no column")
+	assert.NotContains(t, output, "expired, not run")
+	assert.Contains(t, output, "device-alpha")
+}
+
+func TestStewardRunResult_HelpDescribesResultColumn(t *testing.T) {
+	assert.Contains(t, stewardRunResultCmd.Long, "The RESULT column shows the controller's text")
+	assert.Contains(t, stewardRunResultCmd.Long, "else the CLI's words for the result code")
+}
+
 func TestStewardRunResult_NotFoundReturnsError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
