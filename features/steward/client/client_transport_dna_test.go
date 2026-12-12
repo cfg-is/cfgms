@@ -493,6 +493,10 @@ func TestSyncDNAHandler_IncludesModuleFragments(t *testing.T) {
 	c.currentDNAHash = dna.ComputeHash(dnaAttrs)
 	c.dnaMu.Unlock()
 
+	// The full sync sends the stored host fragment set, so seed it the way a
+	// refresh would have.
+	c.setCurrentHostDNAFragments([]*commonpb.Fragment{frag})
+
 	sess := newTestSession()
 	c.mu.Lock()
 	c.dataPlaneSession = sess
@@ -1996,4 +2000,250 @@ func TestDNARefreshLoop_AttrsAndFragments_UpdatesFragmentStatePerTick(t *testing
 	// observes the new set.
 	assert.Equal(t, 1, q.Len(),
 		"a changed fragment set must publish exactly one delta event")
+}
+
+// runFullSyncDNA drives a sync_dna command through the real command handler and
+// returns the decoded fragments carried by the resulting DNATransfer.
+func runFullSyncDNA(t *testing.T, c *TransportClient, sess *testDataPlaneSession) []*commonpb.Fragment {
+	t.Helper()
+	handler, err := c.setupCommandHandler(context.Background(), c.stewardID)
+	require.NoError(t, err)
+	require.NoError(t, handler.HandleCommand(context.Background(), &cpTypes.SignedCommand{
+		Command: cpTypes.Command{
+			ID:        "cmd-sync-dna-" + t.Name(),
+			Type:      cpTypes.CommandSyncDNA,
+			StewardID: c.stewardID,
+			TenantID:  c.tenantID,
+			Timestamp: time.Now(),
+			Params:    map[string]interface{}{},
+		},
+	}))
+	select {
+	case transfer := <-sess.dnaSent:
+		require.NotNil(t, transfer)
+		out := make([]*commonpb.Fragment, 0, len(transfer.FragmentBytes))
+		for _, b := range transfer.FragmentBytes {
+			f := &commonpb.Fragment{}
+			require.NoError(t, proto.Unmarshal(b, f))
+			out = append(out, f)
+		}
+		return out
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for sync_dna handler to call SendDNA")
+		return nil
+	}
+}
+
+// newFullSyncClient returns a heartbeat-capturing client wired with a data-plane
+// session and the given collector, ready for sync_dna.
+func newFullSyncClient(t *testing.T, collector DNACollector) (*TransportClient, *heartbeatCapture, *testDataPlaneSession) {
+	t.Helper()
+	c, hc := newGuardClient(t)
+	sess := newTestSession()
+	c.mu.Lock()
+	c.dataPlaneSession = sess
+	c.dnaCollector = collector
+	c.mu.Unlock()
+	return c, hc, sess
+}
+
+// lastHeartbeatRoot sends one heartbeat and returns the DNAAggregateRoot it carried.
+func lastHeartbeatRoot(t *testing.T, c *TransportClient, hc *heartbeatCapture) string {
+	t.Helper()
+	before := len(hc.snapshot())
+	require.NoError(t, c.SendHeartbeat(context.Background(), "healthy", nil))
+	beats := hc.snapshot()
+	require.Len(t, beats, before+1)
+	return beats[len(beats)-1].DNAAggregateRoot
+}
+
+// TestSyncDNAFull_PayloadMatchesHeartbeatRoot proves a full sync carries the
+// host fragment set the heartbeat root covers, not a fresh collection: after the
+// collector changes from set A to set B without a refresh, the transfer root
+// still equals currentDNAAggregateRoot and the next heartbeat root. It fails on
+// the old code, which re-collected and sent set B.
+func TestSyncDNAFull_PayloadMatchesHeartbeatRoot(t *testing.T) {
+	setA, _ := makeClientFragments(t, 3)
+	setB := []*commonpb.Fragment{
+		mustTestFragment(t, "test:b-0", map[string]interface{}{"v": "b0"}),
+		mustTestFragment(t, "test:b-1", map[string]interface{}{"v": "b1"}),
+	}
+	collector := &fragmentAndAttrCollector{attrs: map[string]string{"hostname": "h"}, fragments: setA}
+	c, hc, sess := newFullSyncClient(t, collector)
+
+	require.NoError(t, c.RefreshCurrentDNA(context.Background()))
+	collector.fragments = setB
+
+	sent := runFullSyncDNA(t, c, sess)
+	sentRoot, err := pkgdna.FragmentsAggregateRoot(sent)
+	require.NoError(t, err)
+
+	c.dnaMu.RLock()
+	storedRoot := c.currentDNAAggregateRoot
+	c.dnaMu.RUnlock()
+	require.NotEmpty(t, storedRoot)
+
+	assert.Equal(t, storedRoot, sentRoot, "transfer root must equal currentDNAAggregateRoot")
+	assert.Equal(t, sentRoot, lastHeartbeatRoot(t, c, hc), "transfer root must equal the next heartbeat root")
+}
+
+// TestSyncDNAFull_SendsObserveMergedSet proves the full sync carries exactly the
+// fragment ids and hashes of the stored host set after setCurrentDNAFragments,
+// even when the collector's set differs. It fails on the old code, which sent the
+// collector's set.
+func TestSyncDNAFull_SendsObserveMergedSet(t *testing.T) {
+	collectorSet, _ := makeClientFragments(t, 2)
+	hostX := []*commonpb.Fragment{
+		mustTestFragment(t, "test:x-0", map[string]interface{}{"v": "x0"}),
+		mustTestFragment(t, "test:x-1", map[string]interface{}{"v": "x1"}),
+		mustTestFragment(t, "test:x-2", map[string]interface{}{"v": "x2"}),
+	}
+	collector := &fragmentAndAttrCollector{attrs: map[string]string{"hostname": "h"}, fragments: collectorSet}
+	c, _, sess := newFullSyncClient(t, collector)
+
+	// A populated attribute snapshot keeps the full sync from refreshing and
+	// replacing the stored set.
+	c.dnaMu.Lock()
+	c.currentDNAAttrs = map[string]string{"hostname": "h"}
+	c.dnaMu.Unlock()
+	c.setCurrentDNAFragments(hostX)
+
+	sent := runFullSyncDNA(t, c, sess)
+	got := map[string]string{}
+	for _, f := range sent {
+		got[f.GetFragmentId()] = f.GetFragmentHash()
+	}
+	want := map[string]string{}
+	for _, f := range hostX {
+		want[f.GetFragmentId()] = f.GetFragmentHash()
+	}
+	assert.Len(t, sent, len(hostX))
+	assert.Equal(t, want, got, "transfer must carry exactly the stored host fragment ids and hashes")
+}
+
+// extraFragmentCollector wraps the real host collector and appends test-added
+// host fragments to both collection surfaces.
+type extraFragmentCollector struct {
+	*realHostFragmentCollector
+	mu     sync.Mutex
+	extras []*commonpb.Fragment
+}
+
+func (e *extraFragmentCollector) addExtra(f *commonpb.Fragment) {
+	e.mu.Lock()
+	e.extras = append(e.extras, f)
+	e.mu.Unlock()
+}
+
+func (e *extraFragmentCollector) withExtras(base []*commonpb.Fragment) []*commonpb.Fragment {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append(append([]*commonpb.Fragment(nil), base...), e.extras...)
+}
+
+// CollectAttributes returns a non-empty snapshot so a refresh populates
+// currentDNAAttrs; with empty attrs every full sync would refresh first and hide
+// a stale-versus-fresh payload.
+func (e *extraFragmentCollector) CollectAttributes(_ context.Context) (map[string]string, error) {
+	return map[string]string{"hostname": "real-collector-host"}, nil
+}
+
+func (e *extraFragmentCollector) CollectFragments(ctx context.Context) []*commonpb.Fragment {
+	return e.withExtras(e.realHostFragmentCollector.CollectFragments(ctx))
+}
+
+func (e *extraFragmentCollector) CollectFragmentsTracked(ctx context.Context) ([]*commonpb.Fragment, error) {
+	base, err := e.realHostFragmentCollector.CollectFragmentsTracked(ctx)
+	return e.withExtras(base), err
+}
+
+// TestSyncDNAFull_RealCollector_OneRootChangeOneSync drives a real dna.Collector
+// through refresh, heartbeat and full-sync steps while modelling the
+// controller's mismatch rule (valid root that differs from the expected one). A
+// root change triggers exactly one requested sync, and a sync after an
+// unrefreshed collector change still matches the heartbeat root. It fails on the
+// old code, whose step-5 sync sent the fresh collection and left every later
+// heartbeat a mismatch.
+func TestSyncDNAFull_RealCollector_OneRootChangeOneSync(t *testing.T) {
+	collector := &extraFragmentCollector{
+		realHostFragmentCollector: &realHostFragmentCollector{c: dna.NewCollector(logging.NewLogger("error"))},
+	}
+	c, hc, sess := newFullSyncClient(t, collector)
+	ctx := context.Background()
+
+	var expected string
+	requested := 0
+	pending := false
+	mismatch := func(root string) bool { return pkgdna.IsValidAggregateRoot(root) && root != expected }
+	beat := func() bool {
+		root := lastHeartbeatRoot(t, c, hc)
+		if !mismatch(root) {
+			return false
+		}
+		if !pending {
+			pending = true
+			requested++
+		}
+		return true
+	}
+	fullSync := func() string {
+		root, err := pkgdna.FragmentsAggregateRoot(runFullSyncDNA(t, c, sess))
+		require.NoError(t, err)
+		expected = root
+		pending = false
+		return root
+	}
+
+	// Step 1: refresh, then the first full sync establishes the expected root.
+	require.NoError(t, c.RefreshCurrentDNA(ctx))
+	first := fullSync()
+	require.True(t, pkgdna.IsValidAggregateRoot(first))
+
+	// Step 2: steady heartbeats are not mismatches.
+	for i := 0; i < 3; i++ {
+		assert.False(t, beat(), "heartbeat %d must not mismatch after the first sync", i)
+	}
+
+	// Step 3: a second sync with no change sends the same root.
+	assert.Equal(t, first, fullSync(), "an unchanged host set must keep its root")
+
+	// Step 4: one extra fragment plus a refresh changes the heartbeat root once.
+	collector.addExtra(mustTestFragment(t, "test:extra-1", map[string]interface{}{"v": "1"}))
+	require.NoError(t, c.RefreshCurrentDNA(ctx))
+	for i := 0; i < 3; i++ {
+		assert.True(t, beat(), "heartbeat %d must mismatch against the old expected root", i)
+	}
+	assert.Equal(t, 1, requested, "one root change must request exactly one sync")
+
+	// Step 5: a second extra fragment is added with no refresh; the sync must
+	// still carry the set the heartbeat root covers.
+	collector.addExtra(mustTestFragment(t, "test:extra-2", map[string]interface{}{"v": "2"}))
+	payloadRoot := fullSync()
+	assert.Equal(t, lastHeartbeatRoot(t, c, hc), payloadRoot, "payload root must equal the heartbeat root")
+	for i := 0; i < 3; i++ {
+		assert.False(t, beat(), "heartbeat %d after the sync must not mismatch", i)
+	}
+	assert.Equal(t, 1, requested, "no further sync may be requested after the sync")
+}
+
+// TestSyncDNAFull_EmptyStoredSet_RefreshesAndSendsStoredSet covers the path where
+// attributes are stored but no host fragment set is yet: the full sync refreshes
+// once, stores the collector's set, and sends exactly that set, so its root still
+// equals the next heartbeat root.
+func TestSyncDNAFull_EmptyStoredSet_RefreshesAndSendsStoredSet(t *testing.T) {
+	frags, wantRoot := makeClientFragments(t, 2)
+	collector := &fragmentAndAttrCollector{attrs: map[string]string{"hostname": "h"}, fragments: frags}
+	c, hc, sess := newFullSyncClient(t, collector)
+
+	c.dnaMu.Lock()
+	c.currentDNAAttrs = map[string]string{"hostname": "h"}
+	c.dnaMu.Unlock()
+
+	sent := runFullSyncDNA(t, c, sess)
+	sentRoot, err := pkgdna.FragmentsAggregateRoot(sent)
+	require.NoError(t, err)
+
+	assert.Len(t, sent, len(frags), "the refreshed host set must ride the full sync")
+	assert.Equal(t, wantRoot, sentRoot)
+	assert.Equal(t, sentRoot, lastHeartbeatRoot(t, c, hc), "transfer root must equal the next heartbeat root")
 }
