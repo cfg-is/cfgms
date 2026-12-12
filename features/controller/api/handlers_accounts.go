@@ -830,7 +830,9 @@ func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Reque
 		return req, false
 	}
 	// Same permission allow-list discipline as API keys ("*" and unknown IDs rejected):
-	// accounts are RBAC-equivalent to API-key principals, not implicit admins.
+	// a tenant-scoped account is held to its explicit Permissions, as an API-key
+	// principal is. For root-scope accounts, see the section "Principal Model and
+	// Implicit Admin" in docs/security/architecture.md.
 	if p, unknown := firstUnknownPermission(req.Permissions); unknown {
 		s.writeErrorResponse(w, http.StatusBadRequest,
 			"Unknown or reserved permission ID: "+p, "INVALID_PERMISSION")
