@@ -2657,3 +2657,155 @@ func TestPostRunScript_ValidReferencesFoundWhenStored(t *testing.T) {
 	}
 	_ = queue
 }
+
+// setupSubtreeRunServer is a run server over the real fleet.MemoryQuery (which
+// applies the search filter, unlike staticRunFleetQuery) with stewards in msp-a,
+// its child client-1 and the sibling msp-b of the seeded tenant tree.
+func setupSubtreeRunServer(t *testing.T) (*Server, *controllerrun.Manager, *scriptmodule.ExecutionQueue) {
+	t.Helper()
+	server, manager, queue := setupRunServer(t, nil)
+	seedTenantTree(t, server)
+	server.fleetQuery = fleet.NewMemoryQuery(fixedStewardProvider{
+		{ID: "s-msp-a", TenantID: "msp-a"},
+		{ID: "s-client-1", TenantID: "client-1"},
+		{ID: "s-msp-b", TenantID: "msp-b"},
+	})
+	return server, manager, queue
+}
+
+// runJobDevices posts a signed command and returns the device IDs of the run's jobs.
+func runJobDevices(t *testing.T, server *Server, manager *controllerrun.Manager, caller *Principal, target string, signedTargets []string) []string {
+	t.Helper()
+	rec := postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, target, signedTargets))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp APIResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	runID := resp.Data.(map[string]interface{})["run_id"].(string)
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	devices := make([]string, 0, len(jobs))
+	for _, job := range jobs {
+		devices = append(devices, job.DeviceID)
+	}
+	return devices
+}
+
+// TestPostRunCommand_ParentTenantTargetsChildTenantSteward: a tenant-scoped caller's
+// run targets stewards in its descendant tenants, the same set fleet/resolve and
+// operator-payload sign/begin resolve for it, and never a sibling tenant's.
+func TestPostRunCommand_ParentTenantTargetsChildTenantSteward(t *testing.T) {
+	server, manager, queue := setupSubtreeRunServer(t)
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	devices := runJobDevices(t, server, manager, caller, "id:s-client-1", []string{"s-client-1"})
+	assert.Equal(t, []string{"s-client-1"}, devices, "an id: target in a child tenant gets exactly one job")
+	assert.Len(t, queue.PeekForDevice("s-client-1"), 1, "the child-tenant steward has one queued execution")
+	assert.Equal(t, 1, queue.GetTotalQueueDepth(), "nothing else is queued")
+
+	devices = runJobDevices(t, server, manager, caller, "all", []string{"s-msp-a", "s-client-1"})
+	assert.ElementsMatch(t, []string{"s-msp-a", "s-client-1"}, devices,
+		"target all covers the caller's tenant and its child tenant, not the sibling msp-b")
+	assert.Len(t, queue.PeekForDevice("s-msp-a"), 1, "the caller's own steward is queued")
+	assert.Empty(t, queue.PeekForDevice("s-msp-b"), "a sibling tenant's steward is never queued")
+}
+
+// storeAPIScopedRunScript stores script namedRunScript 1.0.0 in tenantID's library and,
+// when scope is not empty, its privilege metadata declaring that required API scope.
+func storeAPIScopedRunScript(t *testing.T, server *Server, tenantID string, scope []string) {
+	t.Helper()
+	storeRunScript(t, server, tenantID, namedRunScript, "1.0.0", "echo check\n")
+	if len(scope) == 0 {
+		return
+	}
+	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	server.SetPrivilegeStore(cs)
+	raw, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: namedRunScript, RequiredAPIScope: scope})
+	require.NoError(t, err)
+	require.NoError(t, cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+		Key:  &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: privilegeNamespace, Name: namedRunScript},
+		Data: raw, Format: cfgconfig.ConfigFormatJSON,
+	}))
+}
+
+// TestPostRunScript_TenantCallerTargetsChildTenantSteward: a library script run by a
+// tenant-scoped caller reaches its tenant and its child tenant, never a sibling.
+func TestPostRunScript_TenantCallerTargetsChildTenantSteward(t *testing.T) {
+	server, manager, queue := setupSubtreeRunServer(t)
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+	storeAPIScopedRunScript(t, server, "msp-a", nil)
+
+	runID := runIDOf(t, postRunScript(t, server, caller, runScriptBodyFor("all")))
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	devices := make([]string, 0, len(jobs))
+	for _, job := range jobs {
+		devices = append(devices, job.DeviceID)
+	}
+	assert.ElementsMatch(t, []string{"s-msp-a", "s-client-1"}, devices)
+	assert.Empty(t, queue.PeekForDevice("s-msp-b"), "a sibling tenant's steward is never queued")
+}
+
+// TestPostRunScript_APIScopedScriptOnChildTenantSteward_Refused: a script that needs
+// API access gets its steward a relay grant on the run's tenant, so it may not reach
+// a steward in a child tenant: the request is refused whole and nothing is created.
+// Targeting only the run tenant's own steward still runs.
+func TestPostRunScript_APIScopedScriptOnChildTenantSteward_Refused(t *testing.T) {
+	server, manager, queue := setupSubtreeRunServer(t)
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+	storeAPIScopedRunScript(t, server, "msp-a", []string{"steward:read-scripts"})
+
+	for _, target := range []string{"all", "id:s-client-1"} {
+		rec := postRunScript(t, server, caller, runScriptBodyFor(target))
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", target, rec.Body.String())
+		assert.Equal(t, "API_SCOPE_TENANT_MISMATCH", codeOf(t, rec), target)
+		assertNoRunCreated(t, manager)
+		assert.Zero(t, queue.GetTotalQueueDepth(), "%s: nothing is queued", target)
+	}
+
+	runID := runIDOf(t, postRunScript(t, server, caller, runScriptBodyFor("id:s-msp-a")))
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "s-msp-a", jobs[0].DeviceID)
+}
+
+// TestPostRunScript_RootNamedTenantSearchStaysExact: a root-scoped caller that names a
+// tenant with ?tenant= runs on that tenant's stewards only, not on the tenants beneath
+// it, even with a crossing on the named tenant.
+func TestPostRunScript_RootNamedTenantSearchStaysExact(t *testing.T) {
+	server, manager, _ := setupSubtreeRunServer(t)
+	wireCrossingStore(t, server)
+	caller := rootScopedPrincipal("root-operator-run")
+	grantRunCrossing(t, server, caller.ID, "msp-a")
+	storeAPIScopedRunScript(t, server, "msp-a", nil)
+
+	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script?tenant=msp-a", caller, runScriptBodyFor("all"))
+	runID := runIDOf(t, rec)
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "s-msp-a", jobs[0].DeviceID)
+}
+
+// TestPostRun_NoMatchingSteward_RefusedAndNothingCreated: a run whose selector
+// matches no steward is refused with NO_TARGETS_MATCHED on both run routes, and no
+// run, job or queue entry is created.
+func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
+	server, manager, queue := setupSubtreeRunServer(t)
+	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
+
+	for name, post := range map[string]func() *httptest.ResponseRecorder{
+		"command": func() *httptest.ResponseRecorder {
+			return postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "id:does-not-exist", []string{"does-not-exist"}))
+		},
+		"script": func() *httptest.ResponseRecorder {
+			return postRunScript(t, server, caller, runScriptBody("id:does-not-exist"))
+		},
+	} {
+		rec := post()
+		require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", name, rec.Body.String())
+		assert.Equal(t, "NO_TARGETS_MATCHED", codeOf(t, rec), name)
+		assertNoRunCreated(t, manager)
+		assert.Zero(t, queue.GetTotalQueueDepth(), "%s: nothing is queued", name)
+	}
+}
