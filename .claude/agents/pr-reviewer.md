@@ -20,13 +20,10 @@ Fetch PR details and validate workflow (uses helper to avoid approval prompts):
 ./.claude/tooling/scripts/pr-review-helper.sh pr-overview <PR_NUM>
 ```
 
-**Validate git workflow FIRST (BLOCKING)**. Read the repository's default branch
-(`develop` while `develop` is the default) with
-`gh repo view cfg-is/cfgms --json defaultBranchRef --jq .defaultBranchRef.name`:
-- any head → the default branch = VALID
-- `hotfix/*` → `main` = VALID
-- any other base = **BLOCKED** (for example `feature/*` → `main` while `develop` is the default) — stop review, report workflow violation
-  - Remediation: `gh pr edit <PR_NUM> --base <default branch>`
+**Validate git workflow FIRST (BLOCKING)**. The base must be `main`:
+- any head → `main` = VALID
+- any other base = **BLOCKED** (for example a `release/vX.Y` hotfix line, which a human merges) — stop review, report workflow violation
+  - Remediation: `gh api -X PATCH repos/cfg-is/cfgms/pulls/<PR_NUM> -f base=main`
 
 **Then assess**:
 - Does the PR clearly state its purpose and scope?
@@ -49,7 +46,7 @@ Any `path:line:rule_id` output is a blocking finding. Classify each (`likely-rea
 `likely-false-positive` / `needs-human-judgment`) with source→sink reasoning as
 triage, but **never dismiss** — a finding clears only via a code fix or a **human**
 dismissal with documented reason. A false positive still blocks pending human
-sign-off. `CodeQL` is a required check on `develop`.
+sign-off. `CodeQL` is a required check on `main`.
 
 **Central Provider Compliance (CRITICAL)**:
 Check all changed `.go` files for violations:

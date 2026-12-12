@@ -66,7 +66,7 @@ if (typeof cfg === 'string') {
 }
 const injectFailure = cfg.injectFailure === true
 const files = cfg.changedFiles || []
-const filesList = files.length ? files.map(f => `- ${f}`).join('\n') : '(discover changed files via `git diff --name-only origin/develop...HEAD` and `git status`)'
+const filesList = files.length ? files.map(f => `- ${f}`).join('\n') : '(discover changed files via `git diff --name-only origin/main...HEAD` and `git status`)'
 const testTarget = cfg.testTarget || 'test-quality'
 const includeAcceptanceChecker = cfg.includeAcceptanceChecker !== false
 const includeTests = cfg.includeTests !== false

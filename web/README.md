@@ -11,7 +11,7 @@ The JS/TS toolchain is fully contained in `web/` and does not participate in
 any Go build or test gate. CI runs the same scripts (`lint`, `typecheck`,
 `test`, `build`, and the npm audit gate described below) via the dedicated
 [`frontend-ci.yml`](../.github/workflows/frontend-ci.yml) lane, which gates
-merges to `develop` for PRs that touch `web/**`.
+merges to `main` for PRs that touch `web/**`.
 
 The audit step runs [`scripts/npm-audit-gate.sh`](../scripts/npm-audit-gate.sh)
 instead of bare `npm audit --audit-level=high`. It fails on every high or

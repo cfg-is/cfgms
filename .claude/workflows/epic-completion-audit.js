@@ -9,7 +9,7 @@
 //   - a sub-issue can be CLOSED without a merged PR (won't-do, dedup, manual);
 //   - a merged PR can leave a stub / TODO / unwired path that satisfies the
 //     checkbox but not the capability the epic promised.
-// This workflow verifies the CAPABILITY against real code on origin/develop and
+// This workflow verifies the CAPABILITY against real code on origin/main and
 // uses adversarial verifiers whose job is to REFUTE completeness, so a passing
 // verdict means "we looked for reasons it's NOT done and couldn't find one."
 //
@@ -18,7 +18,7 @@
 //   Scope     -> intent + acceptance criteria + sub-issues (delivered-by-merged-PR?)
 //                + UNLINKED drafts + merged PRs
 //   Evidence  -> map every acceptance criterion to concrete proof on
-//                origin/develop (file:line symbol / test name / doc path) or a gap
+//                origin/main (file:line symbol / test name / doc path) or a gap
 //   Adversarial -> N independent skeptics, each a distinct lens, TRY TO REFUTE
 //                that the intent is fully delivered (skeptical bias)
 //   Verdict   -> COMPLETE (evidence + majority-not-refuted, no blocking gap) or
@@ -29,9 +29,9 @@
 //                already-open covering sub-issues (never duplicating). It creates
 //                no issue. The author — not the audit — decides the HOW.
 //   Validate  -> techlead (.claude/agents/techlead.md) checks each body against
-//                origin/develop and, on PASS, creates the fix issue at Ready.
+//                origin/main and, on PASS, creates the fix issue at Ready.
 //
-// REPRODUCIBLE: deterministic orchestration, always verifies origin/develop
+// REPRODUCIBLE: deterministic orchestration, always verifies origin/main
 // (never a local checkout), same epic -> same process. Report-only by default;
 // close and remediate are separate opt-in flags.
 //
@@ -56,7 +56,7 @@
 
 export const meta = {
   name: 'epic-completion-audit',
-  description: 'Reproducible epic-completeness + intent-delivery audit: extract intent, map every acceptance criterion to concrete evidence on origin/develop, adversarially verify (skeptics try to refute completeness), emit COMPLETE/INCOMPLETE verdict + closeout comment. Report-only unless args.close.',
+  description: 'Reproducible epic-completeness + intent-delivery audit: extract intent, map every acceptance criterion to concrete evidence on origin/main, adversarially verify (skeptics try to refute completeness), emit COMPLETE/INCOMPLETE verdict + closeout comment. Report-only unless args.close.',
   phases: [
     { title: 'Discover' },
     { title: 'Scope' },
@@ -135,12 +135,12 @@ const EVIDENCE_SCHEMA = {
         properties: {
           criterion: { type: 'string' },
           met: { type: 'boolean' },
-          evidence: { type: 'string', description: 'concrete proof on origin/develop (file:line + symbol, test name, doc path) OR why it is absent/a stub' },
+          evidence: { type: 'string', description: 'concrete proof on origin/main (file:line + symbol, test name, doc path) OR why it is absent/a stub' },
           gap: { type: 'string' },
         },
       },
     },
-    allMet: { type: 'boolean', description: 'true only if every criterion has real, non-stub evidence on origin/develop' },
+    allMet: { type: 'boolean', description: 'true only if every criterion has real, non-stub evidence on origin/main' },
   },
 }
 
@@ -207,7 +207,7 @@ const TL_SCHEMA = {
 }
 
 // ── prompts ──────────────────────────────────────────────────────────────────
-const ORIGIN = 'ALWAYS verify against `origin/develop`, never a local checkout. Run `git fetch origin develop --quiet` first; read code with `git show origin/develop:<path>` or grep a fresh checkout of that ref. A symbol merely existing is not proof it is implemented — read the body and look for stubs (ErrNotImplemented, panic("TODO"), bare `return nil`, empty handlers).'
+const ORIGIN = 'ALWAYS verify against `origin/main`, never a local checkout. Run `git fetch origin main --quiet` first; read code with `git show origin/main:<path>` or grep a fresh checkout of that ref. A symbol merely existing is not proof it is implemented — read the body and look for stubs (ErrNotImplemented, panic("TODO"), bare `return nil`, empty handlers).'
 
 const scopePrompt = (e) => `Scope epic #${e.number} ("${e.title}") for a completeness audit.
 
@@ -223,7 +223,7 @@ ${ORIGIN}
 
 Return the structured scope. Be exhaustive on acceptanceCriteria and unlinkedDrafts — those are where false-"done" hides.`
 
-const evidencePrompt = (e, scope) => `Map every acceptance criterion for epic #${e.number} ("${e.title}") to CONCRETE evidence on origin/develop.
+const evidencePrompt = (e, scope) => `Map every acceptance criterion for epic #${e.number} ("${e.title}") to CONCRETE evidence on origin/main.
 
 ${ORIGIN}
 
@@ -233,12 +233,12 @@ ${(scope.acceptanceCriteria || []).map((c, i) => `${i + 1}. ${c}`).join('\n') ||
 Sub-issues not delivered by a merged PR: ${(scope.subIssues || []).filter(s => !s.deliveredByMergedPR).map(s => '#' + s.number).join(', ') || 'none'}
 Unlinked drafts to account for: ${(scope.unlinkedDrafts || []).join(' | ') || 'none'}
 
-For EACH criterion, find the real proof on origin/develop and record it, verifying by executor-kind / package path (e.g. a steward-hyperv capability lives under features/.../hyperv or cmd/steward, NOT pkg/ha, even though both share cluster/failover vocab). Evidence must be one of: a named symbol at file:line whose body actually implements it, a test that exercises it, a doc/config that ships it. If a criterion's only "proof" is a closed issue with no corresponding code/test, mark met=false with that as the gap. Set allMet=true ONLY if every criterion has real, non-stub evidence.`
+For EACH criterion, find the real proof on origin/main and record it, verifying by executor-kind / package path (e.g. a steward-hyperv capability lives under features/.../hyperv or cmd/steward, NOT pkg/ha, even though both share cluster/failover vocab). Evidence must be one of: a named symbol at file:line whose body actually implements it, a test that exercises it, a doc/config that ships it. If a criterion's only "proof" is a closed issue with no corresponding code/test, mark met=false with that as the gap. Set allMet=true ONLY if every criterion has real, non-stub evidence.`
 
 const LENSES = [
   {
     key: 'functional',
-    focus: `FUNCTIONAL end-to-end delivery. Try to prove the epic's INTENT does not actually work as a capability on origin/develop: trace the real code paths that would deliver it and look for stubs, TODOs, unwired plumbing, a feature reachable in tests but not from any real entrypoint, or a "half" of the capability missing. If you cannot fully trace the promised capability through real code, that is a refutation.`,
+    focus: `FUNCTIONAL end-to-end delivery. Try to prove the epic's INTENT does not actually work as a capability on origin/main: trace the real code paths that would deliver it and look for stubs, TODOs, unwired plumbing, a feature reachable in tests but not from any real entrypoint, or a "half" of the capability missing. If you cannot fully trace the promised capability through real code, that is a refutation.`,
   },
   {
     key: 'coverage',
@@ -257,14 +257,14 @@ const refutePrompt = (bundle, lens) => {
 ${ORIGIN}
 
 Intent: ${scope.intent}
-Evidence mapping so far (do NOT trust it — re-check on origin/develop):
+Evidence mapping so far (do NOT trust it — re-check on origin/main):
 ${(evidence.criteria || []).map(c => `- [${c.met ? 'MET' : 'GAP'}] ${c.criterion} — ${c.met ? c.evidence : (c.gap || 'no evidence')}`).join('\n') || '(none)'}
 Unlinked drafts: ${(scope.unlinkedDrafts || []).join(' | ') || 'none'}
 Sub-issues not delivered by merged PR: ${(scope.subIssues || []).filter(s => !s.deliveredByMergedPR).map(s => '#' + s.number).join(', ') || 'none'}
 
 ${lens.focus}
 
-Your job is to REFUTE "this epic is fully delivered." Read real code on origin/develop. Default to refuted=true when uncertain — a passing verdict must survive genuine scrutiny. List every specific gap you find (empty gaps only if you truly could not refute).`
+Your job is to REFUTE "this epic is fully delivered." Read real code on origin/main. Default to refuted=true when uncertain — a passing verdict must survive genuine scrutiny. List every specific gap you find (empty gaps only if you truly could not refute).`
 }
 
 const verdictPrompt = (bundle) => {
@@ -280,7 +280,7 @@ All verifier gaps:
 ${votes.flatMap(v => (v && v.gaps) || []).map(g => '- ' + g).join('\n') || '(none)'}
 
 Decision rule (be conservative — false-closing an epic is worse than keeping it open):
-- COMPLETE only if evidence.allMet is true AND a majority of verifiers did NOT refute AND there is no blocking gap. Every acceptance criterion must have real, non-stub evidence on origin/develop.
+- COMPLETE only if evidence.allMet is true AND a majority of verifiers did NOT refute AND there is no blocking gap. Every acceptance criterion must have real, non-stub evidence on origin/main.
 - Otherwise INCOMPLETE. List the concrete gaps and, for each meaningful gap, a remediation fix (title in the "<scope>: <what is true when done>" style + why).
 
 If COMPLETE, write a closeoutComment (markdown) that cites the concrete per-criterion evidence so the closure is auditable — not just "all sub-tasks done."`
@@ -292,7 +292,7 @@ Post the closeout comment, then close the issue:
 1. Write the following to a temp file and post it: \`gh issue comment ${epic.number} --repo cfg-is/cfgms --body-file <file>\`.
    Comment body:
 ---
-${verdict.closeoutComment || 'Epic completion audit: COMPLETE. All acceptance criteria verified against origin/develop.'}
+${verdict.closeoutComment || 'Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.'}
 ---
 2. \`gh issue close ${epic.number} --repo cfg-is/cfgms --reason completed\`
 Report CLOSED:${epic.number} on success.`
@@ -303,7 +303,7 @@ const authorPrompt = (epic, bundle, verdict, note) => {
   return `Write remediation for INCOMPLETE epic #${epic.number} ("${epic.title}"). You create NO issue and NO project item: only techlead and Reeve do. Ground EVERY code reference with grep + Read (find the definition, read the body) before you write it (a wrong symbol becomes an owner's gap).
 
 Epic intent: ${scope.intent}
-Confirmed gaps (evidence-backed completion audit vs origin/develop):
+Confirmed gaps (evidence-backed completion audit vs origin/main):
 ${(verdict.gaps || []).map((g, i) => `${i + 1}. ${g}`).join('\n') || '(see the epic verdict rationale)'}
 Existing OPEN sub-issues (do NOT duplicate — annotate one if a gap is already its scope): ${openCovering.map(s => '#' + s.number).join(', ') || 'none'}
 Unlinked drafts to account for: ${(scope.unlinkedDrafts || []).join(' | ') || 'none'}
@@ -330,8 +330,8 @@ Return {line: <your final TECHLEAD_ line verbatim>, issue: <the issue number on 
 phase('Discover')
 const discovered = await agent(
   targetEpic
-    ? `Run \`git fetch origin develop --quiet\`, then \`gh issue view ${targetEpic} --repo cfg-is/cfgms --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" (put the GraphQL node id in nodeId). If it is closed or not an epic, return {"epics":[]} and say why in your text.`
-    : `Run \`git fetch origin develop --quiet\`, then \`gh issue list --repo cfg-is/cfgms --label epic --state open --json number,title,id --limit 100\`. Return every open epic (map the id field to nodeId).`,
+    ? `Run \`git fetch origin main --quiet\`, then \`gh issue view ${targetEpic} --repo cfg-is/cfgms --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" (put the GraphQL node id in nodeId). If it is closed or not an epic, return {"epics":[]} and say why in your text.`
+    : `Run \`git fetch origin main --quiet\`, then \`gh issue list --repo cfg-is/cfgms --label epic --state open --json number,title,id --limit 100\`. Return every open epic (map the id field to nodeId).`,
   { label: 'discover-epics', phase: 'Discover', schema: EPIC_LIST_SCHEMA, agentType: 'general-purpose' },
 )
 

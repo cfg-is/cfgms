@@ -19,7 +19,7 @@ This document describes the GitHub Actions workflows configured for the CFGMS pr
 - Maximum 10 open PRs to prevent overwhelming maintainers
 
 **Configuration:**
-- Target branch: `develop`
+- Target branch: the default branch (`main`)
 - Labels: `dependencies`, `security`, `automated`
 - Commit prefix: `deps` (production), `deps-dev` (development)
 
@@ -30,8 +30,8 @@ This document describes the GitHub Actions workflows configured for the CFGMS pr
 **Purpose:** Industry-leading SAST (Static Application Security Testing)
 
 **Triggers:**
-- Push to `main` or `develop`
-- Pull requests to `main` or `develop`
+- Push to `main`
+- Pull requests to `main`
 - Weekly schedule (Wednesdays at 3 AM UTC)
 - Manual dispatch
 

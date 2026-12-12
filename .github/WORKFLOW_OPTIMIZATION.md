@@ -13,10 +13,9 @@ This document describes the path filtering optimization applied to CFGMS GitHub 
 ### Safety Rules
 
 1. ✅ **NEVER skip on `main` branch** - Always run full validation on production
-2. ✅ **NEVER skip on `develop` branch** - Always run full validation on integration branch
-3. ✅ **Only skip on PRs** - Path filters only apply to `pull_request` events
-4. ✅ **Conservative exclusions** - Only skip for pure documentation changes
-5. ✅ **No overlap** - Documentation workflow runs ONLY on doc changes
+2. ✅ **Only skip on PRs** - Path filters only apply to `pull_request` events
+3. ✅ **Conservative exclusions** - Only skip for pure documentation changes
+4. ✅ **No overlap** - Documentation workflow runs ONLY on doc changes
 
 ## Modified Workflows
 
@@ -27,7 +26,7 @@ This document describes the path filtering optimization applied to CFGMS GitHub 
 ```yaml
 on:
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -37,7 +36,6 @@ on:
   push:
     branches:
       - main  # ALWAYS run on main (no path filter)
-      - develop  # ALWAYS run on develop (no path filter)
 ```
 
 **Impact**: Skips ~15 minutes of unit/integration tests for doc-only PRs
@@ -49,7 +47,7 @@ on:
 ```yaml
 on:
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -59,7 +57,6 @@ on:
   push:
     branches:
       - main  # ALWAYS run on main (no path filter)
-      - develop  # ALWAYS run on develop (no path filter)
 ```
 
 **Impact**: Skips ~10 minutes of security scanning for doc-only PRs
@@ -71,7 +68,7 @@ on:
 ```yaml
 on:
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -89,7 +86,7 @@ on:
 ```yaml
 on:
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -99,7 +96,6 @@ on:
   push:
     branches:
       - main  # ALWAYS run on main (no path filter)
-      - develop  # ALWAYS run on develop (no path filter)
 ```
 
 **Impact**: Skips ~15 minutes of production gate validation for doc-only PRs
@@ -111,14 +107,13 @@ on:
 ```yaml
 on:
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
     paths:
       - 'docs/**'
       - '*.md'
   push:
     branches:
       - main
-      - develop
     paths:
       - 'docs/**'
       - '*.md'
@@ -164,10 +159,6 @@ These files ALWAYS trigger full CI validation:
 | Docs only (`docs/**`, `*.md`) | ❌ Skip | ❌ Skip | ❌ Skip | ❌ Skip | ✅ RUN |
 | **Code + Docs** | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN |
 | `CLAUDE.md` only | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN |
-| PR to `main` (any) | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN* |
-| Push to `develop` (any) | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN | ✅ RUN* |
-
-\* Documentation workflow runs on `main`/`develop` only if docs actually changed
 
 ## Time Savings
 

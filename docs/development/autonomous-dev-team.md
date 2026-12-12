@@ -9,7 +9,7 @@ what is built. Agents plan, build, check and merge it.
 |------|-----|----------------|
 | **Founder** | Human | Decides what is built and answers the questions canon does not answer |
 | **Reeve** | Agent session (`.claude/agents/reeve.md`) | The founder's interface: turns intent into epics, records the founder's decisions in canon, brings held questions to the founder, sets a feature to `Ready` on the founder's word |
-| **techlead** | Sub agent (`.claude/agents/techlead.md`) | The gate before `Ready`: checks every draft body against `origin/develop`, fixes or rejects it, and creates the issue. Sets a defect fix to `Ready` |
+| **techlead** | Sub agent (`.claude/agents/techlead.md`) | The gate before `Ready`: checks every draft body against `origin/main`, fixes or rejects it, and creates the issue. Sets a defect fix to `Ready` |
 | **Orchestrator** | Host session running `/orc` (`.claude/commands/orc.md`) | Starts an owner on each `Ready` issue, reviews and merges PRs, resumes crashed runs, audits and closes finished epics, saves the shared notes |
 | **Owner** | Agent in a container (`.claude/agents/owner.md`) | Owns one epic or one fix issue from plan to merged code. Plans it, builds it in slices with helper sub agents, submits each slice |
 | **Judge** | Sub agent of the owner (`.claude/agents/judge.md`) | Answers an owner's A-or-B question from canon, or holds it for the founder |
@@ -26,7 +26,7 @@ it to `techlead`.
 flowchart TD
     F[Founder states intent]:::human --> R[Reeve writes the epic body]:::agent
     S[Any session finds a defect]:::agent --> TL
-    R --> TL[techlead checks the body against origin/develop]:::agent
+    R --> TL[techlead checks the body against origin/main]:::agent
     TL -->|REJECT| R
     TL -->|feature: issue at Draft| W[Founder says it may be built]:::human
     W --> RD[Reeve sets Ready]:::agent
@@ -66,7 +66,7 @@ public: a `Draft` item that already has an issue, and an owner's follow-up
 draft (first body line `<!-- owner-followup -->`). Every other item with no
 issue stays private and is listed once for Reeve or the founder. `techlead`:
 
-- verifies every named file, symbol, route and claim on `origin/develop`;
+- verifies every named file, symbol, route and claim on `origin/main`;
 - checks that each criterion is desired-state, fails on revert and can be
   checked with real components before merge;
 - checks that the body has one concern, is not a duplicate, and is
@@ -97,7 +97,7 @@ founder through Reeve.
 
 Each slice is one pull request on `feature/epic-<N>-slice-<n>`. The
 supervisor validates the slice in a clean container (`make
-test-agent-complete`), brings it onto current `develop` and opens the PR.
+test-agent-complete`), brings it onto current `main` and opens the PR.
 The owner repairs its own slices: a slice has three rounds.
 
 ### 5. Review and merge

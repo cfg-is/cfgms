@@ -10,6 +10,6 @@ Run the helper, which does its own staleness detection (merged-PR check first, g
 ./.claude/tooling/cleanup-stale-branch/cleanup-stale-branch.sh $ARGUMENTS
 ```
 
-`$ARGUMENTS`: `<branch> [--base <branch>] [--remote <name>] [--delete-remote] [--dry-run] [--yes]`. Defaults: `base=develop`, `remote=origin`, local-only delete.
+`$ARGUMENTS`: `<branch> [--base <branch>] [--remote <name>] [--delete-remote] [--dry-run] [--yes]`. Defaults: `base` = the pipeline base branch (`CFGMS_BASE_BRANCH`, set to `main`), `remote=origin`, local-only delete.
 
 Exit 0 = stale and deleted; exit 1 = not stale, nothing deleted — report the reason, don't delete by other means.

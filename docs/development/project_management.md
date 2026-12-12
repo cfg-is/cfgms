@@ -92,7 +92,7 @@ Progress:
 ### Workflow
 
 1. Create issue in GitHub
-2. Create branch from develop
+2. Create branch from main
 3. Implement changes
 4. Create PR
 5. Review and merge
@@ -116,11 +116,9 @@ Progress:
    - Verify documentation
 
 4. **Release**
-   - Create release branch
-   - Version bump
-   - Generate changelog
-   - Tag release
-   - Merge to main
+   - Move the Unreleased CHANGELOG entries into the version section (a pull request to main)
+   - Tag the chosen main commit with an annotated `vX.Y.Z` tag
+   - See [git workflow](git-workflow.md#release-workflow)
 
 ## Progress Tracking
 

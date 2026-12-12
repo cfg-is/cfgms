@@ -59,28 +59,20 @@ the gate jobs described in
 [the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b),
 and `scripts/test-scripts.sh` pins them per event.
 
-"Pull request now" is a pull request to develop. A pull request to main (a release; main
-has no merge queue) runs the real `integration-tests`, `security-deployment-gate`,
-`trivy-scan`, Controller Integration and `zizmor` jobs, and their gates require success.
-Those gates alone do not hold it: the develop head it merges is the commit the merge
-queue tested, which already carries the queue's passing `integration-tests`,
-`security-deployment-gate`, `unit-tests` and `Build Gate` runs. Four `release-gate-*`
-contexts, posted only by a pull request to main and passing only when the real jobs
-they need succeeded on it, are therefore required on main (ruleset 11647678; added
-right after the change that introduced them merges). See
-[Release pull requests](../../.github/workflows/README.md#release-pull-requests).
+"Pull request now" is a pull request to main. A release is a tag on a main commit
+that the merge queue already tested; it has no pull request of its own.
 
 | Context | Merge queue now | Pull request now | Full run |
 |---|---|---|---|
 | `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, push to main, pull request to main |
 | `steward-compat-e2e` | passing stub | stub (`fleet-e2e-pr-stub.yml`) | daily 05:00 UTC, `release/**` and `v*` pushes, dispatch |
-| `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main/develop touching `.github/**`, pull request to main |
+| `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main touching `.github/**` |
 | `trivy-scan`, `security-deployment-gate` | scan only when a dependency, image or Trivy config input changed (`deps`); `trivy-scan` also needs `secret-scan`, which runs on every event | stub (`trivy-scan` still needs `secret-scan`) | daily 06:30 / 05:30 UTC, push to main, `v*` tags, dispatch, pull request to main |
 | `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
 | `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
 | `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch, pull request to main |
 | `validator` (not in the ruleset yet) | passing stub (`validator-queue-stub.yml`, `merge_group` only) | commit status from the host-side PR validator; no workflow posts it | none (not a workflow) |
-| Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
+| Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the main head |
 
 **Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their
 context on any PR that touched a doc or a workflow file, so on a code PR the stub
@@ -102,7 +94,7 @@ CI trim plan):
   across PRs, and the PR audit still runs on every `.github/**` change.
 - `trivy-scan`, `security-deployment-gate`, `nancy-scan`, `docker-security`: every failure was a
   newly published CVE against an unchanged input, or infrastructure — the kind a daily run
-  on develop catches without blocking an unrelated PR.
+  on main catches without blocking an unrelated PR.
 - `Controller Integration Tests (Linux)`: 1 catch in 45 days, at about 1,550 runner-min/wk.
 - Postgres: 2 unique catches, both on PRs that changed database or storage code — inside
   the `postgres` closure, so the filter would have run the suite on both.
@@ -126,7 +118,7 @@ CI trim plan):
   ships. Today's filter lists itself, the gate scripts and every workflow as
   always-run, but a PR can drop that rule in the same change and skip the suites.
   The controls are review of `.github/**` and `scripts/ci-*` changes and the daily
-  runs, which use the develop tree. The same trust applies to every workflow file a
+  runs, which use the main tree. The same trust applies to every workflow file a
   PR edits.
 - Nothing notifies anyone of a failed scheduled run yet (same gap as the daily Windows
   run).
@@ -330,8 +322,7 @@ macOS one: any defect gives `true` for every leg. `build-gate-pr-stub` judges ea
 `scripts/macos-gate-rule.sh` and that leg's output. A daily `schedule` (and `workflow_dispatch`) runs all nine legs with no
 filter on the default branch, to catch flakes and graph misses. Those runs post no `Build Gate` check (`build-gate-pr-stub`
 is skipped there, and a job skipped by its `if:` posts the raw `${{ ... }}` text of its name expression, not the evaluated
-name, measured on PR #6774), because a skipped required check name on the develop head would count for
-a develop -> main pull request with the same head SHA, and a failed one would read as not green to the test cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
+name, measured on PR #6774), because a failed required check name on the main head would read as not green to the test cell. A failed scheduled run shows only on its Actions run page: nothing notifies anyone of it yet (follow-up). `test_windows_pr_filter` and `test_build_gate_windows_legs` in
 `scripts/test-scripts.sh` cover the filter and the wiring.
 
 **Live root-to-owner job (PR side, current state, Issue #6464).** The eight macOS legs run as the non-root runner user, so the
@@ -394,7 +385,7 @@ days — the path filters match often in practice (Dockerfile/go.mod/go.sum chur
 ### `codeql-analysis.yml` / `codeql-stub.yml`
 
 **Current state (CI trim, founder decision 2026-12-02):** the real analysis runs on pull requests (path-filtered), on a daily
-schedule on develop and on pushes to main. On `merge_group` the `analyze` job does not run and the `CodeQL` job posts the
+schedule on main and on pushes to main. On `merge_group` the `analyze` job does not run and the `CodeQL` job posts the
 required context as a stub. The measurements below are from when the queue ran the real analysis.
 
 Query per side, n=50 run-level, n=20 job-level sample. PR (path-filtered to Go/module-graph/`.github/codeql/**`/`web/**`): `2026-09-09T14:15:34Z`→`2026-09-18T20:22:21Z` (spans 9.24 days — this workflow fires less often than the daily-active ones below). Queue (unfiltered): `2026-09-16T14:09:48Z`→`2026-09-18T21:38:23Z`.
@@ -454,10 +445,10 @@ run-history stats, not a forced 50-run PR/queue figure.
 |---|---|---|
 | `fuzz-nightly.yml` | schedule, daily 02:00 UTC | 5/5 success |
 | `dast-scan.yml` | schedule, weekly Sun 03:00 UTC + workflow_dispatch | **5/5 failure** (2025-08-16 through 2026-09-13) — flagged as a candidate follow-up, see [AC8](#ac8-candidate-follow-up-stories) |
-| `scorecard.yml` | push-to-develop + weekly schedule | 5/5 success (push side) |
+| `scorecard.yml` | push-to-main + weekly schedule | 5/5 success (push side) |
 | `release.yml` | push, tags `v*.*.*` | 5/5 failure, all from signed-release runs (2026-05-23–27, and `v0.10.5`, which lacked signing inputs); rewritten as the unsigned checksum-only release (#4732), first tag push pending |
-| `develop-sanity.yml` | push-to-develop | 5/5 success |
-| `codeql-pack-publish.yml` | push to main/develop, path-gated to `.github/codeql/extensions/**` + workflow_dispatch | 5/5 success, infrequent (weeks apart) |
+| `develop-sanity.yml` | push-to-main | 5/5 success |
+| `codeql-pack-publish.yml` | push to main, path-gated to `.github/codeql/extensions/**` + workflow_dispatch | 5/5 success, infrequent (weeks apart) |
 
 ---
 
@@ -762,7 +753,7 @@ the projected queue wall time under this proposal is **unchanged: ~17.66m median
 p90** — any further reduction would mean either speeding up the Windows native-build/test
 step itself (a runner-performance or test-parallelism investment, not a tiering change) or
 accepting the current figure as the cost of catching genuine Windows-only defects before
-`develop`. This audit does not have data to say a runner upgrade would help (no
+`main`. This audit does not have data to say a runner upgrade would help (no
 CPU/memory profiling of the Windows leg was pulled) — that would be a prerequisite
 measurement for a future story, not a conclusion this one can draw.
 

@@ -24,7 +24,7 @@ The CFGMS security workflow integrates four complementary security scanning tool
 
 - **Purpose**: Scans filesystem for known vulnerabilities in dependencies and infrastructure
 - **Scope**: Critical/High CVEs, secrets, misconfigurations
-- **Blocking**: Partly. `trivy-scan` (`security-scan.yml`) and `security-deployment-gate` (`production-gates.yml`) are required contexts that run Trivy with `--exit-code 1`, but since CI trim phase 1b (2026-12-05) the scan runs in the merge queue only when the entry changes a dependency or image input (`scripts/ci-path-filter.sh`, suite `deps`); otherwise both contexts pass without a scan, and on pull requests both are stubs. The daily scheduled run on develop scans the whole tree, including secrets and misconfiguration, and a finding there does not block a merge — it is found after the fact
+- **Blocking**: Partly. `trivy-scan` (`security-scan.yml`) and `security-deployment-gate` (`production-gates.yml`) are required contexts that run Trivy with `--exit-code 1`, but since CI trim phase 1b (2026-12-05) the scan runs in the merge queue only when the entry changes a dependency or image input (`scripts/ci-path-filter.sh`, suite `deps`); otherwise both contexts pass without a scan, and on pull requests both are stubs. The daily scheduled run on main scans the whole tree, including secrets and misconfiguration, and a finding there does not block a merge — it is found after the fact
 - **SARIF Support**: Yes (GitHub Security tab integration; uploaded with `if: always()` so findings land in the Security tab even when the job fails)
 
 ### 2. Nancy - Go Dependency Scanning
@@ -169,7 +169,7 @@ version (`NPM_AUDIT_GATE_LATEST_<PACKAGE>`); `make test-scripts` runs it.
 
 - **Purpose**: Deep semantic / data-flow analysis (taint tracking) for vulnerability classes like path-injection (CWE-22), log-injection (CWE-117), and clear-text logging (CWE-312)
 - **Scope**: Whole-program data flow, run in GitHub Actions (`codeql-analysis.yml`)
-- **Blocking**: Two checks are named `CodeQL` on a Go PR, and the ruleset context is not pinned to an app. The `github-actions` one (`codeql-summary`) fails only when the analysis job fails (build, extraction or SARIF upload), never on alerts, because `fail-on` is unset. The native `github-advanced-security` one concluded `failure` on PR commits that added new high or critical alerts, and is not posted on `merge_group`. Whether a failing native check blocks enqueueing while the `github-actions` check passes is **open** (see [What blocks a Go PR with a new CodeQL alert](#what-blocks-a-go-pr-with-a-new-codeql-alert)). Findings also post as PR review threads; main's ruleset requires thread resolution, so they gate release PRs in practice
+- **Blocking**: Two checks are named `CodeQL` on a Go PR, and the ruleset context is not pinned to an app. The `github-actions` one (`codeql-summary`) fails only when the analysis job fails (build, extraction or SARIF upload), never on alerts, because `fail-on` is unset. The native `github-advanced-security` one concluded `failure` on PR commits that added new high or critical alerts, and is not posted on `merge_group`. Whether a failing native check blocks enqueueing while the `github-actions` check passes is **open** (see [What blocks a Go PR with a new CodeQL alert](#what-blocks-a-go-pr-with-a-new-codeql-alert)). Findings also post as PR review threads; the main ruleset (11647684) has no pull-request rule, so an open thread does not block a merge
 - **SARIF Support**: Native (results land in the Security → Code scanning tab)
 
 #### What blocks a Go PR with a new CodeQL alert
@@ -247,7 +247,7 @@ Independently of GitHub's checks, the agent pipeline's acceptance review (`.clau
 
 **Implication for the merge-queue run.** Removing the merge_group analysis would not let a Go PR with a new alert through that the queue run catches today: the queue run does not fail on alerts (observed, 5 of 5 commits, with open high alerts on the queue refs), and the only check that fails on alerts runs on `pull_request`, which a change to the `merge_group` trigger does not touch. What the queue run does produce is eviction on analysis or SARIF upload failure (34 in 14 days). Whether a PR with a failing native check can be enqueued at all is decided at the pull request, by the open item 4, and is independent of the queue analysis. If the merge_group analysis is removed, `merge_group` must still produce a job named `CodeQL` (for example a stub that triggers on `merge_group`), because a queue that requires `CodeQL` otherwise waits forever; `test_codeql_context_present_on_merge_group` in `scripts/test-scripts.sh` fails if neither workflow provides one. The follow-up story can proceed on that basis, and should file the draft-PR experiment separately if the enqueue question matters to it.
 
-**Done (CI trim, founder decision 2026-12-02).** The merge_group analysis was removed on this basis: `codeql-summary` posts `CodeQL` as a stub on `merge_group`, the comments named above were corrected, and develop is analyzed by a daily schedule instead of on every push. The enqueue question (item 4) is still open.
+**Done (CI trim, founder decision 2026-12-02).** The merge_group analysis was removed on this basis: `codeql-summary` posts `CodeQL` as a stub on `merge_group`, the comments named above were corrected, and main is analyzed by a daily schedule instead of on every push. The enqueue question (item 4) is still open.
 
 #### Custom models & false positives (IMPORTANT)
 
@@ -340,9 +340,9 @@ go test -run='^$' -fuzz='^FuzzParseEID$' -fuzztime=30s ./pkg/entitygraph/types/
 
 - **Purpose**: Measures supply-chain security posture across 18 checks (dependency pinning, token
   permissions, code review, branch protection, SAST, fuzzing, and more)
-- **Scope**: `develop` branch state (Scorecard scores the default branch regardless of which branch
+- **Scope**: `main` branch state (Scorecard scores the default branch regardless of which branch
   the workflow runs from)
-- **Blocking**: No — runs post-merge on push to `develop` and weekly; NOT a required PR check
+- **Blocking**: No — runs post-merge on push to `main` and weekly; NOT a required PR check
 - **SARIF Support**: Yes (published to GitHub Security tab and to the OSSF public dashboard)
 - **Workflow**: `.github/workflows/scorecard.yml`
 
@@ -567,8 +567,8 @@ make test-commit  # Runs: test + lint + security-scan
 
 **Triggers**:
 
-- Push to `develop` and `main` branches
-- Pull requests to `develop` and `main` branches
+- Push to `main`
+- Pull requests to `main`
 - Manual workflow dispatch with scan type options
 
 **Parallel Jobs**:
@@ -850,7 +850,7 @@ The current security workflow is designed to scale for team expansion:
 
 #### Current State (Individual Development)
 
-- Security scans on `develop` and `main` pushes
+- Security scans on `main` pushes
 - Direct branch commits with security validation
 - Manual emergency overrides
 
@@ -868,7 +868,7 @@ When ready for team expansion, implement:
 ```yaml
 # .github/branch-protection.yml
 branches:
-  develop:
+  main:
     protection:
       required_status_checks:
         strict: true

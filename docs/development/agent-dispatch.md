@@ -39,14 +39,14 @@ Developer (architect)
 │           ├── gates: capacity, image staleness, Dependencies, unfinished run
 │           ├── lease story-<item>, claim Ready → In Progress
 │           └── supervisor.py run issue <N> --lease-handoff --detach   (host)
-│                 PREPARE   gates, candidate repo at develop, workspace, context/ (spec from the project item)
+│                 PREPARE   gates, candidate repo at main, workspace, context/ (spec from the project item)
 │                 AGENT     docker run cfg-agent:latest   (no GH_TOKEN, no gh/git credentials)
 │                 │           ├── Firewall: GitHub + Anthropic API + Go proxy only
 │                 │           ├── Claude auth via CLAUDE_CODE_OAUTH_TOKEN (token mode) or host ~/.claude/.credentials.json (fallback)
 │                 │           └── claude: implement (TDD), own advisory checks/story-review, write /fsm/out/*
 │                 SNAPSHOT  workspace → candidate tree; path filters, conflict markers, secret scan
 │                 VALIDATE  agent-free validator container: make test-agent-complete on the candidate
-│                 SYNC      rebase onto current origin/develop, re-validate
+│                 SYNC      rebase onto current origin/main, re-validate
 │                 PUBLISH   commit the validated tree, push, open/update the PR (supervisor token)
 │                 REPORT    board, follow-ups, manifest, ledger, lease release
 │                 (a failed validation loops back to AGENT(fix), up to the fix budget;
@@ -68,7 +68,7 @@ validator 75 min (`CFGMS_FSM_VALIDATE_TIMEOUT_MIN`), whole run 480 min
 | Interactive (human present)            | Headless (FSM run)                                         |
 |----------------------------------------|------------------------------------------------------------|
 | `/story-start` pre-flight              | po-act gates; supervisor PREPARE gates                     |
-| `/story-start` branch creation         | Supervisor publishes `feature/story-N-agent` from develop  |
+| `/story-start` branch creation         | Supervisor publishes `feature/story-N-agent` from main     |
 | Developer implements                   | Agent implements autonomously in a scratch workspace       |
 | `/story-commit` validation             | Agent runs its own checks (advisory only)                  |
 | `/story-complete` QA + security review | Agent may run story-review (advisory only); supervisor runs `make test-agent-complete` in an agent-free validator — only that counts |
@@ -176,10 +176,10 @@ gh issue edit 123 --body "$(gh issue view 123 --json body -q .body)\n\n## CI Fai
 ```
 
 > **Existing branch on re-dispatch:** the run does not delete an existing
-> `feature/story-N-agent` branch. When that branch's head is not already in develop,
+> `feature/story-N-agent` branch. When that branch's head is not already in main,
 > the run starts from it and builds on its commits; it pushes with
 > `--force-with-lease` against the head it saw at the start, and updates the branch's
-> open PR if there is one. Delete the old remote branch first to start from develop.
+> open PR if there is one. Delete the old remote branch first to start from main.
 
 ### Option 3: Fix in interactive session on agent branch
 

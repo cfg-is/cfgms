@@ -86,7 +86,7 @@ recoverable storage backup until the full upgrade has been accepted.
 ## Mixed-version rollout (N and N-1)
 
 During a rolling upgrade, two revisions share one PostgreSQL database: the revision
-being rolled out (N) and the previous revision on `develop` (N-1). The schema is
+being rolled out (N) and the previous revision on `main` (N-1). The schema is
 changed so both run at once. The rule and how it is enforced are in
 [Schema evolution (N / N-1)](../architecture/storage-architecture.md#schema-evolution-n--n-1).
 This applies to the PostgreSQL provider only.
