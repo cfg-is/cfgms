@@ -136,7 +136,7 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 	_, _ = rand.Read(nonceBytes)
 	nonce := hex.EncodeToString(nonceBytes)
 	expires := time.Now().Add(operatorpayload.WorkflowEnvelopeMaxTTL).UTC().Truncate(time.Second)
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, nonce, expires)
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, nil, nonce, expires)
 	if err != nil {
 		ps.apiError(w, http.StatusBadRequest, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return
@@ -184,7 +184,7 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 		ps.apiError(w, http.StatusNotFound, "NOT_FOUND", "workflow version not found")
 		return
 	}
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, pending.nonce, pending.expires)
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, nil, pending.nonce, pending.expires)
 	if err != nil {
 		ps.apiError(w, http.StatusConflict, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return

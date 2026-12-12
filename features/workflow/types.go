@@ -417,6 +417,12 @@ type WorkflowExecution struct {
 	// runs outside a grant only when it is true.
 	PublicationVerified bool `json:"-"`
 
+	// PublishedScripts are the script bindings of the Publication the engine verified
+	// at start; nil unless PublicationVerified. A published script step runs only the
+	// library version its binding names, at the bound approval hash. Set by the engine
+	// from the verified version, never from Variables or a step's Config.
+	PublishedScripts []ScriptBinding `json:"-"`
+
 	// Record says who started this execution, on what authority, which version ran and
 	// which tenant owns that version when it is not TenantID. The engine sets it at
 	// start from the caller's WithRunRecord and never from Variables or a step's

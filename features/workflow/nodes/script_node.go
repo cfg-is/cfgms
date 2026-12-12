@@ -123,6 +123,11 @@ type ScriptNode struct {
 	// which differs from tenantID when an ancestor's version runs in a descendant.
 	// Empty means tenantID. Devices are always selected in tenantID.
 	libraryTenant string
+	// publishedScripts are the library script versions the verified Publication
+	// binds, taken from the execution (WorkflowExecution.PublishedScripts), never
+	// from step.Config. A published step runs only a script version it finds here
+	// whose approval hash still matches (see checkPublishedBinding).
+	publishedScripts []workflow.ScriptBinding
 	// resultWait bounds how long a restricted step waits for the queued results.
 	resultWait time.Duration
 }
@@ -1075,13 +1080,15 @@ func (n *ScriptNode) restrictedOutput(rec *pinRecord, runs []restrictedRun, dedu
 }
 
 // executePublished runs the script step of an execution whose workflow version a
-// human published. The publisher's tap covers the step, so there is no per-step
-// presence check and no approval evaluation (that is the grant path). The step
-// still fails closed: it takes only the queue path, runs only the library script
-// pinned by id and version in the library of the tenant that owns the published
-// version (the execution's authenticated tenant for its own workflow), carries no
-// secret bindings and selects devices only through the fleet query inside the
-// execution's tenant: a filter or device naming another tenant refuses the whole step.
+// human published. The publisher's tap covers the step through the Publication's
+// script binding: the step runs only the library version (id, version and
+// approval hash) the publisher signed, so there is no per-step presence check and
+// no approval evaluation (that is the grant path). The step still fails closed: it
+// takes only the queue path, runs only the library script pinned by id and version
+// in the library of the tenant that owns the published version (the execution's
+// authenticated tenant for its own workflow), carries no secret bindings and selects
+// devices only through the fleet query inside the execution's tenant: a filter or
+// device naming another tenant refuses the whole step.
 // Every refusal happens with nothing queued. The step queues its commands and does
 // not wait for their results, as an unrestricted queued step never did.
 func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
@@ -1090,6 +1097,9 @@ func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeIn
 	}
 	vs, err := n.readLibraryScript(n.repository.(script.TenantScriptResolver))
 	if err != nil {
+		return refuseStep(err)
+	}
+	if err := n.checkPublishedBinding(vs); err != nil {
 		return refuseStep(err)
 	}
 	deviceIDs, err := n.resolveRestrictedDevices(ctx)
@@ -1167,6 +1177,25 @@ func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*s
 	return vs, nil
 }
 
+// checkPublishedBinding refuses a library version the Publication does not bind: the
+// workflow version's publication binds no hash for this script id and version (a
+// version published before bindings, or one that never referenced it), or the
+// library version read now hashes differently from the bound one (it was changed
+// after publication). The hash is the one the pin uses, over the same owner tenant.
+func (n *ScriptNode) checkPublishedBinding(vs *script.VersionedScript) error {
+	b, ok := workflow.FindScriptBinding(n.publishedScripts, n.config.ScriptID, n.config.ScriptVersion)
+	if !ok {
+		return fmt.Errorf("the workflow version's publication does not bind script %q version %q; the workflow version must be published again; nothing was queued",
+			n.config.ScriptID, n.config.ScriptVersion)
+	}
+	hash := script.ScriptApprovalHash(n.libraryTenantID(), vs)
+	if hash == "" || hash != b.ApprovalHash {
+		return fmt.Errorf("script %q version %q in the library changed since the workflow version was published; the workflow version must be published again; nothing was queued",
+			n.config.ScriptID, n.config.ScriptVersion)
+	}
+	return nil
+}
+
 // publishedQueuedExecution builds the queue entry for one device. The queue keeps no
 // version on an entry, so the step's pin is bound as a pin on the library version
 // just read: at dispatch the queue reads exactly that version from the pinned
@@ -1206,12 +1235,14 @@ func (n *ScriptNode) SetPublished() {
 
 // SetPublishedFrom is SetPublished for a version owned by libraryTenant: the step
 // reads, pins and dispatches its script from that tenant's library, and still
-// selects devices in the execution's tenant. The engine sets it from the
-// execution's run record (WorkflowExecution.DefinitionTenant), never from
+// selects devices in the execution's tenant. scripts are the library versions the
+// verified Publication binds. The engine sets both from the execution
+// (WorkflowExecution.DefinitionTenant and PublishedScripts), never from
 // step.Config.
-func (n *ScriptNode) SetPublishedFrom(libraryTenant string) {
+func (n *ScriptNode) SetPublishedFrom(libraryTenant string, scripts []workflow.ScriptBinding) {
 	n.SetPublished()
 	n.libraryTenant = libraryTenant
+	n.publishedScripts = scripts
 }
 
 // SetRestricted marks the node as the script step of a restricted automation
@@ -1401,7 +1432,7 @@ func checkRestrictedStep(step workflow.Step, execution *workflow.WorkflowExecuti
 func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *workflow.WorkflowExecution) {
 	if execution.Restricted == nil {
 		if execution.PublicationVerified {
-			node.SetPublishedFrom(execution.DefinitionTenant())
+			node.SetPublishedFrom(execution.DefinitionTenant(), execution.PublishedScripts)
 		}
 		return
 	}

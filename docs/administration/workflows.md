@@ -258,8 +258,14 @@ workflow name or version than the one named.
 The printed content hash is the canonical hash of the version the controller will
 publish. The CLI has no route that reads one named version, so it cannot compare the
 hash itself: compare it with the hash you expect. The signature covers that hash, the
-tenant, the workflow name and the version. A version edited between begin and finish is
-refused by the controller (`VERSION_CHANGED`) and nothing is published.
+tenant, the workflow name, the version and, for each library script version the
+version's script steps reference, that script version's approval hash in the workflow's
+tenant (the command does not print these bindings). A script step whose script version
+is not in the tenant's library, or that names no version, is refused at begin
+(`SCRIPT_REFERENCE_UNRESOLVED`). A version edited, or a referenced script version
+changed, between begin and finish is refused by the controller (`VERSION_CHANGED`; a
+reference that no longer resolves at finish is `SCRIPT_REFERENCE_UNRESOLVED`) and
+nothing is published.
 
 On success:
 

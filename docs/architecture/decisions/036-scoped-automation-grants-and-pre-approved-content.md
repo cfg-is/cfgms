@@ -59,6 +59,8 @@ Schedules and triggers: see [Amendment 3](#amendment-3-2026-12-05-schedules-trig
 
 Publishing a workflow version from the web UI requires a presence tap. The WebAuthn assertion is made over the hash of the exact workflow version, using the same ceremony as operator-payload signing (#3695). The assertion **is** the version's signature. The controller stores it with the version and verifies it before any automated run.
 
+Note (2026-12-12): the envelope the assertion signs also carries, for each library script version the version's script steps reference, that script version's approval hash in the workflow's tenant. Publishing refuses a reference that does not resolve, and a published script step runs only the bound script version at the bound hash (Epic #6604).
+
 The controller holds no workflow-signing key. A compromised controller therefore cannot mint a pre-approved workflow version on its own.
 
 Automated runs execute a pinned, approved version, never "latest". An edit that is not yet published by a tap cannot run without a human.

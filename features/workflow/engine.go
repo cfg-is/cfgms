@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -437,6 +438,15 @@ func (e *Engine) verifyExecutingVersion(ctx context.Context, workflow Workflow, 
 	return true
 }
 
+// publishedScripts returns a copy of the script bindings of version's Publication when
+// that Publication verified at start, else nil.
+func publishedScripts(verified bool, version *VersionedWorkflow) []ScriptBinding {
+	if !verified || version == nil || version.Publication == nil {
+		return nil
+	}
+	return slices.Clone(version.Publication.ScriptBindings)
+}
+
 // admitWorkflow runs the checks a workflow must pass before an execution starts and
 // returns whether its Publication verified and its resolved inputs. version and owner
 // are the stored version the caller named and the tenant that owns it.
@@ -539,6 +549,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		TenantID:            tenantID,
 		Restricted:          restricted,
 		PublicationVerified: publicationVerified,
+		PublishedScripts:    publishedScripts(publicationVerified, version),
 		Record:              record,
 		Status:              StatusPending,
 		StartTime:           time.Now(),

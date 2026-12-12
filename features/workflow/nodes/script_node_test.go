@@ -2628,3 +2628,155 @@ func TestRestrictedNode_FailedStepOutputStillRecordsPinnedVersionAndHash(t *test
 	assert.Equal(t, "1.0.0", res.out.Data["script_version"])
 	assert.Equal(t, vs.Hash, res.out.Data["script_hash"], "the hash is the approved library object's, not the edited one")
 }
+
+// [REQUIRED TEST] A published step whose library version no longer hashes to its
+// binding is refused with nothing queued; one that still matches queues as before.
+func TestScriptNode_PublishedStepRefusesBindingMismatch(t *testing.T) {
+	t.Run("matching hash queues pinned to the bound version", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsRunTenant, vw)
+		_, hash := storedLibraryHash(t, f.repo, rsRunTenant, "inventory", "1.0.0")
+
+		exec, err := f.start(t, vw)
+		require.NoError(t, err)
+		waitExecution(t, exec)
+
+		require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+		assert.Equal(t, 1, f.queued())
+		out := publishedStepOutput(t, exec, "s0")
+		assert.Equal(t, "1.0.0", out["script_version"])
+		assert.Equal(t, hash, out["script_hash"])
+	})
+
+	t.Run("bound version rewritten with other content", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsRunTenant, vw)
+		f.replace(t, rsRunTenant, "inventory", "echo rewritten\n")
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "changed since the workflow version was published")
+	})
+
+	t.Run("bound version rewritten through Update", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		gr, err := f.repo.ForTenant(rsRunTenant)
+		require.NoError(t, err)
+		older := libraryScript("rotate", "echo older\n")
+		older.Metadata.Version = &script.Version{Minor: 9}
+		require.NoError(t, gr.Create(older))
+		require.NoError(t, gr.Update(libraryScript("rotate", "echo bound\n")))
+		vw := &workflow.VersionedWorkflow{
+			Workflow:        workflow.Workflow{Name: "bound", Steps: []workflow.Step{publishedStep("collect", "rotate")}},
+			SemanticVersion: workflow.SemanticVersion{Major: 1},
+		}
+		f.publisher.publish(t, rsRunTenant, vw)
+		require.NoError(t, gr.Delete("rotate", "1.0.0"))
+		require.NoError(t, gr.Update(libraryScript("rotate", "echo rewritten\n")))
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "changed since the workflow version was published")
+	})
+
+	t.Run("only the shell changed", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsRunTenant, vw)
+		f.rewrite(t, rsRunTenant, func(vs *script.VersionedScript) { vs.Metadata.Shell = script.ShellSh })
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "changed since the workflow version was published")
+	})
+
+	t.Run("only the timeout changed", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsRunTenant, vw)
+		f.rewrite(t, rsRunTenant, func(vs *script.VersionedScript) { vs.Metadata.Timeout = 7 * time.Minute })
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "changed since the workflow version was published")
+	})
+
+	t.Run("only the parameter schema changed", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsRunTenant, vw)
+		f.rewrite(t, rsRunTenant, func(vs *script.VersionedScript) {
+			vs.Metadata.Parameters = []script.ScriptParameter{{Name: "target", Type: "string"}}
+		})
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "changed since the workflow version was published")
+	})
+
+	t.Run("owner tenant version rewritten", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		f.put(t, rsOwnerTenant, "inventory", "echo msp-inventory\n")
+		vw := publishedOneStep()
+		f.publisher.publish(t, rsOwnerTenant, vw)
+		f.replace(t, rsOwnerTenant, "inventory", "echo msp-rewritten\n")
+
+		exec, err := f.startOwnedBy(t, vw, rsOwnerTenant)
+		require.NoError(t, err)
+		waitExecution(t, exec)
+
+		assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+		assert.Contains(t, exec.GetError(), "changed since the workflow version was published")
+		assert.Zero(t, f.queued())
+	})
+}
+
+// [REQUIRED TEST] A published step whose publication binds no hash for the step's
+// script id and version is refused with nothing queued.
+func TestScriptNode_PublishedStepWithoutBindingRefused(t *testing.T) {
+	// bindingsFor resolves the bindings of a workflow whose single step runs
+	// scriptID at version in the run tenant's library.
+	bindingsFor := func(t *testing.T, f *publishedFixture, scriptID, version string) []workflow.ScriptBinding {
+		step := publishedStep("x", scriptID)
+		step.Config["script_version"] = version
+		b, err := workflow.ResolveScriptBindings(rsRunTenant, &workflow.VersionedWorkflow{
+			Workflow: workflow.Workflow{Steps: []workflow.Step{step}},
+		}, f.repo)
+		require.NoError(t, err)
+		return b
+	}
+
+	t.Run("published without bindings", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publishBound(t, rsRunTenant, vw, nil)
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "does not bind script")
+		assert.Contains(t, msg, "published again")
+	})
+
+	t.Run("binding for another version of the same script", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		f.putNewer(t, rsRunTenant, "inventory", 1, "echo newer\n")
+		vw := publishedOneStep() // runs 1.0.0
+		f.publisher.publishBound(t, rsRunTenant, vw, bindingsFor(t, f, "inventory", "1.1.0"))
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "does not bind script")
+	})
+
+	t.Run("binding for another script", func(t *testing.T) {
+		f := newPublishedFixture(t)
+		vw := publishedOneStep()
+		f.publisher.publishBound(t, rsRunTenant, vw, bindingsFor(t, f, "patch-check", "1.0.0"))
+
+		msg := f.runRefused(t, vw)
+
+		assert.Contains(t, msg, "does not bind script")
+	})
+}

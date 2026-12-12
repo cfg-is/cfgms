@@ -4,15 +4,21 @@
 // ADR-036 section 4: publish one stored workflow version with a passkey tap.
 //
 //	POST /api/v1/workflows/{id}/versions/{version}/publish/begin
-//	     Loads the exact stored version, builds the operatorpayload workflow envelope
-//	     (tenant, name, version and the canonical content hash, with a fresh nonce and
+//	     Loads the exact stored version, resolves every library script its script steps
+//	     reference to the tenant's library version and its approval hash (refusing with
+//	     SCRIPT_REFERENCE_UNRESOLVED before any ceremony exists when one does not
+//	     resolve), builds the operatorpayload workflow envelope (tenant, name, version,
+//	     the canonical content hash and those script bindings, with a fresh nonce and
 //	     expiry) and issues a WebAuthn challenge equal to its ChallengeHash.
 //
 //	POST /api/v1/workflows/{id}/versions/{version}/publish/finish
-//	     Reloads the version, rebuilds the envelope from the CURRENT canonical hash and
-//	     refuses unless it equals the one the ceremony issued, verifies the assertion
-//	     through VerifyAssertion (the account's registered credential key is the only
-//	     trust anchor), and stores a workflow.Publication on that exact version.
+//	     Reloads the version, re-resolves its script bindings from the CURRENT library,
+//	     rebuilds the envelope from the CURRENT canonical hash and refuses unless it
+//	     equals the one the ceremony issued (a version edit or a library change between
+//	     begin and finish changes the challenge), verifies the assertion through
+//	     VerifyAssertion (the account's registered credential key is the only trust
+//	     anchor), and stores a workflow.Publication, script bindings included, on that
+//	     exact version.
 //
 // The controller holds no workflow-signing key: it stores the authenticator's assertion
 // and re-verifies it with VerifyWorkflowPublication whenever a published version is used.
@@ -30,6 +36,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -54,6 +61,8 @@ type WorkflowPublishBeginResponse struct {
 	Name        string                        `json:"name"`
 	Version     string                        `json:"version"`
 	ContentHash string                        `json:"content_hash"` // canonical hash of the version being published
+	// ScriptBindings are the library script versions the publication binds; never null.
+	ScriptBindings []workflow.ScriptBinding `json:"script_bindings"`
 }
 
 // WorkflowPublishFinishResponse is the JSON response from publish/finish. It carries no
@@ -260,7 +269,11 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	envelope, contentHash, hash, ok := s.newPublishChallenge(w, tenantID, target.vw)
+	bindings, ok := s.publishScriptBindings(w, tenantID, target.vw)
+	if !ok {
+		return
+	}
+	envelope, contentHash, hash, ok := s.newPublishChallenge(w, tenantID, target.vw, bindings)
 	if !ok {
 		return
 	}
@@ -287,17 +300,53 @@ func (s *Server) handleWorkflowPublishBegin(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.writeResponse(w, http.StatusOK, WorkflowPublishBeginResponse{
-		Assertion:   assertion,
-		Name:        target.vw.Name,
-		Version:     target.version.String(),
-		ContentHash: contentHash,
+		Assertion:      assertion,
+		Name:           target.vw.Name,
+		Version:        target.version.String(),
+		ContentHash:    contentHash,
+		ScriptBindings: nonNilBindings(bindings),
 	})
+}
+
+// nonNilBindings returns bindings, or an empty slice so the JSON field is never null.
+func nonNilBindings(bindings []workflow.ScriptBinding) []workflow.ScriptBinding {
+	if bindings == nil {
+		return []workflow.ScriptBinding{}
+	}
+	return bindings
+}
+
+// publishScriptBindings resolves the library script versions vw's script steps reference
+// in tenantID's CURRENT library. It writes a 400 SCRIPT_REFERENCE_UNRESOLVED (or a 500)
+// and returns false when they cannot all be bound.
+func (s *Server) publishScriptBindings(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) ([]workflow.ScriptBinding, bool) {
+	s.mu.RLock()
+	repo := s.scriptRepo
+	s.mu.RUnlock()
+	resolver, _ := repo.(script.TenantScriptResolver)
+	bindings, err := workflow.ResolveScriptBindings(tenantID, vw, resolver)
+	if errors.Is(err, workflow.ErrScriptReferenceUnresolved) {
+		s.logger.Info("Workflow publish: script reference does not resolve",
+			"tenant_id", logging.SanitizeLogValue(tenantID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"A script step references a script version that is not in the workflow tenant's library",
+			"SCRIPT_REFERENCE_UNRESOLVED")
+		return nil, false
+	}
+	if err != nil {
+		s.logger.Error("Workflow publish: failed to resolve script bindings",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve script references", "STORE_ERROR")
+		return nil, false
+	}
+	return bindings, true
 }
 
 // newPublishChallenge builds the publish envelope for vw in tenantID with a fresh nonce
 // and ceremony expiry, and its WebAuthn challenge hash. It writes the response and
 // returns false when the envelope cannot be built.
-func (s *Server) newPublishChallenge(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) (operatorpayload.Envelope, string, [32]byte, bool) {
+func (s *Server) newPublishChallenge(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow, bindings []workflow.ScriptBinding) (operatorpayload.Envelope, string, [32]byte, bool) {
 	nonce, err := generateOperatorPayloadSignNonce()
 	if err != nil {
 		s.logger.Error("Workflow publish begin: nonce generation failed",
@@ -307,7 +356,7 @@ func (s *Server) newPublishChallenge(w http.ResponseWriter, tenantID string, vw 
 	}
 	// Whole seconds in UTC, so the expiry survives storage and rebuilds the same bytes.
 	expiresAt := time.Now().Add(operatorpayload.WorkflowEnvelopeMaxTTL).UTC().Truncate(time.Second)
-	envelope, contentHash, err := workflow.PublicationEnvelope(tenantID, vw, nonce, expiresAt)
+	envelope, contentHash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, nonce, expiresAt)
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Workflow version cannot be published", "INVALID_ENVELOPE")
 		return operatorpayload.Envelope{}, "", [32]byte{}, false
@@ -358,8 +407,8 @@ func (s *Server) publishThrottled(w http.ResponseWriter, sessID, ipKey string) b
 // rebuildPublishEnvelope reloads the version's CURRENT canonical hash into the envelope
 // the ceremony issued and refuses unless its challenge equals the issued one: an edit
 // between begin and finish changes the hash, so the signed challenge no longer matches.
-func rebuildPublishEnvelope(tenantID string, vw *workflow.VersionedWorkflow, pending *operatorPayloadSignSession) (operatorpayload.Envelope, string, int, string, string) {
-	envelope, contentHash, err := workflow.PublicationEnvelope(tenantID, vw, pending.envelope.Nonce, pending.envelope.ExpiresAt)
+func rebuildPublishEnvelope(tenantID string, vw *workflow.VersionedWorkflow, bindings []workflow.ScriptBinding, pending *operatorPayloadSignSession) (operatorpayload.Envelope, string, int, string, string) {
+	envelope, contentHash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, pending.envelope.Nonce, pending.envelope.ExpiresAt)
 	if err != nil {
 		return operatorpayload.Envelope{}, "", http.StatusConflict, "Workflow version cannot be published", "INVALID_ENVELOPE"
 	}
@@ -368,6 +417,23 @@ func rebuildPublishEnvelope(tenantID string, vw *workflow.VersionedWorkflow, pen
 		return operatorpayload.Envelope{}, "", http.StatusConflict, "Workflow version changed since the publish ceremony began — restart with begin", "VERSION_CHANGED"
 	}
 	return envelope, contentHash, 0, "", ""
+}
+
+// rebuildPublishChallenge re-resolves vw's script bindings from the CURRENT library (a
+// refusal there is not a throttle failure) and rebuilds the envelope the ceremony
+// issued, counting a changed version or library through fail. It writes the response
+// and returns false when the ceremony cannot proceed.
+func (s *Server) rebuildPublishChallenge(w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow, pending *operatorPayloadSignSession, fail func(int, string, string)) (operatorpayload.Envelope, string, []workflow.ScriptBinding, bool) {
+	bindings, ok := s.publishScriptBindings(w, tenantID, vw)
+	if !ok {
+		return operatorpayload.Envelope{}, "", nil, false
+	}
+	envelope, contentHash, status, msg, code := rebuildPublishEnvelope(tenantID, vw, bindings, pending)
+	if status != 0 {
+		fail(status, msg, code)
+		return operatorpayload.Envelope{}, "", nil, false
+	}
+	return envelope, contentHash, bindings, true
 }
 
 // publishAssertion is a verified publish assertion and the credential that made it.
@@ -473,9 +539,8 @@ func (s *Server) handleWorkflowPublishFinish(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	tenantID := target.store.TenantID()
-	envelope, contentHash, status, msg, code := rebuildPublishEnvelope(tenantID, target.vw, pending)
-	if status != 0 {
-		fail(status, msg, code)
+	envelope, contentHash, bindings, ok := s.rebuildPublishChallenge(w, tenantID, target.vw, pending, fail)
+	if !ok {
 		return
 	}
 	verified, ok := s.verifyPublishAssertion(w, r, acct, principal.ID, envelope, fail)
@@ -501,6 +566,7 @@ func (s *Server) handleWorkflowPublishFinish(w http.ResponseWriter, r *http.Requ
 		Signature:         b64(verified.proof.Signature),
 		SignerAccountID:   acct.ID,
 		SignedAt:          signedAt,
+		ScriptBindings:    bindings,
 	}
 	if !s.storePublication(w, r, target, tenantID, acct, &published) {
 		return
@@ -516,7 +582,7 @@ func (s *Server) handleWorkflowPublishFinish(w http.ResponseWriter, r *http.Requ
 }
 
 // auditWorkflowPublish records workflow.publish naming the workflow, version, content
-// hash and signer, plus the software-authenticator fields for the signing credential
+// hash, script bindings and signer, plus the software-authenticator fields for the signing credential
 // (Issue #6144). A failure is returned: an unaudited publish fails. signer is the full
 // record of the signing account.
 func (s *Server) auditWorkflowPublish(ctx context.Context, tenantID string, signer *account, vw *workflow.VersionedWorkflow) error {
@@ -539,6 +605,8 @@ func (s *Server) auditWorkflowPublish(ctx context.Context, tenantID string, sign
 			"hash":          vw.Publication.ContentHash,
 			"signer":        signerID,
 			"credential_id": vw.Publication.CredentialID,
+			// The library script versions the signer approved with the version.
+			"script_bindings": nonNilBindings(vw.Publication.ScriptBindings),
 		}).
 		Details(softwareAuthenticatorAuditDetails(signer, signingCredential))
 	return s.auditManager.RecordEvent(ctx, b)

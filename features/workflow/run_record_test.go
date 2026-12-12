@@ -347,7 +347,7 @@ func TestRunRecord_SurvivesApprovalResumeOnAnotherEngine(t *testing.T) {
 func publishIn(t *testing.T, p *enginePublisher, vw *VersionedWorkflow, tenantID string) {
 	t.Helper()
 	expires := time.Now().Add(time.Hour).UTC()
-	env, hash, err := PublicationEnvelope(tenantID, vw, "nonce-owner", expires)
+	env, hash, err := PublicationEnvelope(tenantID, vw, nil, "nonce-owner", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)

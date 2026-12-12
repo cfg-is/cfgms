@@ -4037,9 +4037,10 @@ paths:
     post:
       summary: Begin publishing a workflow version
       description: >-
-        Loads the exact stored version and returns a WebAuthn challenge over its
-        envelope (tenant, name, version, canonical content hash, nonce and
-        expiry). Requires workflow:publish at strong assurance, a
+        Loads the exact stored version, resolves every library script its script
+        steps reference (nested steps included) in the workflow tenant's library,
+        and returns a WebAuthn challenge over its envelope (tenant, name, version,
+        canonical content hash, script bindings, nonce and expiry). Requires workflow:publish at strong assurance, a
         cookie-authenticated web session and a registered passkey. The signer must
         hold workflow:publish in the workflow's tenant.
       operationId: beginWorkflowPublish
@@ -4065,11 +4066,29 @@ paths:
                         name: {type: string}
                         version: {type: string}
                         content_hash: {type: string}
+                        script_bindings:
+                          type: array
+                          description: >-
+                            One entry per distinct script_id and script_version the
+                            script steps name, with the approval hash of that exact
+                            library version. Never null; an empty array when the
+                            version has no script steps. Signed by the passkey
+                            assertion.
+                          items:
+                            type: object
+                            properties:
+                              script_id: {type: string}
+                              script_version: {type: string}
+                              approval_hash: {type: string}
                     timestamp:
                       type: string
                       format: date-time
         '400':
-          description: INVALID_VERSION or SESSION_REQUIRED
+          description: >-
+            INVALID_VERSION, SESSION_REQUIRED or SCRIPT_REFERENCE_UNRESOLVED (a
+            script step names no script_id or script_version, or a version the
+            workflow tenant's library does not hold under exactly that version
+            string; no ceremony is started)
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -4086,14 +4105,18 @@ paths:
       summary: Finish publishing a workflow version
       description: >-
         Takes the WebAuthn assertion produced for the begin challenge. The
-        controller reloads the version, rebuilds the envelope from its current
-        canonical hash and refuses with 409 VERSION_CHANGED if it no longer equals
-        the issued one, verifies the assertion under the account's registered
-        credential and stores it as the version's publication. The controller
-        holds no workflow-signing key. A publication is re-verified at every
-        evaluation and start, applies no maximum age, and stops verifying when the
-        version changes or moves tenant, or when the signer's credential, account
-        or workflow:publish permission is gone. A ceremony is single use. Audit
+        controller reloads the version and resolves its script references again,
+        rebuilds the envelope from the current canonical hash and script bindings
+        and refuses with 409 VERSION_CHANGED if it no longer equals the issued one
+        (the version or a referenced library version changed since begin; a
+        reference that no longer resolves is 400 SCRIPT_REFERENCE_UNRESOLVED),
+        verifies the assertion under the account's registered credential and
+        stores it, with the script bindings, as the version's publication. The
+        controller holds no workflow-signing key. A publication is re-verified at
+        every evaluation and start, applies no maximum age, and stops verifying
+        when the version changes or moves tenant, when its stored script bindings
+        differ from the signed ones, or when the signer's credential, account or
+        workflow:publish permission is gone. A ceremony is single use. Audit
         action workflow.publish.
       operationId: finishWorkflowPublish
       tags:
@@ -4128,7 +4151,7 @@ paths:
                       type: string
                       format: date-time
         '400':
-          description: NO_ACTIVE_PUBLISH_SESSION, SESSION_EXPIRED or WEBAUTHN_VERIFY_ERROR
+          description: NO_ACTIVE_PUBLISH_SESSION, SESSION_EXPIRED, WEBAUTHN_VERIFY_ERROR or SCRIPT_REFERENCE_UNRESOLVED
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

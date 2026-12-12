@@ -204,6 +204,13 @@ type Publication struct {
 	Signature         string    `yaml:"signature" json:"signature"`
 	SignerAccountID   string    `yaml:"signer_account_id" json:"signer_account_id"`
 	SignedAt          time.Time `yaml:"signed_at" json:"signed_at"`
+	// ScriptBindings are the library script versions the version's script steps
+	// reference, each with the approval hash of the version it resolved to in the
+	// workflow's tenant when the publisher tapped. They are part of the signed envelope
+	// (PublicationEnvelope), so a changed, added or removed binding stops the
+	// Publication verifying. A published script step runs only when its binding is here
+	// and its library version still has that hash.
+	ScriptBindings []ScriptBinding `yaml:"script_bindings,omitempty" json:"script_bindings,omitempty"`
 }
 
 // ChangelogEntry represents a single changelog entry

@@ -39,18 +39,20 @@ type PublicationAccountLookup func(ctx context.Context, accountID string) (Publi
 type PublicationPermissionCheck func(ctx context.Context, accountID, permissionID, tenantID string) bool
 
 // PublicationEnvelope builds the envelope an admin signs to publish vw in tenantID: the
-// tenant, name, version and the CURRENT canonical hash of the version, with the given
-// nonce and ceremony expiry. It returns the hash alongside.
-func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, nonce string, expiresAt time.Time) (operatorpayload.Envelope, string, error) {
+// tenant, name, version, the CURRENT canonical hash of the version and the script
+// bindings (ResolveScriptBindings), with the given nonce and ceremony expiry. It returns
+// the hash alongside.
+func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, bindings []ScriptBinding, nonce string, expiresAt time.Time) (operatorpayload.Envelope, string, error) {
 	hash, err := CanonicalWorkflowHash(vw)
 	if err != nil {
 		return operatorpayload.Envelope{}, "", fmt.Errorf("canonical workflow hash: %w", err)
 	}
 	env, err := operatorpayload.WorkflowEnvelope(operatorpayload.WorkflowVersion{
-		TenantID:    tenantID,
-		Name:        vw.Name,
-		Version:     vw.SemanticVersion.String(),
-		ContentHash: hash,
+		TenantID:       tenantID,
+		Name:           vw.Name,
+		Version:        vw.SemanticVersion.String(),
+		ContentHash:    hash,
+		ScriptBindings: bindings,
 	}, nonce, expiresAt)
 	if err != nil {
 		return operatorpayload.Envelope{}, "", err
@@ -62,8 +64,9 @@ func PublicationEnvelope(tenantID string, vw *VersionedWorkflow, nonce string, e
 // the stored nonce and expiry and the current canonical hash of vw in tenantID, then
 // verifies the assertion under the signer account's registered credential. It runs at
 // every evaluation, caches nothing, and applies no maximum age. It fails when the version
-// has no Publication, was edited or moved to another tenant since it was signed, or the
-// signer's credential, account or workflow:publish permission in tenantID is gone.
+// has no Publication, was edited or moved to another tenant since it was signed, its
+// stored script bindings differ from the ones signed, or the signer's credential,
+// account or workflow:publish permission in tenantID is gone.
 func VerifyPublication(ctx context.Context, tenantID string, vw *VersionedWorkflow, accountLookup PublicationAccountLookup, permissionCheck PublicationPermissionCheck) error {
 	if vw == nil || vw.Publication == nil {
 		return fmt.Errorf("%w: version is not published", ErrPublicationInvalid)
@@ -78,12 +81,13 @@ func VerifyPublication(ctx context.Context, tenantID string, vw *VersionedWorkfl
 	return verifyPublicationSigner(ctx, tenantID, env, vw.Publication, accountLookup, permissionCheck)
 }
 
-// publishedEnvelope rebuilds the envelope vw's Publication signed, from the stored nonce
-// and expiry and the CURRENT canonical hash of vw in tenantID. It fails, wrapping
-// ErrPublicationInvalid, when the version changed since it was published.
+// publishedEnvelope rebuilds the envelope vw's Publication signed, from the stored nonce,
+// expiry and script bindings and the CURRENT canonical hash of vw in tenantID. It fails,
+// wrapping ErrPublicationInvalid, when the version changed since it was published; a
+// changed binding fails later, when the assertion does not verify over the envelope.
 func publishedEnvelope(tenantID string, vw *VersionedWorkflow) (operatorpayload.Envelope, error) {
 	p := vw.Publication
-	env, hash, err := PublicationEnvelope(tenantID, vw, p.Nonce, p.ExpiresAt)
+	env, hash, err := PublicationEnvelope(tenantID, vw, p.ScriptBindings, p.Nonce, p.ExpiresAt)
 	if err != nil {
 		return operatorpayload.Envelope{}, fmt.Errorf("%w: %v", ErrPublicationInvalid, err)
 	}
