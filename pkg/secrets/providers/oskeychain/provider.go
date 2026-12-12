@@ -80,8 +80,10 @@ const (
 	// argument" from exec or the keyring rather than a storage error (Issue #3775).
 	//
 	// "#" cannot occur in the cfgms/<namespace>/<name> key shape this provider is
-	// given, and CompareAndSwapSecret rejects any key that already contains the
-	// suffix, so a caller cannot address a version entry as if it were a secret.
+	// given, and every Store operation that takes a caller key — StoreSecret,
+	// GetSecret, DeleteSecret and CompareAndSwapSecret — rejects a key that
+	// contains the suffix (checkCallerKey) before it reaches the backend, so a
+	// caller cannot address a version entry as if it were a secret.
 	casVersionKeySuffix = "#cfgms-cas-version"
 )
 
@@ -249,6 +251,29 @@ type Store struct {
 // newStore wraps a backend in a Store.
 func newStore(b backend) *Store { return &Store{backend: b} }
 
+// checkCallerKey refuses a caller key that contains casVersionKeySuffix, anywhere
+// in the key, so no caller can read, overwrite or delete a version entry as if it
+// were a secret. Every Store operation that takes a caller key calls it before it
+// touches the backend.
+func checkCallerKey(key string) error {
+	if strings.Contains(key, casVersionKeySuffix) {
+		return fmt.Errorf("oskeychain: secret key must not contain %q", casVersionKeySuffix)
+	}
+	return nil
+}
+
+// checkValue applies the value rules StoreSecret and CompareAndSwapSecret share:
+// a value is non-empty and fits the smallest backend's blob limit.
+func checkValue(value string) error {
+	if value == "" {
+		return errors.New("oskeychain: secret value cannot be empty")
+	}
+	if len(value) > maxSecretSize {
+		return fmt.Errorf("oskeychain: secret value exceeds maximum size of %d bytes", maxSecretSize)
+	}
+	return nil
+}
+
 // StoreSecret writes the secret to the OS keychain.
 func (s *Store) StoreSecret(_ context.Context, req *interfaces.SecretRequest) error {
 	if req == nil {
@@ -260,11 +285,11 @@ func (s *Store) StoreSecret(_ context.Context, req *interfaces.SecretRequest) er
 	if len(req.Key) > maxKeyLength {
 		return fmt.Errorf("oskeychain: secret key exceeds maximum length of %d characters", maxKeyLength)
 	}
-	if req.Value == "" {
-		return errors.New("oskeychain: secret value cannot be empty")
+	if err := checkCallerKey(req.Key); err != nil {
+		return err
 	}
-	if len(req.Value) > maxSecretSize {
-		return fmt.Errorf("oskeychain: secret value exceeds maximum size of %d bytes", maxSecretSize)
+	if err := checkValue(req.Value); err != nil {
+		return err
 	}
 	if err := s.backend.set(req.Key, []byte(req.Value)); err != nil {
 		return fmt.Errorf("oskeychain: store %q: %w", req.Key, err)
@@ -275,6 +300,9 @@ func (s *Store) StoreSecret(_ context.Context, req *interfaces.SecretRequest) er
 // GetSecret retrieves the secret from the OS keychain. Only Key and Value are
 // populated — the OS store holds the value alone, not metadata.
 func (s *Store) GetSecret(_ context.Context, key string) (*interfaces.Secret, error) {
+	if err := checkCallerKey(key); err != nil {
+		return nil, err
+	}
 	value, err := s.backend.get(key)
 	if err != nil {
 		if errors.Is(err, errSecretNotFound) {
@@ -299,8 +327,12 @@ func (s *Store) GetSecret(_ context.Context, key string) (*interfaces.Secret, er
 // second delete fails. A failed second delete returns an error and leaves the
 // version entry behind, as does a crash between the two; a repeated DeleteSecret
 // removes it, since deleting the absent value is not an error. casMu keeps a
-// CompareAndSwapSecret on this store from running between the two.
+// CompareAndSwapSecret on this store from running between the two. A key that
+// contains casVersionKeySuffix is refused before anything is deleted.
 func (s *Store) DeleteSecret(_ context.Context, key string) error {
+	if err := checkCallerKey(key); err != nil {
+		return err
+	}
 	s.casMu.Lock()
 	defer s.casMu.Unlock()
 
@@ -339,14 +371,11 @@ func (s *Store) CompareAndSwapSecret(_ context.Context, key string, expectedVers
 	if len(key) > maxKeyLength {
 		return 0, false, fmt.Errorf("oskeychain: secret key exceeds maximum length of %d characters", maxKeyLength)
 	}
-	if strings.Contains(key, casVersionKeySuffix) {
-		return 0, false, fmt.Errorf("oskeychain: secret key must not contain %q", casVersionKeySuffix)
+	if err := checkCallerKey(key); err != nil {
+		return 0, false, err
 	}
-	if req.Value == "" {
-		return 0, false, errors.New("oskeychain: secret value cannot be empty")
-	}
-	if len(req.Value) > maxSecretSize {
-		return 0, false, fmt.Errorf("oskeychain: secret value exceeds maximum size of %d bytes", maxSecretSize)
+	if err := checkValue(req.Value); err != nil {
+		return 0, false, err
 	}
 
 	s.casMu.Lock()

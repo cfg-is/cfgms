@@ -136,10 +136,9 @@ func TestWindowsNativeOnlyCompareAndSwapPersistsLocalMachine(t *testing.T) {
 	ctx := context.Background()
 	key := "cfgms/test/cas-" + randHex(t, 6)
 	versionKey := key + casVersionKeySuffix
-	t.Cleanup(func() {
-		_ = store.DeleteSecret(ctx, key)
-		_ = store.DeleteSecret(ctx, versionKey)
-	})
+	// DeleteSecret(key) removes the version companion as well; a version key
+	// itself is refused as a caller key.
+	t.Cleanup(func() { _ = store.DeleteSecret(ctx, key) })
 
 	version, swapped, err := store.CompareAndSwapSecret(ctx, key, 0,
 		&interfaces.SecretRequest{Key: key, Value: "val-" + randHex(t, 16)})
