@@ -27,3 +27,16 @@ func TestResponseRejectionReason(t *testing.T) {
 		})
 	}
 }
+
+func TestIsRejectionReason(t *testing.T) {
+	for _, code := range []string{
+		RejectionTermFenced, RejectionUnauthenticated, RejectionWrongSteward,
+		RejectionStaleTimestamp, RejectionDuplicateID, RejectionParamsTooLarge,
+		RejectionInvalidCommand,
+	} {
+		assert.True(t, IsRejectionReason(code), code)
+	}
+	for _, code := range []string{"", "refused", "Unauthenticated", "unauthenticated ", "term_fenced\n"} {
+		assert.False(t, IsRejectionReason(code), "%q", code)
+	}
+}

@@ -1065,3 +1065,60 @@ func TestRunStoreSQL_WriteWaitsForWriteLock(t *testing.T) {
 	}
 	assert.ElementsMatch(t, ids, got)
 }
+
+// TestManager_RecordJobRejected verifies that a script job whose execute_script
+// the steward refused ends failed with result code "rejected", exit code 1 and
+// the controller text that names the reason, and that the run advances.
+func TestManager_RecordJobRejected(t *testing.T) {
+	manager, store := newTestManager(t)
+
+	run := sampleRun("run-rej-1", "tenant-abc")
+	run.Status = RunStatusRunning
+	run.JobCount = 1
+	require.NoError(t, store.CreateRun(run))
+	require.NoError(t, store.CreateJob(sampleJob("job-rej-1", "run-rej-1", "dev-a")))
+
+	require.NoError(t, manager.RecordJobRejected(context.Background(), "run-rej-1", "job-rej-1", "exec-rej-1", "unauthenticated"))
+
+	jobs, err := manager.ListRunJobs(context.Background(), "run-rej-1")
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	job := jobs[0]
+	assert.Equal(t, JobStatusFailed, job.Status)
+	assert.Equal(t, ResultCodeRejected, job.ResultCode)
+	assert.Equal(t, 1, job.ExitCode)
+	assert.Equal(t, "rejected by steward: unauthenticated", job.Stderr)
+	assert.Equal(t, "exec-rej-1", job.ExecutionID)
+	assert.Equal(t, "rejected by steward: unauthenticated", JobResultDetail(job),
+		"the API's result_detail names the reason")
+
+	got, err := store.GetRun("run-rej-1")
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusFailed, got.Status)
+	assert.Equal(t, 1, got.FailedJobs)
+
+	err = manager.RecordJobRejected(context.Background(), "run-rej-1", "job-rej-1", "exec-rej-1", "unauthenticated")
+	var terminal *scriptmodule.JobAlreadyTerminalError
+	require.ErrorAs(t, err, &terminal, "a closed job is not recorded again")
+}
+
+// TestRejectedDetail_NamesOnlyAKnownReason verifies that the rejected text names
+// only a code of the closed rejection set, both when it is written and when the
+// API reads it back.
+func TestRejectedDetail_NamesOnlyAKnownReason(t *testing.T) {
+	assert.Equal(t, "rejected by steward: wrong_steward", RejectedDetail("wrong_steward"))
+	assert.Equal(t, "rejected by steward: invalid_command", RejectedDetail("<script>steward text"))
+	assert.Equal(t, "rejected by steward: invalid_command", RejectedDetail(""))
+	assert.Equal(t, "rejected by steward", ResultCodeDetail(ResultCodeRejected))
+
+	stored := &JobRecord{ResultCode: ResultCodeRejected, Stderr: "rejected by steward: stale_timestamp"}
+	assert.Equal(t, "rejected by steward: stale_timestamp", JobResultDetail(stored))
+
+	notACode := &JobRecord{ResultCode: ResultCodeRejected, Stderr: "rejected by steward: anything a steward wrote"}
+	assert.Equal(t, "rejected by steward", JobResultDetail(notACode), "stored text outside the closed set is never echoed")
+
+	other := &JobRecord{ResultCode: ResultCodeRefused, Stderr: "rejected by steward: unauthenticated"}
+	assert.Equal(t, "refused: locked down", JobResultDetail(other))
+	assert.Empty(t, JobResultDetail(&JobRecord{Stderr: "script stderr"}), "a script result carries no controller text")
+	assert.Empty(t, JobResultDetail(nil))
+}

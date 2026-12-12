@@ -888,6 +888,17 @@ func (l *openedStoreList) add(closeFn func() error) {
 	*l = append(*l, closeFn)
 }
 
+// releaseAll closes every store in reverse order, so a store closes before
+// anything it was layered onto. A failure is logged and the rest still close.
+func (l openedStoreList) releaseAll(logger logging.Logger) {
+	for i := len(l) - 1; i >= 0; i-- {
+		if closeErr := l[i](); closeErr != nil {
+			logger.Warn("Failed to release storage after controller initialization failed",
+				"error", logging.SanitizeLogValue(closeErr.Error()))
+		}
+	}
+}
+
 // openStorageManager creates the storage manager — cluster mode (Postgres),
 // OSS composite (flatfile+SQLite), or legacy database single-provider. The git
 // provider is removed (Issue #664). Each branch registers the storage manager
@@ -1504,15 +1515,8 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	constructed := false
 	var openedStores openedStoreList
 	defer func() {
-		if constructed {
-			return
-		}
-		// Reverse order, so a store closes before anything it was layered onto.
-		for i := len(openedStores) - 1; i >= 0; i-- {
-			if closeErr := openedStores[i](); closeErr != nil {
-				logger.Warn("Failed to release storage after controller initialization failed",
-					"error", closeErr)
-			}
+		if !constructed {
+			openedStores.releaseAll(logger)
 		}
 	}()
 
@@ -1806,8 +1810,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		// subscribe on the raw controlPlane (the provider under the tracked one
 		// deliveryServer wraps; the recorder asserts an optional interface the
 		// tracking decorator does not expose), never dispatchControlPlane. The
-		// command store is shared across nodes.
-		rejectionRecorder := newCommandRejectionRecorder(logger, storageManager, controlPlane)
+		// command store is shared across nodes. The job dispatcher ends an
+		// execution whose execute_script the steward refused.
+		rejectionRecorder := newCommandRejectionRecorder(logger, storageManager, controlPlane, jobDispatcher)
 
 		// Initialize command publisher (Story #198, Story #363, Story #514, Story #919)
 		// Issue #1844: commandSigner is a DynamicSigner — see block above.
@@ -5537,9 +5542,11 @@ func wireCommandPublisherConsumers(publisher *commands.Publisher, drainHook *ser
 // delivery record (Issue #4569). Responses reach only the node holding the
 // steward's stream, so it subscribes on the raw controlPlane (the provider under
 // the tracked one the delivery server wraps), never the dispatch control plane.
-// The command store is shared across nodes. It returns nil when the provider
-// cannot deliver responses or no command store is available.
-func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfaces.StorageManager, controlPlane controlplaneInterfaces.ControlPlaneProvider) *service.CommandRejectionRecorder {
+// The command store is shared across nodes. A refusal of a command with no
+// delivery record goes to jobDispatcher when it is set: the dispatcher sends
+// execute_script without one and ends the refused execution. It returns nil
+// when the provider cannot deliver responses or no command store is available.
+func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfaces.StorageManager, controlPlane controlplaneInterfaces.ControlPlaneProvider, jobDispatcher *dispatcher.Dispatcher) *service.CommandRejectionRecorder {
 	respSub, ok := controlPlane.(controlplaneInterfaces.ResponseSubscriber)
 	if !ok {
 		return nil
@@ -5549,6 +5556,9 @@ func newCommandRejectionRecorder(logger logging.Logger, storageManager *interfac
 		return nil
 	}
 	rejectionRecorder := service.NewCommandRejectionRecorder(cmdStore, logger)
+	if jobDispatcher != nil {
+		rejectionRecorder.SetUnrecordedRejectionHandler(jobDispatcher)
+	}
 	if subErr := rejectionRecorder.Subscribe(context.Background(), respSub); subErr != nil {
 		logger.Warn("Failed to subscribe command rejection recorder",
 			"error", logging.SanitizeLogValue(subErr.Error()))

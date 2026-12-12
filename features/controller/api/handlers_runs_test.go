@@ -749,6 +749,47 @@ func TestGetRunJobs_ReturnsCorrectDeviceAndExecutionIDs(t *testing.T) {
 	}
 }
 
+// TestGetRunJobs_RejectedJobNamesTheStewardReason verifies that a script job the
+// controller ended because the steward refused its execute_script reads back
+// failed, with result_code "rejected" and a result_detail that names the
+// steward's reason code.
+func TestGetRunJobs_RejectedJobNamesTheStewardReason(t *testing.T) {
+	stewards := []fleet.StewardResult{{ID: "device-rej", TenantID: "test-tenant"}}
+	server, manager, _ := setupRunServer(t, stewards)
+	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
+	storeRunScript(t, server, "test-tenant", "check", "1.0.0", "echo check\n")
+	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
+
+	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
+		"target":         "all",
+		"script_id":      "check",
+		"script_version": "1.0.0",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var createResp APIResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &createResp))
+	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+
+	jobs, err := manager.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.NoError(t, manager.RecordJobRejected(context.Background(), runID, jobs[0].JobID, jobs[0].ExecutionID, "unauthenticated"))
+
+	jobsRec := getRunJobs(t, server, readKey, runID)
+	require.Equal(t, http.StatusOK, jobsRec.Code, jobsRec.Body.String())
+	var jobsResp struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(jobsRec.Body.Bytes(), &jobsResp))
+	require.Len(t, jobsResp.Data, 1)
+	job := jobsResp.Data[0]
+	assert.Equal(t, "failed", job["status"])
+	assert.Equal(t, "rejected", job["result_code"])
+	assert.Equal(t, "rejected by steward: unauthenticated", job["result_detail"])
+	assert.Equal(t, "rejected by steward: unauthenticated", job["stderr"])
+	assert.EqualValues(t, 1, job["exit_code"])
+}
+
 // ---- [REQUIRED TEST] Permission gates ---------------------------------------
 
 // TestRunEndpoints_PermissionGates verifies that POST/DELETE require

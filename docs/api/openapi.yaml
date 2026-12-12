@@ -1158,7 +1158,13 @@ paths:
         controller's text for an outcome it assigned itself: "expired, not run"
         for an action never delivered before its 2 minute queue TTL, "sent, no
         result reported" for one sent but never reported. The steward's raw
-        error text is never returned. A library script job whose pinned version
+        error text is never returned. A script job whose execute_script the
+        steward refused on receipt ends failed with result_code rejected, exit
+        code 1 and result_detail "rejected by steward: <reason>", naming the
+        steward's refusal code (unauthenticated, wrong_steward, stale_timestamp,
+        params_too_large or invalid_command); only the controller assigns
+        rejected, nothing ran and the execution is not sent again. A library
+        script job whose pinned version
         the controller can never deliver ends failed with result_code
         not_delivered, which only the controller assigns; nothing was sent to the
         device, and stderr carries the reason as text for people to read. The

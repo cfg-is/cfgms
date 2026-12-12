@@ -67,3 +67,14 @@ func TestStewardRunResult_UnknownResultCodeIsQuoted(t *testing.T) {
 	assert.Contains(t, output, `failed (unrecognised result "<b>x\n</b>")`)
 	assert.Contains(t, output, "refused: locked down")
 }
+
+func TestStewardRunResult_PrintsResultColumnForRejectedJob(t *testing.T) {
+	output := runResultOutput(t, []map[string]interface{}{
+		{"job_id": "job-001", "device_id": "device-alpha", "status": "failed", "result_code": "rejected", "stderr": "rejected by steward: unauthenticated"},
+	})
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	require.Len(t, lines, 3)
+	assert.Equal(t, []string{"device-alpha", "failed", "job-001", "rejected", "by", "steward"}, strings.Fields(lines[2]))
+	assert.NotContains(t, output, "unrecognised")
+}

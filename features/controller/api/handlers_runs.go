@@ -1224,8 +1224,9 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 
 // runJobView is a job as GET /runs/{run_id}/jobs returns it: the stored record plus
 // result_detail, the text for an outcome the controller itself assigned ("expired, not
-// run" for an action that was never delivered). The steward's own error text is never
-// carried — a result is a code only.
+// run" for an action that was never delivered, "rejected by steward: <reason>" for a
+// script the steward refused, naming a code of the closed rejection set). The
+// steward's own error text is never carried — a result is a code only.
 type runJobView struct {
 	*controllerrun.JobRecord
 	ResultDetail string `json:"result_detail,omitempty"`
@@ -1276,10 +1277,15 @@ func (s *Server) handleGetRunJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A run can fan out across tenants. A boundary-subject root caller sees only
-	// the per-target rows whose steward sits in a tenant it can read; rows for
-	// other tenants are omitted, not challenged (ADR-025 A2.5). A steward whose
-	// tenant cannot be resolved is omitted too.
+	s.writeSuccessResponse(w, s.readableRunJobViews(r, jobs))
+}
+
+// readableRunJobViews returns the jobs the caller may read as runJobViews. A run
+// can fan out across tenants. A boundary-subject root caller sees only the
+// per-target rows whose steward sits in a tenant it can read; rows for other
+// tenants are omitted, not challenged (ADR-025 A2.5). A steward whose tenant
+// cannot be resolved is omitted too.
+func (s *Server) readableRunJobViews(r *http.Request, jobs []*controllerrun.JobRecord) []runJobView {
 	readScope := s.tenantReadScope(r, "GET /api/v1/runs/{run_id}/jobs")
 	boundary := readScope.boundarySubject()
 	views := make([]runJobView, 0, len(jobs))
@@ -1290,9 +1296,9 @@ func (s *Server) handleGetRunJobs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.ResultCodeDetail(job.ResultCode)})
+		views = append(views, runJobView{JobRecord: job, ResultDetail: controllerrun.JobResultDetail(job)})
 	}
-	s.writeSuccessResponse(w, views)
+	return views
 }
 
 // listReadableRuns pages through every run and keeps those the boundary-subject
