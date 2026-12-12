@@ -1079,7 +1079,8 @@ func (s *listAllErrStore) ListAll(_ context.Context) ([]*session.Session, error)
 
 // deleteErrStore wraps MemStore and injects an error from Delete for one specific
 // session ID, letting all other deletes pass through to the real MemStore.
-// Used to exercise the per-session delete-failure branch in RevokeAllForPrincipal.
+// Used to exercise the delete-failure branches of RevokeAllForPrincipal and Revoke;
+// an empty failID injects no error.
 type deleteErrStore struct {
 	*session.MemStore
 	failID string
@@ -1103,6 +1104,81 @@ type dupListStore struct {
 
 func (s *dupListStore) ListAll(_ context.Context) ([]*session.Session, error) {
 	return s.list, nil
+}
+
+// TestRevoke_StoreDeleteFailureLeavesSessionLiveAndRetryDeletes verifies that Revoke
+// on a cached session marks it revoked only after the durable record is gone: a failed
+// store delete returns the error and leaves the session usable on this node, and a
+// retry once the store recovers deletes the record and revokes the session (Issue #6759).
+func TestRevoke_StoreDeleteFailureLeavesSessionLiveAndRetryDeletes(t *testing.T) {
+	cfg := session.Config{
+		IdleTimeout:     5 * time.Minute,
+		AbsoluteTimeout: 1 * time.Hour,
+		GraceWindow:     30 * time.Second,
+	}
+	clock := &fakeClock{t: time.Now()}
+	memStore := session.NewMemStore(cfg, clock.Now)
+	t.Cleanup(memStore.Close)
+	errStore := &deleteErrStore{MemStore: memStore, delErr: errors.New("simulated Delete failure")}
+	mgr := session.NewManager(cfg, errStore, clock.Now)
+	ctx := context.Background()
+
+	sess, token, err := mgr.Issue(ctx, "alice", "ctrl", "")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if _, err := mgr.Validate(ctx, token); err != nil {
+		t.Fatalf("Validate before Revoke: %v", err)
+	}
+
+	errStore.failID = sess.ID
+	revErr := mgr.Revoke(ctx, sess.ID)
+	if revErr == nil || errors.Is(revErr, session.ErrSessionNotFound) {
+		t.Fatalf("Revoke with failing store Delete: got %v, want the store error", revErr)
+	}
+	if _, err := mgr.Validate(ctx, token); err != nil {
+		t.Errorf("Validate after failed Revoke: got %v, want nil (session still live)", err)
+	}
+	if _, err := memStore.GetByID(ctx, sess.ID); err != nil {
+		t.Errorf("store GetByID after failed Revoke: got %v, want the record present", err)
+	}
+
+	errStore.failID = ""
+	if err := mgr.Revoke(ctx, sess.ID); err != nil {
+		t.Fatalf("retried Revoke after store recovery: %v", err)
+	}
+	if _, err := memStore.GetByID(ctx, sess.ID); !errors.Is(err, session.ErrSessionNotFound) {
+		t.Errorf("store GetByID after retried Revoke: got %v, want ErrSessionNotFound", err)
+	}
+	if _, err := mgr.Validate(ctx, token); !errors.Is(err, session.ErrSessionRevoked) {
+		t.Errorf("Validate after retried Revoke: got %v, want ErrSessionRevoked", err)
+	}
+}
+
+// TestRevoke_CachedSessionDeletedByAnotherNodeReturnsNil verifies that Revoke on a
+// session cached here whose records another node already deleted reports success and
+// marks the session revoked on this node: the session has no durable record left.
+func TestRevoke_CachedSessionDeletedByAnotherNodeReturnsNil(t *testing.T) {
+	cfg := session.DefaultConfig()
+	clock := &fakeClock{t: time.Now()}
+	memStore := session.NewMemStore(cfg, clock.Now)
+	t.Cleanup(memStore.Close)
+	mgr := session.NewManager(cfg, memStore, clock.Now)
+	ctx := context.Background()
+
+	sess, token, err := mgr.Issue(ctx, "alice", "ctrl", "")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if err := memStore.Delete(ctx, sess.ID); err != nil {
+		t.Fatalf("delete by another node: %v", err)
+	}
+	if err := mgr.Revoke(ctx, sess.ID); err != nil {
+		t.Errorf("Revoke of a session another node deleted: got %v, want nil", err)
+	}
+	if _, err := mgr.Validate(ctx, token); !errors.Is(err, session.ErrSessionRevoked) {
+		t.Errorf("Validate after Revoke: got %v, want ErrSessionRevoked", err)
+	}
 }
 
 // TestRevokeAllForPrincipal_DuplicateAndNilEntries verifies the defensive guards in

@@ -71,7 +71,10 @@ func (s *Server) handleGetWebCSRF(w http.ResponseWriter, r *http.Request) {
 
 // handleWebLogout handles POST /api/v1/web/logout (ADR-018 §4).
 // CSRF-checked (session-bound X-CSRF-Token required). Revokes the server-side
-// session so subsequent cookie use returns 401. Always clears both cookies.
+// session so subsequent cookie use returns 401. Always clears both cookies. The
+// answer is 200 only when the session was revoked; when its durable record cannot
+// be deleted the answer is 503 SERVICE_UNAVAILABLE, the session stays live, and a
+// logout with the same session cookie and CSRF token can be sent again.
 func (s *Server) handleWebLogout(w http.ResponseWriter, r *http.Request) {
 	if s.webSessionManager == nil {
 		clearWebSessionCookies(w)
@@ -109,16 +112,20 @@ func (s *Server) handleWebLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Revoke the session; its durable record, and the CSRF token hash on it, is deleted.
-	if revErr := s.webSessionManager.Revoke(r.Context(), sess.ID); revErr != nil {
-		// Revocation failed: the server-side session persists and remains replayable
-		// by anyone who captured the token, even though we clear the client cookies.
-		// Must be observable so the security property violation is not silent.
-		s.logger.Warn("Web logout: failed to revoke session (session remains replayable)",
+	// ErrSessionNotFound means another node deleted the record after Validate: the
+	// session is gone, so the logout succeeded.
+	revErr := s.webSessionManager.Revoke(r.Context(), sess.ID)
+	clearWebSessionCookies(w)
+	if revErr != nil && !errors.Is(revErr, session.ErrSessionNotFound) {
+		// The record survives and the session is still live; the caller must not be
+		// told the session ended, so it can send the logout again.
+		s.logger.Warn("Web logout: failed to revoke session",
 			"session_id", logging.SanitizeLogValue(sess.ID),
 			"error", logging.SanitizeLogValue(revErr.Error()))
+		s.emitWebLoginAudit(r.Context(), sess.PrincipalID, sess.TenantID, "web.logout", business.AuditResultFailure)
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Session could not be ended; retry the logout", "SERVICE_UNAVAILABLE")
+		return
 	}
-
-	clearWebSessionCookies(w)
 
 	s.emitWebLoginAudit(r.Context(), sess.PrincipalID, sess.TenantID, "web.logout", business.AuditResultSuccess)
 	s.logger.Info("Web logout",

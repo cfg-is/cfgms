@@ -17,8 +17,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -650,6 +652,78 @@ func TestWebLogout_RevokesSessionAndClearsCookies(t *testing.T) {
 	srv.mu.RUnlock()
 	_, err := mgr.Validate(context.Background(), sessionTok)
 	assert.Error(t, err, "revoked session must not validate after logout")
+}
+
+// deleteErrSessionStore wraps a real session store and fails Delete while err is set.
+type deleteErrSessionStore struct {
+	session.Store
+	err atomic.Pointer[error]
+}
+
+func (d *deleteErrSessionStore) Delete(ctx context.Context, id string) error {
+	if v := d.err.Load(); v != nil {
+		return *v
+	}
+	return d.Store.Delete(ctx, id)
+}
+
+// TestWebLogout_RevokeFailureAnswers503AndRetryEndsTheSession verifies that a logout
+// whose session record cannot be deleted answers 503 (cookies still cleared, failure
+// audit) and leaves the session live, and that a retried logout with the same cookie
+// and CSRF token deletes the record and answers 200 (Issue #6759).
+func TestWebLogout_RevokeFailureAnswers503AndRetryEndsTheSession(t *testing.T) {
+	srv, username := setupPasskeySessionServer(t)
+	webCfg := session.Config{
+		IdleTimeout:     60 * time.Minute,
+		AbsoluteTimeout: 12 * time.Hour,
+		GraceWindow:     30 * time.Second,
+	}
+	mem := session.NewMemStore(webCfg, time.Now)
+	t.Cleanup(mem.Close)
+	store := &deleteErrSessionStore{Store: mem}
+	mgr := session.NewManager(webCfg, store, time.Now)
+	srv.SetWebSessionManager(mgr)
+
+	loginRec := doPasskeyLogin(t, srv, username, "")
+	require.Equal(t, http.StatusOK, loginRec.Code, "login body: %s", loginRec.Body.String())
+	sessionTok := extractCookie(loginRec, cookieWebSession)
+	csrfTok := extractCookie(loginRec, cookieCSRFSession)
+	require.NotEmpty(t, sessionTok)
+	require.NotEmpty(t, csrfTok)
+	sess, err := mgr.Validate(context.Background(), sessionTok)
+	require.NoError(t, err)
+
+	injected := errors.New("session store unreachable")
+	store.err.Store(&injected)
+	failRec := doLogout(t, srv, sessionTok, csrfTok)
+	assert.Equal(t, http.StatusServiceUnavailable, failRec.Code, "logout body: %s", failRec.Body.String())
+	assert.Contains(t, failRec.Body.String(), "SERVICE_UNAVAILABLE")
+	assert.NotContains(t, failRec.Body.String(), injected.Error(), "the body must not carry the store error")
+	cleared := make(map[string]*http.Cookie)
+	for _, c := range readSetCookies(nil, failRec) {
+		cleared[c.Name] = c
+	}
+	for _, name := range []string{cookieWebSession, cookieCSRFSession} {
+		c, ok := cleared[name]
+		if assert.True(t, ok, "Set-Cookie must include %s on a failed logout", name) {
+			assert.LessOrEqual(t, c.MaxAge, 0, "%s must be cleared (Max-Age ≤ 0)", name)
+		}
+	}
+	require.NoError(t, srv.auditManager.Flush(context.Background()))
+	entries, err := srv.auditManager.QueryEntries(context.Background(), &business.AuditFilter{
+		Actions: []string{"web.logout"},
+	})
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a failed logout must emit exactly one web.logout entry")
+	assert.Equal(t, business.AuditResultFailure, entries[0].Result)
+
+	store.err.Store(nil)
+	retryRec := doLogout(t, srv, sessionTok, csrfTok)
+	assert.Equal(t, http.StatusOK, retryRec.Code, "retried logout body: %s", retryRec.Body.String())
+	_, err = mem.GetByID(context.Background(), sess.ID)
+	assert.ErrorIs(t, err, session.ErrSessionNotFound, "the retried logout must delete the session record")
+	_, err = mgr.Validate(context.Background(), sessionTok)
+	assert.Error(t, err, "the session must not validate after the retried logout")
 }
 
 // TestWebLogout_CSRFRequired verifies that logout returns 403 when X-CSRF-Token is
