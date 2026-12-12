@@ -2108,8 +2108,9 @@ func TestAccounts_Update_MalformedJSONRejected(t *testing.T) {
 }
 
 // TestAccounts_Update_UnknownPermissionRejected covers the PUT INVALID_PERMISSION
-// guard: web accounts are RBAC-equivalent to API-key principals, so the wildcard and
-// unknown permission IDs must be refused before anything is written to the account.
+// guard: account permissions follow the same allow-list as API-key permissions, so the
+// wildcard and unknown permission IDs must be refused before anything is written to the
+// account.
 func TestAccounts_Update_UnknownPermissionRejected(t *testing.T) {
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
