@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,10 +21,16 @@ import (
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/controller/service"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	stewardclient "github.com/cfgis/cfgms/features/steward/client"
+	stewardcommands "github.com/cfgis/cfgms/features/steward/commands"
 	cpinterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 
@@ -2687,4 +2694,379 @@ func TestDispatcher_PinnedVersionNotPreparable_JobFailsWithReason(t *testing.T) 
 			e.requireNotStalled(t, "device-1")
 		})
 	}
+}
+
+// ----------------------------------------------------------------------------
+// Steward rejection of an execute_script ends the execution.
+// ----------------------------------------------------------------------------
+
+// sendCountingLogger wraps a CapturingLogger and counts the dispatcher's
+// "Sent execute_script command" entries per execution ID under its own lock
+// (the capturing logger's entry slices are not safe to read while it logs).
+type sendCountingLogger struct {
+	*logging.CapturingLogger
+	mu   sync.Mutex
+	sent map[string]int
+}
+
+func (l *sendCountingLogger) Info(msg string, kv ...interface{}) {
+	if msg == "Sent execute_script command" {
+		for i := 0; i+1 < len(kv); i += 2 {
+			if kv[i] == "execution_id" {
+				l.mu.Lock()
+				l.sent[fmt.Sprint(kv[i+1])]++
+				l.mu.Unlock()
+			}
+		}
+	}
+	l.CapturingLogger.Info(msg, kv...)
+}
+
+// sentCount is how many times executionID's execute_script was sent.
+func (l *sendCountingLogger) sentCount(executionID string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sent[executionID]
+}
+
+// rejectionEnv is a Dispatcher over a real memory control plane and a real
+// SQLite run store, with the command rejection recorder subscribed on the same
+// server and handing unclaimed refusals to the dispatcher.
+type rejectionEnv struct {
+	d        *Dispatcher
+	mgr      *run.Manager
+	store    *run.RunStoreSQL
+	q        *script.ExecutionQueue
+	bus      *memory.Bus
+	server   *memory.Provider
+	recorder *service.CommandRejectionRecorder
+	dLog     *sendCountingLogger
+	rLog     *logging.CapturingLogger
+}
+
+func newRejectionEnv(t *testing.T) *rejectionEnv {
+	t.Helper()
+	ctx := context.Background()
+
+	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := run.NewRunStoreSQL(db)
+	require.NoError(t, store.Init(ctx))
+	q := newTestQueue(t, nil)
+	mgr := run.NewManager(store, q)
+
+	bus := memory.NewBus()
+	server := memory.New(memory.ModeServer)
+	require.NoError(t, server.Initialize(ctx, map[string]interface{}{"bus": bus}))
+	require.NoError(t, server.Start(ctx))
+	t.Cleanup(func() { _ = server.Stop(context.Background()) })
+
+	dLog := &sendCountingLogger{CapturingLogger: logging.NewCapturingLogger(), sent: make(map[string]int)}
+	d, err := New(&Config{Queue: q, ControlPlane: server, PollInterval: 24 * time.Hour, Logger: dLog})
+	require.NoError(t, err)
+	d.SetRunCompletionSink(mgr)
+	mgr.SetDeviceLockReleaser(d)
+	require.NoError(t, d.Start(ctx))
+	t.Cleanup(d.Stop)
+
+	commandStore, err := interfaces.CreateCommandStoreFromConfig("sqlite",
+		map[string]interface{}{"path": filepath.Join(t.TempDir(), "commands.db")})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = commandStore.Close() })
+	rLog := logging.NewCapturingLogger()
+	recorder := service.NewCommandRejectionRecorder(commandStore, rLog)
+	recorder.SetUnrecordedRejectionHandler(d)
+	require.NoError(t, recorder.Subscribe(ctx, server))
+
+	return &rejectionEnv{d: d, mgr: mgr, store: store, q: q, bus: bus, server: server, recorder: recorder, dLog: dLog, rLog: rLog}
+}
+
+// clientProvider starts a client-mode provider whose authenticated identity is
+// stewardID.
+func (e *rejectionEnv) clientProvider(t *testing.T, stewardID string) *memory.Provider {
+	t.Helper()
+	ctx := context.Background()
+	cp := memory.New(memory.ModeClient)
+	require.NoError(t, cp.Initialize(ctx, map[string]interface{}{"bus": e.bus, "steward_id": stewardID}))
+	require.NoError(t, cp.Start(ctx))
+	t.Cleanup(func() { _ = cp.Stop(context.Background()) })
+	return cp
+}
+
+// connectRealSteward connects stewardID through the real steward receive path
+// and command handler. The handler has no trusted script keys, and the queue
+// runs a library script (queuedExec sets a non-empty script_id, and the nil
+// script repository yields no stored signature), so the handler's pre-flight
+// refuses every dispatched execute_script with ErrUnauthenticatedCommand
+// ("library script requires a script signature") and the receive path reports
+// the refusal as reason "unauthenticated".
+func (e *rejectionEnv) connectRealSteward(t *testing.T, stewardID string) {
+	t.Helper()
+	cp := e.clientProvider(t, stewardID)
+	handler, err := stewardcommands.New(&stewardcommands.Config{
+		StewardID: stewardID,
+		Logger:    logging.NewNoopLogger(),
+		OnStatus:  func(context.Context, *controlplaneTypes.Event) {},
+	})
+	require.NoError(t, err)
+	t.Cleanup(handler.Wait)
+	_, err = stewardclient.NewReceivePathClient(context.Background(), stewardID, cp, handler, logging.NewNoopLogger())
+	require.NoError(t, err)
+}
+
+// receivedCommand is an execute_script a recording steward received.
+type receivedCommand struct{ commandID, executionID string }
+
+// connectRecordingSteward connects stewardID with a handler that only records
+// the commands it receives; the test answers them itself.
+func (e *rejectionEnv) connectRecordingSteward(t *testing.T, stewardID string) (*memory.Provider, <-chan receivedCommand) {
+	t.Helper()
+	cp := e.clientProvider(t, stewardID)
+	received := make(chan receivedCommand, 8)
+	require.NoError(t, cp.SubscribeCommands(context.Background(), stewardID,
+		func(_ context.Context, cmd *controlplaneTypes.SignedCommand) error {
+			execID, _ := cmd.Command.Params["execution_id"].(string)
+			received <- receivedCommand{commandID: cmd.Command.ID, executionID: execID}
+			return nil
+		}))
+	return cp, received
+}
+
+// addRunJob creates a run with one pending job per execution on stewardID and
+// queues each execution, tracked by that run and job.
+func (e *rejectionEnv) addRunJob(t *testing.T, runID, stewardID string, executionIDs ...string) {
+	t.Helper()
+	require.NoError(t, e.store.CreateRun(&run.RunRecord{
+		RunID: runID, TenantID: "tenant-abc", CreatedAt: time.Now().UTC(),
+		Status: run.RunStatusRunning, JobCount: len(executionIDs),
+	}))
+	for _, execID := range executionIDs {
+		require.NoError(t, e.store.CreateJob(&run.JobRecord{
+			JobID: "job-" + execID, RunID: runID, DeviceID: stewardID,
+			ExecutionID: execID, Status: run.JobStatusPending, CreatedAt: time.Now().UTC(),
+		}))
+	}
+}
+
+func (e *rejectionEnv) queue(t *testing.T, runID, stewardID, executionID string) {
+	t.Helper()
+	require.NoError(t, e.q.QueueExecution(stewardID, runTrackedExec(executionID, "script-abc", runID, "job-"+executionID)))
+}
+
+// findJob returns executionID's job. It never fails the test, so it is safe in
+// the condition of require.Eventually / require.Never, which run on another
+// goroutine.
+func (e *rejectionEnv) findJob(runID, executionID string) (*run.JobRecord, bool) {
+	jobs, err := e.mgr.ListRunJobs(context.Background(), runID)
+	if err != nil {
+		return nil, false
+	}
+	for _, j := range jobs {
+		if j.ExecutionID == executionID {
+			return j, true
+		}
+	}
+	return nil, false
+}
+
+func (e *rejectionEnv) job(t *testing.T, runID, executionID string) *run.JobRecord {
+	t.Helper()
+	j, ok := e.findJob(runID, executionID)
+	require.True(t, ok, "no job for execution %s", executionID)
+	return j
+}
+
+// jobRejected reports whether executionID's job is failed with result code rejected.
+func (e *rejectionEnv) jobRejected(runID, executionID string) bool {
+	j, ok := e.findJob(runID, executionID)
+	return ok && j.Status == run.JobStatusFailed && j.ResultCode == run.ResultCodeRejected
+}
+
+// lockHolder returns the execution that holds stewardID's device slot.
+func (e *rejectionEnv) lockHolder(stewardID string) (executionID string, held bool) {
+	e.d.lockMetaMu.Lock()
+	defer e.d.lockMetaMu.Unlock()
+	entry, ok := e.d.lockMetaMap[stewardID]
+	return entry.executionID, ok
+}
+
+// lockFree reports whether stewardID's slot has neither metadata nor a held channel.
+func (e *rejectionEnv) lockFree(stewardID string) bool {
+	if _, held := e.lockHolder(stewardID); held {
+		return false
+	}
+	return len(e.d.lockForDevice(stewardID)) == 0
+}
+
+// TestDispatcher_StewardRejectionFailsJobAndReleasesLock verifies that a
+// steward's receive-path refusal of an execute_script, reaching the controller
+// through the command rejection recorder, fails the execution's job as
+// rejected, frees the device slot, and never re-sends the execution.
+func TestDispatcher_StewardRejectionFailsJobAndReleasesLock(t *testing.T) {
+	const stewardID, runID, execID = "steward-rej-1", "run-rej-1", "exec-rej-1"
+	env := newRejectionEnv(t)
+	env.connectRealSteward(t, stewardID)
+	env.addRunJob(t, runID, stewardID, execID)
+	env.queue(t, runID, stewardID, execID)
+
+	env.d.OnHeartbeat(stewardID)
+
+	require.Eventually(t, func() bool { return env.jobRejected(runID, execID) },
+		10*time.Second, 20*time.Millisecond, "the refused execution's job must end failed/rejected")
+	job := env.job(t, runID, execID)
+	assert.Equal(t, run.ResultCodeRejected, job.ResultCode)
+	assert.Equal(t, 1, job.ExitCode)
+	assert.Contains(t, job.Stderr, "unauthenticated")
+	assert.Contains(t, run.JobResultDetail(job), "unauthenticated")
+
+	require.Eventually(t, func() bool {
+		r, err := env.mgr.GetRun(context.Background(), runID)
+		return err == nil && r.Status == run.RunStatusFailed
+	}, 10*time.Second, 20*time.Millisecond, "the run must fail with its only job")
+	require.Eventually(t, func() bool { return env.lockFree(stewardID) },
+		10*time.Second, 20*time.Millisecond, "the device slot must be released")
+
+	// Another dispatch cycle must find nothing to send.
+	env.d.OnHeartbeat(stewardID)
+	env.d.dispatchAll(context.Background())
+	require.Never(t, func() bool { return env.dLog.sentCount(execID) != 1 },
+		300*time.Millisecond, 20*time.Millisecond, "the refused execution must not be sent again")
+	assert.Equal(t, 1, env.dLog.sentCount(execID))
+	assert.Equal(t, int64(1), env.recorder.RejectionCounts()["unauthenticated"])
+	assert.True(t, env.lockFree(stewardID))
+}
+
+// TestDispatcher_StewardRejectionFreesDeviceForNextExecution verifies that the
+// refusal of one execution releases the device slot, so the device's next
+// queued execution is dispatched without waiting for the lock TTL.
+func TestDispatcher_StewardRejectionFreesDeviceForNextExecution(t *testing.T) {
+	const stewardID, runID, execA, execB = "steward-rej-2", "run-rej-2", "exec-rej-A", "exec-rej-B"
+	env := newRejectionEnv(t)
+	env.connectRealSteward(t, stewardID)
+	env.addRunJob(t, runID, stewardID, execA, execB)
+
+	// The in-memory queue returns entries in map order, so queue A alone
+	// first and B only after A went out.
+	env.queue(t, runID, stewardID, execA)
+	env.d.OnHeartbeat(stewardID)
+	require.Eventually(t, func() bool { return env.dLog.sentCount(execA) >= 1 },
+		10*time.Second, 20*time.Millisecond, "A must be sent")
+	env.queue(t, runID, stewardID, execB)
+
+	require.Eventually(t, func() bool { return env.jobRejected(runID, execA) },
+		10*time.Second, 20*time.Millisecond, "A's job must end rejected")
+
+	env.d.OnHeartbeat(stewardID)
+	require.Eventually(t, func() bool { return env.dLog.sentCount(execB) >= 1 },
+		10*time.Second, 20*time.Millisecond, "B must be dispatched once A's refusal freed the device")
+	require.Eventually(t, func() bool { return env.jobRejected(runID, execB) },
+		10*time.Second, 20*time.Millisecond, "B is refused the same way")
+	assert.Equal(t, 1, env.dLog.sentCount(execA), "A must never be sent again")
+}
+
+// TestDispatcher_RejectionThatMustNotEndTheExecution verifies the refusals the
+// dispatcher must leave alone: a duplicate_id report (the steward holds the
+// command) and a refusal that names another steward's command.
+func TestDispatcher_RejectionThatMustNotEndTheExecution(t *testing.T) {
+	refusal := func(commandID, stewardID, reason string) *controlplaneTypes.Response {
+		return &controlplaneTypes.Response{
+			CommandID: commandID, StewardID: stewardID, Success: false, Message: reason,
+			Details:   map[string]interface{}{"reason": reason, "retryable": false},
+			Timestamp: time.Now(),
+		}
+	}
+	// stillHeld asserts, over a settling window, that execID's job stays
+	// pending and its device slot stays held by it.
+	stillHeld := func(t *testing.T, env *rejectionEnv, stewardID, runID, execID string) {
+		t.Helper()
+		require.Never(t, func() bool {
+			holder, held := env.lockHolder(stewardID)
+			j, ok := env.findJob(runID, execID)
+			return !held || holder != execID || !ok || j.Status != run.JobStatusPending || j.ResultCode != ""
+		}, 300*time.Millisecond, 20*time.Millisecond, "the execution must stay open and keep its slot")
+		assert.Equal(t, 1, env.dLog.sentCount(execID), "the execution must not be sent again")
+	}
+
+	t.Run("duplicate_id", func(t *testing.T) {
+		const stewardID, runID, execID = "steward-dup", "run-dup", "exec-dup"
+		env := newRejectionEnv(t)
+		cp, received := env.connectRecordingSteward(t, stewardID)
+		env.addRunJob(t, runID, stewardID, execID)
+		env.queue(t, runID, stewardID, execID)
+		env.d.OnHeartbeat(stewardID)
+
+		var cmd receivedCommand
+		select {
+		case cmd = <-received:
+		case <-time.After(10 * time.Second):
+			t.Fatal("steward never received the execute_script")
+		}
+		require.Equal(t, execID, cmd.executionID)
+		require.NoError(t, cp.SendResponse(context.Background(), refusal(cmd.commandID, stewardID, "duplicate_id")))
+
+		require.Eventually(t, func() bool { return env.recorder.RejectionCounts()["duplicate_id"] == 1 },
+			10*time.Second, 20*time.Millisecond, "the recorder must see the report")
+		stillHeld(t, env, stewardID, runID, execID)
+	})
+
+	t.Run("other_command_of_the_same_steward", func(t *testing.T) {
+		const stewardID, runID, execID = "steward-stale", "run-stale", "exec-stale"
+		env := newRejectionEnv(t)
+		cp, received := env.connectRecordingSteward(t, stewardID)
+		env.addRunJob(t, runID, stewardID, execID)
+		env.queue(t, runID, stewardID, execID)
+		env.d.OnHeartbeat(stewardID)
+
+		var cmd receivedCommand
+		select {
+		case cmd = <-received:
+		case <-time.After(10 * time.Second):
+			t.Fatal("steward never received the execute_script")
+		}
+		require.Equal(t, execID, cmd.executionID)
+		// The holding steward refuses a command it was not sent for this
+		// execution, such as a late refusal of an earlier send.
+		require.NotEqual(t, "cmd-earlier-send", cmd.commandID)
+		require.NoError(t, cp.SendResponse(context.Background(), refusal("cmd-earlier-send", stewardID, "unauthenticated")))
+
+		require.Eventually(t, func() bool {
+			_, ok := env.rLog.FindWarn("Command rejection for a command with no delivery record")
+			return ok
+		}, 10*time.Second, 20*time.Millisecond, "the recorder must log the unclaimed refusal")
+		stillHeld(t, env, stewardID, runID, execID)
+
+		// Only one refusal of the command that was sent ends the execution.
+		_, claimed := env.d.claimRejectedCommand(stewardID, cmd.commandID)
+		require.True(t, claimed)
+		_, claimedAgain := env.d.claimRejectedCommand(stewardID, cmd.commandID)
+		assert.False(t, claimedAgain, "a command's refusal is claimed once")
+	})
+
+	t.Run("another_steward", func(t *testing.T) {
+		const stewardA, stewardB, runID, execID = "steward-own", "steward-other", "run-own", "exec-own"
+		env := newRejectionEnv(t)
+		_, received := env.connectRecordingSteward(t, stewardA)
+		cpB := env.clientProvider(t, stewardB)
+		env.addRunJob(t, runID, stewardA, execID)
+		env.queue(t, runID, stewardA, execID)
+		env.d.OnHeartbeat(stewardA)
+
+		var cmd receivedCommand
+		select {
+		case cmd = <-received:
+		case <-time.After(10 * time.Second):
+			t.Fatal("steward never received the execute_script")
+		}
+		require.Equal(t, execID, cmd.executionID)
+		// B names A's command; the provider stamps B's authenticated identity.
+		require.NoError(t, cpB.SendResponse(context.Background(), refusal(cmd.commandID, stewardB, "unauthenticated")))
+
+		require.Eventually(t, func() bool {
+			entry, ok := env.rLog.FindWarn("Command rejection for a command with no delivery record")
+			return ok && fmt.Sprint(entry["steward_id"]) == stewardB
+		}, 10*time.Second, 20*time.Millisecond, "the recorder must log the unclaimed refusal against steward B")
+		assert.Equal(t, int64(1), env.recorder.RejectionCounts()["unauthenticated"])
+		stillHeld(t, env, stewardA, runID, execID)
+	})
 }

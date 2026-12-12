@@ -56,6 +56,10 @@ type lockMetaEntry struct {
 	// for a workflow or scheduled run. It lets a relay_response for this open
 	// execution carry the operator-origin marker (Issue #5665).
 	operatorPrincipal string
+	// commandID is the ID of the execute_script command sent for executionID. A
+	// steward's receive-path refusal names it; HandleUnrecordedRejection matches
+	// the refusal to the held execution by it.
+	commandID string
 }
 
 // Dispatcher drains the ExecutionQueue and sends CommandExecuteScript to stewards.
@@ -159,6 +163,10 @@ type RunCompletionSink interface {
 	// handle the command type: the job ends with result code "unsupported" and
 	// the controller-assigned "steward too old" text, and nothing was sent.
 	RecordJobUnsupported(ctx context.Context, runID, jobID, executionID string) error
+	// RecordJobRejected records that the steward refused the execute_script on
+	// its receive path: the job ends failed with result code "rejected" and a
+	// controller text that names reason, a code of the closed rejection set.
+	RecordJobRejected(ctx context.Context, runID, jobID, executionID, reason string) error
 	// ExpireActionJobs closes steward-action jobs that will never report — pending
 	// past their TTL ("expired"), or dispatched but unreported past their bound
 	// ("no_result") — and returns the jobs this caller closed. The transition is a
@@ -458,6 +466,99 @@ func (d *Dispatcher) setLockExecutionTTL(deviceID, executionID string, ttl time.
 		entry.lockTTL = ttl
 	}
 	d.lockMetaMap[deviceID] = entry
+}
+
+// setLockCommand records the ID of the execute_script command sent for
+// executionID, while that execution still holds deviceID's slot. It is set
+// before the command is handed to the control plane, because the steward's
+// refusal can arrive before SendCommand returns.
+func (d *Dispatcher) setLockCommand(deviceID, executionID, commandID string) {
+	d.lockMetaMu.Lock()
+	defer d.lockMetaMu.Unlock()
+	entry, ok := d.lockMetaMap[deviceID]
+	if !ok || entry.executionID != executionID {
+		return
+	}
+	entry.commandID = commandID
+	d.lockMetaMap[deviceID] = entry
+}
+
+// claimRejectedCommand returns the execution that holds stewardID's slot when
+// its execute_script command is commandID, and clears the command ID so that
+// only one refusal of a command ends its execution. stewardID is the
+// authenticated identity of the steward that refused, so a steward can match
+// only its own held execution.
+func (d *Dispatcher) claimRejectedCommand(stewardID, commandID string) (executionID string, ok bool) {
+	if stewardID == "" || commandID == "" {
+		return "", false
+	}
+	d.lockMetaMu.Lock()
+	defer d.lockMetaMu.Unlock()
+	entry, held := d.lockMetaMap[stewardID]
+	if !held || entry.executionID == "" || entry.commandID != commandID {
+		return "", false
+	}
+	entry.commandID = ""
+	d.lockMetaMap[stewardID] = entry
+	return entry.executionID, true
+}
+
+// HandleUnrecordedRejection ends the execution whose execute_script stewardID
+// refused on its receive path. The command recorder calls it for a refusal of a
+// command that has no delivery record; reason is a code of the closed rejection
+// set. It reports false, and changes nothing, when commandID is not the command
+// of the execution holding stewardID's slot.
+//
+// On a match the execution is never sent again: its queue entry is cancelled
+// first, then its job ends "rejected" and the device slot is freed, which starts
+// the device's next queued execution. If the queue store fails to cancel the
+// entry, its relay grant is ended as not sent and the job and the slot are left
+// as they are: the TTL sweep frees the slot, the entry is sent again under a new
+// command ID, and that command's refusal is handled the same way.
+func (d *Dispatcher) HandleUnrecordedRejection(ctx context.Context, stewardID, commandID, reason string) bool {
+	executionID, ok := d.claimRejectedCommand(stewardID, commandID)
+	if !ok {
+		return false
+	}
+	m := d.captureCompletionMeta(stewardID, executionID)
+	d.logger.Warn("Steward rejected execute_script; ending its execution",
+		"device_id", logging.SanitizeLogValue(stewardID),
+		"execution_id", logging.SanitizeLogValue(executionID),
+		"reason", logging.SanitizeLogValue(reason))
+	if err := d.queue.CancelExecution(stewardID, executionID); err != nil &&
+		!errors.Is(err, business.ErrExecutionQueueEntryNotFound) {
+		d.logger.Warn("Failed to remove rejected execution from the queue; its lock is left to the TTL sweep",
+			"device_id", logging.SanitizeLogValue(stewardID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		// The refused command did not run: end its relay grant as not sent, so
+		// no credential stays live and a re-send revives it.
+		d.endGrant(stewardID, executionID, grantEndSendFailed)
+		return true
+	}
+	d.recordRejected(ctx, executionID, reason, m)
+	d.finishCompletion(executionID, stewardID)
+	return true
+}
+
+// recordRejected ends the job of a rejected execution when a run tracks it. A
+// job that is already terminal (for example of a cancelled run) is left as it is.
+func (d *Dispatcher) recordRejected(ctx context.Context, executionID, reason string, m completionMeta) {
+	if d.runSink == nil || m.runID == "" || m.jobID == "" {
+		return
+	}
+	err := d.runSink.RecordJobRejected(ctx, m.runID, m.jobID, executionID, reason)
+	switch {
+	case err == nil:
+	case errors.Is(err, script.ErrJobAlreadyTerminal):
+		d.logger.Info("Not recording rejected execution: its job is already terminal",
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"job_id", logging.SanitizeLogValue(m.jobID))
+	default:
+		d.logger.Warn("Failed to record rejected job",
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // setLockOperator records the operator who started the in-flight execution.
@@ -1121,6 +1222,7 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 		return notSent(err)
 	}
 
+	d.setLockCommand(deviceID, exec.ExecutionID, cmd.ID)
 	if err := d.controlPlane.SendCommand(ctx, signed); err != nil {
 		return notSent(fmt.Errorf("send command: %w", err))
 	}

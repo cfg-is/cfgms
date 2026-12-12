@@ -51,6 +51,15 @@ type FenceRetrier interface {
 	RetryFenced(commandID, stewardID string, cmdType controlplaneTypes.CommandType, params map[string]interface{}, onSent func(attempt int, err error)) bool
 }
 
+// UnrecordedRejectionHandler ends the work behind a command that a steward
+// refused and that has no delivery record (the job dispatcher's execute_script
+// is one). stewardID is the authenticated identity of the refusing steward and
+// reason is a code of the closed rejection set. It reports whether it claimed
+// the refusal. *dispatcher.Dispatcher satisfies it.
+type UnrecordedRejectionHandler interface {
+	HandleUnrecordedRejection(ctx context.Context, stewardID, commandID, reason string) bool
+}
+
 // CommandRejectionRecorder records a steward's receive-path rejection of a
 // command on the command's delivery record (Issue #4569): DeliveryStatus
 // rejected and DeliveryDetail set to the reason code, except that a
@@ -68,6 +77,7 @@ type CommandRejectionRecorder struct {
 	retrier   FenceRetrier
 	floorSent *FloorSentTracker
 	conns     ConnectionStateSource
+	unrecord  UnrecordedRejectionHandler
 }
 
 // ConnectionStateSource reports the connection a node holds for a steward and
@@ -108,6 +118,16 @@ func (r *CommandRejectionRecorder) signingFormRefusal(stewardID, id string) bool
 	}
 	live, declared := conns.Connection(stewardID)
 	return declared && live == sentOn
+}
+
+// SetUnrecordedRejectionHandler sets the handler for a refusal of a command
+// with no delivery record. It is set after construction because the job
+// dispatcher is wired after the recorder. A duplicate_id refusal (the steward
+// already holds the command) and a term_fenced refusal are never passed to it.
+func (r *CommandRejectionRecorder) SetUnrecordedRejectionHandler(h UnrecordedRejectionHandler) {
+	r.mu.Lock()
+	r.unrecord = h
+	r.mu.Unlock()
 }
 
 // SetRetrier enables bounded retry of retryable term_fenced rejections. It is
@@ -172,15 +192,7 @@ func (r *CommandRejectionRecorder) HandleResponse(ctx context.Context, resp *con
 
 	rec, err := r.store.GetCommandRecord(ctx, resp.CommandID)
 	if err != nil {
-		if errors.Is(err, business.ErrCommandNotFound) {
-			r.count(reason)
-			r.logger.Debug("Command rejection for a command with no delivery record",
-				"command_id", logging.SanitizeLogValue(resp.CommandID),
-				"steward_id", logging.SanitizeLogValue(resp.StewardID),
-				"reason", reason)
-			return nil
-		}
-		return fmt.Errorf("load command record: %w", err)
+		return r.handleLoadFailure(ctx, resp, reason, err)
 	}
 
 	// A steward may only mark its own records.
@@ -229,6 +241,38 @@ func (r *CommandRejectionRecorder) HandleResponse(ctx context.Context, resp *con
 		"delivery_detail", detail,
 		"delivery_status", string(status))
 	return nil
+}
+
+// handleLoadFailure handles a rejection whose delivery record could not be
+// loaded. A command with no delivery record is counted and offered to the
+// unrecorded-rejection handler; any other store error is returned.
+func (r *CommandRejectionRecorder) handleLoadFailure(ctx context.Context, resp *controlplaneTypes.Response, reason string, err error) error {
+	if !errors.Is(err, business.ErrCommandNotFound) {
+		return fmt.Errorf("load command record: %w", err)
+	}
+	r.count(reason)
+	if r.offerUnrecorded(ctx, resp, reason) {
+		return nil
+	}
+	r.logger.Warn("Command rejection for a command with no delivery record",
+		"command_id", logging.SanitizeLogValue(resp.CommandID),
+		"steward_id", logging.SanitizeLogValue(resp.StewardID),
+		"reason", logging.SanitizeLogValue(reason))
+	return nil
+}
+
+// offerUnrecorded passes a refusal of a command with no delivery record to the
+// unrecorded-rejection handler and reports whether the handler claimed it. A
+// duplicate_id refusal means the steward already holds the command and a
+// term_fenced refusal keeps its own handling, so neither is offered.
+func (r *CommandRejectionRecorder) offerUnrecorded(ctx context.Context, resp *controlplaneTypes.Response, reason string) bool {
+	r.mu.Lock()
+	h := r.unrecord
+	r.mu.Unlock()
+	if h == nil || reason == RejectionDuplicateID || reason == RejectionTermFenced {
+		return false
+	}
+	return h.HandleUnrecordedRejection(ctx, resp.StewardID, resp.CommandID, reason)
 }
 
 // retryFenced re-sends a term_fenced rejection the steward marked retryable with a

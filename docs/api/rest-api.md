@@ -1154,10 +1154,21 @@ request queues nothing. A queued action that is not delivered within 2 minutes e
 `GET /api/v1/runs/{run_id}` returns `kind` (`script` or `steward_action`). `GET
 /api/v1/runs/{run_id}/jobs` returns each job's `status` and, for an action, `result_code`:
 `ok`, `self_protect`, `process_changed`, `unsupported`, `not_found`, `permission_denied`,
-`failed`, `expired` or `no_result`. `result_detail` carries the controller's text for an outcome
-it assigned itself: `expired, not run` or `sent, no result reported`. The steward's raw error
+`failed`, `expired` or `no_result`. A script job carries a `result_code` only when the
+controller ended it: `rejected`, `not_delivered` or `refused`. `result_detail` carries the
+controller's text for an outcome it assigned itself: `expired, not run`, `sent, no result
+reported`, `refused: locked down`, `steward too old: it does not support this action`, or
+`rejected by steward: <reason>`, which names the steward's refusal code. The steward's raw error
 text is never returned. A `self_protect` refusal is visible only as the job `result_code`;
 there is no synchronous 409.
+
+A script job whose `execute_script` the steward refused on receipt (for example as
+`unauthenticated`) ends
+`failed` with `result_code` `rejected`, exit code 1, and `result_detail`
+`rejected by steward: <reason>`, where `<reason>` is one of the steward's refusal codes
+(`unauthenticated`, `wrong_steward`, `stale_timestamp`, `params_too_large` or
+`invalid_command`). Only the controller assigns `rejected`; nothing ran on the device, and the
+execution is not sent again. Run the command again once the cause is fixed.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
 damaged, or the script requires an API scope the run may not use) ends `failed` with `result_code`
