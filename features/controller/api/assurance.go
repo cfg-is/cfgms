@@ -359,18 +359,18 @@ var permissionAssurance = map[string]Requirement{
 		PresenceExemptRoutes: []string{"POST /api/v1/rollout/{rollout_id}/halt", "POST /api/v1/stewards/upgrade/{upgrade_id}/rollback"},
 	},
 
-	// Automation epic (Issue #5831, Epic #5421): registered once here, ahead of the routes
-	// that consume them (see knownFuturePermissions), so later stories do not edit this
-	// table. None sets AllowMachine: no API key may use any of them. The reads
-	// (automation-grant:read, automation-approval:read, content-library:read) are
-	// intentionally absent (ADR-021 Decision 2). content-approval:revoke has no presence
-	// tap: revoking approval is a de-escalation that must stay fast.
-	"automation-grant:create":  {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"automation-grant:revoke":  {Min: session.AssuranceStrong},
-	"content-approval:approve": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true},
-	"workflow:publish":         {Min: session.AssuranceStrong},
-	"content-approval:revoke":  {Min: session.AssuranceStrong},
+	// Automation epic (Issue #5831, Epic #5421). None sets AllowMachine: no API key may
+	// use any of them. The reads (automation-grant:read, automation-approval:read,
+	// content-library:read) are intentionally absent (ADR-021 Decision 2).
+	// content-approval:revoke has no presence tap: revoking approval is a de-escalation
+	// that must stay fast. content-approval:approve and :revoke each gate the script and
+	// the workflow approval routes.
+	"automation-grant:create":  {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /automation/grants
+	"automation-grant:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/grants/{id}
+	"content-approval:approve": {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /automation/approvals/scripts|workflows
+	"content-library:set-mode": {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT /automation/libraries/{kind}/mode
+	"workflow:publish":         {Min: session.AssuranceStrong},                            // POST /workflows/{id}/versions/{version}/publish/begin|finish
+	"content-approval:revoke":  {Min: session.AssuranceStrong},                            // DELETE /automation/approvals/scripts|workflows/{id}/{version}/{approval_hash}
 
 	// notify-channel:create registers a destination restricted workflow runs may
 	// notify: a tap, no machine access, as for content-library:set-mode. Removing a
