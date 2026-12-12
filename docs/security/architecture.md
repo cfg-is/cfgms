@@ -235,6 +235,11 @@ the source address.
 - Removes the session record, and with it the stored CSRF token hash.
 - Expires both `__Host-cfgms_session` and `__Host-cfgms_csrf` cookies (`Max-Age=0`).
 
+The answer is 200 only when the session record was removed. When the record cannot be
+removed (a session store error), the answer is 503 `SERVICE_UNAVAILABLE`: both cookies
+are still expired, but the session stays live, on this node as in the store. A retried
+logout with the same session cookie and CSRF token ends it.
+
 #### Audit events
 
 Every login attempt and logout emits a structured `AuditEventAuthentication` event:
@@ -244,6 +249,7 @@ Every login attempt and logout emits a structured `AuditEventAuthentication` eve
 | Passkey login success | `web.passkey.login.success` | `success` |
 | Passkey login failure (bad assertion, throttled, or expired ceremony) | `web.passkey.login.failure` | `failure` |
 | Logout | `web.logout` | `success` |
+| Logout whose revocation failed | `web.logout` | `failure` |
 
 Audit payloads carry sanitized username, tenant, outcome. Credential material
 (passkey signatures, tokens) is never included. All log lines use

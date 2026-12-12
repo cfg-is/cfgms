@@ -731,11 +731,14 @@ func (m *manager) RevokeAllForPrincipal(ctx context.Context, principalID string)
 	return revoked, nil
 }
 
-// Revoke immediately invalidates the session identified by id. Subsequent Validate
-// or Renew calls for any token belonging to this session return ErrSessionRevoked.
-// Revoke deletes all token-hash records from the durable store so revocation is
-// visible to other nodes that share the store: the Validate store-check detects
-// the missing record and returns ErrSessionRevoked on any node's next request.
+// Revoke invalidates the session identified by id by deleting all its token-hash
+// records from the durable store, so revocation is visible to every node that shares
+// the store: the Validate store-check detects the missing record and returns
+// ErrSessionRevoked on any node's next request. Revoke returns nil only when the
+// session has no durable record left; after that, Validate and Renew on this node
+// return ErrSessionRevoked. When the store delete fails, Revoke returns the error and
+// leaves the session as live on this node as it is in the store, so the caller may
+// retry.
 //
 // After a controller restart the in-memory index is empty; Revoke falls back to the
 // durable store so administrative revocation works before any Validate re-populates
@@ -767,12 +770,14 @@ func (m *manager) Revoke(ctx context.Context, id string) error {
 		ms.mu.Unlock()
 		return ErrSessionNotFound
 	}
-	ms.revoked = true
-	ms.mu.Unlock()
-	// Ignore ErrSessionNotFound: another node may have already deleted the records.
+	defer ms.mu.Unlock()
+	// The delete runs under ms.mu, as Validate's store calls do, so no request on this
+	// node passes between a successful delete and the in-memory mark. ErrSessionNotFound
+	// means another node already deleted the records: the session is gone either way.
 	if err := m.store.Delete(ctx, id); err != nil && !errors.Is(err, ErrSessionNotFound) {
 		return err
 	}
+	ms.revoked = true
 	return nil
 }
 
