@@ -92,10 +92,9 @@ func openDNADatabase(dataDir, dbPath string) (*sql.DB, error) {
 	}
 
 	// Open SQLite database (modernc.org/sqlite: pure-Go, CGO-free)
-	if err := sqlitefile.Prepare(dbPath); err != nil {
-		return nil, fmt.Errorf("failed to open SQLite database: %w", err)
-	}
-	db, err := sql.Open("sqlite", "file:"+dbPath)
+	// The bare path: with a "file:" prefix SQLite would decode %XX and cut the
+	// name at "#", and open a file outside the data directory created above.
+	db, err := sqlitefile.PrepareAndOpen(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open SQLite database: %w", err)
 	}
