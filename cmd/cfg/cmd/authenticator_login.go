@@ -525,7 +525,9 @@ func (c *APIClient) cookieValue(name string) string {
 // rotated-away value is refused with a 401 once its grace window has passed, and the
 // controller counts each such 401 as a failed authentication of the host. The
 // recovery steps after a 401 (adoptStoredEntry, loginAgain) remain for an entry that
-// changes while a request is on its way and for a session that has really ended.
+// changes while a request is on its way and for a session that has really ended. A
+// client whose own session could not be stored (notStored) takes the entry in neither
+// the read before a request nor the recovery after a 401.
 type authenticatorSession struct {
 	name          string
 	rec           *authenticatorRecord
@@ -929,10 +931,17 @@ func webSessionInvalidCode(code string) bool {
 // adoptStoredEntry is recovery step 1, the fallback after a session-invalid 401 for
 // what the read before the request (adoptNewerEntry) could not see: another cfg
 // process of this authenticator rotated or replaced the session while the request was
-// on its way, so the entry now holds a session other than the refused one.
+// on its way, so the entry now holds a session other than the refused one. A client
+// that holds a session of its own that could not be stored (notStored) never takes the
+// entry: it returns false without reading it and keeps the session it holds, so the
+// closer sessionNotStored registered for it can only log out that session, never the
+// one other processes share.
 func (s *authenticatorSession) adoptStoredEntry(string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.notStored {
+		return false
+	}
 	entry, key, _ := s.boundEntry()
 	if entry == nil || entry.Token == s.client.recoveringFrom() {
 		return false
