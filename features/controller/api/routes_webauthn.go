@@ -13,8 +13,8 @@ func init() { RegisterRoutes(registerWebAuthnRoutes) }
 func registerWebAuthnRoutes(s *Server, api *mux.Router) {
 	// WebAuthn presence-assertion endpoints (Issue #2784: step-up challenge + presence enforcement).
 	// These endpoints implement the fresh user-presence gesture (ADR-021 Decision 4) required by
-	// the permissionAssurance entries in assurance.go with RequireUserPresence: true, minus each
-	// entry's PresenceExemptRoutes; a tenant assurance-policy override can add more.
+	// every permissionAssurance entry with RequireUserPresence: true, minus each entry's
+	// PresenceExemptRoutes; a tenant assurance-policy override can add more.
 	// The principal must already hold AssuranceStrong (webauthn:assert-presence is in permissionAssurance).
 	// On success, finish mints a short-lived (presenceTokenTTL), single-use token returned to the client;
 	// the client attaches it via X-Presence-Token header on the guarded request.
