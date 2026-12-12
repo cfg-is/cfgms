@@ -57,7 +57,7 @@ A registered channel receives the step's title, message, severity, the workflow 
 
 ## Script steps outside a grant
 
-A human session takes a passkey tap to save a workflow and a tap to start one (a scoped API key holding `workflow:write` or `workflow:execute` needs no tap); the steps of a running workflow take no per-step tap. A script step runs outside a grant only from a workflow version published with a tap. The publication, not the script evaluator, covers such a step: it runs the library script pinned by `script_id` and `script_version` in the run's own tenant, and the queue refuses it at dispatch if the content changed after the step queued. The publication is verified at each start, so a scheduled, webhook or API-key run of a published version needs no tap, and risk (d) applies to it. Script steps of nested workflows and of a resumed approval tail are refused outside a grant in v1. The steward's signature check applies to these steps as to every library run.
+A human session takes a passkey tap to save a workflow and a tap to start one (a scoped API key holding `workflow:write` or `workflow:execute` needs no tap); the steps of a running workflow take no per-step tap. A script step runs outside a grant only from a workflow version published with a tap. The publication, not the script evaluator, covers such a step, because the publication binds the script content as well as the workflow's own: when the publisher taps, the controller resolves every `script_id` and `script_version` the version's script steps name in the workflow tenant's library and the passkey assertion signs each one's approval hash (content, shell, timeout and parameter schema). Publishing refuses a step whose reference does not resolve (`SCRIPT_REFERENCE_UNRESOLVED`), including a step with no `script_version`. At run time the step reads its script version from the library of the tenant that owns the workflow version and is refused with nothing queued when the publication has no binding for it or the version's approval hash now differs from the bound one: a version rewritten by any path after publication, or a version published before bindings existed (publish it again). A step that passes is pinned to that version, and the queue refuses it at dispatch if the content changed after the step queued. The publication is verified at each start, so a scheduled, webhook or API-key run of a published version needs no tap, and risk (d) applies to it. Script steps of nested workflows and of a resumed approval tail are refused outside a grant in v1. The steward's signature check applies to these steps as to every library run.
 
 ## Triggers
 
@@ -116,10 +116,10 @@ An admin account that is taken over for a short time can do what the admin can d
 
 What bounds it:
 
-- Each of those actions needs a presence tap (a passkey assertion), and publication is the assertion itself over the exact version hash. A stolen cookie or session alone does not carry the tap.
+- Each of those actions needs a presence tap (a passkey assertion), and publication is the assertion itself over the exact version hash and the approval hash of every library script version the workflow's script steps reference. A stolen cookie or session alone does not carry the tap.
 - Approval is bound to the approval hash of one exact version. A later change to the content needs a new approval.
 - The library mode is a rarely touched setting. Changing it is tapped and audited, and the audit event is written before the change is applied.
-- The controller holds no workflow-signing key, so a compromised controller cannot mint a published workflow version.
+- The controller holds no workflow-signing key, so a compromised controller cannot mint a published workflow version, and once a version is published it cannot rebind it to other script content: the script bindings are inside the signed envelope, and a script version that changes after publication stops that workflow's script step from running. The bindings are resolved by the controller when the ceremony begins; `begin` returns them, and the `workflow.publish` audit event records them.
 - The steward's own trusted keys decide whether a library script runs on the endpoint, and they are not changed by an approval.
 
 Response: revoke the grants the account created, withdraw the approvals it made (`DELETE /api/v1/automation/approvals/{kind}s/...`), set the library modes back and review `content_library.mode_change`, `content_approval.approve`, `automation_grant.create`, `script.publish` and `workflow.publish` events for the account. A script version the account published stays in the library (versions cannot be withdrawn); withdraw its approval and remove the account's `script:publish` permission or disable the account. Withdrawing the account's `workflow:publish` permission or disabling the account makes every workflow publication it signed stop verifying.
@@ -152,7 +152,7 @@ The mode is opt-in, per tenant and per library, and changing it needs a tap and 
 
 ### (d) Workflow publications have no maximum age
 
-A publication is the passkey assertion over one workflow version. The controller verifies it again at every evaluation and applies no maximum age. A publication lapses only when the version changes or moves tenant, or when the signer loses the passkey, the account or `workflow:publish` in the workflow's tenant. A version published years ago still runs while its signer is intact.
+A publication is the passkey assertion over one workflow version. The controller verifies it again at every evaluation and applies no maximum age. A publication lapses only when the version changes or moves tenant, when its stored script bindings differ from the signed ones, or when the signer loses the passkey, the account or `workflow:publish` in the workflow's tenant. A version published years ago still runs while its signer is intact.
 
 ### (e) The grant can read every script of the run tenant and the inherited libraries it can resolve
 

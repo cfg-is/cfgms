@@ -5,9 +5,11 @@ package operatorpayload
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -36,38 +38,48 @@ const workflowContentHashHexLen = 64
 
 // WorkflowVersion identifies the exact workflow version a tenant publishes. ContentHash
 // is the lowercase hex SHA-256 of the canonical YAML of the workflow definition; this
-// package takes it as input and does not compute it.
+// package takes it as input and does not compute it. ScriptBindings are the library
+// script versions the version's script steps reference, each with the approval hash of
+// the version it resolved to when the publisher tapped; they are signed with the rest.
 type WorkflowVersion struct {
-	TenantID    string
-	Name        string
-	Version     string
-	ContentHash string
+	TenantID       string
+	Name           string
+	Version        string
+	ContentHash    string
+	ScriptBindings []WorkflowScriptBinding
 }
 
-// workflowContent fixes the key order of the canonical JSON.
+// WorkflowScriptBinding binds one library script reference of a published workflow
+// version to the approval hash of the library version it resolved to. ApprovalHash is
+// a lowercase hex SHA-256; this package takes it as input and does not compute it.
+type WorkflowScriptBinding struct {
+	ScriptID      string `yaml:"script_id" json:"script_id"`
+	ScriptVersion string `yaml:"script_version" json:"script_version"`
+	ApprovalHash  string `yaml:"approval_hash" json:"approval_hash"`
+}
+
+// workflowContent fixes the key order of the canonical JSON. script_bindings is omitted
+// when there are none, so a version without script steps signs the same bytes it
+// always did.
 type workflowContent struct {
-	V           int    `json:"v"`
-	TenantID    string `json:"tenant_id"`
-	Name        string `json:"name"`
-	Version     string `json:"version"`
-	ContentHash string `json:"content_hash"`
+	V              int                     `json:"v"`
+	TenantID       string                  `json:"tenant_id"`
+	Name           string                  `json:"name"`
+	Version        string                  `json:"version"`
+	ContentHash    string                  `json:"content_hash"`
+	ScriptBindings []WorkflowScriptBinding `json:"script_bindings,omitempty"`
 }
 
 // validate rejects empty fields, control characters, invalid UTF-8, a malformed content
 // hash and tenant IDs that cannot be an envelope target.
 func (w WorkflowVersion) validate() error {
-	for _, f := range []struct{ name, value string }{
+	if err := requireWorkflowFields([][2]string{
 		{"tenant ID", w.TenantID},
 		{"name", w.Name},
 		{"version", w.Version},
 		{"content hash", w.ContentHash},
-	} {
-		if f.value == "" {
-			return fmt.Errorf("%w: workflow %s is empty", ErrInvalidEnvelope, f.name)
-		}
-		if err := rejectControlChars("workflow "+f.name, f.value); err != nil {
-			return err
-		}
+	}); err != nil {
+		return err
 	}
 	if err := requireCleanField("workflow tenant ID", w.TenantID); err != nil {
 		return err
@@ -76,13 +88,69 @@ func (w WorkflowVersion) validate() error {
 		return fmt.Errorf("%w: workflow tenant ID contains the reserved %q separator",
 			ErrInvalidEnvelope, envelopeTargetSep)
 	}
-	if len(w.ContentHash) != workflowContentHashHexLen || w.ContentHash != strings.ToLower(w.ContentHash) {
+	if !isLowerHexSHA256(w.ContentHash) {
 		return fmt.Errorf("%w: workflow content hash is not a lowercase hex SHA-256", ErrInvalidEnvelope)
 	}
-	if _, err := hex.DecodeString(w.ContentHash); err != nil {
-		return fmt.Errorf("%w: workflow content hash is not a lowercase hex SHA-256", ErrInvalidEnvelope)
+	return validateScriptBindings(w.ScriptBindings)
+}
+
+// requireWorkflowFields rejects an empty field or one with a control character or
+// invalid UTF-8. Each field is a {name, value} pair.
+func requireWorkflowFields(fields [][2]string) error {
+	for _, f := range fields {
+		if f[1] == "" {
+			return fmt.Errorf("%w: workflow %s is empty", ErrInvalidEnvelope, f[0])
+		}
+		if err := rejectControlChars("workflow "+f[0], f[1]); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// isLowerHexSHA256 reports whether s is a lowercase hex-encoded SHA-256 digest.
+func isLowerHexSHA256(s string) bool {
+	if len(s) != workflowContentHashHexLen || s != strings.ToLower(s) {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// validateScriptBindings rejects a binding with an empty or control-character field or
+// a malformed approval hash, and two bindings for the same script id and version.
+func validateScriptBindings(bindings []WorkflowScriptBinding) error {
+	seen := make(map[[2]string]bool, len(bindings))
+	for _, b := range bindings {
+		if err := requireWorkflowFields([][2]string{
+			{"script binding id", b.ScriptID},
+			{"script binding version", b.ScriptVersion},
+		}); err != nil {
+			return err
+		}
+		if !isLowerHexSHA256(b.ApprovalHash) {
+			return fmt.Errorf("%w: workflow script binding hash is not a lowercase hex SHA-256", ErrInvalidEnvelope)
+		}
+		key := [2]string{b.ScriptID, b.ScriptVersion}
+		if seen[key] {
+			return fmt.Errorf("%w: workflow script binding is duplicated", ErrInvalidEnvelope)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// sortedScriptBindings returns a copy of bindings in canonical order: by script id, then
+// version. The order bindings are given in never changes the signed bytes.
+func sortedScriptBindings(bindings []WorkflowScriptBinding) []WorkflowScriptBinding {
+	if len(bindings) == 0 {
+		return nil
+	}
+	out := slices.Clone(bindings)
+	slices.SortFunc(out, func(a, b WorkflowScriptBinding) int {
+		return cmp.Or(cmp.Compare(a.ScriptID, b.ScriptID), cmp.Compare(a.ScriptVersion, b.ScriptVersion))
+	})
+	return out
 }
 
 // WorkflowContent returns the deterministic canonical JSON an operator signs as
@@ -96,11 +164,12 @@ func WorkflowContent(w WorkflowVersion) ([]byte, error) {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(workflowContent{
-		V:           workflowContentVersion,
-		TenantID:    w.TenantID,
-		Name:        w.Name,
-		Version:     w.Version,
-		ContentHash: w.ContentHash,
+		V:              workflowContentVersion,
+		TenantID:       w.TenantID,
+		Name:           w.Name,
+		Version:        w.Version,
+		ContentHash:    w.ContentHash,
+		ScriptBindings: sortedScriptBindings(w.ScriptBindings),
 	}); err != nil {
 		return nil, fmt.Errorf("%w: encode workflow: %v", ErrInvalidEnvelope, err)
 	}

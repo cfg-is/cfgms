@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/testutil/webauthntest"
 )
 
@@ -37,6 +39,7 @@ type publishFixture struct {
 	credID   []byte
 	counter  uint32
 	nextSess int
+	library  *script.TenantScriptRepository
 }
 
 func newPublishFixture(t *testing.T) *publishFixture {
@@ -56,9 +59,12 @@ func newPublishFixture(t *testing.T) *publishFixture {
 
 	h, configStore := newTestWorkflowHandler(t)
 	server.workflowHandler = h
+	library, err := script.NewTenantScriptRepository(configStore)
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
 	return &publishFixture{
 		server: server, handler: h, username: username, priv: priv, credID: credID,
-		store: workflow.NewWorkflowStore(configStore, publishTenant),
+		store: workflow.NewWorkflowStore(configStore, publishTenant), library: library,
 	}
 }
 
@@ -395,4 +401,159 @@ func TestWorkflowPublish_SignerWithoutPermissionCannotBegin(t *testing.T) {
 	f.mutateAccount(t, func(a *account) { a.Permissions = nil })
 	rec := f.call(t, "begin", "1.0.0", "noperm-sess", publishTenant, nil)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+// seedSteps stores a version whose steps are steps.
+func (f *publishFixture) seedSteps(t *testing.T, version string, steps ...workflow.Step) {
+	t.Helper()
+	vw := publishTestWorkflow(version)
+	vw.Steps = steps
+	require.NoError(t, f.store.StoreWorkflow(context.Background(), vw))
+}
+
+func (f *publishFixture) libraryScript(t *testing.T, id, version, content string) {
+	t.Helper()
+	_, err := f.library.Publish(context.Background(), publishTenant, script.PublishInput{
+		Metadata: script.PublishMetadata{ID: id, Name: "Script " + id, Version: version,
+			Platform: []string{"linux"}, Shell: script.ShellBash},
+		Content: content,
+	}, script.PublishOptions{BeforeStore: func(*script.VersionedScript) error { return nil }})
+	require.NoError(t, err)
+}
+
+func publishScriptStep(name, id, version string) workflow.Step {
+	return workflow.Step{Name: name, Type: workflow.StepTypeScript,
+		Config: map[string]interface{}{"script_id": id, "script_version": version}}
+}
+
+func publishErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var resp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp.Error.Code
+}
+
+func TestWorkflowPublish_UnresolvedScriptReferenceRefused(t *testing.T) {
+	cases := map[string]workflow.Step{
+		"script version not in library": publishScriptStep("run", "ghost", "1.0.0"),
+		"empty script version":          publishScriptStep("run", "ghost", ""),
+		"nested unresolved": {Name: "wrap", Type: workflow.StepTypeSequential,
+			Steps: []workflow.Step{publishScriptStep("run", "ghost", "latest")}},
+	}
+	for name, step := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newPublishFixture(t)
+			f.seedSteps(t, "1.0.0", step)
+
+			rec := f.call(t, "begin", "1.0.0", "unresolved-sess", publishTenant, nil)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Equal(t, "SCRIPT_REFERENCE_UNRESOLVED", publishErrorCode(t, rec))
+			assert.NotContains(t, rec.Body.String(), "ghost", "the refusal does not echo the reference")
+
+			// No ceremony was created: finish on the same web session finds none.
+			fin := f.call(t, "finish", "1.0.0", "unresolved-sess", publishTenant, bytes.NewReader([]byte("{}")))
+			assert.Equal(t, http.StatusBadRequest, fin.Code)
+			assert.Equal(t, "NO_ACTIVE_PUBLISH_SESSION", publishErrorCode(t, fin))
+			assert.Nil(t, f.stored(t, "1.0.0").Publication)
+		})
+	}
+}
+
+func TestWorkflowPublish_RecordsScriptBindings(t *testing.T) {
+	f := newPublishFixture(t)
+	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho alpha\n")
+	f.libraryScript(t, "beta", "2.3.0", "#!/bin/bash\necho beta\n")
+	f.seedSteps(t, "1.0.0", publishScriptStep("a", "alpha", "1.0.0"), publishScriptStep("b", "beta", "2.3.0"))
+
+	f.nextSess++
+	sess := "bindings-sess"
+	rec := f.call(t, "begin", "1.0.0", sess, publishTenant, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var begin struct {
+		Data WorkflowPublishBeginResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &begin))
+	fin := f.call(t, "finish", "1.0.0", sess, publishTenant,
+		f.assertion(t, begin.Data.Assertion.Response.Challenge.String(), 0x05))
+	require.Equal(t, http.StatusOK, fin.Code, fin.Body.String())
+
+	want := make([]workflow.ScriptBinding, 0, 2)
+	for _, ref := range [][2]string{{"alpha", "1.0.0"}, {"beta", "2.3.0"}} {
+		vs, err := f.library.GetForTenant(publishTenant, ref[0], ref[1])
+		require.NoError(t, err)
+		want = append(want, workflow.ScriptBinding{ScriptID: ref[0], ScriptVersion: ref[1],
+			ApprovalHash: script.ScriptApprovalHash(publishTenant, vs)})
+	}
+	published := f.stored(t, "1.0.0")
+	require.NotNil(t, published.Publication)
+	assert.ElementsMatch(t, want, published.Publication.ScriptBindings)
+	assert.ElementsMatch(t, want, begin.Data.ScriptBindings)
+	assert.NoError(t, f.verify(t, published))
+
+	require.NoError(t, f.server.auditManager.Flush(context.Background()))
+	entries, err := f.server.auditManager.QueryEntries(context.Background(), &business.AuditFilter{})
+	require.NoError(t, err)
+	var audited []*business.AuditEntry
+	for _, e := range entries {
+		if e.Action == workflowPublishAuditAction {
+			audited = append(audited, e)
+		}
+	}
+	require.Len(t, audited, 1, "one workflow.publish event")
+	rawDetails, err := json.Marshal(audited[0].Details["script_bindings"])
+	require.NoError(t, err)
+	var auditedBindings []workflow.ScriptBinding
+	require.NoError(t, json.Unmarshal(rawDetails, &auditedBindings))
+	assert.ElementsMatch(t, want, auditedBindings, "the audit event carries the signed bindings")
+
+	tampered := f.stored(t, "1.0.0")
+	tampered.Publication.ScriptBindings[0].ApprovalHash = strings.Repeat("0", 64)
+	assert.Error(t, f.verify(t, tampered), "a changed binding no longer verifies")
+}
+
+func TestWorkflowPublish_BeginReturnsEmptyBindingsForNoScriptSteps(t *testing.T) {
+	f := newPublishFixture(t)
+	f.seed(t, "1.0.0")
+	rec := f.call(t, "begin", "1.0.0", "plain-sess", publishTenant, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"script_bindings":[]`)
+}
+
+func TestWorkflowPublish_LibraryChangeBetweenBeginAndFinishRefused(t *testing.T) {
+	f := newPublishFixture(t)
+	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho original\n")
+	f.seedSteps(t, "1.0.0", publishScriptStep("a", "alpha", "1.0.0"))
+
+	challenge := f.begin(t, "1.0.0", "swap-sess")
+
+	repo, err := f.library.ForTenant(publishTenant)
+	require.NoError(t, err)
+	require.NoError(t, repo.Delete("alpha", "1.0.0"))
+	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho swapped\n")
+
+	fin := f.call(t, "finish", "1.0.0", "swap-sess", publishTenant, f.assertion(t, challenge, 0x05))
+	require.Equal(t, http.StatusConflict, fin.Code, fin.Body.String())
+	assert.Equal(t, "VERSION_CHANGED", publishErrorCode(t, fin))
+	assert.Nil(t, f.stored(t, "1.0.0").Publication)
+}
+
+func TestWorkflowPublish_LibraryScriptRemovedBetweenBeginAndFinishRefused(t *testing.T) {
+	f := newPublishFixture(t)
+	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho original\n")
+	f.seedSteps(t, "1.0.0", publishScriptStep("a", "alpha", "1.0.0"))
+
+	challenge := f.begin(t, "1.0.0", "gone-sess")
+
+	repo, err := f.library.ForTenant(publishTenant)
+	require.NoError(t, err)
+	require.NoError(t, repo.Delete("alpha", "1.0.0"))
+
+	fin := f.call(t, "finish", "1.0.0", "gone-sess", publishTenant, f.assertion(t, challenge, 0x05))
+	require.Equal(t, http.StatusBadRequest, fin.Code, fin.Body.String())
+	assert.Equal(t, "SCRIPT_REFERENCE_UNRESOLVED", publishErrorCode(t, fin))
+	assert.Nil(t, f.stored(t, "1.0.0").Publication)
 }

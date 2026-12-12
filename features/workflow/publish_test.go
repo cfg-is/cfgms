@@ -5,12 +5,19 @@ package workflow
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
 
 func publishSample() *VersionedWorkflow {
@@ -27,22 +34,22 @@ func allowAll(context.Context, string, string, string) bool { return true }
 func TestPublicationEnvelope_BindsTenantVersionAndContent(t *testing.T) {
 	exp := time.Unix(1_800_000_000, 0).UTC()
 	vw := publishSample()
-	base, hash, err := PublicationEnvelope("tenant-a", vw, "n", exp)
+	base, hash, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tenant-a"}, base.Targets)
 
-	again, hash2, err := PublicationEnvelope("tenant-a", vw, "n", exp)
+	again, hash2, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
 	require.NoError(t, err)
 	assert.Equal(t, base, again)
 	assert.Equal(t, hash, hash2)
 
-	other, _, err := PublicationEnvelope("tenant-b", vw, "n", exp)
+	other, _, err := PublicationEnvelope("tenant-b", vw, nil, "n", exp)
 	require.NoError(t, err)
 	assert.NotEqual(t, base.Targets, other.Targets)
 	assert.NotEqual(t, base.Content, other.Content)
 
 	vw.Steps[0].Name = "edited"
-	edited, hash3, err := PublicationEnvelope("tenant-a", vw, "n", exp)
+	edited, hash3, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
 	require.NoError(t, err)
 	assert.NotEqual(t, hash, hash3)
 	assert.NotEqual(t, base.Content, edited.Content)
@@ -56,7 +63,7 @@ func TestVerifyPublication_Refusals(t *testing.T) {
 	assert.ErrorIs(t, err, ErrPublicationInvalid, "an unpublished version is refused")
 
 	exp := time.Unix(1_800_000_000, 0).UTC()
-	_, hash, err := PublicationEnvelope("tenant-a", vw, "n", exp)
+	_, hash, err := PublicationEnvelope("tenant-a", vw, nil, "n", exp)
 	require.NoError(t, err)
 	vw.Publication = &Publication{ContentHash: hash, Nonce: "n", ExpiresAt: exp, SignerAccountID: "acct"}
 
@@ -92,4 +99,49 @@ func TestPublication_SurvivesStorageRoundTripAndDoesNotChangeTheHash(t *testing.
 	require.NotNil(t, back.Publication)
 	assert.True(t, vw.Publication.ExpiresAt.Equal(back.Publication.ExpiresAt))
 	assert.Equal(t, vw.Publication.Signature, back.Publication.Signature)
+}
+
+func TestVerifyPublication_BindingsAreSigned(t *testing.T) {
+	hashA := strings.Repeat("aa", 32)
+	hashB := strings.Repeat("bb", 32)
+	signed := []ScriptBinding{
+		{ScriptID: "s1", ScriptVersion: "1.0.0", ApprovalHash: hashA},
+		{ScriptID: "s2", ScriptVersion: "2.0.0", ApprovalHash: hashB},
+	}
+	pub := newEnginePublisher(t)
+	vw := versionOf(Workflow{Name: "bound", Steps: []Step{scriptStep("a"), scriptStep("b")}}, 1)
+
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, signed, "nonce-1", expires)
+	require.NoError(t, err)
+	challenge, err := operatorpayload.ChallengeHash(env)
+	require.NoError(t, err)
+	sig, err := ecdsa.SignASN1(rand.Reader, pub.key, challenge[:])
+	require.NoError(t, err)
+	vw.Publication = &Publication{
+		ContentHash: hash, Nonce: "nonce-1", ExpiresAt: expires, ScriptBindings: signed,
+		Signature: base64.RawURLEncoding.EncodeToString(sig), SignerAccountID: pub.accountID, SignedAt: time.Now().UTC(),
+	}
+	verify := func() error {
+		return VerifyPublication(context.Background(), approvalTestTenant, vw,
+			func(context.Context, string) (PublicationSigner, error) { return pub, nil }, allowAll)
+	}
+	require.NoError(t, verify())
+
+	mutations := map[string][]ScriptBinding{
+		"changed hash": {{ScriptID: "s1", ScriptVersion: "1.0.0", ApprovalHash: hashB}, signed[1]},
+		"added":        append(append([]ScriptBinding(nil), signed...), ScriptBinding{ScriptID: "s3", ScriptVersion: "1.0.0", ApprovalHash: hashA}),
+		"removed":      signed[:1],
+		"none":         nil,
+	}
+	for name, bindings := range mutations {
+		t.Run(name, func(t *testing.T) {
+			saved := vw.Publication.ScriptBindings
+			t.Cleanup(func() { vw.Publication.ScriptBindings = saved })
+			vw.Publication.ScriptBindings = bindings
+			err := verify()
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrPublicationInvalid), "got %v", err)
+		})
+	}
 }

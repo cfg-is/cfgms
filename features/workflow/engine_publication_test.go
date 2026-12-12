@@ -60,8 +60,14 @@ func (p *enginePublisher) VerifyAssertion(envelope operatorpayload.Envelope, pub
 
 func (p *enginePublisher) publish(t *testing.T, vw *VersionedWorkflow) {
 	t.Helper()
+	p.publishBound(t, vw, nil)
+}
+
+// publishBound signs vw's envelope with bindings and stores them in the Publication.
+func (p *enginePublisher) publishBound(t *testing.T, vw *VersionedWorkflow, bindings []ScriptBinding) {
+	t.Helper()
 	expires := time.Now().Add(time.Hour).UTC()
-	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, "nonce-1", expires)
+	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, bindings, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)
@@ -70,6 +76,7 @@ func (p *enginePublisher) publish(t *testing.T, vw *VersionedWorkflow) {
 	vw.Publication = &Publication{
 		ContentHash: hash, Nonce: "nonce-1", ExpiresAt: expires,
 		Signature: base64.RawURLEncoding.EncodeToString(sig), SignerAccountID: p.accountID, SignedAt: time.Now().UTC(),
+		ScriptBindings: bindings,
 	}
 }
 
@@ -486,4 +493,63 @@ func TestContainsScriptStep(t *testing.T) {
 	for name, steps := range scriptLocations() {
 		assert.True(t, containsScriptStep(steps), name)
 	}
+}
+
+// The engine hands the run the bindings of the Publication it verified, and nothing
+// when the Publication does not verify or the run is restricted.
+func TestPublication_EngineSetsPublishedScriptsFromVerifiedPublication(t *testing.T) {
+	bindings := []ScriptBinding{{
+		ScriptID: "inventory", ScriptVersion: "1.0.0",
+		ApprovalHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}}
+
+	t.Run("verified publication", func(t *testing.T) {
+		h := newPublicationHarness(t)
+		vw := versionOf(Workflow{Name: "published", Steps: []Step{scriptStep("s")}}, 1)
+		h.publisher.publishBound(t, vw, bindings)
+
+		exec := h.run(t, vw)
+
+		require.True(t, exec.PublicationVerified)
+		assert.Equal(t, bindings, exec.PublishedScripts)
+	})
+
+	t.Run("tampered bindings do not verify", func(t *testing.T) {
+		h := newPublicationHarness(t)
+		vw := versionOf(Workflow{Name: "published", Steps: []Step{scriptStep("s")}}, 1)
+		h.publisher.publishBound(t, vw, bindings)
+		vw.Publication.ScriptBindings = []ScriptBinding{{
+			ScriptID: "inventory", ScriptVersion: "1.0.0",
+			ApprovalHash: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+		}}
+
+		_, err := h.start(vw)
+
+		require.ErrorIs(t, err, ErrScriptStepNotRestricted)
+	})
+
+	t.Run("publication that does not verify", func(t *testing.T) {
+		h := newPublicationHarness(t)
+		vw := versionOf(Workflow{Name: "published", Steps: []Step{delayStep("only", time.Millisecond)}}, 1)
+		h.publisher.publishBound(t, vw, bindings)
+		vw.Publication.Signature = base64.RawURLEncoding.EncodeToString([]byte("not a signature"))
+
+		exec := h.run(t, vw)
+
+		assert.False(t, exec.PublicationVerified)
+		assert.Nil(t, exec.PublishedScripts)
+	})
+
+	t.Run("restricted run", func(t *testing.T) {
+		h := newPublicationHarness(t)
+		vw := versionOf(Workflow{Name: "grant", Steps: []Step{scriptStep("s")}}, 1)
+		h.publisher.publishBound(t, vw, bindings)
+
+		exec, err := h.engine.ExecuteRestrictedWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil,
+			RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: approvalTestTenant})
+		require.NoError(t, err)
+		waitForWorkflowCompletion(t, exec, 5*time.Second)
+
+		assert.Nil(t, exec.PublishedScripts)
+	})
 }

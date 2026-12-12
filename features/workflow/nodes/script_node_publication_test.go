@@ -35,6 +35,8 @@ type testPublisher struct {
 	key       *ecdsa.PrivateKey
 	accountID string
 	holdsPerm atomic.Bool
+	// library is the tenant script library the publisher binds script steps against.
+	library script.TenantScriptResolver
 }
 
 func newTestPublisher(t *testing.T) *testPublisher {
@@ -63,11 +65,20 @@ func (p *testPublisher) VerifyAssertion(envelope operatorpayload.Envelope, pub *
 	return nil
 }
 
-// publish signs vw in tenantID and stores the Publication on it.
+// publish signs vw in tenantID and stores the Publication on it, binding the library
+// script versions its script steps reference as they are in tenantID's library now.
 func (p *testPublisher) publish(t *testing.T, tenantID string, vw *workflow.VersionedWorkflow) {
 	t.Helper()
+	bindings, err := workflow.ResolveScriptBindings(tenantID, vw, p.library)
+	require.NoError(t, err)
+	p.publishBound(t, tenantID, vw, bindings)
+}
+
+// publishBound signs vw in tenantID with exactly the given script bindings.
+func (p *testPublisher) publishBound(t *testing.T, tenantID string, vw *workflow.VersionedWorkflow, bindings []workflow.ScriptBinding) {
+	t.Helper()
 	expires := time.Now().Add(time.Hour).UTC()
-	env, hash, err := workflow.PublicationEnvelope(tenantID, vw, "nonce-1", expires)
+	env, hash, err := workflow.PublicationEnvelope(tenantID, vw, bindings, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)
@@ -76,6 +87,7 @@ func (p *testPublisher) publish(t *testing.T, tenantID string, vw *workflow.Vers
 	vw.Publication = &workflow.Publication{
 		ContentHash: hash, Nonce: "nonce-1", ExpiresAt: expires,
 		Signature: base64.RawURLEncoding.EncodeToString(sig), SignerAccountID: p.accountID, SignedAt: time.Now().UTC(),
+		ScriptBindings: bindings,
 	}
 }
 
@@ -110,6 +122,7 @@ type publishedFixture struct {
 func newPublishedFixture(t *testing.T) *publishedFixture {
 	t.Helper()
 	f := &publishedFixture{restrictedFixture: newRestrictedFixture(t), publisher: newTestPublisher(t)}
+	f.publisher.library = f.repo
 	f.put(t, rsRunTenant, "inventory", "echo inventory\n")
 	f.put(t, rsRunTenant, "patch-check", "echo patch\n")
 	f.engine = workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
@@ -346,10 +359,16 @@ func TestPublished_StepRefusals(t *testing.T) {
 	executor.SetExecutionQueue(f.queue)
 	executor.SetFleetQuery(fleetOf(map[string]string{rsDevice: rsRunTenant, "dev-of-client-2": "client-2"}))
 
+	// The publication binds inventory 1.0.0, so a refusal below is the step's own.
+	bound, err := workflow.ResolveScriptBindings(rsRunTenant, &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+	}, f.repo)
+	require.NoError(t, err)
+
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
 			exec := &workflow.WorkflowExecution{
-				ID: "exec-1", TenantID: rsRunTenant, PublicationVerified: true,
+				ID: "exec-1", TenantID: rsRunTenant, PublicationVerified: true, PublishedScripts: bound,
 				StepResults: map[string]workflow.StepResult{}, Variables: map[string]interface{}{}, Done: make(chan struct{}),
 			}
 
@@ -372,7 +391,10 @@ func TestPublished_LibraryIsTheExecutionTenants(t *testing.T) {
 	vw := &workflow.VersionedWorkflow{
 		Workflow: workflow.Workflow{Name: "cross", Steps: []workflow.Step{publishedStep("collect", "other-only")}},
 	}
-	f.publisher.publish(t, rsRunTenant, vw)
+	// The reference resolves only in client-2's library, so it is bound there.
+	bindings, err := workflow.ResolveScriptBindings("client-2", vw, f.repo)
+	require.NoError(t, err)
+	f.publisher.publishBound(t, rsRunTenant, vw, bindings)
 
 	exec, err := f.start(t, vw)
 	require.NoError(t, err)
@@ -524,7 +546,10 @@ func TestPublished_RunTenantOnlyScriptIsNotFoundForOwnerVersion(t *testing.T) {
 		Workflow:        workflow.Workflow{Name: "msp-owned", Steps: []workflow.Step{publishedStep("collect", "patch-check")}},
 		SemanticVersion: workflow.SemanticVersion{Major: 1},
 	}
-	f.publisher.publish(t, rsOwnerTenant, vw)
+	// "patch-check" exists only in the run tenant's library, so it is bound there.
+	bindings, err := workflow.ResolveScriptBindings(rsRunTenant, vw, f.repo)
+	require.NoError(t, err)
+	f.publisher.publishBound(t, rsOwnerTenant, vw, bindings)
 
 	exec, err := f.startOwnedBy(t, vw, rsOwnerTenant)
 	require.NoError(t, err)
@@ -628,4 +653,40 @@ func TestPublished_OwnerTenantStepOutputRecordsOwnersHash(t *testing.T) {
 	assert.Equal(t, ownerHash, out["script_hash"], "the hash is the owner tenant's library object")
 	assert.NotEqual(t, ownerLatest, out["script_hash"])
 	assert.Equal(t, "1.0.0", out["script_version"])
+}
+
+// publishedOneStep is a one-step version running inventory 1.0.0, owned by the run tenant.
+func publishedOneStep() *workflow.VersionedWorkflow {
+	return &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "bound", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+}
+
+// runRefused starts vw and asserts the script step was refused with nothing queued,
+// returning the execution error.
+func (f *publishedFixture) runRefused(t *testing.T, vw *workflow.VersionedWorkflow) string {
+	t.Helper()
+	exec, err := f.start(t, vw)
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	assert.True(t, exec.PublicationVerified, "the publication verified; the step refused on its binding")
+	assert.Zero(t, f.queued(), "a refused step leaves nothing queued")
+	res, ok := exec.GetStepResults()["s0"]
+	require.True(t, ok, "the refused step records a result")
+	assert.Equal(t, workflow.StatusFailed, res.Status)
+	return exec.GetError()
+}
+
+// rewrite replaces inventory 1.0.0 in the tenant's library with the same content
+// after mutate changed its metadata.
+func (f *publishedFixture) rewrite(t *testing.T, tenant string, mutate func(*script.VersionedScript)) {
+	t.Helper()
+	gr, err := f.repo.ForTenant(tenant)
+	require.NoError(t, err)
+	require.NoError(t, gr.Delete("inventory", "1.0.0"))
+	vs := libraryScript("inventory", "echo inventory\n")
+	mutate(vs)
+	require.NoError(t, gr.Create(vs))
 }

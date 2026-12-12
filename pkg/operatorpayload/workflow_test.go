@@ -148,3 +148,108 @@ func TestWorkflowContent_ExactForm(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`"}`, string(got))
 }
+
+func testBindings() []WorkflowScriptBinding {
+	return []WorkflowScriptBinding{
+		{ScriptID: "b-script", ScriptVersion: "1.0.0", ApprovalHash: strings.Repeat("11", 32)},
+		{ScriptID: "a-script", ScriptVersion: "2.1.0", ApprovalHash: strings.Repeat("22", 32)},
+	}
+}
+
+func workflowChallenge(t *testing.T, w WorkflowVersion) (Envelope, [32]byte) {
+	t.Helper()
+	e, err := WorkflowEnvelope(w, "n", testWorkflowExpiry)
+	require.NoError(t, err)
+	h, err := ChallengeHash(e)
+	require.NoError(t, err)
+	return e, h
+}
+
+func TestWorkflowEnvelope_ScriptBindingsChangeContent(t *testing.T) {
+	baseEnv, baseHash := workflowChallenge(t, testWorkflow())
+
+	bound := testWorkflow()
+	bound.ScriptBindings = testBindings()
+	env, hash := workflowChallenge(t, bound)
+	assert.NotEqual(t, baseHash, hash)
+	assert.NotEqual(t, string(baseEnv.Content), string(env.Content))
+	assert.Contains(t, string(env.Content), `"script_bindings"`)
+
+	mutations := map[string]func([]WorkflowScriptBinding) []WorkflowScriptBinding{
+		"hash": func(b []WorkflowScriptBinding) []WorkflowScriptBinding {
+			b[0].ApprovalHash = strings.Repeat("33", 32)
+			return b
+		},
+		"version": func(b []WorkflowScriptBinding) []WorkflowScriptBinding { b[0].ScriptVersion = "1.0.1"; return b },
+		"id":      func(b []WorkflowScriptBinding) []WorkflowScriptBinding { b[0].ScriptID = "c-script"; return b },
+		"removed": func(b []WorkflowScriptBinding) []WorkflowScriptBinding { return b[:1] },
+		"added": func(b []WorkflowScriptBinding) []WorkflowScriptBinding {
+			return append(b, WorkflowScriptBinding{ScriptID: "z", ScriptVersion: "1.0.0", ApprovalHash: strings.Repeat("44", 32)})
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.ScriptBindings = mutate(testBindings())
+			_, h := workflowChallenge(t, w)
+			assert.NotEqual(t, hash, h)
+		})
+	}
+}
+
+func TestWorkflowEnvelope_ScriptBindingOrderDoesNotChangeBytes(t *testing.T) {
+	a := testWorkflow()
+	a.ScriptBindings = testBindings()
+	b := testWorkflow()
+	b.ScriptBindings = testBindings()
+	b.ScriptBindings[0], b.ScriptBindings[1] = b.ScriptBindings[1], b.ScriptBindings[0]
+
+	ea, ha := workflowChallenge(t, a)
+	eb, hb := workflowChallenge(t, b)
+	assert.Equal(t, string(ea.Content), string(eb.Content))
+	assert.Equal(t, ha, hb)
+	assert.Equal(t, "b-script", a.ScriptBindings[0].ScriptID, "the caller's slice is not reordered")
+}
+
+func TestWorkflowEnvelope_NoBindingsIsByteIdenticalToBefore(t *testing.T) {
+	want, err := os.ReadFile("testdata/workflow_content.golden")
+	require.NoError(t, err)
+	for name, bindings := range map[string][]WorkflowScriptBinding{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.ScriptBindings = bindings
+			e, _ := workflowChallenge(t, w)
+			assert.Equal(t, string(want), string(e.Content))
+			assert.NotContains(t, string(e.Content), "script_bindings")
+		})
+	}
+}
+
+func TestWorkflowEnvelope_ScriptBindingsRefused(t *testing.T) {
+	good := WorkflowScriptBinding{ScriptID: "a", ScriptVersion: "1.0.0", ApprovalHash: strings.Repeat("11", 32)}
+	with := func(mut func(*WorkflowScriptBinding)) []WorkflowScriptBinding {
+		b := good
+		mut(&b)
+		return []WorkflowScriptBinding{b}
+	}
+	cases := map[string][]WorkflowScriptBinding{
+		"duplicate":      {good, good},
+		"empty id":       with(func(b *WorkflowScriptBinding) { b.ScriptID = "" }),
+		"empty version":  with(func(b *WorkflowScriptBinding) { b.ScriptVersion = "" }),
+		"empty hash":     with(func(b *WorkflowScriptBinding) { b.ApprovalHash = "" }),
+		"short hash":     with(func(b *WorkflowScriptBinding) { b.ApprovalHash = "abcd" }),
+		"uppercase hash": with(func(b *WorkflowScriptBinding) { b.ApprovalHash = strings.Repeat("AB", 32) }),
+		"non-hex hash":   with(func(b *WorkflowScriptBinding) { b.ApprovalHash = strings.Repeat("zz", 32) }),
+		"control char":   with(func(b *WorkflowScriptBinding) { b.ScriptID = "a\nb" }),
+	}
+	for name, bindings := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.ScriptBindings = bindings
+			_, err := WorkflowEnvelope(w, "n", testWorkflowExpiry)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+			_, err = WorkflowContent(w)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+		})
+	}
+}
