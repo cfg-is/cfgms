@@ -363,38 +363,106 @@ func (s *Server) authRunAccess(w http.ResponseWriter, r *http.Request) (principa
 	return principal, tenantID, true
 }
 
-// resolveAuthorizedRunTargets resolves an ad-hoc run's targets — the filter
-// scoped to the caller's tenant — and returns exactly the devices to dispatch,
-// so the list authorized here is the list synthesized, with no second fleet
-// search in between (Issue #4554).
-//
-// For a caller subject to ADR-025's tenant-crossing boundary (a root-scoped
+// resolveAuthorizedRunTargets resolves an ad-hoc command run's targets within
+// the caller's tenant subtree (scopeRunTargetFilter), authorizes them
+// (searchAuthorizedRunTargets) and refuses a selector that matched no steward
+// (requireMatchedRunTargets), so the list authorized here is the list
+// synthesized, with no second fleet search in between (Issue #4554), and a run
+// is never created without a job. It writes the response and returns ok=false
+// on refusal.
+func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
+	s.scopeRunTargetFilter(r.Context(), &filter, tenantID)
+	devices, ok := s.searchAuthorizedRunTargets(w, r, principal, filter)
+	if !ok || !s.requireMatchedRunTargets(w, devices) {
+		return nil, false
+	}
+	return devices, true
+}
+
+// scopeRunTargetFilter scopes an operator run's target search to tenantID and
+// the tenants beneath it (scopeFilterToTenantSubtree): the same set
+// POST /api/v1/fleet/resolve and POST /api/v1/operator-payload/sign/begin
+// resolve for a tenant-scoped caller. The noTenantScope sentinel resolves to no
+// descendants and matches no steward. A root caller (tenantID "") stays
+// unscoped; its matches pass the crossing check in searchAuthorizedRunTargets.
+func (s *Server) scopeRunTargetFilter(ctx context.Context, filter *fleet.Filter, tenantID string) {
+	if tenantID != "" { //architecture:allow-root-scope -- builds the query filter only; a root caller's targets pass authorizeRunTargetTenants
+		s.scopeFilterToTenantSubtree(ctx, filter, tenantID)
+	}
+}
+
+// searchAuthorizedRunTargets searches the stewards the filter matches, as the
+// caller scoped it, and authorizes them against ADR-025's tenant-crossing
+// boundary (authorizeRunTargetTenants). It writes the response and returns
+// ok=false on refusal; an empty result is not refused here.
+func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, filter fleet.Filter) ([]fleet.StewardResult, bool) {
+	if s.fleetQuery == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	devices, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	if !s.authorizeRunTargetTenants(w, r, principal, devices) {
+		return nil, false
+	}
+	return devices, true
+}
+
+// requireMatchedRunTargets refuses a run whose target selector matched no
+// steward with 400 NO_TARGETS_MATCHED, as POST
+// /api/v1/operator-payload/sign/begin does, so no run, job or queue entry is
+// created. It writes the response and returns false on refusal.
+func (s *Server) requireMatchedRunTargets(w http.ResponseWriter, devices []fleet.StewardResult) bool {
+	if len(devices) == 0 {
+		s.writeErrorResponse(w, http.StatusBadRequest, "selector matched no stewards", "NO_TARGETS_MATCHED")
+		return false
+	}
+	return true
+}
+
+// requireAPIScopedRunInRunTenant refuses a run of a script that declares
+// required_api_scope when a matched steward is not in the run's tenant. The
+// dispatcher gives such a script's steward a relay API grant on the run's tenant
+// (createRunGrant reads the tenant_id synthesis stamps from the run), so a
+// steward in a descendant tenant would hold an API grant on its parent tenant.
+// It answers 403 API_SCOPE_TENANT_MISMATCH, so nothing is created, and returns
+// false; a script without required_api_scope is not limited here.
+func (s *Server) requireAPIScopedRunInRunTenant(w http.ResponseWriter, tenantID string, requiredAPIScope []string, devices []fleet.StewardResult) bool {
+	if len(requiredAPIScope) == 0 {
+		return true
+	}
+	for _, device := range devices {
+		if device.TenantID != tenantID {
+			s.writeErrorResponse(w, http.StatusForbidden,
+				"A script that needs API access runs only on stewards of the run's tenant", "API_SCOPE_TENANT_MISMATCH")
+			return false
+		}
+	}
+	return true
+}
+
+// authorizeRunTargetTenants applies ADR-025's tenant-crossing boundary to a
+// run's matched stewards. For a caller subject to the boundary (a root-scoped
 // principal) every matched steward's tenant must pass authorizeTenantAccess:
 // the root tenant itself, or a tenant covered by an active crossing. A steward
 // with no tenant is denied. A run that would reach any other tenant is refused
 // whole, never silently narrowed: the crossing challenge when a crossing would
 // admit it, 404 otherwise. Each tenant decision is evaluated (and audited)
 // through authorizeTenantAccess, as for config push. Callers not subject to the
-// boundary keep their existing checks.
+// boundary keep their existing checks; a tenant-scoped caller's matches are in
+// its subtree by construction of the search filter.
 //
-// It writes the response and returns ok=false on refusal.
-func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
-	if s.fleetQuery == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
-		return nil, false
-	}
-	filter.TenantID = tenantID
-	devices, err := s.fleetQuery.Search(r.Context(), filter)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
-		return nil, false
-	}
+// It writes the response and returns false on refusal.
+func (s *Server) authorizeRunTargetTenants(w http.ResponseWriter, r *http.Request, principal *Principal, devices []fleet.StewardResult) bool {
 	if !subjectToTenantCrossingBoundary(principal) {
-		return devices, true
+		return true
 	}
 	if s.tenantManager == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
-		return nil, false
+		return false
 	}
 	checked := make(map[string]bool, len(devices))
 	for _, device := range devices {
@@ -402,7 +470,7 @@ func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Requ
 			// authorizeTenantAccess treats an empty resource tenant as allowed; a
 			// dispatch target must belong to a tenant, so deny it here.
 			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			return nil, false
+			return false
 		}
 		if checked[device.TenantID] {
 			continue
@@ -412,13 +480,13 @@ func (s *Server) resolveAuthorizedRunTargets(w http.ResponseWriter, r *http.Requ
 		case tenantAuthAllowed:
 		case tenantAuthNeedsCrossing:
 			s.writeTenantCrossingChallenge(w, device.TenantID)
-			return nil, false
+			return false
 		default:
 			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			return nil, false
+			return false
 		}
 	}
-	return devices, true
+	return true
 }
 
 // runAccess decides whether the caller may read/cancel the given run, using the
@@ -596,26 +664,51 @@ func (s *Server) resolveRunScriptTenant(w http.ResponseWriter, r *http.Request, 
 // (Issue #4335), mirroring handlePostRunCommand's enforceExecTenantScope gate: a
 // tenant-scoped caller may only target stewards within its own subtree, and a
 // root-scoped caller that named a tenant (tenantID != "") only within that tenant's
-// subtree. A root-scoped caller naming no tenant is unrestricted here. It then
-// resolves the run's targets once and authorizes them against ADR-025's
-// tenant-crossing boundary; exactly this list is dispatched (Issue #4554).
+// subtree (the search below then matches exactly that tenant, so an id: target
+// beneath it matches nothing). A root-scoped caller naming no tenant is
+// unrestricted here. It then
+// resolves the run's targets once, and authorizes them against ADR-025's
+// tenant-crossing boundary; exactly this list is dispatched
+// (Issue #4554). A tenant-scoped caller's search covers its tenant and the
+// tenants beneath it (scopeRunTargetFilter); a root-scoped caller's named tenant
+// is searched exactly, and a root-scoped caller naming none searches the whole
+// fleet. A library run needs a tenant: a caller without one is refused with
+// TENANT_REQUIRED after the crossing check, so a root-scoped caller whose selector
+// reaches an uncrossed tenant still gets the crossing answer. A selector that matched
+// no steward is then refused with NO_TARGETS_MATCHED. It writes the response and
+// returns ok=false on refusal.
 func (s *Server) authorizeRunScriptTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
 	switch {
-	case !scope.IsRoot(): //architecture:allow-root-scope -- a root caller's targets pass the crossing in resolveAuthorizedRunTargets below
+	case !scope.IsRoot(): //architecture:allow-root-scope -- a root caller's targets pass the crossing in searchAuthorizedRunTargets below
 		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
 			return s.enforceExecTenantScopeForCallerScope(r.Context(), deviceID, scope)
 		}) {
 			return nil, false
 		}
-	case tenantID != "": //architecture:allow-root-scope -- a root caller that named a tenant is confined to that tenant's subtree; not a grant
+		s.scopeRunTargetFilter(r.Context(), &filter, tenantID)
+	case tenantID != "": //architecture:allow-root-scope -- a root caller that named a tenant: id: targets within its subtree, search of exactly that tenant; not a grant
 		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
 			return s.enforceExecTenantScope(r.Context(), deviceID, tenantID)
 		}) {
 			return nil, false
 		}
+		// A root caller's named tenant is searched exactly: the run does not reach
+		// the tenants beneath it.
+		filter.TenantID = tenantID
 	}
-	return s.resolveAuthorizedRunTargets(w, r, principal, tenantID, filter)
+	devices, ok := s.searchAuthorizedRunTargets(w, r, principal, filter)
+	if !ok {
+		return nil, false
+	}
+	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
+		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
+		return nil, false
+	}
+	if !s.requireMatchedRunTargets(w, devices) {
+		return nil, false
+	}
+	return devices, true
 }
 
 // scriptFileNameMax is the longest file name one path component can hold on the file
@@ -704,17 +797,14 @@ func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *po
 }
 
 // readRunScript reads the version the run delivers from the tenant's library once.
-// It writes the refusal and returns ok=false when the tenant is empty (400), no
+// tenantID is never empty here: authorizeRunScriptTargets refuses an empty one with
+// TENANT_REQUIRED. It writes the refusal and returns ok=false when no
 // library is wired or its store failed the read (503), the script or version does
 // not exist (404, for ErrScriptNotFound and for a stored record whose own version is
 // not the one named, as a case-insensitive file system or a misfiled record can
 // return) or the stored record is damaged or incomplete (500). Every message is
 // generic. The run is pinned only to the exact version the request named.
 func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
-	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
-		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
-		return nil, false
-	}
 	resolver, isTenantLib := s.scriptRepo.(scriptmodule.TenantScriptResolver)
 	if !isTenantLib {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
@@ -791,6 +881,9 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	paramPlatformBindings, requiredAPIScope := s.lookupRunScriptPrivilege(r.Context(), tenantID, req.ScriptID)
+	if !s.requireAPIScopedRunInRunTenant(w, tenantID, requiredAPIScope, devices) {
+		return
+	}
 
 	runID, err := controllerrun.SynthesizeScriptRunForDevices(
 		r.Context(),
@@ -1406,9 +1499,11 @@ func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // parseRunTarget converts an optional fleet selector string to a fleet.Filter.
-// An empty target matches all stewards (within the caller's tenant, enforced by synthesis).
-// The tenant path extracted by selector.Parse is discarded here; exec tenant enforcement
-// uses enforceExecTenantScope (device-ID prefix check) rather than Filter.TenantSubtree.
+// An empty target matches all stewards in the caller's tenant subtree: the caller's
+// tenant and its descendant tenants (scopeRunTargetFilter scopes the search).
+// The tenant path extracted by selector.Parse is discarded here. An explicit id: target
+// outside the subtree is refused by enforceExecTenantScope; an unknown one passes that
+// check, matches no steward and the run is refused with NO_TARGETS_MATCHED.
 func parseRunTarget(target string) (fleet.Filter, error) {
 	if target == "" || target == "all" {
 		return fleet.Filter{}, nil
@@ -1428,9 +1523,9 @@ type execTenantScopeDecision int
 
 const (
 	// execScopeAllowed means the caller is in scope, or the steward was not found —
-	// the latter is a deliberate allow (synthesis yields zero jobs; steward IDs are
-	// not secret, admins get them via cfg steward list), not a stand-in for the
-	// error case below.
+	// the latter is a deliberate allow (the target search then matches no steward and
+	// the run is refused with NO_TARGETS_MATCHED; steward IDs are not secret, admins
+	// get them via cfg steward list), not a stand-in for the error case below.
 	execScopeAllowed execTenantScopeDecision = iota
 	// execScopeForbidden means the steward was found but is outside the principal's
 	// tenant scope — a genuine authorization denial.
@@ -1481,7 +1576,7 @@ func (s *Server) enforceExecTenantScope(ctx context.Context, deviceID, principal
 		}
 		return execScopeForbidden // steward exists but outside tenant scope
 	}
-	return execScopeAllowed // steward not found — allow, synthesis yields zero jobs
+	return execScopeAllowed // steward not found — allow; the run is then refused with NO_TARGETS_MATCHED
 }
 
 // defaultMaxOperatorPayloadTargets is the blast-radius bound applied when no tenant

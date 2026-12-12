@@ -202,8 +202,8 @@ func (s *Server) automationScopeLookup(ctx context.Context, tenantID, scriptID s
 // the script is resolved through the run tenant's library chain and the queue is pinned
 // to the owner tenant, version and approval hash that were evaluated, and every queued
 // command carries the run and grant it belongs to so it dies with them. The
-// orchestration is not copied: targets go through resolveAuthorizedRunTargets and the
-// run is built by the shared run synthesis.
+// orchestration is not copied: targets go through searchAuthorizedRunTargets, scoped to
+// exactly the run tenant, and the run is built by the shared run synthesis.
 func (s *Server) handleAutomationPostScriptRun(w http.ResponseWriter, r *http.Request) {
 	run := automationRunFromContext(r.Context())
 	principal, _ := r.Context().Value(principalContextKey).(*Principal)
@@ -496,7 +496,8 @@ func (s *Server) resolveGrantRunTargets(w http.ResponseWriter, r *http.Request, 
 		return nil, filter, false
 	}
 	buf := newBufferedResponse()
-	devices, ok := s.resolveAuthorizedRunTargets(buf, r, principal, run.TenantID, filter)
+	filter.TenantID = run.TenantID
+	devices, ok := s.searchAuthorizedRunTargets(buf, r, principal, filter)
 	if !ok {
 		s.auditScriptCall(r.Context(), run, automationActionScriptRun, business.AuditResultDenied, ev,
 			auditDetail{Key: "reason", Value: "targets_unresolved"})
