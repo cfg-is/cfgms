@@ -38,6 +38,12 @@ function errorMessage(e: unknown): string {
   if (e instanceof NoPasskeyError) return 'Register a passkey before publishing.'
   if (e instanceof ControlHttpError) {
     if (e.status === 403) return 'You do not have permission to publish this workflow.'
+    if (e.code === 'SCRIPT_REFERENCE_UNRESOLVED') {
+      return 'Not published: a script step names a script version that is not in this tenant\'s script library, or names no version. Add that version to the library or change the step, then publish again.'
+    }
+    if (e.code === 'VERSION_CHANGED') {
+      return 'Not published: the workflow or a library script it uses changed while you were publishing. Publish again to sign the current content.'
+    }
     return `Publish failed — ${e.status}`
   }
   return 'Publish failed'
