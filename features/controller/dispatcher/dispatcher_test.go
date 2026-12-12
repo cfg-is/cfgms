@@ -1323,6 +1323,18 @@ func TestDispatcher_ScriptCompletedSuccessPathStillWorks(t *testing.T) {
 		ExecutionID: "exec-ok", Status: run.JobStatusPending, CreatedAt: time.Now().UTC(),
 	}))
 
+	// The other execution has its own real run and job, so the completion path
+	// updates a real row whichever execution is sent first.
+	const runID2 = "run-next"
+	require.NoError(t, store.CreateRun(&run.RunRecord{
+		RunID: runID2, TenantID: "tenant-abc", CreatedAt: time.Now().UTC(),
+		Status: run.RunStatusRunning, JobCount: 1,
+	}))
+	require.NoError(t, store.CreateJob(&run.JobRecord{
+		JobID: "job-next", RunID: runID2, DeviceID: "device-1",
+		ExecutionID: "exec-next", Status: run.JobStatusPending, CreatedAt: time.Now().UTC(),
+	}))
+
 	cp := &testControlPlane{}
 	q := newTestQueue(t, nil)
 	d := newTestDispatcher(t, q, cp)
@@ -1332,19 +1344,33 @@ func TestDispatcher_ScriptCompletedSuccessPathStillWorks(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-ok", "script-ok-a", runID, "job-ok")))
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-next", "script-ok-b", "run-next", "job-next")))
+	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-next", "script-ok-b", runID2, "job-next")))
 
 	d.OnHeartbeat("device-1")
-	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond,
+		"first execution must dispatch")
+	// While the lock is held, the second execution must NOT have dispatched yet.
+	require.Equal(t, 1, cp.sentCount(), "second execution must wait for the device lock")
 
-	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", "exec-ok", 0))
+	// The queue does not order a device's entries, so either execution may be the
+	// one sent first. Only a report for the execution holding the lock frees it,
+	// so the success is reported for the one that was actually sent.
+	first, second := struct{ exec, run string }{"exec-ok", runID}, struct{ exec, run string }{"exec-next", runID2}
+	if cp.lastSent().Command.Params["execution_id"] == second.exec {
+		first, second = second, first
+	}
+
+	require.NoError(t, cp.injectCompletion(context.Background(), "device-1", first.exec, 0))
 	require.Eventually(t, func() bool {
-		r, err := manager.GetRun(context.Background(), runID)
+		r, err := manager.GetRun(context.Background(), first.run)
 		return err == nil && r.Status == run.RunStatusCompleted && r.CompletedJobs == 1
 	}, 2*time.Second, 10*time.Millisecond, "successful completion must drive the run to completed")
 
-	// Lock released → next execution dispatches.
-	require.Eventually(t, func() bool { return cp.sentCount() >= 2 }, 2*time.Second, 10*time.Millisecond)
+	// Lock released → the other execution dispatches.
+	require.Eventually(t, func() bool { return cp.sentCount() >= 2 }, 2*time.Second, 10*time.Millisecond,
+		"device lock must be released so the next execution dispatches")
+	assert.Equal(t, second.exec, cp.lastSent().Command.Params["execution_id"],
+		"the second send must carry the other execution")
 }
 
 // TestDispatcher_OutputThreadedToJobRecord verifies Issue #1995 root cause D:
