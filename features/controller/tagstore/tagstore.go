@@ -190,7 +190,7 @@ func (s *Store) TagsFor(stewardID string) []string {
 	if err != nil {
 		s.logger.Warn("TagsFor: failed to read tags",
 			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", err)
+			"error", logging.SanitizeLogValue(err.Error()))
 		return []string{}
 	}
 	return tags
