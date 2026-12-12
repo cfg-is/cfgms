@@ -55,16 +55,25 @@ type PortSwapTarget struct {
 	lastPromotedSet ProcessHandle
 }
 
-// Swap implements SwapTarget.
-func (p *PortSwapTarget) Swap(ctx context.Context, from, to ProcessHandle, canonicalAPIAddr, canonicalTransportAddr string) (ProcessHandle, error) {
+// prepareSwap checks the Swap arguments and applies the default port
+// handoff timeout.
+func (p *PortSwapTarget) prepareSwap(from, to ProcessHandle) error {
 	if from == nil || to == nil {
-		return nil, errors.New("cutover: Swap requires non-nil from and to handles")
+		return errors.New("cutover: Swap requires non-nil from and to handles")
 	}
 	if p.PortHandoffTimeout <= 0 {
 		p.PortHandoffTimeout = 5 * time.Second
 	}
 	if p.CandidateSpawner == nil {
-		return nil, errors.New("cutover: PortSwapTarget.CandidateSpawner is required")
+		return errors.New("cutover: PortSwapTarget.CandidateSpawner is required")
+	}
+	return nil
+}
+
+// Swap implements SwapTarget.
+func (p *PortSwapTarget) Swap(ctx context.Context, from, to ProcessHandle, canonicalAPIAddr, canonicalTransportAddr string) (ProcessHandle, error) {
+	if err := p.prepareSwap(from, to); err != nil {
+		return nil, err
 	}
 
 	// Step 1: drain the previous canonical.
@@ -94,7 +103,10 @@ func (p *PortSwapTarget) Swap(ctx context.Context, from, to ProcessHandle, canon
 
 	// Step 4: spawn the fresh canonical instance.
 	newCanonical := p.CandidateSpawner(to.BinaryPath())
-	if err := newCanonical.Start(ctx, canonicalAPIAddr, canonicalTransportAddr); err != nil {
+	// The metrics argument is empty: the previous canonical is stopped, so
+	// the config's metrics port is free and the canonical instance must bind
+	// the config's metrics_listen_addr.
+	if err := newCanonical.Start(ctx, canonicalAPIAddr, canonicalTransportAddr, ""); err != nil {
 		return nil, fmt.Errorf("cutover: start canonical instance: %w", err)
 	}
 

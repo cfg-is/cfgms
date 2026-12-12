@@ -24,14 +24,18 @@ type fakeHandle struct {
 	stopCalls  int
 	startErr   error
 	stopped    bool
+
+	// metricsAddr is the listenMetricsAddr argument of the last Start call.
+	metricsAddr string
 }
 
 func newFakeHandle(binary string) *fakeHandle { return &fakeHandle{binary: binary} }
 
-func (f *fakeHandle) Start(_ context.Context, _, _ string) error {
+func (f *fakeHandle) Start(_ context.Context, _, _, listenMetricsAddr string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startCalls++
+	f.metricsAddr = listenMetricsAddr
 	return f.startErr
 }
 func (f *fakeHandle) Drain(_ context.Context) error {
@@ -412,4 +416,63 @@ func TestOrchestrator_CandidateStartFailure_BlueUntouched(t *testing.T) {
 
 	// Swap must not have been called.
 	assert.Equal(t, 0, swap.calls)
+}
+
+// TestOrchestrator_CandidateStartsWithCandidateMetricsAddr proves the
+// orchestrator hands Config.CandidateMetricsAddr to the candidate's Start,
+// so the candidate binds its own metrics listener beside the running one.
+func TestOrchestrator_CandidateStartsWithCandidateMetricsAddr(t *testing.T) {
+	blue := newFakeHandle("blue.exe")
+	spawned := &atomic.Pointer[fakeHandle]{}
+	spawn := func(p string) ProcessHandle {
+		fh := newFakeHandle(p)
+		spawned.Store(fh)
+		return fh
+	}
+	o := NewOrchestrator(
+		Config{
+			CanonicalAPIAddr:       ":9080",
+			CanonicalTransportAddr: ":4433",
+			CandidateAPIAddr:       ":9081",
+			CandidateTransportAddr: ":4434",
+			CandidateMetricsAddr:   "127.0.0.1:9101",
+			QuarantineWindow:       1 * time.Hour,
+			SmoketestTimeout:       100 * time.Millisecond,
+		},
+		blue, stubValidator{}, stubSmoke{}, &stubSwap{}, spawn,
+	)
+
+	require.NoError(t, o.Upgrade(context.Background(), "green.exe"))
+
+	candidate := spawned.Load()
+	require.NotNil(t, candidate)
+	candidate.mu.Lock()
+	defer candidate.mu.Unlock()
+	assert.Equal(t, 1, candidate.startCalls)
+	assert.Equal(t, "127.0.0.1:9101", candidate.metricsAddr)
+}
+
+// TestPortSwapTarget_CanonicalStartsWithoutMetricsOverride proves Swap starts
+// the new canonical instance with no metrics override: the previous canonical
+// is stopped, so the config's metrics_listen_addr is free and must be bound.
+func TestPortSwapTarget_CanonicalStartsWithoutMetricsOverride(t *testing.T) {
+	from := newFakeHandle("blue.exe")
+	to := newFakeHandle("green.exe")
+	spawned := newFakeHandle("green.exe")
+	// Pre-set a non-empty value so the assertion proves Start overwrote it.
+	spawned.metricsAddr = "sentinel"
+
+	pt := &PortSwapTarget{
+		PortHandoffTimeout: 2 * time.Second,
+		CandidateSpawner:   func(string) ProcessHandle { return spawned },
+	}
+
+	promoted, err := pt.Swap(context.Background(), from, to, freePort(t), "")
+	require.NoError(t, err)
+	assert.Same(t, ProcessHandle(spawned), promoted)
+
+	spawned.mu.Lock()
+	defer spawned.mu.Unlock()
+	assert.Equal(t, 1, spawned.startCalls)
+	assert.Equal(t, "", spawned.metricsAddr)
 }

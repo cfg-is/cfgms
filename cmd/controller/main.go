@@ -51,6 +51,7 @@ func buildRootCommand() *cobra.Command {
 		initMode            bool
 		listenAPIAddr       string
 		listenTransportAddr string
+		listenMetricsAddr   string
 	)
 
 	root := &cobra.Command{
@@ -67,13 +68,14 @@ Entry paths:
   cfgms-controller status                               Show service status
 
 Blue/green operation:
-  --listen-api-addr / --listen-transport-addr override the canonical listen
-  addresses from the config file so a "green" controller can bind on
-  alternate ports while a "blue" controller holds the canonical ones. Both
-  must point at the same data_dir + storage backing (Issue #1919).`, version.Short()),
+  --listen-api-addr / --listen-transport-addr / --listen-metrics-addr
+  override the canonical listen addresses from the config file so a "green"
+  controller can bind on alternate ports while a "blue" controller holds the
+  canonical ones. The metrics address must be a loopback or private IP and
+  port. Both must point at the same data_dir + storage backing (Issue #1919).`, version.Short()),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runController(configPath, initMode, listenAPIAddr, listenTransportAddr)
+			return runController(configPath, initMode, listenAPIAddr, listenTransportAddr, listenMetricsAddr)
 		},
 	}
 
@@ -81,6 +83,7 @@ Blue/green operation:
 	root.Flags().BoolVar(&initMode, "init", false, "Perform first-run initialization (creates CA, storage, RBAC defaults)")
 	root.Flags().StringVar(&listenAPIAddr, "listen-api-addr", "", "Override REST API listen address (e.g. ':9081'); takes precedence over config + env")
 	root.Flags().StringVar(&listenTransportAddr, "listen-transport-addr", "", "Override unified transport listen address (e.g. ':4434'); takes precedence over config + env")
+	root.Flags().StringVar(&listenMetricsAddr, "listen-metrics-addr", "", "Override private metrics listener address (e.g. '127.0.0.1:9101'); takes precedence over config + env")
 
 	root.AddCommand(
 		buildInstallCommand(),
@@ -104,33 +107,15 @@ func rejectRemovedGitStorage(cfg *config.Config) error {
 
 // runController starts the controller server (or runs --init and exits).
 //
-// listenAPIAddr / listenTransportAddr — when non-empty — override the
+// listenAPIAddr / listenTransportAddr / listenMetricsAddr — when non-empty — override the
 // matching cfg fields after the config file + env vars have been applied.
 // This is the highest-precedence layer so an operator can stand up a
 // blue/green pair on the same host (Issue #1919). An empty string means
 // "use what config + env produced," preserving legacy single-controller
 // startup exactly.
-func runController(configPath string, initMode bool, listenAPIAddr, listenTransportAddr string) error {
-	// Lock the fixed base before the config file is located or read.
-	if err := adoptControllerBaseDir(); err != nil {
-		return err
-	}
-
-	cfg, err := config.LoadWithPath(configPath)
+func runController(configPath string, initMode bool, listenAPIAddr, listenTransportAddr, listenMetricsAddr string) error {
+	cfg, err := loadControllerConfig(configPath, listenAPIAddr, listenTransportAddr, listenMetricsAddr)
 	if err != nil {
-		return fmt.Errorf("failed to load configuration: %w", err)
-	}
-
-	// Lock the configured CA, certificate and admin bundle directories before
-	// anything reads them. --init does this itself in initialization.Run.
-	if err := initialization.AdoptControllerDataTree(cfg); err != nil {
-		return fmt.Errorf("failed to secure controller data directory: %w", err)
-	}
-
-	applyListenOverrides(cfg, listenAPIAddr, listenTransportAddr)
-
-	// Guard: reject deprecated git provider before any initialization
-	if err := rejectRemovedGitStorage(cfg); err != nil {
 		return err
 	}
 
@@ -243,6 +228,35 @@ func runControllerServer(srv controllerServer, sigChan <-chan os.Signal) error {
 	return nil
 }
 
+// loadControllerConfig locks the controller directories, loads the config
+// file (with env overrides), applies the CLI listen overrides and rejects
+// the removed git storage provider, in that order.
+func loadControllerConfig(configPath, listenAPIAddr, listenTransportAddr, listenMetricsAddr string) (*config.Config, error) {
+	// Lock the fixed base before the config file is located or read.
+	if err := adoptControllerBaseDir(); err != nil {
+		return nil, err
+	}
+
+	cfg, err := config.LoadWithPath(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load configuration: %w", err)
+	}
+
+	// Lock the configured CA, certificate and admin bundle directories before
+	// anything reads them. --init does this itself in initialization.Run.
+	if err := initialization.AdoptControllerDataTree(cfg); err != nil {
+		return nil, fmt.Errorf("failed to secure controller data directory: %w", err)
+	}
+
+	applyListenOverrides(cfg, listenAPIAddr, listenTransportAddr, listenMetricsAddr)
+
+	// Guard: reject deprecated git provider before any initialization
+	if err := rejectRemovedGitStorage(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 // applyListenOverrides applies CLI listen-address overrides on top of the
 // already-loaded config. Empty strings are no-ops so that operators who
 // don't pass the flags get exactly the legacy startup behaviour.
@@ -250,7 +264,7 @@ func runControllerServer(srv controllerServer, sigChan <-chan os.Signal) error {
 // Precedence (highest wins): CLI flag → env var → cfg file → built-in default.
 // The env-var layer is applied inside config.LoadWithPath, so by the time
 // this function runs cfg already reflects env > file > default.
-func applyListenOverrides(cfg *config.Config, listenAPIAddr, listenTransportAddr string) {
+func applyListenOverrides(cfg *config.Config, listenAPIAddr, listenTransportAddr, listenMetricsAddr string) {
 	if listenAPIAddr != "" {
 		cfg.ListenAddr = listenAPIAddr
 	}
@@ -259,6 +273,9 @@ func applyListenOverrides(cfg *config.Config, listenAPIAddr, listenTransportAddr
 			cfg.Transport = &config.TransportConfig{}
 		}
 		cfg.Transport.ListenAddr = listenTransportAddr
+	}
+	if listenMetricsAddr != "" {
+		cfg.MetricsListenAddr = listenMetricsAddr
 	}
 }
 
