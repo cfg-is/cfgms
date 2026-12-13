@@ -319,7 +319,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `terminal:create` | `GET /api/v1/terminal/ws/{steward_id}`, `POST /api/v1/terminal/prepare/{steward_id}`, `POST /api/v1/terminal/tickets/{steward_id}` |
 | `operator-payload:sign` | `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/operator-payload/sign/finish` |
 | `account:delete` | `DELETE /api/v1/accounts/{username}` |
-| `account:revoke-enrollment-link` | `POST /api/v1/accounts/{username}/enrollment-link/revoke` |
+| `account:revoke-enrollment-link` | `POST /api/v1/accounts/{username}/enrollment-link/revoke`, `POST /api/v1/accounts/{username}/enrollment-key/revoke` |
 | `webauthn:revoke` | `POST /api/v1/accounts/{username}/webauthn/revoke/{credential_id}` |
 | `webauthn:rename` | `PATCH /api/v1/accounts/{username}/webauthn/credentials/{credential_id}` |
 | `webauthn:assert-presence` | `POST /api/v1/webauthn/presence/begin`, `POST /api/v1/webauthn/presence/finish` — not grantable; see [Who can give a tap](#who-can-give-a-tap) |

@@ -44,6 +44,7 @@ const (
 	ceremonyPrefixPayloadSign   = "webauthn-ceremony:payload-sign:"
 	ceremonyPrefixLogin         = "webauthn-ceremony:login:"
 	ceremonyPrefixEnroll        = "webauthn-ceremony:enroll:"
+	ceremonyPrefixEnrollKey     = "webauthn-ceremony:enroll-key:"
 )
 
 // RateCounterStore key prefixes for the cluster-shared throttles and the per-client

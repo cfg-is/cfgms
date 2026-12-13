@@ -56,6 +56,8 @@ func TestBaseRouterWebRoutes_PassAuthDefenseOnce(t *testing.T) {
 		{http.MethodPost, "/api/v1/web/passkey/login/finish"},
 		{http.MethodPost, "/api/v1/web/passkey/enroll/begin"},
 		{http.MethodPost, "/api/v1/web/passkey/enroll/finish"},
+		{http.MethodPost, "/api/v1/web/passkey/enroll-key/begin"},
+		{http.MethodPost, "/api/v1/web/passkey/enroll-key/finish"},
 	}
 
 	for _, rt := range routes {

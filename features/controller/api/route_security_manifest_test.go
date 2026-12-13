@@ -39,6 +39,8 @@ var publicRouteSecurityPolicies = map[string]routeSecurityPolicy{
 	"POST /api/v1/stewards/{device_id}/refresh/claim":                 publicWritePolicy("device proof-of-possession", "refresh.claim"),
 	"OPTIONS /api/v1/stewards/{device_id}/refresh/claim":              publicReadPolicy("none", "CORS preflight"),
 	"GET /api/v1/web/csrf":                                            publicReadPolicy("none", "pre-session CSRF issuance"),
+	"POST /api/v1/web/passkey/enroll-key/begin":                       publicWritePolicy("account named by username that approved the public key, plus client ceremony nonce; pending ceremonies capped", "web.passkey.enroll_key.begin"),
+	"POST /api/v1/web/passkey/enroll-key/finish":                      publicWritePolicy("approved public key proved by self or TPM attestation signed over a fresh challenge", "web.passkey.enroll_key.finish"),
 	"POST /api/v1/web/passkey/enroll/begin":                           publicWritePolicy("enrollment magic-link token (single-use, TTL-bounded)", "web.passkey.enroll.begin"),
 	"POST /api/v1/web/passkey/enroll/finish":                          publicWritePolicy("enrollment magic-link token plus WebAuthn attestation", "web.passkey.enroll.finish"),
 	"POST /api/v1/web/passkey/login/begin":                            publicWritePolicy("pre-session CSRF plus passkey ceremony", "web.passkey.login.begin"),

@@ -35,6 +35,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/softauthn"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -104,6 +105,11 @@ type account struct {
 	EnrollmentLinkHash      string
 	EnrollmentLinkExpiresAt time.Time
 	EnrollmentLinkRevoked   bool
+	// ApprovedKey is the authenticator public key an administrator approved for an
+	// account with no passkey yet (Epic #6825, ADR-021 Amendment 14). It takes the
+	// place of an enrollment link: an account never holds both. nil when none is
+	// pending; a successful registration removes it.
+	ApprovedKey *approvedEnrollmentKey
 
 	// Version is the secret store's version for this record at the time it was
 	// read (SecretMetadata.Version) — 0 for a record that does not yet exist.
@@ -132,6 +138,11 @@ type AccountRequest struct {
 	RootScope        bool     `json:"root_scope,omitempty"` // Issue #2919: explicit root grant
 	Permissions      []string `json:"permissions,omitempty"`
 	ResetCredentials bool     `json:"reset_credentials,omitempty"` // Issue #2974: ADR-021 Am.1 Decision 4
+	// EnrollmentRequest is the text form of an agent's signed enrollment request
+	// (softauthn.ParseEnrollmentRequest). When set, the account's first authenticator
+	// is the key the request names, approved by this call, and no enrollment link is
+	// minted (Epic #6825, ADR-021 Amendment 14).
+	EnrollmentRequest string `json:"enrollment_request,omitempty"`
 }
 
 // AccountInfo is the response shape for account list, get-one, and update. It never
@@ -147,6 +158,9 @@ type AccountInfo struct {
 	Disabled                     bool      `json:"disabled"` // Issue #3126
 	CreatedAt                    time.Time `json:"created_at"`
 	HasOutstandingEnrollmentLink bool      `json:"has_outstanding_enrollment_link"` // Issue #2974
+	// EnrollmentKey is the approved, not yet registered authenticator key, when one is
+	// pending (Epic #6825). Public material only.
+	EnrollmentKey *EnrollmentKeyInfo `json:"enrollment_key,omitempty"`
 	// Roles lists the names of the RBAC roles bound to the account (Issue #4602).
 	// Populated by the list endpoint only, and only for callers holding
 	// rbac:list-subject-roles; nil (field omitted) otherwise, which is distinct
@@ -448,6 +462,7 @@ func (s *Server) loadAccountFromStore(ctx context.Context, username, tenantHint 
 			acct.EnrollmentLinkExpiresAt = t
 		}
 	}
+	acct.ApprovedKey = enrollmentKeyFromMetadata(m.Metadata) // Epic #6825
 	acct.Version = m.Version
 	s.cacheAccount(acct)
 	return acct, nil
@@ -532,6 +547,7 @@ func buildAccountSecretRequest(acct *account, createdBy string) *secretsif.Secre
 			meta["enrollment_link_revoked"] = "true"
 		}
 	}
+	setEnrollmentKeyMetadata(meta, acct.ApprovedKey) // Epic #6825: approved key, public only
 	return &secretsif.SecretRequest{
 		Key:         accountStoreKey(acct.Username),
 		Value:       "",                                  // no secret value — accounts are passkey-only (Issue #2993)
@@ -811,23 +827,23 @@ func (s *Server) refuseRootAgentAccountWrite(w http.ResponseWriter, r *http.Requ
 // decodeAccountCreateRequest reads and validates the create-account body, writing the 400
 // and returning false for a malformed body, an invalid username or scope, or an unknown
 // permission. Identifier fields come back with CR/LF stripped.
-func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Request) (AccountRequest, bool) {
+func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Request) (AccountRequest, *softauthn.EnrollmentRequest, bool) {
 	var req AccountRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
-		return req, false
+		return req, nil, false
 	}
 
 	if err := validateUsername(req.Username); err != nil {
 		// Error text describes the rule only — never echoes the submitted value.
 		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
-		return req, false
+		return req, nil, false
 	}
 	// root_scope and tenant_id are mutually exclusive (Issue #2919).
 	if req.RootScope && req.TenantID != "" {
 		s.writeErrorResponse(w, http.StatusBadRequest,
 			"root_scope and tenant_id are mutually exclusive", "INVALID_SCOPE")
-		return req, false
+		return req, nil, false
 	}
 	// Same permission allow-list discipline as API keys ("*" and unknown IDs rejected):
 	// a tenant-scoped account is held to its explicit Permissions, as an API-key
@@ -836,7 +852,7 @@ func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Reque
 	if p, unknown := firstUnknownPermission(req.Permissions); unknown {
 		s.writeErrorResponse(w, http.StatusBadRequest,
 			"Unknown or reserved permission ID: "+p, "INVALID_PERMISSION")
-		return req, false
+		return req, nil, false
 	}
 	// go/log-injection (CWE-117) + storage-key safety: strip CR/LF from json.Decoded
 	// identifier fields at the source using strings.ReplaceAll — the form CodeQL's
@@ -844,7 +860,10 @@ func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Reque
 	// cannot pass the regex); TenantID has no charset guard, so this is its guard.
 	req.Username = strings.ReplaceAll(strings.ReplaceAll(req.Username, "\n", ""), "\r", "")
 	req.TenantID = strings.ReplaceAll(strings.ReplaceAll(req.TenantID, "\n", ""), "\r", "")
-	return req, true
+	// Epic #6825: the enrollment request is validated with the rest of the body, before
+	// any account is read.
+	enrollReq, ok := s.parseAccountEnrollmentRequest(w, req.EnrollmentRequest, req.Username)
+	return req, enrollReq, ok
 }
 
 // handleCreateAccount handles POST /api/v1/accounts (Tier-3). It creates a
@@ -852,7 +871,7 @@ func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Reque
 // tenant_id/permissions are retained. Passkeys are registered separately via the
 // WebAuthn registration endpoints (Issue #2993).
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
-	req, ok := s.decodeAccountCreateRequest(w, r)
+	req, enrollReq, ok := s.decodeAccountCreateRequest(w, r)
 	if !ok {
 		return
 	}
@@ -1012,36 +1031,12 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Issue #2974: mint a single-use, TTL-bounded enrollment magic link, but only for
-	// an account in the zero-authenticator state. An enrollment link is a bearer
-	// credential that registers a *first* passkey, so minting one against an account
-	// that already holds passkeys would let its bearer attach an authenticator of
-	// their own to a fully enrolled (possibly privileged) account. ADR-021 Amendment 1
-	// Decision 3: "No magic link is involved after the first passkey"; Decision 4
-	// allows a fresh link only from an admin-mediated reset that re-provisions the
-	// account to zero authenticators (reset_credentials, handled above).
-	//
-	// Invariant established here: an outstanding link implies zero registered
-	// credentials. The else-branch neutralises any residual link on an enrolled
-	// account so records written before this rule converge on that invariant.
-	var rawToken string
-	if len(acct.Credentials) == 0 {
-		tokenHash := ""
-		var mintErr error
-		rawToken, tokenHash, mintErr = mintEnrollmentToken()
-		if mintErr != nil {
-			s.logger.Error("Failed to mint enrollment token", "error", logging.SanitizeLogValue(mintErr.Error()),
-				"username", logging.SanitizeLogValue(acct.Username))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to mint enrollment link", "TOKEN_ERROR")
-			return
-		}
-		acct.EnrollmentLinkHash = tokenHash
-		acct.EnrollmentLinkExpiresAt = time.Now().UTC().Add(s.cfg.Registration.GetEnrollmentLinkTTL())
-		acct.EnrollmentLinkRevoked = false
-	} else {
-		acct.EnrollmentLinkHash = existing.EnrollmentLinkHash
-		acct.EnrollmentLinkExpiresAt = existing.EnrollmentLinkExpiresAt
-		acct.EnrollmentLinkRevoked = existing.EnrollmentLinkHash != ""
+	// Enrollment state (Issue #2974, Epic #6825): an approved agent key, a carried-forward
+	// pending key, or a link for an account in the zero-authenticator state. Decided
+	// after every authorization check above.
+	rawToken, ok := s.decideAccountEnrollment(w, acct, existing, enrollReq, req.ResetCredentials, actingPrincipalID)
+	if !ok {
+		return
 	}
 
 	// The CAS version comes from the record this reset was built on, so a disable or
@@ -1090,16 +1085,19 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 			"revoked_sessions", revoked)
 	}
 
-	// Audit records account + whether a link was minted and how it is delivered.
-	// The raw token is NEVER logged or audited.
+	// Audit records account + whether a link was minted and how it is delivered, and
+	// whether this request approved an enrollment key. The raw token is NEVER logged
+	// or audited.
+	approvedNow := approvedKeyOf(acct, enrollReq)
 	s.emitAccountAudit(r.Context(), action, acct.TenantID, actingPrincipalID, acct.Username,
-		accountMintAuditDetails(rawToken, flagCleared))
+		addEnrollmentKeyAudit(accountMintAuditDetails(rawToken, flagCleared), acct, existing, enrollReq))
 	s.logger.Info("Web admin account provisioned",
 		"action", action,
 		"username", logging.SanitizeLogValue(acct.Username),
 		"tenant_id", logging.SanitizeLogValue(acct.TenantID),
 		"root_scope", logging.SanitizeLogValue(strconv.FormatBool(acct.RootScope)),
 		"enrollment_link_minted", rawToken != "",
+		"enrollment_key_approved", approvedNow != nil,
 		"principal_id", logging.SanitizeLogValue(actingPrincipalID))
 
 	s.writeResponse(w, status, AccountCreateResponse{
@@ -1112,6 +1110,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 			Disabled:                     acct.Disabled, // Issue #3126: a reset retains the disable
 			CreatedAt:                    acct.CreatedAt,
 			HasOutstandingEnrollmentLink: enrollmentLinkOutstanding(acct),
+			EnrollmentKey:                acct.ApprovedKey.info(),
 		},
 		EnrollmentMagicLink: rawToken,
 	})
@@ -1160,59 +1159,122 @@ func (s *Server) removeMovedAccountRecord(ctx context.Context, old, dest *accoun
 // It invalidates an outstanding enrollment magic link before it is redeemed — for wrong
 // recipient, departed employee, or suspected token leak (Issue #2974).
 func (s *Server) handleRevokeEnrollmentLink(w http.ResponseWriter, r *http.Request) {
+	s.revokePendingEnrollment(w, r, pendingEnrollmentRevoke{
+		route:        "POST /api/v1/accounts/{username}/enrollment-link/revoke",
+		what:         "enrollment link",
+		noPendingMsg: "No outstanding enrollment link to revoke",
+		noPendingErr: "NO_OUTSTANDING_LINK",
+		pending:      enrollmentLinkOutstanding,
+		apply:        func(a *account) { a.EnrollmentLinkRevoked = true },
+		auditAction:  "account.enrollment_link.revoked",
+		auditDetails: func(*account) map[string]interface{} { return map[string]interface{}{"action": "revoke"} },
+		logMessage:   "Enrollment magic link revoked",
+	})
+}
+
+// pendingEnrollmentRevoke describes one kind of pending, unredeemed enrollment state
+// (a link, an approved key) that an administrator may withdraw.
+type pendingEnrollmentRevoke struct {
+	route        string
+	what         string // used in log and error text
+	noPendingMsg string
+	noPendingErr string
+	pending      func(*account) bool
+	apply        func(*account) // withdraws the state on the record it is handed
+	auditAction  string
+	auditDetails func(*account) map[string]interface{} // read before apply runs
+	logMessage   string
+	response     func(*account) map[string]interface{} // extra response fields, read before apply
+}
+
+// revocableEnrollmentTarget loads the account a revocation names and checks the caller's
+// tenant scope before revealing any state. It returns the record, which may be the
+// shared cached pointer, and a copy of it taken under s.mu that every read before the
+// cache update uses. It writes the refusal and returns false when the caller may not
+// revoke, or when nothing is pending.
+func (s *Server) revocableEnrollmentTarget(w http.ResponseWriter, r *http.Request, spec pendingEnrollmentRevoke) (*account, *account, bool) {
 	username := mux.Vars(r)["username"]
 	if err := validateUsername(username); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_USERNAME")
-		return
+		return nil, nil, false
 	}
-
 	acct, err := s.getAccount(r.Context(), username)
 	if err != nil {
-		s.logger.Error("Failed to look up account for enrollment link revoke",
+		s.logger.Error("Failed to look up account for "+spec.what+" revoke",
 			"error", logging.SanitizeLogValue(err.Error()),
 			"username", logging.SanitizeLogValue(username))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-		return
+		return nil, nil, false
 	}
 	if acct == nil {
 		s.writeErrorResponse(w, http.StatusNotFound, "Account not found", "ACCOUNT_NOT_FOUND")
-		return
+		return nil, nil, false
 	}
-	// Issue #2974: enforce tenant-subtree scope before revealing any link state.
-	// An out-of-subtree caller receives 403 regardless of whether a link is
-	// outstanding — checking link state first would create an enrollment-state oracle.
-	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), acct.TenantID, "POST /api/v1/accounts/{username}/enrollment-link/revoke"); access != tenantAuthAllowed {
+	// Issue #2974: enforce tenant-subtree scope before revealing any pending state.
+	// An out-of-subtree caller receives 403 regardless of whether anything is
+	// pending — checking pending state first would create an enrollment-state oracle.
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), acct.TenantID, spec.route); access != tenantAuthAllowed {
 		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
 			s.writeErrorResponse(w, http.StatusForbidden, "Access to this account is not permitted", "FORBIDDEN")
 		}
-		return
+		return nil, nil, false
 	}
-	if !enrollmentLinkOutstanding(acct) {
-		s.writeErrorResponse(w, http.StatusConflict,
-			"No outstanding enrollment link to revoke", "NO_OUTSTANDING_LINK")
-		return
+	// getAccount may hand back the pointer held in s.accounts, which a concurrent
+	// revocation mutates under s.mu; read it only through a copy taken under the lock.
+	s.mu.RLock()
+	snapshot := *acct
+	s.mu.RUnlock()
+	if !spec.pending(&snapshot) {
+		s.writeErrorResponse(w, http.StatusConflict, spec.noPendingMsg, spec.noPendingErr)
+		return nil, nil, false
 	}
+	return acct, &snapshot, true
+}
 
+// responseFor is the response body of a revocation, read before the state is withdrawn.
+func (spec pendingEnrollmentRevoke) responseFor(acct *account) map[string]interface{} {
+	resp := map[string]interface{}{"username": acct.Username, "revoked": true}
+	if spec.response != nil {
+		for k, v := range spec.response(acct) {
+			resp[k] = v
+		}
+	}
+	return resp
+}
+
+// revokePendingEnrollment is the shared body of the two enrollment revocations: check
+// the caller's scope and that something is pending, persist a withdrawn copy by
+// compare-and-swap, then update the cache.
+func (s *Server) revokePendingEnrollment(w http.ResponseWriter, r *http.Request, spec pendingEnrollmentRevoke) {
+	acct, snapshot, ok := s.revocableEnrollmentTarget(w, r, spec)
+	if !ok {
+		return
+	}
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
 		return
 	}
 	actingPrincipalID := principal.ID
+	username := snapshot.Username
+
+	// Read what the audit and response report before the state is withdrawn, from the
+	// snapshot, never the shared record.
+	details, resp := spec.auditDetails(snapshot), spec.responseFor(snapshot)
 
 	// Persist a copy first, then mutate the cache — never the other way round.
 	// getAccount hands back the pointer held in s.accounts, so revoking on
 	// that object before the durable write would leave the cache claiming "revoked"
-	// while the store still holds a live link: the retry would see no outstanding
-	// link and answer 409, making revocation unrecoverable, and a restart would
-	// reload the live link for the rest of its TTL. Revocation must fail closed.
-	pending := *acct
-	pending.EnrollmentLinkRevoked = true
+	// while the store still holds the live state: the retry would see nothing
+	// pending and answer 409, making revocation unrecoverable, and a restart would
+	// reload the live state. Revocation must fail closed.
+	pending := *snapshot
+	spec.apply(&pending)
 	newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), &pending, actingPrincipalID)
 	if persistErr != nil {
-		s.logger.Error("Failed to persist enrollment link revocation",
+		s.logger.Error("Failed to persist "+spec.what+" revocation",
 			"error", logging.SanitizeLogValue(persistErr.Error()),
 			"username", logging.SanitizeLogValue(username))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke enrollment link", "STORE_ERROR")
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke "+spec.what, "STORE_ERROR")
 		return
 	}
 	if !swapped {
@@ -1223,21 +1285,17 @@ func (s *Server) handleRevokeEnrollmentLink(w http.ResponseWriter, r *http.Reque
 	// Durable write succeeded — now reflect it in the cached record. The cached
 	// pointer identity is preserved so concurrent holders observe the revocation.
 	s.mu.Lock()
-	acct.EnrollmentLinkRevoked = true
+	spec.apply(acct)
 	acct.Version = newVersion
 	s.mu.Unlock()
 	s.cacheAccount(acct)
 
-	s.emitAccountAudit(r.Context(), "account.enrollment_link.revoked", acct.TenantID, actingPrincipalID, username,
-		map[string]interface{}{"action": "revoke"})
-	s.logger.Info("Enrollment magic link revoked",
+	s.emitAccountAudit(r.Context(), spec.auditAction, snapshot.TenantID, actingPrincipalID, username, details)
+	s.logger.Info(spec.logMessage,
 		"username", logging.SanitizeLogValue(username),
 		"principal_id", logging.SanitizeLogValue(actingPrincipalID))
 
-	s.writeSuccessResponse(w, map[string]interface{}{
-		"username": username,
-		"revoked":  true,
-	})
+	s.writeSuccessResponse(w, resp)
 }
 
 // listAccountSecrets returns the metadata of every account record in the durable
@@ -1318,19 +1376,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		if readScope.Skips(tenantID) {
 			continue
 		}
-		// Issue #2974: determine whether an outstanding enrollment link exists.
-		// Check hash, expiry, and revoked flag from stored metadata.
-		hasOutstandingLink := false
-		if linkHash := meta.Metadata["enrollment_link_hash"]; linkHash != "" {
-			notRevoked := meta.Metadata["enrollment_link_revoked"] != "true"
-			if notRevoked {
-				if expiryStr := meta.Metadata["enrollment_link_expires_at"]; expiryStr != "" {
-					if expiry, parseErr := time.Parse(time.RFC3339, expiryStr); parseErr == nil {
-						hasOutstandingLink = time.Now().Before(expiry)
-					}
-				}
-			}
-		}
+		hasOutstandingLink := outstandingLinkInMetadata(meta.Metadata)
 
 		info := AccountInfo{
 			ID:                           meta.Metadata["id"],
@@ -1341,6 +1387,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 			Disabled:                     meta.Metadata["disabled"] == "true", // Issue #3126
 			CreatedAt:                    createdAt,
 			HasOutstandingEnrollmentLink: hasOutstandingLink,
+			EnrollmentKey:                enrollmentKeyFromMetadata(meta.Metadata).info(),
 		}
 		if includeRoles {
 			info.Roles = s.accountRoleNames(r.Context(), info.ID, tenantID)
@@ -1349,6 +1396,16 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeSuccessResponse(w, accounts)
+}
+
+// outstandingLinkInMetadata reports whether stored account metadata holds an
+// unredeemed, unrevoked, unexpired enrollment link (Issue #2974).
+func outstandingLinkInMetadata(m map[string]string) bool {
+	if m["enrollment_link_hash"] == "" || m["enrollment_link_revoked"] == "true" {
+		return false
+	}
+	expiry, err := time.Parse(time.RFC3339, m["enrollment_link_expires_at"])
+	return err == nil && time.Now().Before(expiry)
 }
 
 // accountRoleNames resolves the role names bound to an account's RBAC subject
@@ -1507,6 +1564,7 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 			Disabled:                     acct.Disabled,
 			CreatedAt:                    acct.CreatedAt,
 			HasOutstandingEnrollmentLink: enrollmentLinkOutstanding(acct),
+			EnrollmentKey:                acct.ApprovedKey.info(),
 		},
 		AllowSoftwareAuthenticator: acct.AllowSoftwareAuthenticator,
 	})
@@ -1614,6 +1672,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	flagCleared := false
 	if req.ResetCredentials {
 		updated.Credentials = nil
+		// Epic #6825: the reset mints a link, so an approved key must not outlive it
+		// (an account never holds both).
+		updated.ApprovedKey = nil
 		// Issue #6141: a reset is a fresh start; re-enabling needs the tap route again.
 		flagCleared = updated.AllowSoftwareAuthenticator
 		updated.AllowSoftwareAuthenticator = false
@@ -1668,17 +1729,11 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		// value flows from the request to the log sink (CodeQL taint-tracks request
 		// booleans through struct fields regardless of type; strconv.FormatBool would
 		// still count as a value-propagating conversion).
-		disabledState, resetState := "false", "false"
-		if updated.Disabled {
-			disabledState = "true"
-		}
-		if req.ResetCredentials {
-			resetState = "true"
-		}
+		disabledState, resetState := boolLiteral(updated.Disabled), boolLiteral(req.ResetCredentials)
 		s.logger.Info("Revoked live web sessions for account",
 			"username", logging.SanitizeLogValue(username),
-			"disabled", disabledState,
-			"credentials_reset", resetState,
+			"disabled", logging.SanitizeLogValue(disabledState),
+			"credentials_reset", logging.SanitizeLogValue(resetState),
 			"revoked_sessions", revoked)
 	}
 
@@ -1699,9 +1754,19 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			Disabled:                     updated.Disabled,
 			CreatedAt:                    updated.CreatedAt,
 			HasOutstandingEnrollmentLink: enrollmentLinkOutstanding(&updated),
+			EnrollmentKey:                updated.ApprovedKey.info(),
 		},
 		EnrollmentMagicLink: rawToken,
 	})
+}
+
+// boolLiteral maps b to a string literal, so no value flows from the request to a log
+// sink through a conversion.
+func boolLiteral(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
 }
 
 // carrySoftwareAuthenticatorFlag decides the software-authenticator flag of acct, the

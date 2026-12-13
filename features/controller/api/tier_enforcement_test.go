@@ -115,6 +115,7 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// Enrollment magic-link revocation (Issue #2974) — invalidates an unredeemed
 	// bearer credential that would otherwise enroll a first passkey.
 	{"POST", "/api/v1/accounts/test-user/enrollment-link/revoke", "account:revoke-enrollment-link"},
+	{"POST", "/api/v1/accounts/test-user/enrollment-key/revoke", "account:revoke-enrollment-link"}, // Epic #6825
 	// Cluster node lifecycle (Issue #2780) — new entries in permissionAssurance.
 	{"POST", "/api/v1/cluster/nodes/test-id/drain", "cluster:drain-node"},
 	{"POST", "/api/v1/cluster/nodes/test-id/decommission", "cluster:decommission-node"},
