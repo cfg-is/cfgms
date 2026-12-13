@@ -6,7 +6,7 @@ on:
   # 1b, founder decision A, 2026-12-05). In 45 days of queue runs it caught
   # nothing: its 13 failures were all bring-up on 2026-11-18, the day it was
   # added. What this gives up: a change that breaks the N-1 floor steward is
-  # caught on develop the next day (or on the release tag), not before it
+  # caught on the default branch the next day (or on the release tag), not before it
   # merges.
   #
   # merge_group stays as a trigger only so the `steward-compat-e2e` gate below
@@ -110,6 +110,5 @@ jobs:
       - name: steward-compat-e2e gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.steward-compat-e2e.result }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group none "" "" steward-compat-e2e "$BASE_REF"
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group none "" "" steward-compat-e2e

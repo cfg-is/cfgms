@@ -175,7 +175,6 @@ ci:
 
     [pre-commit.ci] auto fixes from pre-commit.com hooks
   autofix_prs: true
-  autoupdate_branch: 'develop'
   autoupdate_commit_msg: |
     🔄 Update pre-commit hooks
 

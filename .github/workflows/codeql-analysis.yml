@@ -26,18 +26,10 @@ on:
   # this, a config-only commit silently ran against the previous SARIF.
   #
   # The real analysis runs once per change, on the pull request (CI trim,
-  # founder decision 2026-12-02). develop pushes no longer re-analyze the tree
-  # the pull request already analyzed: the daily schedule below keeps the
-  # develop baseline that code scanning compares pull requests against.
-  push:
-    branches: [ main ]
-    paths:
-      - '**.go'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/codeql/**'
-      - '.github/workflows/codeql-analysis.yml'
-      - 'web/**'
+  # founder decision 2026-12-02). There is no push trigger: a push to the
+  # working branch would re-analyze the tree the pull request already
+  # analyzed. The daily schedule below keeps the default-branch baseline that
+  # code scanning compares pull requests against.
   pull_request:
     branches: [ main, develop ]
     paths:
@@ -55,12 +47,12 @@ on:
   # reports its findings on the PR merge ref, which is also what
   # scripts/pr-security-findings.sh reads. What this gives up: a data flow that
   # only exists once two PRs combine is not scanned until the next daily run
-  # on develop.
+  # on the default branch.
   merge_group:
     branches: [ main, develop ]
   schedule:
-    # Daily analysis of the default branch (develop), 3 AM UTC. This replaces
-    # the per-push develop run and keeps the code-scanning baseline current.
+    # Daily analysis of the default branch, 3 AM UTC. This replaces the
+    # per-push run and keeps the code-scanning baseline current.
     - cron: '0 3 * * *'
   workflow_dispatch:
 
@@ -202,7 +194,7 @@ jobs:
 
   # ── CodeQL gate (Issue #2609 / Epic #2586) ────────────────────────────────
   # A single stable `CodeQL` status context, emitted on every event of this
-  # workflow (PR with Go changes, merge_group, push, schedule). On merge_group
+  # workflow (PR with Go changes, merge_group, schedule, dispatch). On merge_group
   # it is a stub: `analyze` is skipped there by design, and the gate passes
   # only when that result is `skipped` (CI trim, founder decision 2026-12-02).
   # On every other event it passes only when `analyze` succeeded. This

@@ -1181,9 +1181,10 @@ codeql_stub_behaviour_ok() {
 # reads: develop-sanity's `Post-merge build check` (the cfgms-tooling test cell
 # requires that check name on the commit it deploys) and zizmor's push run on
 # .github/** (its SARIF is the code-scanning baseline GitHub's own zizmor PR
-# check compares against).
+# check compares against). Both must run on a push to main, the working
+# branch; develop may stay listed until it is deleted.
 test_post_merge_check_and_zizmor_push_kept() {
-    log_test "Testing develop-sanity keeps the Post-merge build check on push and zizmor keeps its push trigger..."
+    log_test "Testing develop-sanity keeps the Post-merge build check on push to main and zizmor keeps its push trigger..."
 
     local sanity="${1:-.github/workflows/develop-sanity.yml}" zz="${2:-.github/workflows/zizmor.yml}"
     if [[ ! -f "$sanity" || ! -f "$zz" ]]; then
@@ -1193,9 +1194,9 @@ test_post_merge_check_and_zizmor_push_kept() {
     local on_block job
     on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$sanity")
     if ! grep -qE '^  push:' <<< "$on_block" \
-        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+        || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main *(, *develop *)?\]\$" \
         || grep -A3 -E '^  push:' <<< "$on_block" | grep -qE '^    paths'; then
-        log_fail "$sanity does not trigger on every push to main and develop (push with branches [main, develop] and no paths filter)"
+        log_fail "$sanity does not trigger on every push to main (push with branches [main] or [main, develop] and no paths filter)"
         return
     fi
     job=$(awk '$0 == "  build-sanity:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$sanity")
@@ -1208,12 +1209,12 @@ test_post_merge_check_and_zizmor_push_kept() {
         return
     fi
     on_block=$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on' "$zz")
-    if ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main, *develop *\]" \
+    if ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    branches: \[ *main *(, *develop *)?\]\$" \
         || ! grep -A3 -E '^  push:' <<< "$on_block" | grep -qE "^    paths: \[ *'\.github/\*\*' *\]"; then
-        log_fail "$zz has no push trigger with branches [main, develop] and paths ['.github/**']"
+        log_fail "$zz has no push trigger with branches [main] or [main, develop] and paths ['.github/**']"
         return
     fi
-    log_pass "develop-sanity runs 'Post-merge build check' on every push to main/develop; zizmor runs on pushes to main/develop that touch .github/**"
+    log_pass "develop-sanity runs 'Post-merge build check' on every push to main; zizmor runs on pushes to main that touch .github/**"
 }
 
 test_codeql_merge_group_stub_behaviour() {
@@ -1314,71 +1315,65 @@ test_codeql_context_present_on_merge_group() {
 # ci_gate_rule_ok <ci-gate-rule.sh>: runs the rule over event/result pairs
 # and returns 0 only when every exit code is the expected one.
 ci_gate_rule_ok() {
-    local rule="$1" row ev res stub filt chg out base want rc
-    # event|run_result|stub_events|filter_events|changes_result|filter_output|base_ref|exit
+    local rule="$1" row ev res stub filt chg out want rc
+    # event|run_result|stub_events|filter_events|changes_result|filter_output|exit
     local -a table=(
-        "merge_group|skipped|merge_group|none||||0"
-        "merge_group|success|merge_group|none||||1"
-        "merge_group|failure|merge_group|none||||1"
-        "merge_group|cancelled|merge_group|none||||1"
-        "merge_group|skipped|pull_request,merge_group|none||||0"
-        "pull_request|skipped|pull_request,merge_group|none||||0"
-        "pull_request|success|pull_request,merge_group|none||||1"
-        "pull_request|failure|pull_request,merge_group|none||||1"
-        "push|success|merge_group|none||||0"
-        "push|skipped|merge_group|none||||1"
-        "schedule|success|pull_request,merge_group|none||||0"
-        "schedule|skipped|pull_request,merge_group|none||||1"
-        "schedule|failure|merge_group|none||||1"
-        "workflow_dispatch|cancelled|merge_group|none||||1"
-        "merge_group|skipped|pull_request|merge_group|success|false||0"
-        "merge_group|success|pull_request|merge_group|success|true||0"
-        "merge_group|success|pull_request|merge_group|success|false||0"
-        "merge_group|success|pull_request|merge_group|failure|||0"
-        "merge_group|skipped|pull_request|merge_group|success|true||1"
-        "merge_group|skipped|pull_request|merge_group|success|||1"
-        "merge_group|skipped|pull_request|merge_group|success|maybe||1"
-        "merge_group|skipped|pull_request|merge_group|failure|false||1"
-        "merge_group|skipped|pull_request|merge_group|skipped|false||1"
-        "merge_group|skipped|pull_request|merge_group|cancelled|||1"
-        "merge_group|failure|pull_request|merge_group|success|true||1"
-        "merge_group|cancelled|pull_request|merge_group|success|false||1"
-        "pull_request|skipped|pull_request|merge_group||||0"
-        "pull_request|success|pull_request|merge_group||||1"
-        "schedule|skipped|pull_request|merge_group|success|false||1"
-        "pull_request|skipped|merge_group|pull_request|success|false||0"
-        "pull_request|skipped|merge_group|pull_request|failure|||1"
-        "push|skipped|merge_group|pull_request|success|false||1"
-        "merge_group|skipped|merge_group|merge_group|success|false||2"
-        "|success|none|none||||2"
-        "pull_request|skipped|pull_request,merge_group|none|||develop|0"
-        "pull_request|success|pull_request,merge_group|none|||develop|1"
-        "pull_request|skipped|pull_request,merge_group|none|||main|1"
-        "pull_request|success|pull_request,merge_group|none|||main|0"
-        "pull_request|failure|pull_request,merge_group|none|||main|1"
-        "pull_request|skipped|pull_request|merge_group|||main|1"
-        "pull_request|success|pull_request|merge_group|||main|0"
-        "pull_request|skipped|merge_group|pull_request|success|false|main|1"
-        "pull_request|success|merge_group|pull_request|success|false|main|0"
-        "pull_request|cancelled|merge_group|pull_request|success|true|main|1"
-        "push|success|merge_group|none|||main|0"
-        "merge_group|skipped|merge_group|none|||main|0"
+        "merge_group|skipped|merge_group|none|||0"
+        "merge_group|success|merge_group|none|||1"
+        "merge_group|failure|merge_group|none|||1"
+        "merge_group|cancelled|merge_group|none|||1"
+        "merge_group|skipped|pull_request,merge_group|none|||0"
+        "pull_request|skipped|pull_request,merge_group|none|||0"
+        "pull_request|success|pull_request,merge_group|none|||1"
+        "pull_request|failure|pull_request,merge_group|none|||1"
+        "push|success|merge_group|none|||0"
+        "push|skipped|merge_group|none|||1"
+        "schedule|success|pull_request,merge_group|none|||0"
+        "schedule|skipped|pull_request,merge_group|none|||1"
+        "schedule|failure|merge_group|none|||1"
+        "workflow_dispatch|cancelled|merge_group|none|||1"
+        "merge_group|skipped|pull_request|merge_group|success|false|0"
+        "merge_group|success|pull_request|merge_group|success|true|0"
+        "merge_group|success|pull_request|merge_group|success|false|0"
+        "merge_group|success|pull_request|merge_group|failure||0"
+        "merge_group|skipped|pull_request|merge_group|success|true|1"
+        "merge_group|skipped|pull_request|merge_group|success||1"
+        "merge_group|skipped|pull_request|merge_group|success|maybe|1"
+        "merge_group|skipped|pull_request|merge_group|failure|false|1"
+        "merge_group|skipped|pull_request|merge_group|skipped|false|1"
+        "merge_group|skipped|pull_request|merge_group|cancelled||1"
+        "merge_group|failure|pull_request|merge_group|success|true|1"
+        "merge_group|cancelled|pull_request|merge_group|success|false|1"
+        "pull_request|skipped|pull_request|merge_group|||0"
+        "pull_request|success|pull_request|merge_group|||1"
+        "schedule|skipped|pull_request|merge_group|success|false|1"
+        "pull_request|skipped|merge_group|pull_request|success|false|0"
+        "pull_request|skipped|merge_group|pull_request|failure||1"
+        "push|skipped|merge_group|pull_request|success|false|1"
+        "merge_group|skipped|merge_group|merge_group|success|false|2"
+        "|success|none|none|||2"
     )
     for row in "${table[@]}"; do
-        IFS='|' read -r ev res stub filt chg out base want <<< "$row"
+        IFS='|' read -r ev res stub filt chg out want <<< "$row"
         rc=0
-        bash "$rule" "$ev" "$res" "$stub" "$filt" "$chg" "$out" label "$base" >/dev/null 2>&1 || rc=$?
+        bash "$rule" "$ev" "$res" "$stub" "$filt" "$chg" "$out" label >/dev/null 2>&1 || rc=$?
         if [[ "$rc" != "$want" ]]; then
-            echo "ci-gate-rule: event='${ev}' result='${res}' stub='${stub}' filter='${filt}' changes='${chg}' output='${out}' base='${base}': want exit ${want}, got ${rc}" >&2
+            echo "ci-gate-rule: event='${ev}' result='${res}' stub='${stub}' filter='${filt}' changes='${chg}' output='${out}': want exit ${want}, got ${rc}" >&2
             return 1
         fi
     done
-    rc=0
-    bash "$rule" merge_group skipped merge_group none "" "" label >/dev/null 2>&1 || rc=$?
-    if [[ "$rc" -ne 2 ]]; then
-        echo "ci-gate-rule: seven arguments (no base_ref) must be a usage error (exit 2), got ${rc}" >&2
-        return 1
-    fi
+    # The target branch is not an argument: a caller that still passes
+    # github.base_ref as an eighth argument is a usage error, not a silent
+    # pass, and a pull request to main is a pull request like any other.
+    local base
+    for base in main develop; do
+        rc=0
+        bash "$rule" pull_request skipped pull_request,merge_group none "" "" label "$base" >/dev/null 2>&1 || rc=$?
+        if [[ "$rc" -ne 2 ]]; then
+            echo "ci-gate-rule: an eighth argument ('${base}') must be a usage error (exit 2), got ${rc}" >&2
+            return 1
+        fi
+    done
     return 0
 }
 
@@ -1410,10 +1405,10 @@ test_ci_gate_rule() {
     mkmut m3 's/    if bash "\$rule" "\$changes_result"/    if true || bash "$rule" "$changes_result"/'
     mkmut m4 's/^in_list "\$event" "\$stub_events" && is_stub=true$/:/'
     mkmut m5 's/^in_list "\$event" "\$filter_events" && is_filter=true$/:/'
-    mkmut m6 's/^if \[ "\$event" = "pull_request" \] \&\& \[ "\$base_ref" = "main" \]; then$/if false; then/'
+    mkmut m6 's/^if \[ "\$#" -ne 7 \]; then$/if [ "$#" -lt 7 ]; then/'
     for label in "m1:stub event passes any result" "m2:other events pass a skipped real job" \
                  "m3:filter event ignores the macos-gate-rule verdict" "m4:stub events not recognised" \
-                 "m5:filter events not recognised" "m6:a pull request to main is stubbed like one to develop"; do
+                 "m5:filter events not recognised" "m6:an eighth (base_ref) argument accepted"; do
         m="${label%%:*}"
         if cmp -s "$rule" "$tmp_dir/$m/ci-gate-rule.sh"; then
             log_fail "ci-gate-rule mutation (${label#*:}) changed nothing in $rule (test is vacuous)"
@@ -1425,7 +1420,7 @@ test_ci_gate_rule() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "ci-gate-rule.sh: every event/result pair gives the expected exit code, a pull request to main needs the real job's success; six mutations are rejected"
+    log_pass "ci-gate-rule.sh: every event/result pair gives the expected exit code, an eighth argument is a usage error; six mutations are rejected"
 }
 
 # wf_job_block <workflow> <job id>: the job's lines (2-space job keys).
@@ -1448,19 +1443,15 @@ job_if_expr() {
 # ci_eval_job_name <raw name> <event>: the check-run name a job posts on
 # <event>. A required-context job outside the PR/queue events is named
 #   ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'X' || format('X ({0})', github.event_name) }}
-# so a scheduled, manual or push run on the develop head posts `X (schedule)`,
-# never a skipped `X` that a develop -> main pull request (same head SHA) would
-# count. Any other `${{` in a name, or a malformed form, is an error (exit 1).
+# so a scheduled, manual or push run posts `X (schedule)`, never a skipped `X`
+# that a pull request with the same head SHA would count. Any other `${{` in a
+# name, or a malformed form, is an error (exit 1).
 #
 # documentation.yml's docs-only stubs use a second form,
 #   ${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'X' || 'X (not a docs-only pull request)' }}
 # which posts X only on a docs-only pull request. CI_PR_SCENARIO picks the
 # pull request being modelled: `docs` (docs-only), `code` (code beside docs)
 # or empty (either: the job may post X).
-#
-# The release gates use a third form,
-#   ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}
-# which posts X only on a pull request to main (CI_PR_BASE).
 CI_PR_SCENARIO=""
 ci_eval_job_name() {
     ci_eval_job_name_v "$@" || return 1
@@ -1475,19 +1466,6 @@ ci_eval_job_name_v() {
     CI_EVAL_NAME=""
     local head='${{ contains(fromJSON('"'"'['
     local dhead="\${{ github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && '"
-    local rhead="\${{ github.event_name == 'pull_request' && github.base_ref == 'main' && '"
-    if [[ "$raw" == "$rhead"* ]]; then
-        ctx=${raw#"$rhead"}; ctx=${ctx%%"' || '"*}
-        if [[ "$raw" != "${rhead}${ctx}' || '${ctx} (not a release pull request)' }}" ]]; then
-            return 1
-        fi
-        if [[ "$ev" == pull_request && "${CI_PR_BASE:-develop}" == main ]]; then
-            CI_EVAL_NAME="$ctx"
-        else
-            CI_EVAL_NAME="$ctx (not a release pull request)"
-        fi
-        return 0
-    fi
     if [[ "$raw" == "$dhead"* ]]; then
         ctx=${raw#"$dhead"}; ctx=${ctx%%"' || '"*}
         if [[ "$raw" != "${dhead}${ctx}' || '${ctx} (not a docs-only pull request)' }}" ]]; then
@@ -1522,9 +1500,8 @@ ci_eval_job_name_v() {
 # filter outputs may be either) or empty (any pull request). A filter output
 # that may be either counts as true: the job may run. A pull request is
 # assumed ready for review (not a draft), as every merged one is. An empty
-# `if:` runs. CI_PR_FILTERS=false models every path filter output as false
-# (a job that must run whatever the filter says). CI_PR_BASE is the pull
-# request's target branch (develop unless set).
+# `if:` runs. CI_PR_BASE is the pull request's (or queue entry's) target
+# branch (develop unless set).
 ci_job_runs() {
     local e="$1" ev="$2" list atom val
     e=${e#'${{'}; e=${e%'}}'}
@@ -1542,7 +1519,7 @@ ci_job_runs() {
         atom=${BASH_REMATCH[0]}
         if [[ "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" == docs-only.nondocs && "$CI_PR_SCENARIO" == code ]]; then
             [[ "${BASH_REMATCH[4]}" == true ]] && val=1 || val=0
-        elif [[ "$CI_PR_SCENARIO" == docs || "${CI_PR_FILTERS:-}" == false ]]; then
+        elif [[ "$CI_PR_SCENARIO" == docs ]]; then
             [[ "${BASH_REMATCH[4]}" == false ]] && val=1 || val=0
         else
             val=2
@@ -1561,10 +1538,11 @@ ci_job_runs() {
         [[ "${BASH_REMATCH[1]}" == '!=' ]] && val=$(( 1 - val ))
         e=${e/"${BASH_REMATCH[0]}"/$val}
     done
-    # The default branch is develop: github.ref is refs/heads/main only on a
-    # push to main or a dispatch run on main.
+    # github.ref is refs/heads/main on a push to main and on a dispatch or
+    # scheduled run on main (the default branch once main is the working
+    # branch), so it may be true on all three.
     while [[ "$e" =~ github\.ref\ ==\ \'refs/heads/main\' ]]; do
-        if [[ "$ev" == push || "$ev" == workflow_dispatch ]]; then val=1; else val=0; fi
+        if [[ "$ev" == push || "$ev" == workflow_dispatch || "$ev" == schedule ]]; then val=1; else val=0; fi
         e=${e/"${BASH_REMATCH[0]}"/$val}
     done
     while [[ "$e" =~ startsWith\(github\.ref,\ \'refs/tags/[A-Za-z0-9._-]*\'\) ]]; do
@@ -1590,9 +1568,6 @@ job_raw_name() {
 # the agreed stub and filter events. Prints the first problem on stderr.
 #
 # Rows: workflow|gate job|context|real job|stub events|filter events|filter output
-# The clause that runs a real job on a pull request to main (a release; main
-# has no merge queue).
-CI_PR_TO_MAIN="(github.event_name == 'pull_request' && github.base_ref == 'main')"
 CI_GATE_ROWS=(
     "test-suite.yml|integration-tests-gate|integration-tests|integration-tests|pull_request,merge_group|none|"
     "steward-compat-e2e.yml|steward-compat-e2e-gate|steward-compat-e2e|steward-compat-e2e|merge_group|none|"
@@ -1636,13 +1611,13 @@ ci_gate_wiring_ok() {
             echo "$wf: $gate does not read needs.${real}.result" >&2; return 1
         fi
         runline=$(grep -E '^        run: bash scripts/ci-gate-rule\.sh ' <<< "$block") || runline=""
-        # A pull request to main is a must-succeed event: the gate passes
-        # github.base_ref, and the real job runs on it.
-        if [[ "$runline" != *' "$BASE_REF"' ]] || ! grep -qxF '          BASE_REF: ${{ github.base_ref }}' <<< "$block"; then
-            echo "$wf: $gate does not pass github.base_ref to ci-gate-rule.sh" >&2; return 1
+        # The target branch plays no part: a pull request to main is gated
+        # like any other pull request (it goes through the merge queue).
+        if [[ "$runline" == *BASE_REF* ]] || grep -qF 'github.base_ref' <<< "$block"; then
+            echo "$wf: $gate passes the pull request's target branch to ci-gate-rule.sh" >&2; return 1
         fi
-        if [[ ",$stub,$filt," == *",pull_request,"* ]] && ! job_if_expr <<< "$rblock" | grep -qF "$CI_PR_TO_MAIN"; then
-            echo "$wf: $real does not run on a pull request to main ($CI_PR_TO_MAIN)" >&2; return 1
+        if job_if_expr <<< "$rblock" | grep -qF 'github.base_ref'; then
+            echo "$wf: $real's if: depends on the pull request's target branch" >&2; return 1
         fi
         if [[ "$filt" == none ]]; then
             if [[ "$runline" != "        run: bash scripts/ci-gate-rule.sh \"\$EVENT_NAME\" \"\$RUN_RESULT\" $stub none \"\" \"\" "* ]]; then
@@ -1666,7 +1641,7 @@ ci_gate_wiring_ok() {
         # The real job never runs on a stub event: its if: must not name one
         # (other than to exclude it with !=).
         for ev in ${stub//,/ }; do
-            if job_if_expr <<< "$rblock" | sed "s/$(sed 's/[][\.*^$/]/\\&/g' <<< "$CI_PR_TO_MAIN")//" | grep -E "event_name == '${ev}'" >/dev/null; then
+            if job_if_expr <<< "$rblock" | grep -E "event_name == '${ev}'" >/dev/null; then
                 echo "$wf: $real's if: can be true on its stub event $ev" >&2; return 1
             fi
             if [[ "$ev" == merge_group ]] && ! job_if_expr <<< "$rblock" | grep -qE "^    if:.*event_name != 'merge_group'|^    if: (github|>-)"; then
@@ -1677,7 +1652,7 @@ ci_gate_wiring_ok() {
     # Build Gate (cross-platform-build.yml): the Postgres leg is filtered on
     # merge_group by the same rule.
     block=$(wf_job_block "$dir/cross-platform-build.yml" build-gate)
-    if ! grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres ""' <<< "$block" \
+    if ! grep -qF 'bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$POSTGRES_RESULT" none merge_group "$CHANGES_RESULT" "$POSTGRES_CHANGES" Postgres; then' <<< "$block" \
         || ! grep -qF 'POSTGRES_CHANGES: ${{ needs.changes.outputs.postgres }}' <<< "$block" \
         || ! grep -qE '^    needs: \[changes, native-builds, postgres-integration\]$' <<< "$block"; then
         echo "cross-platform-build.yml: build-gate does not apply ci-gate-rule.sh (filter event merge_group) to the Postgres leg" >&2; return 1
@@ -1713,8 +1688,8 @@ test_ci_gate_jobs_wiring() {
         "real compat job runs in the merge queue|steward-compat-e2e.yml|/^    name: steward-compat-e2e (run)\$/{n;s/^    if: .*/    if: always()/}"
         "real integration-tests job runs in the merge queue|test-suite.yml|s/^    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'/    if: github.event_name == 'merge_group' || github.event_name == 'schedule'/"
         "filter output key swapped|production-gates.yml|s/FILTER_OUTPUT: \${{ needs.changes.outputs.controller_integration }}/FILTER_OUTPUT: \${{ needs.changes.outputs.deps }}/"
-        "gate no longer passes github.base_ref (a pull request to main is stubbed)|security-scan.yml|s/ trivy-scan \"\$BASE_REF\"\$/ trivy-scan \"\"/"
-        "real Controller Integration job no longer runs on a pull request to main|production-gates.yml|/^  integration-tests-controller:\$/,/^    steps:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
+        "gate passes github.base_ref to ci-gate-rule.sh again|security-scan.yml|s/ trivy-scan\$/ trivy-scan \"\$BASE_REF\"/"
+        "real Controller Integration job runs on a pull request to main again (a release pull request)|production-gates.yml|/^  integration-tests-controller:\$/,/^    steps:/{s/^        github.event_name == 'workflow_dispatch' ||\$/        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\n&/}"
     )
     for m in "${muts[@]}"; do
         IFS='|' read -r label src expr <<< "$m"
@@ -1744,6 +1719,10 @@ test_ci_gate_jobs_wiring() {
 # pull_request trigger has `paths:` without docs/** or `paths-ignore:` with
 # docs/** does not run (a docs-only PR); with `code` every pull_request
 # workflow runs (a PR changing code and docs matches every filter here).
+#
+# On pull_request, pull_request_target and merge_group a workflow whose
+# trigger has `branches:` that does not match CI_PR_BASE (the target branch,
+# develop unless set), or `branches-ignore:` that does, does not run.
 ci_context_posters() {
     local ev="$1" raw wf job cond nm mode hasdocs skip=0
     shift
@@ -1772,13 +1751,37 @@ ci_context_posters() {
                 *) printf 'UNPARSED-IF %s|%s|%s|if: %s\n' "$nm" "$wf" "$job" "$cond" ;;
             esac
         done < <(
-        awk -v ev="$ev" '
+        awk -v ev="$ev" -v base="${CI_PR_BASE:-develop}" '
+            function globre(g,    r) {
+                r = g
+                gsub(/[.+?(){}|^$]/, "\\\\&", r)
+                gsub(/\*\*/, "\001", r); gsub(/\*/, "[^/]*", r); gsub(/\001/, ".*", r)
+                return "^" r "$"
+            }
+            function addbr(item,    v) {
+                v = item
+                sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v)
+                gsub(/^["\047]|["\047]$/, "", v)
+                if (v == "") return
+                if (inb == "b") { hasb = 1; if (base ~ globre(v)) bmatch = 1 }
+                if (inb == "i") { if (base ~ globre(v)) imatch = 1 }
+            }
+            function addflow(line,    v, k, parts) {
+                v = line; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v)
+                if (v !~ /^\[/) return 0
+                gsub(/[][]/, "", v)
+                k = split(v, parts, ",")
+                for (; k > 0; k--) addbr(parts[k])
+                return 1
+            }
             function flush(   i) {
+                if (hit && (ev == "pull_request" || ev == "pull_request_target" || ev == "merge_group") && ((hasb && !bmatch) || imatch)) hit = 0
                 if (hit) {
                     print "TRIGGER\t" (mode == "" ? "none" : mode) "\t" (hasdocs ? 1 : 0)
                     for (i = 1; i <= n; i++) print jname[order[i]] "\t" wf "\t" order[i] "\t" jif[order[i]]
                 }
                 hit = 0; inev = 0; mode = ""; hasdocs = 0; n = 0; top = ""; inif = 0
+                inb = ""; hasb = 0; bmatch = 0; imatch = 0
                 split("", order); split("", jname); split("", jif)
             }
             FNR == 1 { if (NR > 1) flush(); wf = FILENAME; sub(/.*\//, "", wf) }
@@ -1792,7 +1795,11 @@ ci_context_posters() {
             }
             /^[A-Za-z_"\047-]+:/ { top = $0; sub(/:.*/, "", top); gsub(/["\047]/, "", top); next }
             top == "on" && $0 ~ ("^  " ev ":") { hit = 1; inev = 1; next }
-            top == "on" && /^  [A-Za-z_]+:/ { inev = 0; next }
+            top == "on" && /^  [A-Za-z_]+:/ { inev = 0; inb = ""; next }
+            top == "on" && inev && /^    [A-Za-z_-]+:/ { inb = "" }
+            top == "on" && inev && /^    branches:/ { inb = "b"; if (addflow($0)) { hasb = 1; inb = "" }; next }
+            top == "on" && inev && /^    branches-ignore:/ { inb = "i"; if (addflow($0)) inb = ""; next }
+            top == "on" && inev && inb != "" && /^      - / { v = $0; sub(/^      - /, "", v); sub(/[[:space:]]+#.*$/, "", v); addbr(v); next }
             top == "on" && inev && /^    paths:/ { mode = "paths"; next }
             top == "on" && inev && /^    paths-ignore:/ { mode = "ignore"; next }
             top == "on" && inev && /^    [A-Za-z_-]+:/ { inlist = 0 }
@@ -1868,62 +1875,23 @@ integration-tests|test-suite.yml|integration-tests-gate
 security-deployment-gate|production-gates.yml|security-deployment-gate-result
 trivy-scan|security-scan.yml|trivy-scan-gate'
 
-# A pull request to main (a release): main requires these workflow-posted
-# contexts and has no merge queue, so each must come from a job that runs the
-# check, and the real job behind every gate whose pull-request side is a stub
-# or a path filter must run.
-CI_POSTERS_MAIN_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
-integration-tests|test-suite.yml|integration-tests-gate
-security-deployment-gate|production-gates.yml|security-deployment-gate-result'
-CI_MAIN_PR_REAL_JOBS='production-gates.yml|integration-tests-controller
-production-gates.yml|security-deployment-gate
-security-scan.yml|secret-scan
-security-scan.yml|trivy-scan
-test-suite.yml|integration-tests
-zizmor.yml|zizmor'
+# main is the working branch and every pull request goes through the merge
+# queue, whichever branch it targets. Each required context is posted by the
+# same jobs for a pull request or queue entry targeting main as for one
+# targeting develop (CI_PR_BASE), so retargeting or the switch loses no
+# context. CI_BASE_BRANCHES lists the branches compared.
+CI_BASE_BRANCHES='main develop'
 
-# The release gates (main's ruleset requires each). The merge queue's runs on
-# the develop head make main's other contexts green on a develop -> main pull
-# request before its own jobs post, so each of these is posted only by a pull
-# request to main, from one job that needs the real jobs listed and passes
-# only when every one succeeded. No other event or pull request posts the
-# plain name. One per workflow: `needs:` cannot cross workflows.
-# context|workflow|job|needs (in order)
-CI_RELEASE_GATES='release-gate-production|production-gates.yml|release-gate-production|security-deployment-gate,integration-tests-controller
-release-gate-security|security-scan.yml|release-gate-security|trivy-scan,secret-scan
-release-gate-tests|test-suite.yml|release-gate-tests|integration-tests
-release-gate-zizmor|zizmor.yml|release-gate-zizmor|zizmor'
-
-# release_gate_jobs_ok <dir>: each release gate needs exactly its listed jobs,
-# runs whatever they returned (`if: always() && ...`) and its step passes only
-# when every needed job succeeded (its jq program, run here on sample needs).
-release_gate_jobs_ok() {
-    local dir="$1" ctx wf job needs block prog rc sample want
-    if ! command -v jq >/dev/null 2>&1; then
-        echo "release gates: jq is not on PATH (their check is run with it)" >&2; return 1
+# ci_no_target_branch_logic <dir>: no workflow treats a pull request by its
+# target branch (no comparison of github.base_ref, or of a BASE_REF copy of
+# it, with a branch name). Prints the first offending line on stderr.
+ci_no_target_branch_logic() {
+    local hit
+    hit=$(grep -nE "github\.base_ref *(==|!=) *'|\\\$\{?BASE_REF\}?\"? *!?==? *\"?[A-Za-z]" "$1"/*.yml | head -1) || true
+    if [[ -n "$hit" ]]; then
+        echo "a workflow branches on the pull request's target branch: ${hit}" >&2
+        return 1
     fi
-    while IFS='|' read -r ctx wf job needs; do
-        block=$(wf_job_block "$dir/$wf" "$job")
-        [[ -n "$block" ]] || { echo "$wf: release gate $job not found" >&2; return 1; }
-        grep -qxF "    needs: [${needs//,/, }]" <<< "$block" \
-            || { echo "$wf: $job does not need exactly [${needs//,/, }]" >&2; return 1; }
-        grep -qxF "    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'" <<< "$block" \
-            || { echo "$wf: $job does not run with always() on a pull request to main only" >&2; return 1; }
-        grep -qxF '          NEEDS_JSON: ${{ toJSON(needs) }}' <<< "$block" \
-            || { echo "$wf: $job does not read every need's result" >&2; return 1; }
-        prog=$(sed -n 's/^          jq -e '"'"'\(.*\)'"'"' <<< "$NEEDS_JSON" > \/dev\/null$/\1/p' <<< "$block")
-        [[ -n "$prog" && $(grep -c '^          jq -e ' <<< "$block") -eq 1 ]] \
-            || { echo "$wf: $job has no single jq -e check of the needs" >&2; return 1; }
-        for sample in 'pass|{"a":{"result":"success"},"b":{"result":"success"}}' \
-                      'fail|{"a":{"result":"success"},"b":{"result":"skipped"}}' \
-                      'fail|{"a":{"result":"failure"}}' 'fail|{"a":{"result":"cancelled"}}' 'fail|{}'; do
-            want=${sample%%|*}
-            rc=0; jq -e "$prog" <<< "${sample#*|}" > /dev/null 2>&1 || rc=$?
-            if [[ "$want" == pass && "$rc" -ne 0 ]] || [[ "$want" == fail && "$rc" -eq 0 ]]; then
-                echo "$wf: $job's check gives exit $rc on needs ${sample#*|} (want $want)" >&2; return 1
-            fi
-        done
-    done <<< "$CI_RELEASE_GATES"
 }
 
 # docs_only_job_ok <documentation.yml>: the docs-only classifier fails closed
@@ -1996,16 +1964,15 @@ validator_stub_trigger_ok() {
 # context name (a same-file sibling posts `skipped` while a needs:-delayed
 # gate is still waiting).
 # ci_posters_for <dir> <event> [scenario] [base]: ci_context_posters of every
-# workflow in <dir> into CI_POSTERS_CACHE[<event>/<scenario>], computed once
-# per ci_posters_ok call (it is the slow part).
+# workflow in <dir> into CI_POSTERS_CACHE[<event>/<scenario>/<base>], computed
+# once per ci_posters_ok call (it is the slow part). <base> is the target
+# branch (develop unless given).
 declare -A CI_POSTERS_CACHE=()
 ci_posters_for() {
     local key="$2/${3:-}/${4:-develop}"
     if [[ -z "${CI_POSTERS_CACHE[$key]+set}" ]]; then
-        # A pull request to main is modelled with every path filter output
-        # false: its real jobs must run whatever the filter says.
         CI_POSTERS_CACHE[$key]=$(CI_PR_SCENARIO="${3:-}" CI_PR_BASE="${4:-develop}" \
-            CI_PR_FILTERS="$([[ "${4:-develop}" == main ]] && echo false)" ci_context_posters "$2" "$1"/*.yml)
+            ci_context_posters "$2" "$1"/*.yml)
     fi
     CI_POSTERS="${CI_POSTERS_CACHE[$key]}"
 }
@@ -2042,49 +2009,29 @@ ci_posters_ok() {
             return 1
         fi
     done
-    # A pull request to main that changes code.
-    local mainctx wfj
-    mainctx=$(cut -d'|' -f1 <<< "$CI_POSTERS_MAIN_PR" | sort -u)
-    ci_posters_for "$dir" pull_request code main
-    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$mainctx") - <<< "$CI_POSTERS" | sort)
-    want=$(sort <<< "$CI_POSTERS_MAIN_PR")
-    if [[ "$got" != "$want" ]]; then
-        echo "pull_request to main posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
-        return 1
-    fi
-    while IFS= read -r wfj; do
-        if ! awk -F'|' -v wf="${wfj%%|*}" -v job="${wfj#*|}" '$(NF - 1) == wf && $NF == job { ok = 1 } END { exit !ok }' <<< "$CI_POSTERS"; then
-            echo "pull_request to main: the real job ${wfj#*|} in ${wfj%%|*} does not run" >&2
-            return 1
-        fi
-    done <<< "$CI_MAIN_PR_REAL_JOBS"
-    # The release gates: on a pull request to main exactly the listed jobs
-    # post them, and run; on every other event and pull request none does.
-    local relctx
-    relctx=$(cut -d'|' -f1 <<< "$CI_RELEASE_GATES" | sort -u)
-    got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS" | sort)
-    want=$(cut -d'|' -f1-3 <<< "$CI_RELEASE_GATES" | sort)
-    if [[ "$got" != "$want" ]]; then
-        echo "pull_request to main: release-gate posters differ: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
-        return 1
-    fi
-    local key rev rscen
+    # A pull request or queue entry targeting main gets the same posters as
+    # one targeting develop, for every kind of pull request.
+    local key rev rscen b ref
     for key in merge_group/ pull_request/ pull_request/docs pull_request/code pull_request_target/; do
         rev=${key%%/*}; rscen=${key#*/}
-        ci_posters_for "$dir" "$rev" "$rscen"
-        got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$relctx") - <<< "$CI_POSTERS")
-        if [[ -n "$got" ]]; then
-            echo "$rev${rscen:+ ($rscen PR)}, not a pull request to main, posts a release gate: $(tr '\n' ' ' <<< "$got")" >&2
-            return 1
-        fi
+        ci_posters_for "$dir" "$rev" "$rscen" develop; ref="$CI_POSTERS"
+        for b in $CI_BASE_BRANCHES; do
+            ci_posters_for "$dir" "$rev" "$rscen" "$b"
+            got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS" | sort)
+            want=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$ref" | sort)
+            if [[ "$got" != "$want" ]]; then
+                echo "$rev${rscen:+ ($rscen PR)} targeting $b: required-context posters differ from develop: $(diff <(echo "$want") <(echo "$got") | grep -E '^[<>]' | tr '\n' ' ')" >&2
+                return 1
+            fi
+        done
     done
-    release_gate_jobs_ok "$dir" || return 1
+    ci_no_target_branch_logic "$dir" || return 1
     docs_only_job_ok "$dir/documentation.yml" || return 1
     validator_stub_trigger_ok "$dir/validator-queue-stub.yml" || return 1
     # Outside the pull-request and queue events no job may post a required
-    # context at all: the develop head is also a develop -> main PR head.
+    # context at all: a commit those runs leave check runs on can also be a
+    # pull request's head.
     local ev bad
-    contexts=$(printf '%s\n%s\n' "$contexts" "$relctx")
     for ev in schedule workflow_dispatch push; do
         ci_posters_for "$dir" "$ev"
         got=$(awk -F'|' 'NR == FNR { c[$0] = 1; next } ($1 in c)' <(echo "$contexts") - <<< "$CI_POSTERS")
@@ -2139,9 +2086,12 @@ test_ci_required_context_posters() {
         "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
         "integration-tests gate names its scheduled run like the context|test-suite.yml|s/format('integration-tests ({0})', github.event_name)/'integration-tests'/"
         "docs Build Gate stub posts on every pull request again|documentation.yml|/^  build-gate:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'Build Gate' || format('Build Gate ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'pull_request'/}"
-        "integration-tests real job no longer runs on a pull request to main|test-suite.yml|s/ || (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$//"
-        "security-deployment-gate scan no longer runs on a pull request to main|production-gates.yml|/^  security-deployment-gate:\$/,/^    outputs:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
-        "zizmor audit no longer runs on a pull request to main|zizmor.yml|s/^        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false') ||\$/        (github.event_name == 'pull_request' \&\& needs.changes.outputs.zizmor != 'false')/;/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$/d"
+        "integration-tests real job runs on a pull request to main again (a release pull request)|test-suite.yml|s/ || startsWith(github.ref, 'refs\/tags\/v')\$/ || startsWith(github.ref, 'refs\/tags\/v') || (github.event_name == 'pull_request' \&\& github.base_ref == 'main')/"
+        "security-scan summary requires trivy on a pull request to main again|security-scan.yml|s/^            off_split \"trivy-scan\" \"\$TRIVY_RESULT\"\$/            if [ \"\$BASE_REF\" = \"main\" ]; then required \"trivy-scan\" \"\$TRIVY_RESULT\"; fi/"
+        "fleet-e2e PR stub runs only on pull requests to develop (a pull request to main gets no fleet-e2e-tests)|fleet-e2e-pr-stub.yml|s/^    branches: \[ main, develop \]\$/    branches: [ develop ]/"
+        "CLA check runs only on pull requests to develop|cla-check.yml|s/^    types: \[opened, synchronize, reopened, ready_for_review\]\$/&\n    branches: [ develop ]/"
+        "CodeQL merge_group trigger limited to develop (the main queue gets no CodeQL)|codeql-analysis.yml|/^  merge_group:\$/,/^  schedule:\$/{s/^    branches: \[ main, develop \]\$/    branches: [ develop ]/}"
+        "test-suite pull_request trigger ignores main|test-suite.yml|s/^    branches: \[ main, develop \]\$/    branches-ignore: [ main ]/"
         "the plain-named CLA check skipped on pull requests (it still posts the context, as skipped)|cla-check.yml|s/^    if: .*/    if: github.event_name == 'merge_group'/"
         "integration-tests stub restored in documentation.yml|documentation.yml|s/^  integration-tests-controller:\$/  integration-tests:\n    name: \${{ github.event_name == 'pull_request' \&\& needs.docs-only.outputs.nondocs == 'false' \&\& 'integration-tests' || 'integration-tests (not a docs-only pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n  integration-tests-controller:/"
         "docs-only classifier starts from nondocs=false|documentation.yml|s/^          result=\"nondocs=true\"\$/          result=\"nondocs=false\"/"
@@ -2151,13 +2101,7 @@ test_ci_required_context_posters() {
         "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
         "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
-        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    needs: \[integration-tests\]\$/    needs: [changes]/}"
-        "release-gate-security no longer needs secret-scan|security-scan.yml|s/^    needs: \[trivy-scan, secret-scan\]\$/    needs: [trivy-scan]/"
-        "release-gate-zizmor named plainly (posts the plain name, skipped, on every other event)|zizmor.yml|/^  release-gate-zizmor:\$/,/^    name:/{s/^    name: .*/    name: release-gate-zizmor/}"
-        "release-gate-production without always() (skipped, not failed, when a needed job fails)|production-gates.yml|s/^    if: always() \&\& github.event_name == 'pull_request' \&\& github.base_ref == 'main'\$/    if: github.event_name == 'pull_request' \&\& github.base_ref == 'main'/"
-        "release-gate-security passes a skipped need|security-scan.yml|s/all(.\[\]; .result == \"success\")/all(.[]; .result != \"failure\")/"
-        "release-gate-tests posted on every pull request|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'release-gate-tests' || format('release-gate-tests ({0})', github.event_name) }}/;s/^    if: .*/    if: always() \&\& github.event_name == 'pull_request'/}"
-        "release-gate-zizmor job removed|zizmor.yml|/^  release-gate-zizmor:\$/,\$d"
+        "release gate restored (a job that posts its context only on a pull request to main)|zizmor.yml|s/^jobs:\$/jobs:\n  release-gate-zizmor:\n    name: \${{ github.event_name == 'pull_request' \&\& github.base_ref == 'main' \&\& 'release-gate-zizmor' || 'release-gate-zizmor (not a release pull request)' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n/"
         "pull_request added to the validator queue stub (posts validator on every PR)|validator-queue-stub.yml|s/^  merge_group:\$/  merge_group:\n  pull_request:/"
         "workflow_run added to the validator queue stub|validator-queue-stub.yml|s/^  merge_group:\$/  merge_group:\n  workflow_run:\n    workflows: [Test Suite]/"
         "validator queue stub renamed (the queue gets no validator context)|validator-queue-stub.yml|s/^    name: validator\$/    name: validator (stub)/"
@@ -2179,7 +2123,7 @@ test_ci_required_context_posters() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's workflow-posted contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
+    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request or queue entry targeting main gets the same posters as one targeting develop, no workflow branches on the target branch, none on schedule, workflow_dispatch or push; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
 }
 
 # ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and

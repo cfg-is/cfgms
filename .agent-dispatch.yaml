@@ -4,9 +4,9 @@
 project: cfgms
 repo: cfg-is/cfgms
 
-# Git workflow
-base_branch: develop
-pr_target: develop
+# Git workflow. The base branch and the pull request target are not set here:
+# the pipeline reads CFGMS_BASE_BRANCH (cfgms-tooling), so the working branch
+# is one value.
 branch_pattern: "feature/story-{issue}-agent"
 
 # Container settings
