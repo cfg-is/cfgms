@@ -6,7 +6,12 @@
 FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 
 # Install build dependencies
-RUN apk add --no-cache git ca-certificates
+# Retry: one transient error from the public Alpine mirror must not fail the build.
+RUN for i in 1 2 3 4 5; do \
+      apk add --no-cache git ca-certificates && break; \
+      if [ "$i" = 5 ]; then exit 1; fi; \
+      echo "apk add failed (try $i of 5), retrying in 5s" >&2; sleep 5; \
+    done
 
 # Set working directory
 WORKDIR /src
@@ -38,7 +43,12 @@ RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/g
 FROM ghcr.io/cfg-is/ci-mirror/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Install runtime dependencies and apply security patches
-RUN apk --no-cache upgrade && apk --no-cache add ca-certificates netcat-openbsd
+# Retry: one transient error from the public Alpine mirror must not fail the build.
+RUN for i in 1 2 3 4 5; do \
+      apk --no-cache upgrade && apk --no-cache add ca-certificates netcat-openbsd && break; \
+      if [ "$i" = 5 ]; then exit 1; fi; \
+      echo "apk upgrade/add failed (try $i of 5), retrying in 5s" >&2; sleep 5; \
+    done
 
 # Create non-root user
 RUN addgroup -g 1001 cfgms && \
