@@ -84,11 +84,33 @@ var (
 	// the latest pointer, decoding the stored record or reading it back. The
 	// version is in the library; an identical re-publish completes the publish.
 	ErrPublishIncomplete = errors.New("script version stored but the publish did not complete")
+	// ErrVersionAlreadyStored is matched, together with ErrPublishIncomplete, when
+	// the version entry holds an identical record that this request did not write:
+	// another publish stored it.
+	ErrVersionAlreadyStored = errors.New("identical script version already stored")
+	// ErrPublishOutcomeUnknown is returned, wrapping the write error and the read
+	// error, when the version write returned an error and the entry could not be
+	// read again, so whether the version is stored is not known. It never matches
+	// ErrPublishIncomplete. An identical re-publish settles it: it creates the
+	// version when nothing was stored and finds it when it was.
+	ErrPublishOutcomeUnknown = errors.New("script version write failed and whether it was stored is unknown")
 )
 
 // publishIncomplete wraps cause as ErrPublishIncomplete, keeping cause in the chain.
 func publishIncomplete(cause error) error {
 	return fmt.Errorf("%w: %w", ErrPublishIncomplete, cause)
+}
+
+// publishIncompleteAlreadyStored wraps cause as ErrPublishIncomplete and
+// ErrVersionAlreadyStored, keeping cause in the chain.
+func publishIncompleteAlreadyStored(cause error) error {
+	return fmt.Errorf("%w: %w: %w", ErrPublishIncomplete, ErrVersionAlreadyStored, cause)
+}
+
+// publishOutcomeUnknown wraps the write error and the re-read error as
+// ErrPublishOutcomeUnknown, keeping both in the chain.
+func publishOutcomeUnknown(writeErr, readErr error) error {
+	return fmt.Errorf("%w: storing: %w; reading back: %w", ErrPublishOutcomeUnknown, writeErr, readErr)
 }
 
 const (
@@ -153,7 +175,11 @@ func (t *TenantScriptRepository) Publish(ctx context.Context, tenantID string, i
 	// incomplete publish rather than a failed one.
 	stored, err := tenantRepo.Get(vs.Metadata.ID, vs.Metadata.Version.String())
 	if err != nil {
-		return PublishResult{}, publishIncomplete(fmt.Errorf("failed to read the published version: %w", err))
+		readErr := fmt.Errorf("failed to read the published version: %w", err)
+		if !created {
+			return PublishResult{}, publishIncompleteAlreadyStored(readErr)
+		}
+		return PublishResult{}, publishIncomplete(readErr)
 	}
 	return PublishResult{Script: stored, Created: created}, nil
 }

@@ -119,7 +119,8 @@ const publishOutcomeAlreadyStored = "already_stored"
 // pre-store event (result success). A follow-up event carries an outcome: the
 // response code with result failure when this request stored nothing, or
 // publishOutcomeAlreadyStored with result success when a concurrent identical
-// publish stored the version.
+// publish stored the version, whether this request then completed or answered
+// PUBLISH_INCOMPLETE.
 func scriptPublishEvent(tenant string, p *Principal, vs *script.VersionedScript, signed bool, result business.AuditResult, outcome string) *audit.AuditEventBuilder {
 	b := audit.NewEventBuilder().
 		Tenant(tenant).
@@ -174,6 +175,8 @@ func (e *publishAuditError) Unwrap() error { return e.err }
 // publishErrorResponse maps a writer error to its status and code.
 func publishErrorResponse(err error) (int, string) {
 	switch {
+	case errors.Is(err, script.ErrPublishOutcomeUnknown):
+		return http.StatusInternalServerError, "PUBLISH_OUTCOME_UNKNOWN"
 	case errors.Is(err, script.ErrPublishIncomplete):
 		return http.StatusInternalServerError, "PUBLISH_INCOMPLETE"
 	case errors.Is(err, script.ErrInvalidScript):
@@ -191,11 +194,21 @@ func publishErrorResponse(err error) (int, string) {
 // publishIncompleteMessage tells the caller how to finish an incomplete publish.
 const publishIncompleteMessage = "The script version was stored but the publish did not complete; publish the same version again to finish"
 
+// publishOutcomeUnknownMessage tells the caller how to settle a publish whose
+// outcome is unknown.
+const publishOutcomeUnknownMessage = "Whether the script version was stored is unknown; publish the same version again to settle it"
+
 // failPublish answers a publish the writer did not complete.
 //
 //   - An audit error: AUDIT_UNAVAILABLE, nothing stored.
+//   - ErrPublishOutcomeUnknown: the version write errored and whether it landed
+//     is unknown, so no follow-up event is written; the identical re-publish
+//     settles it.
 //   - ErrPublishIncomplete: the version is stored with this request's content, so
-//     the pre-store success event is true and no failure event follows.
+//     the pre-store success event is true and no failure event follows. When a
+//     concurrent identical publish stored it after the pre-store event
+//     (ErrVersionAlreadyStored), the already_stored follow-up says this request
+//     stored nothing.
 //   - Any other error after the pre-store event: this request stored nothing, so a
 //     failure event carrying the response code follows.
 func (s *Server) failPublish(w http.ResponseWriter, r *http.Request, tenant string, p *Principal, preStored *script.VersionedScript, err error) {
@@ -205,7 +218,15 @@ func (s *Server) failPublish(w http.ResponseWriter, r *http.Request, tenant stri
 		return
 	}
 	status, code := publishErrorResponse(err)
-	if errors.Is(err, script.ErrPublishIncomplete) {
+	switch {
+	case errors.Is(err, script.ErrPublishOutcomeUnknown):
+		s.logger.Error("Script publish could not tell whether the version was stored", "code", code, "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, status, publishOutcomeUnknownMessage, code)
+		return
+	case errors.Is(err, script.ErrPublishIncomplete):
+		if preStored != nil && errors.Is(err, script.ErrVersionAlreadyStored) {
+			s.recordPublishFollowUp(r, tenant, p, preStored, business.AuditResultSuccess, publishOutcomeAlreadyStored)
+		}
 		s.logger.Error("Script publish stored the version but did not complete", "code", code, "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, status, publishIncompleteMessage, code)
 		return

@@ -34,7 +34,9 @@ func setCredentialRequestSigningCertFlags(t *testing.T, url string) func() {
 	t.Helper()
 	bundleFilePath := filepath.Join(t.TempDir(), "admin.bundle.yaml")
 	generateTestBundleFile(t, bundleFilePath, "https://placeholder.local:9443")
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	// No session: the key is stored under the legacy name and the developer's real OS
 	// keychain is never read.
 	overrideSessionStore(t, nil)
@@ -289,7 +291,9 @@ func TestCredentialRequestSigningCertCmd_ServerError(t *testing.T) {
 }
 
 func TestCredentialRequestSigningCertCmd_NoCredential(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	origURL := credentialRequestSigningCertAPIURL
 	origBundlePath := bundlePath
 	origNoBundle := noBundle
