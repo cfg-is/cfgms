@@ -243,6 +243,32 @@ func TestWebAuthnInlineCommand_ProtoRoundTrip(t *testing.T) {
 	})
 }
 
+// A command one controller node forwards to a peer is decoded there and encoded
+// again for the steward: a second wire hop. The steward must accept it as it
+// accepts the same command delivered directly.
+func TestWebAuthnInlineCommand_PeerForwarded_ProtoRoundTrip(t *testing.T) {
+	fx := newWireFx(t)
+	fx.register(cpTypes.CommandExecuteScript, nil)
+
+	params := fx.scriptParams(t, "wire-peer-1")
+	want := manifestOf(t, params)
+	sc, err := cpTypes.SignCommand(wireCommand("wire-peer-1", cpTypes.CommandExecuteScript, params), fx.signer)
+	require.NoError(t, err)
+
+	peer := wireRoundTrip(t, sc, nil)
+	requireManifestDecoded(t, peer, want)
+	require.NotEqual(t, want, cpTypes.InterfaceParamsToStringMap(peer.Command.Params)["webauthn_manifest"],
+		"re-encoding the decoded manifest must change it, or this test proves nothing")
+
+	got := wireRoundTrip(t, peer, nil)
+	requireManifestDecoded(t, got, want)
+
+	require.NoError(t, fx.handle(t, got))
+	require.EqualValues(t, 1, fx.n.Load())
+	seen, _ := fx.dispatched()
+	assert.Equal(t, want, seen["webauthn_manifest"])
+}
+
 func TestWebAuthnActionAndTerminal_ProtoRoundTrip(t *testing.T) {
 	t.Run("steward action", func(t *testing.T) {
 		fx := newWireFx(t)

@@ -25,6 +25,12 @@ import (
 // certificate and attaches the chain the way the dispatcher and publisher do.
 func signedChainedCommand(t *testing.T, steward string) (*types.SignedCommand, *cert.Manager) {
 	t.Helper()
+	return signedChainedCommandWithParams(t, steward, map[string]interface{}{"k": "v"})
+}
+
+// signedChainedCommandWithParams is signedChainedCommand with the given params.
+func signedChainedCommandWithParams(t *testing.T, steward string, params map[string]interface{}) (*types.SignedCommand, *cert.Manager) {
+	t.Helper()
 	m, err := cert.NewManager(&cert.ManagerConfig{
 		CAConfig:    &cert.CAConfig{Organization: "CFGMS Test", Country: "US", ValidityDays: 30, KeySize: 2048},
 		StoragePath: t.TempDir(),
@@ -39,7 +45,7 @@ func signedChainedCommand(t *testing.T, steward string) (*types.SignedCommand, *
 	require.NoError(t, err)
 
 	cmd := &types.Command{ID: "chain-1", Type: types.CommandExecuteScript, StewardID: steward, Timestamp: time.Now(),
-		Params: map[string]interface{}{"k": "v"}}
+		Params: params}
 	sc, err := types.SignCommand(cmd, signer)
 	require.NoError(t, err)
 	require.NoError(t, signerchain.NewSignerChainBuilder(m).Attach(sc, signer))
