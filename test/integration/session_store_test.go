@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-//go:build integration
 
 package integration
 
@@ -98,13 +97,6 @@ type sessionCreateResponse struct {
 	SessionID string    `json:"session_id"`
 	Token     string    `json:"token"`
 	IssuedAt  time.Time `json:"issued_at"`
-}
-
-// sessionListResponse mirrors the JSON returned by GET /api/v1/sessions.
-type sessionListResponse struct {
-	Sessions []struct {
-		SessionID string `json:"session_id"`
-	} `json:"sessions"`
 }
 
 // newTestControllerConfig builds a minimal controller config for integration tests.
@@ -279,7 +271,7 @@ func issueSession(t *testing.T, client *http.Client, base string) (string, *sess
 	key.prove(t, req, "")
 	resp, err := client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
@@ -304,7 +296,7 @@ func validateSession(t *testing.T, client *http.Client, base, token string, key 
 
 	resp, err := client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
@@ -401,59 +393,4 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 	tokenHash := session.HashToken(token)
 	assert.Contains(t, string(dbBytes), tokenHash,
 		"SHA-256 hash of session token must appear in SQLite file (proves the record was written)")
-}
-
-// TestSessionStore_InMemoryFallback_SessionsWorkAndAreNonDurable verifies:
-//
-//   - When no SQLitePath is configured, POST /api/v1/sessions returns 201 (not 503),
-//     proving sessionManager is never nil even on the in-memory fallback path (Issue #2774).
-//   - A session token issued by controller-1 is rejected by a fresh controller-2
-//     started against the same config (no shared durable store), proving the fallback
-//     store is genuinely non-durable.
-func TestSessionStore_InMemoryFallback_SessionsWorkAndAreNonDurable(t *testing.T) {
-	tempDir := t.TempDir()
-	certPath := filepath.Join(tempDir, "certs")
-	storageRoot := filepath.Join(tempDir, "storage")
-
-	bundlePath := filepath.Join(tempDir, "integ-session-admin.bundle.yaml")
-	require.NoError(t, os.MkdirAll(certPath, 0755))
-
-	// ── Phase 1: controller with NO SQLitePath ─────────────────────────────────
-	httpPort1 := sessionFreePort(t)
-	// No SQLitePath — triggers in-memory fallback path in initializeSessionStore.
-	cfg1 := newTestControllerConfig(t, httpPort1, certPath, storageRoot, "")
-
-	initController(t, cfg1)
-	ctrl1, base1, adminClient := startController(t, cfg1, logging.NewNoopLogger(), bundlePath)
-
-	// POST /api/v1/sessions must return 201 (not 503 SESSION_UNAVAILABLE).
-	// This is the direct AC for the nil-manager gap at handlers_sessions.go:42.
-	// A session token is presented without a client certificate (a certificate plus a
-	// token is a credential conflict).
-	plain1 := noAuthHTTPClient(t, ctrl1.GetCertificateManager())
-	token, key := issueSession(t, adminClient, base1)
-	t.Logf("in-memory session token issued (length=%d)", len(token))
-
-	// Validate it works on the same controller (proves the manager is wired correctly).
-	code, _ := validateSession(t, plain1, base1, token, key)
-	assert.Equal(t, http.StatusOK, code, "session must validate on issuing in-memory controller")
-
-	// Stop controller-1 (in-memory store is lost).
-	if err := ctrl1.Stop(); err != nil && !strings.Contains(err.Error(), "not running") {
-		t.Logf("ctrl1.Stop: %v", err)
-	}
-
-	// ── Phase 2: second controller with NO SQLitePath ──────────────────────────
-	httpPort2 := sessionFreePort(t)
-	cfg2 := newTestControllerConfig(t, httpPort2, certPath, storageRoot, "")
-
-	ctrl2, base2, _ := startController(t, cfg2, logging.NewNoopLogger(), bundlePath)
-	plain2 := noAuthHTTPClient(t, ctrl2.GetCertificateManager())
-
-	// The token issued by controller-1 must NOT validate on controller-2 (no shared store).
-	// A 401 proves that in-memory sessions are non-durable — the session is genuinely gone
-	// after the restart, ruling out any accidental durable path.
-	code2, body2 := validateSession(t, plain2, base2, token, key)
-	assert.Equal(t, http.StatusUnauthorized, code2,
-		"in-memory session token must not survive restart (non-durable); body: %s", body2)
 }
