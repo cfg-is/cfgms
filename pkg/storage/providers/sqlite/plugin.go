@@ -89,15 +89,20 @@ func (p *SQLiteProvider) ClusterCapable() bool { return false }
 // Available reports whether the SQLite library is usable and, when basePath is set,
 // whether that directory exists and is writable.
 //
-// For in-memory paths (":memory:" or paths containing "mode=memory") it always returns true.
-// For a non-existent path it returns false.
+// For an in-memory path it always returns true: ":memory:", a "file:" URI with
+// the name ":memory:" (for example "file::memory:?cache=shared"), or a "file:"
+// URI whose last mode= query parameter is exactly "memory" (for example
+// "file:x?mode=memory"). sqlitefile.IsMemoryDSN decides, the same rule openDB
+// uses. Every other path is a file path, including one that holds the text
+// "mode=memory" elsewhere (a directory name, a bare path's query): its directory
+// must exist and be writable. For a non-existent path it returns false.
 func (p *SQLiteProvider) Available() (bool, error) {
 	if p.basePath == "" {
 		return true, nil // library is available; no specific path to verify
 	}
 
 	// In-memory databases are always available
-	if p.basePath == ":memory:" || strings.Contains(p.basePath, "mode=memory") {
+	if sqlitefile.IsMemoryDSN(p.basePath) {
 		return true, nil
 	}
 
@@ -173,7 +178,9 @@ func openDB(path string) (*sql.DB, error) {
 	// across all stores that hold the same *sql.DB.
 	const memPragmas = "_pragma=busy_timeout(15000)&_pragma=foreign_keys(on)"
 
-	inMemory := isMemoryDSN(path)
+	// In memory exactly when SQLite would open path in memory (see
+	// sqlitefile.IsMemoryDSN); any other path, whatever text it holds, is a file.
+	inMemory := sqlitefile.IsMemoryDSN(path)
 
 	var dsn string
 	switch {
@@ -289,22 +296,6 @@ func openBatchJobStore(ctx context.Context, dsn string) (business.BatchJobStore,
 // nowUTC returns the current time in UTC (facilitates testing overrides if needed).
 func nowUTC() time.Time { return time.Now().UTC() }
 
-// isMemoryPath reports whether path denotes an in-memory SQLite database.
-// In-memory databases are only ever created by tests (production always uses a
-// file). They are always empty at open, so the full schema-DDL/back-fill pass
-// can be replaced by the deserialize fast-path in openAndInit.
-func isMemoryPath(path string) bool {
-	return path == ":memory:" || strings.Contains(path, "mode=memory")
-}
-
-// isMemoryDSN is isMemoryPath for a DSN: the "file:" prefix and the query are
-// set aside before the name is compared with ":memory:". Like isMemoryPath it
-// knows the ":memory:" name and the mode=memory parameter, and no other form.
-func isMemoryDSN(dsn string) bool {
-	name, _, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
-	return isMemoryPath(name) || isMemoryPath(dsn)
-}
-
 // schemaTemplate holds a serialized page image of a freshly-initialised database,
 // built exactly once per process. Running the full schema DDL (~15 CREATE TABLEs
 // plus indexes and three back-fill probes) costs ~176ms per open under the race
@@ -412,15 +403,19 @@ func applySchemaTemplate(ctx context.Context, db *sql.DB) error {
 }
 
 // openAndInit opens a SQLite DB at the given path, applies WAL pragma, and runs schema DDL.
-// In-memory databases (tests only) take the deserialize fast-path; a failure there
-// falls through to the full DDL path so correctness never depends on the optimisation.
+// In-memory databases (sqlitefile.IsMemoryDSN: ":memory:", "file::memory:?...",
+// "file:...?mode=memory[&cache=shared]") are only ever created by tests
+// (production always uses a file) and are always empty at open, so they take the
+// deserialize fast-path instead of the full schema-DDL/back-fill pass; a failure
+// there falls through to the full DDL path so correctness never depends on the
+// optimisation.
 func openAndInit(path string) (*sql.DB, error) {
 	db, err := openDB(path)
 	if err != nil {
 		return nil, err
 	}
 	ctx := context.Background()
-	if isMemoryPath(path) {
+	if sqlitefile.IsMemoryDSN(path) {
 		if err := applySchemaTemplate(ctx, db); err == nil {
 			return db, nil
 		}

@@ -3,6 +3,7 @@
 package sqlite_test
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -58,6 +59,17 @@ func TestAvailable_InMemory(t *testing.T) {
 	avail, err := p.Available()
 	assert.True(t, avail)
 	assert.NoError(t, err)
+}
+
+// TestAvailable_ModeMemoryInPathChecksDirectory verifies that a file path with
+// "mode=memory" in a directory name is checked as a file path: its parent
+// directory does not exist, so the provider is not available.
+func TestAvailable_ModeMemoryInPathChecksDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "mode=memory", "x.db")
+	p := sqlite.NewSQLiteProvider(path)
+	avail, err := p.Available()
+	assert.False(t, avail)
+	assert.Error(t, err)
 }
 
 // TestAvailable_NonWritableDir returns false for a non-writable directory.
@@ -126,6 +138,41 @@ func TestCreateAuditStore_FileDB(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	t.Cleanup(func() { _ = store.Close() })
+}
+
+// TestSQLiteProvider_ModeMemoryDirectoryIsDurable verifies that a configured
+// file path under a directory named "mode=memory" is opened as a file: a tenant
+// written through one store is read back by a second store opened on the same
+// path after the first is closed, and the database file exists on disk.
+func TestSQLiteProvider_ModeMemoryDirectoryIsDurable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "mode=memory")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	dbPath := filepath.Join(dir, "business.db")
+	config := map[string]interface{}{"path": dbPath}
+	ctx := context.Background()
+
+	p, err := interfaces.GetStorageProvider("sqlite")
+	require.NoError(t, err)
+
+	first, err := p.CreateTenantStore(config)
+	require.NoError(t, err)
+	require.NoError(t, first.CreateTenant(ctx, &business.TenantData{
+		ID:     "durable-tenant",
+		Name:   "Durable",
+		Status: business.TenantStatusActive,
+	}))
+	require.NoError(t, first.Close())
+
+	second, err := p.CreateTenantStore(config)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = second.Close() })
+	got, err := second.GetTenant(ctx, "durable-tenant")
+	require.NoError(t, err)
+	assert.Equal(t, "Durable", got.Name)
+
+	info, err := os.Stat(dbPath)
+	require.NoError(t, err, "the database must be a file on disk")
+	assert.True(t, info.Mode().IsRegular())
 }
 
 // TestSQLiteProvider_ClusterCapable_False verifies SQLite is not cluster-capable.
