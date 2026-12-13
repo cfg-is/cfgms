@@ -91,6 +91,7 @@ func assertOnlyUserAndSystemACEs(t *testing.T, path string) {
 func TestCredentialStore_WindowsDACLAppliedToExistingDir(t *testing.T) {
 	credDir := filepath.Join(t.TempDir(), "credentials")
 	require.NoError(t, os.Mkdir(credDir, 0700))
+	ownByCurrentUser(t, credDir)
 	stale := filepath.Join(credDir, "old.enc")
 	require.NoError(t, os.WriteFile(stale, []byte("old-scheme blob"), 0600))
 	_, before := credentialDACL(t, stale)
