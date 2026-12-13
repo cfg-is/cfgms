@@ -285,8 +285,11 @@ The link registers a passkey on the account without any other proof. Hand it ove
 file or standard input, never argv, chat or logs. `cfg authenticator enroll` never
 prints, logs or stores it. It is single-use and a refused registration does not consume
 it, so a leaked link that has not been redeemed is a live credential. Revoke it with
-`POST /api/v1/accounts/<username>/enrollment-link/revoke` (permission
-`account:revoke-enrollment-link`; no `cfg` command wraps it) and issue a new one.
+`cfg account revoke-enrollment-link <username>` (it calls
+`POST /api/v1/accounts/<username>/enrollment-link/revoke`, permission
+`account:revoke-enrollment-link`), then issue a new one with
+`cfg account update <username> --reset-credentials` (a full credential reset: it also
+removes the account's passkeys).
 
 ### Root-scope accounts are excluded
 

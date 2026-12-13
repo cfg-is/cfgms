@@ -1150,6 +1150,37 @@ cfg account revoke-cert <username> <serial> [--force]
 | `--force` | false | Skip confirmation prompt |
 | `--url` | env/bundle | Override controller URL |
 
+### cfg account revoke-enrollment-link
+
+Revokes the account's outstanding enrollment link, so a leaked link can no
+longer register a passkey. Nothing else changes: the account's passkeys, bound
+certificates and sessions keep working. A new link is issued with
+`cfg account update <username> --reset-credentials`, which is a full credential
+reset: it also removes the account's passkeys and ends its web sessions (see
+[cfg account update](#cfg-account-update)). There is no confirmation
+prompt: revoking a link is a containment action. On success it prints one line,
+`Enrollment link revoked (account: <username>)`, and never prints a link.
+
+```
+cfg account revoke-enrollment-link <username>
+```
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--url` | env/bundle | Override controller URL |
+
+The command calls `POST /api/v1/accounts/{username}/enrollment-link/revoke`,
+gated by the `account:revoke-enrollment-link` permission at `AssuranceStrong`
+(no presence proof). The controller refuses, and `cfg` says so, when:
+
+- the account has no outstanding link (never issued, already redeemed, already
+  revoked or expired): `account "<username>" has no outstanding enrollment link`;
+- the account does not exist: `account "<username>" not found`;
+- the account was modified concurrently: `account "<username>" was modified
+  concurrently; run the command again`.
+
 ### cfg account rotate-cert
 
 Atomically binds a new certificate serial and revokes the old one in a single
