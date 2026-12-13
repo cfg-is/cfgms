@@ -4290,7 +4290,9 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/rollout-settings/unattended` | `rollout-automation:read` | none beyond the permission |
 | `PUT /api/v1/rollout-settings/unattended` | `rollout-automation:set` | strong, presence tap, no API key |
 
-One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged. The setting only records the choice; it does not itself start or stop a rollout.
+One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
+
+While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade` and `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
 
 #### Start a rollout
 
@@ -4305,9 +4307,13 @@ The start is refused, and no rollout record is created, in these cases:
 
 | Status | Code | Meaning |
 |---|---|---|
+| `403` | `UNATTENDED_ROLLOUTS_DISABLED` | The caller is a rollout credential and the cell's [unattended-rollouts setting](#unattended-rollout-setting) is off. |
+| `503` | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | The caller is a rollout credential and the unattended-rollouts setting cannot be read (the setting store is missing or the read fails). The controller refuses rather than treat the setting as either value. |
 | `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is assigned to any deployment ring. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
 | `500` | `RING_QUERY_ERROR` | The fleet query that counts ring members failed. |
 | `500` | `NO_RINGS` | No deployment rings are configured. |
+
+The `403` `UNATTENDED_ROLLOUTS_DISABLED` and `503` `UNATTENDED_ROLLOUTS_UNAVAILABLE` refusals apply only to a rollout credential. The controller identifies the credential by the kind recorded on the key, not by its permission list; every other principal, including an API key that holds the same permissions, is not affected by the setting. Each of these two refusals is audited as `unattended_rollout_refused` with the principal, the route and the reason.
 
 A rollout that starts with members and then finds no steward in any ring by its final ring ends `halted` with an error, not `completed`. It is audited as `rollout_auto_halted` with `halt_reason_class` `no_ring_members`, and no `rollout_completed` event or marker is written. A single empty ring among rings that have members still passes its health gate.
 
