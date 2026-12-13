@@ -693,10 +693,12 @@ type SignedCommand struct {
 	// Nil when the controller is not configured with a signer (unsecured mode).
 	Signature *signature.ConfigSignature `json:"signature,omitempty"`
 
-	// RawParams holds the proto-wire string map of Command.Params, populated only
-	// by the gRPC transport on receive. Used for signature verification to avoid
-	// round-trip type mutations from stringMapToInterfaceMap.
-	// Never transmitted on the wire or serialised to JSON.
+	// RawParams holds the proto-wire string map of Command.Params, set by the gRPC
+	// transport on receive. Signature verification uses it to avoid round-trip type
+	// mutations from stringMapToInterfaceMap. When a received command is sent on
+	// (a peer node forwarding it to its steward), the gRPC encoder sends RawParams
+	// unchanged as the wire params, so code that changes Command.Params of a
+	// received command must clear RawParams. Never serialised to JSON.
 	RawParams map[string]string `json:"-"`
 
 	// UnmappedWireType is non-nil when the gRPC transport decoded a command whose

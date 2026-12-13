@@ -102,6 +102,13 @@ func commandFromProto(pb *transportpb.Command) *types.Command {
 
 // signedCommandToProto serialises a SignedCommand to the wire proto Command.
 //
+// The params come from sc.RawParams when it is set: a command this process
+// received (a peer node's forward) goes out with the exact strings it arrived
+// with, which are the strings its signature covers. Re-encoding the decoded
+// Command.Params instead would reorder JSON object keys and normalise numbers,
+// and the steward would refuse the command. A command built here has no
+// RawParams and its params are encoded from Command.Params.
+//
 // The signature (when present) is JSON-encoded and embedded in the proto params
 // map under sigParamKey so no proto schema change is required.
 func signedCommandToProto(sc *types.SignedCommand) *transportpb.Command {
@@ -111,6 +118,13 @@ func signedCommandToProto(sc *types.SignedCommand) *transportpb.Command {
 	pb := commandToProto(&sc.Command)
 	if pb == nil {
 		return nil
+	}
+	if len(sc.RawParams) > 0 {
+		// A copy: the signature entry below must not reach the caller's map.
+		pb.Params = make(map[string]string, len(sc.RawParams)+1)
+		for k, v := range sc.RawParams {
+			pb.Params[k] = v
+		}
 	}
 	// The envelope's chain travels when set (the provider has already stripped it
 	// for a steward that is not locked down); otherwise the inner command's.
@@ -487,6 +501,9 @@ func stringMapToInterfaceMap(m map[string]string) map[string]interface{} {
 // SignedCommand the same way before forwarding it to a peer controller node —
 // the peer's local SendCommand path decodes it with SignedCommandFromProto and
 // must see byte-identical framing to what a directly connected steward would.
+// The peer's SendCommand encodes the decoded command again; because the decode
+// keeps the received strings in RawParams and the encoder sends RawParams
+// unchanged, the steward receives the param strings the signing node sent.
 func SignedCommandToProto(sc *types.SignedCommand) *transportpb.Command {
 	return signedCommandToProto(sc)
 }
