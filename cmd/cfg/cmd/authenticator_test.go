@@ -62,6 +62,7 @@ func runAuthenticator(t *testing.T, stdin string, args ...string) (string, error
 func authTestStore(t *testing.T) (string, *CredentialStore) {
 	t.Helper()
 	dir := t.TempDir()
+	ownByCurrentUser(t, dir)
 	overrideCredentialsDir(t, dir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
@@ -160,6 +161,7 @@ func TestAuthenticatorCreate_RefusesHTTPBeforeWritingAnything(t *testing.T) {
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
+			ownByCurrentUser(t, dir)
 			overrideCredentialsDir(t, dir)
 			_, err := runAuthenticator(t, "", args...)
 			require.Error(t, err)
@@ -171,7 +173,9 @@ func TestAuthenticatorCreate_RefusesHTTPBeforeWritingAnything(t *testing.T) {
 }
 
 func TestAuthenticatorCreate_HTTPErrorSaysHTTPS(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	_, err := runAuthenticator(t, "", "create", "a", "--url", "http://controller.example.test")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "https")
@@ -200,7 +204,9 @@ func TestAuthenticatorCreate_NoTLSSkipOrKeyExportFlag(t *testing.T) {
 
 	// Passing one anyway is an unknown flag, and the environment cannot enable it.
 	t.Setenv("CFGMS_TLS_INSECURE", "true")
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	_, err = runAuthenticator(t, "", "create", "a", "--url", testAuthURL, "--export-plaintext-key")
 	require.Error(t, err)
 	_, err = runAuthenticator(t, "", "create", "a", "--url", testAuthURL, "--tls-insecure")

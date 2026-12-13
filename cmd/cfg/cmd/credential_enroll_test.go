@@ -39,7 +39,9 @@ func setCredentialEnrolmentTokenFlags(t *testing.T, url string) {
 	t.Helper()
 	bundleFilePath := filepath.Join(t.TempDir(), "admin.bundle.yaml")
 	generateTestBundleFile(t, bundleFilePath, "https://placeholder.local:9443")
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 
 	origURL := credentialEnrolmentTokenAPIURL
 	origInsecure := credentialEnrolmentTokenTLSInsecure
@@ -398,6 +400,7 @@ func setupEnrolCredentialDirs(t *testing.T) string {
 	t.Helper()
 	withTempConfigDir(t)
 	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
 	origCredDir := credentialsDirFn
 	credentialsDirFn = func() (string, error) { return credDir, nil }
 	t.Cleanup(func() { credentialsDirFn = origCredDir })

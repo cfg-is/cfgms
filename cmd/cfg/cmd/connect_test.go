@@ -555,6 +555,7 @@ func TestConnectReconnectDisconnect(t *testing.T) {
 	// Override connection registry + credential dirs to temp dirs.
 	withTempConfigDir(t)
 	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
 	origCredDir := credentialsDirFn
 	credentialsDirFn = func() (string, error) { return credDir, nil }
 	t.Cleanup(func() { credentialsDirFn = origCredDir })
@@ -787,6 +788,7 @@ func TestDisconnect_ServerSideRevokeFailure(t *testing.T) {
 	overrideSessionStore(t, store)
 	withTempConfigDir(t)
 	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
 	origCredDir := credentialsDirFn
 	credentialsDirFn = func() (string, error) { return credDir, nil }
 	t.Cleanup(func() { credentialsDirFn = origCredDir })
@@ -866,7 +868,9 @@ func TestDisconnect_PersonLeavesAuthenticatorSession(t *testing.T) {
 	store := newTestSessionStore()
 	overrideSessionStore(t, store)
 	withTempConfigDir(t)
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	overrideConnectFlags(t)
 	origSel := authenticatorSelection
 	t.Cleanup(func() { authenticatorSelection = origSel })
