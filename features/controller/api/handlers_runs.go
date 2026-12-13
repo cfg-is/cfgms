@@ -736,10 +736,13 @@ func scriptRefFitsFileName(id, version string) bool {
 // stored library object at all: it mirrors the config store's key rule for one
 // segment, so a reference the store would refuse is a 404 instead of a library
 // failure, and one the store accepts (an interior "..", for instance) is never hidden.
-// The store refuses a NUL, leading or trailing whitespace, a leading or trailing dot,
-// a path separator, an absolute path (always led by a separator, so the separator
-// rule covers it) and a Windows drive-letter prefix. An empty value passes here; the
-// run route refuses an empty script_version before this check.
+// The store refuses, on every OS: a NUL, leading or trailing whitespace, a leading or
+// trailing dot, a path separator, an absolute path (always led by a separator, so the
+// separator rule covers it), any of the characters : * ? < > | " anywhere (which also
+// covers a Windows drive-letter prefix), and a reserved Windows device name (CON, PRN,
+// AUX, NUL, COM1-COM9, LPT1-LPT9) as the base name before the first ".", in any letter
+// case, with or without an extension. An empty value passes here; the run route
+// refuses an empty script_version before this check.
 //
 // This restates keysafe.ValidateLeafField (pkg/storage/providers/internal/keysafe/keysafe.go):
 // business code may not import a storage provider's internal package, and the handler
@@ -748,16 +751,35 @@ func scriptRefNamesStoredObject(v string) bool {
 	switch {
 	case v == "":
 		return true
-	case strings.ContainsRune(v, 0), strings.ContainsAny(v, `/\`):
+	case strings.ContainsRune(v, 0), strings.ContainsAny(v, `/\:*?<>|"`):
 		return false
 	case v != strings.TrimFunc(v, unicode.IsSpace):
 		return false
 	case strings.HasPrefix(v, ".") || strings.HasSuffix(v, "."):
 		return false
-	case len(v) >= 2 && v[1] == ':' && (v[0]|0x20) >= 'a' && (v[0]|0x20) <= 'z':
-		return false
 	}
-	return true
+	return !isReservedDeviceName(v)
+}
+
+// reservedDeviceNames are the Windows device names the config store's key rule refuses
+// as a segment's base name.
+var reservedDeviceNames = []string{
+	"CON", "PRN", "AUX", "NUL",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+// isReservedDeviceName reports whether v's base name (before the first ".", or all of
+// v) is a reserved Windows device name in any letter case: "CON", "con.txt" and
+// "aux.tar.gz" are; "CONSOLE", "COM10" and "nul-check" are not.
+func isReservedDeviceName(v string) bool {
+	base, _, _ := strings.Cut(v, ".")
+	for _, name := range reservedDeviceNames {
+		if strings.EqualFold(base, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // scriptRefCanExist reports whether the id and version can name a stored library

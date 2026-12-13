@@ -54,6 +54,29 @@ func TestValidateLeafField_AcceptsValidInputs(t *testing.T) {
 	}
 }
 
+// TestValidateLeafField_WindowsFileNameRule: on every OS, a segment that holds a
+// character a Windows file name cannot hold, or whose base name before the first "."
+// is a reserved device name in any letter case, is refused; a name that only starts
+// or ends like one is accepted.
+func TestValidateLeafField_WindowsFileNameRule(t *testing.T) {
+	for value, refused := range map[string]bool{
+		"a:b": true, "a*b": true, "a?b": true, "a<b": true, "a>b": true, "a|b": true, `a"b`: true,
+		"CON": true, "con": true, "con.txt": true, "COM1": true, "LPT9.log": true, "aux.tar.gz": true,
+		"PRN": true, "nul": true, "Lpt1": true,
+		"deploy": false, "CONSOLE": false, "COM10": false, "nul-check": false, "My-Script_v1.2": false,
+		"deploy-con": false, "LPT0": false, "1.0.0": false,
+	} {
+		t.Run(value, func(t *testing.T) {
+			err := keysafe.ValidateLeafField("name", value)
+			if refused {
+				assert.Error(t, err, "expected refusal of %q", value)
+			} else {
+				assert.NoError(t, err, "expected acceptance of %q", value)
+			}
+		})
+	}
+}
+
 func TestValidateLeafField_EmptyAllowed(t *testing.T) {
 	require.NoError(t, keysafe.ValidateLeafField("scope", ""))
 }

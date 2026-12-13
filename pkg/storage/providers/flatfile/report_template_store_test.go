@@ -55,6 +55,20 @@ func TestFlatFileReportTemplateStore_TraversalCreatesNoFileOutsideRoot(t *testin
 	assert.ErrorIs(t, err, business.ErrReportTemplateNotFound)
 }
 
+// TestFlatFileReportTemplateStore_RefusesIDWindowsCannotHold: a template id that is a
+// reserved device name, or that holds a character a Windows file name cannot hold,
+// is refused on every OS.
+func TestFlatFileReportTemplateStore_RefusesIDWindowsCannotHold(t *testing.T) {
+	store, err := NewFlatFileReportTemplateStore(t.TempDir())
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	for _, id := range []string{"CON", "a?b"} {
+		err := store.Save(ctx, "t", &business.ReportTemplate{ID: id, TenantID: "t"})
+		assert.Error(t, err, "%q", id)
+	}
+}
+
 // TestFlatFileReportTemplateStore_SurvivesRestart proves templates and shares are durable.
 func TestFlatFileReportTemplateStore_SurvivesRestart(t *testing.T) {
 	root := t.TempDir()

@@ -2477,6 +2477,40 @@ func TestPostRunScript_LibraryReadFails_ServiceUnavailable(t *testing.T) {
 	}
 }
 
+// TestPostRunScript_IDStoreCannotNameIsNotFoundWithoutRead: a script id that holds a
+// character a Windows file name cannot hold, or that is a reserved device name, cannot
+// name a stored script in any config store, on any OS. Over a library whose every
+// read fails, the route answers 404 SCRIPT_NOT_FOUND, so the store was never asked,
+// and creates nothing.
+func TestPostRunScript_IDStoreCannotNameIsNotFoundWithoutRead(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	library, err := scriptmodule.NewTenantScriptRepository(namespaceFailStore{
+		ConfigStore: pkgtesting.SetupTestStorage(t).GetConfigStore(),
+		namespace:   "scripts",
+	})
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+
+	for name, body := range map[string]map[string]interface{}{
+		"id with ?":        {"target": "id:steward-pin", "script_id": "a?b", "script_version": "1.0.0"},
+		"id device name":   {"target": "id:steward-pin", "script_id": "CON", "script_version": "1.0.0"},
+		"id device ext":    {"target": "id:steward-pin", "script_id": "lpt9.log", "script_version": "1.0.0"},
+		"id with colon":    {"target": "id:steward-pin", "script_id": "deploy:v1", "script_version": "1.0.0"},
+		"id with pipe":     {"target": "id:steward-pin", "script_id": "a|b", "script_version": "1.0.0"},
+		"id with quote":    {"target": "id:steward-pin", "script_id": `a"b`, "script_version": "1.0.0"},
+		"id with brackets": {"target": "id:steward-pin", "script_id": "<a>", "script_version": "1.0.0"},
+		"id with star":     {"target": "id:steward-pin", "script_id": "a*", "script_version": "1.0.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := postRunScript(t, server, pinCaller(), body)
+			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
+			assertNoRunCreated(t, manager)
+			assertQueueEmpty(t, queue, "steward-pin")
+		})
+	}
+}
+
 func TestPostRunScript_ParametersResolveByPinnedVersionSchema(t *testing.T) {
 	server, _, queue := setupRunServer(t, pinStewards())
 	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n", scriptmodule.ScriptParameter{Name: "p", Type: "string", Default: "from-1.0.0"})
@@ -2597,6 +2631,8 @@ func TestPostRunScript_LibraryReadErrorIs500_MissingIs404(t *testing.T) {
 		"id padded":         {"script_id": " deploy", "script_version": "1.0.0"},
 		"id with NUL":       {"script_id": "de\x00ploy", "script_version": "1.0.0"},
 		"id absolute":       {"script_id": "/opt/scripts/check", "script_version": "1.0.0"},
+		"id with ?":         {"script_id": "a?b", "script_version": "1.0.0"},
+		"id device name":    {"script_id": "con.txt", "script_version": "1.0.0"},
 	}
 	for name, body := range merged(missing, unnameable) {
 		t.Run("404 "+name, func(t *testing.T) {
@@ -2664,6 +2700,24 @@ func TestScriptRefNamesStoredObject_LengthAndInteriorDots(t *testing.T) {
 		"drive letter":                {"c:evil", "", false},
 	} {
 		assert.Equal(t, c.want, scriptRefNamesStoredObject(c.id) && scriptRefNamesStoredObject(c.version) && scriptRefFitsFileName(c.id, c.version), name)
+	}
+}
+
+// TestScriptRefNamesStoredObject_WindowsFileNameRule: the pre-check refuses and
+// accepts exactly the values TestValidateLeafField_WindowsFileNameRule
+// (pkg/storage/providers/internal/keysafe) holds for the store's key rule, as an id
+// and as a version.
+func TestScriptRefNamesStoredObject_WindowsFileNameRule(t *testing.T) {
+	for value, refused := range map[string]bool{
+		"a:b": true, "a*b": true, "a?b": true, "a<b": true, "a>b": true, "a|b": true, `a"b`: true,
+		"CON": true, "con": true, "con.txt": true, "COM1": true, "LPT9.log": true, "aux.tar.gz": true,
+		"PRN": true, "nul": true, "Lpt1": true,
+		"deploy": false, "CONSOLE": false, "COM10": false, "nul-check": false, "My-Script_v1.2": false,
+		"deploy-con": false, "LPT0": false, "1.0.0": false,
+	} {
+		assert.Equal(t, !refused, scriptRefNamesStoredObject(value), value)
+		assert.Equal(t, !refused, scriptRefCanExist(value, "1.0.0"), "id "+value)
+		assert.Equal(t, !refused, scriptRefCanExist("deploy", value), "version "+value)
 	}
 }
 

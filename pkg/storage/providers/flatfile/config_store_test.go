@@ -285,6 +285,31 @@ func TestPathTraversalPrevention(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestStoreConfigRefusesNameWindowsCannotHold: on every OS the store refuses a name
+// holding a character a Windows file name cannot hold, and a reserved device name,
+// before it writes anything: no file exists under the store root afterwards.
+func TestStoreConfigRefusesNameWindowsCannotHold(t *testing.T) {
+	for _, name := range []string{"a?b", "CON"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			store, err := flatfile.NewFlatFileConfigStore(root)
+			require.NoError(t, err)
+
+			err = store.StoreConfig(context.Background(), testEntry("tenant-1", "scripts", name, []byte(`{"a":1}`), cfgconfig.ConfigFormatJSON))
+			require.Error(t, err)
+
+			var files []string
+			require.NoError(t, filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					files = append(files, path)
+				}
+				return err
+			}))
+			assert.Empty(t, files, "a refused key must create no file under the store root")
+		})
+	}
+}
+
 // TestConcurrentWrites verifies no data corruption with 10 goroutines writing to the same namespace.
 func TestConcurrentWrites(t *testing.T) {
 	store := newTestConfigStore(t)

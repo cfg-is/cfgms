@@ -771,3 +771,42 @@ func TestDatabaseConfigStore_StoreConfigBatch_ReadFaultDoesNotResetVersion(t *te
 	require.Error(t, err)
 	assert.Equal(t, before, readStoredConfigVersion(t, db, key))
 }
+
+// TestDatabaseConfigStore_RefusesKeySegmentWindowsCannotName: the database store
+// applies the same key-segment rule as the flat-file store. A name holding a
+// character a Windows file name cannot hold, or a scope that is a reserved device
+// name, is refused by every write path before any row is written, so a read of the
+// same key finds nothing.
+func TestDatabaseConfigStore_RefusesKeySegmentWindowsCannotName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping database integration tests in short mode")
+	}
+	db := setupTestDatabase(t)
+	defer func() { _ = db.Close() }()
+	store, err := NewDatabaseConfigStore(db, getTestConfig())
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+
+	for name, key := range map[string]cfgconfig.ConfigKey{
+		"name a?b":  {TenantID: "tenant-1", Namespace: "scripts", Name: "a?b"},
+		"scope CON": {TenantID: "tenant-1", Namespace: "scripts", Name: "deploy", Scope: "CON"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entry := func() *cfgconfig.ConfigEntry {
+				k := key
+				return &cfgconfig.ConfigEntry{Key: &k, Data: []byte("data: 1")}
+			}
+			require.Error(t, store.StoreConfig(ctx, entry()))
+			require.Error(t, store.StoreConfigBatch(ctx, []*cfgconfig.ConfigEntry{entry()}))
+			_, swapped, err := store.CompareAndSwapConfig(ctx, entry(), 0)
+			require.Error(t, err)
+			assert.False(t, swapped)
+			require.Error(t, store.ValidateConfig(ctx, entry()))
+
+			k := key
+			_, err = store.GetConfig(ctx, &k)
+			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound)
+		})
+	}
+}
