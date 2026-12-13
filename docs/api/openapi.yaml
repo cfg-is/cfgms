@@ -800,10 +800,17 @@ paths:
         to the response status means this request stored nothing; result success
         with outcome already_stored means a concurrent identical publish stored
         the version after this request's event (the response is 200 with created
-        false). A failure after the version was stored writes no follow-up event
-        and answers 500 PUBLISH_INCOMPLETE. A version is immutable: an identical
-        re-publish is 200 with created false and, when the version was already
-        stored before the request, writes no event; a different one is 409. A
+        false, or 500 PUBLISH_INCOMPLETE when the publish then fails after the
+        store). A version write that returned an error but did land completes the
+        publish (201, created true, no follow-up event). When the controller
+        cannot tell whether the version write landed, it answers 500
+        PUBLISH_OUTCOME_UNKNOWN and writes no follow-up event; repeating the
+        identical publish settles it (201 when nothing was stored, 200 with
+        created false when it was). A failure after this request stored the
+        version writes no follow-up event and answers 500 PUBLISH_INCOMPLETE. A version
+        is immutable: an identical re-publish is 200 with created false and,
+        when the version was already stored before the request, writes no event;
+        a different one is 409. A
         lower version can be added after a higher one; latest only moves forward.
         Publishing approves nothing: the content-approval evaluator and the
         library mode still decide whether a version may run under a grant, and
@@ -873,7 +880,9 @@ paths:
           description: >-
             AUDIT_UNAVAILABLE (nothing was stored), PUBLISH_INCOMPLETE (the version
             is stored but the publish did not complete and latest may not have
-            moved; repeat the identical publish to finish) or INTERNAL_ERROR
+            moved; repeat the identical publish to finish), PUBLISH_OUTCOME_UNKNOWN
+            (the controller cannot tell whether the version was stored; repeat
+            the identical publish to settle it) or INTERNAL_ERROR
           content:
             application/json:
               schema:
@@ -914,10 +923,17 @@ paths:
         to the response status means this request stored nothing; result success
         with outcome already_stored means a concurrent identical publish stored
         the version after this request's event (the response is 200 with created
-        false). A failure after the version was stored writes no follow-up event
-        and answers 500 PUBLISH_INCOMPLETE. A version is immutable: an identical
-        re-publish is 200 with created false and, when the version was already
-        stored before the request, writes no event; a different one is 409. A
+        false, or 500 PUBLISH_INCOMPLETE when the publish then fails after the
+        store). A version write that returned an error but did land completes the
+        publish (201, created true, no follow-up event). When the controller
+        cannot tell whether the version write landed, it answers 500
+        PUBLISH_OUTCOME_UNKNOWN and writes no follow-up event; repeating the
+        identical publish settles it (201 when nothing was stored, 200 with
+        created false when it was). A failure after this request stored the
+        version writes no follow-up event and answers 500 PUBLISH_INCOMPLETE. A version
+        is immutable: an identical re-publish is 200 with created false and,
+        when the version was already stored before the request, writes no event;
+        a different one is 409. A
         lower version can be added after a higher one; latest only moves forward.
         Publishing approves nothing: the content-approval evaluator and the
         library mode still decide whether a version may run under a grant, and
@@ -995,7 +1011,9 @@ paths:
           description: >-
             AUDIT_UNAVAILABLE (nothing was stored), PUBLISH_INCOMPLETE (the version
             is stored but the publish did not complete and latest may not have
-            moved; repeat the identical publish to finish) or INTERNAL_ERROR
+            moved; repeat the identical publish to finish), PUBLISH_OUTCOME_UNKNOWN
+            (the controller cannot tell whether the version was stored; repeat
+            the identical publish to settle it) or INTERNAL_ERROR
           content:
             application/json:
               schema:
