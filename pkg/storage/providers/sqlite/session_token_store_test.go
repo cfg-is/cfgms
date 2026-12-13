@@ -597,16 +597,18 @@ func TestSQLiteSessionTokenStore_ReserveProofIDWholeSecondExpiry(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok, "still live")
 
-	var lag time.Duration
-	require.Eventually(t, func() bool {
-		ok, err := store.ReserveProofID(ctx, "proof-whole", time.Now().Add(time.Minute))
-		require.NoError(t, err)
-		if ok {
-			lag = time.Since(exp)
-		}
-		return ok
-	}, 10*time.Second, 50*time.Millisecond)
-	assert.Less(t, lag, 800*time.Millisecond, "the id is reservable again right after its expiry")
+	// Wait for the local clock to pass exp without asking the store, then make one
+	// call. The store reads its own clock after start, so a correct store sees the
+	// expiry as passed however late the call runs; a store that keeps the id until a
+	// later whole second refuses it, because the call starts within moments of exp.
+	for !time.Now().After(exp) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	ok, err = store.ReserveProofID(ctx, "proof-whole", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.True(t, start.After(exp), "the call must start after the expiry")
+	assert.True(t, ok, "a call that started after the expiry must reserve the id")
 }
 
 // TestSQLiteSessionTokenStore_ReserveProofIDPurge verifies expired ids are removed and
