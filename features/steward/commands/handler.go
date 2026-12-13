@@ -322,7 +322,7 @@ func New(cfg *Config) (*Handler, error) {
 		if err := h.sweepStaleExecutingCommands(context.Background()); err != nil {
 			// Log but do not abort startup — stale records do not block operation.
 			cfg.Logger.Error("Failed to sweep stale executing commands on startup",
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -612,7 +612,7 @@ func (h *Handler) checkParamsSize(cmd *cpTypes.Command) error {
 
 // dispatch records an authenticated command and runs it in the background.
 func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command) error {
-	h.logger.Debug("Received command", "id", cmd.ID, "type", cmd.Type)
+	h.logger.Debug("Received command", "id", logging.SanitizeLogValue(cmd.ID), "type", logging.SanitizeLogValue(string(cmd.Type)))
 
 	// Persist incoming command record (Story #665).
 	if h.store != nil {
@@ -624,8 +624,8 @@ func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command) error {
 		}
 		if err := h.store.CreateCommandRecord(ctx, record); err != nil {
 			h.logger.Error("Failed to persist incoming command record",
-				"command_id", cmd.ID,
-				"error", err)
+				"command_id", logging.SanitizeLogValue(cmd.ID),
+				"error", logging.SanitizeLogValue(err.Error()))
 			// Do not abort — command execution continues without durable record.
 		}
 	}
@@ -688,6 +688,20 @@ func commandTimeout(cmd *cpTypes.Command) time.Duration {
 	return time.Duration(secs * float64(time.Second))
 }
 
+// recordCommandStatus writes a command's status to the store when one is configured.
+// A store error is logged under failureMsg and does not stop the command's lifecycle.
+func (h *Handler) recordCommandStatus(ctx context.Context, commandID string, status business.CommandStatus,
+	result map[string]interface{}, errorMessage, failureMsg string) {
+	if h.store == nil {
+		return
+	}
+	if err := h.store.UpdateCommandStatus(ctx, commandID, status, result, errorMessage); err != nil {
+		h.logger.Error(failureMsg,
+			"command_id", logging.SanitizeLogValue(commandID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
 // executeCommand executes a command with timeout and error handling.
 func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 	defer h.wg.Done()
@@ -697,8 +711,8 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 	defer h.recoverExecution(cmd)
 
 	h.logger.Info("Executing command",
-		"command_id", cmd.ID,
-		"type", cmd.Type,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
+		"type", logging.SanitizeLogValue(string(cmd.Type)),
 		"timestamp", cmd.Timestamp)
 
 	// Create execution context with timeout
@@ -718,14 +732,8 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 	h.mu.Unlock()
 
 	// Transition to executing state in the store.
-	if h.store != nil {
-		if err := h.store.UpdateCommandStatus(ctx, cmd.ID,
-			business.CommandStatusExecuting, nil, ""); err != nil {
-			h.logger.Error("Failed to update command status to executing",
-				"command_id", cmd.ID,
-				"error", err)
-		}
-	}
+	h.recordCommandStatus(ctx, cmd.ID, business.CommandStatusExecuting, nil, "",
+		"Failed to update command status to executing")
 
 	// Clean up in-flight tracking on exit.
 	defer func() {
@@ -741,17 +749,12 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 
 	if !exists {
 		h.logger.Error("No handler registered for command type",
-			"command_id", cmd.ID,
-			"type", cmd.Type)
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"type", logging.SanitizeLogValue(string(cmd.Type)))
 
-		if h.store != nil {
-			if err := h.store.UpdateCommandStatus(ctx, cmd.ID, business.CommandStatusFailed, nil,
-				fmt.Sprintf("no handler for command type: %s", cmd.Type)); err != nil {
-				h.logger.Error("Failed to update command status to failed (no handler)",
-					"command_id", cmd.ID,
-					"error", err)
-			}
-		}
+		h.recordCommandStatus(ctx, cmd.ID, business.CommandStatusFailed, nil,
+			fmt.Sprintf("no handler for command type: %s", cmd.Type),
+			"Failed to update command status to failed (no handler)")
 
 		h.sendStatus(ctx, &cpTypes.Event{
 			ID:        fmt.Sprintf("evt_%d", time.Now().UnixNano()),
@@ -773,19 +776,13 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 
 	if err != nil {
 		h.logger.Error("Command execution failed",
-			"command_id", cmd.ID,
-			"type", cmd.Type,
-			"error", err.Error(),
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"type", logging.SanitizeLogValue(string(cmd.Type)),
+			"error", logging.SanitizeLogValue(err.Error()),
 			"execution_time", executionTime)
 
-		if h.store != nil {
-			if storeErr := h.store.UpdateCommandStatus(ctx, cmd.ID,
-				business.CommandStatusFailed, nil, err.Error()); storeErr != nil {
-				h.logger.Error("Failed to update command status to failed",
-					"command_id", cmd.ID,
-					"error", storeErr)
-			}
-		}
+		h.recordCommandStatus(ctx, cmd.ID, business.CommandStatusFailed, nil, err.Error(),
+			"Failed to update command status to failed")
 
 		h.sendStatus(ctx, &cpTypes.Event{
 			ID:        fmt.Sprintf("evt_%d", time.Now().UnixNano()),
@@ -802,21 +799,13 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 	}
 
 	h.logger.Info("Command completed successfully",
-		"command_id", cmd.ID,
-		"type", cmd.Type,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
+		"type", logging.SanitizeLogValue(string(cmd.Type)),
 		"execution_time", executionTime)
 
-	if h.store != nil {
-		result := map[string]interface{}{
-			"execution_time_ms": executionTime.Milliseconds(),
-		}
-		if storeErr := h.store.UpdateCommandStatus(ctx, cmd.ID,
-			business.CommandStatusCompleted, result, ""); storeErr != nil {
-			h.logger.Error("Failed to update command status to completed",
-				"command_id", cmd.ID,
-				"error", storeErr)
-		}
-	}
+	h.recordCommandStatus(ctx, cmd.ID, business.CommandStatusCompleted,
+		map[string]interface{}{"execution_time_ms": executionTime.Milliseconds()}, "",
+		"Failed to update command status to completed")
 
 	h.sendStatus(ctx, &cpTypes.Event{
 		ID:        fmt.Sprintf("evt_%d", time.Now().UnixNano()),
