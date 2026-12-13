@@ -360,12 +360,20 @@ func TestConcurrentRegistration_PerennialToken_AllRequestsSucceed(t *testing.T) 
 	rbacService := service.NewRBACService(rbacManager)
 
 	server, err := controllerapi.New(
-		cfg, logger, controllerService, configService, nil, rbacService,
-		certMgr, tenantManager, rbacManager,
-		nil, nil, nil, nil,
+		cfg, logger, controllerService, configService,
+		nil, // certProvisioningService
+		rbacService, certMgr, tenantManager, rbacManager,
+		nil, // systemMonitor
+		nil, // haManager
 		tokenStore,
-		"",
-		nil,
+		"",  // signerCertSerial
+		nil, // healthCollector
+		nil, // auditManager
+		nil, // commandPublisher
+		nil, // pushStore
+		nil, // blobStore
+		nil, // healthAlertManager
+		nil, // healthTraceManager
 	)
 	require.NoError(t, err)
 
