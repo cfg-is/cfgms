@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -263,25 +264,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := 50
-	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil {
-			if l < 1 {
-				l = 1
-			}
-			if l > 500 {
-				l = 500
-			}
-			limit = l
-		}
-	}
-
-	offset := 0
-	if offsetStr := r.URL.Query().Get("offset"); offsetStr != "" {
-		if o, err := strconv.Atoi(offsetStr); err == nil && o >= 0 {
-			offset = o
-		}
-	}
+	limit, offset := parseJobListPaging(r.URL.Query())
 
 	readScope := s.tenantReadScope(r, "GET /api/v1/jobs")
 	var jobs []*business.BatchJob
@@ -295,7 +278,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logger.Error("Failed to list batch jobs",
 			"tenant_id", logging.SanitizeLogValue(tenantFilter),
-			"error", err,
+			"error", logging.SanitizeLogValue(err.Error()),
 		)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list jobs", "INTERNAL_ERROR")
 		return
@@ -305,6 +288,32 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		jobs = []*business.BatchJob{}
 	}
 	s.writeSuccessResponse(w, jobs)
+}
+
+// parseJobListPaging reads the lenient paging parameters of GET /api/v1/jobs.
+// limit defaults to 50 when absent or not an integer, and is otherwise clamped to
+// 1..500. offset defaults to 0 when absent, not an integer, or negative. A bad
+// value is ignored rather than refused, unlike the strict steward pagination.
+func parseJobListPaging(q url.Values) (limit, offset int) {
+	limit = 50
+	if limitStr := q.Get("limit"); limitStr != "" {
+		if l, err := strconv.Atoi(limitStr); err == nil {
+			if l < 1 {
+				l = 1
+			}
+			if l > 500 {
+				l = 500
+			}
+			limit = l
+		}
+	}
+
+	if offsetStr := q.Get("offset"); offsetStr != "" {
+		if o, err := strconv.Atoi(offsetStr); err == nil && o >= 0 {
+			offset = o
+		}
+	}
+	return limit, offset
 }
 
 // readJobOrRefuse reads the job. It writes 404 NOT_FOUND for an unknown ID, or a

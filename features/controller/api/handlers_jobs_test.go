@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"sync"
 	"testing"
@@ -1034,6 +1035,37 @@ func TestHandleListJobs_PaginationOffsetLimit(t *testing.T) {
 	page2, ok := resp.Data.([]interface{})
 	require.True(t, ok)
 	assert.Len(t, page2, 1, "offset=2 must return the remaining 1 job")
+}
+
+// [REQUIRED TEST] TestParseJobListPaging pins the lenient paging rules of
+// GET /api/v1/jobs: limit defaults to 50 and is clamped to 1..500; a bad limit or a
+// bad or negative offset is ignored, never refused.
+func TestParseJobListPaging(t *testing.T) {
+	tests := []struct {
+		name       string
+		query      string
+		wantLimit  int
+		wantOffset int
+	}{
+		{name: "no parameters", query: "", wantLimit: 50, wantOffset: 0},
+		{name: "limit zero clamps to 1", query: "limit=0", wantLimit: 1, wantOffset: 0},
+		{name: "negative limit clamps to 1", query: "limit=-5", wantLimit: 1, wantOffset: 0},
+		{name: "limit above max clamps to 500", query: "limit=501", wantLimit: 500, wantOffset: 0},
+		{name: "limit at max stays 500", query: "limit=500", wantLimit: 500, wantOffset: 0},
+		{name: "non-numeric limit ignored", query: "limit=abc", wantLimit: 50, wantOffset: 0},
+		{name: "valid limit and offset", query: "limit=20&offset=7", wantLimit: 20, wantOffset: 7},
+		{name: "negative offset ignored", query: "offset=-1", wantLimit: 50, wantOffset: 0},
+		{name: "non-numeric offset ignored", query: "offset=abc", wantLimit: 50, wantOffset: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q, err := url.ParseQuery(tt.query)
+			require.NoError(t, err)
+			limit, offset := parseJobListPaging(q)
+			assert.Equal(t, tt.wantLimit, limit, "limit")
+			assert.Equal(t, tt.wantOffset, offset, "offset")
+		})
+	}
 }
 
 // TestHandleCreateJob_TenantlessSteward_Returns404 guards Issue #5344: a selector
