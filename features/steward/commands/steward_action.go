@@ -110,13 +110,12 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 	// The shared verifier checks expiry but not a ceiling; an action envelope may not be
 	// valid for longer than ActionEnvelopeMaxTTL. Checked first so a refused envelope
 	// does not consume its nonce.
-	if expiresAt, perr := time.Parse(time.RFC3339, fmt.Sprint(cmd.Params["expires_at"])); perr == nil &&
-		expiresAt.After(time.Now().Add(operatorpayload.ActionEnvelopeMaxTTL)) {
+	if envelopeExceedsMaxTTL(cmd, operatorpayload.ActionEnvelopeMaxTTL) {
 		return fmt.Errorf("%w: action envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
 	}
 	if err := h.verifyOperatorEnvelope(cmd, content, operatorpayload.ActionShell); err != nil {
 		h.logger.Warn("steward_action: operator envelope rejected",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return err
 	}
@@ -158,7 +157,7 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 			// Fail closed: if the steward cannot tell whether this is its own service it
 			// must not stop it.
 			h.logger.Error("steward_action: self-protect check failed",
-				"command_id", cmd.ID,
+				"command_id", logging.SanitizeLogValue(cmd.ID),
 				"target", logging.SanitizeLogValue(name),
 				"error", logging.SanitizeLogValue(err.Error()))
 			h.sendActionResult(ctx, cmd, executionID, ActionResultFailed)
@@ -166,7 +165,7 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 		}
 		if self {
 			h.logger.Warn("steward_action: refused to act on the steward's own service",
-				"command_id", cmd.ID,
+				"command_id", logging.SanitizeLogValue(cmd.ID),
 				"verb", logging.SanitizeLogValue(verb),
 				"target", logging.SanitizeLogValue(name))
 			h.sendActionResult(ctx, cmd, executionID, ActionResultSelfProtect)
@@ -176,25 +175,16 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 
 	code := ActionResultOK
 	if err := ctrl.Control(ctx, spec.serviceOp, name); err != nil {
-		switch {
-		case errors.Is(err, ErrServiceUnsupported):
-			code = ActionResultUnsupported
-		case errors.Is(err, ErrServiceNotFound):
-			code = ActionResultNotFound
-		case errors.Is(err, ErrServicePermissionDenied):
-			code = ActionResultDenied
-		default:
-			code = ActionResultFailed
-		}
+		code = serviceActionResultCode(err)
 		h.logger.Warn("steward_action: service operation did not complete",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"verb", logging.SanitizeLogValue(verb),
 			"target", logging.SanitizeLogValue(name),
 			"result_code", code,
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else {
 		h.logger.Info("steward_action: completed",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"verb", logging.SanitizeLogValue(verb),
 			"target", logging.SanitizeLogValue(name))
 	}
@@ -219,7 +209,7 @@ func (h *Handler) handleProcessAction(ctx context.Context, cmd *cpTypes.Command,
 
 	if isProtectedPID(int(pid)) {
 		h.logger.Warn("steward_action: refused to act on a protected process",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"verb", logging.SanitizeLogValue(verb),
 			"pid", pid)
 		h.sendActionResult(ctx, cmd, executionID, ActionResultSelfProtect)
@@ -228,27 +218,16 @@ func (h *Handler) handleProcessAction(ctx context.Context, cmd *cpTypes.Command,
 
 	code := ActionResultOK
 	if err := procs.Control(ctx, spec.processOp, int(pid), image); err != nil {
-		switch {
-		case errors.Is(err, ErrProcessUnsupported):
-			code = ActionResultUnsupported
-		case errors.Is(err, ErrProcessNotFound):
-			code = ActionResultNotFound
-		case errors.Is(err, ErrProcessChanged):
-			code = ActionResultProcessChanged
-		case errors.Is(err, ErrProcessPermissionDenied):
-			code = ActionResultDenied
-		default:
-			code = ActionResultFailed
-		}
+		code = processActionResultCode(err)
 		h.logger.Warn("steward_action: process operation did not complete",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"verb", logging.SanitizeLogValue(verb),
 			"pid", pid,
 			"result_code", code,
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else {
 		h.logger.Info("steward_action: completed",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"verb", logging.SanitizeLogValue(verb),
 			"pid", pid)
 	}
@@ -256,9 +235,47 @@ func (h *Handler) handleProcessAction(ctx context.Context, cmd *cpTypes.Command,
 	return nil
 }
 
+// envelopeExceedsMaxTTL reports whether the command's expires_at lies further in the
+// future than maxTTL. The shared operator-envelope verifier checks expiry but not a
+// ceiling; an unparseable expires_at is left to that verifier to refuse.
+func envelopeExceedsMaxTTL(cmd *cpTypes.Command, maxTTL time.Duration) bool {
+	expiresAt, err := time.Parse(time.RFC3339, fmt.Sprint(cmd.Params["expires_at"]))
+	return err == nil && expiresAt.After(time.Now().Add(maxTTL))
+}
+
+// serviceActionResultCode maps a ServiceController error to the reported result code.
+func serviceActionResultCode(err error) string {
+	switch {
+	case errors.Is(err, ErrServiceUnsupported):
+		return ActionResultUnsupported
+	case errors.Is(err, ErrServiceNotFound):
+		return ActionResultNotFound
+	case errors.Is(err, ErrServicePermissionDenied):
+		return ActionResultDenied
+	default:
+		return ActionResultFailed
+	}
+}
+
+// processActionResultCode maps a ProcessController error to the reported result code.
+func processActionResultCode(err error) string {
+	switch {
+	case errors.Is(err, ErrProcessUnsupported):
+		return ActionResultUnsupported
+	case errors.Is(err, ErrProcessNotFound):
+		return ActionResultNotFound
+	case errors.Is(err, ErrProcessChanged):
+		return ActionResultProcessChanged
+	case errors.Is(err, ErrProcessPermissionDenied):
+		return ActionResultDenied
+	default:
+		return ActionResultFailed
+	}
+}
+
 func rejectAction(h *Handler, cmd *cpTypes.Command, reason string, err error) error {
 	h.logger.Warn("steward_action: rejected",
-		"command_id", cmd.ID,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
 		"reason", reason)
 	return fmt.Errorf("steward_action: %s: %w", reason, err)
 }

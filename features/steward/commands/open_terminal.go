@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cfgis/cfgms/features/terminal/shell"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -80,13 +79,12 @@ func (h *Handler) handleOpenTerminal(ctx context.Context, cmd *cpTypes.Command, 
 	}
 	// The shared verifier checks expiry but not a ceiling. Checked first so a refused
 	// envelope does not consume its nonce.
-	if expiresAt, perr := time.Parse(time.RFC3339, fmt.Sprint(cmd.Params["expires_at"])); perr == nil &&
-		expiresAt.After(time.Now().Add(operatorpayload.TerminalEnvelopeMaxTTL)) {
+	if envelopeExceedsMaxTTL(cmd, operatorpayload.TerminalEnvelopeMaxTTL) {
 		return fmt.Errorf("%w: terminal envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
 	}
 	if err := h.verifyOperatorEnvelope(cmd, content, operatorpayload.TerminalShell); err != nil {
 		h.logger.Warn("open_terminal: operator envelope rejected",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return err
 	}
@@ -95,15 +93,15 @@ func (h *Handler) handleOpenTerminal(ctx context.Context, cmd *cpTypes.Command, 
 	// An arbitrary string from Command.params must never reach CreateExecutor.
 	if !isAllowedShell(shellStr) {
 		h.logger.Warn("open_terminal: rejected non-allowlisted shell param",
-			"command_id", cmd.ID,
+			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"session_id", logging.SanitizeLogValue(sessionID))
 		return fmt.Errorf("open_terminal: unsupported shell %q", shellStr)
 	}
 
 	h.logger.Info("open_terminal: starting bridge",
-		"command_id", cmd.ID,
+		"command_id", logging.SanitizeLogValue(cmd.ID),
 		"session_id", logging.SanitizeLogValue(sessionID),
-		"shell", shellStr,
+		"shell", logging.SanitizeLogValue(shellStr),
 		"cols", cols,
 		"rows", rows)
 
@@ -116,7 +114,7 @@ func (h *Handler) handleOpenTerminal(ctx context.Context, cmd *cpTypes.Command, 
 		if err := dialer.Dial(context.Background(), sessionID, shellStr, cols, rows); err != nil {
 			h.logger.Error("open_terminal: bridge exited with error",
 				"session_id", logging.SanitizeLogValue(sessionID),
-				"error", err)
+				"error", logging.SanitizeLogValue(err.Error()))
 		}
 		h.logger.Info("open_terminal: bridge closed", "session_id", logging.SanitizeLogValue(sessionID))
 	}()
