@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	entitygraphtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 )
 
 // TestLinuxVirtualizationCollector runs the real Linux motherboard collector and
@@ -58,4 +60,70 @@ func TestLinuxVirtualizationCollector(t *testing.T) {
 			strings.Contains(lk, "vm_running") || strings.Contains(lk, "vm_name")
 		assert.Falsef(t, vmRef, "no DNA key may reference per-VM inventory/state; got %q", k)
 	}
+}
+
+// procCPUInfoWithMHz returns a two-core /proc/cpuinfo text whose only varying
+// value is the "cpu MHz" line, which reports the current (throttled) clock.
+func procCPUInfoWithMHz(mhz string) string {
+	core := func(n string) string {
+		return strings.Join([]string{
+			"processor\t: " + n,
+			"vendor_id\t: AuthenticAMD",
+			"cpu family\t: 25",
+			"model\t\t: 68",
+			"model name\t: AMD Ryzen 7 7735U with Radeon Graphics",
+			"stepping\t: 1",
+			"cpu MHz\t\t: " + mhz,
+			"cache size\t: 512 KB",
+			"flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr",
+			"",
+		}, "\n")
+	}
+	return core("0") + "\n" + core("1")
+}
+
+// hostCPUFragmentHash parses a /proc/cpuinfo text with the real Linux gatherer,
+// partitions the result into host:* fragments and returns the parsed
+// attributes plus the host:cpu FragmentHash.
+func hostCPUFragmentHash(t *testing.T, cpuinfo string) (map[string]string, string) {
+	t.Helper()
+	attrs := make(map[string]string)
+	(&LinuxHardwareCollector{}).parseProcCPUInfo(cpuinfo, attrs)
+
+	fragments, _, err := PartitionHostFacts(attrs, entitygraphtypes.DefaultTaxonomy(), nil)
+	require.NoError(t, err)
+	for _, f := range fragments {
+		if f.GetFragmentId() == "host:cpu" {
+			require.NotEmpty(t, f.GetFragmentHash(), "host:cpu fragment must carry a hash")
+			return attrs, f.GetFragmentHash()
+		}
+	}
+	require.FailNow(t, "PartitionHostFacts produced no host:cpu fragment")
+	return nil, ""
+}
+
+// TestParseProcCPUInfo_CurrentMHzDoesNotChangeHostCPUFragment proves that the
+// current CPU clock reported by /proc/cpuinfo does not reach the host:cpu
+// fragment: two collections of an unchanged machine that differ only in the
+// "cpu MHz" value must hash the same, so the host aggregate root stays stable
+// across steward restarts.
+func TestParseProcCPUInfo_CurrentMHzDoesNotChangeHostCPUFragment(t *testing.T) {
+	fast := procCPUInfoWithMHz("2400.000")
+	slow := procCPUInfoWithMHz("1346.282")
+	require.NotEqual(t, fast, slow, "inputs must differ in the cpu MHz line")
+
+	fastAttrs, fastHash := hostCPUFragmentHash(t, fast)
+	slowAttrs, slowHash := hostCPUFragmentHash(t, slow)
+
+	assert.NotContains(t, fastAttrs, "cpu_frequency_mhz",
+		"parseProcCPUInfo must not write the current clock as cpu_frequency_mhz")
+	assert.NotContains(t, slowAttrs, "cpu_frequency_mhz",
+		"parseProcCPUInfo must not write the current clock as cpu_frequency_mhz")
+
+	// The stable facts are still parsed, so the fragment is not trivially empty.
+	assert.Equal(t, "AMD Ryzen 7 7735U with Radeon Graphics", fastAttrs["cpu_model"])
+	assert.Equal(t, "2", fastAttrs["proc_cpu_count"])
+
+	assert.Equal(t, fastHash, slowHash,
+		"host:cpu FragmentHash must not change when only the current CPU clock changes")
 }
