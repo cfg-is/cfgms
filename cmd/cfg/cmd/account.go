@@ -65,7 +65,8 @@ Subcommands:
   bind-cert   Bind an mTLS certificate serial to an account
   certs       List bound mTLS certificates for an account
   revoke-cert Revoke and unbind an mTLS certificate from an account
-  rotate-cert Atomically swap old certificate for a new one`,
+  rotate-cert Atomically swap old certificate for a new one
+  revoke-enrollment-link Revoke an account's outstanding enrollment link`,
 }
 
 // accountCreateCmd implements cfg account create.
@@ -262,6 +263,7 @@ func init() {
 	accountCmd.AddCommand(accountCertsCmd)
 	accountCmd.AddCommand(accountRevokeCertCmd)
 	accountCmd.AddCommand(accountRotateCertCmd)
+	accountCmd.AddCommand(accountRevokeEnrollmentLinkCmd)
 }
 
 // getAccountClient returns an APIClient for account commands.
@@ -580,6 +582,31 @@ func (c *APIClient) AccountRevokeCert(ctx context.Context, username, serial stri
 	return nil
 }
 
+// AccountRevokeEnrollmentLink calls POST /api/v1/accounts/{username}/enrollment-link/revoke.
+// The refusals are told apart by the error envelope's code, not by status alone: a 404
+// from the router for an unknown path carries no ACCOUNT_NOT_FOUND code.
+func (c *APIClient) AccountRevokeEnrollmentLink(ctx context.Context, username string) error {
+	path := "/api/v1/accounts/" + url.PathEscape(username) + "/enrollment-link/revoke"
+	resp, err := c.doRequest(ctx, "POST", path, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	switch code := peekAPIErrorCode(resp); {
+	case resp.StatusCode == http.StatusNotFound && code == "ACCOUNT_NOT_FOUND":
+		return fmt.Errorf("account %q not found", username)
+	case resp.StatusCode == http.StatusConflict && code == "NO_OUTSTANDING_LINK":
+		return fmt.Errorf("account %q has no outstanding enrollment link", username)
+	case resp.StatusCode == http.StatusConflict && code == "ACCOUNT_MODIFIED":
+		return fmt.Errorf("account %q was modified concurrently; run the command again", username)
+	}
+	return c.parseError(resp)
+}
+
 // AccountRotateCert calls POST /api/v1/accounts/{username}/certs/rotate/{old_serial}.
 func (c *APIClient) AccountRotateCert(ctx context.Context, username, oldSerial string, req *apiRotateCertRequest) error {
 	body, err := json.Marshal(req)
@@ -873,6 +900,41 @@ func runAccountRevokeCert(cmd *cobra.Command, args []string) error {
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Certificate revoked: %s (account: %s)\n", serial, username)
+	return nil
+}
+
+// accountRevokeEnrollmentLinkCmd implements cfg account revoke-enrollment-link.
+var accountRevokeEnrollmentLinkCmd = &cobra.Command{
+	Use:   "revoke-enrollment-link <username>",
+	Short: "Revoke an account's outstanding enrollment link",
+	Long: `Revoke the outstanding enrollment link of an account, so a leaked link can no
+longer be used to enroll.
+
+Revoking touches nothing else: the account's passkeys, bound certificates and
+sessions keep working. A new link is issued with:
+  cfg account update <username> --reset-credentials
+That is a full credential reset: it also removes the account's passkeys and
+ends its web sessions.
+
+Examples:
+  cfg account revoke-enrollment-link alice`,
+	Args: cobra.ExactArgs(1),
+	RunE: runAccountRevokeEnrollmentLink,
+}
+
+func runAccountRevokeEnrollmentLink(cmd *cobra.Command, args []string) error {
+	username := args[0]
+
+	client, err := getAccountClient()
+	if err != nil {
+		return err
+	}
+
+	if err := client.AccountRevokeEnrollmentLink(context.Background(), username); err != nil {
+		return fmt.Errorf("failed to revoke enrollment link: %w", err)
+	}
+
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Enrollment link revoked (account: %s)\n", username)
 	return nil
 }
 

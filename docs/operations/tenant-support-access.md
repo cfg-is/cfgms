@@ -288,7 +288,7 @@ second-approver setting is on, a second root operator must be available.
 
    The command prints an enrollment link once. It is not stored and cannot be shown again. Pass it to the
    administrator over a channel the MSP has confirmed, never in the ticket or the justification. If it goes to
-   the wrong person, revoke it with `POST /api/v1/accounts/{username}/enrollment-link/revoke`. Touch only the
+   the wrong person, revoke it with `cfg account revoke-enrollment-link <username>`. Touch only the
    account that was requested.
 6. **Verify with the MSP over a second channel.** Ask the administrator, on a different channel from the
    request, to enroll and sign in, and confirm the MSP can now see its **Support access** page and the
