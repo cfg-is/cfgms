@@ -67,8 +67,7 @@ On success the command prints `duplication gate: pass`. Exit codes: 0 pass, 1 fi
 ### Where the gate runs
 
 - `make test-commit` runs `duplication-check` locally.
-- The `duplication-gate` job in `.github/workflows/test-suite.yml` runs `make duplication-check` on every `pull_request` and `merge_group`, with a full-history checkout and no path filter. The `unit-tests` aggregator lists it in `needs:` and checks its result before the docs-only exit, so a docs-only pull request cannot skip it.
-- In the merge queue the job runs and posts its own `duplication-gate` context, but blocking is pull-request-side only, through the aggregator. The context is not in the branch ruleset's required checks.
+- The `validator` required status runs `make test-agent-complete` on every pull request head, docs-only included; it reaches `make duplication-check` through `test-commit`. No workflow job runs the gate.
 
 ### Baseline
 

@@ -142,7 +142,7 @@ All required CI checks must pass before reviewing code:
 
 | Check | Required |
 |-------|----------|
-| `unit-tests` | YES |
+| `validator` (commit status from the host-side PR validator) | YES |
 | `integration-tests` | YES |
 | `Build Gate` | YES |
 | `Controller Integration Tests (Linux)` | YES |

@@ -97,14 +97,14 @@ jobs:
   # One Linux build of every binary on the MERGE COMMIT.
   #
   # The PR side already runs every unit package natively on Linux, Windows and
-  # macOS (test-suite.yml's unit-tests-* legs, cross-platform-build-pr.yml's
-  # Windows/macOS legs, Issue #4219). What a PR cannot see is its combination
+  # macOS (`make test` in the `validator` required status,
+  # cross-platform-build-pr.yml's Windows/macOS legs, Issue #4219). What a PR cannot see is its combination
   # with whatever merged ahead of it, so the queue builds every binary against
   # the merge commit, beside Controller Integration Tests (Linux), the queue's
   # floor. No unit group runs here. The api and controller-core groups this job
   # used to rerun were dropped in the CI trim (2026-12-04, plan Q3, founder
-  # plan A): the PR runs them (test-suite.yml's unit-tests-api /
-  # -controller-core legs, same targets and flags) on the PR head only, so
+  # plan A): the PR runs them (`make test` in the `validator` required status,
+  # same targets and flags) on the PR head only, so
   # their run on the merge commit is a real, accepted loss of coverage. A test
   # that passes on its PR and fails only in combination with what merged ahead
   # of it is no longer caught before it lands: queue run 44442929275 caught

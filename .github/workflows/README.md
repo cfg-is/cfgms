@@ -15,8 +15,8 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 
 | Context name | Source workflow |
 |---|---|
-| `unit-tests` | `test-suite.yml` (PR/merge_group) |
-| `integration-tests` | `test-suite.yml` gate job: a passing stub on every PR (docs-only included) and in the queue; the suite runs daily, on dispatch and on push to main |
+| `validator` | Not a workflow on a PR: the host-side PR validator posts it as a commit status after `make test-agent-complete` passes on the PR head. In the queue, `validator-queue-stub.yml` (`merge_group` only) |
+| `integration-tests` | `test-suite.yml` gate job: a passing stub on every PR (docs-only included) and in the queue; the suite runs daily, on dispatch, on `v*` tag pushes and on a PR to main |
 | `Build Gate` | `cross-platform-build.yml` (queue; Postgres leg path-gated) / `cross-platform-build-pr.yml` (PR) or `documentation.yml` stub |
 | `security-deployment-gate` | `production-gates.yml` gate job: PR stub; queue scan only when a dependency or image input changed. `documentation.yml` stub on docs-only PRs |
 | `Controller Integration Tests (Linux)` | `production-gates.yml` gate job: PR stub; queue suite only when its package closure changed. `documentation.yml` stub on docs-only PRs |
@@ -27,6 +27,19 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | `CodeQL` | `codeql-analysis.yml` or `codeql-stub.yml`; in the queue, the `CodeQL` job of `codeql-analysis.yml` as a stub (the analysis runs on the PR) |
 | `fleet-e2e-tests` | `fleet-e2e.yml` (queue) or `fleet-e2e-pr-stub.yml` (PR) |
 | `steward-compat-e2e` | `steward-compat-e2e.yml` gate job: queue stub; the suite runs daily on develop, on `release/**` and `v*` tag pushes and on dispatch. `fleet-e2e-pr-stub.yml` on PRs |
+
+`validator` covers the Linux-runnable PR checks that no longer run as workflow jobs
+on a PR: `make test` (unit tests and the shell-script suite), `make lint` and
+`make lint-windows` (golangci-lint, its staticcheck linter included),
+`make lint-log-injection`, `make check-architecture` (with
+`scripts/check-no-python-in-core.sh`), `make complexity-check`,
+`make duplication-check`, `make security-scan` (gosec, Trivy, committed binary
+artifacts, and Nancy when `GUIDE_TOKEN` is set), `make build-cross-validate`,
+`make test-macos-compile`, `make test-install-sh` and `make test-e2e-nodocker`.
+It also runs `test-fast`, `test-production-critical` and `test-frontend`.
+`validator-queue-stub.yml` must keep `merge_group` as its only trigger, and no other
+workflow may define a job named `validator`: on a PR the context comes only from
+the host's commit status.
 
 Docs-only PRs are served by stub jobs in `documentation.yml` for the four contexts
 whose real workflow is paths-ignored for documentation (`Build Gate`,
@@ -124,17 +137,17 @@ and fails if a listed pull-request or queue poster would be skipped.
 
 The merge queue advances develop to the commit it tested, and that commit carries
 the queue's own check runs: `integration-tests` (a stub), `security-deployment-gate`
-(a stub when the entry changed no `deps` input), `unit-tests` (a stub) and the real
-`Build Gate`. A develop -> main pull request has that commit as its head, so main's
-four required contexts can show green from those runs before the pull request's own
-must-succeed gates post.
+(a stub when the entry changed no `deps` input) and the real `Build Gate`. A
+develop -> main pull request has that commit as its head, so main's required
+contexts can show green from those runs before the pull request's own must-succeed
+gates post.
 
 Four `release-gate-*` contexts close that gap. main's ruleset (11647678) requires
 them; they are added to it right after the change that introduced them merges.
 
 | Context | Workflow | Needs (each must succeed) |
 |---|---|---|
-| `release-gate-tests` | `test-suite.yml` | `unit-tests` (aggregator), `integration-tests (run)` |
+| `release-gate-tests` | `test-suite.yml` | `integration-tests (run)` |
 | `release-gate-production` | `production-gates.yml` | `security-deployment-gate (scan)`, `Controller Integration Tests (Linux) (run)` |
 | `release-gate-security` | `security-scan.yml` | `trivy-scan (scan)`, `secret-scan` |
 | `release-gate-zizmor` | `zizmor.yml` | `zizmor (audit)` |
@@ -213,15 +226,17 @@ notifies anyone of a failed scheduled run yet.
 
 #### `test-suite.yml` — Test Suite Validation
 
-**Triggers**: Pull Requests to main/develop, Merge Group, push to main, daily schedule (04:30 UTC), Manual dispatch
+**Triggers**: Pull Requests to main/develop, Merge Group, `v*` tag pushes, daily schedule (04:30 UTC), Manual dispatch
+
+Unit tests do not run here: `make test` runs in the `validator` required status.
 
 **Jobs**:
-- `unit-tests` — `make check-stdlib-completeness` (ADR-016 clause 6 gate) then `make test` with `CFGMS_TEST_INTEGRATION=0`; every PR; emits the `unit-tests` required context
-- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch`, push to main and pull requests to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
+- `changes` — PR only: classifies the PR as docs-only or code with `.github/scripts/classify-docs-only.sh`. No job in this workflow reads its output; it stays because the cfgms-tooling test `classify_docs_only.test.sh` asserts this job calls the classifier
+- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch`, `v*` tag pushes and pull requests to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
 - `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR to develop (docs-only included; it is the only PR-side poster) and in the merge queue; on a PR to main it requires the real job's success; on other events it reports the real result as `integration-tests (<event>)`
-- `cross-feature-tests` / `production-readiness` / `synthetic-monitoring` — workflow_dispatch `all`/`full` level only
+- `release-gate-tests` — posted only on a PR to main (see [Release pull requests](#release-pull-requests))
 
-**Runtime**: unit-tests ~5 min per leg (measured 2026-09-24 from PR runs); integration-tests not yet measured after #4220.
+**Runtime**: integration-tests not yet measured after #4220.
 
 ---
 
@@ -230,21 +245,23 @@ notifies anyone of a failed scheduled run yet.
 **Triggers**: Pull Requests to main/develop, plus a daily `schedule` and `workflow_dispatch` that run every Windows leg with no filter — deliberately no `merge_group`,
 so it can post nothing in the queue, not even a skipped run.
 
+The cross-compile check, the darwin/arm64 compile of the macOS test binaries and the
+non-Docker e2e suite run in the `validator` required status (`make build-cross-validate`,
+`make test-macos-compile`, `make test-e2e-nodocker`), not here.
+
 **Jobs**:
-- `cross-compile-check` — `make build-cross-validate` for all targets (Linux/macOS/Windows AMD64+ARM64)
-- `changes` — classifies the PR's files. Emits `code` (not documentation-only; gates the e2e and compile legs), `macos` (Issue #5974) and one `win_*` output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`, `win_rest`)
+- `changes` — classifies the PR's files. Emits `code` (not documentation-only), `macos` (Issue #5974) and one `win_*` output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`, `win_rest`)
 - `windows-api`, `windows-controller`, `windows-steward`, `windows-cmd`, `windows-cmd-steward-1`, `windows-cmd-steward-2`, `windows-cmd-steward-3`, `windows-cmd-steward-4`, `windows-rest` — native Windows unit tests (no `-race`), each `timeout-minutes: 15`, each gated on its own `win_*` output. `scripts/windows-pr-filter.sh` sets a leg's output to `false` only when it ran to completion and no changed file is in that leg's `GOOS=windows` test closure (packages read from the leg's own Makefile target), its extra paths, or — for any `.go` change — when it holds a test that scans the repository's Go source (`SMOKE_GO_SCANNERS` in the script). Tests that read repository files by repo-root lookup or relative path (`filepath.Join("..", ...)`, `"../../../docs/..."`) are found by a marker and classified; a new one that is not classified counts as a scanner. `go.mod`, `go.sum`, the Makefile, this workflow and the filter run every leg; any defect runs every leg (fail closed). The daily schedule runs all nine and posts no `Build Gate`: the gate job is skipped there and posts the raw `${{ ... }}` text of its name expression; nothing notifies anyone of a failed scheduled run yet. `windows-cmd` runs every `./cmd/...` package except `cmd/steward` with `go test -json`; `windows-cmd-steward-1`, `-2`, `-3` and `-4` run `cmd/steward` as four `-run` name shards (single-package, so `-v` output streams; `-4` is `^TestRepair`, `-3` the complement of the other three). Each shard recipe runs `go test` through `scripts/cmd-steward-shard-budget.sh`, which reports the shard's summed top-level test seconds in the job log and summary and raises a `::warning` annotation above 300 s (Issue #6328). Every job that runs `cmd/steward` uses `-timeout=6m` (at most `timeout-minutes` minus 9), so a stalled test ends in Go's timeout panic naming it, not a job cancel (Issue #6010; see `docs/development/ci-test-tiers.md`)
-- `macos-test-compile` — Linux, every code PR: `make test-macos-compile` compiles and links the macOS-shipped test binaries for `darwin/arm64` without running them, so a darwin-only test-build break fails the PR even when the macOS legs are skipped
 - `macos-providers`, `macos-steward` (`features/steward` and `cmd` without `cmd/steward`), `macos-cmd-steward-1`, `macos-cmd-steward-2`, `macos-cmd-steward-3`, `macos-cmd-steward-4` (the four name shards of `cmd/steward`, single-package `go test -v`, `-timeout=6m`), `macos-rest-1`, `macos-rest-2` — native macOS unit tests (`-race`, each `timeout-minutes: 15` with `-timeout` at most that minus 9, Issue #6033), run only when `changes.outputs.macos == 'true'`. `scripts/macos-pr-filter.sh` sets it to `false` only when it ran to completion and no changed file is in the macOS package closure (the `GOOS=darwin` dependency closure of the macOS binaries, their test-only imports except controller-only packages, their directories, `testdata/` trees and embedded files). Any defect in the file list or in `go list` resolves to `true` (fail closed: macOS does not run in the merge queue)
 - `macos-brew-live` (Issue #6464) — `macos-latest`, same `changes.outputs.macos == 'true'` trigger, `timeout-minutes: 15`. Not a unit-test leg: it proves the `package` module started as root runs `brew` as the Homebrew prefix owner (Issue #6459), which the non-root unit legs cannot. It builds the test binary as the runner user (`go test -c -tags brewlive`) and runs only that binary under `sudo` (hosted macOS runners have passwordless `sudo`; Homebrew is at its fixed path, owned by the runner user), restricted to `TestBrewLiveRunsAsPrefixOwner` so no other test runs as root. It installs, lists and removes the `hello` formula and fails if its keg is owned by root
-- `build-gate-pr-stub` — emits the PR-side `Build Gate` context; accepts a skipped macOS leg only through `scripts/macos-gate-rule.sh` (`changes` succeeded and `macos` exactly `false`); `macos-brew-live` is judged by its own `scripts/macos-gate-rule.sh` call with the same rule; each Windows leg is judged by the same script with its own `win_*` output
+- `build-gate-pr-stub` — emits the PR-side `Build Gate` context; fails unless `changes` succeeded with a `code` output of exactly `true` or `false`; accepts a skipped macOS leg only through `scripts/macos-gate-rule.sh` (`changes` succeeded and `macos` exactly `false`); `macos-brew-live` is judged by its own `scripts/macos-gate-rule.sh` call with the same rule; each Windows leg is judged by the same script with its own `win_*` output
 
 #### `cross-platform-build.yml` — Cross-Platform Build Validation
 
 **Triggers**: Merge Group, daily schedule (06:00 UTC), Manual dispatch — deliberately no `pull_request`.
 
 **Jobs**:
-- `native-builds` — Linux only, one job (Issues #4220, #5972): `make build` against the merge commit, to catch a PR that breaks the build only in combination with what merged ahead of it. No unit group reruns here: all four run on pull requests (`test-suite.yml`), on the PR head only. Dropping the api and controller-core rerun on the merge commit (CI trim 2026-12-04, founder plan A) is an accepted loss of merge-commit coverage: queue run 44442929275 caught `TestWorkflowExecute_EditedVersionNeedsPublishingAgain` there. Windows and macOS run on the PR side only (`cross-platform-build-pr.yml`, Issue #4219). The macOS legs are skipped when the PR does not touch the macOS package closure (see `cross-platform-build-pr.yml` above, Issue #5974).
+- `native-builds` — Linux only, one job (Issues #4220, #5972): `make build` against the merge commit, to catch a PR that breaks the build only in combination with what merged ahead of it. No unit group reruns here: all four run on pull requests (`make test` in the `validator` required status), on the PR head only. Dropping the api and controller-core rerun on the merge commit (CI trim 2026-12-04, founder plan A) is an accepted loss of merge-commit coverage: queue run 44442929275 caught `TestWorkflowExecute_EditedVersionNeedsPublishingAgain` there. Windows and macOS run on the PR side only (`cross-platform-build-pr.yml`, Issue #4219). The macOS legs are skipped when the PR does not touch the macOS package closure (see `cross-platform-build-pr.yml` above, Issue #5974).
 - `changes` — merge queue only: `scripts/ci-path-filter.sh` over `merge_group.base_sha..head_sha` for the `postgres` suite.
 - `postgres-integration` — the Postgres-backed suites no PR job can run (the `features/controller/server` database subtests, and the integration-tagged cert and database-provider suites) plus `check-schema-compat.sh`; the part of the former `Integration Tests (Docker)` job no other job repeats. In the queue it runs only when the entry touches the suite's package closure; daily and on dispatch it always runs.
 - `build-gate` — emits the queue-side `Build Gate` context; `needs: [changes, native-builds, postgres-integration]`, so it cannot report before they finish. Native must be `success`; the Postgres leg goes through `scripts/ci-gate-rule.sh` (filter event `merge_group`), so a skipped Postgres leg passes only when `changes` succeeded and printed `postgres=false`.
@@ -279,15 +296,16 @@ so it can post nothing in the queue, not even a skipped run.
 
 #### `security-scan.yml` — Security Scanning Workflow
 
-**Triggers**: Pull Requests, Merge Group, push to main/develop, daily schedule (06:30 UTC), Manual dispatch
+**Triggers**: Pull Requests, Merge Group, `v*` tag pushes, daily schedule (06:30 UTC), Manual dispatch
 
 **What it does**:
 - `changes` (PR and queue) — `scripts/ci-path-filter.sh` for the `deps` and `nancy` suites
+- `source-security-contract` — `v*` tags, the daily schedule and dispatch: rejects committed compiled artifacts and runs `TestEveryHTTPRouteHasSecurityClassification`. On a PR the `validator` runs both (`make security-scan`, `make test`)
 - `secret-scan` — `trivy fs . --scanners secret --exit-code 1` on every event (no vulnerability database; seconds). `trivy-scan-gate` needs it and fails the `trivy-scan` context unless it succeeded, so a secret blocks every PR and queue entry. A canary step first scans a GitHub-token-shaped string generated at run time (outside the checkout, same flags); unless Trivy exits 1 on it, the job fails, so a suppressed rule or a scanner that finds nothing cannot pass silently
 - `release-gate-security` — posted only on a PR to main; passes only when `trivy-scan (scan)` and `secret-scan` succeeded on it (see [Release pull requests](#release-pull-requests))
-- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on a PR to main, push to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub to develop, queue filter rule, success required on a PR to main)
+- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on a PR to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub to develop, queue filter rule, success required on a PR to main)
 - Every `trivy fs` run (here and in `production-gates.yml`) passes `--config <empty file> --secret-config <missing path> --ignorefile .trivyignore`, so a `trivy.yaml` or `trivy-secret.yaml` a PR adds cannot change the scan; Trivy config and ignore files at any depth are `deps` inputs
-- gosec, staticcheck — Go static analysis on PRs
+- gosec, staticcheck — `workflow_dispatch` only. On a PR the `validator` runs gosec (`make security-scan`) and golangci-lint's staticcheck linter (`make lint`)
 - nancy — Go dependency vulnerability checking on PRs and in the queue when `nancy` is not `false`, and on the daily schedule. With no `GUIDE_TOKEN` on a fork or bot PR it reports `skipped-no-token` (an explicit skip that passes); the queue has the secret and scans
 - Uploads SARIF to GitHub Security tab
 - `security-validation` — advisory aggregate; a filtered scanner's `skipped` passes only through `scripts/macos-gate-rule.sh` (filter succeeded and printed `false`)
@@ -407,13 +425,13 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 #### `production-gates.yml` — Production Risk Gates
 
-**Triggers**: Pull Requests, Merge Group, push to main/develop, daily schedule (05:30 UTC), Manual dispatch
+**Triggers**: Pull Requests, Merge Group, daily schedule (05:30 UTC), Manual dispatch. No push trigger: a tag push would make the jobs' module caches writable from a release context (zizmor cache-poisoning)
 
 **What it does**:
 - `changes` (queue) — `scripts/ci-path-filter.sh` for `controller_integration` and `deps`
 - `security-deployment-gate (scan)` — `trivy fs` on the tree; in the queue only when `deps` is not `false`; always on a PR to main. `security-deployment-gate-result` posts the `security-deployment-gate` context (PR stub to develop, queue filter rule, success required on a PR to main)
-- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on a PR to main, push to main, the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub to develop, queue filter rule, success required on a PR to main)
-- Production readiness verification (push to main)
+- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on a PR to main, the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub to develop, queue filter rule, success required on a PR to main)
+- Production readiness verification (dispatch on main only)
 
 ---
 
@@ -451,14 +469,14 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 #### `documentation.yml` — Documentation Validation
 
-**Triggers**: Pull Requests touching `docs/**`, `*.md`, `.claude/**` (and a few other non-code paths); push to main (same paths); Manual dispatch. **Deliberately no Merge Group** — its docs-only stubs would otherwise post `skipped` runs that satisfy required contexts in the queue.
+**Triggers**: Pull Requests touching `docs/**`, `*.md`, `.claude/**` (and a few other non-code paths); daily schedule (06:00 UTC); Manual dispatch. **Deliberately no Merge Group** — its docs-only stubs would otherwise post `skipped` runs that satisfy required contexts in the queue.
 
 **Jobs**:
-- `validate-claude-md` — verifies CLAUDE.md contains required structural concepts and that all internal file references resolve; runs on `pull_request` and `push` (blocking)
-- `validate-roadmap` — checks `docs/product/roadmap.md` format; runs on `pull_request` and `push`
+- `validate-claude-md` — verifies CLAUDE.md contains required structural concepts and that all internal file references resolve; runs on `pull_request`, `schedule` and dispatch (blocking)
+- `validate-roadmap` — checks `docs/product/roadmap.md` format; runs on `pull_request`, `schedule` and dispatch
 - `documentation-summary` — step summary aggregating both jobs
 - `docs-only` — PR only: lists the PR's files through the API and runs the base branch's `scripts/ci-path-filter.sh ... nondocs`; prints `nondocs=false` only for a docs-only PR (fail closed)
-- Stub jobs: `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan` and the advisory `security-validation` — each runs and posts its context only when `docs-only` printed `nondocs=false`; on any other PR it is skipped and posts the raw `${{ ... }}` text of its name expression, never the context. `unit-tests`, `integration-tests` and `fleet-e2e-tests` are posted by their own workflows on every PR
+- Stub jobs: `Build Gate`, `security-deployment-gate`, `Controller Integration Tests (Linux)`, `trivy-scan` and the advisory `security-validation` — each runs and posts its context only when `docs-only` printed `nondocs=false`; on any other PR it is skipped and posts the raw `${{ ... }}` text of its name expression, never the context. `integration-tests` and `fleet-e2e-tests` are posted by their own workflows on every PR
 
 **Runtime**: <1 min per job
 
@@ -480,14 +498,14 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 ## Workflow Trigger Matrix
 
-| Workflow | push main/develop | pull_request | merge_group | Schedule | Manual |
+| Workflow | push | pull_request | merge_group | Schedule | Manual |
 |---|---|---|---|---|---|
-| `test-suite.yml` | push main only | ✅ | ✅ | Daily (`integration-tests`) | ✅ |
+| `test-suite.yml` | `v*` tags | ✅ | ✅ | Daily (`integration-tests`) | ✅ |
 | `cross-platform-build-pr.yml` | ❌ | ✅ | ❌ | Daily (all Windows legs) | ✅ |
 | `cross-platform-build.yml` | ❌ | ❌ | ✅ | Daily (Postgres + schema-compat) | ✅ |
 | `fleet-e2e.yml` | ❌ | ❌ | ✅ | ❌ | ❌ |
 | `steward-compat-e2e.yml` | `release/**`, `v*` tags | ❌ | stub only | Daily | ✅ |
-| `security-scan.yml` | ✅ | ✅ | ✅ (trivy, nancy path-gated) | Daily (trivy + nancy) | ✅ |
+| `security-scan.yml` | `v*` tags | ✅ | ✅ (trivy, nancy path-gated) | Daily (trivy + nancy) | ✅ |
 | `codeql-analysis.yml` | main only | ✅ (Go/CodeQL/web paths) | stub only | Daily | ✅ |
 | `codeql-stub.yml` | ❌ | ✅ (non-Go/non-web) | ❌ | ❌ | ❌ |
 | `codeql-pack-publish.yml` | ✅ (extensions path) | ❌ | ❌ | ❌ | ✅ |
@@ -497,11 +515,13 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `scorecard.yml` | ❌ | ❌ | ❌ | Weekly Sat | ✅ |
 | `dependency-pin-check.yml` | ❌ | ✅ (path-filtered) | ❌ | Weekly Wed | ✅ |
 | `ci-image-mirror.yml` | main/develop (`.github/ci-images.yml`, workflow file); PRs via `workflow_call` | ❌ (deliberate) | ❌ | ❌ | ✅ (+ `workflow_call`) |
-| `production-gates.yml` | ✅ | ✅ (stubs) | ✅ (path-gated) | Daily | ✅ |
+| `production-gates.yml` | ❌ | ✅ (stubs) | ✅ (path-gated) | Daily | ✅ |
 | `license-check.yml` | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `cla-check.yml` | ❌ | pull_request_target | ✅ | ❌ | ❌ |
 | `label-decommission-gate.yml` | ❌ | ✅ | ❌ | ❌ | ❌ |
-| `documentation.yml` | push main (paths) | ✅ (paths) | ❌ (deliberate) | ❌ | ✅ |
+| `documentation.yml` | ❌ | ✅ (paths) | ❌ (deliberate) | Daily | ✅ |
+| `validator-queue-stub.yml` | ❌ | ❌ (deliberate) | ✅ (stub) | ❌ | ❌ |
+| `golangci-lint.yml` | ❌ | ❌ | ❌ | ❌ | ✅ |
 | `develop-sanity.yml` | ✅ (cache warm only on `go.sum` changes) | ❌ | ❌ | Daily (cache warm) | ✅ |
 | `frontend-ci.yml` | ❌ | ✅ | ✅ | ❌ | ✅ |
 
@@ -510,7 +530,11 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 ## Running Workflows Locally
 
 ```bash
-# Fast unit tests (same as test-suite.yml unit-tests job)
+# The validator's PR check (unit tests, lint, architecture, complexity,
+# duplication, security scans, cross-compile, macOS test compile, e2e without Docker)
+make test-agent-complete
+
+# Fast unit tests
 make test
 
 # Pre-commit validation (tests + security + lint)

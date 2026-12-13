@@ -72,9 +72,9 @@ four only.
 
 **Why the release gates exist:** the merge queue advances develop to the
 commit it tested, and that commit already carries the queue's passing
-`integration-tests`, `security-deployment-gate`, `unit-tests` and `Build Gate`
-check runs. A `develop → main` pull request has that commit as its head, so
-the first four contexts can show green from the queue's runs before the pull
+`integration-tests`, `security-deployment-gate` and `Build Gate` check runs. A
+`develop → main` pull request has that commit as its head, so those contexts
+can show green from the queue's runs before the pull
 request's own jobs post. No merge-queue run posts a `release-gate-*` context,
 so they hold the pull request until its own real jobs finish. See
 [.github/workflows/README.md](../../.github/workflows/README.md#release-pull-requests).
@@ -106,7 +106,7 @@ has already cleared develop's checks.
 
 ### Required Status Checks (12 total)
 
-- `unit-tests` - Core functionality validation
+- `validator` - Host-side PR validator (`make test-agent-complete`) commit status; queue stub
 - `integration-tests` - Fast comprehensive + production-critical tests
 - `Build Gate` - Cross-platform compilation + Docker integration tests
 - `security-deployment-gate` - Security vulnerability blocking
@@ -218,8 +218,8 @@ posted by a gate job that stubs on one event and path-gates on another; see
 
 | Context name | Real run | Stub |
 |---|---|---|
-| `unit-tests` | `test-suite.yml` | none |
-| `integration-tests` | `test-suite.yml` (daily, dispatch, push to main) | `test-suite.yml` gate (every PR and the queue) |
+| `validator` | host-side PR validator commit status (`make test-agent-complete` on the PR head) | `validator-queue-stub.yml` (queue) |
+| `integration-tests` | `test-suite.yml` (daily, dispatch, `v*` tags, PR to main) | `test-suite.yml` gate (every PR and the queue) |
 | `Build Gate` | `cross-platform-build.yml` (Postgres leg path-gated in the queue) | `documentation.yml` (docs-only PRs only) |
 | `security-deployment-gate` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
 | `Controller Integration Tests (Linux)` | `production-gates.yml` (queue, path-gated) | `production-gates.yml` gate (PR); `documentation.yml` (docs-only PRs only) |
@@ -236,8 +236,8 @@ posted by a gate job that stubs on one event and path-gates on another; see
 | Context name | Source workflow |
 |---|---|
 | `nancy-scan` | `security-scan.yml` |
-| `gosec-scan` | `security-scan.yml` |
-| `staticcheck-scan` | `security-scan.yml` |
+| `gosec-scan` | `security-scan.yml` (`workflow_dispatch` only) |
+| `staticcheck-scan` | `security-scan.yml` (`workflow_dispatch` only) |
 | `security-validation` | `security-scan.yml` |
 
 ---

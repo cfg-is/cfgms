@@ -37,8 +37,8 @@
 #      (test-only imports such as shared test helpers), except packages under
 #      features/controller/ or cmd/controller/ that are not already in P.
 #      Those are controller code that closure tests start in-process; it never
-#      ships on macOS, and a darwin compile break in it is caught by the
-#      macos-test-compile job.
+#      ships on macOS, and a darwin compile break in it is caught by
+#      `make test-macos-compile` in the `validator` required status.
 #   3. For each package: its directory, its testdata/ tree and every file in
 #      EmbedFiles, TestEmbedFiles and XTestEmbedFiles.
 #   A changed file matches when its directory equals a package directory (any
@@ -48,7 +48,7 @@
 #
 # Cross-package file reads by closure tests (a test reading another package's
 # source text) are deliberately not triggers: the result does not depend on
-# the OS and the Linux unit legs run those tests on every code PR.
+# the OS and the validator's `make test` runs those tests on Linux on every PR.
 #
 # Tests: test_macos_pr_filter in scripts/test-scripts.sh.
 

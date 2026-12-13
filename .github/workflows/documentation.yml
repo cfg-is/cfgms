@@ -12,21 +12,13 @@ on:
       - '.editorconfig'
       - 'LICENSE'
       - '.github/workflows/*.yml'
-  push:
-    branches:
-      - main
-    # Same paths filter on push
-    paths:
-      - 'docs/**'
-      - '*.md'
-      - '.claude/**/*.md'   # .claude markdown only — executable pipeline code under .claude/ (scripts, workflows) gets real CI (Issue #2586)
-      - '.gitignore'
-      - '.editorconfig'
-      - 'LICENSE'
-      - '.github/workflows/*.yml'
+  # Daily validation of the default branch. Pushes to main do not trigger this
+  # workflow.
+  schedule:
+    - cron: '0 6 * * *'
   # NO merge_group trigger, deliberately.
   #
-  # Every job below is either `pull_request`/`push`-gated or a docs-only stub for a
+  # Every job below is either `pull_request`/`schedule`-gated or a docs-only stub for a
   # required check context. A job whose `if:` is false still posts a check run with
   # conclusion `skipped`, and GitHub accepts a `skipped` run as satisfying a required
   # status check. While this workflow triggered on merge_group, its skipped `Build
@@ -58,7 +50,7 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,7 +130,7 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -283,14 +275,6 @@ jobs:
           fi
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
-
-  # `unit-tests` no longer has a stub here (Issue #4174). test-suite.yml is no
-  # longer paths-ignored for docs and owns the context unconditionally — its
-  # `changes` job detects a docs-only PR and its aggregator posts a passing
-  # `unit-tests` without running the five legs, so this workflow posting the
-  # same context too would just reintroduce a second, race-prone poster of a
-  # PR-real context. See test-suite.yml's `changes` job and CLAUDE.md
-  # "Stub exclusivity" for why this had to move rather than stay duplicated.
 
   # QUEUE-REAL context (#2595): production-gates.yml's security-deployment-gate-result
   # gate is the sole queue poster (the scan runs when the queue entry changes a

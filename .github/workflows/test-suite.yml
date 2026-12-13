@@ -3,29 +3,15 @@ name: Test Suite Validation
 on:
   pull_request:
     branches: [ main, develop ]
-    # No paths-ignore (Issue #4174). This workflow owns the `unit-tests`
-    # required context for every PR, docs-only included — see the `changes`
-    # job below. Before #4174, a paths-ignore here meant this workflow (and
-    # its needs:-delayed unit-tests aggregator) never ran on a docs-only PR,
-    # so documentation.yml's flat unit-tests stub was the only poster there.
-    # On a MIXED PR (code + a path documentation.yml also matches — e.g. a
-    # `.github/workflows/*.yml` or root `*.md` file), that stub still ran
-    # immediately and posted green before the real aggregator existed,
-    # because paths-ignore only excludes a PR when EVERY changed file
-    # matches — one non-ignored `.go` file was enough to keep this workflow
-    # (and the aggregator) running for real, but did nothing to stop
-    # documentation.yml's unconditional stub from posting the same context
-    # first. Removing the path filter and deciding per-PR via `changes`
-    # closes that gap: this workflow is now the only workflow that can ever
-    # post `unit-tests`, on every PR shape.
   merge_group:
+  # Release tags. Pushes to main do not trigger this workflow: the daily
+  # schedule and release tags cover the default branch.
   push:
-    branches:
-      - main  # Run on main for release validation
-      # NOTE: Removed develop - tests already run on PR before merge (no redundant post-merge testing)
+    tags:
+      - 'v*'
   # Daily run of the test/integration packages on the default branch (CI trim
-  # phase 1b, founder decision A, 2026-12-05): they no longer run in the merge
-  # queue. Only the `integration-tests` job and its gate act on this event.
+  # phase 1b, founder decision A, 2026-12-05): they do not run in the merge
+  # queue.
   schedule:
     - cron: '30 4 * * *'
   workflow_dispatch:
@@ -45,14 +31,12 @@ env:
 permissions: {}
 
 jobs:
-  # Change detection (Issue #4174): decides whether a pull_request actually
-  # touches code, so the five unit-tests-* legs below can skip on a docs-only
-  # PR without a workflow-level paths-ignore (which would have made this
-  # workflow — and its unit-tests aggregator — invisible on that PR, handing
-  # the required `unit-tests` context to documentation.yml's stub instead).
-  # Only runs for pull_request; the legs' own `if:` already runs
-  # unconditionally for push-to-main / workflow_dispatch, so `changes` is
-  # skipped there and its (empty) output is simply not consulted.
+  # Change detection (Issue #4174): classifies a pull_request as docs-only or
+  # code with .github/scripts/classify-docs-only.sh. No job in this workflow
+  # reads its output now that the unit-test legs moved to the `validator`
+  # required status (`make test-agent-complete` on the validator host); it is
+  # kept because the cfgms-tooling test classify_docs_only.test.sh asserts
+  # this job calls the classifier. Only runs for pull_request.
   changes:
     permissions:
       contents: read
@@ -62,7 +46,6 @@ jobs:
     if: github.event_name == 'pull_request'
     outputs:
       code: ${{ steps.filter.outputs.code }}
-      no_python_ok: ${{ steps.no-python.outputs.ok }}
     steps:
       # The classifier derives which doc paths code reads from the tree, so it
       # needs the PR's files on disk (Issue #4215).
@@ -70,25 +53,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # Issue #4303: fails the build if a .py file is tracked under the core
-      # product / shipped path set (cmd/, pkg/, features/, api/, web/,
-      # test/). Runs here — unconditionally, on every pull_request, outside
-      # any suite group — so no tooling-tree gating elsewhere in this repo
-      # can ever cause it to be skipped, and it needs no Go toolchain in a
-      # job that doesn't otherwise use one. Fails closed: any non-zero exit
-      # (including exit 2, "could not scan") resolves to ok=false.
-      - name: Check no Python under core product paths
-        id: no-python
-        run: |
-          set +e
-          bash ./scripts/check-no-python-in-core.sh
-          rc=$?
-          set -e
-          if [ "$rc" -eq 0 ]; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Detect non-documentation changes
         id: filter
         env:
@@ -100,16 +64,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # THIS GATE MUST FAIL CLOSED. `code=false` makes the aggregator below
-          # post a PASSING `unit-tests` — the required context — with zero tests
-          # run, and `unit-tests` is PR-real (the queue only posts a stub), so a
-          # wrong `false` here means the fast suite never runs for that PR
-          # anywhere. That is the false-green class CLAUDE.md "Stub exclusivity"
-          # exists to prevent, reachable through this job's INPUT rather than
-          # through a duplicate poster. Every defect in the input therefore
-          # resolves to `code=true` (run the real legs): a needlessly-run suite
-          # on a docs-only PR costs runner minutes, a wrongly-skipped one ships
-          # untested code.
+          # THIS CLASSIFICATION FAILS CLOSED: every defect in the input
+          # resolves to `code=true`, so a consumer that skips work on
+          # `code=false` never skips it on a broken input.
           api_status=0
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
             --paginate --jq '.[].filename' > changed_files.txt || api_status=$?
@@ -172,497 +129,10 @@ jobs:
               ;;
           esac
 
-  # Architecture gate (Issue #5603): `make check-architecture` runs on every
-  # pull_request and merge_group, so a central-provider or import violation
-  # cannot merge. No `changes` gate and no docs-only skip: the target is fast
-  # and a skipped run would satisfy a required context (CLAUDE.md "Stub
-  # exclusivity"), so it fails closed for any PR with a .go change by simply
-  # always running. On pull_request the `unit-tests` aggregator `needs:` it;
-  # the context `architecture-check` is also posted on merge_group.
-  architecture-check:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Check architecture
-      run: make check-architecture
-
-  # Complexity gate (Issue #5681): `make complexity-check` runs on every
-  # pull_request and merge_group with no path filter and no `changes` gate.
-  # Blocking is PR-side only: the `unit-tests` aggregator `needs:` this job, but
-  # its `if:` excludes merge_group and `unit-tests` is stubbed in the queue, so
-  # in the queue this job posts its own `complexity-gate` context for visibility
-  # without blocking. Two PRs that each pass alone but together worsen the
-  # aggregate are not stopped in the queue; queue-blocking would need a
-  # required-context change. fetch-depth: 0 because the gate reads git history.
-  complexity-gate:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-        fetch-depth: 0
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Check complexity
-      env:
-        CFGMS_BASE_BRANCH: ${{ github.event.repository.default_branch }}
-      run: make complexity-check
-
-  # Duplication gate (Issue #5792): `make duplication-check` runs on every
-  # pull_request and merge_group with no path filter and no `changes` gate.
-  # Blocking is PR-side only: the `unit-tests` aggregator `needs:` this job, but
-  # its `if:` excludes merge_group and `unit-tests` is stubbed in the queue, so
-  # in the queue this job posts its own `duplication-gate` context for
-  # visibility without blocking. fetch-depth: 0 because the gate reads git
-  # history.
-  duplication-gate:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-        fetch-depth: 0
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Check duplication
-      env:
-        CFGMS_BASE_BRANCH: ${{ github.event.repository.default_branch }}
-      run: make duplication-check
-
-  # Fast unit tests - runs on every push/PR
-  #
-  # Split into 5 group legs + an aggregator (Issue #4151), each its own runner.
-  # Before this split, `unit-tests` ran `make test` as a single job: it measured
-  # 11-14 min for months, then grew to 15m04s and started getting killed by the
-  # 15-min cap (every step green, job reported "cancelled" — run 35371727977).
-  # A same-job shell-level split (PR #4155's first attempt: extract
-  # features/controller/api into its own sequential `make` step, still one
-  # runner) measured NO improvement (run 35391321900, 15m21s, slower than
-  # before): `go test ./...` already parallelizes across packages up to
-  # GOMAXPROCS (4 on this runner size), so reordering work within one runner's
-  # CPU budget doesn't reduce wall time for a CPU-bound `-race` suite. Separate
-  # runners are separate CPU budgets, which is what actually buys margin.
-  #
-  # Group boundaries and the CFGMS_API_TEST_SHARDS internal sharding are
-  # explained on test-go-group-* / test-framework-api-sharded in the Makefile.
-  # The aggregator below re-creates the single `unit-tests` required-context
-  # name so branch protection needs no change (AC4).
-  #
-  # runs-on routing (#2337, #2501, epic #565): always ubuntu-latest for all
-  # events. Measured 2026-07-09: GitHub-hosted queue ~6s vs self-hosted
-  # 193–433s under merge-queue burst; hosted exec ~15% faster (511s vs 610s).
-  # Moving unit-tests to hosted frees self-hosted pool capacity for
-  # integration-tests where self-hosted exec is 2–3.5× faster than hosted.
-  # PR-REAL (#2595): unit tests are fast, cheap, and deterministic on the diff
-  # itself — real per-PR feedback matters more than re-validating against the
-  # merge commit. The merge queue gets a lightweight stub (below); docs-only
-  # PR *queue entries* are covered by unit-tests-queue-stub.yml. Docs-only PRs
-  # themselves are covered by the `changes` job (Issue #4174) short-circuiting
-  # the aggregator below — this workflow is no longer paths-ignored for docs,
-  # so it (and only it) always posts `unit-tests` on the PR side.
-  #
-  # Each leg needs `changes` and requires `always()` so a PR-side skip (via
-  # `needs.changes.outputs.code == 'false'`) doesn't get treated as an
-  # unsatisfied dependency by the default needs-gate.
-
-  unit-tests-controller-core:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: always() && ((github.event_name == 'pull_request' && needs.changes.outputs.code == 'true') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-      continue-on-error: true
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Run controller-core group (server, initialization, workflow)
-      env:
-        CFGMS_TEST_INTEGRATION: "0"
-      run: make test-go-group-controller-core
-
-  unit-tests-heavy-providers:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: always() && ((github.event_name == 'pull_request' && needs.changes.outputs.code == 'true') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-      continue-on-error: true
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Run heavy-providers group (cert, controlplane/grpc, steward/client, storage/sqlite, cmd/steward)
-      env:
-        CFGMS_TEST_INTEGRATION: "0"
-      run: make test-go-group-heavy-providers
-
-  unit-tests-rest:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: always() && ((github.event_name == 'pull_request' && needs.changes.outputs.code == 'true') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-      continue-on-error: true
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Stdlib completeness gate (ADR-016 clause 6)
-      run: make check-stdlib-completeness
-
-    - name: Start Linux resource sampler (self-hosted only, best-effort)
-      if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true)
-      continue-on-error: true
-      shell: bash
-      run: .github/scripts/resource-sampler.sh start "${RUNNER_TEMP}/resource-sampler-${GITHUB_JOB}"
-
-    - name: Run remaining framework packages + module smoke tests
-      env:
-        CFGMS_TEST_INTEGRATION: "0"
-      run: make test-go-group-rest
-
-    - name: Upload test results
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: always()
-      with:
-        name: unit-test-results
-        path: |
-          coverage.out
-          test-results.xml
-        retention-days: 5
-
-    - name: Report resource profile (self-hosted only, best-effort)
-      if: always() && github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true)
-      continue-on-error: true
-      shell: bash
-      run: .github/scripts/resource-sampler.sh report "${RUNNER_TEMP}/resource-sampler-${GITHUB_JOB}" "resource-samples-unit-tests-rest.txt"
-
-    - name: Upload resource samples (self-hosted only)
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: always() && github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true)
-      continue-on-error: true
-      with:
-        name: resource-samples-unit-tests-rest
-        path: resource-samples-unit-tests-rest.txt
-        retention-days: 30
-
-  unit-tests-api:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: always() && ((github.event_name == 'pull_request' && needs.changes.outputs.code == 'true') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-      continue-on-error: true
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Run features/controller/api (sharded)
-      env:
-        CFGMS_TEST_INTEGRATION: "0"
-      run: make test-framework-api-sharded
-
-  unit-tests-scripts:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: always() && ((github.event_name == 'pull_request' && needs.changes.outputs.code == 'true') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-      continue-on-error: true
-
-    - name: Install dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Run shell-script test suite
-      run: make test-scripts
-
-    # build/linux/install_test.sh builds scripts/sign-module-bundle, assembles
-    # every stdlib module into a signed bundle root and runs install.sh against
-    # it (Issue #5597). This job runs on every pull_request that changes code,
-    # which covers build/linux/, features/modules/stdlib/ and the bundle signer;
-    # a non-zero exit from the script fails the step and the `unit-tests`
-    # aggregator.
-    - name: Run Linux installer tests
-      run: make test-install-sh
-
-  # Aggregator: re-creates the single `unit-tests` required-context name so
-  # branch protection is
-  # unaffected by the group split (AC4). `if: always()` is required, not
-  # cosmetic — without it, a failed (or, on a docs-only PR, skipped) leg would
-  # make the default needs-gate SKIP this job rather than run it, and CLAUDE.md
-  # "Stub exclusivity" established that a skipped run satisfies a required
-  # status check. This job explicitly checks every leg's result and fails
-  # closed instead — except on a docs-only PR (Issue #4174), where the legs
-  # were deliberately skipped by the `changes` gate above and a skip there is
-  # the correct, checked outcome rather than a failure to paper over.
-  #
-  # This aggregator is `needs:`-delayed, so its check run does not exist until
-  # the slowest leg finishes (or, on a docs-only PR, until `changes` resolves).
-  # That makes it exactly the shape CLAUDE.md "Stub exclusivity" warns about:
-  # any other job in THIS file named `unit-tests` would post a `skipped` run at
-  # the start of every pull_request run -- an event-gated `if:` still posts a
-  # skipped run -- and a skipped run satisfies the required check before the
-  # tests finish. The queue-side stub therefore lives in
-  # unit-tests-queue-stub.yml, which has no pull_request trigger at all, and
-  # documentation.yml no longer defines a `unit-tests` job at all (#4174) —
-  # this aggregator is the only PR-side poster of the context, docs-only PRs
-  # included.
-  unit-tests:
-    name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'unit-tests' || format('unit-tests ({0})', github.event_name) }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    needs:
-      - changes
-      - architecture-check
-      - complexity-gate
-      - duplication-gate
-      - unit-tests-controller-core
-      - unit-tests-heavy-providers
-      - unit-tests-rest
-      - unit-tests-api
-      - unit-tests-scripts
-    if: always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    steps:
-      - name: Aggregate group results
-        run: |
-          echo "changes.code:     ${{ needs.changes.outputs.code }}"
-          echo "changes.no_python_ok: ${{ needs.changes.outputs.no_python_ok }}"
-          echo "architecture:     ${{ needs.architecture-check.result }}"
-          echo "complexity:       ${{ needs.complexity-gate.result }}"
-          echo "duplication:      ${{ needs.duplication-gate.result }}"
-          echo "controller-core:  ${{ needs.unit-tests-controller-core.result }}"
-          echo "heavy-providers:  ${{ needs.unit-tests-heavy-providers.result }}"
-          echo "rest:             ${{ needs.unit-tests-rest.result }}"
-          echo "api-sharded:      ${{ needs.unit-tests-api.result }}"
-          echo "scripts:          ${{ needs.unit-tests-scripts.result }}"
-
-          # Issue #4303: `changes` only runs on pull_request, so on a
-          # push-to-main or workflow_dispatch run (where it never executes)
-          # `no_python_ok` is empty and would otherwise read as `!= 'true'`
-          # below — nested inside the pull_request check so those runs are
-          # unaffected.
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.no_python_ok }}" != "true" ]; then
-            echo "❌ core product (cmd/, pkg/, features/, api/, web/, test/) contains a tracked .py file"
-            exit 1
-          fi
-
-          # Issue #5603: checked before the docs-only exit so it never skips.
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.architecture-check.result }}" != "success" ]; then
-            echo "❌ make check-architecture did not succeed"
-            exit 1
-          fi
-
-          # Issue #5681: same placement, so a docs-only PR cannot skip the gate.
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.complexity-gate.result }}" != "success" ]; then
-            echo "❌ make complexity-check did not succeed"
-            exit 1
-          fi
-
-          # Issue #5792: same placement, so a docs-only PR cannot skip the gate.
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.duplication-gate.result }}" != "success" ]; then
-            echo "❌ make duplication-check did not succeed"
-            exit 1
-          fi
-
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.code }}" = "false" ]; then
-            echo "✅ docs-only PR — no code changes, legs intentionally skipped"
-            exit 0
-          fi
-
-          if [ "${{ needs.unit-tests-controller-core.result }}" != "success" ] || \
-             [ "${{ needs.unit-tests-heavy-providers.result }}" != "success" ] || \
-             [ "${{ needs.unit-tests-rest.result }}" != "success" ] || \
-             [ "${{ needs.unit-tests-api.result }}" != "success" ] || \
-             [ "${{ needs.unit-tests-scripts.result }}" != "success" ]; then
-            echo "❌ one or more unit-tests groups did not succeed"
-            exit 1
-          fi
-          echo "✅ all unit-tests groups succeeded"
-
-  # The merge-queue stub for the `unit-tests` required context lives in
-  # unit-tests-queue-stub.yml, which triggers ONLY on merge_group. It must not
-  # come back here: any job in this file named `unit-tests` other than the
-  # aggregator above posts a `skipped` run on every pull_request, and a skipped
-  # run satisfies the required check before the `needs:`-delayed aggregator
-  # exists. See that file's header and CLAUDE.md "Stub exclusivity".
-
   # Integration tests — the real run of the test/integration packages no other
-  # job runs. It runs on push to main, workflow_dispatch and the daily schedule
-  # on the default branch, and NOT on pull_request or merge_group (CI trim
+  # job runs. It runs on a release tag push, a pull request to main,
+  # workflow_dispatch and the daily schedule on the default branch, and NOT on
+  # a pull request to develop or merge_group (CI trim
   # phase 1b, founder decision A, 2026-12-05). It ran in the merge queue from
   # #2595 until then: 0 failures in 834 queue runs over 45 days, so the queue
   # run was dropped; the daily run on develop keeps the packages exercised.
@@ -678,9 +148,9 @@ jobs:
   # (2026-07-09), but the runner pool's capacity couldn't keep pace with
   # merge-queue volume — all self-hosted runners went offline and blocked
   # the merge queue for 8+ hours (PRs #2896, #3155, #3157, #3159 stuck
-  # queued). Reverted to unconditional ubuntu-latest, matching unit-tests
-  # (#2501) and the Windows native-build move (#2559): this repo no longer
-  # depends on self-hosted CI runner uptime.
+  # queued). Reverted to unconditional ubuntu-latest, matching the Windows
+  # native-build move (#2559): this repo no longer depends on self-hosted CI
+  # runner uptime.
   integration-tests:
     name: integration-tests (run)
     permissions:
@@ -688,12 +158,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # No `needs:`: on merge_group and a pull request to develop this job is
-    # skipped at once, so the gate below is not held behind the unit-test
-    # legs. A pull request to main (a release; main has no merge queue) runs
-    # it for real.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    # skipped at once. A pull request to main (a release; main has no merge
+    # queue) and a release tag push run it for real.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'pull_request' && github.base_ref == 'main')
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -701,14 +172,10 @@ jobs:
         go-version: ${{ env.GO_VERSION }}
         cache: false
 
-    # Restore-only (Issue #4234): this workflow triggers on pull_request and
-    # merge_group, and this step used to be a combined actions/cache
-    # restore+save on both — a PR- or queue-ref-scoped save is unreadable to
-    # any other PR/run and was evicting the develop-scoped Linux-go-modules
-    # entry at the 10 GB cache ceiling (`push: branches: [main]` is this
-    # workflow's only develop-adjacent trigger, and main isn't develop
-    # either). The develop-scoped writer (develop-sanity.yml) is the only
-    # save path now.
+    # Restore-only (Issue #4234): a PR- or queue-ref-scoped cache save is
+    # unreadable to any other PR/run and was evicting the develop-scoped
+    # Linux-go-modules entry at the 10 GB cache ceiling. The develop-scoped
+    # writer (develop-sanity.yml) is the only save path.
     - name: Restore Go module/build cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -731,12 +198,13 @@ jobs:
 
     # Only what no other job runs (Issue #4220). `make test-production-critical`
     # ran ./test/unit/... and ./test/integration/... with -short, but:
-    #   - ./test/unit/... is in the PR's unit-tests-rest leg and the queue's
-    #     Linux native-build shard 2 (test-go-group-rest).
+    #   - ./test/unit/... is in test-go-group-rest, which `make test` runs in
+    #     the `validator` required status and the queue's Linux native-build
+    #     shard 2 runs.
     #   - ./test/integration/<sub-packages> run, without -short and against
     #     Docker, in production-gates.yml's Controller Integration Tests (Linux).
     # That job deliberately excludes the root ./test/integration package and
-    # ./test/integration/ha, and the unit legs exclude all of test/integration.
+    # ./test/integration/ha, and `make test` excludes all of test/integration.
     # Measured with -short on 2026-09-24: the root package runs 18 tests (2 skip)
     # and ha runs 1 (16 skip) that execute in no other CI job — so they run here.
     - name: Run the test/integration packages no other job runs
@@ -777,8 +245,8 @@ jobs:
   #   pull_request (to develop), stub: passes only when the real job above was
   #   merge_group                skipped (it never runs on these events)
   #   pull request to main,      passes only when the real job succeeded
-  #   main push, dispatch,
-  #   schedule
+  #   release tag push,
+  #   dispatch, schedule
   #
   # It runs on every pull request, docs-only included: it is the only PR-side
   # poster of this context (documentation.yml has no `integration-tests` stub,
@@ -808,9 +276,9 @@ jobs:
 
   # release-gate-tests: posted only by a pull request to main (a release). The merge queue
   # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate, unit-tests
-  # and Build Gate runs, so a develop -> main pull request at that SHA shows
-  # main's four required contexts green before its own jobs post. This context
+  # the queue's passing integration-tests, security-deployment-gate and Build
+  # Gate runs, so a develop -> main pull request at that SHA shows those
+  # required contexts green before its own jobs post. This context
   # comes from no merge_group run: it passes only when every job it needs ran
   # on this pull request and succeeded. Main's ruleset requires it.
   #
@@ -828,7 +296,7 @@ jobs:
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [unit-tests, integration-tests]
+    needs: [integration-tests]
     if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
     steps:
       - name: Every needed job succeeded
@@ -842,7 +310,7 @@ jobs:
   test-summary:
     permissions: {}
     runs-on: ubuntu-latest
-    needs: [unit-tests, integration-tests]
+    needs: [integration-tests]
     if: always()
     steps:
     - name: Test Results Summary
@@ -850,24 +318,18 @@ jobs:
         echo "## Test Suite Validation Summary" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         
-        if [[ "${{ needs.unit-tests.result }}" == "success" ]]; then
-          echo "✅ **Unit Tests**: Passed" >> $GITHUB_STEP_SUMMARY
-        else
-          echo "❌ **Unit Tests**: Failed" >> $GITHUB_STEP_SUMMARY
-        fi
-        
         if [[ "${{ needs.integration-tests.result }}" == "success" ]]; then
           echo "✅ **Integration Tests**: Passed" >> $GITHUB_STEP_SUMMARY
         elif [[ "${{ needs.integration-tests.result }}" == "skipped" ]]; then
-          echo "⏭️ **Integration Tests**: Not run on this event (pull requests to main, main push, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
+          echo "⏭️ **Integration Tests**: Not run on this event (pull requests to main, release tags, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
         else
           echo "❌ **Integration Tests**: Failed" >> $GITHUB_STEP_SUMMARY
         fi
         
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "### Testing Strategy" >> $GITHUB_STEP_SUMMARY
-        echo "- **Fast Tests**: Unit tests run on every push (< 15 minutes)" >> $GITHUB_STEP_SUMMARY
-        echo "- **Integration Tests**: Run on main/develop branches (< 25 minutes)" >> $GITHUB_STEP_SUMMARY
+        echo "- **Unit Tests**: \`make test-agent-complete\` in the \`validator\` required status on every pull request" >> $GITHUB_STEP_SUMMARY
+        echo "- **Integration Tests**: pull requests to main, release tags and the daily develop run (< 25 minutes)" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "### Manual Testing Commands" >> $GITHUB_STEP_SUMMARY
         echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY

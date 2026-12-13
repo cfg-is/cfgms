@@ -107,7 +107,7 @@ Check all changed `.go` files for violations:
 ```
 
 **Required checks** (ALL must pass):
-1. `unit-tests`
+1. `validator` (a commit status from the host-side PR validator, not a workflow run)
 2. `integration-tests`
 3. `Build Gate`
 4. `Controller Integration Tests (Linux)`

@@ -242,7 +242,7 @@ suite_reviewed() {
         postgres)
             # features/controller/server: rule 2 lists everything it reads.
             # pkg/cert: architecture_linux_test.go walks every .go file in the
-            #   repository. It has no build tag, so the PR's unit legs run it
+            #   repository. It has no build tag, so the validator's make test runs it
             #   on every Go change (make test partitions every package); this
             #   suite only reruns it on the merge commit. It is not a trigger.
             printf '%s\n' features/controller/server pkg/cert ;;

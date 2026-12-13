@@ -1,43 +1,17 @@
 name: golangci-lint
 
-# BLOCKING (Issue #3442, formerly advisory per #3385). This job reports
-# golangci-lint findings for both build configurations and fails the workflow
-# run when findings are present. `continue-on-error` was removed by #3442 once
-# the 139-finding backlog (tracked by #3439–#3442) was fully cleared.
-#
-# Note: this job is CI-level blocking (workflow run fails on findings) but is
-# NOT yet in the branch ruleset's required-status-checks list. Promoting it to
-# a required context is a separate epic-#3175 decision and is NOT done by #3442.
-#
-# No PR/merge-queue stub job exists here, and none is needed. Stubs exist only
-# to satisfy *required* contexts across the #2595 PR/merge-queue split; this
-# job is not a required context, so no stub is needed and there is only ever
-# one run posting this check name — keeping it clear of the stub-exclusivity
-# hazard documented in CLAUDE.md.
+# Manual run only. Pull requests are linted by the `validator` required status:
+# `make test-agent-complete` runs `make lint` (GOOS=linux, through test-commit)
+# and `make lint-windows` (GOOS=windows). This workflow runs the same pinned
+# golangci-lint for both build configurations on demand and fails the run when
+# findings are present (Issue #3442). It is not a required context.
 
 on:
-  pull_request:
-    branches: [ main, develop ]
-    # Pure documentation changes cannot alter Go lint results. Because this check
-    # is advisory rather than required, skipping it here needs no stub — nothing
-    # is waiting on the context.
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
-      - '.claude/**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - '.editorconfig'
-      - 'web/**'
-  # No merge_group trigger (Issue #4220): the PR run lints the same source,
-  # and this is not a required context, so the queue does not repeat it.
   workflow_dispatch:
 
-# Never cancel an in-flight merge_group run — only PR pushes cancel their own
-# workflow's prior run (#2595).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   GO_VERSION: '1.27.5'

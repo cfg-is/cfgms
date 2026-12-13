@@ -51,10 +51,49 @@ budget reset mid-audit, at `reset: 1789767975`), never forcing a partial-data cu
 section below carries its own literal commands; raw JSON/JSONL is retained in
 `/tmp/ci-audit/` for anyone re-verifying a number (not committed — scratch only).
 
+## Current state: the validator gate (CI trim phase 2)
+
+The `validator` context is required on develop (ruleset 11647684). On a pull request it
+is a commit status that the host-side PR validator posts after `make test-agent-complete`
+passes on the PR head; `validator-queue-stub.yml` posts it in the merge queue. The
+workflow jobs it replaced no longer run on a pull request:
+
+| Removed PR job | Workflow | Validator make target that covers it |
+|---|---|---|
+| `unit-tests` aggregator, `unit-tests-controller-core`, `-heavy-providers`, `-rest`, `-api`, `-scripts` | `test-suite.yml` | `make test` (the four Go groups and `test-scripts`), `make check-stdlib-completeness`, `make test-install-sh` |
+| `architecture-check` | `test-suite.yml` | `make check-architecture` (runs `scripts/check-no-python-in-core.sh`) |
+| `complexity-gate`, `duplication-gate` | `test-suite.yml` | `make complexity-check`, `make duplication-check` |
+| `unit-tests-mq-stub` | `unit-tests-queue-stub.yml` (deleted) | none needed: `unit-tests` is no longer a develop context |
+| `gosec-scan`, `staticcheck-scan` (now `workflow_dispatch` only) | `security-scan.yml` | `make security-scan` (gosec), `make lint` (golangci-lint's staticcheck linter) |
+| `source-security-contract` (now `v*` tags, schedule, dispatch) | `security-scan.yml` | `make security-scan` (`check-binary-artifacts`), `make test` (`TestEveryHTTPRouteHasSecurityClassification`) |
+| `golangci-lint` (both GOOS legs; now `workflow_dispatch` only) | `golangci-lint.yml` | `make lint`, `make lint-windows` |
+| `lint-log-injection` | `lint-log-injection.yml` (deleted) | `make lint-log-injection` |
+| `cross-compile-check` | `cross-platform-build-pr.yml` | `make build-cross-validate` |
+| `macos-test-compile` | `cross-platform-build-pr.yml` | `make test-macos-compile` |
+| `e2e` (`TestE2EScenarios`, no Docker) | `cross-platform-build-pr.yml` | `make test-e2e-nodocker` |
+
+The PR-side `Build Gate` now aggregates only the native Windows and macOS legs (and
+`macos-brew-live`); it still fails unless `changes` succeeded with a `code` output of
+exactly `true` or `false`, and judges every skipped leg with
+`scripts/macos-gate-rule.sh`.
+
+`test-suite.yml`, `security-scan.yml`, `production-gates.yml` and `documentation.yml`
+no longer trigger on a push to main. `test-suite.yml` and `security-scan.yml` run on `v*`
+tag pushes, their daily schedule and `workflow_dispatch`; `production-gates.yml` runs on
+its daily schedule and `workflow_dispatch` only (a tag-push trigger would expose its
+setup-go caches to cache poisoning), and its production-readiness load tests run on a
+manual dispatch on main; `documentation.yml` runs daily.
+
+main's ruleset (11647678) still lists `unit-tests`, which no workflow posts, so a
+develop -> main release pull request is blocked until the planned switch to main as the
+working branch deletes that ruleset. A release needed before the switch first needs
+`unit-tests` replaced by `validator` in 11647678.
+
 ## Current state: queue stubs and path gates (CI trim phase 1b, 2026-12-05)
 
 Founder decision A (2026-12-05). The inventory below is the 2026-09-18 measurement and
-still names the removed `*-pr-stub` jobs; the posters of each required context are now
+still names the removed `*-pr-stub` jobs and the PR jobs listed in the validator section
+above; the posters of each required context are now
 the gate jobs described in
 [the workflows README](../../.github/workflows/README.md#gate-jobs-stubbed-and-path-gated-contexts-ci-trim-phase-1b),
 and `scripts/test-scripts.sh` pins them per event.
@@ -64,7 +103,7 @@ has no merge queue) runs the real `integration-tests`, `security-deployment-gate
 `trivy-scan`, Controller Integration and `zizmor` jobs, and their gates require success.
 Those gates alone do not hold it: the develop head it merges is the commit the merge
 queue tested, which already carries the queue's passing `integration-tests`,
-`security-deployment-gate`, `unit-tests` and `Build Gate` runs. Four `release-gate-*`
+`security-deployment-gate` and `Build Gate` runs. Four `release-gate-*`
 contexts, posted only by a pull request to main and passing only when the real jobs
 they need succeeded on it, are therefore required on main (ruleset 11647678; added
 right after the change that introduced them merges). See
@@ -72,14 +111,14 @@ right after the change that introduced them merges). See
 
 | Context | Merge queue now | Pull request now | Full run |
 |---|---|---|---|
-| `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, push to main, pull request to main |
+| `integration-tests` | passing stub | passing stub | daily 04:30 UTC, dispatch, `v*` tags, pull request to main |
 | `steward-compat-e2e` | passing stub | stub (`fleet-e2e-pr-stub.yml`) | daily 05:00 UTC, `release/**` and `v*` pushes, dispatch |
 | `zizmor` | passing stub | audit only when `.github/**` (or the filter scripts) changed | push to main/develop touching `.github/**`, pull request to main |
-| `trivy-scan`, `security-deployment-gate` | scan only when a dependency, image or Trivy config input changed (`deps`); `trivy-scan` also needs `secret-scan`, which runs on every event | stub (`trivy-scan` still needs `secret-scan`) | daily 06:30 / 05:30 UTC, push to main, `v*` tags, dispatch, pull request to main |
+| `trivy-scan`, `security-deployment-gate` | scan only when a dependency, image or Trivy config input changed (`deps`); `trivy-scan` also needs `secret-scan`, which runs on every event | stub (`trivy-scan` still needs `secret-scan`) | daily 06:30 / 05:30 UTC, `v*` tags, dispatch, pull request to main |
 | `nancy-scan` (advisory) | scan only when `go.mod`/`go.sum`/`.nancy-ignore`/Makefile changed (`nancy`); it did not run in the queue before | same filter; fork and bot PRs with no `GUIDE_TOKEN` report `skipped-no-token` | daily 06:30 UTC |
 | `docker-security` (advisory) | not run | only when an image input changed (workflow `paths`) | daily 07:00 UTC |
-| `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, push to main, dispatch, pull request to main |
-| `validator` (not in the ruleset yet) | passing stub (`validator-queue-stub.yml`, `merge_group` only) | commit status from the host-side PR validator; no workflow posts it | none (not a workflow) |
+| `Controller Integration Tests (Linux)` | suite only when its package closure changed (`controller_integration`) | stub | daily 05:30 UTC, dispatch, pull request to main |
+| `validator` | passing stub (`validator-queue-stub.yml`, `merge_group` only) | commit status from the host-side PR validator; no workflow posts it | none (not a workflow) |
 | Postgres + schema-compat (`Build Gate` leg) | suite only when its package closure changed (`postgres`) | not run (as before) | daily 06:00 UTC, schema-compat base = the first parent of the develop head |
 
 **Docs-only stubs (2026-12-05 review).** `documentation.yml`'s stubs posted their
@@ -120,7 +159,7 @@ CI trim plan):
   listed extras) lands and is found by the daily run. So is a flake, which now surfaces
   later.
 - `pkg/cert`'s repository-wide architecture scanner runs in the Postgres suite but is not
-  a trigger for it; the same scanner runs in the PR unit legs on every code PR.
+  a trigger for it; the same scanner runs in the validator's `make test` on every PR.
 - The filter script and the gate rule come from the PR's own tree (the merge-group
   tree), as the macOS and Windows filters do, so a PR is judged by the filter it
   ships. Today's filter lists itself, the gate scripts and every workflow as
@@ -287,7 +326,7 @@ four name shards of `cmd/steward`). Every one of them runs `go test -short -time
 
 **macOS legs run only when the PR touches the macOS package closure (PR side, current state).** The `changes` job in
 `cross-platform-build-pr.yml` emits a second output, `macos` (`true` or `false`), next to `code`; the eight macOS legs run when
-`macos == 'true'` and are skipped otherwise. The e2e leg and the `code` output are unchanged; the Windows legs have their own
+`macos == 'true'` and are skipped otherwise. The Windows legs have their own
 per-leg filter (below). `macos` comes
 from `scripts/macos-pr-filter.sh`, which runs `GOOS=darwin go list` on the PR merge ref. The closure is (1) the in-module
 packages in the dependency closure of the three macOS binaries (`MACOS_SHIPPED_ROOTS` in the `Makefile`, shared with
@@ -297,20 +336,20 @@ start in-process and that never ships on macOS; (3) each package's directory, `t
 file triggers `macos=true` when it is in a closure package directory (any file type), under its `testdata/`, or an embedded
 file; renamed files count under both names; `go.mod`, `go.sum`, `Makefile`, `cross-platform-build-pr.yml` and the filter script
 always trigger. Closure tests that read another package's source text (for example `cmd/cfg/cmd/webauthn_test.go`) are not
-triggers: the result does not depend on the OS, and the Linux legs run those tests on every code PR (`cmd/steward` in
-`unit-tests-heavy-providers`, `cmd/cfg` and `cmd/cfg/cmd` in `unit-tests-rest`).
+triggers: the result does not depend on the OS, and the validator's `make test` runs those tests on Linux on every PR
+(`cmd/steward` in `test-go-group-heavy-providers`, `cmd/cfg` and `cmd/cfg/cmd` in `test-go-group-rest`).
 
 The filter **fails closed**, because macOS does not run in the merge queue: a `go list` error or empty package list, an
 empty or unreadable file list, an unlistable rename set, any `code=true` classification defect, or any unexpected error
 yields `macos=true` (with a `::warning::`); `macos=false` is emitted only when the filter ran to completion and found no
 closure file. `build-gate-pr-stub` accepts a `skipped` macOS leg only through `scripts/macos-gate-rule.sh`: `changes` must have
 concluded `success` and its `macos` output must be exactly `false`; an empty or unexpected output, a `changes` failure, or a
-leg `failure`/`cancelled` fails the gate. `test_macos_gate_rule` and `test_macos_pr_filter` in `scripts/test-scripts.sh` (the
-`unit-tests-scripts` leg) run both scripts against the real repository.
+leg `failure`/`cancelled` fails the gate. `test_macos_gate_rule` and `test_macos_pr_filter` in `scripts/test-scripts.sh` (run
+by `make test` in the validator) run both scripts against the real repository.
 
-A skipped macOS leg would also skip the darwin test build of closure-reachable controller code, so the Linux job
-`macos-test-compile` (`make test-macos-compile`) compiles and links every macOS-shipped test binary for `darwin/arm64`
-without running it, on every code PR. `build-gate-pr-stub` needs it and accepts `skipped` only on a docs-only PR.
+A skipped macOS leg would also skip the darwin test build of closure-reachable controller code, so the validator's
+`make test-macos-compile` compiles and links every macOS-shipped test binary for `darwin/arm64` without running it, on every
+PR.
 
 **Windows legs run only when the PR touches that leg's closure (PR side, current state, CI trim 2026-12-04, founder decision
 F1 = A).** `changes` emits one output per Windows leg (`win_api`, `win_controller`, `win_steward`, `win_cmd`, `win_cmd_steward`
@@ -349,8 +388,8 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
 on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
-(api, controller-core, heavy-providers, rest) run on every code pull request in `test-suite.yml` with the same make targets and
-flags, but on the PR head only. The CI trim (2026-12-04, plan Q3, founder plan A) dropped the api and controller-core rerun on
+(api, controller-core, heavy-providers, rest) run on every pull request in the validator's `make test` with the same make
+targets and flags, but on the PR head only. The CI trim (2026-12-04, plan Q3, founder plan A) dropped the api and controller-core rerun on
 the merge commit, and that is a real loss of coverage, accepted for its cost: a test that passes on its PR and fails only in
 combination with what merged ahead of it now lands. Queue run 44442929275 caught
 `TestWorkflowExecute_EditedVersionNeedsPublishingAgain` that way. The same trim removed the three `TestE2EScenarios`

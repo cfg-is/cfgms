@@ -538,8 +538,8 @@ test-install-cfg: build-cli
 # test with pkg/testutil/buildinputs, or a change to the helper alone can pass
 # on a cached result.
 #
-# CFGMS_TEST_INTEGRATION=0 matches the CI unit legs (test-suite.yml sets it on
-# every Go group): `make test` is the no-infrastructure unit run, also when the
+# CFGMS_TEST_INTEGRATION=0 on every Go group: `make test` is the
+# no-infrastructure unit run (the validator's PR unit run), also when the
 # environment says CI.
 test: fix-git-bare
 	@echo "🧪 Running Tests (Smart Mode)"
@@ -560,10 +560,9 @@ test: fix-git-bare
 #	per test binary (per package), so it scales with package size, not test health:
 #	when it fires, Go panics and dumps every goroutine stack so a deadlocked test is
 #	diagnosable instead of hanging CI forever. 10m is Go's own default. The outer
-#	bound on a genuine hang is `timeout-minutes` on the unit-tests-* jobs in
-#	.github/workflows/test-suite.yml. Do not tighten this to track how long any one
-#	group currently takes — that turns a hang detector into a false ceiling that any
-#	growing package eventually crosses.
+#	bound on a genuine hang is the time limit of whatever runs `make test`. Do not
+#	tighten this to track how long any one group currently takes — that turns a
+#	hang detector into a false ceiling that any growing package eventually crosses.
 #
 #	The three groups below are a manually balanced partition of the same package
 #	list the pre-#4151 single `go test ./...` call used (minus features/modules,
@@ -1176,9 +1175,9 @@ test-scripts:
 # background shell jobs gets real OS-level parallelism across CPU cores
 # without touching test source.
 #
-# This target is invoked as its own CI matrix leg (unit-tests-api in
-# .github/workflows/test-suite.yml) so the N shards get a dedicated runner's
-# CPUs rather than sharing them with every other package — the first attempt
+# This target ran as its own CI job (Issue #4151) so the N shards got a
+# dedicated runner's CPUs rather than sharing them with every other package;
+# `make test` now runs it after the other groups. The first attempt
 # (PR #4155, single job) ran this target as a second sequential step on the
 # same runner and measured no wall-clock improvement, because `go test ./...`
 # was already CPU-bound at GOMAXPROCS with or without this package in its

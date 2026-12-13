@@ -18,7 +18,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
   --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context'
 ```
 
-1. `unit-tests` — Core functionality validation
+1. `validator` — Host-side PR validator commit status (`make test-agent-complete`: unit tests, lint, architecture, complexity, duplication, security scans, cross-compile, e2e without Docker)
 2. `integration-tests` — Fast comprehensive + production-critical tests
 3. `Build Gate` — Cross-platform compilation + Docker integration
 4. `Controller Integration Tests (Linux)` — Controller integration suite
@@ -29,8 +29,9 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 9. `frontend-checks` — `web/` typecheck, lint, and tests
 10. `CLA signature check` — Contributor licence agreement
 
-Advisory checks (`nancy-scan`, `gosec-scan`, `staticcheck-scan`,
-`security-validation`, `golangci-lint`) are **not** required and do not block.
+Advisory checks (`nancy-scan`, `security-validation`) are **not** required and
+do not block. `gosec-scan`, `staticcheck-scan` and `golangci-lint` run only on
+`workflow_dispatch`; the validator runs their make targets on every PR.
 A finding there is still real work — report it, but do not call the PR failed
 for it alone.
 

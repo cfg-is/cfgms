@@ -207,7 +207,7 @@ gh pr diff [pr_number] | grep -E "(testify|assert|require|t\.Run)"
 - [ ] Performance impact assessed for production workloads
 - [ ] Documentation updated for any API/interface changes
 - [ ] CI/CD validation passes (all required checks must be green):
-  - `unit-tests` - Core functionality validation
+  - `validator` - Host-side PR validator (`make test-agent-complete`: unit tests, lint, architecture, complexity, duplication, security scans, cross-compile, e2e without Docker)
   - `integration-tests` - Fast comprehensive + production-critical tests
   - `Build Gate` - Cross-platform builds + Docker integration tests (transport, storage, controller)
   - `Controller Integration Tests (Linux)` - Controller integration suite

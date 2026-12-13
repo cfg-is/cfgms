@@ -19,7 +19,7 @@ Concrete evidence — not just "this version has a CVE in some advisory database
 
 1. The CVE affects the `current` version (vulnerable version range includes it).
 2. The CVE has severity `HIGH` or `CRITICAL` (medium/low don't override cooldown).
-3. The CVE is detected by a required CI check — `security-deployment-gate`, `unit-tests`, `integration-tests`, or `Build Gate` — that is currently failing or has failed in the last 5 runs.
+3. The CVE is detected by a required CI check — `security-deployment-gate`, `validator`, `integration-tests`, or `Build Gate` — that is currently failing or has failed in the last 5 runs.
 
 Evidence for criterion 3 is the Trivy SARIF artifact downloaded in Phase 2's CI-driven-signal step. If the SARIF lists `Installed Version: <current>` for a HIGH/CRITICAL CVE, criterion 3 is met.
 

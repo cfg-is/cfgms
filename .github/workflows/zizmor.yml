@@ -122,9 +122,9 @@ jobs:
 
   # release-gate-zizmor: posted only by a pull request to main (a release). The merge queue
   # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate, unit-tests
-  # and Build Gate runs, so a develop -> main pull request at that SHA shows
-  # main's four required contexts green before its own jobs post. This context
+  # the queue's passing integration-tests, security-deployment-gate and Build
+  # Gate runs, so a develop -> main pull request at that SHA shows those
+  # required contexts green before its own jobs post. This context
   # comes from no merge_group run: it passes only when every job it needs ran
   # on this pull request and succeeded. Main's ruleset requires it.
   #

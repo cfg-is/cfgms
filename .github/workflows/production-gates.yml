@@ -13,9 +13,10 @@ on:
       - '.gitignore'
       - '.editorconfig'
   merge_group:
-  push:
-    branches:
-      - main  # Run on main for production deployment validation and production-readiness-validation (load testing, benchmarks)
+  # No push trigger: the daily schedule covers the default branch and a pull
+  # request to main runs the real jobs for a release. A tag-push trigger would
+  # make the setup-go module caches below writable from a release context
+  # (zizmor cache-poisoning).
   # Daily full run of Controller Integration Tests (Linux) and the
   # security-deployment-gate scan on the default branch (CI trim phase 1b,
   # founder decision A, 2026-12-05): in the merge queue both run only when
@@ -103,8 +104,8 @@ jobs:
   # QUEUE-REAL (#2595): the vulnerability scan runs against the merge commit,
   # NOT on pull_request. Since the CI trim phase 1b it runs in the merge queue
   # only when the group changes a dependency manifest, lockfile or image input
-  # (`changes`, suite `deps`), and always on push to main, workflow_dispatch and
-  # the daily schedule. Every failure in the 45-day window was a newly
+  # (`changes`, suite `deps`), and always on a pull request to main,
+  # workflow_dispatch and the daily schedule. Every failure in the 45-day window was a newly
   # published CVE or infrastructure, none caused by the PR. The
   # `security-deployment-gate` required context comes from
   # `security-deployment-gate-result` below on code PRs and in the queue, and
@@ -311,7 +312,7 @@ jobs:
   #                 request to develop)
   #   merge_group   passes when the scan succeeded, or when it was skipped
   #                 because `changes` succeeded and said deps=false
-  #   pull request to main, main, dispatch, schedule
+  #   pull request to main, dispatch, schedule
   #                 passes only when the scan succeeded
   security-deployment-gate-result:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
@@ -394,14 +395,14 @@ jobs:
   #         echo "- Compliance protection: $(go test ./features/monitoring/export/... -run 'TestExportDataFiltering/filter_data_types_per_exporter' >/dev/null 2>&1 && echo '✅ WORKING' || echo '⚠️ BROKEN')"
 
   #   # Production Readiness Testing (Story #86)
-  # Only run on main branch (releases) to reduce CI overhead
-  # These are expensive, long-running load tests more appropriate for release validation
+  # Manual run on main only, to reduce CI overhead. These are expensive,
+  # long-running load tests more appropriate for release validation.
   production-readiness-validation:
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -514,8 +515,8 @@ jobs:
   # image build) validated against the merge commit rather than per PR. Since
   # the CI trim phase 1b (founder decision A, 2026-12-05) it runs in the merge
   # queue only when the group touches the suite's Go package closure or a file
-  # it reads (`changes`, suite `controller_integration`), and always on push to
-  # main, workflow_dispatch and the daily schedule. It made 1 real catch in 45
+  # it reads (`changes`, suite `controller_integration`), and always on a pull
+  # request to main, workflow_dispatch and the daily schedule. It made 1 real catch in 45
   # days at about 1,550 runner-min/wk. The `Controller Integration Tests
   # (Linux)` required context comes from `integration-tests-controller-gate`
   # below on code PRs and in the queue, and from documentation.yml on
@@ -680,7 +681,7 @@ jobs:
     # cannot restart into its own live cluster). Until that lands, running this
     # in the merge queue would add ~21 minutes to every queued PR for a result
     # that is known-red, so this step is skipped there and available on demand
-    # via workflow_dispatch and on main.
+    # via workflow_dispatch and on a pull request to main.
     #
     # When #3284 lands and the suite is green and fast, fold it back into the
     # command above and delete this step. Issue #3183 carries that change.
@@ -731,7 +732,7 @@ jobs:
   #   merge_group   passes when the suite succeeded, or when it was skipped
   #                 because `changes` succeeded and said
   #                 controller_integration=false
-  #   pull request to main, main, dispatch, schedule
+  #   pull request to main, dispatch, schedule
   #                 passes only when the suite succeeded
   integration-tests-controller-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
@@ -758,9 +759,9 @@ jobs:
 
   # release-gate-production: posted only by a pull request to main (a release). The merge queue
   # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate, unit-tests
-  # and Build Gate runs, so a develop -> main pull request at that SHA shows
-  # main's four required contexts green before its own jobs post. This context
+  # the queue's passing integration-tests, security-deployment-gate and Build
+  # Gate runs, so a develop -> main pull request at that SHA shows those
+  # required contexts green before its own jobs post. This context
   # comes from no merge_group run: it passes only when every job it needs ran
   # on this pull request and succeeded. Main's ruleset requires it.
   #

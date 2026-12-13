@@ -38,23 +38,17 @@ name: Cross-Platform Build Validation (PR)
 # scheduled run shows only on the Actions run page; nothing notifies anyone of
 # it yet (follow-up, see docs/development/ci-test-tiers.md).
 #
-# Issue #4219: the PR side used to be cross-compile-check alone, with every
-# native build/test deferred to the queue — but 15 of the last 15 queue
-# `Cross-Platform Build Validation` failures (measured 2026-09-22) were
-# `Native Build (Windows)`, spread across ordinary packages
-# (features/controller/api, pkg/storage/providers/sqlite,
-# cmd/cfgms-steward-launcher, pkg/ha, pkg/lease, features/controller/registration,
-# features/controller/fleet/storage, features/workflow/trigger) with no small
-# Windows-specific subset that would have caught them. This file now also runs
-# the unit suite natively on windows-latest (4 legs, no -race, matching the
-# queue job) and macos-latest (7 legs, -race, macOS-shipped packages only — split
-# finer than Windows because macos-latest's 3 vCPUs make -race much more
-# expensive per leg; see the "Native macOS unit-test legs" comment below),
-# plus the non-Docker e2e suite on ubuntu-latest — so a Windows- or macOS-only failure
-# shows up on the PR instead of only after it reaches the merge queue. Nothing
-# is removed from the queue by this story: cross-platform-build.yml still
-# independently re-validates the merge commit with its own native-build matrix
-# and Docker integration tests (follow-up story removes the redundancy).
+# This file runs the unit suite natively on windows-latest (no -race, matching
+# the queue job) and macos-latest (-race, macOS-shipped packages only), so a
+# Windows- or macOS-only failure shows up on the PR instead of only after it
+# reaches the merge queue (Issue #4219: 15 of 15 queue failures measured
+# 2026-09-22 were `Native Build (Windows)` in ordinary packages).
+#
+# The Linux-runnable PR checks are not here: the `validator` required status
+# (`make test-agent-complete` on the validator host) runs the cross-compile
+# check (build-cross-validate), the darwin/arm64 compile of the macOS test
+# binaries (test-macos-compile) and the non-Docker e2e suite
+# (test-e2e-nodocker) on every PR head.
 
 on:
   pull_request:
@@ -172,7 +166,7 @@ jobs:
           fi
 
           # THIS GATE MUST FAIL CLOSED, same as test-suite.yml's `changes` job.
-          # `code=false` skips the Windows/macOS/e2e legs below; every defect in
+          # `code=false` skips the Windows/macOS legs below; every defect in
           # the input resolves to `code=true` (run them for real) — a
           # needlessly-run suite costs runner minutes, a wrongly-skipped one
           # ships untested code.
@@ -242,7 +236,7 @@ jobs:
           fi
 
           if [ -s non_doc_files.txt ]; then
-            echo "Non-documentation file(s) changed — running the native Windows/macOS/e2e legs:"
+            echo "Non-documentation file(s) changed — running the native Windows/macOS legs:"
             cat non_doc_files.txt
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
@@ -377,70 +371,6 @@ jobs:
           fi
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
-
-  # Fast cross-compilation check (single runner, all platforms not natively
-  # tested below)
-  # PR-REAL (#2595): fast single-runner compile check across the two targets
-  # (linux/arm64, darwin/amd64) that no native runner in this workflow or the
-  # queue's exercises. Native per-platform builds and Docker integration tests
-  # for linux/amd64, windows/amd64 and darwin/arm64 come from the legs below and
-  # the queue (cross-platform-build.yml).
-  cross-compile-check:
-    name: Cross-Platform Compilation Check
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): this step used to be a combined
-    # actions/cache restore+save. This job is ungated and runs on
-    # ubuntu-latest for every pull_request, so it was the highest-frequency
-    # writer of `Linux-go-modules-<go.sum hash>` in the repo — each save
-    # PR-ref-scoped, unreadable by any other PR, and evicting the
-    # develop-scoped entry at the 10 GB cache ceiling. The develop-scoped
-    # writer (develop-sanity.yml) is the only save path — PR legs only ever
-    # restore into whatever it last wrote.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-          ~/Library/Caches/go-build
-          ~\AppData\Local\go-build
-          ~\go\pkg\mod
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-
-    - name: Download dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Validate Cross-Platform Compilation
-      run: make build-cross-validate
-
-    - name: Build Summary
-      run: |
-        echo "## Cross-Platform Build Summary" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "Cross-compiled (no native runner exercises these directly):" >> $GITHUB_STEP_SUMMARY
-        echo "- Linux (ARM64)" >> $GITHUB_STEP_SUMMARY
-        echo "- macOS (AMD64)" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "Natively built and tested by the legs below:" >> $GITHUB_STEP_SUMMARY
-        echo "- Linux (AMD64) — unit-tests-* legs (test-suite.yml) and the e2e leg" >> $GITHUB_STEP_SUMMARY
-        echo "- Windows (AMD64) — windows-* legs" >> $GITHUB_STEP_SUMMARY
-        echo "- macOS (ARM64) — macos-* legs" >> $GITHUB_STEP_SUMMARY
 
   # Native Windows unit-test legs (Issue #4219). Each leg runs only when the
   # PR can affect it (`changes.outputs.win_*`, scripts/windows-pr-filter.sh,
@@ -884,49 +814,6 @@ jobs:
         CFGMS_TEST_INTEGRATION: "0"
         CFGMS_TEST_RACE: "0"
       run: make test-go-group-windows-rest
-
-  # Linux compile check of the macOS test binaries (Issue #5974). The eight
-  # native macOS legs below are skipped on a PR that does not touch the macOS
-  # package closure (`changes.outputs.macos`), which includes controller code
-  # that closure tests start in-process (features/controller/api, for one). A
-  # change there that compiles on Linux but breaks the darwin test build must
-  # still fail the PR, so this job compiles (does not run) every macOS-shipped
-  # test binary for darwin/arm64 on every code PR.
-  macos-test-compile:
-    name: macOS Test Compile (Linux)
-    permissions:
-      contents: read
-    needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: always() && needs.changes.outputs.code == 'true'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234), see the legs below.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-
-    - name: Download dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Compile the macOS-shipped test binaries for darwin/arm64
-      run: make test-macos-compile
 
   # Native macOS unit-test legs (Issue #4219, scoped by Issue #5746). -race.
   # They test only the in-module packages with test files in the GOOS=darwin
@@ -1373,53 +1260,6 @@ jobs:
       shell: bash
       run: sudo "$RUNNER_TEMP/brewlive.test" -test.run '^TestBrewLiveRunsAsPrefixOwner$' -test.v -test.timeout 6m
 
-  # Non-Docker e2e suite (Issue #4219). It took over production-gates.yml's
-  # queue-only "Comprehensive E2E Testing" job (same command, same -run
-  # filter), which #4220 then removed from the queue.
-  e2e:
-    name: E2E Scenarios (no Docker)
-    permissions:
-      contents: read
-    needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    if: always() && needs.changes.outputs.code == 'true'
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: ${{ env.GO_VERSION }}
-        cache: false
-
-    # Restore-only (Issue #4234): setup-go's cache:true both restores AND
-    # saves via a post-job hook; on a pull_request run that save is scoped to
-    # this PR's ref, invisible to every other PR, and was evicting the
-    # develop-scoped Linux-go-modules cache at the 10 GB ceiling. The
-    # develop-scoped writer (develop-sanity.yml) is the only save path — PR
-    # legs only ever restore into whatever it last wrote.
-    - name: Restore Go module/build cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-          ~/Library/Caches/go-build
-          ~\AppData\Local\go-build
-          ~\go\pkg\mod
-        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-modules-
-
-    - name: Download dependencies
-      run: bash scripts/go-fetch-retry.sh mod download
-
-    - name: Run Full E2E Test Suite (no Docker)
-      run: go test -v -race -timeout=20m ./test/e2e/... -run "TestE2EScenarios"
-
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where
   # cross-platform-build.yml's `build-gate` job posts the authoritative result
@@ -1430,7 +1270,6 @@ jobs:
       contents: read
     needs:
       - changes
-      - cross-compile-check
       - windows-api
       - windows-controller
       - windows-steward
@@ -1440,7 +1279,6 @@ jobs:
       - windows-cmd-steward-3
       - windows-cmd-steward-4
       - windows-rest
-      - macos-test-compile
       - macos-providers
       - macos-steward
       - macos-cmd-steward-1
@@ -1450,7 +1288,6 @@ jobs:
       - macos-rest-1
       - macos-rest-2
       - macos-brew-live
-      - e2e
     runs-on: ubuntu-latest
     # Pull requests only. The daily schedule and a manual dispatch run every
     # leg on the default branch, but must not post a `Build Gate` check there:
@@ -1466,7 +1303,6 @@ jobs:
 
     - name: Check PR-time Build Results
       env:
-        CROSS_COMPILE_RESULT: ${{ needs.cross-compile-check.result }}
         WINDOWS_API_RESULT: ${{ needs.windows-api.result }}
         WINDOWS_CONTROLLER_RESULT: ${{ needs.windows-controller.result }}
         WINDOWS_STEWARD_RESULT: ${{ needs.windows-steward.result }}
@@ -1476,7 +1312,6 @@ jobs:
         WINDOWS_CMD_STEWARD_3_RESULT: ${{ needs.windows-cmd-steward-3.result }}
         WINDOWS_CMD_STEWARD_4_RESULT: ${{ needs.windows-cmd-steward-4.result }}
         WINDOWS_REST_RESULT: ${{ needs.windows-rest.result }}
-        MACOS_COMPILE_RESULT: ${{ needs.macos-test-compile.result }}
         MACOS_PROVIDERS_RESULT: ${{ needs.macos-providers.result }}
         MACOS_STEWARD_RESULT: ${{ needs.macos-steward.result }}
         MACOS_CMD_STEWARD_1_RESULT: ${{ needs.macos-cmd-steward-1.result }}
@@ -1486,7 +1321,6 @@ jobs:
         MACOS_REST_1_RESULT: ${{ needs.macos-rest-1.result }}
         MACOS_REST_2_RESULT: ${{ needs.macos-rest-2.result }}
         MACOS_BREW_LIVE_RESULT: ${{ needs.macos-brew-live.result }}
-        E2E_RESULT: ${{ needs.e2e.result }}
         CHANGES_RESULT: ${{ needs.changes.result }}
         CODE_CHANGES: ${{ needs.changes.outputs.code }}
         MACOS_CHANGES: ${{ needs.changes.outputs.macos }}
@@ -1501,7 +1335,6 @@ jobs:
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
         echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
-        echo "| Cross-Compile Check | $CROSS_COMPILE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows: controller/api | $WINDOWS_API_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows: controller/cert/controlplane/sqlite | $WINDOWS_CONTROLLER_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows: steward | $WINDOWS_STEWARD_RESULT |" >> $GITHUB_STEP_SUMMARY
@@ -1511,7 +1344,6 @@ jobs:
         echo "| Windows: cmd/steward shard 3/4 | $WINDOWS_CMD_STEWARD_3_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows: cmd/steward shard 4/4 | $WINDOWS_CMD_STEWARD_4_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows: rest + modules | $WINDOWS_REST_RESULT |" >> $GITHUB_STEP_SUMMARY
-        echo "| macOS test compile (Linux) | $MACOS_COMPILE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: cert/controlplane/sqlite | $MACOS_PROVIDERS_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: steward + cmd (without cmd/steward) | $MACOS_STEWARD_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: cmd/steward shard 1/4 | $MACOS_CMD_STEWARD_1_RESULT |" >> $GITHUB_STEP_SUMMARY
@@ -1521,56 +1353,32 @@ jobs:
         echo "| macOS: rest shard 1/2 | $MACOS_REST_1_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: rest shard 2/2 | $MACOS_REST_2_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: live Homebrew as root | $MACOS_BREW_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
-        echo "| E2E (no Docker) | $E2E_RESULT |" >> $GITHUB_STEP_SUMMARY
+        echo "| Cross-compile, macOS test compile, E2E (no Docker) | \`validator\` required status |" >> $GITHUB_STEP_SUMMARY
         echo "| Docker Integration + Queue Re-validation | deferred to merge queue |" >> $GITHUB_STEP_SUMMARY
         echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows change detection | api=${WIN_API_CHANGES:-<unset>}, controller=${WIN_CONTROLLER_CHANGES:-<unset>}, steward=${WIN_STEWARD_CHANGES:-<unset>}, cmd=${WIN_CMD_CHANGES:-<unset>}, cmd/steward=${WIN_CMD_STEWARD_CHANGES:-<unset>}, rest=${WIN_REST_CHANGES:-<unset>} |" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
 
-        # THIS AGGREGATION MUST FAIL CLOSED, same as test-suite.yml's
-        # `unit-tests` aggregator (which accepts skipped legs only when it has
-        # explicitly observed `changes.outputs.code == 'false'`).
-        #
-        # Every native leg below is gated `if: always() && needs.changes.outputs.code == 'true'`,
-        # so the legs also skip when that output is the EMPTY STRING — which is
-        # what it is whenever the `changes` job failed, was cancelled, or hit
-        # its `timeout-minutes`. Accepting `skipped` unconditionally would
-        # therefore report a green `Build Gate` with zero Windows, macOS or e2e
-        # validation on a genuine code PR. `skipped` is only ever a legitimate
-        # outcome when `changes` SUCCEEDED and explicitly classified the PR as
-        # documentation-only.
+        # THIS AGGREGATION MUST FAIL CLOSED. Every native leg below is gated
+        # on a `changes` output, so a leg also skips when that output is the
+        # EMPTY STRING — which is what it is whenever the `changes` job
+        # failed, was cancelled, or hit its `timeout-minutes`. Accepting
+        # `skipped` unconditionally would therefore report a green
+        # `Build Gate` with zero Windows or macOS validation on a genuine code
+        # PR. `skipped` is only ever a legitimate outcome when `changes`
+        # SUCCEEDED and its output for that leg is exactly `false`.
         fail=0
 
-        # cross-compile-check is unconditional and must be a real success.
-        [ "$CROSS_COMPILE_RESULT" = "success" ] || fail=1
-
-        # The gate's own input: an unsuccessful `changes` job, or an output
-        # that is anything other than the two values it is defined to emit,
-        # is a defect and fails closed.
+        # The gate's own input: an unsuccessful `changes` job, or a code
+        # output that is anything other than the two values it is defined to
+        # emit, is a defect and fails closed.
         if [ "$CHANGES_RESULT" != "success" ]; then
           echo "::error::change detection did not succeed (result: ${CHANGES_RESULT:-<unset>}) — cannot prove the native legs were legitimately skipped"
           fail=1
-          docs_only=no
-        elif [ "$CODE_CHANGES" = "false" ]; then
-          docs_only=yes
-        elif [ "$CODE_CHANGES" = "true" ]; then
-          docs_only=no
-        else
+        elif [ "$CODE_CHANGES" != "false" ] && [ "$CODE_CHANGES" != "true" ]; then
           echo "::error::change detection emitted an unexpected code output (${CODE_CHANGES:-<unset>}) — failing closed"
           fail=1
-          docs_only=no
         fi
-
-        for result in "$MACOS_COMPILE_RESULT" "$E2E_RESULT"; do
-          if [ "$result" = "success" ]; then
-            continue
-          fi
-          if [ "$result" = "skipped" ] && [ "$docs_only" = "yes" ]; then
-            continue
-          fi
-          echo "::error::native leg result '${result:-<unset>}' is not acceptable (docs-only PR: ${docs_only})"
-          fail=1
-        done
 
         # The eight macOS unit-test legs have a second legitimate skip: the PR
         # does not touch the macOS package closure. macos-gate-rule.sh accepts
@@ -1600,7 +1408,7 @@ jobs:
 
         if [ "$fail" -eq 0 ]; then
           echo "### BUILD GATE PASSED (PR stub)" >> $GITHUB_STEP_SUMMARY
-          echo "Cross-compilation, native Windows/macOS unit tests, and the e2e suite all validated. Docker integration tests and a full re-validation of the merge commit run in the merge queue (#2595)." >> $GITHUB_STEP_SUMMARY
+          echo "Native Windows/macOS unit tests validated. Docker integration tests and a full re-validation of the merge commit run in the merge queue (#2595)." >> $GITHUB_STEP_SUMMARY
         else
           echo "### BUILD GATE FAILED" >> $GITHUB_STEP_SUMMARY
           echo "One or more PR-side build/test legs failed." >> $GITHUB_STEP_SUMMARY
