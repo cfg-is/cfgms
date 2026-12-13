@@ -798,20 +798,11 @@ func (s *Server) writeRunScriptNotFound(w http.ResponseWriter, req *postRunScrip
 	s.writeErrorResponse(w, http.StatusNotFound, "Script not found", "SCRIPT_NOT_FOUND")
 }
 
-// writeRunScriptReadFailed answers a library read that failed for a reason other
-// than the script not existing. The response is generic; the cause is logged once.
-func (s *Server) writeRunScriptReadFailed(w http.ResponseWriter, req *postRunScriptRequest, cause string) {
-	s.logger.Error("Run script refused: the script library could not be read",
-		"script_id", logging.SanitizeLogValue(req.ScriptID),
-		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
-		"error", logging.SanitizeLogValue(cause))
-	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read script", "INTERNAL_ERROR")
-}
-
-// writeRunScriptLibraryUnavailable answers a library whose store failed the read:
-// the same 503 as a controller with no library. The cause is logged once.
+// writeRunScriptLibraryUnavailable answers a library that could not be read (its
+// store failed the read, or a stored record does not parse or fails its integrity
+// check): the same 503 as a controller with no library. The cause is logged once.
 func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *postRunScriptRequest, cause string) {
-	s.logger.Error("Run script refused: the script library store failed the read",
+	s.logger.Error("Run script refused: the script library could not be read",
 		"script_id", logging.SanitizeLogValue(req.ScriptID),
 		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
 		"error", logging.SanitizeLogValue(cause))
@@ -820,12 +811,14 @@ func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *po
 
 // readRunScript reads the version the run delivers from the tenant's library once.
 // tenantID is never empty here: authorizeRunScriptTargets refuses an empty one with
-// TENANT_REQUIRED. It writes the refusal and returns ok=false when no
-// library is wired or its store failed the read (503), the script or version does
-// not exist (404, for ErrScriptNotFound and for a stored record whose own version is
-// not the one named, as a case-insensitive file system or a misfiled record can
-// return) or the stored record is damaged or incomplete (500). Every message is
-// generic. The run is pinned only to the exact version the request named.
+// TENANT_REQUIRED (400). It writes the refusal and returns ok=false with 503
+// SERVICE_UNAVAILABLE when no library is wired, its store failed the read, or the
+// stored record is damaged (does not parse or fails its integrity check), and with
+// 404 SCRIPT_NOT_FOUND when the script or version does not exist, the id or version
+// cannot name a stored object, the stored record reads back with no metadata or no
+// version, or its own version is not the one named (as a case-insensitive file
+// system or a misfiled record can return). Every message is generic. The run is
+// pinned only to the exact version the request named.
 func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
 	resolver, isTenantLib := s.scriptRepo.(scriptmodule.TenantScriptResolver)
 	if !isTenantLib {
@@ -841,10 +834,9 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 	case errors.Is(err, scriptmodule.ErrScriptNotFound):
 		s.writeRunScriptNotFound(w, req, "no such script or version")
 		return nil, false
-	case errors.Is(err, scriptmodule.ErrStoredScriptDamaged):
-		s.writeRunScriptReadFailed(w, req, err.Error())
-		return nil, false
 	case err != nil:
+		// A store that failed the read and a damaged stored record
+		// (ErrStoredScriptDamaged) both mean the library cannot be used.
 		s.writeRunScriptLibraryUnavailable(w, req, err.Error())
 		return nil, false
 	case !s.acceptRunScriptRecord(w, req, vs):
@@ -853,12 +845,12 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 	return vs, true
 }
 
-// acceptRunScriptRecord checks the record the library returned for the named key: an
-// incomplete record is a failed read (500), and a record whose own version is not the
-// one the request named is not found (404). It writes the refusal and returns false.
+// acceptRunScriptRecord checks the record the library returned for the named key: a
+// record with no metadata or no version, and a record whose own version is not the
+// one the request named, are not found (404). It writes the refusal and returns false.
 func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *postRunScriptRequest, vs *scriptmodule.VersionedScript) bool {
 	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
-		s.writeRunScriptReadFailed(w, req, "the library returned an incomplete script")
+		s.writeRunScriptNotFound(w, req, "the library returned an incomplete script")
 		return false
 	}
 	if vs.Metadata.Version.String() != req.ScriptVersion {

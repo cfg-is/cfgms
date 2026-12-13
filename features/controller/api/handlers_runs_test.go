@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gorilla/mux"
+	"gopkg.in/yaml.v3"
 
 	_ "modernc.org/sqlite"
 
@@ -2592,12 +2593,12 @@ func TestPostRunScript_StoredRecordOfAnotherVersionIsNotRun(t *testing.T) {
 	assertQueueEmpty(t, queue, "steward-pin")
 }
 
-// TestPostRunScript_LibraryReadErrorIs500_MissingIs404: only a script or version
-// that does not exist is a 404; a library read that fails any other way is a 500
-// with a generic message that carries no stored content, tenant or error text; an
-// id or version that cannot name a stored object is a 404, never a server error.
-// Every refusal creates nothing.
-func TestPostRunScript_LibraryReadErrorIs500_MissingIs404(t *testing.T) {
+// TestPostRunScript_DamagedRecordIs503_MissingIs404: a script or version that does
+// not exist, and an id or version that cannot name a stored object, is a 404; a
+// stored record that does not parse or fails its integrity check is the library's
+// 503 with a generic message that carries no stored content, tenant or error text,
+// never a server error. Every refusal creates nothing.
+func TestPostRunScript_DamagedRecordIs503_MissingIs404(t *testing.T) {
 	server, manager, queue := setupRunServer(t, pinStewards())
 	store := pkgtesting.SetupTestStorage(t).GetConfigStore()
 	library, err := scriptmodule.NewTenantScriptRepository(store)
@@ -2649,21 +2650,108 @@ func TestPostRunScript_LibraryReadErrorIs500_MissingIs404(t *testing.T) {
 		"stored version fails integrity": {"script_id": "hash-broken", "script_version": "1.0.0"},
 		"named version does not parse":   {"script_id": "parse-broken", "script_version": "1.0.0"},
 	} {
-		t.Run("500 "+name, func(t *testing.T) {
+		t.Run("503 "+name, func(t *testing.T) {
 			body["target"] = "id:steward-pin"
 			rec := postRunScript(t, server, pinCaller(), body)
-			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-			assert.Equal(t, "INTERNAL_ERROR", codeOf(t, rec))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			assert.Equal(t, "SERVICE_UNAVAILABLE", codeOf(t, rec))
 			var resp ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 			require.NotNil(t, resp.Error)
-			assert.Equal(t, "Failed to read script", resp.Error.Message)
+			assert.Equal(t, "Script library not available", resp.Error.Message)
 			for _, leaked := range []string{"DAMAGED", "SECRET", pinTenant, "integrity", "hash", "parse", "yaml", "scripts/", "unterminated"} {
 				assert.NotContains(t, rec.Body.String(), leaked)
 			}
 			assertNoRunCreated(t, manager)
 			assertQueueEmpty(t, queue, "steward-pin")
 		})
+	}
+	for _, id := range []string{"parse-broken", "hash-broken"} {
+		assertRunScriptWithoutVersionRefused(t, server, manager, queue, id)
+	}
+}
+
+// stripStoredRunScriptField returns a damage function for damageStoredRunScript that
+// removes one field from a stored library record and marshals it again: "metadata"
+// drops the whole metadata block, "metadata.version" only its version. Content and
+// hash are kept, so the record still parses and passes its integrity check.
+func stripStoredRunScriptField(t *testing.T, field string) func([]byte) []byte {
+	return func(data []byte) []byte {
+		t.Helper()
+		var record map[string]interface{}
+		require.NoError(t, yaml.Unmarshal(data, &record))
+		require.Contains(t, record, "content")
+		require.Contains(t, record, "hash")
+		switch field {
+		case "metadata":
+			require.Contains(t, record, "metadata")
+			delete(record, "metadata")
+		case "metadata.version":
+			metadata, ok := record["metadata"].(map[string]interface{})
+			require.True(t, ok, "stored record has no metadata map")
+			require.Contains(t, metadata, "version")
+			delete(metadata, "version")
+		default:
+			t.Fatalf("unknown field %q", field)
+		}
+		out, err := yaml.Marshal(record)
+		require.NoError(t, err)
+		return out
+	}
+}
+
+// assertRunScriptWithoutVersionRefused posts a run of script id that names no
+// script_version. Since epic 6857 the route requires the exact version, so the
+// request is refused with 400 MISSING_SCRIPT_VERSION before the library is read,
+// whatever the stored "latest" object holds, and nothing is created.
+func assertRunScriptWithoutVersionRefused(t *testing.T, server *Server, manager *controllerrun.Manager, queue *scriptmodule.ExecutionQueue, id string) {
+	t.Helper()
+	t.Run("400 "+id+" without script_version", func(t *testing.T) {
+		rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
+			"target": "id:steward-pin", "script_id": id,
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "MISSING_SCRIPT_VERSION", codeOf(t, rec))
+		assertNoRunCreated(t, manager)
+		assertQueueEmpty(t, queue, "steward-pin")
+	})
+}
+
+// TestPostRunScript_IncompleteRecordIs404: a stored record that parses and passes
+// its integrity check but reads back with no metadata, or with metadata that has no
+// version, names no version the run could be pinned to: the route answers 404
+// SCRIPT_NOT_FOUND, never a server error, and creates no run and queues nothing.
+// Both stored objects (the "latest" pointer and the version entry) are stripped.
+func TestPostRunScript_IncompleteRecordIs404(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	store := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	library, err := scriptmodule.NewTenantScriptRepository(store)
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+
+	strips := map[string]string{"no-metadata": "metadata", "no-version": "metadata.version"}
+	for id, field := range strips {
+		storeRunScript(t, server, pinTenant, id, "1.0.0", "echo incomplete\n")
+		for _, scope := range []string{"latest", "1.0.0"} {
+			damageStoredRunScript(t, store, pinTenant, id, scope, stripStoredRunScriptField(t, field))
+		}
+	}
+
+	for id := range strips {
+		t.Run("404 "+id+" named version", func(t *testing.T) {
+			rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
+				"target": "id:steward-pin", "script_id": id, "script_version": "1.0.0",
+			})
+			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, "Script not found", resp.Error.Message)
+			assertNoRunCreated(t, manager)
+			assertQueueEmpty(t, queue, "steward-pin")
+		})
+		assertRunScriptWithoutVersionRefused(t, server, manager, queue, id)
 	}
 }
 

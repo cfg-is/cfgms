@@ -1039,15 +1039,16 @@ paths:
         outside the tenant's subtree is 403 FORBIDDEN. A root-scoped caller that
         names no tenant is 400 TENANT_REQUIRED. The run is authorized when it is queued: a crossing that ends before an
         offline device connects does not withdraw an execution already queued. A script or script_version that
-        does not exist, a stored record whose own version is not the one named,
-        or a script_id that cannot name a stored script, is 404
-        SCRIPT_NOT_FOUND and creates no run. A library read that fails for any
-        other reason is 500 INTERNAL_ERROR with the generic message Failed to
-        read script. A controller with no script library configured answers 503
-        SERVICE_UNAVAILABLE. So does a library whose store fails the read before
-        it returns a stored version (the 500 is a stored version that was read
-        and cannot be used); the message is the generic Script library not
-        available and no run is created.
+        does not exist, a stored record that reads back with no metadata or no
+        version, a stored record whose own version is not the one named, or a
+        script_id that cannot name a stored script, is 404 SCRIPT_NOT_FOUND and
+        creates no run. A controller with no script library configured answers
+        503 SERVICE_UNAVAILABLE. So does a library that could not be read: its
+        store failed the read, or a stored version does not parse or fails its
+        integrity check. The message is the generic Script library not
+        available, the cause is logged on the controller only, and no run is
+        created. A run that could not be created after the script was read is
+        500 INTERNAL_ERROR with the generic message Failed to create run.
       operationId: postRunScript
       tags:
         - Steward Actions
@@ -1111,13 +1112,14 @@ paths:
         '404':
           description: >-
             SCRIPT_NOT_FOUND (the script or the named version does not exist in
-            the tenant library, or the id or version cannot name a stored script)
+            the tenant library, the id or version cannot name a stored script, or
+            the stored version reads back with no metadata or no version)
             or TENANT_NOT_FOUND (the tenant named by a root-scoped caller does not
             exist or the caller may not act in it)
         '500':
-          description: INTERNAL_ERROR; the library could not be read for a reason other than the script not existing. The message is the generic Failed to read script
+          description: INTERNAL_ERROR; the run could not be created after the script was read. The message is the generic Failed to create run
         '503':
-          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, no script library is configured, or the library store failed the read before it returned a stored version
+          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, no script library is configured, or the library could not be read (its store failed the read, or a stored version does not parse or fails its integrity check). The message for a library that is missing or could not be read is the generic Script library not available
 
   /runs/{runId}:
     get:
