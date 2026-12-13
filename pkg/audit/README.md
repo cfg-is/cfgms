@@ -139,12 +139,13 @@ the same pattern applied to `ErrorMessage`.
 
 `Manager` owns an internal bounded write queue and a background drain goroutine.
 Calls to `RecordEvent` / `RecordBatch` enqueue entries; the drain goroutine writes
-them to the underlying `business.AuditStore`. Two methods are provided for
+them to the underlying `business.AuditStore`. Three methods are provided for
 callers that need synchronous durability:
 
 | Method | Semantics |
 |---|---|
 | `Flush(ctx) error` | Blocks until every entry enqueued **before** this call has been written to the store, or `ctx` is cancelled. Does not close the queue — subsequent `RecordEvent` calls continue to work. On every non-cancelled return, reports a non-nil error naming the cumulative count of permanently lost entries (see below), or `nil` if none have been lost. |
+| `RecordEventDurable(ctx, event) error` | Records one event through the same queue and drain goroutine as `RecordEvent` (one writer; entries queued before it are written first) and returns only after **this** entry is stored or its write has failed. Returns `nil` only when the entry is in the store; otherwise the validation, enqueue or append error, a context error, or an error when the manager stops first. For events that must be stored before a change is applied: the caller refuses the change on any error. An entry whose write failed while its caller waited is not counted as lost (the caller got the error). When `ctx` ends first the entry may still be written later, and a later write failure is counted as lost. |
 | `Stop(ctx) error` | `Flush` followed by a one-shot shutdown of the drain goroutine. Idempotent via `sync.Once` — repeated calls are safe. After `Stop`, `RecordEvent` returns an error. Like `Flush`, every call — including calls after the first — reports the current cumulative lost-entry count. |
 
 ### Retry and Lost-Entry Reporting (Issue #4098)
@@ -160,7 +161,8 @@ call, for the life of the `Manager`; the count is never cleared on read, so a
 second `Stop` after a first reported loss still reports it. Callers that need
 to know whether an audit event actually reached durable storage must check the
 error returned by `Flush` or `Stop`, not just the error returned by
-`RecordEvent`.
+`RecordEvent`. A caller that must not apply a change until its own event is
+stored uses `RecordEventDurable`, which reports that entry's result directly.
 
 ### Typical Shutdown Pattern
 
@@ -179,18 +181,15 @@ if err := auditManager.Stop(ctx); err != nil {
 `Stop` must be called **before** the underlying storage manager is closed so
 pending entries can still reach disk.
 
-### Queue Capacity and Drop Behaviour
+### Queue Capacity and Backpressure
 
 The queue has a fixed capacity of `1024` entries (internal constant
-`defaultQueueCapacity`). When the queue is full, `RecordEvent` **does not
-block** — instead it drops the entry and emits a `slog.Warn` log containing the
-entry ID, action, and resource type. Dropping is intentional: audit recording
-must never stall caller goroutines, and a sustained queue-full condition
-indicates a slow or stalled storage backend that should be investigated via the
-warning logs.
+`defaultQueueCapacity`). When the queue is full, `RecordEvent`,
+`RecordEventDurable` and `RecordBatch` wait for capacity until `ctx` ends; the
+entry is never dropped silently. Bound the wait with a context deadline.
 
-`RecordEvent` returns an error for both the queue-full case and the
-post-`Stop` case. Production callers MUST handle the error (typically by
+`RecordEvent` returns an error when `ctx` ends before the entry is queued and
+after `Stop`. Production callers MUST handle the error (typically by
 logging a warning) rather than discarding it with `_ =`.
 
 ### Flush Ordering Semantics

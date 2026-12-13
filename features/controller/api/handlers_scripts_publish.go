@@ -155,13 +155,16 @@ func (s *Server) recordPublishFollowUp(r *http.Request, tenant string, p *Princi
 	}
 }
 
-// recordScriptPublishAudit writes the pre-store event. It runs in the writer's
-// BeforeStore, so a failure stores nothing.
+// recordScriptPublishAudit stores the pre-store event in the audit store. It runs
+// in the writer's BeforeStore, so a failure stores nothing. The wait is detached
+// from the request and bounded by auditWriteTimeout.
 func (s *Server) recordScriptPublishAudit(ctx context.Context, tenant string, p *Principal, vs *script.VersionedScript) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
 	}
-	return s.auditManager.RecordEvent(ctx, scriptPublishEvent(tenant, p, vs, vs.Signature != nil, business.AuditResultSuccess, ""))
+	auditCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	return s.auditManager.RecordEventDurable(auditCtx, scriptPublishEvent(tenant, p, vs, vs.Signature != nil, business.AuditResultSuccess, ""))
 }
 
 // publishAuditError marks an error that came from the audit step, so the handler

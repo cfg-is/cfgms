@@ -20,10 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 const (
@@ -342,6 +344,33 @@ func TestScriptPublish_AuditFailureStoresNothing(t *testing.T) {
 		assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
 		f.assertNothingStored(t, runMSP, "hello")
 	})
+}
+
+// appendFailingAuditStore wraps a real audit store and fails every AppendChainedEntry,
+// so a running audit manager over it cannot store any event.
+type appendFailingAuditStore struct{ business.AuditStore }
+
+func (appendFailingAuditStore) AppendChainedEntry(context.Context, string, *business.AuditEntry, func(*business.AuditEntry) string) error {
+	return errors.New("audit store write refused")
+}
+
+// useAppendFailingAuditManager gives srv a running audit manager whose store refuses every write.
+func useAppendFailingAuditManager(t *testing.T, srv *Server) {
+	t.Helper()
+	mgr, err := audit.NewManager(appendFailingAuditStore{pkgtesting.SetupTestStorage(t).GetAuditStore()}, "controller")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mgr.Stop(context.Background()) })
+	srv.auditManager = mgr
+}
+
+// A running audit manager whose store cannot write must still refuse the publish.
+func TestScriptPublish_AuditStoreWriteFailureStoresNothing(t *testing.T) {
+	f := newScriptPublishFixture(t)
+	useAppendFailingAuditManager(t, f.srv)
+	rec := f.publishIn(t, runMSP, publishInput("hello", "1.0.0", silentBody))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	f.assertNothingStored(t, runMSP, "hello")
 }
 
 func TestScriptPublish_BodyShapeAndSize(t *testing.T) {

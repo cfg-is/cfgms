@@ -792,10 +792,9 @@ paths:
         body is limited to 8 MiB and the content to 1 MiB. The controller
         computes the content hash. A signature is verified against its own
         public_key only; trust in the key is not checked at publish. The audit
-        event script.publish (high, result success) is queued before the store;
-        if it cannot be queued nothing is stored (a queued event can still be
-        lost later; follow-up events are best effort; the library is the record
-        of whether a version exists). A follow-up script.publish
+        event script.publish (high, result success) is stored before the
+        version; if it cannot be stored nothing is stored (follow-up events are
+        best effort; the library is the record of whether a version exists). A follow-up script.publish
         event always carries the detail outcome: result failure with outcome set
         to the response status means this request stored nothing; result success
         with outcome already_stored means a concurrent identical publish stored
@@ -906,10 +905,9 @@ paths:
         body is limited to 8 MiB and the content to 1 MiB. The controller
         computes the content hash. A signature is verified against its own
         public_key only; trust in the key is not checked at publish. The audit
-        event script.publish (high, result success) is queued before the store;
-        if it cannot be queued nothing is stored (a queued event can still be
-        lost later; follow-up events are best effort; the library is the record
-        of whether a version exists). A follow-up script.publish
+        event script.publish (high, result success) is stored before the
+        version; if it cannot be stored nothing is stored (follow-up events are
+        best effort; the library is the record of whether a version exists). A follow-up script.publish
         event always carries the detail outcome: result failure with outcome set
         to the response status means this request stored nothing; result success
         with outcome already_stored means a concurrent identical publish stored

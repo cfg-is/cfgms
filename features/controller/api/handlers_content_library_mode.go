@@ -161,7 +161,9 @@ func (s *Server) applyLibraryMode(w http.ResponseWriter, r *http.Request, princi
 
 // recordLibraryModeAudit records one content_library.mode_change event naming the
 // kind, tenant, previous and new mode, and the actor. Unlike emitOperatorAudit it
-// returns the error: the caller must not change the mode without the event.
+// returns the error: the caller must not change the mode without the event. The
+// success event is stored in the audit store before this returns; the failure
+// event that corrects it after a failed write is queued, best effort.
 func (s *Server) recordLibraryModeAudit(r *http.Request, principal *Principal, tenantID string, kind LibraryKind, previous, next ApprovalMode, result business.AuditResult) error {
 	b := audit.NewEventBuilder().
 		Tenant(tenantID).
@@ -178,5 +180,8 @@ func (s *Server) recordLibraryModeAudit(r *http.Request, principal *Principal, t
 		Detail("actor", principal.ID)
 	auditCtx, cancel := detachedAuditContext(r.Context())
 	defer cancel()
+	if result == business.AuditResultSuccess {
+		return s.auditManager.RecordEventDurable(auditCtx, b)
+	}
 	return s.auditManager.RecordEvent(auditCtx, b)
 }

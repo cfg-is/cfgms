@@ -267,6 +267,26 @@ func TestApproveAndRevoke_AuditFailureChangesNothing(t *testing.T) {
 	assert.NotNil(t, f.approvalRecord(t, f.approvalHash()), "revoke must remove nothing without an audit event")
 }
 
+// A running audit manager whose store cannot write must refuse approve and revoke.
+func TestApproveScript_AuditStoreWriteFailureChangesNothing(t *testing.T) {
+	f := newScriptApprovalFixture(t)
+	auditMgr := f.server.auditManager
+	useAppendFailingAuditManager(t, f.server)
+	body := f.body(f.approvalHash())
+	rec := f.tappedApprove(t, body, body)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	assert.Nil(t, f.approvalRecord(t, f.approvalHash()), "approve must write nothing when the audit write fails")
+
+	f.server.auditManager = auditMgr
+	approveScriptFor(t, f)
+	useAppendFailingAuditManager(t, f.server)
+	rec = f.serve(f.adminRequest(t, http.MethodDelete, approvalsPath+"/cleanup/1.0.0/"+f.approvalHash(), ""))
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	assert.NotNil(t, f.approvalRecord(t, f.approvalHash()), "revoke must remove nothing when the audit write fails")
+}
+
 func TestListScriptApprovals_ShowsBothHashesAndState(t *testing.T) {
 	f := newScriptApprovalFixture(t)
 	list := func() ScriptApprovalListResponse {
