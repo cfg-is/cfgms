@@ -138,14 +138,23 @@ What this does:
 Connected as "controller.acme-corp.example" (expires 2026-06-29T16:00:00Z)
 ```
 
-The session is now active. All subsequent `cfg` subcommands in this shell will
-use the stored session and its device key automatically — you do not need to pass
-`--bundle` to individual commands. A command that is given `--bundle`, or that runs with a
-non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that bundle
-instead of the session (see [§10](#10-one-shot-use-without-a-session)).
-An exception is `cfg credential request-signing-cert`: its request needs Strong
-assurance with a presence proof, which a stored session does not carry, so pass
-`--bundle <path>` to it (see
+The session is now active. Later `cfg` subcommands in this shell use the stored
+session and its device key automatically. A command that is given `--bundle`, or that
+runs with a non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that
+bundle instead of the session (see [§10](#10-one-shot-use-without-a-session)).
+
+A stored `cfg connect` / `cfg login` session is Basic, and `cfg` cannot raise it. A
+command whose request needs Strong assurance (the permissions in the two tables of
+[Auth-Tier Policy](../security/architecture.md#auth-tier-policy)) fails under the
+stored session with an error that says so: "step-up required: strong assurance needed
+for this action; a stored cfg session is Basic and cfg cannot raise it: re-run this
+command with --bundle <path> (or CFGMS_ADMIN_BUNDLE) naming an admin bundle bound to
+your account". Run such a command with `--bundle <path>` or `CFGMS_ADMIN_BUNDLE`
+naming an admin bundle bound to your account; its admin certificate is Strong. These
+commands need it: `cfg steward decommission`, `cfg steward move`,
+`cfg steward run-script`, `cfg steward run-command`, `cfg steward exec` and
+`cfg module approve`, and `cfg credential request-signing-cert`, whose request also
+needs a presence proof (see
 [cfg credential request-signing-cert](../administration/operator-credentials.md#cfg-credential-request-signing-cert-issue-3693)).
 
 ### Custom connection name

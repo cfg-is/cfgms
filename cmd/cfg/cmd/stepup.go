@@ -39,6 +39,14 @@
 //  3. No presence="required", interactive: the assurance level cannot be raised
 //     programmatically; fail with an actionable error naming the web UI path.
 //
+// A stored 'cfg login' / 'cfg connect' session never reaches paths 2 and 3: its client
+// wraps defaultStepUpHandler in sessionStepUp. The session is Basic and nothing cfg can
+// do raises it (the web UI elevates only web sessions, and a terminal changes nothing),
+// so a challenge without presence="required" fails at once, with or without a terminal,
+// with errSessionStepUpNeedsBundle: run the command again with --bundle <path> (or
+// CFGMS_ADMIN_BUNDLE), whose account-bound admin certificate is Strong. A presence
+// challenge still goes to path 1.
+//
 // This follows the callback-injection shape of OnUnauthorized (api_client.go) — no
 // hidden global state, overridable in tests.
 package cmd
@@ -119,6 +127,37 @@ func defaultStepUpHandler(client *APIClient) func(wwwAuthenticate, method, path 
 			return "", err
 		}
 		return presenceBrowserFlowFn(client, method, path, bodyBytes, permission)
+	}
+}
+
+// stepUpFunc is the shape of an APIClient step-up callback (OnStepUpRequired).
+type stepUpFunc = func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error)
+
+// errSessionStepUpNeedsBundle is the remedy for a stored 'cfg login' / 'cfg connect'
+// session that gets a step-up challenge without presence="required". The session is
+// Basic and cfg cannot raise it; an admin bundle bound to the operator's account is
+// Strong, and --bundle / CFGMS_ADMIN_BUNDLE makes the command use it instead.
+var errSessionStepUpNeedsBundle = errors.New("a stored cfg session is Basic and cfg cannot raise it: " +
+	"re-run this command with --bundle <path> (or CFGMS_ADMIN_BUNDLE) naming an admin bundle bound to your account")
+
+// sessionStepUp wraps a stored session client's step-up callback: a challenge without
+// presence="required" fails with errSessionStepUpNeedsBundle, naming the required
+// assurance level, with or without a terminal; any other challenge goes to next.
+func sessionStepUp(next stepUpFunc) stepUpFunc {
+	return failNonPresenceStepUp(func(required string) error {
+		return fmt.Errorf("step-up required: %s assurance needed for this action; %w", required, errSessionStepUpNeedsBundle)
+	}, next)
+}
+
+// failNonPresenceStepUp wraps a step-up callback for a client that cannot answer an
+// assurance-level challenge: a challenge without presence="required" returns
+// fail(required) without another request, and any other challenge goes to next.
+func failNonPresenceStepUp(fail func(required string) error, next stepUpFunc) stepUpFunc {
+	return func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+		if required, presenceRequired, _ := parseStepUpHeader(wwwAuthenticate); !presenceRequired {
+			return "", fail(required)
+		}
+		return next(wwwAuthenticate, method, path, bodyBytes)
 	}
 }
 

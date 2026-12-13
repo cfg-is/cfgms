@@ -5,6 +5,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1238,4 +1239,139 @@ func TestWebAuthnPresenceBeginForAction_IncompleteBindingRejectedByController(t 
 	require.Error(t, err)
 	begins, _, _, _, _ := pc.snapshot()
 	assert.Empty(t, begins)
+}
+
+// --- Stored session: an assurance-level challenge names --bundle (Issue #6750) ---
+
+// storedSessionStepUpServer stores a device-bound session pointed at a test server
+// that answers every request with 401 and the step-up challenge wwwAuthenticate. It
+// returns the session token and the requests (method and path, Authorization header)
+// the server saw.
+func storedSessionStepUpServer(t *testing.T, wwwAuthenticate string) (token string, seen func() (requests, authHeaders []string)) {
+	t.Helper()
+	var mu sync.Mutex
+	var reqs, auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, r.Method+" "+r.URL.Path)
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("WWW-Authenticate", wwwAuthenticate)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"step_up_required","required_assurance":"strong"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	origSelection := authenticatorSelection
+	t.Cleanup(func() { authenticatorSelection = origSelection })
+	authenticatorSelection = ""
+	t.Setenv(authenticatorEnvVar, "")
+	isolateBundleLookup(t)
+	overrideSessionStore(t, newTestSessionStore())
+
+	token = "stored-session-step-up-token"
+	bindTestSession(t, &sessionRecord{
+		Token:          token,
+		SessionID:      "sess-step-up",
+		ControllerURL:  srv.URL,
+		ConnectionName: "step-up",
+		AbsoluteExpiry: time.Now().Add(time.Hour),
+	})
+	return token, func() ([]string, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), reqs...), append([]string(nil), auths...)
+	}
+}
+
+// TestSessionClient_NonPresenceStepUp_NamesBundle: a stored session is Basic, so the
+// controller's Strong floor challenge cannot be answered from cfg. The session client
+// fails at once with errSessionStepUpNeedsBundle, naming --bundle / CFGMS_ADMIN_BUNDLE,
+// with the same error with and without a terminal, after exactly one request and
+// without starting the presence relay. The session is device-bound (#6648), so its
+// one request carries the DPoP scheme.
+func TestSessionClient_NonPresenceStepUp_NamesBundle(t *testing.T) {
+	var messages []string
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+	}{
+		{name: "terminal", terminal: true},
+		{name: "no terminal", terminal: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token, seen := storedSessionStepUpServer(t, `CFGMS-StepUp realm="cfgms", required="strong"`)
+
+			origFlow, origTerminal := presenceBrowserFlowFn, isTerminalFn
+			t.Cleanup(func() { presenceBrowserFlowFn, isTerminalFn = origFlow, origTerminal })
+			isTerminalFn = func() bool { return tc.terminal }
+			flowCalls := 0
+			presenceBrowserFlowFn = func(*APIClient, string, string, []byte, string) (string, error) {
+				flowCalls++
+				return "unexpected-token", nil
+			}
+
+			client, err := requireSessionOrBundleClient("", false, "")
+			require.NoError(t, err)
+			require.True(t, client.holdsBearerSession(), "the stored session's client is used")
+
+			resp, err := client.doRequest(context.Background(), http.MethodDelete, "/api/v1/stewards/steward-1", nil)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errSessionStepUpNeedsBundle)
+			msg := err.Error()
+			assert.Equal(t, "step-up required: strong assurance needed for this action; "+
+				"a stored cfg session is Basic and cfg cannot raise it: "+
+				"re-run this command with --bundle <path> (or CFGMS_ADMIN_BUNDLE) naming an admin bundle bound to your account", msg)
+			for _, want := range []string{"--bundle", "CFGMS_ADMIN_BUNDLE", "strong"} {
+				assert.Contains(t, msg, want)
+			}
+			for _, banned := range []string{"web UI", "re-run interactively"} {
+				assert.NotContains(t, msg, banned)
+			}
+
+			requests, authHeaders := seen()
+			assert.Equal(t, []string{"DELETE /api/v1/stewards/steward-1"}, requests, "exactly one request, no retry")
+			assert.Equal(t, []string{"DPoP " + token}, authHeaders, "the request carried the stored session")
+			assert.Equal(t, 0, flowCalls, "no presence relay for an assurance-level challenge")
+			messages = append(messages, msg)
+		})
+	}
+	require.Len(t, messages, 2)
+	assert.Equal(t, messages[0], messages[1], "the error is the same with and without a terminal")
+}
+
+// TestSessionClient_PresenceStepUp_StillRelays: a presence challenge on a stored
+// session client still goes to the presence relay, with the permission it names.
+func TestSessionClient_PresenceStepUp_StillRelays(t *testing.T) {
+	_, seen := storedSessionStepUpServer(t, `CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="module:approve"`)
+
+	origFlow, origTerminal := presenceBrowserFlowFn, isTerminalFn
+	t.Cleanup(func() { presenceBrowserFlowFn, isTerminalFn = origFlow, origTerminal })
+	isTerminalFn = func() bool { return false }
+	var permissions []string
+	errRelayStopped := errors.New("relay stopped by the test")
+	presenceBrowserFlowFn = func(_ *APIClient, _, _ string, _ []byte, permission string) (string, error) {
+		permissions = append(permissions, permission)
+		return "", errRelayStopped
+	}
+
+	client, err := requireSessionOrBundleClient("", false, "")
+	require.NoError(t, err)
+	require.True(t, client.holdsBearerSession())
+
+	resp, err := client.doRequest(context.Background(), http.MethodPost, "/api/v1/modules/mod-1/approve", nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errRelayStopped)
+	assert.NotErrorIs(t, err, errSessionStepUpNeedsBundle)
+	assert.Equal(t, []string{"module:approve"}, permissions, "the relay ran once for the named permission")
+
+	requests, _ := seen()
+	assert.Equal(t, []string{"POST /api/v1/modules/mod-1/approve"}, requests)
 }

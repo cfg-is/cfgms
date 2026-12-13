@@ -140,13 +140,10 @@ func getCredentialAPIClient() (*APIClient, error) {
 
 // signingCertSessionStepUp wraps a stored session's step-up callback: a challenge
 // without presence="required" returns errSigningCertNeedsBundle, any other goes to next.
-func signingCertSessionStepUp(next func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error)) func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
-	return func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
-		if _, presenceRequired, _ := parseStepUpHeader(wwwAuthenticate); !presenceRequired {
-			return "", errSigningCertNeedsBundle
-		}
-		return next(wwwAuthenticate, method, path, bodyBytes)
-	}
+// It wraps the client after newSessionTokenClient built it, so it runs before the
+// session client's own sessionStepUp and keeps this command's text.
+func signingCertSessionStepUp(next stepUpFunc) stepUpFunc {
+	return failNonPresenceStepUp(func(string) error { return errSigningCertNeedsBundle }, next)
 }
 
 // requestSigningCertificate submits pubPEM — the only field the request carries — to
