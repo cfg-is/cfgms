@@ -5621,11 +5621,14 @@ func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *servi
 }
 
 // warmExpectedDNAHashes sets expectedDNAHash for every previously-known steward
-// from durable storage (Issue #2524). Without this, a controller restart
-// silently disables mismatch detection for all known stewards until each runs a
-// fresh full sync — even though their DNA is already durably stored and
-// loaded by LoadFromStorage (ControllerService.LoadFromStorage comment
-// calls out the identical startup-gap pattern this mirrors).
+// from durable storage (Issue #2524). The heartbeat service treats a steward
+// with no expected hash as out of sync: its first heartbeat that carries a
+// well-formed aggregate root requests a full sync. Without this warm-up, a
+// controller restart would therefore make every known steward request a full
+// sync, even though its DNA is already durably stored and loaded by
+// LoadFromStorage (ControllerService.LoadFromStorage comment calls out the
+// identical startup-gap pattern this mirrors). With it, a known steward whose
+// heartbeat root matches its stored fragments requests nothing after a restart.
 func warmExpectedDNAHashes(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
