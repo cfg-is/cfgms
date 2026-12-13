@@ -21,7 +21,6 @@
     "cpu_family": "25",
     "cpu_family_lscpu": "25",
     "cpu_flags": "fpu vme de pse tsc msr pae mce cx8 apic",
-    "cpu_frequency_mhz": "1346.282",
     "cpu_l1d_cache": "256 KiB (8 instances)",
     "cpu_l1i_cache": "256 KiB (8 instances)",
     "cpu_l2_cache": "4 MiB (8 instances)",

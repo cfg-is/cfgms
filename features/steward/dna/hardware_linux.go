@@ -269,10 +269,9 @@ func (l *LinuxHardwareCollector) parseProcCPUInfo(output string, attributes map[
 			if attributes["cpu_stepping"] == "" {
 				attributes["cpu_stepping"] = value
 			}
-		case "cpu MHz":
-			if attributes["cpu_frequency_mhz"] == "" {
-				attributes["cpu_frequency_mhz"] = value
-			}
+		// "cpu MHz" is the current clock of the core and changes with
+		// throttling, so it is not a stable DNA fact. parseCPUFrequency stores
+		// it under the excluded cpu_current_frequency_* keys instead.
 		case "cache size":
 			if attributes["cpu_cache_size"] == "" {
 				attributes["cpu_cache_size"] = value

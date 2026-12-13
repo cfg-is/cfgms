@@ -43,7 +43,10 @@ type fragmentSpec struct {
 // Key-selection rationale per kind:
 //   - host:cpu: hardware identity and topology (model, vendor, arch, core counts,
 //     cache sizes). Excludes current-frequency keys (cpu_current_frequency_*) which
-//     change with CPU throttling on laptops/VMs.
+//     change with CPU throttling on laptops/VMs. The Linux /proc/cpuinfo
+//     "cpu MHz" current clock is excluded in every key: the Linux gatherer
+//     writes it only as cpu_current_frequency_*. cpu_frequency_mhz is the
+//     macOS nominal frequency (sysctl hw.cpufrequency).
 //   - host:memory: total physical memory capacity. Excludes current-usage keys
 //     (memory_free_kb, memory_available_kb, etc.) which change every second.
 //   - host:os: OS and kernel identity, plus the observed hostname (a required
@@ -78,10 +81,11 @@ var hostFactFragmentSpecs = []fragmentSpec{
 			"cpu_family",
 			"cpu_model_id",
 			"cpu_stepping",
-			"cpu_frequency_mhz",
 			"cpu_cache_size",
 			"cpu_flags",
 			"proc_cpu_count",
+			// macOS sysctl (nominal frequency)
+			"cpu_frequency_mhz",
 			// Linux lscpu
 			"cpu_architecture",
 			"cpu_op_modes",
