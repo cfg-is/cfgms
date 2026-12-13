@@ -288,6 +288,40 @@ func TestServerWiring_ChangedRoot_TriggersOneSync(t *testing.T) {
 		"after syncing the changed fragments, their root must not request another sync")
 }
 
+// TestServerWiring_StewardRegisteredAfterStart_GetsOneFullSync is the REQUIRED
+// TEST for a steward that registers after the controller started: the mismatch
+// trigger and post-sync hook are wired as server startup wires them, with no
+// warm-up, and the steward registers afterwards, so the heartbeat service holds
+// no expected root for it. Its first heartbeat carrying a well-formed root must
+// request exactly one full sync; once that sync has set the expected root,
+// heartbeats with the same root request nothing more.
+func TestServerWiring_StewardRegisteredAfterStart_GetsOneFullSync(t *testing.T) {
+	logger := logging.NewNoopLogger()
+	cp := &testDNAWiringControlPlane{}
+	heartbeatSvc, pub := newDNAWiringServices(t, cp)
+	svc := newDurableControllerService(t, logger)
+
+	wireDNAHashMismatchTrigger(logger, heartbeatSvc, pub)
+	wirePostDNASyncExpectedHash(logger, svc, heartbeatSvc)
+
+	const stewardID = "steward-late-registration"
+	require.NoError(t, svc.RegisterSteward(stewardID, "tenant-1", "", "active"))
+	frags := validDNA(stewardID, 1).GetFragments()
+
+	sendStewardHeartbeat(t, cp, stewardID, frags)
+	ids := cp.syncDNAStewardIDs()
+	require.Len(t, ids, 1,
+		"the first heartbeat with a root from a never-synced steward must request exactly one full sync")
+	assert.Equal(t, stewardID, ids[0])
+
+	requireFullSync(t, svc, decodedDNA(stewardID, frags))
+	for i := 0; i < 2; i++ {
+		sendStewardHeartbeat(t, cp, stewardID, frags)
+		assert.Len(t, cp.syncDNAStewardIDs(), 1,
+			"heartbeat %d with the synced root must not request another sync", i)
+	}
+}
+
 func TestExpectedDNAHash(t *testing.T) {
 	frags := validDNA("steward-expected", 1).GetFragments()
 	fragRoot, err := sdna.FragmentsAggregateRoot(frags)

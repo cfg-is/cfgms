@@ -64,15 +64,20 @@ type StewardStatus struct {
 	// expectedDNAHash is the host aggregate root the controller expects the
 	// steward to report, set after a successful full DNA sync. Compared against
 	// the heartbeat's DNAAggregateRoot to detect DNA the controller has not seen.
+	// Empty means the controller has never fully synced this steward; a
+	// well-formed heartbeat root then counts as a mismatch, so the steward is
+	// asked for the full sync the controller is missing.
 	expectedDNAHash string
 }
 
 // StatusChangeCallback is called when a steward's status changes.
 type StatusChangeCallback func(stewardID string, healthy bool, status StewardStatus)
 
-// DNAHashMismatchCallback is called when a heartbeat carries a DNA aggregate
-// root that differs from the expected hash. The controller should respond by
-// sending CommandSyncDNA to request a full sync over the data plane.
+// DNAHashMismatchCallback is called when a heartbeat carries a well-formed DNA
+// aggregate root that differs from the expected hash. No expected hash yet (a
+// steward the controller has never fully synced) counts as a mismatch. The
+// controller should respond by sending CommandSyncDNA to request a full sync
+// over the data plane.
 type DNAHashMismatchCallback func(stewardID string)
 
 // HeartbeatReceivedCallback is called on every heartbeat, unconditionally.
@@ -176,8 +181,10 @@ type Config struct {
 	// OnStatusChange callback for status changes
 	OnStatusChange StatusChangeCallback
 
-	// OnDNAHashMismatch is called when a heartbeat carries a DNA aggregate root
-	// that differs from the hash the controller expects (set via SetExpectedDNAHash).
+	// OnDNAHashMismatch is called when a heartbeat carries a well-formed DNA
+	// aggregate root that differs from the hash the controller expects (set via
+	// SetExpectedDNAHash). No expected hash yet counts as a mismatch, so a
+	// steward the controller has never fully synced is asked for one.
 	// The controller should respond by sending CommandSyncDNA to the steward.
 	// Optional — if nil hash-mismatch detection is disabled.
 	OnDNAHashMismatch DNAHashMismatchCallback
@@ -453,11 +460,14 @@ func (s *Service) trackDNAHash(status *StewardStatus, hb *controlplaneTypes.Hear
 }
 
 // aggregateRootMismatch reports whether a heartbeat's aggregate root differs
-// from the expected one. It is false until a full sync has set an expected
-// hash, and false for a heartbeat whose root is empty or malformed: a steward
-// that sends no usable root is never asked for a full sync on that ground.
+// from the expected one. No expected hash yet counts as a mismatch for a
+// well-formed root: a steward the controller has never fully synced (one that
+// registered after the controller started) is asked for a full sync by its
+// first heartbeat that carries a root. It is false for a heartbeat whose root
+// is empty or malformed: a steward that sends no usable root is never asked for
+// a full sync on that ground.
 func aggregateRootMismatch(expected, heartbeatRoot string) bool {
-	return expected != "" && sdna.IsValidAggregateRoot(heartbeatRoot) && heartbeatRoot != expected
+	return sdna.IsValidAggregateRoot(heartbeatRoot) && heartbeatRoot != expected
 }
 
 // monitorHeartbeats runs in the background checking for stale heartbeats.
@@ -625,7 +635,8 @@ func (s *Service) GetUnhealthyStewards() []string {
 }
 
 // SetOnDNAHashMismatch registers the callback that fires when a heartbeat carries
-// a DNA aggregate root that differs from the expected hash. This setter allows
+// a well-formed DNA aggregate root that differs from the expected hash, or when
+// no expected hash is set yet for the steward. This setter allows
 // late-wiring after construction — the same pattern used by signingRotationSvc.SetPublisher
 // in server.go — so commandPublisher can be registered once available, breaking
 // the init cycle between heartbeat.Service and commands.Publisher.
