@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-//go:build integration
 
 package integration
 
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -354,6 +359,10 @@ func TestConcurrentRegistration_PerennialToken_AllRequestsSucceed(t *testing.T) 
 	logger := logging.NewNoopLogger()
 	cfg := config.DefaultConfig()
 	cfg.Certificate.EnableCertManagement = false
+	// The default transport binds 0.0.0.0, which is not an address a steward can
+	// reconnect to; a registration answer needs an advertised address.
+	require.NotNil(t, cfg.Transport, "default config must carry a transport section")
+	cfg.Transport.ExternalAddress = "localhost"
 
 	controllerService := service.NewControllerService(logger)
 	configService := service.NewConfigurationServiceV2(logger, storageManager, controllerService)
@@ -377,6 +386,16 @@ func TestConcurrentRegistration_PerennialToken_AllRequestsSucceed(t *testing.T) 
 	)
 	require.NoError(t, err)
 
+	// Admit every registration: this test is about the token claim under concurrency,
+	// not the admission decision. The default ip-trust hook quarantines a source it
+	// has no trust entry for, and the OSS storage set has no ip-trust store, so the
+	// controller's auto-approve hook stands in. Approved stewards are recorded in the
+	// durable steward store, as on a running controller.
+	server.SetApprovalHook(&controllerapi.AlwaysApproveHook{})
+	stewardStore := storageManager.GetStewardStore()
+	require.NotNil(t, stewardStore, "OSS storage must provide a steward store")
+	server.SetStewardStore(stewardStore)
+
 	// Seed a perennial token (no expiry, not revoked).
 	tok := &registration.Token{
 		Token:         "cfgms_reg_concurrent_integ_test",
@@ -389,40 +408,58 @@ func TestConcurrentRegistration_PerennialToken_AllRequestsSucceed(t *testing.T) 
 	ts := httptest.NewServer(server.GetRouter())
 	defer ts.Close()
 
+	// Each steward brings its own identity: an Ed25519 identity key whose SHA-256
+	// fingerprint is the device_id (ADR-010), and a locally generated CSR (Issue #3780);
+	// the controller signs the submitted public key and never sees a private key.
+	// The bodies are built before the goroutines start so a setup failure stops the test.
 	const concurrency = 3
-	type result struct{ code int }
+	bodies := make([][]byte, concurrency)
+	for i := 0; i < concurrency; i++ {
+		identityPub, _, keyErr := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, keyErr)
+		digest := sha256.Sum256(identityPub)
+		_, csrPEM, csrErr := generateRegistrationKeypairAndCSR(fmt.Sprintf("concurrent-steward-%d", i))
+		require.NoError(t, csrErr)
+		body, marshalErr := json.Marshal(map[string]string{
+			"token":            "cfgms_reg_concurrent_integ_test",
+			"device_id":        hex.EncodeToString(digest[:]),
+			"identity_key_pub": base64.StdEncoding.EncodeToString(identityPub),
+			"csr_pem":          csrPEM,
+		})
+		require.NoError(t, marshalErr)
+		bodies[i] = body
+	}
+
+	type result struct {
+		code int
+		body string
+		err  error
+	}
 	results := make([]result, concurrency)
 	var wg sync.WaitGroup
 	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			// Each registration submits a locally generated CSR (Issue #3780); the
-			// controller signs the submitted public key and never sees a private key.
-			_, csrPEM, csrErr := generateRegistrationKeypairAndCSR(fmt.Sprintf("concurrent-steward-%d", idx))
-			if csrErr != nil {
-				return
-			}
-			body, _ := json.Marshal(map[string]string{
-				"token":   "cfgms_reg_concurrent_integ_test",
-				"csr_pem": csrPEM,
-			})
 			resp, postErr := ts.Client().Post(
 				ts.URL+"/api/v1/register",
 				"application/json",
-				bytes.NewReader(body),
+				bytes.NewReader(bodies[idx]),
 			)
 			if postErr != nil {
+				results[idx] = result{err: postErr}
 				return
 			}
-			defer resp.Body.Close()
-			results[idx] = result{code: resp.StatusCode}
+			defer func() { _ = resp.Body.Close() }()
+			respBody, readErr := io.ReadAll(resp.Body)
+			results[idx] = result{code: resp.StatusCode, body: string(respBody), err: readErr}
 		}(i)
 	}
 	wg.Wait()
 
 	// Perennial tokens are never consumed: all concurrent registrations must succeed.
 	for i, r := range results {
-		assert.Equal(t, http.StatusOK, r.code, "request %d must succeed with 200 (perennial token)", i)
+		require.NoError(t, r.err, "request %d must reach the controller", i)
+		assert.Equal(t, http.StatusOK, r.code, "request %d must succeed with 200 (perennial token); body: %s", i, r.body)
 	}
 }
