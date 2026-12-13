@@ -14,7 +14,10 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -364,4 +367,192 @@ func TestClassifyPlatformKeyError(t *testing.T) {
 	}
 	err := classifyPlatformKeyError(generic)
 	assert.Equal(t, generic, err, "an unclassified failure is returned as it is")
+}
+
+// requireConcurrentSigns signs from goroutines goroutines at once, perSigner
+// signatures each, with s, and requires every call to succeed and every
+// signature to verify over its digest.
+func requireConcurrentSigns(t *testing.T, s *UserKeySigner, tc curveCase, goroutines, perSigner int) {
+	t.Helper()
+	pub, ok := s.Public().(*ecdsa.PublicKey)
+	require.True(t, ok)
+	type result struct {
+		digest, sig []byte
+		err         error
+	}
+	results := make(chan result, goroutines*perSigner)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perSigner; i++ {
+				digest := tc.digest([]byte(fmt.Sprintf("concurrent %s %d/%d", tc.name, g, i)))
+				sig, err := s.Sign(rand.Reader, digest, tc.hash)
+				results <- result{digest: digest, sig: sig, err: err}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	n := 0
+	for r := range results {
+		n++
+		if !assert.NoError(t, r.err) {
+			continue
+		}
+		assert.True(t, ecdsa.VerifyASN1(pub, r.digest, r.sig), "signature verifies over its digest")
+	}
+	assert.Equal(t, goroutines*perSigner, n)
+}
+
+// TestUserKeySigner_SignTakesProcessLock proves Sign waits for userKeySignMu
+// before it signs.
+func TestUserKeySigner_SignTakesProcessLock(t *testing.T) {
+	s := createCurveKeyIn(t, softwareKeyStorageProvider, elliptic.P256())
+	digest := testDigest(t)
+
+	userKeySignMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			userKeySignMu.Unlock()
+		}
+	}()
+	type result struct {
+		sig []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		sig, err := s.Sign(rand.Reader, digest, crypto.SHA256)
+		done <- result{sig: sig, err: err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("Sign returned while userKeySignMu was held: %v", r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	locked = false
+	userKeySignMu.Unlock()
+
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		pub, ok := s.Public().(*ecdsa.PublicKey)
+		require.True(t, ok)
+		assert.True(t, ecdsa.VerifyASN1(pub, digest, r.sig), "signature verifies over the digest")
+	case <-time.After(30 * time.Second):
+		t.Fatal("Sign did not return after userKeySignMu was released")
+	}
+}
+
+// TestUserKeySigner_ConcurrentSign signs with one Software Key Storage
+// Provider key from 16 goroutines at once, for each curve.
+func TestUserKeySigner_ConcurrentSign(t *testing.T) {
+	for _, tc := range userKeyCurves {
+		t.Run(tc.name, func(t *testing.T) {
+			s := createCurveKeyIn(t, softwareKeyStorageProvider, tc.curve)
+			requireConcurrentSigns(t, s, tc, 16, 50)
+		})
+	}
+}
+
+func TestTransientTPMStatus(t *testing.T) {
+	status := func(s uint32) error { return &cngStatusError{op: "NCryptSignHash", status: s} }
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"TPM_20_E_CANCELED", status(0x80280909), true},
+		{"TPM_20_E_YIELDED", status(0x80280908), true},
+		{"TPM_20_E_RETRY", status(0x80280922), true},
+		{"NTE_DEVICE_NOT_READY", status(0x80090030), true},
+		{"wrapped TPM_20_E_CANCELED", fmt.Errorf("open user key: %w", status(0x80280909)), true},
+		{"NTE_BAD_KEYSET", status(0x80090016), false},
+		{"NTE_INVALID_PARAMETER", status(0x80090027), false},
+		{"plain error", errors.New("NCryptSignHash failed: SECURITY_STATUS 0x80280909"), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, transientTPMStatus(tc.err))
+		})
+	}
+}
+
+// withZeroRetryWaits makes retryTransientTPM retry without waiting for the
+// rest of the test. Tests that call it must not run in parallel.
+func withZeroRetryWaits(t *testing.T) {
+	t.Helper()
+	orig := userKeySignRetryWaits
+	userKeySignRetryWaits = make([]time.Duration, len(orig))
+	t.Cleanup(func() { userKeySignRetryWaits = orig })
+}
+
+func TestRetryTransientTPM(t *testing.T) {
+	withZeroRetryWaits(t)
+	status := func(s uint32) error { return &cngStatusError{op: "NCryptSignHash", status: s} }
+
+	t.Run("transient then success", func(t *testing.T) {
+		calls := 0
+		out, err := retryTransientTPM(func() ([]byte, error) {
+			calls++
+			if calls <= 2 {
+				return nil, status(0x80280909)
+			}
+			return []byte("signature"), nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []byte("signature"), out)
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("always transient", func(t *testing.T) {
+		calls := 0
+		out, err := retryTransientTPM(func() ([]byte, error) {
+			calls++
+			return nil, status(0x80090030)
+		})
+		require.Error(t, err)
+		assert.Nil(t, out)
+		assert.Equal(t, 5, calls)
+		assert.Contains(t, err.Error(), "5 attempts")
+		var ce *cngStatusError
+		require.True(t, errors.As(err, &ce), "got %v", err)
+		assert.Equal(t, uint32(0x80090030), ce.status)
+	})
+
+	t.Run("other status is not retried", func(t *testing.T) {
+		calls := 0
+		want := status(0x80090016)
+		out, err := retryTransientTPM(func() ([]byte, error) {
+			calls++
+			return nil, want
+		})
+		assert.Nil(t, out)
+		assert.Equal(t, 1, calls)
+		assert.Same(t, want, err)
+	})
+}
+
+// TestPCP_RealTPM_ConcurrentSign signs with one Platform Crypto Provider key
+// from 16 goroutines at once on this host's TPM. It is selected by
+// CFGMS_TEST_PCP_TPM=1, like TestPCP_RealTPM, and is skipped where the
+// provider cannot hold a user key.
+func TestPCP_RealTPM_ConcurrentSign(t *testing.T) {
+	if os.Getenv(pcpTPMTestEnv) != "1" {
+		t.Skipf("set %s=1 to run against this host's TPM", pcpTPMTestEnv)
+	}
+	s, err := CreatePlatformUserKey(elliptic.P256())
+	if errors.Is(err, ErrUserKeyUnavailable) {
+		t.Skipf("no TPM: %v", err)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, DeleteUserKey(s.Provider(), s.KeyName())) })
+	requireConcurrentSigns(t, s, userKeyCurves[0], 16, 50)
 }
