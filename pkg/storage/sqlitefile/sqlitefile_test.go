@@ -175,7 +175,7 @@ func TestIsMemoryDSN_ReadsTheQueryAsSQLiteDoes(t *testing.T) {
 		"/d/q.db?mode=memory":                    false,
 		"/d/plain.db":                            false,
 	} {
-		assert.Equal(t, want, isMemoryDSN(dsn), dsn)
+		assert.Equal(t, want, IsMemoryDSN(dsn), dsn)
 	}
 }
 

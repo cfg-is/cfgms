@@ -24,7 +24,7 @@ const lockWaitPragma = "_pragma=busy_timeout(15000)"
 // The database file is pre-created owner-only (see Prepare). The DSN carries a
 // 15000 ms busy_timeout, so every pooled connection waits up to that long for a
 // write lock instead of failing with SQLITE_BUSY; a PRAGMA run through the pool
-// would reach one connection only. An in-memory target (see isMemoryDSN: an
+// would reach one connection only. An in-memory target (see IsMemoryDSN: an
 // empty name, ":memory:", or a "file:" URI in which the last mode= parameter of
 // the query, which ends at "#", is memory) is pinned to one connection (see
 // pinToOneConnection); for an empty or ":memory:" name the caller's query is
@@ -61,17 +61,24 @@ func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
 	if strings.Contains(dsnOrPath, "?") {
 		sep = "&"
 	}
-	return dsnOrPath + sep + lockWaitPragma, isMemoryDSN(dsnOrPath)
+	return dsnOrPath + sep + lockWaitPragma, IsMemoryDSN(dsnOrPath)
 }
 
-// isMemoryDSN reports whether SQLite opens dsnOrPath as an in-memory database:
-// its name is empty or ":memory:", or it is a "file:" URI whose last mode=
-// query parameter is exactly "memory". Text elsewhere (a directory named
+// IsMemoryDSN reports whether SQLite opens dsnOrPath as an in-memory database.
+// These forms are in memory:
+//   - an empty name or ":memory:", bare or behind "file:" (for example
+//     ":memory:" and "file::memory:?cache=shared");
+//   - a "file:" URI whose last mode= query parameter is exactly "memory" (for
+//     example "file:x?mode=memory" and "file:x?cache=shared&mode=memory"); the
+//     query starts after the first "?" and ends at the first "#".
+//
+// Every other DSN or path is a file. Text elsewhere (a directory named
 // "mode=memory", a parameter after "#") does not count, and neither does the
 // query of a bare path: the driver cuts that query off and opens the rest as a
-// plain file name. Prepare and lockWaitDSN both decide with this function, so
-// a file is never left to SQLite's default mode while Open treats it as a file.
-func isMemoryDSN(dsnOrPath string) bool {
+// plain file name. Prepare and lockWaitDSN in this package, and the SQLite
+// storage provider, all decide with this function, so they cannot disagree on
+// which targets are files.
+func IsMemoryDSN(dsnOrPath string) bool {
 	if name := fileName(dsnOrPath); name == "" || name == ":memory:" {
 		return true
 	}
@@ -135,13 +142,13 @@ func fileName(dsnOrPath string) string {
 // Prepare pre-creates the database file owner-only (0600) so that SQLite, which
 // gives the -wal and -shm side files the main file's mode, never creates any of
 // them world-readable. An existing file is left untouched. In-memory targets
-// (see isMemoryDSN: an empty name, ":memory:", or a "file:" URI in which the
+// (see IsMemoryDSN: an empty name, ":memory:", or a "file:" URI in which the
 // last mode= parameter of the query, which ends at "#", is memory) are ignored;
 // every other DSN, a bare path with any query included, is a file. Call it
 // immediately before sql.Open("sqlite", ...). Unix mode bits only; Windows ACLs
 // are not handled here.
 func Prepare(dsnOrPath string) error {
-	if isMemoryDSN(dsnOrPath) {
+	if IsMemoryDSN(dsnOrPath) {
 		return nil
 	}
 	path := filepath.Clean(fileName(dsnOrPath))
