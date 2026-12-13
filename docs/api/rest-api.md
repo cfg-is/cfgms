@@ -3482,7 +3482,7 @@ Every decision writes a `workflow.approval_decided` audit event recording the pr
 
 ### Workflow Triggers
 
-Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in (`SetWorkflowHandler` in `features/controller/api/server.go`). All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
+Trigger endpoints manage scheduled and event-driven workflow execution. The `/triggers` subrouter is registered alongside `/workflows` when a `WorkflowHandler` is wired in via `SetWorkflowHandler()`. All routes inherit the API subrouter's authentication middleware. Trigger types: `schedule`, `webhook`, `siem`, `manual`.
 
 **Permission and assurance (applies to every endpoint below):** creating and changing a
 trigger have their own permissions: `POST /api/v1/triggers` needs `trigger:create`, and

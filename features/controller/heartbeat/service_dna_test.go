@@ -158,14 +158,18 @@ func TestHeartbeatService_HashMismatchCallback(t *testing.T) {
 
 	initial := testRoot("initial")
 
-	// First heartbeat — no expected hash yet, callback must NOT fire.
+	// First heartbeat — no expected hash yet: the controller has never fully
+	// synced this steward, so the callback fires once to request that sync.
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
 		StewardID:        "steward-3",
 		Status:           controlplaneTypes.StatusHealthy,
 		Timestamp:        time.Now(),
 		DNAAggregateRoot: initial,
 	}))
-	assert.False(t, mismatchCalled, "callback must not fire on initial heartbeat")
+	assert.True(t, mismatchCalled, "callback must fire on the first heartbeat with no expected hash")
+	assert.Equal(t, "steward-3", mismatchStewardID)
+	mismatchCalled = false
+	mismatchStewardID = ""
 
 	// Simulate controller acknowledging a full sync by updating the expected hash.
 	svc.SetExpectedDNAHash("steward-3", initial)
@@ -188,6 +192,66 @@ func TestHeartbeatService_HashMismatchCallback(t *testing.T) {
 	}))
 	assert.True(t, mismatchCalled, "callback must fire when heartbeat root differs from expected")
 	assert.Equal(t, "steward-3", mismatchStewardID)
+}
+
+// TestHeartbeatService_NoExpectedRoot_ValidRootFiresCallback is the REQUIRED
+// TEST for a steward the controller has never fully synced: with no expected
+// hash set, a heartbeat with a well-formed root fires OnDNAHashMismatch once,
+// and heartbeats with an empty or malformed root fire none.
+func TestHeartbeatService_NoExpectedRoot_ValidRootFiresCallback(t *testing.T) {
+	var calls []string
+	svc, cp := newTestService(t, func(cfg *Config) {
+		cfg.OnDNAHashMismatch = func(stewardID string) { calls = append(calls, stewardID) }
+	})
+	ctx := context.Background()
+	const id = "steward-unsynced"
+	valid := testRoot("unsynced")
+
+	for _, root := range []string{"", valid[:63], strings.ToUpper(valid)} {
+		require.False(t, sdna.IsValidAggregateRoot(root), "fixture %q must not be a valid root", root)
+		require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAAggregateRoot: root,
+		}))
+		assert.Empty(t, calls, "root %q with no expected hash must not fire the callback", root)
+	}
+	status, ok := svc.GetStatus(id)
+	require.True(t, ok)
+	require.Empty(t, status.expectedDNAHash, "the steward must still have no expected hash")
+
+	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+		DNAAggregateRoot: valid,
+	}))
+	assert.Equal(t, []string{id}, calls,
+		"a valid root with no expected hash must fire the callback exactly once")
+}
+
+// TestAggregateRootMismatch covers the comparison rule directly: no expected
+// hash counts as a mismatch for a well-formed root only.
+func TestAggregateRootMismatch(t *testing.T) {
+	valid := testRoot("root")
+	other := testRoot("other")
+	cases := []struct {
+		name     string
+		expected string
+		root     string
+		want     bool
+	}{
+		{"no expected, valid root", "", valid, true},
+		{"no expected, empty root", "", "", false},
+		{"no expected, malformed root", "", valid[:63], false},
+		{"no expected, uppercase root", "", strings.ToUpper(valid), false},
+		{"expected equals root", valid, valid, false},
+		{"expected differs from root", valid, other, true},
+		{"expected set, empty root", valid, "", false},
+		{"expected set, malformed root", valid, other + "0", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, aggregateRootMismatch(tc.expected, tc.root))
+		})
+	}
 }
 
 func TestHeartbeatService_NoCallbackOnEmptyHash(t *testing.T) {
@@ -588,9 +652,13 @@ func TestHeartbeatService_LogSanitization_HashMismatchWarn(t *testing.T) {
 	ctx := context.Background()
 	id := "steward\nforged"
 
+	// Set the expected root first so the first heartbeat matches and fires no
+	// callback: a heartbeat root with no expected hash would count as a mismatch.
+	svc.SetExpectedDNAHash(id, testRoot("a"))
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
 		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(), DNAAggregateRoot: testRoot("a"),
 	}))
+	require.Empty(t, mismatches, "a heartbeat matching the expected root must fire no callback")
 	// SetExpectedDNAHash accepts any string; a newline here covers sanitization of expected_hash.
 	svc.SetExpectedDNAHash(id, "expected\nhash")
 	require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
