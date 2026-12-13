@@ -567,17 +567,22 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 // fails closed (deny), never falls through as "not revoked", matching Manager.IsRevoked's
 // documented contract.
 //
-// Second, the certificate's CommonName must resolve via the steward registry
-// (controllerService.GetStewardInfo) to a known device — the same "known identity, not
-// just a valid chain" bar pkg/transport/quic.PeerStewardID applies on the gRPC control
-// plane. Third, that device's Status must not be one of the terminal states
-// (terminalStewardManifestStatuses). The status check is required because decommissioning
-// a steward never revokes its mTLS certificate or removes its registry entry (see
-// terminalStewardManifestStatuses), so certificate validity and chain trust alone would
-// keep a decommissioned device "known" forever. A revoked certificate, an unknown
-// CommonName, or a known one in a terminal status is refused even though its certificate
-// chain is genuine — none of those has any legitimate call to see any part of this
-// manifest.
+// Second, the certificate's CommonName must resolve to a known device — the same
+// "known identity, not just a valid chain" bar pkg/transport/quic.PeerStewardID applies
+// on the gRPC control plane (registeredStewardTenant). The node's live registry
+// (controllerService.GetStewardInfo) is asked first and its entry takes precedence. A
+// steward not in the node's live registry is resolved from the durable steward store
+// (durableStewardRecord), so this check accepts a steward that registered through a
+// peer node of a controller cluster on every node (Issue #6806); a durable record with
+// no tenant is refused. Third, that device's Status — from the live entry or the
+// durable record alike — must not be one of the terminal states
+// (terminalStewardManifestStatuses). The status check is required because
+// decommissioning a steward never revokes its mTLS certificate or removes its registry
+// entry (see terminalStewardManifestStatuses), so certificate validity and chain trust
+// alone would keep a decommissioned device "known" forever. A revoked certificate, an
+// unknown CommonName, or a known one in a terminal status is refused even though its
+// certificate chain is genuine — none of those has any legitimate call to see any part
+// of this manifest.
 func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID string, ok bool) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return "", false
@@ -607,14 +612,31 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 			return "", false
 		}
 	}
-	info, known := s.controllerService.GetStewardInfo(stewardID)
-	if !known {
+	return s.registeredStewardTenant(r.Context(), stewardID)
+}
+
+// registeredStewardTenant is the identity step of stewardTenantFromPeerCertificate: it
+// returns the tenant of a registered, non-terminal steward. The node's live registry
+// answers first and its entry takes precedence. A steward that registered or is
+// connected through a peer node of a controller cluster is not in this node's live
+// registry; it is resolved read-only from the shared durable steward store, the same
+// fallback stewardOwnerTenant uses (Issue #6806). A nil record (no store, not found,
+// or a store read error), a terminal status, or a record with no tenant is refused.
+func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
+	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
+		if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
+			return "", false
+		}
+		return info.TenantID, true
+	}
+	rec := s.durableStewardRecord(ctx, stewardID)
+	if rec == nil || rec.TenantID == "" {
 		return "", false
 	}
-	if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
+	if _, terminal := terminalStewardManifestStatuses[string(rec.Status)]; terminal {
 		return "", false
 	}
-	return info.TenantID, true
+	return rec.TenantID, true
 }
 
 // filterWebAuthnCredentialsForSteward narrows creds to the entries a requesting steward

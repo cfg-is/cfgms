@@ -203,6 +203,11 @@ answers 403 unless all four conditions hold:
 - the certificate belongs to a registered steward;
 - that steward's status is not deregistered, revoked, archived or dormant.
 
+Every node of a controller cluster applies the same four conditions, so the download
+succeeds whichever node answers it. A node that does not hold the steward in its live
+registry (the steward registered or is connected through a peer node) reads the
+steward's record from the shared steward store, and checks its status there.
+
 `?tenant=` selects the namespace the same way it does on the anonymous
 `/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
 served; an unapproved binary returns 404.
