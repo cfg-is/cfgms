@@ -2,7 +2,13 @@
 // Copyright 2026 Jordan Ritz
 package sqlite
 
-import "time"
+import (
+	"database/sql"
+	"time"
+)
+
+// OpenDB lets the external tests open a pool the way every provider store does.
+func OpenDB(path string) (*sql.DB, error) { return openDB(path) }
 
 // SetProofPurgeInterval lets the external tests shorten the minimum gap between two
 // purges of expired proof IDs.

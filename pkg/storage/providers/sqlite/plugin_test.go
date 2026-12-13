@@ -175,6 +175,170 @@ func TestSQLiteProvider_ModeMemoryDirectoryIsDurable(t *testing.T) {
 	assert.True(t, info.Mode().IsRegular())
 }
 
+// barePathQueries are queries a configured bare path (no "file:" prefix) may
+// carry. The driver cuts a bare name's query off, and sqlitefile.IsMemoryDSN
+// calls every bare path a file, so each of them must open the file named before
+// the "?" as a durable database. "k=a/b" holds a slash, so the configured path
+// has no file extension of its own.
+var barePathQueries = map[string]string{
+	"mode=memory and another param": "?mode=memory&k=v",
+	"mode=memory alone":             "?mode=memory",
+	"other param":                   "?k=v",
+	"param holding a slash":         "?k=a/b",
+}
+
+// TestOpenDB_BarePathQueryOpensTheFile verifies that openDB, which every
+// provider store opens through, opens a bare configured path with a query as
+// the file named before the "?": SQLite reports that file as the main database,
+// the pool is not pinned to one connection, every pragma is applied, the file is
+// owner-only, and a row survives a close and reopen. The parameters the driver
+// itself applies (_pragma, _txlock, ...) still reach it. A "file:" URI with
+// mode=memory stays an in-memory database on a pinned pool.
+func TestOpenDB_BarePathQueryOpensTheFile(t *testing.T) {
+	for name, query := range barePathQueries {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "business.db")
+			path := file + query
+
+			db, err := sqlite.OpenDB(path)
+			require.NoError(t, err)
+			assert.Equal(t, 0, db.Stats().MaxOpenConnections, "a file pool is not pinned")
+			requireMainDatabaseIsFile(t, db, file)
+
+			var busyTimeout int
+			require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
+			assert.Equal(t, 15000, busyTimeout)
+			var journalMode string
+			require.NoError(t, db.QueryRow("PRAGMA journal_mode").Scan(&journalMode))
+			assert.Equal(t, "wal", journalMode)
+			var foreignKeys int
+			require.NoError(t, db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys))
+			assert.Equal(t, 1, foreignKeys)
+
+			_, err = db.Exec("CREATE TABLE kept (v TEXT); INSERT INTO kept (v) VALUES ('durable')")
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+
+			reopened, err := sqlite.OpenDB(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			var v string
+			require.NoError(t, reopened.QueryRow("SELECT v FROM kept").Scan(&v))
+			assert.Equal(t, "durable", v)
+
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(file)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			}
+		})
+	}
+
+	t.Run("driver params in the query still apply", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "business.db")
+		db, err := sqlite.OpenDB(file + "?mode=memory&_pragma=synchronous(OFF)&k=v")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		requireMainDatabaseIsFile(t, db, file)
+		var synchronous, busyTimeout int
+		require.NoError(t, db.QueryRow("PRAGMA synchronous").Scan(&synchronous))
+		assert.Equal(t, 0, synchronous, "the _pragma from the configured query is applied")
+		require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
+		assert.Equal(t, 15000, busyTimeout)
+
+		_, err = sqlite.OpenDB(filepath.Join(t.TempDir(), "txlock.db") + "?_txlock=bogus")
+		assert.Error(t, err, "an invalid driver param in the query still reaches the driver")
+	})
+
+	t.Run("file URI with mode=memory stays in memory", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "memory.db")
+		db, err := sqlite.OpenDB("file:" + file + "?mode=memory&k=v")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		assert.Equal(t, 1, db.Stats().MaxOpenConnections, "an in-memory pool is pinned")
+		var seq int
+		var schema, dbFile string
+		require.NoError(t, db.QueryRow("PRAGMA database_list").Scan(&seq, &schema, &dbFile))
+		assert.Empty(t, dbFile, "SQLite reports no file for an in-memory database")
+		_, err = os.Stat(file)
+		assert.True(t, os.IsNotExist(err), "no file is created for an in-memory database")
+	})
+}
+
+// requireMainDatabaseIsFile asserts that SQLite opened db's main database on
+// file, not in memory.
+func requireMainDatabaseIsFile(t *testing.T, db *sql.DB, file string) {
+	t.Helper()
+	var seq int
+	var schema, dbFile string
+	require.NoError(t, db.QueryRow("PRAGMA database_list").Scan(&seq, &schema, &dbFile))
+	require.Equal(t, "main", schema)
+	require.NotEmpty(t, dbFile, "SQLite opened the database in memory")
+	got, err := os.Stat(dbFile)
+	require.NoError(t, err)
+	want, err := os.Stat(file)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(want, got), "SQLite opened %s, want %s", dbFile, file)
+}
+
+// TestSQLiteProvider_BarePathQueryIsDurable verifies that a configured bare path
+// with a query, opened through the provider's store constructor (openAndInit),
+// is a durable file: a tenant written through one store is read back by a
+// second store on the same path after the first is closed, and the file named
+// before the "?" exists on disk.
+func TestSQLiteProvider_BarePathQueryIsDurable(t *testing.T) {
+	ctx := context.Background()
+	p, err := interfaces.GetStorageProvider("sqlite")
+	require.NoError(t, err)
+
+	for name, query := range barePathQueries {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "business.db")
+			config := map[string]interface{}{"path": file + query}
+
+			first, err := p.CreateTenantStore(config)
+			require.NoError(t, err)
+			require.NoError(t, first.CreateTenant(ctx, &business.TenantData{
+				ID:     "durable-tenant",
+				Name:   "Durable",
+				Status: business.TenantStatusActive,
+			}))
+			require.NoError(t, first.Close())
+
+			second, err := p.CreateTenantStore(config)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = second.Close() })
+			got, err := second.GetTenant(ctx, "durable-tenant")
+			require.NoError(t, err)
+			assert.Equal(t, "Durable", got.Name)
+
+			info, err := os.Stat(file)
+			require.NoError(t, err, "the database must be a file on disk")
+			assert.True(t, info.Mode().IsRegular())
+		})
+	}
+}
+
+// TestAvailable_BarePathQueryChecksFileDirectory verifies that Available checks
+// a bare path with a query as the file openDB opens, the name before the "?":
+// available when that file's directory exists and is writable, not available
+// when it is missing.
+func TestAvailable_BarePathQueryChecksFileDirectory(t *testing.T) {
+	for name, query := range barePathQueries {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+
+			avail, err := sqlite.NewSQLiteProvider(filepath.Join(root, "business.db") + query).Available()
+			assert.NoError(t, err)
+			assert.True(t, avail, "the file's directory exists and is writable")
+
+			avail, err = sqlite.NewSQLiteProvider(filepath.Join(root, "missing", "business.db") + query).Available()
+			assert.Error(t, err)
+			assert.False(t, avail, "the file's directory does not exist")
+		})
+	}
+}
+
 // TestSQLiteProvider_ClusterCapable_False verifies SQLite is not cluster-capable.
 func TestSQLiteProvider_ClusterCapable_False(t *testing.T) {
 	p, err := interfaces.GetStorageProvider("sqlite")
