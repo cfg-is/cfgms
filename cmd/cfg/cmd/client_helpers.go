@@ -245,9 +245,11 @@ func newSessionTokenClient(rec *sessionRecord, tlsInsecure bool, serverName stri
 		// another confirmation prompt — confirmation was already obtained above.
 		return resolveBundleClient("", tlsInsecure, serverName)
 	}
-	cfg.OnStepUpRequired = func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
+	// A stored session is Basic: an assurance-level challenge names --bundle as the
+	// remedy (sessionStepUp); a presence challenge still runs the presence relay.
+	cfg.OnStepUpRequired = sessionStepUp(func(wwwAuthenticate, method, path string, bodyBytes []byte) (string, error) {
 		return defaultStepUpHandler(client)(wwwAuthenticate, method, path, bodyBytes)
-	}
+	})
 	client, err = NewAPIClient(cfg)
 	return client, err
 }
