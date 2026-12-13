@@ -41,8 +41,8 @@ jobs:
         run: bash scripts/check-web-dist_test.sh
 
       # Measured against the repository's default branch (the pipeline's base
-      # branch), not the PR's base: a release PR into main would otherwise be
-      # compared with the last release.
+      # branch), not the PR's base: a pull request to any other branch would
+      # otherwise be compared with that branch.
       - name: Detect web/ changes against default branch merge base
         id: changes
         env:

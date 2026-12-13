@@ -13,8 +13,8 @@ on:
       - '.gitignore'
       - '.editorconfig'
   merge_group:
-  # No push trigger: the daily schedule covers the default branch and a pull
-  # request to main runs the real jobs for a release. A tag-push trigger would
+  # No push trigger: the daily schedule covers the default branch. A tag-push
+  # trigger would
   # make the setup-go module caches below writable from a release context
   # (zizmor cache-poisoning).
   # Daily full run of Controller Integration Tests (Linux) and the
@@ -104,8 +104,8 @@ jobs:
   # QUEUE-REAL (#2595): the vulnerability scan runs against the merge commit,
   # NOT on pull_request. Since the CI trim phase 1b it runs in the merge queue
   # only when the group changes a dependency manifest, lockfile or image input
-  # (`changes`, suite `deps`), and always on a pull request to main,
-  # workflow_dispatch and the daily schedule. Every failure in the 45-day window was a newly
+  # (`changes`, suite `deps`), and always on workflow_dispatch and the daily
+  # schedule. Every failure in the 45-day window was a newly
   # published CVE or infrastructure, none caused by the PR. The
   # `security-deployment-gate` required context comes from
   # `security-deployment-gate-result` below on code PRs and in the queue, and
@@ -120,8 +120,6 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
-        github.ref == 'refs/heads/main' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule'
       )
@@ -308,11 +306,10 @@ jobs:
   # The `security-deployment-gate` required context (the CodeQL gate pattern,
   # scripts/ci-gate-rule.sh). It replaces the former PR-time stub, so it is the
   # only job named `security-deployment-gate` in this file:
-  #   pull_request  stub: passes only when the scan was skipped (a pull
-  #                 request to develop)
+  #   pull_request  stub: passes only when the scan was skipped
   #   merge_group   passes when the scan succeeded, or when it was skipped
   #                 because `changes` succeeded and said deps=false
-  #   pull request to main, dispatch, schedule
+  #   dispatch, schedule
   #                 passes only when the scan succeeded
   security-deployment-gate-result:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'security-deployment-gate' || format('security-deployment-gate ({0})', github.event_name) }}
@@ -331,11 +328,10 @@ jobs:
       - name: security-deployment-gate gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.security-deployment-gate.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" security-deployment-gate "$BASE_REF"
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" security-deployment-gate
 
 
   # ============================================================================
@@ -515,8 +511,8 @@ jobs:
   # image build) validated against the merge commit rather than per PR. Since
   # the CI trim phase 1b (founder decision A, 2026-12-05) it runs in the merge
   # queue only when the group touches the suite's Go package closure or a file
-  # it reads (`changes`, suite `controller_integration`), and always on a pull
-  # request to main, workflow_dispatch and the daily schedule. It made 1 real catch in 45
+  # it reads (`changes`, suite `controller_integration`), and always on
+  # workflow_dispatch and the daily schedule. It made 1 real catch in 45
   # days at about 1,550 runner-min/wk. The `Controller Integration Tests
   # (Linux)` required context comes from `integration-tests-controller-gate`
   # below on code PRs and in the queue, and from documentation.yml on
@@ -530,8 +526,6 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.controller_integration != 'false') ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
-        github.ref == 'refs/heads/main' ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule'
       )
@@ -681,7 +675,7 @@ jobs:
     # cannot restart into its own live cluster). Until that lands, running this
     # in the merge queue would add ~21 minutes to every queued PR for a result
     # that is known-red, so this step is skipped there and available on demand
-    # via workflow_dispatch and on a pull request to main.
+    # via workflow_dispatch.
     #
     # When #3284 lands and the suite is green and fast, fold it back into the
     # command above and delete this step. Issue #3183 carries that change.
@@ -727,12 +721,11 @@ jobs:
   # The `Controller Integration Tests (Linux)` required context (the CodeQL
   # gate pattern, scripts/ci-gate-rule.sh). It replaces the former PR-time
   # stub, so it is the only job with that name in this file:
-  #   pull_request  stub: passes only when the suite was skipped (a pull
-  #                 request to develop)
+  #   pull_request  stub: passes only when the suite was skipped
   #   merge_group   passes when the suite succeeded, or when it was skipped
   #                 because `changes` succeeded and said
   #                 controller_integration=false
-  #   pull request to main, dispatch, schedule
+  #   dispatch, schedule
   #                 passes only when the suite succeeded
   integration-tests-controller-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'Controller Integration Tests (Linux)' || format('Controller Integration Tests (Linux) ({0})', github.event_name) }}
@@ -751,40 +744,8 @@ jobs:
       - name: Controller Integration gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.integration-tests-controller.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.controller_integration }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" "Controller Integration Tests (Linux)" "$BASE_REF"
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" "Controller Integration Tests (Linux)"
 
-  # release-gate-production: posted only by a pull request to main (a release). The merge queue
-  # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate and Build
-  # Gate runs, so a develop -> main pull request at that SHA shows those
-  # required contexts green before its own jobs post. This context
-  # comes from no merge_group run: it passes only when every job it needs ran
-  # on this pull request and succeeded. Main's ruleset requires it.
-  #
-  # One context per workflow, not one overall: `needs:` cannot reach a job in
-  # another workflow (see .github/workflows/README.md "Release pull requests").
-  # `if: always()` so it posts, as a failure, when a needed job failed or was
-  # skipped. On every other event it is skipped, and a job skipped by its
-  # `if:` posts its raw name text, never the plain name. A pull request
-  # retargeted from develop to main gets no run of it (pull_request has no
-  # `edited` type here): the context stays missing and blocks until the next
-  # push to the head branch, or a close and reopen.
-  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
-  release-gate-production:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-production' || 'release-gate-production (not a release pull request)' }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [security-deployment-gate, integration-tests-controller]
-    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Every needed job succeeded
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null

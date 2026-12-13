@@ -24,7 +24,7 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
   # `merge_group` is required so the `CLA signature check` context — which is
-  # listed in the develop branch ruleset's required_status_checks — actually
+  # listed in the working-branch ruleset's required_status_checks — actually
   # reports on each merge candidate the queue builds. Without it the queue
   # sits at AWAITING_CHECKS forever waiting for a context no workflow emits.
   # Verification is a no-op on merge_group: every PR in the candidate already

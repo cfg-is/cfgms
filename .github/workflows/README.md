@@ -16,7 +16,7 @@ gh api repos/cfg-is/cfgms/rulesets/11647684 \
 | Context name | Source workflow |
 |---|---|
 | `validator` | Not a workflow on a PR: the host-side PR validator posts it as a commit status after `make test-agent-complete` passes on the PR head. In the queue, `validator-queue-stub.yml` (`merge_group` only) |
-| `integration-tests` | `test-suite.yml` gate job: a passing stub on every PR (docs-only included) and in the queue; the suite runs daily, on dispatch, on `v*` tag pushes and on a PR to main |
+| `integration-tests` | `test-suite.yml` gate job: a passing stub on every PR (docs-only included) and in the queue; the suite runs daily, on dispatch and on `v*` tag pushes |
 | `Build Gate` | `cross-platform-build.yml` (queue; Postgres leg path-gated) / `cross-platform-build-pr.yml` (PR) or `documentation.yml` stub |
 | `security-deployment-gate` | `production-gates.yml` gate job: PR stub; queue scan only when a dependency or image input changed. `documentation.yml` stub on docs-only PRs |
 | `Controller Integration Tests (Linux)` | `production-gates.yml` gate job: PR stub; queue suite only when its package closure changed. `documentation.yml` stub on docs-only PRs |
@@ -94,12 +94,12 @@ job still posts, so the gate must be the only job with that name in every workfl
 event triggers. `scripts/test-scripts.sh` (`test_ci_required_context_posters`) lists
 every poster of every required context per event and fails on any other.
 
-**No required context outside pull-request and queue events.** A develop -> main
-pull request has the develop head as its head SHA, so a check run that a scheduled,
-manual or push run leaves on the develop head (even a `skipped` one) counts toward
-main's required contexts. Every job that carries a required-context name in a
-workflow with a `schedule`, `workflow_dispatch` or `push` trigger therefore names
-itself with one fixed expression:
+**No required context outside pull-request and queue events.** A required context
+counts by name on a commit, so a check run that a scheduled, manual or push run
+leaves on a commit (even a `skipped` one) would count for any pull request whose head
+is that commit. Every job that carries a required-context name in a workflow with a
+`schedule`, `workflow_dispatch` or `push` trigger therefore names itself with one
+fixed expression:
 
 ```yaml
 name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'trivy-scan' || format('trivy-scan ({0})', github.event_name) }}
@@ -112,11 +112,14 @@ raw `${{ ... }}` text of the expression, which is not a context either.
 fails if any required context is posted on `schedule`, `workflow_dispatch` or `push`,
 and fails if a listed pull-request or queue poster would be skipped.
 
-`ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label> <base_ref>`:
+`ci-gate-rule.sh <event> <run_result> <stub_events> <filter_events> <changes_result> <filter_output> <label>`:
 
-- **pull request to main** (`base_ref` is `main`) — passes only on `success`, whatever
-  the lists say. main has no merge queue, so a develop -> main release pull request runs
-  each real job (its `if:` names `github.base_ref == 'main'`) and must pass it.
+The pull request's target branch plays no part. Every pull request goes through the
+merge queue, whichever branch it targets, and no workflow treats a pull request to
+`main` as a release. A release is a `v*` tag on `main`; the tag push runs the
+workflows that have a tag trigger (`test-suite.yml`, `security-scan.yml`,
+`steward-compat-e2e.yml`, `release.yml`).
+
 - **stub event** — passes only when the real job was `skipped`. A real job that ran on
   a stub event is a wiring defect, so `success` there fails too.
 - **filter event** — `scripts/macos-gate-rule.sh`: `success` passes; `skipped` passes
@@ -132,57 +135,6 @@ and fails if a listed pull-request or queue poster would be skipped.
 | `security-deployment-gate` | `production-gates.yml` | `pull_request` | `merge_group` (`deps`) |
 | `Controller Integration Tests (Linux)` | `production-gates.yml` | `pull_request` | `merge_group` (`controller_integration`) |
 | `Build Gate` (Postgres leg) | `cross-platform-build.yml` | — | `merge_group` (`postgres`) |
-
-### Release pull requests
-
-The merge queue advances develop to the commit it tested, and that commit carries
-the queue's own check runs: `integration-tests` (a stub), `security-deployment-gate`
-(a stub when the entry changed no `deps` input) and the real `Build Gate`. A
-develop -> main pull request has that commit as its head, so main's required
-contexts can show green from those runs before the pull request's own must-succeed
-gates post.
-
-Four `release-gate-*` contexts close that gap. main's ruleset (11647678) requires
-them; they are added to it right after the change that introduced them merges.
-
-| Context | Workflow | Needs (each must succeed) |
-|---|---|---|
-| `release-gate-tests` | `test-suite.yml` | `integration-tests (run)` |
-| `release-gate-production` | `production-gates.yml` | `security-deployment-gate (scan)`, `Controller Integration Tests (Linux) (run)` |
-| `release-gate-security` | `security-scan.yml` | `trivy-scan (scan)`, `secret-scan` |
-| `release-gate-zizmor` | `zizmor.yml` | `zizmor (audit)` |
-
-Each job is named
-`${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'X' || 'X (not a release pull request)' }}`,
-runs on `if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'`
-so it posts a failure when a need failed or was skipped, and checks every need's
-result in `toJSON(needs)` with `jq`. On every other event it is skipped and posts its
-raw name text, so no merge-queue, develop pull request, schedule, dispatch or push run
-posts the plain name.
-
-**Why four contexts, not one.** `needs:` cannot reach a job in another workflow. One
-context would need either copies of the real jobs in one workflow (four suites
-duplicated and drifting), turning the four workflows into reusable workflows (every
-real job's check name changes and the release pull request runs each suite twice), or
-a job that polls the check-runs API (the merge-group runs on the same SHA have the
-same job names, so it would have to tell runs apart by event and wait on them). One
-gate per workflow uses plain `needs:` and adds four names to one ruleset.
-
-**Retargeted pull requests.** `pull_request` here has no `edited` type, so a pull
-request opened against develop and retargeted to main gets no run on retargeting. Its
-`release-gate-*` contexts are missing, which blocks the merge until the next push to
-the head branch or a close and reopen starts the runs. Adding `edited` would re-run
-every suite on every title or body edit of every pull request.
-
-**A docs-only release.** `production-gates.yml` and `security-scan.yml` skip a pull
-request that changes only documentation (`paths-ignore`), so a docs-only develop ->
-main pull request gets no `release-gate-production` or `release-gate-security` and
-stays blocked (main's ruleset has no bypass actors). A release carries code, so this
-is not expected; if it happens, the release has to wait for a code change.
-
-`test_ci_required_context_posters` checks that on a pull request to main exactly these
-four jobs post these names and run, that nothing else posts them on any event, each
-job's `needs:` and `if:`, and its `jq` check against sample needs.
 
 **Path filter.** Each `changes` job runs `scripts/ci-path-filter.sh --base <base_sha>
 --head <head_sha> <suite>...` (merge group: `merge_group.base_sha`/`head_sha`; pull
@@ -232,9 +184,8 @@ Unit tests do not run here: `make test` runs in the `validator` required status.
 
 **Jobs**:
 - `changes` — PR only: classifies the PR as docs-only or code with `.github/scripts/classify-docs-only.sh`. No job in this workflow reads its output; it stays because the cfgms-tooling test `classify_docs_only.test.sh` asserts this job calls the classifier
-- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch`, `v*` tag pushes and pull requests to main only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
-- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR to develop (docs-only included; it is the only PR-side poster) and in the merge queue; on a PR to main it requires the real job's success; on other events it reports the real result as `integration-tests (<event>)`
-- `release-gate-tests` — posted only on a PR to main (see [Release pull requests](#release-pull-requests))
+- `integration-tests` (job name `integration-tests (run)`) — daily schedule, `workflow_dispatch` and `v*` tag pushes only: `go test -race -short ./test/integration ./test/integration/ha`, the two test/integration packages no other CI job runs (Issue #4220)
+- `integration-tests-gate` — posts the `integration-tests` context: a passing stub on every PR (docs-only included; it is the only PR-side poster) and in the merge queue; on other events it reports the real result as `integration-tests (<event>)`
 
 **Runtime**: integration-tests not yet measured after #4220.
 
@@ -302,8 +253,7 @@ non-Docker e2e suite run in the `validator` required status (`make build-cross-v
 - `changes` (PR and queue) — `scripts/ci-path-filter.sh` for the `deps` and `nancy` suites
 - `source-security-contract` — `v*` tags, the daily schedule and dispatch: rejects committed compiled artifacts and runs `TestEveryHTTPRouteHasSecurityClassification`. On a PR the `validator` runs both (`make security-scan`, `make test`)
 - `secret-scan` — `trivy fs . --scanners secret --exit-code 1` on every event (no vulnerability database; seconds). `trivy-scan-gate` needs it and fails the `trivy-scan` context unless it succeeded, so a secret blocks every PR and queue entry. A canary step first scans a GitHub-token-shaped string generated at run time (outside the checkout, same flags); unless Trivy exits 1 on it, the job fails, so a suppressed rule or a scanner that finds nothing cannot pass silently
-- `release-gate-security` — posted only on a PR to main; passes only when `trivy-scan (scan)` and `secret-scan` succeeded on it (see [Release pull requests](#release-pull-requests))
-- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on a PR to main, `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub to develop, queue filter rule, success required on a PR to main)
+- Trivy filesystem scan (`trivy-scan (scan)`) — in the queue only when `deps` is not `false`; always on `v*` tags, the daily schedule and dispatch. `trivy-scan-gate` posts the `trivy-scan` required context (PR stub, queue filter rule)
 - Every `trivy fs` run (here and in `production-gates.yml`) passes `--config <empty file> --secret-config <missing path> --ignorefile .trivyignore`, so a `trivy.yaml` or `trivy-secret.yaml` a PR adds cannot change the scan; Trivy config and ignore files at any depth are `deps` inputs
 - gosec, staticcheck — `workflow_dispatch` only. On a PR the `validator` runs gosec (`make security-scan`) and golangci-lint's staticcheck linter (`make lint`)
 - nancy — Go dependency vulnerability checking on PRs and in the queue when `nancy` is not `false`, and on the daily schedule. With no `GUIDE_TOKEN` on a fork or bot PR it reports `skipped-no-token` (an explicit skip that passes); the queue has the secret and scans
@@ -372,7 +322,7 @@ non-Docker e2e suite run in the `validator` required status (`make build-cross-v
 
 **Triggers**: Pull Requests to main/develop, Merge Group, push to main/develop touching `.github/**` (keeps the code-scanning baseline), Manual dispatch
 
-**What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit (job name `zizmor (audit)`). On a PR it runs only when `scripts/ci-path-filter.sh` reports `zizmor=true` (`.github/**` or the filter and gate scripts changed); push, dispatch and a PR to main always run it; the merge queue never does. `zizmor-gate` posts the `zizmor` required context (queue stub, PR filter rule). `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
+**What it does**: Runs [zizmor](https://github.com/zizmorcore/zizmor) GitHub Actions security audit (job name `zizmor (audit)`). On a PR it runs only when `scripts/ci-path-filter.sh` reports `zizmor=true` (`.github/**` or the filter and gate scripts changed); push and dispatch always run it; the merge queue never does. `zizmor-gate` posts the `zizmor` required context (queue stub, PR filter rule). `continue-on-error: true` on the scan step so findings are uploaded as SARIF without blocking; the required-check gate is the enforcing mechanism.
 
 **Runtime**: <1 min (measured 2026-07-13: ~20 s)
 
@@ -429,8 +379,8 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 
 **What it does**:
 - `changes` (queue) — `scripts/ci-path-filter.sh` for `controller_integration` and `deps`
-- `security-deployment-gate (scan)` — `trivy fs` on the tree; in the queue only when `deps` is not `false`; always on a PR to main. `security-deployment-gate-result` posts the `security-deployment-gate` context (PR stub to develop, queue filter rule, success required on a PR to main)
-- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on a PR to main, the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub to develop, queue filter rule, success required on a PR to main)
+- `security-deployment-gate (scan)` — `trivy fs` on the tree; in the queue only when `deps` is not `false`; always on the daily schedule and dispatch. `security-deployment-gate-result` posts the `security-deployment-gate` context (PR stub, queue filter rule)
+- `Controller Integration Tests (Linux) (run)` — in the queue only when `controller_integration` is not `false`; always on the daily schedule and dispatch. `integration-tests-controller-gate` posts the `Controller Integration Tests (Linux)` context (PR stub, queue filter rule)
 - Production readiness verification (dispatch on main only)
 
 ---
@@ -506,7 +456,7 @@ See `docs/development/ci-infrastructure-setup.md` → CI Image Mirror.
 | `fleet-e2e.yml` | ❌ | ❌ | ✅ | ❌ | ❌ |
 | `steward-compat-e2e.yml` | `release/**`, `v*` tags | ❌ | stub only | Daily | ✅ |
 | `security-scan.yml` | `v*` tags | ✅ | ✅ (trivy, nancy path-gated) | Daily (trivy + nancy) | ✅ |
-| `codeql-analysis.yml` | main only | ✅ (Go/CodeQL/web paths) | stub only | Daily | ✅ |
+| `codeql-analysis.yml` | ❌ | ✅ (Go/CodeQL/web paths) | stub only | Daily | ✅ |
 | `codeql-stub.yml` | ❌ | ✅ (non-Go/non-web) | ❌ | ❌ | ❌ |
 | `codeql-pack-publish.yml` | ✅ (extensions path) | ❌ | ❌ | ❌ | ✅ |
 | `dast-scan.yml` | ❌ | ❌ | ❌ | Weekly Sun | ✅ |

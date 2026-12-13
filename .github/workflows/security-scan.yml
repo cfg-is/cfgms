@@ -203,8 +203,6 @@ jobs:
     if: >-
       !cancelled() && (
         (github.event_name == 'merge_group' && needs.changes.outputs.deps != 'false') ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main') ||
-        github.ref == 'refs/heads/main' ||
         startsWith(github.ref, 'refs/tags/v') ||
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'schedule'
@@ -290,7 +288,7 @@ jobs:
   #                 queue-real; docs-only PRs get documentation.yml's stub)
   #   merge_group   passes when the scan succeeded, or when it was skipped
   #                 because `changes` succeeded and said deps=false
-  #   pull request to main, main, tags, dispatch, schedule
+  #   tags, dispatch, schedule
   #                 passes only when the scan succeeded
   # On every event it also fails unless secret-scan succeeded.
   trivy-scan-gate:
@@ -310,11 +308,10 @@ jobs:
       - name: trivy-scan gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.trivy-scan.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.deps }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan "$BASE_REF"
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request merge_group "$CHANGES_RESULT" "$FILTER_OUTPUT" trivy-scan
 
       - name: secret-scan must succeed
         env:
@@ -324,38 +321,6 @@ jobs:
             echo "::error::secret-scan must succeed on every event, got '${SECRET_RESULT:-<unset>}'"
             exit 1
           fi
-
-  # release-gate-security: posted only by a pull request to main (a release). The merge queue
-  # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate and Build
-  # Gate runs, so a develop -> main pull request at that SHA shows those
-  # required contexts green before its own jobs post. This context
-  # comes from no merge_group run: it passes only when every job it needs ran
-  # on this pull request and succeeded. Main's ruleset requires it.
-  #
-  # One context per workflow, not one overall: `needs:` cannot reach a job in
-  # another workflow (see .github/workflows/README.md "Release pull requests").
-  # `if: always()` so it posts, as a failure, when a needed job failed or was
-  # skipped. On every other event it is skipped, and a job skipped by its
-  # `if:` posts its raw name text, never the plain name. A pull request
-  # retargeted from develop to main gets no run of it (pull_request has no
-  # `edited` type here): the context stays missing and blocks until the next
-  # push to the head branch, or a close and reopen.
-  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
-  release-gate-security:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-security' || 'release-gate-security (not a release pull request)' }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [trivy-scan, secret-scan]
-    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Every needed job succeeded
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null
 
   # Go dependency scan. Since the CI trim phase 1b (founder decision A,
   # 2026-12-05) it runs on a pull request and in the merge queue only when the
@@ -425,7 +390,7 @@ jobs:
             echo "### nancy-scan: skipped (no GUIDE_TOKEN)"
             echo ""
             echo "This fork or bot pull request cannot read \`GUIDE_TOKEN\`, so no dependency scan ran here."
-            echo "The merge queue scans the change when it touches \`go.mod\`, \`go.sum\`, \`.nancy-ignore\` or the Makefile; the daily run scans develop."
+            echo "The merge queue scans the change when it touches \`go.mod\`, \`go.sum\`, \`.nancy-ignore\` or the Makefile; the daily run scans the default branch."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "status=skipped-no-token" >> "$GITHUB_OUTPUT"
           echo "issues-found=false" >> "$GITHUB_OUTPUT"
@@ -588,7 +553,6 @@ jobs:
         GOSEC_RESULT: ${{ needs.gosec-scan.result }}
         STATICCHECK_RESULT: ${{ needs.staticcheck-scan.result }}
         EVENT_NAME: ${{ github.event_name }}
-        BASE_REF: ${{ github.base_ref }}
         IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
         IS_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot' }}
         CHANGES_RESULT: ${{ needs.changes.result }}
@@ -608,7 +572,7 @@ jobs:
         # A fork or bot PR cannot reach the Sonatype Guide token. That skip is
         # only acceptable on such a PR: the merge queue scans with the secret
         # whenever the change touches a Nancy input (go.mod, go.sum,
-        # .nancy-ignore, Makefile), and the daily run scans develop. Anywhere
+        # .nancy-ignore, Makefile), and the daily run scans the default branch. Anywhere
         # else it is a failure.
         if [ "$NANCY_STATUS" = "skipped-no-token" ]; then
           if [ "$IS_FORK_PR" != "true" ] && [ "$IS_BOT_PR" != "true" ]; then
@@ -630,9 +594,8 @@ jobs:
         #   nancy                     filtered on pull_request and merge_group
         #                             (suite `nancy`); required on schedule
         #   trivy                     filtered on merge_group (suite `deps`);
-        #                             required on release tags, schedule,
-        #                             workflow_dispatch and a pull request to
-        #                             main
+        #                             required on release tags, schedule and
+        #                             workflow_dispatch
         #
         # workflow_dispatch runs every job.
         gate_failed=0
@@ -683,11 +646,7 @@ jobs:
             filtered "nancy-scan" "$NANCY_RESULT" "$NANCY_CHANGES"
             off_split "gosec-scan" "$GOSEC_RESULT"
             off_split "staticcheck-scan" "$STATICCHECK_RESULT"
-            if [ "$BASE_REF" = "main" ]; then
-              required "trivy-scan" "$TRIVY_RESULT"
-            else
-              off_split "trivy-scan" "$TRIVY_RESULT"
-            fi
+            off_split "trivy-scan" "$TRIVY_RESULT"
             ;;
           merge_group)
             filtered "trivy-scan" "$TRIVY_RESULT" "$DEPS_CHANGES"

@@ -66,6 +66,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           BUILD_OUTPUT: ${{ steps.build.outputs.output }}
+          BRANCH: ${{ github.ref_name }}
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -74,6 +75,7 @@ jobs:
             const actor = context.actor;
             const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
             const buildOutput = process.env.BUILD_OUTPUT || '(no output captured)';
+            const branch = process.env.BRANCH;
 
             // Ensure pipeline:incident label exists
             try {
@@ -85,7 +87,7 @@ jobs:
                   repo,
                   name: 'pipeline:incident',
                   color: 'E11D48',
-                  description: 'Develop branch is broken — requires immediate hotfix'
+                  description: 'Working branch is broken — requires immediate hotfix'
                 });
               }
             }
@@ -93,10 +95,10 @@ jobs:
             await github.rest.issues.create({
               owner,
               repo,
-              title: `develop build broken after merge — ${shortSha}`,
+              title: `${branch} build broken after merge — ${shortSha}`,
               labels: ['pipeline:incident', 'bug'],
               body: [
-                '## Develop Build Failure',
+                `## ${branch} Build Failure`,
                 '',
                 `**Commit**: ${sha}`,
                 `**Merged by**: @${actor}`,
@@ -108,7 +110,7 @@ jobs:
                 '```',
                 '',
                 '## Resolution',
-                'Fix the build on a feature branch, open a PR targeting `develop`, and close this issue when the build is green.'
+                `Fix the build on a feature branch, open a PR targeting \`${branch}\`, and close this issue when the build is green.`
               ].join('\n')
             });
 

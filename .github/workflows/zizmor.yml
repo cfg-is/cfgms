@@ -73,8 +73,7 @@ jobs:
       !cancelled() && (
         github.event_name == 'push' ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'false') ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main')
+        (github.event_name == 'pull_request' && needs.changes.outputs.zizmor != 'false')
       )
     runs-on: ubuntu-latest
     permissions:
@@ -95,7 +94,7 @@ jobs:
   #   merge_group   stub: passes only when the audit was skipped
   #   pull_request  passes when the audit succeeded, or when it was skipped
   #                 because `changes` succeeded and said zizmor=false
-  #   push, dispatch, a pull request to main
+  #   push, dispatch
   #                 passes only when the audit succeeded
   zizmor-gate:
     name: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && 'zizmor' || format('zizmor ({0})', github.event_name) }}
@@ -114,40 +113,7 @@ jobs:
       - name: zizmor gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.zizmor.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FILTER_OUTPUT: ${{ needs.changes.outputs.zizmor }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group pull_request "$CHANGES_RESULT" "$FILTER_OUTPUT" zizmor "$BASE_REF"
-
-  # release-gate-zizmor: posted only by a pull request to main (a release). The merge queue
-  # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate and Build
-  # Gate runs, so a develop -> main pull request at that SHA shows those
-  # required contexts green before its own jobs post. This context
-  # comes from no merge_group run: it passes only when every job it needs ran
-  # on this pull request and succeeded. Main's ruleset requires it.
-  #
-  # One context per workflow, not one overall: `needs:` cannot reach a job in
-  # another workflow (see .github/workflows/README.md "Release pull requests").
-  # `if: always()` so it posts, as a failure, when a needed job failed or was
-  # skipped. On every other event it is skipped, and a job skipped by its
-  # `if:` posts its raw name text, never the plain name. A pull request
-  # retargeted from develop to main gets no run of it (pull_request has no
-  # `edited` type here): the context stays missing and blocks until the next
-  # push to the head branch, or a close and reopen.
-  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
-  release-gate-zizmor:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-zizmor' || 'release-gate-zizmor (not a release pull request)' }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [zizmor]
-    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Every needed job succeeded
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" merge_group pull_request "$CHANGES_RESULT" "$FILTER_OUTPUT" zizmor

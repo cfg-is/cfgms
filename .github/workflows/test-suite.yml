@@ -157,10 +157,9 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # No `needs:`: on merge_group and a pull request to develop this job is
-    # skipped at once. A pull request to main (a release; main has no merge
-    # queue) and a release tag push run it for real.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    # No `needs:`: on merge_group and every pull request this job is skipped
+    # at once. Release tag pushes, the daily schedule and dispatch run it.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v')
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -242,10 +241,9 @@ jobs:
   # required check (CLAUDE.md "Stub exclusivity").
   #
   # scripts/ci-gate-rule.sh decides:
-  #   pull_request (to develop), stub: passes only when the real job above was
-  #   merge_group                skipped (it never runs on these events)
-  #   pull request to main,      passes only when the real job succeeded
-  #   release tag push,
+  #   pull_request, merge_group  stub: passes only when the real job above was
+  #                              skipped (it never runs on these events)
+  #   release tag push,          passes only when the real job succeeded
   #   dispatch, schedule
   #
   # It runs on every pull request, docs-only included: it is the only PR-side
@@ -270,41 +268,8 @@ jobs:
       - name: integration-tests gate
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
           RUN_RESULT: ${{ needs.integration-tests.result }}
-        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests "$BASE_REF"
-
-  # release-gate-tests: posted only by a pull request to main (a release). The merge queue
-  # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate and Build
-  # Gate runs, so a develop -> main pull request at that SHA shows those
-  # required contexts green before its own jobs post. This context
-  # comes from no merge_group run: it passes only when every job it needs ran
-  # on this pull request and succeeded. Main's ruleset requires it.
-  #
-  # One context per workflow, not one overall: `needs:` cannot reach a job in
-  # another workflow (see .github/workflows/README.md "Release pull requests").
-  # `if: always()` so it posts, as a failure, when a needed job failed or was
-  # skipped. On every other event it is skipped, and a job skipped by its
-  # `if:` posts its raw name text, never the plain name. A pull request
-  # retargeted from develop to main gets no run of it (pull_request has no
-  # `edited` type here): the context stays missing and blocks until the next
-  # push to the head branch, or a close and reopen.
-  # test_ci_required_context_posters in scripts/test-scripts.sh checks it.
-  release-gate-tests:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-tests' || 'release-gate-tests (not a release pull request)' }}
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [integration-tests]
-    if: always() && github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Every needed job succeeded
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS_JSON"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null
+        run: bash scripts/ci-gate-rule.sh "$EVENT_NAME" "$RUN_RESULT" pull_request,merge_group none "" "" integration-tests
 
   # Test summary and validation
   test-summary:
@@ -321,7 +286,7 @@ jobs:
         if [[ "${{ needs.integration-tests.result }}" == "success" ]]; then
           echo "✅ **Integration Tests**: Passed" >> $GITHUB_STEP_SUMMARY
         elif [[ "${{ needs.integration-tests.result }}" == "skipped" ]]; then
-          echo "⏭️ **Integration Tests**: Not run on this event (pull requests to main, release tags, dispatch and the daily develop run only)" >> $GITHUB_STEP_SUMMARY
+          echo "⏭️ **Integration Tests**: Not run on this event (release tags, dispatch and the daily default-branch run only)" >> $GITHUB_STEP_SUMMARY
         else
           echo "❌ **Integration Tests**: Failed" >> $GITHUB_STEP_SUMMARY
         fi
@@ -329,7 +294,7 @@ jobs:
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "### Testing Strategy" >> $GITHUB_STEP_SUMMARY
         echo "- **Unit Tests**: \`make test-agent-complete\` in the \`validator\` required status on every pull request" >> $GITHUB_STEP_SUMMARY
-        echo "- **Integration Tests**: pull requests to main, release tags and the daily develop run (< 25 minutes)" >> $GITHUB_STEP_SUMMARY
+        echo "- **Integration Tests**: release tags and the daily default-branch run (< 25 minutes)" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "### Manual Testing Commands" >> $GITHUB_STEP_SUMMARY
         echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
