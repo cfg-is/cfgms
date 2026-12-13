@@ -1009,9 +1009,33 @@ reason with `no owner run is active` is not a red PR: it goes under
      Never edit the owner's `state.md` here: the owner rewrites it, and the
      log text is not trusted. Then run
      `./.claude/tooling/scripts/po-act.sh notes-sync`. The error text goes
-     in the notes, never in a public comment (rule 11). A running owner
-     sees the file only after a restart, until cfgms-tooling #151 or a
-     change to the wake text wires it in.
+     in the notes, never in a public comment (rule 11).
+
+     Then wake the owner so it reads the note in its live run. Find the
+     epic's live run in `po-act.sh dispatch status` (the row with `TARGET`
+     `<N>` and `STATUS` `live`) and run:
+
+     ```bash
+     ./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <S> --note-file <memory>/areas/<area>/epics/<N>/orc-ci-<PR>-<head7>.md
+     ```
+
+     `<S>` is the slice number of the PR. The command only queues a request:
+     - `FSM_WAKE_QUEUED:<RUN_ID>:<S>` (exit 0): the supervisor gives the
+       owner one turn about the note when the slice waits in
+       `NEEDS_OWNER`. The result is one line in the run's
+       `logs/supervisor.log`: `FSM_WAKE_DELIVERED:<RUN_ID>:<S>` or
+       `FSM_WAKE_DROPPED:<RUN_ID>:<S>:<reason>`. Read it in the next cycle.
+       A slice gets at most 2 orc wakes in one round (`orc_wake_limit`).
+       When the line is `run_ended` (the run got a signal, ended or was
+       abandoned) or no line is there, send the wake again after the run
+       is resumed.
+     - `FSM_WAKE_REFUSED:<RUN_ID>:<reason>` (exit 3): no request was
+       written. `not_live:<status>` or `lease_not_held`: the run is not live
+       on this host; the owner reads the note when the run is resumed. Any
+       other reason: put the line under `Needs a person`.
+
+     No live run for the epic: write the note only. The owner reads it when
+     its run starts or resumes.
    - **(b) The same job is red on the latest completed merge-queue run.**
      The base is broken. File nothing and do not rerun. Put "merge-queue
      <workflow> run <queue_run_id> fails <job>; red slice PR #<PR> at
