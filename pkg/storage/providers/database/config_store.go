@@ -16,6 +16,7 @@ import (
 	"github.com/lib/pq"
 
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/keysafe"
 )
 
 // DatabaseConfigStore implements ConfigStore using PostgreSQL for persistence.
@@ -882,6 +883,23 @@ func (s *DatabaseConfigStore) validateConfigEntry(config *cfgconfig.ConfigEntry)
 		return fmt.Errorf("configuration data cannot be empty")
 	}
 
+	return validateConfigKeySegments(config.Key)
+}
+
+// validateConfigKeySegments applies the config stores' one key-segment rule
+// (keysafe.ValidateLeafField) to the namespace, the name and a non-empty scope, the
+// same fields FlatFileConfigStore.validateConfigKey checks, so a key one store
+// refuses is refused by every store. The tenant ID is not checked here.
+func validateConfigKeySegments(key *cfgconfig.ConfigKey) error {
+	if err := keysafe.ValidateLeafField("namespace", key.Namespace); err != nil {
+		return err
+	}
+	if err := keysafe.ValidateLeafField("name", key.Name); err != nil {
+		return err
+	}
+	if key.Scope != "" {
+		return keysafe.ValidateLeafField("scope", key.Scope)
+	}
 	return nil
 }
 

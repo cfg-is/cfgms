@@ -15,13 +15,43 @@ import (
 // windowsDriveRE matches Windows drive letter prefixes like "C:" or "c:".
 var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:`)
 
+// windowsForbiddenChars are the characters a Windows file name cannot hold
+// (besides the path separators and NUL, refused on their own).
+const windowsForbiddenChars = `:*?<>|"`
+
+// windowsDeviceNames are the reserved Windows device names. A file name whose base
+// name (the part before the first ".") is one of them, in any letter case, names the
+// device rather than a file.
+var windowsDeviceNames = []string{
+	"CON", "PRN", "AUX", "NUL",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+// isWindowsDeviceName reports whether value's base name (the part before the first
+// ".", or the whole value when it has none) is a reserved Windows device name,
+// compared case-insensitively: "CON", "con.txt" and "aux.tar.gz" are; "CONSOLE",
+// "COM10" and "nul-check" are not.
+func isWindowsDeviceName(value string) bool {
+	base, _, _ := strings.Cut(value, ".")
+	for _, name := range windowsDeviceNames {
+		if strings.EqualFold(base, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateLeafField validates a single path component that must not contain
-// any directory separators or traversal sequences.
+// any directory separators or traversal sequences, and that every supported
+// operating system can hold as one file name.
 //
-// Rejects: "/", "\", "..", "." (single dot), null bytes, leading/trailing
-// whitespace, leading dot, trailing dot or space, absolute paths, and
-// Windows drive letters. Empty string is allowed — callers enforce non-emptiness
-// when required.
+// Rejects, on every OS: "/", "\", "..", "." (single dot), null bytes,
+// leading/trailing whitespace, leading dot, trailing dot or space, absolute
+// paths, Windows drive letters, any of the characters : * ? < > | " anywhere,
+// and a reserved Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9)
+// as the base name before the first ".", in any letter case, with or without an
+// extension. Empty string is allowed — callers enforce non-emptiness when required.
 func ValidateLeafField(fieldName, value string) error {
 	if value == "" {
 		return nil
@@ -44,8 +74,21 @@ func ValidateLeafField(fieldName, value string) error {
 	if filepath.IsAbs(value) {
 		return fmt.Errorf("invalid %s %q: must not be an absolute path", fieldName, sanitize(value))
 	}
+	return validateWindowsFileName(fieldName, value)
+}
+
+// validateWindowsFileName refuses, on every OS, a value Windows cannot hold as one
+// file name: a drive-letter prefix, any of windowsForbiddenChars, or a reserved
+// device name as its base name.
+func validateWindowsFileName(fieldName, value string) error {
 	if windowsDriveRE.MatchString(value) {
 		return fmt.Errorf("invalid %s %q: must not contain a Windows drive letter", fieldName, sanitize(value))
+	}
+	if strings.ContainsAny(value, windowsForbiddenChars) {
+		return fmt.Errorf("invalid %s %q: must not contain any of the characters %s", fieldName, sanitize(value), windowsForbiddenChars)
+	}
+	if isWindowsDeviceName(value) {
+		return fmt.Errorf("invalid %s %q: must not be a reserved device name", fieldName, sanitize(value))
 	}
 	return nil
 }
