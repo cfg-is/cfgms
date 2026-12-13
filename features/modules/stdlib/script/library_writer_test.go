@@ -925,6 +925,14 @@ type faultStore struct {
 	readArmed     atomic.Bool
 	// armReadOnLatestWrite sets readArmed once a latest entry has been written.
 	armReadOnLatestWrite bool
+	// failAfterWrite: the failing write reaches the real store first, so the
+	// entry is stored although the caller sees errInjectedStoreFailure.
+	failAfterWrite bool
+	// armReadOnFailedWrite sets readArmed once the failing write has landed.
+	armReadOnFailedWrite bool
+	// landOnFailedWrite, with failAfterWrite, is the entry the failing write
+	// stores instead of the caller's: another request's record.
+	landOnFailedWrite *cfgconfig.ConfigEntry
 }
 
 func newFaultStore(t *testing.T) *faultStore {
@@ -941,6 +949,18 @@ func (s *faultStore) AtomicLockRoot() string {
 
 func (s *faultStore) StoreConfig(ctx context.Context, e *cfgconfig.ConfigEntry) error {
 	if s.writeArmed.Load() && e.Key != nil && e.Key.Scope == s.failWriteScope {
+		if s.failAfterWrite {
+			landed := e
+			if s.landOnFailedWrite != nil {
+				landed = s.landOnFailedWrite
+			}
+			if err := s.ConfigStore.StoreConfig(ctx, landed); err != nil {
+				return err
+			}
+			if s.armReadOnFailedWrite {
+				s.readArmed.Store(true)
+			}
+		}
 		return errInjectedStoreFailure
 	}
 	if err := s.ConfigStore.StoreConfig(ctx, e); err != nil {
@@ -993,6 +1013,7 @@ func TestPublish_LatestWriteFailureIsPublishIncomplete(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPublishIncomplete)
 	assert.ErrorIs(t, err, errInjectedStoreFailure, "the cause is kept")
+	assert.False(t, errors.Is(err, ErrVersionAlreadyStored), "this request wrote the version")
 	assert.Nil(t, res.Script)
 	assertStoredVersion(t, tenantRepo, "hello", "1.0.0", in.Content)
 	assert.Nil(t, rawEntry(t, store, publishTenant, "hello", "latest"), "latest did not move")
@@ -1039,6 +1060,7 @@ func TestPublish_ReadBackFailureIsPublishIncomplete(t *testing.T) {
 	_, err = tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{BeforeStore: noAudit})
 	assert.ErrorIs(t, err, ErrPublishIncomplete)
 	assert.ErrorIs(t, err, errInjectedStoreFailure)
+	assert.False(t, errors.Is(err, ErrVersionAlreadyStored), "this request wrote the version")
 
 	store.readArmed.Store(false)
 	assertStoredVersion(t, tenantRepo, "hello", "1.0.0", in.Content)
@@ -1058,6 +1080,138 @@ func TestPublish_VersionWriteFailureIsNotPublishIncomplete(t *testing.T) {
 	assert.ErrorIs(t, err, errInjectedStoreFailure)
 	assert.False(t, errors.Is(err, ErrPublishIncomplete), "got %v", err)
 	assertLibraryEmpty(t, store, publishTenant)
+}
+
+// A version write that returned an error after it landed completes the publish:
+// the entry is read again and holds this request's own bytes.
+func TestPublish_VersionWriteErrorAfterWriteCompletesPublish(t *testing.T) {
+	store := newFaultStore(t)
+	store.failWriteScope = "1.0.0"
+	store.failAfterWrite = true
+	store.writeArmed.Store(true)
+	tenantRepo, err := NewTenantScriptRepository(store)
+	require.NoError(t, err)
+	in := publishInput("hello", "1.0.0", "echo hi\n")
+
+	res, err := tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{BeforeStore: noAudit})
+	require.NoError(t, err)
+	assert.True(t, res.Created)
+	require.NotNil(t, res.Script)
+	assert.Equal(t, in.Content, res.Script.Content)
+	assertStoredVersion(t, tenantRepo, "hello", "1.0.0", in.Content)
+	assertLatestVersion(t, tenantRepo, "hello", "1.0.0")
+}
+
+// A version write that errored and whose entry cannot be read again leaves the
+// outcome unknown: not an incomplete publish, with both errors kept.
+func TestPublish_VersionWriteOutcomeUnknown(t *testing.T) {
+	store := newFaultStore(t)
+	store.failWriteScope = "1.0.0"
+	store.failAfterWrite = true
+	store.failReadScope = "1.0.0"
+	store.armReadOnFailedWrite = true
+	store.writeArmed.Store(true)
+	tenantRepo, err := NewTenantScriptRepository(store)
+	require.NoError(t, err)
+
+	res, err := tenantRepo.Publish(context.Background(), publishTenant, publishInput("hello", "1.0.0", "echo hi\n"), PublishOptions{BeforeStore: noAudit})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrPublishOutcomeUnknown), "got %v", err)
+	assert.False(t, errors.Is(err, ErrPublishIncomplete), "got %v", err)
+	assert.ErrorIs(t, err, errInjectedStoreFailure)
+	assert.Nil(t, res.Script)
+}
+
+// An identical publish that stored the version inside BeforeStore leaves this
+// request's latest write failing as an incomplete publish whose version another
+// request stored.
+func TestPublish_LostIdenticalRaceIncompleteIsAlreadyStored(t *testing.T) {
+	store := newFaultStore(t)
+	store.failWriteScope = "latest"
+	tenantRepo, err := NewTenantScriptRepository(store)
+	require.NoError(t, err)
+	in := publishInput("race", "1.0.0", "echo outer\n")
+
+	_, err = tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{
+		BeforeStore: func(*VersionedScript) error {
+			inner, innerErr := tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{BeforeStore: noAudit})
+			require.NoError(t, innerErr)
+			require.True(t, inner.Created, "the inner publish wins the race")
+			require.NoError(t, store.DeleteConfig(context.Background(), &cfgconfig.ConfigKey{
+				TenantID: publishTenant, Namespace: "scripts", Name: "race", Scope: "latest",
+			}))
+			store.writeArmed.Store(true)
+			return nil
+		},
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrPublishIncomplete), "got %v", err)
+	assert.True(t, errors.Is(err, ErrVersionAlreadyStored), "got %v", err)
+	assert.ErrorIs(t, err, errInjectedStoreFailure, "the latest write is the cause")
+	assertStoredVersion(t, tenantRepo, "race", "1.0.0", in.Content)
+}
+
+// A version write that returned an error while another request's record landed in
+// the entry is settled as a lost race: an identical record is already stored, a
+// different one is refused.
+func TestPublish_VersionWriteErrorWithAnotherRecordStored(t *testing.T) {
+	cases := []struct {
+		name         string
+		otherContent string
+		wantErr      error
+	}{
+		{"identical record", "echo hi\n", nil},
+		{"different content", "echo other\n", ErrVersionExists},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFaultStore(t)
+			tenantRepo, err := NewTenantScriptRepository(store)
+			require.NoError(t, err)
+			_, err = tenantRepo.Publish(context.Background(), "tenant-b", publishInput("hello", "1.0.0", tc.otherContent), PublishOptions{BeforeStore: noAudit})
+			require.NoError(t, err)
+			other := rawEntry(t, store, "tenant-b", "hello", "1.0.0")
+			require.NotNil(t, other)
+			otherKey := *other.Key
+			otherKey.TenantID = publishTenant
+			other.Key = &otherKey
+			store.failWriteScope = "1.0.0"
+			store.failAfterWrite = true
+			store.landOnFailedWrite = other
+			store.writeArmed.Store(true)
+
+			res, err := tenantRepo.Publish(context.Background(), publishTenant, publishInput("hello", "1.0.0", "echo hi\n"), PublishOptions{BeforeStore: noAudit})
+			assertStoredVersion(t, tenantRepo, "hello", "1.0.0", tc.otherContent)
+			if tc.wantErr != nil {
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, tc.wantErr), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.False(t, res.Created, "another request stored the version")
+			assertLatestVersion(t, tenantRepo, "hello", "1.0.0")
+		})
+	}
+}
+
+// The read-back failing after an identical re-publish repaired latest is an
+// incomplete publish of a version this request did not write.
+func TestPublish_ReadBackFailureOfExistingVersionIsAlreadyStored(t *testing.T) {
+	store := newFaultStore(t)
+	tenantRepo, err := NewTenantScriptRepository(store)
+	require.NoError(t, err)
+	in := publishInput("hello", "1.0.0", "echo hi\n")
+	mustPublish(t, tenantRepo, in)
+	require.NoError(t, store.DeleteConfig(context.Background(), &cfgconfig.ConfigKey{
+		TenantID: publishTenant, Namespace: "scripts", Name: "hello", Scope: "latest",
+	}))
+	store.failReadScope = "1.0.0"
+	store.armReadOnLatestWrite = true
+
+	_, err = tenantRepo.Publish(context.Background(), publishTenant, in, PublishOptions{BeforeStore: noAudit})
+	assert.ErrorIs(t, err, ErrPublishIncomplete)
+	assert.ErrorIs(t, err, ErrVersionAlreadyStored)
+	assert.ErrorIs(t, err, errInjectedStoreFailure)
 }
 
 // Once BeforeStore has recorded the publish, a cancelled caller context does not

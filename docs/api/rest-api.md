@@ -731,10 +731,12 @@ Publishes a version; the script id is the path `{id}`. When `metadata.id` is pre
 
 **Audit.** A new version stores the high-severity audit event `script.publish` (result `success`, details `id`, `version`, `content_hash`, `signed`, `actor`) in the audit store before anything is stored. If the event cannot be stored the response is `500` `AUDIT_UNAVAILABLE` and nothing is stored. A follow-up `script.publish` event, written after that first event, always carries the detail `outcome`:
 
-- Result `failure` with `outcome` set to the response status: this request stored nothing (the version write failed, or another node stored a different version under the same number first and the response is `409`).
-- Result `success` with `outcome` `already_stored`: a concurrent identical publish stored the version after this request's first event; the response is `200` with `"created": false`.
+- Result `failure` with `outcome` set to the response status: this request stored nothing (the version write failed and the controller found nothing stored, or another node stored a different version under the same number first and the response is `409`).
+- Result `success` with `outcome` `already_stored`: a concurrent identical publish stored the version after this request's first event; the response is `200` with `"created": false`, or `500` `PUBLISH_INCOMPLETE` when the publish then fails after the store.
 
-A failure after the version is stored with this request's content (moving `latest` or reading the stored version back) writes no follow-up event, because the first event is true; the response is `500` `PUBLISH_INCOMPLETE` and `latest` may not have moved. Repeat the identical publish to finish: it answers `200` with `"created": false` and moves `latest` when the version is the highest. A re-publish of a version that was already stored before the request writes no event. Follow-up events are best effort. The library is the record of whether a version exists: check a lone success event against it.
+A version write that returned an error but did land is found by reading the version back: the publish completes like any new version (`201`, `"created": true`, no follow-up event). When the controller cannot tell whether the version write landed, the response is `500` `PUBLISH_OUTCOME_UNKNOWN` and no follow-up event is written; repeat the identical publish to settle it, which answers `201` when nothing was stored and `200` with `"created": false` when the version was stored.
+
+A failure after this request stored the version (moving `latest` or reading the stored version back) writes no follow-up event, because the first event is true; the response is `500` `PUBLISH_INCOMPLETE` and `latest` may not have moved. Repeat the identical publish to finish: it answers `200` with `"created": false` and moves `latest` when the version is the highest. A re-publish of a version that was already stored before the request writes no event. Follow-up events are best effort. The library is the record of whether a version exists: check a lone success event against it.
 
 **Responses:**
 
@@ -747,7 +749,7 @@ A failure after the version is stored with this request's content (moving `lates
 | `403` | Missing permission, non-human channel, or `NO_TENANT_SCOPE` |
 | `409` | `VERSION_EXISTS` |
 | `413` | `REQUEST_TOO_LARGE` |
-| `500` | `AUDIT_UNAVAILABLE` (nothing stored), `PUBLISH_INCOMPLETE` (the version is stored, `latest` may not have moved; repeat the identical publish to finish) or `INTERNAL_ERROR` |
+| `500` | `AUDIT_UNAVAILABLE` (nothing stored), `PUBLISH_INCOMPLETE` (the version is stored, `latest` may not have moved; repeat the identical publish to finish), `PUBLISH_OUTCOME_UNKNOWN` (the controller cannot tell whether the version was stored; repeat the identical publish to settle it) or `INTERNAL_ERROR` |
 | `503` | The controller has no script library that can publish, or its store cannot make the write atomic across controller nodes |
 
 ### Signed Action Envelope
@@ -855,9 +857,9 @@ The controller reads the script once, from the library of the tenant the run act
 | 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
 | 403 | `API_SCOPE_TENANT_MISMATCH` | The script declares a required API scope and the selector matched a steward outside the tenant the run acts in; no run is created |
 | 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
-| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, any of the characters `: * ? < > \| "` (a drive-letter prefix included), a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any letter case, with or without an extension), or a length that does not fit one 255-byte file name together with the version). This holds on every operating system and every config store, and the library is not read for such an id; no run is created |
-| 500 | `INTERNAL_ERROR` | The library could not be read, for a reason other than the script not existing (for example a stored version that cannot be parsed or fails its integrity check). The message is the generic `Failed to read script`; the cause is logged on the controller only. No run is created |
-| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library could not be read: its store failed the read before it returned a stored version (a stored version that was read and cannot be used is the `500` above). The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
+| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, any of the characters `: * ? < > \| "` (a drive-letter prefix included), a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any letter case, with or without an extension), or a length that does not fit one 255-byte file name together with the version). This holds on every operating system and every config store, and the library is not read for such an id. It is also the answer when the stored script version reads back with no metadata or no version; no run is created |
+| 500 | `INTERNAL_ERROR` | The run could not be created after the script was read. The message is the generic `Failed to create run`; the cause is logged on the controller only |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library could not be read: its store failed the read, or a stored version does not parse or fails its integrity check. The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
