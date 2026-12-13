@@ -88,6 +88,7 @@ func generateTestBundleWithRSA(t *testing.T, dir string) string {
 func generateTestSigningCredential(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
+	ownByCurrentUser(t, dir)
 	overrideCredentialsDir(t, dir)
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
