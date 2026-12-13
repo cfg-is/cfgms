@@ -74,6 +74,7 @@ func newBindEnv(t *testing.T) *bindEnv {
 	require.NoError(t, err)
 
 	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
 	origCredDir := credentialsDirFn
 	credentialsDirFn = func() (string, error) { return credDir, nil }
 	t.Cleanup(func() { credentialsDirFn = origCredDir })

@@ -29,6 +29,7 @@ func overrideCredentialsDir(t *testing.T, dir string) {
 
 func TestCredentialStore_StoreAndLoad(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -49,6 +50,7 @@ func TestCredentialStore_StoreAndLoad(t *testing.T) {
 // unencrypted on disk.
 func TestCredentialStore_NoPlaintextOnDisk(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -124,6 +126,7 @@ func TestCredentialStore_DirectoryCreatedAt0700(t *testing.T) {
 
 func TestCredentialStore_EncFileCreatedAt0600(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -143,6 +146,7 @@ func TestCredentialStore_EncFileCreatedAt0600(t *testing.T) {
 
 func TestCredentialStore_LoadMissingReturnsErrLocked(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -155,6 +159,7 @@ func TestCredentialStore_LoadMissingReturnsErrLocked(t *testing.T) {
 
 func TestCredentialStore_LockIsNoop(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -167,6 +172,7 @@ func TestCredentialStore_LockIsNoop(t *testing.T) {
 
 func TestCredentialStore_MultipleCredentials(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -202,6 +208,7 @@ func TestCredentialStore_ConstructorErrorOnBadDir(t *testing.T) {
 
 func TestCredentialStore_StoreRejectsTraversalName(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -216,6 +223,7 @@ func TestCredentialStore_StoreRejectsTraversalName(t *testing.T) {
 
 func TestCredentialStore_LoadRejectsTraversalName(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -230,6 +238,7 @@ func TestCredentialStore_LoadRejectsTraversalName(t *testing.T) {
 
 func TestCredentialStore_OverwriteExisting(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 
 	store, err := newCredentialStore()
@@ -316,6 +325,7 @@ func TestCredentialStore_LoadReportsEachStoreFailureDistinctly(t *testing.T) {
 	for _, c := range storeBlobCases() {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
+			ownByCurrentUser(t, dir)
 			overrideCredentialsDir(t, dir)
 			store, err := newCredentialStore()
 			require.NoError(t, err)
@@ -329,7 +339,9 @@ func TestCredentialStore_LoadReportsEachStoreFailureDistinctly(t *testing.T) {
 
 // TestCredentialStore_LoadMissingKeepsGenericHint keeps the missing-file path as it was.
 func TestCredentialStore_LoadMissingKeepsGenericHint(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
 
@@ -346,6 +358,7 @@ func TestSignCommandContent_SurfacesStoreFailure(t *testing.T) {
 	for _, c := range storeBlobCases() {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
+			ownByCurrentUser(t, dir)
 			overrideCredentialsDir(t, dir)
 			// Create the store first so the salt exists, then place the blob.
 			_, err := newCredentialStore()
@@ -362,6 +375,7 @@ func TestSignCommandContent_SurfacesStoreFailure(t *testing.T) {
 
 func TestCredentialStore_ListFiltersByPrefixAndSorts(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
@@ -389,7 +403,9 @@ func TestCredentialStore_ListFiltersByPrefixAndSorts(t *testing.T) {
 }
 
 func TestCredentialStore_ListRejectsPathPrefix(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
 
@@ -401,6 +417,7 @@ func TestCredentialStore_ListRejectsPathPrefix(t *testing.T) {
 
 func TestCredentialStore_DeleteRemovesFile(t *testing.T) {
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
@@ -421,7 +438,9 @@ func TestCredentialStore_DeleteRemovesFile(t *testing.T) {
 }
 
 func TestCredentialStore_DeleteRejectsTraversalName(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
 
@@ -435,6 +454,7 @@ func TestCredentialStore_DeleteRefusesSymlink(t *testing.T) {
 		t.Skip("creating symlinks on Windows needs a privilege the CI runner does not guarantee; Store's symlink refusal is covered by the same Lstat check")
 	}
 	tmpDir := t.TempDir()
+	ownByCurrentUser(t, tmpDir)
 	overrideCredentialsDir(t, tmpDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
@@ -455,7 +475,9 @@ func TestCredentialStore_DeleteRefusesSymlink(t *testing.T) {
 }
 
 func TestCredentialStore_Exists(t *testing.T) {
-	overrideCredentialsDir(t, t.TempDir())
+	credDir := t.TempDir()
+	ownByCurrentUser(t, credDir)
+	overrideCredentialsDir(t, credDir)
 	store, err := newCredentialStore()
 	require.NoError(t, err)
 	ctx := context.Background()

@@ -559,12 +559,17 @@ func TestScriptPublish_ApprovesNothing(t *testing.T) {
 // given scope ("1.0.0" is the version entry, "latest" the pointer). It is the only
 // way to reach the store-failure paths of a publish and does not imitate any store
 // behaviour. It passes AtomicLockRoot through, or CreateIfAbsent would fail earlier
-// with ErrNoAtomicLockDir. When healed is set and true, the write passes.
+// with ErrNoAtomicLockDir. When healed is set and true, the write passes. When
+// landed is set, the failing write reaches the real store first, so the entry is
+// stored although the caller sees the error; failReadAfterLanding then also fails
+// every read of that entry once it has landed.
 type writeFailStore struct {
 	cfgconfig.ConfigStore
-	name   string
-	scope  string
-	healed *atomic.Bool
+	name                 string
+	scope                string
+	healed               *atomic.Bool
+	landed               *atomic.Bool
+	failReadAfterLanding bool
 }
 
 func (c writeFailStore) AtomicLockRoot() string {
@@ -574,9 +579,22 @@ func (c writeFailStore) AtomicLockRoot() string {
 func (c writeFailStore) StoreConfig(ctx context.Context, e *cfgconfig.ConfigEntry) error {
 	failing := c.healed == nil || !c.healed.Load()
 	if failing && e.Key != nil && e.Key.Name == c.name && e.Key.Scope == c.scope {
+		if c.landed != nil {
+			if err := c.ConfigStore.StoreConfig(ctx, e); err != nil {
+				return err
+			}
+			c.landed.Store(true)
+		}
 		return errors.New("backend unavailable")
 	}
 	return c.ConfigStore.StoreConfig(ctx, e)
+}
+
+func (c writeFailStore) GetConfig(ctx context.Context, key *cfgconfig.ConfigKey) (*cfgconfig.ConfigEntry, error) {
+	if c.failReadAfterLanding && c.landed != nil && c.landed.Load() && key != nil && key.Name == c.name && key.Scope == c.scope {
+		return nil, errors.New("backend unavailable")
+	}
+	return c.ConfigStore.GetConfig(ctx, key)
 }
 
 // A failure to write the version entry after the pre-store event answers 500 and
@@ -689,6 +707,94 @@ func TestScriptPublish_ConcurrentIdenticalPublishWritesAlreadyStored(t *testing.
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.False(t, dataOf[ScriptPublishResponse](t, rec).Created)
 	require.NotNil(t, f.stored(t, runMSP, "race", "latest"))
+
+	events := f.publishAudit(t, runMSP)
+	require.Len(t, events, 2)
+	var followUps int
+	for _, e := range events {
+		assert.Equal(t, business.AuditResultSuccess, e.Result)
+		if e.Details["outcome"] != nil {
+			followUps++
+			assert.Equal(t, "already_stored", e.Details["outcome"])
+		}
+	}
+	assert.Equal(t, 1, followUps)
+}
+
+// A version write that landed and then returned an error completes the publish:
+// 201 created:true, and no failure event says nothing was stored.
+func TestScriptPublish_StoreErrorAfterWriteCompletesPublish(t *testing.T) {
+	f := newScriptPublishFixture(t)
+	failing, err := script.NewTenantScriptRepository(writeFailStore{ConfigStore: f.cs, name: "landed", scope: "1.0.0", landed: &atomic.Bool{}})
+	require.NoError(t, err)
+	f.srv.SetScriptRepository(failing)
+
+	rec := f.publishIn(t, runMSP, publishInput("landed", "1.0.0", silentBody))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.True(t, dataOf[ScriptPublishResponse](t, rec).Created)
+	assert.NotContains(t, rec.Body.String(), "backend unavailable")
+	vs := f.stored(t, runMSP, "landed", "1.0.0")
+	require.NotNil(t, vs, "the version is in the library")
+	assert.Equal(t, silentBody, vs.Content)
+	require.NotNil(t, f.stored(t, runMSP, "landed", "latest"))
+
+	events := f.publishAudit(t, runMSP)
+	require.Len(t, events, 1)
+	assert.Equal(t, business.AuditResultSuccess, events[0].Result)
+	assert.NotContains(t, events[0].Details, "outcome")
+}
+
+// When the version write errored and the entry cannot be read again, the answer is
+// 500 PUBLISH_OUTCOME_UNKNOWN with no store text, and no follow-up event claims
+// either outcome.
+func TestScriptPublish_OutcomeUnknownWritesNoFailureEvent(t *testing.T) {
+	f := newScriptPublishFixture(t)
+	failing, err := script.NewTenantScriptRepository(writeFailStore{
+		ConfigStore: f.cs, name: "unknown", scope: "1.0.0", landed: &atomic.Bool{}, failReadAfterLanding: true,
+	})
+	require.NoError(t, err)
+	f.srv.SetScriptRepository(failing)
+
+	rec := f.publishIn(t, runMSP, publishInput("unknown", "1.0.0", silentBody))
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "PUBLISH_OUTCOME_UNKNOWN", codeOf(t, rec))
+	assert.NotContains(t, rec.Body.String(), "backend unavailable", "the store error is not echoed")
+
+	events := f.publishAudit(t, runMSP)
+	require.Len(t, events, 1)
+	assert.Equal(t, business.AuditResultSuccess, events[0].Result)
+	assert.NotContains(t, events[0].Details, "outcome")
+}
+
+// When another request stored the identical version before this request's write and
+// the latest write then fails, the answer is 500 PUBLISH_INCOMPLETE and a follow-up
+// success event with outcome already_stored says this request stored nothing.
+func TestScriptPublish_ConcurrentIdenticalIncompleteWritesAlreadyStored(t *testing.T) {
+	f := newScriptPublishFixture(t)
+	in := publishInput("race", "1.0.0", silentBody)
+	require.Equal(t, http.StatusCreated, f.publishIn(t, runOther, in).Code)
+	prepared, err := f.cs.GetConfig(context.Background(), &cfgconfig.ConfigKey{
+		TenantID: runOther, Namespace: "scripts", Name: "race", Scope: "1.0.0",
+	})
+	require.NoError(t, err)
+	plant := *prepared
+	plantKey := *prepared.Key
+	plantKey.TenantID = runMSP
+	plant.Key = &plantKey
+
+	racing, err := script.NewTenantScriptRepository(raceStore{
+		ConfigStore: writeFailStore{ConfigStore: f.cs, name: "race", scope: "latest"},
+		plant:       &plant,
+		reads:       &atomic.Int32{},
+	})
+	require.NoError(t, err)
+	f.srv.SetScriptRepository(racing)
+
+	rec := f.publishIn(t, runMSP, in)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "PUBLISH_INCOMPLETE", codeOf(t, rec))
+	assert.NotNil(t, f.stored(t, runMSP, "race", "1.0.0"), "the identical version is in the library")
+	assert.Nil(t, f.stored(t, runMSP, "race", "latest"), "latest did not move")
 
 	events := f.publishAudit(t, runMSP)
 	require.Len(t, events, 2)

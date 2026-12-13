@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-//go:build integration
-
-package integration
+package database
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"testing"
 	"time"
 
@@ -17,47 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/session"
-	"github.com/cfgis/cfgms/pkg/storage/providers/database"
-	"github.com/cfgis/cfgms/pkg/testutil"
 )
-
-// testPostgresConfig returns a database provider config for the test Postgres instance.
-// The test is skipped if the instance is not reachable.
-func testPostgresConfig(t *testing.T) map[string]interface{} {
-	t.Helper()
-	password := testutil.GetTestDBPassword()
-	if password == "" {
-		t.Skip("No test Postgres password available (CFGMS_TEST_DB_PASSWORD not set)")
-	}
-	port := 5432
-	if portStr := os.Getenv("CFGMS_TEST_DB_PORT"); portStr != "" {
-		if p, err := strconv.Atoi(portStr); err == nil {
-			port = p
-		}
-	}
-	return map[string]interface{}{
-		"host":     "localhost",
-		"port":     port,
-		"database": "cfgms_test",
-		"username": "cfgms_test",
-		"password": password,
-		"sslmode":  "disable",
-	}
-}
-
-// newClusterSessionTokenStore opens a DatabaseSessionTokenStore backed by the test
-// Postgres instance. Skips if the instance is not reachable.
-func newClusterSessionTokenStore(t *testing.T) *database.DatabaseSessionTokenStore {
-	t.Helper()
-	cfg := testPostgresConfig(t)
-	p := &database.DatabaseProvider{}
-	store, err := p.CreateSessionTokenStore(cfg)
-	if err != nil {
-		t.Skipf("Postgres session token store not available: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	return store
-}
 
 // TestSessionTokenCrossNodeRoundTrip validates the four-step cross-node property
 // required by AC #4 of Issue #2775:
@@ -71,7 +27,7 @@ func newClusterSessionTokenStore(t *testing.T) *database.DatabaseSessionTokenSto
 // Both managers share the same *DatabaseSessionTokenStore, which simulates two controller
 // processes pointing at the same Postgres DSN without needing two full controller processes.
 func TestSessionTokenCrossNodeRoundTrip(t *testing.T) {
-	sharedStore := newClusterSessionTokenStore(t)
+	sharedStore := newTestSessionTokenStore(t)
 	ctx := context.Background()
 
 	cfg := session.Config{
@@ -111,7 +67,7 @@ func TestSessionTokenCrossNodeRoundTrip(t *testing.T) {
 // TestSessionTokenCrossNodeIssuance is a simpler check: confirm that manager B can
 // validate a session issued by manager A when both share the Postgres store.
 func TestSessionTokenCrossNodeIssuance(t *testing.T) {
-	sharedStore := newClusterSessionTokenStore(t)
+	sharedStore := newTestSessionTokenStore(t)
 	ctx := context.Background()
 
 	cfg := session.Config{
@@ -135,7 +91,7 @@ func TestSessionTokenCrossNodeIssuance(t *testing.T) {
 // rejected by manager B after the grace window elapses — StampGraceExpiry must persist
 // the per-hash deadline into the shared store so peer nodes honour it.
 func TestSessionTokenCrossNodeGraceExpiry(t *testing.T) {
-	sharedStore := newClusterSessionTokenStore(t)
+	sharedStore := newTestSessionTokenStore(t)
 	ctx := context.Background()
 
 	cfg := session.Config{
