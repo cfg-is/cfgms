@@ -24,10 +24,12 @@ const lockWaitPragma = "_pragma=busy_timeout(15000)"
 // The database file is pre-created owner-only (see Prepare). The DSN carries a
 // 15000 ms busy_timeout, so every pooled connection waits up to that long for a
 // write lock instead of failing with SQLITE_BUSY; a PRAGMA run through the pool
-// would reach one connection only. An in-memory target (empty name, ":memory:",
-// or mode=memory) is pinned to one connection (see pinToOneConnection); for an
-// empty or ":memory:" name the caller's query is dropped. A failure to open the
-// first connection is returned here, not on first use.
+// would reach one connection only. An in-memory target (see isMemoryDSN: an
+// empty name, ":memory:", or a "file:" URI in which the last mode= parameter of
+// the query, which ends at "#", is memory) is pinned to one connection (see
+// pinToOneConnection); for an empty or ":memory:" name the caller's query is
+// dropped. A bare path is always a file, whatever its query holds. A failure to
+// open the first connection is returned here, not on first use.
 func Open(dsnOrPath string) (*sql.DB, error) {
 	dsn, inMemory := lockWaitDSN(dsnOrPath)
 	if err := Prepare(dsn); err != nil {
@@ -59,7 +61,41 @@ func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
 	if strings.Contains(dsnOrPath, "?") {
 		sep = "&"
 	}
-	return dsnOrPath + sep + lockWaitPragma, strings.Contains(dsnOrPath, "mode=memory")
+	return dsnOrPath + sep + lockWaitPragma, isMemoryDSN(dsnOrPath)
+}
+
+// isMemoryDSN reports whether SQLite opens dsnOrPath as an in-memory database:
+// its name is empty or ":memory:", or it is a "file:" URI whose last mode=
+// query parameter is exactly "memory". Text elsewhere (a directory named
+// "mode=memory", a parameter after "#") does not count, and neither does the
+// query of a bare path: the driver cuts that query off and opens the rest as a
+// plain file name. Prepare and lockWaitDSN both decide with this function, so
+// a file is never left to SQLite's default mode while Open treats it as a file.
+func isMemoryDSN(dsnOrPath string) bool {
+	if name := fileName(dsnOrPath); name == "" || name == ":memory:" {
+		return true
+	}
+	return uriMode(dsnOrPath) == "memory"
+}
+
+// uriMode returns the value of the last mode= parameter of a "file:" URI, read
+// as SQLite reads it: the query starts after the first "?", ends at the first
+// "#", and a later parameter overrides an earlier one. It returns "" for a bare
+// path or a URI without a mode= parameter.
+func uriMode(dsnOrPath string) string {
+	uri, ok := strings.CutPrefix(dsnOrPath, "file:")
+	if !ok {
+		return ""
+	}
+	uri, _, _ = strings.Cut(uri, "#")
+	_, query, _ := strings.Cut(uri, "?")
+	mode := ""
+	for _, param := range strings.Split(query, "&") {
+		if v, ok := strings.CutPrefix(param, "mode="); ok {
+			mode = v
+		}
+	}
+	return mode
 }
 
 // pinToOneConnection pins db, a pool on an in-memory database, to a single,
@@ -98,18 +134,17 @@ func fileName(dsnOrPath string) string {
 
 // Prepare pre-creates the database file owner-only (0600) so that SQLite, which
 // gives the -wal and -shm side files the main file's mode, never creates any of
-// them world-readable. An existing file is left untouched. In-memory and empty
-// targets are ignored. Call it immediately before sql.Open("sqlite", ...).
-// Unix mode bits only; Windows ACLs are not handled here.
+// them world-readable. An existing file is left untouched. In-memory targets
+// (see isMemoryDSN: an empty name, ":memory:", or a "file:" URI in which the
+// last mode= parameter of the query, which ends at "#", is memory) are ignored;
+// every other DSN, a bare path with any query included, is a file. Call it
+// immediately before sql.Open("sqlite", ...). Unix mode bits only; Windows ACLs
+// are not handled here.
 func Prepare(dsnOrPath string) error {
-	if strings.Contains(dsnOrPath, "mode=memory") {
+	if isMemoryDSN(dsnOrPath) {
 		return nil
 	}
-	path := fileName(dsnOrPath)
-	if path == "" || path == ":memory:" {
-		return nil
-	}
-	path = filepath.Clean(path)
+	path := filepath.Clean(fileName(dsnOrPath))
 	// #nosec G304 -- operator-configured database path (storage config/DSN); same target sql.Open opens next
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
