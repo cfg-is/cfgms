@@ -75,13 +75,6 @@ func (c e2eConfig) GetManagedFields() []string    { return nil }
 // Windows autounattend E2E paths resolve their render-time secrets through it.
 // Not a mock — a real in-memory store seeded per test.
 
-func getenvDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
-
 // TestE2E_ProvisionWindows_ToStewardRegistered provisions a real Windows Server
 // VM from an ISO + autounattend on a cfg-lab Hyper-V host and asserts the
 // provisioning record reaches ready (set controller-side by the completion

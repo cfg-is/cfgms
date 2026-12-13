@@ -150,7 +150,7 @@ func testFactoryBasedLoggerInjection(t *testing.T) {
 
 	// Create factory with steward ID (enables injection)
 	testStewardID := "test-steward-integration"
-	moduleFactory := factory.NewWithStewardID(registry, errorConfig, testStewardID)
+	moduleFactory := factory.NewWithStewardID(registry, errorConfig, testStewardID, logging.NewNoopLogger())
 
 	// Test each core module through factory loading
 	coreModules := []string{"directory", "file", "firewall", "package", "script"}
@@ -192,7 +192,7 @@ func testIntegrationStructuredLogging(t *testing.T) {
 		ModuleLoadFailure: config.ActionFail,
 	}
 
-	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "integration-test-steward")
+	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "integration-test-steward", logging.NewNoopLogger())
 
 	// Load module through factory
 	module, err := moduleFactory.LoadModule("directory")
@@ -247,7 +247,7 @@ func testIntegrationTenantIsolation(t *testing.T) {
 		ModuleLoadFailure: config.ActionFail,
 	}
 
-	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "tenant-isolation-steward")
+	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "tenant-isolation-steward", logging.NewNoopLogger())
 
 	module, err := moduleFactory.LoadModule("script")
 	require.NoError(t, err, "factory should load script module")
@@ -306,7 +306,7 @@ func testFactoryInjectionStatus(t *testing.T) {
 		ModuleLoadFailure: config.ActionFail,
 	}
 
-	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "status-test-steward")
+	moduleFactory := factory.NewWithStewardID(registry, errorConfig, "status-test-steward", logging.NewNoopLogger())
 
 	// Load multiple modules
 	modules := []string{"directory", "file", "script"}
