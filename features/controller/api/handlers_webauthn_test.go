@@ -9,6 +9,9 @@
 //     LoadAndDelete), origin mismatch, RP-ID mismatch, client-supplied assurance field ignored,
 //     happy-path (HTTP 201, credential persisted) using W3C spec vectors
 //   - TOTP / AssuranceStrong separation (source-level grep — ADR-021 Decision 2)
+//   - Epic #6825: approved-key enrollment through the public enroll-key routes, with
+//     its registration policy gates, ceremony caps, approval expiry and forgery
+//     regressions (section "approved-key enrollment" below)
 //
 // Server setups are shared across related subtests to bound total test runtime on
 // 2-vCPU CI runners with race instrumentation: 4 setups instead of 9.
@@ -17,24 +20,35 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/metadata"
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/go-tpm/tpm2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -2849,4 +2863,1316 @@ func TestNewStoredCredential_CopiesAllFields(t *testing.T) {
 
 	in.Authenticator.AAGUID[0] ^= 0xff
 	assert.Equal(t, softauthn.AAGUID[0], got.AAGUID[0], "the stored AAGUID is a copy")
+}
+
+// ---------------------------------------------------------------------------
+// Approved-key enrollment (Epic #6825, ADR-021 Amendment 14, Decision 3): registration
+// of an agent's software authenticator by an approved public key, through the public
+// enroll-key routes, and the policy gates that registration passes, the ceremony caps,
+// approval expiry and forgery regressions. Every component is real: the account and
+// audit stores, the WebAuthn relying party, the handlers and the pkg/softauthn
+// authenticator the agent runs. The root agent ceremonies that need a software TPM are
+// in tpm_attestation_sim_linux_test.go.
+// ---------------------------------------------------------------------------
+
+const (
+	enrollKeyBeginPath  = "/api/v1/web/passkey/enroll-key/begin"
+	enrollKeyFinishPath = "/api/v1/web/passkey/enroll-key/finish"
+)
+
+// enrollKeyEnv is a controller with one account that approves an agent's public key, and
+// the agent's key. The approval is built the way the account-create path builds it
+// (newApprovedEnrollmentKey from a parsed signed enrollment request naming the account)
+// and stored through the real account store.
+type enrollKeyEnv struct {
+	t        *testing.T
+	server   *Server
+	key      *ecdsa.PrivateKey
+	credID   []byte
+	username string
+	tenantID string
+}
+
+type enrollKeySpec struct {
+	tenantID  string
+	rootScope bool
+	flag      bool // AllowSoftwareAuthenticator
+	disabled  bool
+	listed    []string
+	rootAgent bool // the root_agent_accounts setting
+}
+
+// permittedEnrollKeySpec is the spec of an account the software-authenticator policy permits.
+func permittedEnrollKeySpec() enrollKeySpec {
+	return enrollKeySpec{tenantID: "msp-a", flag: true, listed: []string{"msp-a"}}
+}
+
+// newEnrollKeyEnv builds the server and one approving account named "approved-agent".
+func newEnrollKeyEnv(t *testing.T, spec enrollKeySpec) *enrollKeyEnv {
+	t.Helper()
+	server := setupTestServer(t)
+	seedTenantTree(t, server)
+	wa, err := NewWebAuthnFromConfig(aaguidRPID, aaguidRPID, []string{aaguidOrigin})
+	require.NoError(t, err)
+	server.SetWebAuthn(wa)
+	server.SetSoftwareAuthenticatorTenants(spec.listed)
+	server.SetSoftwareAuthenticatorRootAgentAccounts(spec.rootAgent)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	credID := make([]byte, 32)
+	_, err = rand.Read(credID)
+	require.NoError(t, err)
+	env := &enrollKeyEnv{t: t, server: server, key: key, credID: credID, username: "approved-agent", tenantID: spec.tenantID}
+	env.addAccount(env.username, spec)
+	return env
+}
+
+// addAccount persists an account approving the env's key, from a request naming username.
+func (e *enrollKeyEnv) addAccount(username string, spec enrollKeySpec) {
+	e.t.Helper()
+	_, req, err := softauthn.NewEnrollmentRequest(e.key, aaguidRPID, username, e.credID)
+	require.NoError(e.t, err)
+	suffix := make([]byte, 8)
+	_, err = rand.Read(suffix)
+	require.NoError(e.t, err)
+	acct := &account{
+		ID: "acct-" + hex.EncodeToString(suffix), Username: username, TenantID: spec.tenantID,
+		RootScope: spec.rootScope, Disabled: spec.disabled, AllowSoftwareAuthenticator: spec.flag,
+		CreatedAt:   time.Now().UTC(),
+		ApprovedKey: newApprovedEnrollmentKey(req, "admin-id", time.Now(), time.Hour),
+	}
+	require.NoError(e.t, e.server.persistAccount(context.Background(), acct, "test"))
+	dropAccountCache(e.server)
+}
+
+// authenticatorWith is the agent's authenticator for the env's credential ID: packed
+// self attestation, as the agent sends it, then mutate.
+func (e *enrollKeyEnv) authenticatorWith(signer crypto.Signer, mutate func(*softauthn.Config)) *softauthn.Authenticator {
+	e.t.Helper()
+	cfg := softauthn.Config{
+		Signer: signer, RPID: aaguidRPID, Origin: aaguidOrigin, CredentialID: e.credID, SelfAttest: true,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	a, err := softauthn.New(cfg)
+	require.NoError(e.t, err)
+	return a
+}
+
+func (e *enrollKeyEnv) authenticator(signer crypto.Signer, aaguid *[16]byte) *softauthn.Authenticator {
+	e.t.Helper()
+	return e.authenticatorWith(signer, func(c *softauthn.Config) { c.AAGUID = aaguid })
+}
+
+func enrollKeyNonce(t *testing.T) string {
+	t.Helper()
+	n := make([]byte, 32)
+	_, err := rand.Read(n)
+	require.NoError(t, err)
+	return base64.RawURLEncoding.EncodeToString(n)
+}
+
+func (e *enrollKeyEnv) request(path, nonce string, body []byte) *http.Request {
+	return e.requestAs(e.username, path, nonce, body)
+}
+
+func (e *enrollKeyEnv) requestAs(username, path, nonce string, body []byte) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req.Header.Set(enrollmentAccountHeader, username)
+	req.Header.Set(enrollmentCredentialHeader, base64.RawURLEncoding.EncodeToString(e.credID))
+	req.Header.Set(enrollmentCeremonyHeader, nonce)
+	return req
+}
+
+func (e *enrollKeyEnv) begin(nonce string) *httptest.ResponseRecorder {
+	return e.beginAs(e.username, nonce)
+}
+
+func (e *enrollKeyEnv) beginAs(username, nonce string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.server.handleEnrollKeyBegin(rec, e.requestAs(username, enrollKeyBeginPath, nonce, nil))
+	return rec
+}
+
+func (e *enrollKeyEnv) finish(nonce string, body []byte) *httptest.ResponseRecorder {
+	return e.finishAs(e.username, nonce, body)
+}
+
+func (e *enrollKeyEnv) finishAs(username, nonce string, body []byte) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.server.handleEnrollKeyFinish(rec, e.requestAs(username, enrollKeyFinishPath, nonce, body))
+	return rec
+}
+
+// serve sends a request through the public router.
+func (e *enrollKeyEnv) serve(path, nonce string, body []byte) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.server.router.ServeHTTP(rec, e.request(path, nonce, body))
+	return rec
+}
+
+// ceremony runs begin and the authenticator's registration, returning the finish body.
+func (e *enrollKeyEnv) ceremony(nonce string, auth *softauthn.Authenticator) []byte {
+	e.t.Helper()
+	resp, err := auth.Register(beginData(e.t, e.begin(nonce)))
+	require.NoError(e.t, err)
+	return resp
+}
+
+// register runs a whole ceremony with the approved key and the CFGMS AAGUID.
+func (e *enrollKeyEnv) register() *httptest.ResponseRecorder {
+	e.t.Helper()
+	nonce := enrollKeyNonce(e.t)
+	return e.finish(nonce, e.ceremony(nonce, e.authenticator(e.key, nil)))
+}
+
+// pendingKey is the ceremony store key for nonce.
+func (e *enrollKeyEnv) pendingKey(nonce string) string {
+	e.t.Helper()
+	raw, err := base64.RawURLEncoding.DecodeString(nonce)
+	require.NoError(e.t, err)
+	return enrollKeyCeremonyID(e.username, e.credID, raw)
+}
+
+// storedAs reads username's account from the durable store.
+func (e *enrollKeyEnv) storedAs(username, tenantID string) *account {
+	e.t.Helper()
+	fresh, err := e.server.loadAccountFromStore(context.Background(), username, accountStorageTenant(tenantID))
+	require.NoError(e.t, err)
+	require.NotNil(e.t, fresh)
+	return fresh
+}
+
+// stored reads the approving account from the durable store.
+func (e *enrollKeyEnv) stored() *account {
+	e.t.Helper()
+	return e.storedAs(e.username, e.tenantID)
+}
+
+// requireApprovalKept asserts nothing was registered and the approval is still stored.
+func (e *enrollKeyEnv) requireApprovalKept() {
+	e.t.Helper()
+	acct := e.stored()
+	assert.Empty(e.t, acct.Credentials, "nothing is stored on refusal")
+	require.NotNil(e.t, acct.ApprovedKey, "a refusal leaves the approval in place")
+	assert.Equal(e.t, e.credID, acct.ApprovedKey.CredentialID)
+}
+
+// rewriteAttestation re-encodes the attestation object of a registration body by hand:
+// edit (when non-nil) changes the authenticator data, and stmt builds the attStmt of
+// format over the edited authenticator data and the client data hash.
+func rewriteAttestation(t *testing.T, body []byte, format string, edit func(authData []byte),
+	stmt func(authData, clientDataHash []byte) map[string]any) []byte {
+	t.Helper()
+	var resp protocol.CredentialCreationResponse
+	require.NoError(t, json.Unmarshal(body, &resp))
+	var obj struct {
+		Fmt      string         `cbor:"fmt"`
+		AttStmt  map[string]any `cbor:"attStmt"`
+		AuthData []byte         `cbor:"authData"`
+	}
+	require.NoError(t, webauthncbor.Unmarshal(resp.AttestationResponse.AttestationObject, &obj))
+	authData := append([]byte(nil), obj.AuthData...)
+	if edit != nil {
+		edit(authData)
+	}
+	cdHash := sha256.Sum256(resp.AttestationResponse.ClientDataJSON)
+	attObj, err := webauthncbor.Marshal(map[string]any{
+		"fmt":      format,
+		"attStmt":  stmt(authData, cdHash[:]),
+		"authData": authData,
+	})
+	require.NoError(t, err)
+	resp.AttestationResponse.AttestationObject = attObj
+	resp.AttestationResponse.AuthenticatorData = authData
+	out, err := json.Marshal(resp)
+	require.NoError(t, err)
+	return out
+}
+
+// signAttestation is key's ES256 signature over authData || clientDataHash, the bytes a
+// packed attestation signs.
+func signAttestation(t *testing.T, key *ecdsa.PrivateKey, authData, clientDataHash []byte) []byte {
+	t.Helper()
+	digest := sha256.Sum256(append(append([]byte(nil), authData...), clientDataHash...))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	require.NoError(t, err)
+	return sig
+}
+
+// reattestPacked rewrites a registration body: edit changes the authenticator data, and
+// the packed self attestation is signed again by key over the edited data, so the
+// library verifies the result and only the controller's own rules can refuse it.
+func reattestPacked(t *testing.T, body []byte, key *ecdsa.PrivateKey, edit func(authData []byte)) []byte {
+	t.Helper()
+	return rewriteAttestation(t, body, "packed", edit, func(authData, clientDataHash []byte) map[string]any {
+		return map[string]any{"alg": -7, "sig": signAttestation(t, key, authData, clientDataHash)}
+	})
+}
+
+// publicKeyOnlySigner holds only the approved public key: it signs with a key of its
+// own, as a forger who copied the public enrollment request must.
+type publicKeyOnlySigner struct {
+	public *ecdsa.PublicKey
+	own    *ecdsa.PrivateKey
+}
+
+func (p publicKeyOnlySigner) Public() crypto.PublicKey { return p.public }
+func (p publicKeyOnlySigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return p.own.Sign(r, digest, opts)
+}
+
+func TestEnrollKey_HappyPath_ThroughRouter(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	nonce := enrollKeyNonce(t)
+
+	begin := env.serve(enrollKeyBeginPath, nonce, nil)
+	resp, err := env.authenticator(env.key, nil).Register(beginData(t, begin))
+	require.NoError(t, err)
+	rec := env.serve(enrollKeyFinishPath, nonce, resp)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	acct := env.stored()
+	require.Len(t, acct.Credentials, 1)
+	cred := acct.Credentials[0]
+	assert.Equal(t, env.credID, cred.ID)
+	assert.True(t, cred.isSoftwareAuthenticator())
+	assert.Equal(t, "packed", cred.AttestationFormat, "the registration proved possession by self attestation")
+	_, req, err := softauthn.NewEnrollmentRequest(env.key, aaguidRPID, env.username, env.credID)
+	require.NoError(t, err)
+	approved := newApprovedEnrollmentKey(req, "admin-id", time.Now(), time.Hour)
+	assert.True(t, approved.matches(&cred), "the stored credential is the approved key")
+	assert.Nil(t, acct.ApprovedKey, "the approval is consumed in the durable store")
+	assert.Zero(t, env.server.passkeyEnrollKeyPending.Load(), "the finished ceremony released its slot")
+
+	details := auditDetailsFor(t, env.server, "account.passkey_enrolled")
+	assert.Equal(t, "approved_key", details["delivery_channel"])
+	assert.Equal(t, approved.Fingerprint, details["key_fingerprint"])
+	assert.Equal(t, base64.RawURLEncoding.EncodeToString(env.credID), details["credential_id"])
+	assert.NotContains(t, rec.Body.String(), "token")
+	assert.NotContains(t, begin.Body.String(), "token")
+}
+
+func TestEnrollKey_FreshChallengeAndSingleUseCeremony(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+
+	type challenge struct {
+		PublicKey struct {
+			Challenge string `json:"challenge"`
+		} `json:"publicKey"`
+	}
+	var c1, c2 challenge
+	n1, n2 := enrollKeyNonce(t), enrollKeyNonce(t)
+	o1, o2 := beginData(t, env.begin(n1)), beginData(t, env.begin(n2))
+	require.NoError(t, json.Unmarshal(o1, &c1))
+	require.NoError(t, json.Unmarshal(o2, &c2))
+	assert.NotEmpty(t, c1.PublicKey.Challenge)
+	assert.NotEqual(t, c1.PublicKey.Challenge, c2.PublicKey.Challenge, "every begin has a fresh challenge")
+
+	body1, err := env.authenticator(env.key, nil).Register(o1)
+	require.NoError(t, err)
+	body2, err := env.authenticator(env.key, nil).Register(o2)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusCreated, env.finish(n1, body1).Code)
+
+	replay := env.finish(n1, body1)
+	assert.Equal(t, http.StatusBadRequest, replay.Code)
+	assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, replay.Body.Bytes()), "a ceremony finishes once")
+
+	// The other ceremony is still pending but the approval is consumed.
+	late := env.finish(n2, body2)
+	assert.Equal(t, http.StatusUnauthorized, late.Code, late.Body.String())
+	assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, late.Body.Bytes()))
+	assert.Len(t, env.stored().Credentials, 1)
+}
+
+// A registration answers the challenge of the ceremony it was built for: finishing
+// ceremony 2 with the response to ceremony 1's challenge is refused.
+func TestEnrollKey_ChallengeIsBoundToItsCeremony(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	n1, n2 := enrollKeyNonce(t), enrollKeyNonce(t)
+	body1 := env.ceremony(n1, env.authenticator(env.key, nil))
+	require.Equal(t, http.StatusOK, env.begin(n2).Code)
+
+	rec := env.finish(n2, body1)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "WEBAUTHN_VERIFY_ERROR", errCode(t, rec.Body.Bytes()))
+	env.requireApprovalKept()
+
+	again := env.finish(n2, body1)
+	assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, again.Body.Bytes()), "the refused ceremony is consumed")
+
+	// The response is valid for its own ceremony.
+	ok := env.finish(n1, body1)
+	require.Equal(t, http.StatusCreated, ok.Code, ok.Body.String())
+	assert.Len(t, env.stored().Credentials, 1)
+}
+
+func TestEnrollKey_ExpiredCeremonyFails(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	nonce := enrollKeyNonce(t)
+	body := env.ceremony(nonce, env.authenticator(env.key, nil))
+
+	raw, ok := env.server.passkeyEnrollKeySessions.Load(env.pendingKey(nonce))
+	require.True(t, ok, "the ceremony is stored under the hash of username, credential ID and nonce")
+	raw.(*webAuthnPendingSession).expires = time.Now().Add(-time.Minute)
+
+	rec := env.finish(nonce, body)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "SESSION_EXPIRED", errCode(t, rec.Body.Bytes()))
+	env.requireApprovalKept()
+
+	again := env.finish(nonce, body)
+	assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, again.Body.Bytes()), "an expired ceremony is consumed too")
+}
+
+func TestEnrollKeyCeremonyID_LengthPrefixed(t *testing.T) {
+	id := enrollKeyCeremonyID("agent-a", []byte("cred"), []byte("nonce-0123456789"))
+	assert.Len(t, id, 64)
+	// Moving a byte between fields changes the ID.
+	assert.NotEqual(t, id, enrollKeyCeremonyID("agent-ac", []byte("red"), []byte("nonce-0123456789")))
+	assert.NotEqual(t, id, enrollKeyCeremonyID("agent-a", []byte("credn"), []byte("once-0123456789")))
+
+	h := sha256.New()
+	for _, part := range []string{"agent-a", "cred", "nonce-0123456789"} {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(part)))
+		h.Write(n[:])
+		h.Write([]byte(part))
+	}
+	assert.Equal(t, hex.EncodeToString(h.Sum(nil)), id)
+}
+
+func TestEnrollKey_DifferentKeySameCredentialIDIsRefused(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	attacker, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	nonce := enrollKeyNonce(t)
+	rec := env.finish(nonce, env.ceremony(nonce, env.authenticator(attacker, nil)))
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "ENROLLMENT_KEY_MISMATCH", errCode(t, rec.Body.Bytes()))
+	env.requireApprovalKept()
+
+	details := auditDetailsFor(t, env.server, policyDeniedAction)
+	assert.Equal(t, "enrollment_key_mismatch", details["reason"])
+
+	// The refused attempt did not consume the approval: the agent registers.
+	ok := env.register()
+	require.Equal(t, http.StatusCreated, ok.Code, ok.Body.String())
+	assert.Len(t, env.stored().Credentials, 1)
+}
+
+// The approved key registered under a credential ID other than the approved one is not
+// the approved authenticator.
+func TestEnrollKey_ApprovedKeyUnderOtherCredentialIDIsRefused(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	otherID := make([]byte, 32)
+	_, err := rand.Read(otherID)
+	require.NoError(t, err)
+	auth := env.authenticatorWith(env.key, func(c *softauthn.Config) { c.CredentialID = otherID })
+
+	nonce := enrollKeyNonce(t)
+	rec := env.finish(nonce, env.ceremony(nonce, auth))
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "ENROLLMENT_KEY_MISMATCH", errCode(t, rec.Body.Bytes()))
+	env.requireApprovalKept()
+	details := auditDetailsFor(t, env.server, policyDeniedAction)
+	assert.Equal(t, "enrollment_key_mismatch", details["reason"])
+}
+
+func TestEnrollKey_NonCFGMSAAGUIDIsRefused(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	nonce := enrollKeyNonce(t)
+	rec := env.finish(nonce, env.ceremony(nonce, env.authenticator(env.key, &other)))
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "SOFTWARE_AUTHENTICATOR_REQUIRED", errCode(t, rec.Body.Bytes()))
+	env.requireApprovalKept()
+	details := auditDetailsFor(t, env.server, policyDeniedAction)
+	assert.Equal(t, "enrollment_key_software_authenticator_required", details["reason"])
+}
+
+// The approved key and credential ID are public, so the registration must prove the
+// caller holds the private key.
+func TestEnrollKey_ProofOfPossessionRequired(t *testing.T) {
+	refused := func(t *testing.T, env *enrollKeyEnv, rec *httptest.ResponseRecorder, wantReason string) {
+		t.Helper()
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeEnrollmentProofRequired, errCode(t, rec.Body.Bytes()))
+		assert.NotContains(t, rec.Body.String(), wantReason, "the response does not say which check failed")
+		env.requireApprovalKept()
+		details := auditDetailsFor(t, env.server, policyDeniedAction)
+		assert.Equal(t, wantReason, details["reason"])
+	}
+	forger := func(env *enrollKeyEnv, selfAttest bool) *softauthn.Authenticator {
+		own, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		return env.authenticatorWith(publicKeyOnlySigner{public: &env.key.PublicKey, own: own},
+			func(c *softauthn.Config) { c.SelfAttest = selfAttest })
+	}
+
+	t.Run("attestation none from the key holder", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		auth := env.authenticatorWith(env.key, func(c *softauthn.Config) { c.SelfAttest = false })
+		nonce := enrollKeyNonce(t)
+		refused(t, env, env.finish(nonce, env.ceremony(nonce, auth)), reasonEnrollmentKeyProofRequired)
+
+		ok := env.register()
+		require.Equal(t, http.StatusCreated, ok.Code, "the approval survives the refusal: %s", ok.Body.String())
+	})
+	t.Run("public key only, attestation none", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		refused(t, env, env.finish(nonce, env.ceremony(nonce, forger(env, false))), reasonEnrollmentKeyProofRequired)
+	})
+	t.Run("public key only, self attestation it cannot sign", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		rec := env.finish(nonce, env.ceremony(nonce, forger(env, true)))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, "WEBAUTHN_VERIFY_ERROR", errCode(t, rec.Body.Bytes()), "the library refuses the signature")
+		env.requireApprovalKept()
+
+		ok := env.register()
+		require.Equal(t, http.StatusCreated, ok.Code, ok.Body.String())
+	})
+	t.Run("non-zero sign count", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := reattestPacked(t, env.ceremony(nonce, env.authenticator(env.key, nil)), env.key, func(ad []byte) {
+			binary.BigEndian.PutUint32(ad[33:37], 7)
+		})
+		refused(t, env, env.finish(nonce, body), reasonEnrollmentKeyAuthenticator)
+	})
+	t.Run("backup eligible and backed up", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := reattestPacked(t, env.ceremony(nonce, env.authenticator(env.key, nil)), env.key, func(ad []byte) {
+			ad[32] |= 0x08 | 0x10 // BE, BS
+		})
+		refused(t, env, env.finish(nonce, body), reasonEnrollmentKeyAuthenticator)
+	})
+	t.Run("backup eligible only", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := reattestPacked(t, env.ceremony(nonce, env.authenticator(env.key, nil)), env.key, func(ad []byte) {
+			ad[32] |= 0x08
+		})
+		refused(t, env, env.finish(nonce, body), reasonEnrollmentKeyAuthenticator)
+	})
+	t.Run("re-signed packed statement with clean flags is accepted", func(t *testing.T) {
+		// Control for the two cases above: reattestPacked itself yields a valid registration.
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := reattestPacked(t, env.ceremony(nonce, env.authenticator(env.key, nil)), env.key, func([]byte) {})
+		rec := env.finish(nonce, body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	})
+}
+
+func TestEnrollKeyProofReason(t *testing.T) {
+	ordinary := &account{TenantID: "msp-a", AllowSoftwareAuthenticator: true}
+	rootAgent := &account{RootScope: true, AllowSoftwareAuthenticator: true}
+	packedSelf := WebAuthnCredential{AttestationFormat: "packed", selfAttested: true}
+	tpm := WebAuthnCredential{AttestationFormat: "tpm", TPMAttestation: &TPMAttestationRecord{EKSerial: "1"}}
+	cases := []struct {
+		name string
+		acct *account
+		cred WebAuthnCredential
+		want string
+	}{
+		{"ordinary, packed self", ordinary, packedSelf, ""},
+		{"ordinary, packed not self", ordinary, WebAuthnCredential{AttestationFormat: "packed"}, reasonEnrollmentKeyProofRequired},
+		{"ordinary, none", ordinary, WebAuthnCredential{AttestationFormat: "none"}, reasonEnrollmentKeyProofRequired},
+		{"ordinary, tpm", ordinary, tpm, reasonEnrollmentKeyProofRequired},
+		{"root agent, tpm verified", rootAgent, tpm, ""},
+		{"root agent, tpm format unverified", rootAgent, WebAuthnCredential{AttestationFormat: "tpm"}, reasonEnrollmentKeyProofRequired},
+		{"root agent, packed self", rootAgent, packedSelf, reasonEnrollmentKeyProofRequired},
+		{"sign count", ordinary, WebAuthnCredential{AttestationFormat: "packed", selfAttested: true, SignCount: 1}, reasonEnrollmentKeyAuthenticator},
+		{"backup eligible", ordinary, WebAuthnCredential{AttestationFormat: "packed", selfAttested: true, BackupEligible: true}, reasonEnrollmentKeyAuthenticator},
+		{"backup state", rootAgent, WebAuthnCredential{AttestationFormat: "tpm", TPMAttestation: tpm.TPMAttestation, BackupState: true}, reasonEnrollmentKeyAuthenticator},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, enrollKeyProofReason(tc.acct, &tc.cred))
+		})
+	}
+}
+
+// newStoredCredential records self attestation only for a packed statement the library
+// verified as self attestation, and never persists the mark.
+func TestNewStoredCredential_SelfAttested(t *testing.T) {
+	now := time.Now().UTC()
+	self := newStoredCredential(&webauthn.Credential{AttestationFormat: "packed", AttestationType: string(metadata.BasicSurrogate)}, "", now)
+	assert.True(t, self.selfAttested)
+	basic := newStoredCredential(&webauthn.Credential{AttestationFormat: "packed", AttestationType: string(metadata.BasicFull)}, "", now)
+	assert.False(t, basic.selfAttested, "packed with an x5c chain is not self attestation")
+	none := newStoredCredential(&webauthn.Credential{AttestationFormat: "none", AttestationType: string(metadata.None)}, "", now)
+	assert.False(t, none.selfAttested)
+
+	raw, err := json.Marshal(self)
+	require.NoError(t, err)
+	var back WebAuthnCredential
+	require.NoError(t, json.Unmarshal(raw, &back))
+	assert.False(t, back.selfAttested, "the mark is not persisted")
+}
+
+func TestEnrollKey_NotApproved(t *testing.T) {
+	notApproved := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, rec.Body.Bytes()))
+	}
+	t.Run("unknown credential ID", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		env.credID = []byte("some-other-credential-id")
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+	})
+	t.Run("unknown account answers like an unknown ID", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		notApproved(t, env.beginAs("no-such-account", enrollKeyNonce(t)))
+	})
+	t.Run("account without an approval answers like an unknown ID", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		rec := postAccount(t, env.server, testAdminPrincipal(), AccountRequest{Username: "plain-person"})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		notApproved(t, env.beginAs("plain-person", enrollKeyNonce(t)))
+	})
+	t.Run("disabled account answers like an unknown ID", func(t *testing.T) {
+		spec := permittedEnrollKeySpec()
+		spec.disabled = true
+		env := newEnrollKeyEnv(t, spec)
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+	})
+	t.Run("single use", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		require.Equal(t, http.StatusCreated, env.register().Code)
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+	})
+	t.Run("account already holds a credential", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		acct := env.stored()
+		acct.Credentials = []WebAuthnCredential{{ID: []byte("existing"), PublicKey: []byte("pk"), AAGUID: make([]byte, 16)}}
+		require.NoError(t, env.server.persistAccount(context.Background(), acct, "test"))
+		dropAccountCache(env.server)
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+	})
+	t.Run("approval withdrawn between begin and finish", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := env.ceremony(nonce, env.authenticator(env.key, nil))
+		acct := env.stored()
+		acct.ApprovedKey = nil
+		require.NoError(t, env.server.persistAccount(context.Background(), acct, "test"))
+		dropAccountCache(env.server)
+		notApproved(t, env.finish(nonce, body))
+		assert.Empty(t, env.stored().Credentials)
+	})
+}
+
+// The account header selects the account, and the ceremony is bound to it: two accounts
+// may approve the same credential ID, each from a request naming it, without either
+// reaching the other's ceremony or approval.
+func TestEnrollKey_AccountBinding(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	other := permittedEnrollKeySpec()
+	other.tenantID = "msp-b"
+	other.listed = []string{"msp-a", "msp-b"}
+	env.server.SetSoftwareAuthenticatorTenants(other.listed)
+	env.addAccount("approved-agent-two", other)
+
+	nonce := enrollKeyNonce(t)
+	body := env.ceremony(nonce, env.authenticator(env.key, nil))
+
+	// The same nonce under the other account names a different ceremony.
+	wrong := env.finishAs("approved-agent-two", nonce, body)
+	assert.Equal(t, http.StatusBadRequest, wrong.Code, wrong.Body.String())
+	assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, wrong.Body.Bytes()))
+
+	rec := env.finish(nonce, body)
+	require.Equal(t, http.StatusCreated, rec.Code, "the first account's ceremony is untouched: %s", rec.Body.String())
+	assert.Len(t, env.stored().Credentials, 1)
+
+	two := env.storedAs("approved-agent-two", "msp-b")
+	assert.Empty(t, two.Credentials, "the other account gained nothing")
+	require.NotNil(t, two.ApprovedKey, "the other account's approval is its own")
+}
+
+func TestEnrollKey_HeaderValidation(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	valid := enrollKeyNonce(t)
+	credHeader := base64.RawURLEncoding.EncodeToString(env.credID)
+	cases := []struct {
+		name, account, cred, nonce, code string
+	}{
+		{"missing credential", env.username, "", valid, "MISSING_ENROLLMENT_CREDENTIAL"},
+		{"padded credential", env.username, base64.URLEncoding.EncodeToString([]byte("a")), valid, "MISSING_ENROLLMENT_CREDENTIAL"},
+		{"oversized credential", env.username, base64.RawURLEncoding.EncodeToString(make([]byte, 1024)), valid, "MISSING_ENROLLMENT_CREDENTIAL"},
+		{"missing nonce", env.username, credHeader, "", "INVALID_ENROLLMENT_CEREMONY"},
+		{"short nonce", env.username, credHeader, base64.RawURLEncoding.EncodeToString(make([]byte, 15)), "INVALID_ENROLLMENT_CEREMONY"},
+		{"long nonce", env.username, credHeader, base64.RawURLEncoding.EncodeToString(make([]byte, 65)), "INVALID_ENROLLMENT_CEREMONY"},
+		{"missing account", "", credHeader, valid, "MISSING_ENROLLMENT_ACCOUNT"},
+		{"account with a space", "approved agent", credHeader, valid, "MISSING_ENROLLMENT_ACCOUNT"},
+		{"account too long", strings.Repeat("a", 65), credHeader, valid, "MISSING_ENROLLMENT_ACCOUNT"},
+		{"account with a control character", "approved-agent\r\nX: y", credHeader, valid, "MISSING_ENROLLMENT_ACCOUNT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, handler := range []http.HandlerFunc{env.server.handleEnrollKeyBegin, env.server.handleEnrollKeyFinish} {
+				req := httptest.NewRequest(http.MethodPost, enrollKeyBeginPath, nil)
+				if tc.account != "" {
+					req.Header[enrollmentAccountHeader] = []string{tc.account}
+				}
+				if tc.cred != "" {
+					req.Header.Set(enrollmentCredentialHeader, tc.cred)
+				}
+				if tc.nonce != "" {
+					req.Header.Set(enrollmentCeremonyHeader, tc.nonce)
+				}
+				rec := httptest.NewRecorder()
+				handler(rec, req)
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.Equal(t, tc.code, errCode(t, rec.Body.Bytes()))
+				if tc.account != "" && tc.account != env.username {
+					assert.NotContains(t, rec.Body.String(), tc.account, "the refusal does not echo the header")
+				}
+			}
+		})
+	}
+	t.Run("WebAuthn not configured", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		setupTestServer(t).handleEnrollKeyBegin(rec, env.request(enrollKeyBeginPath, valid, nil))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Equal(t, "WEBAUTHN_NOT_CONFIGURED", errCode(t, rec.Body.Bytes()))
+	})
+	t.Run("finish without begin", func(t *testing.T) {
+		rec := env.finish(valid, nil)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, rec.Body.Bytes()))
+	})
+}
+
+func TestEnrollKey_SecondBeginWithOtherNonceKeepsFirstCeremony(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	first, second := enrollKeyNonce(t), enrollKeyNonce(t)
+	body := env.ceremony(first, env.authenticator(env.key, nil))
+	require.Equal(t, http.StatusOK, env.begin(second).Code)
+
+	rec := env.finish(first, body)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.Len(t, env.stored().Credentials, 1)
+}
+
+// The policy gates are those of the link route, and a refusal leaves the approval.
+func TestEnrollKey_PolicyGates(t *testing.T) {
+	refused := []struct {
+		name string
+		spec enrollKeySpec
+	}{
+		{"account flag off", enrollKeySpec{tenantID: "msp-a", listed: []string{"msp-a"}}},
+		{"tenant not listed", enrollKeySpec{tenantID: "msp-a", flag: true, listed: []string{"msp-b"}}},
+		{"tenant list empty", enrollKeySpec{tenantID: "msp-a", flag: true}},
+		{"account in the root tenant", enrollKeySpec{tenantID: testRootTenantID, flag: true, listed: []string{testRootTenantID}}},
+		{"empty tenant", enrollKeySpec{flag: true, listed: []string{"msp-a"}}},
+		{"root scope without the agent flag", enrollKeySpec{rootScope: true, rootAgent: true, listed: []string{"msp-a"}}},
+	}
+	for _, tt := range refused {
+		t.Run("refused/"+tt.name, func(t *testing.T) {
+			env := newEnrollKeyEnv(t, tt.spec)
+			rec := env.register()
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
+			env.requireApprovalKept()
+			details := auditDetailsFor(t, env.server, policyDeniedAction)
+			assert.Equal(t, hex.EncodeToString(softauthn.AAGUID[:]), details["aaguid"])
+		})
+	}
+	t.Run("permitted", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		rec := env.register()
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		assert.True(t, env.stored().AllowSoftwareAuthenticator, "the flag survives the credential write")
+	})
+}
+
+// A root agent account's registration must carry the verified TPM attestation. A root
+// agent begin without TPM material is refused (TPM_ATTESTATION_REQUIRED) and starts no
+// ceremony, so this test reaches the finish-side proof rule with a pending session
+// stored directly, as a begin for any other account would have stored it, and a
+// registration without TPM attestation. The finish shapes that need a TPM-attested key
+// are driven through begin against a software TPM in tpm_attestation_sim_linux_test.go:
+// TestRootAgentRegistration_ApprovedKey (registered),
+// TestRootAgentRegistration_ApprovedKey_SettingOff and
+// TestRootAgentRegistration_ApprovedKey_OtherTPMKey (refused, approval kept).
+func TestEnrollKey_RootAgentAccount(t *testing.T) {
+	tests := []struct {
+		name       string
+		setting    bool
+		selfAttest bool
+	}{
+		{"root_agent_accounts setting off, packed self attestation", false, true},
+		{"setting on, packed self attestation", true, true},
+		{"setting on, attestation none", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newEnrollKeyEnv(t, enrollKeySpec{rootScope: true, flag: true, rootAgent: tt.setting})
+			begin := env.begin(enrollKeyNonce(t))
+			require.Equal(t, http.StatusBadRequest, begin.Code, begin.Body.String())
+			assert.Equal(t, errCodeTPMAttestationRequired, errCode(t, begin.Body.Bytes()))
+			assert.Zero(t, syncMapLen(&env.server.passkeyEnrollKeySessions), "a refused begin stores no ceremony")
+
+			acct := env.stored()
+			creation, session, err := env.server.getWebAuthn().BeginRegistration(buildWebauthnUser(acct),
+				webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+					UserVerification:   protocol.VerificationRequired,
+					ResidentKey:        protocol.ResidentKeyRequirementRequired,
+					RequireResidentKey: protocol.ResidentKeyRequired(),
+				}))
+			require.NoError(t, err)
+			raw, err := json.Marshal(creation)
+			require.NoError(t, err)
+			nonce := enrollKeyNonce(t)
+			env.server.passkeyEnrollKeySessions.Store(env.pendingKey(nonce), &webAuthnPendingSession{
+				data: *session, expires: time.Now().Add(time.Minute), binding: acct.ID,
+			})
+			auth := env.authenticatorWith(env.key, func(c *softauthn.Config) { c.SelfAttest = tt.selfAttest })
+			resp, err := auth.Register(raw)
+			require.NoError(t, err)
+
+			rec := env.finish(nonce, resp)
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeEnrollmentProofRequired, errCode(t, rec.Body.Bytes()))
+			env.requireApprovalKept()
+			details := auditDetailsFor(t, env.server, policyDeniedAction)
+			assert.Equal(t, reasonEnrollmentKeyProofRequired, details["reason"])
+			assert.Equal(t, true, details[auditKeyRootScope])
+		})
+	}
+}
+
+// Begin is unauthenticated and every nonce starts a ceremony, so pending ceremonies are
+// capped: past the cap begin answers 503 CEREMONY_CAPACITY, as the login begin does, and
+// a finish or the expiry sweep gives a slot back.
+func TestEnrollKey_PendingCeremonyCap(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	env.server.passkeyEnrollKeySessionCap = 2
+	n1, n2, n3, n4 := enrollKeyNonce(t), enrollKeyNonce(t), enrollKeyNonce(t), enrollKeyNonce(t)
+
+	require.Equal(t, http.StatusOK, env.begin(n1).Code)
+	require.Equal(t, http.StatusOK, env.begin(n2).Code)
+	assert.Equal(t, int64(2), env.server.passkeyEnrollKeyPending.Load())
+
+	capped := env.begin(n3)
+	assert.Equal(t, http.StatusServiceUnavailable, capped.Code, capped.Body.String())
+	assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, capped.Body.Bytes()))
+	assert.Equal(t, 2, syncMapLen(&env.server.passkeyEnrollKeySessions), "a refused begin stores no ceremony")
+	assert.Equal(t, int64(2), env.server.passkeyEnrollKeyPending.Load())
+
+	// A finish consumes its ceremony and its slot, whatever the outcome.
+	junk := env.finish(n2, []byte(`{}`))
+	require.Equal(t, http.StatusBadRequest, junk.Code, junk.Body.String())
+	assert.Equal(t, int64(1), env.server.passkeyEnrollKeyPending.Load())
+
+	// A begin that replaces a pending ceremony under the same ID holds one slot, not two.
+	require.Equal(t, http.StatusOK, env.begin(n1).Code)
+	assert.Equal(t, int64(1), env.server.passkeyEnrollKeyPending.Load())
+	assert.Equal(t, 1, syncMapLen(&env.server.passkeyEnrollKeySessions))
+
+	require.Equal(t, http.StatusOK, env.begin(n3).Code)
+	require.Equal(t, http.StatusServiceUnavailable, env.begin(n4).Code, "back at the cap")
+
+	// The sweep releases an expired ceremony's slot.
+	raw, ok := env.server.passkeyEnrollKeySessions.Load(env.pendingKey(n1))
+	require.True(t, ok)
+	aged := *raw.(*webAuthnPendingSession)
+	aged.expires = time.Now().Add(-time.Second)
+	env.server.passkeyEnrollKeySessions.Store(env.pendingKey(n1), &aged)
+	env.server.sweepExpiredWebAuthnCeremonies(time.Now())
+	assert.Equal(t, int64(1), env.server.passkeyEnrollKeyPending.Load())
+
+	body := env.ceremony(n4, env.authenticator(env.key, nil))
+	rec := env.finish(n4, body)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.Equal(t, int64(1), env.server.passkeyEnrollKeyPending.Load(), "only n3 is still pending")
+}
+
+// In ClusterMode the ceremony lives in the shared NonceStore and the cap counts begins
+// per ceremony TTL on the shared RateCounterStore.
+func TestEnrollKey_PendingCeremonyCap_Cluster(t *testing.T) {
+	f := newClusterFixture(t)
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	f.join(env.server)
+	env.server.passkeyEnrollKeySessionCap = 2
+
+	n1 := enrollKeyNonce(t)
+	body := env.ceremony(n1, env.authenticator(env.key, nil))
+	require.Equal(t, http.StatusOK, env.begin(enrollKeyNonce(t)).Code)
+	capped := env.begin(enrollKeyNonce(t))
+	assert.Equal(t, http.StatusServiceUnavailable, capped.Code, capped.Body.String())
+	assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, capped.Body.Bytes()))
+	assert.Zero(t, syncMapLen(&env.server.passkeyEnrollKeySessions), "ClusterMode keeps no node-local ceremony")
+	assert.Zero(t, env.server.passkeyEnrollKeyPending.Load())
+
+	rec := env.finish(n1, body)
+	require.Equal(t, http.StatusCreated, rec.Code, "the shared ceremony finishes: %s", rec.Body.String())
+
+	t.Run("counter store unwired refuses the begin", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		env.server.haManager = f.manager
+		env.server.SetNonceStore(f.nonces)
+		rec := env.begin(enrollKeyNonce(t))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Equal(t, "WEBAUTHN_CEREMONY_STORE_UNAVAILABLE", errCode(t, rec.Body.Bytes()))
+	})
+}
+
+// Two finishes racing on two ceremonies of one approval register exactly one credential.
+func TestEnrollKey_ParallelFinishes(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	n1, n2 := enrollKeyNonce(t), enrollKeyNonce(t)
+	bodies := map[string][]byte{
+		n1: env.ceremony(n1, env.authenticator(env.key, nil)),
+		n2: env.ceremony(n2, env.authenticator(env.key, nil)),
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var codes []int
+	for nonce, body := range bodies {
+		wg.Add(1)
+		go func(nonce string, body []byte) {
+			defer wg.Done()
+			<-start
+			rec := httptest.NewRecorder()
+			env.server.handleEnrollKeyFinish(rec, env.request(enrollKeyFinishPath, nonce, body))
+			mu.Lock()
+			codes = append(codes, rec.Code)
+			mu.Unlock()
+		}(nonce, body)
+	}
+	close(start)
+	wg.Wait()
+
+	created := 0
+	for _, c := range codes {
+		if c == http.StatusCreated {
+			created++
+			continue
+		}
+		assert.Contains(t, []int{http.StatusConflict, http.StatusGone, http.StatusUnauthorized}, c,
+			"the losing finish is refused")
+	}
+	assert.Equal(t, 1, created, "exactly one finish registers: %v", codes)
+	acct := env.stored()
+	assert.Len(t, acct.Credentials, 1)
+	assert.Nil(t, acct.ApprovedKey)
+}
+
+// A credential added by another route withdraws the approval, so revoking that
+// credential later cannot bring the approval back to life.
+func TestEnrollKey_CredentialAddedElsewhereWithdrawsApproval(t *testing.T) {
+	other := [16]byte{0x0a, 0x0b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+
+	t.Run("admin register route", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		auth := newSoftAuthenticator(t, &other)
+		registerViaAdminRoute(t, env.server, env.username, auth)
+
+		acct := env.stored()
+		require.Len(t, acct.Credentials, 1)
+		assert.Nil(t, acct.ApprovedKey, "the admin registration withdrew the approval in the store")
+
+		rec := doRevokeCredential(t, env.server, env.username, base64.RawURLEncoding.EncodeToString(auth.CredentialID()))
+		require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+		require.Empty(t, env.stored().Credentials)
+
+		begin := env.begin(enrollKeyNonce(t))
+		assert.Equal(t, http.StatusUnauthorized, begin.Code, begin.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, begin.Body.Bytes()))
+		assert.Nil(t, env.stored().ApprovedKey)
+	})
+	t.Run("enrollment link route", func(t *testing.T) {
+		// The create path never writes a link beside an approval; a record that holds
+		// both anyway (an older node, a direct store write) still loses the approval.
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		raw, hash, err := mintEnrollmentToken()
+		require.NoError(t, err)
+		acct := env.stored()
+		acct.EnrollmentLinkHash = hash
+		acct.EnrollmentLinkExpiresAt = time.Now().UTC().Add(time.Hour)
+		require.NoError(t, env.server.persistAccount(context.Background(), acct, "test"))
+		dropAccountCache(env.server)
+
+		registerViaEnrollment(t, env.server, raw, newSoftAuthenticator(t, &other))
+		stored := env.stored()
+		require.Len(t, stored.Credentials, 1)
+		assert.Nil(t, stored.ApprovedKey, "the link enrollment withdrew the approval in the store")
+	})
+}
+
+// A holder of one public enrollment request can begin ceremonies for that account only
+// up to the per-account cap; past it begin answers as the total cap does, while another
+// account still begins. A finish, the expiry sweep and a replacing begin give the
+// account's slot back.
+func TestEnrollKey_PerAccountCeremonyCap(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	env.addAccount("approved-agent-two", permittedEnrollKeySpec())
+	accountID := env.stored().ID
+	accountPending := func() int64 {
+		raw, ok := env.server.passkeyEnrollKeyPendingByAcct.Load(accountID)
+		if !ok {
+			return 0
+		}
+		return raw.(*atomic.Int64).Load()
+	}
+
+	nonces := make([]string, maxPendingEnrollKeySessionsPerAccount)
+	for i := range nonces {
+		nonces[i] = enrollKeyNonce(t)
+		require.Equal(t, http.StatusOK, env.begin(nonces[i]).Code)
+	}
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount), accountPending())
+
+	capped := env.begin(enrollKeyNonce(t))
+	assert.Equal(t, http.StatusServiceUnavailable, capped.Code, capped.Body.String())
+	assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, capped.Body.Bytes()))
+	assert.Equal(t, maxPendingEnrollKeySessionsPerAccount, syncMapLen(&env.server.passkeyEnrollKeySessions),
+		"a refused begin stores no ceremony")
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount), env.server.passkeyEnrollKeyPending.Load(),
+		"a refused begin holds no total slot")
+
+	other := env.beginAs("approved-agent-two", enrollKeyNonce(t))
+	require.Equal(t, http.StatusOK, other.Code, "another account still begins: %s", other.Body.String())
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount+1), env.server.passkeyEnrollKeyPending.Load())
+
+	// A finish consumes its ceremony and the account's slot, whatever the outcome.
+	junk := env.finish(nonces[1], []byte(`{}`))
+	require.Equal(t, http.StatusBadRequest, junk.Code, junk.Body.String())
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount-1), accountPending())
+
+	// A begin that replaces a pending ceremony under the same ID holds one slot, not two.
+	require.Equal(t, http.StatusOK, env.begin(nonces[0]).Code)
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount-1), accountPending())
+
+	// The sweep releases an expired ceremony's account slot.
+	raw, ok := env.server.passkeyEnrollKeySessions.Load(env.pendingKey(nonces[2]))
+	require.True(t, ok)
+	aged := *raw.(*webAuthnPendingSession)
+	aged.expires = time.Now().Add(-time.Second)
+	env.server.passkeyEnrollKeySessions.Store(env.pendingKey(nonces[2]), &aged)
+	env.server.sweepExpiredWebAuthnCeremonies(time.Now())
+	assert.Equal(t, int64(maxPendingEnrollKeySessionsPerAccount-2), accountPending())
+
+	// With slots back the agent enrolls.
+	rec := env.register()
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+}
+
+// The slot is reserved before the registration ceremony starts: a root agent begin past
+// the per-account cap is refused before its TPM material is read, and a begin that fails
+// after the reservation gives the slot back.
+func TestEnrollKey_PerAccountCap_ReservedBeforeBegin(t *testing.T) {
+	env := newEnrollKeyEnv(t, enrollKeySpec{rootScope: true, flag: true, rootAgent: true})
+	accountID := env.stored().ID
+
+	// Failing begins (no TPM material) hold nothing, however many there are.
+	for i := 0; i < maxPendingEnrollKeySessionsPerAccount+2; i++ {
+		rec := env.begin(enrollKeyNonce(t))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Equal(t, errCodeTPMAttestationRequired, errCode(t, rec.Body.Bytes()))
+	}
+	assert.Zero(t, env.server.passkeyEnrollKeyPending.Load(), "a failed begin gives the total slot back")
+	raw, ok := env.server.passkeyEnrollKeyPendingByAcct.Load(accountID)
+	require.True(t, ok)
+	counter := raw.(*atomic.Int64)
+	assert.Zero(t, counter.Load(), "a failed begin gives the account slot back")
+
+	// An account at its cap is refused before the begin reads any TPM material.
+	counter.Store(maxPendingEnrollKeySessionsPerAccount)
+	capped := env.begin(enrollKeyNonce(t))
+	assert.Equal(t, http.StatusServiceUnavailable, capped.Code, capped.Body.String())
+	assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, capped.Body.Bytes()))
+}
+
+// In ClusterMode the per-account cap counts begins per ceremony TTL on the shared
+// RateCounterStore. A begin whose ceremony cannot be stored gives its count back.
+func TestEnrollKey_PerAccountCeremonyCap_Cluster(t *testing.T) {
+	f := newClusterFixture(t)
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	env.addAccount("approved-agent-two", permittedEnrollKeySpec())
+	f.join(env.server)
+
+	for i := 0; i < maxPendingEnrollKeySessionsPerAccount; i++ {
+		require.Equal(t, http.StatusOK, env.begin(enrollKeyNonce(t)).Code)
+	}
+	capped := env.begin(enrollKeyNonce(t))
+	assert.Equal(t, http.StatusServiceUnavailable, capped.Code, capped.Body.String())
+	assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, capped.Body.Bytes()))
+	other := env.beginAs("approved-agent-two", enrollKeyNonce(t))
+	require.Equal(t, http.StatusOK, other.Code, "another account still begins: %s", other.Body.String())
+	assert.Zero(t, syncMapLen(&env.server.passkeyEnrollKeySessions), "ClusterMode keeps no node-local ceremony")
+
+	t.Run("a ceremony store failure gives the count back", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		env.server.haManager = f.manager
+		env.server.SetRateCounterStore(f.counters) // no NonceStore: every put fails
+		for i := 0; i < maxPendingEnrollKeySessionsPerAccount+2; i++ {
+			rec := env.begin(enrollKeyNonce(t))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.Equal(t, "WEBAUTHN_CEREMONY_STORE_UNAVAILABLE", errCode(t, rec.Body.Bytes()),
+				"begin %d: a failed put holds no count", i)
+		}
+		env.server.SetNonceStore(f.nonces)
+		for i := 0; i < maxPendingEnrollKeySessionsPerAccount; i++ {
+			require.Equal(t, http.StatusOK, env.begin(enrollKeyNonce(t)).Code, "begin %d", i)
+		}
+		assert.Equal(t, "CEREMONY_CAPACITY", errCode(t, env.begin(enrollKeyNonce(t)).Body.Bytes()))
+	})
+}
+
+// An approval expires like an enrollment link: an expired one, or one stored without an
+// expiry, authorizes neither begin nor finish, and both answer as for no approval.
+func TestEnrollKey_ApprovalExpiry(t *testing.T) {
+	setExpiry := func(t *testing.T, env *enrollKeyEnv, at time.Time) {
+		t.Helper()
+		acct := env.stored()
+		acct.ApprovedKey.ExpiresAt = at
+		require.NoError(t, env.server.persistAccount(context.Background(), acct, "test"))
+		dropAccountCache(env.server)
+	}
+	notApproved := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, rec.Body.Bytes()))
+	}
+
+	t.Run("expired at begin", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		setExpiry(t, env, time.Now().Add(-time.Second))
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+		assert.Zero(t, syncMapLen(&env.server.passkeyEnrollKeySessions))
+		env.requireApprovalKept()
+	})
+	t.Run("record without an expiry", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		setExpiry(t, env, time.Time{})
+		notApproved(t, env.begin(enrollKeyNonce(t)))
+	})
+	t.Run("expired between begin and finish", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		body := env.ceremony(nonce, env.authenticator(env.key, nil))
+		setExpiry(t, env, time.Now().Add(-time.Second))
+		notApproved(t, env.finish(nonce, body))
+		env.requireApprovalKept()
+	})
+	t.Run("unexpired approval registers", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		setExpiry(t, env, time.Now().Add(time.Minute))
+		rec := env.register()
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	})
+	t.Run("an expired approval can still be revoked", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		setExpiry(t, env, time.Now().Add(-time.Second))
+		rec := ekRevoke(t, env.server, testAdminPrincipal(), env.username)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Nil(t, env.stored().ApprovedKey)
+	})
+}
+
+// Begin resolves the account with one durable read in every tenant, never from the cache:
+// a root-scope account (stored under the system tenant) resolves, and an approval
+// withdrawn in the store is honoured even though this node's cache still holds it.
+func TestEnrollKey_BeginReadsTheDurableStore(t *testing.T) {
+	t.Run("root-scope account resolves", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, enrollKeySpec{rootScope: true, flag: true, rootAgent: true})
+		rec := env.begin(enrollKeyNonce(t))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeTPMAttestationRequired, errCode(t, rec.Body.Bytes()),
+			"the root agent account was found and asked for its TPM material")
+	})
+	t.Run("withdrawn in the store, still cached", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		cached := env.stored() // loads and caches the record with its approval
+		require.NotNil(t, cached.ApprovedKey)
+		withdrawn := *cached
+		withdrawn.ApprovedKey = nil
+		require.NoError(t, env.server.persistAccount(context.Background(), &withdrawn, "test"))
+		env.server.mu.RLock()
+		require.NotNil(t, env.server.accounts[env.username].ApprovedKey, "the cache still holds the approval")
+		env.server.mu.RUnlock()
+
+		rec := env.begin(enrollKeyNonce(t))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, rec.Body.Bytes()))
+	})
+	t.Run("cached only, no store record", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		ghost := *env.stored()
+		ghost.ID, ghost.Username = "acct-ghost", "ghost-agent"
+		env.server.cacheAccount(&ghost)
+		rec := env.beginAs("ghost-agent", enrollKeyNonce(t))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	})
+}
+
+// Forgery regression tests through the public router. The forger holds the public
+// enrollment request (the approved credential ID and public key) but not the private
+// key, so the authenticator data it sends carries the approved credential ID and key and
+// every signature in the attestation is made with a key of its own.
+
+// forgedAuthenticator registers with the approved credential ID and public key and signs
+// nothing with the approved key: attestation "none", which the forger re-encodes.
+func (e *enrollKeyEnv) forgedAuthenticator() *softauthn.Authenticator {
+	e.t.Helper()
+	own, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(e.t, err)
+	return e.authenticatorWith(publicKeyOnlySigner{public: &e.key.PublicKey, own: own},
+		func(c *softauthn.Config) { c.SelfAttest = false })
+}
+
+// requireCarriesApprovedKey asserts a forged registration body names the approved
+// credential ID and public key, so only the proof-of-possession rule stands in its way.
+func (e *enrollKeyEnv) requireCarriesApprovedKey(body []byte) {
+	e.t.Helper()
+	parsed, err := protocol.ParseCredentialCreationResponseBytes(body)
+	require.NoError(e.t, err)
+	attData := parsed.Response.AttestationObject.AuthData.AttData
+	require.Equal(e.t, e.credID, attData.CredentialID)
+	der, err := coseKeyPKIX(attData.CredentialPublicKey)
+	require.NoError(e.t, err)
+	require.Equal(e.t, e.stored().ApprovedKey.PublicKey, der)
+}
+
+// forgedCert issues a certificate for key from tmpl, signed by parentKey under parent, or
+// self-signed when parent is nil. Generated at test time; nothing is committed.
+func forgedCert(t *testing.T, tmpl *x509.Certificate, key *ecdsa.PrivateKey, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) *x509.Certificate {
+	t.Helper()
+	tmpl.SerialNumber = tpmtSerial(t)
+	tmpl.NotBefore = time.Now().Add(-time.Hour)
+	tmpl.NotAfter = time.Now().Add(time.Hour)
+	tmpl.BasicConstraintsValid = true
+	if parent == nil {
+		parent, parentKey = tmpl, key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert
+}
+
+// forgedCA is an attacker-made certificate authority.
+func forgedCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key := tpmtECKey(t)
+	return forgedCert(t, &x509.Certificate{
+		Subject: pkix.Name{CommonName: "acme-corp forged root"}, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}, key, nil, nil), key
+}
+
+// forgedTPMStatement is a "tpm" attestation statement for the approved public key that
+// the library verifies: the pubArea holds the approved key, the certInfo certifies its
+// name over this registration, and an attacker-made AIK certificate carries the key that
+// signs it. No TPM and no approved private key is involved.
+func (e *enrollKeyEnv) forgedTPMStatement(authData, clientDataHash []byte) map[string]any {
+	e.t.Helper()
+	t := e.t
+	ca, caKey := forgedCA(t)
+	aik := tpmtECKey(t)
+	aikCert := forgedCert(t, &x509.Certificate{
+		UnknownExtKeyUsage: []asn1.ObjectIdentifier{{2, 23, 133, 8, 3}},
+		ExtraExtensions:    []pkix.Extension{tpmtDeviceSANFor(t, "id:FFFFF1D0")},
+	}, aik, ca, caKey)
+
+	area := tpmtCredentialArea(func(p *tpm2.TPMTPublic) {
+		p.Parameters = tpm2.NewTPMUPublicParms(tpm2.TPMAlgECC, &tpm2.TPMSECCParms{
+			Symmetric: tpm2.TPMTSymDefObject{Algorithm: tpm2.TPMAlgNull},
+			Scheme: tpm2.TPMTECCScheme{
+				Scheme:  tpm2.TPMAlgECDSA,
+				Details: tpm2.NewTPMUAsymScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSigSchemeECDSA{HashAlg: tpm2.TPMAlgSHA256}),
+			},
+			CurveID: tpm2.TPMECCNistP256,
+		})
+		p.Unique = tpm2.NewTPMUPublicID(tpm2.TPMAlgECC, &tpm2.TPMSECCPoint{
+			X: tpm2.TPM2BECCParameter{Buffer: e.key.X.FillBytes(make([]byte, 32))},
+			Y: tpm2.TPM2BECCParameter{Buffer: e.key.Y.FillBytes(make([]byte, 32))},
+		})
+	})
+	name, err := tpm2.ObjectName(area)
+	require.NoError(t, err)
+	extra := sha256.Sum256(append(append([]byte(nil), authData...), clientDataHash...))
+	certInfo := tpm2.Marshal(tpm2.TPMSAttest{
+		Magic:     tpm2.TPMGeneratedValue,
+		Type:      tpm2.TPMSTAttestCertify,
+		ExtraData: tpm2.TPM2BData{Buffer: extra[:]},
+		Attested:  tpm2.NewTPMUAttest(tpm2.TPMSTAttestCertify, &tpm2.TPMSCertifyInfo{Name: *name}),
+	})
+	digest := sha256.Sum256(certInfo)
+	sig, err := ecdsa.SignASN1(rand.Reader, aik, digest[:])
+	require.NoError(t, err)
+	return map[string]any{
+		"ver": "2.0", "alg": -7, "x5c": []any{aikCert.Raw, ca.Raw},
+		"sig": sig, "certInfo": certInfo, "pubArea": tpm2.Marshal(*area),
+	}
+}
+
+func TestEnrollKey_ForgedAttestation_ThroughRouter(t *testing.T) {
+	refusedProof := func(t *testing.T, env *enrollKeyEnv, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, errCodeEnrollmentProofRequired, errCode(t, rec.Body.Bytes()),
+			"the library accepted the statement; the proof rule refused it")
+		env.requireApprovalKept()
+		details := auditDetailsFor(t, env.server, policyDeniedAction)
+		assert.Equal(t, reasonEnrollmentKeyProofRequired, details["reason"])
+	}
+
+	t.Run("packed with an attacker-made x5c chain", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		begin := env.serve(enrollKeyBeginPath, nonce, nil)
+		require.Equal(t, http.StatusOK, begin.Code, begin.Body.String())
+		body, err := env.forgedAuthenticator().Register(beginData(t, begin))
+		require.NoError(t, err)
+
+		ca, caKey := forgedCA(t)
+		leafKey := tpmtECKey(t)
+		leaf := forgedCert(t, &x509.Certificate{Subject: pkix.Name{
+			Country: []string{"US"}, Organization: []string{"acme-corp"},
+			OrganizationalUnit: []string{"Authenticator Attestation"}, CommonName: "acme-corp forged attestation",
+		}}, leafKey, ca, caKey)
+		forged := rewriteAttestation(t, body, "packed", nil, func(authData, clientDataHash []byte) map[string]any {
+			return map[string]any{
+				"alg": -7, "sig": signAttestation(t, leafKey, authData, clientDataHash),
+				"x5c": []any{leaf.Raw, ca.Raw},
+			}
+		})
+		env.requireCarriesApprovedKey(forged)
+
+		refusedProof(t, env, env.serve(enrollKeyFinishPath, nonce, forged))
+		ok := env.register()
+		require.Equal(t, http.StatusCreated, ok.Code, "the approval survives the forgery: %s", ok.Body.String())
+	})
+	t.Run("tpm statement for a non-root account", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		nonce := enrollKeyNonce(t)
+		begin := env.serve(enrollKeyBeginPath, nonce, nil)
+		require.Equal(t, http.StatusOK, begin.Code, begin.Body.String())
+		body, err := env.forgedAuthenticator().Register(beginData(t, begin))
+		require.NoError(t, err)
+		forged := rewriteAttestation(t, body, tpmAttestationFormat, nil, env.forgedTPMStatement)
+		env.requireCarriesApprovedKey(forged)
+
+		refusedProof(t, env, env.serve(enrollKeyFinishPath, nonce, forged))
+		ok := env.register()
+		require.Equal(t, http.StatusCreated, ok.Code, "the approval survives the forgery: %s", ok.Body.String())
+	})
 }

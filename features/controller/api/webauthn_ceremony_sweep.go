@@ -5,7 +5,8 @@
 // API server. Pending ceremonies are only removed when the ceremony finishes, so an
 // abandoned one would otherwise stay in memory for the life of the process. A periodic
 // sweep reaps expired entries from every ceremony and throttle map, and pending passkey
-// login ceremonies — which can be started before authentication — are hard-capped.
+// login ceremonies — which can be started before authentication — are hard-capped. The
+// approved-key enrollment begin is capped the same way (enroll_key.go).
 package api
 
 import (
@@ -225,6 +226,7 @@ func (s *Server) sweepExpiredWebAuthnCeremonies(now time.Time) {
 	sweepExpired(&s.webAuthnSessions, now, pendingSessionExpiry, nil)
 	sweepExpired(&s.webAuthnPresenceSessions, now, pendingSessionExpiry, nil)
 	sweepExpired(&s.passkeyEnrollSessions, now, pendingSessionExpiry, nil)
+	sweepExpired(&s.passkeyEnrollKeySessions, now, pendingSessionExpiry, s.releaseEnrollKeySlot)
 	sweepExpired(&s.presenceTokens, now, func(v any) (time.Time, bool) {
 		rec, ok := v.(*presenceTokenRecord)
 		if !ok {
@@ -261,6 +263,7 @@ func (s *Server) sweepExpiredWebAuthnCeremonies(now time.Time) {
 		return sess.expires, true
 	}, s.releasePasskeyLoginSlots)
 	sweepZeroedClientCounters(&s.passkeyLoginPendingByClient)
+	sweepZeroedClientCounters(&s.passkeyEnrollKeyPendingByAcct)
 
 	sweepExpired(&s.webAuthnElevateThrottle, now, throttleRecordExpiry, nil)
 	sweepExpired(&s.operatorPayloadSignThrottle, now, throttleRecordExpiry, nil)

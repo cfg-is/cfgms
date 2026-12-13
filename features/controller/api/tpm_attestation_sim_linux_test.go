@@ -18,10 +18,12 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -479,4 +481,150 @@ func TestRootAgentRegistration_RefusedBeginStartsNoCeremony(t *testing.T) {
 			assert.Zero(t, f.credentialCount())
 		})
 	}
+}
+
+// tpmtApproved is a root agent account whose approved key is a TPM-held key, and the
+// client side of the approved-key routes.
+type tpmtApproved struct {
+	*tpmtFixture
+	blobs    tpmkey.Blobs
+	signer   crypto.Signer
+	credID   []byte
+	nonceRaw []byte
+}
+
+// newTPMTApproved creates a TPM-held credential key, approves it for the root agent
+// account from a signed enrollment request naming the account, and drops the account's
+// enrollment link (an account never holds both).
+func newTPMTApproved(t *testing.T) *tpmtApproved {
+	t.Helper()
+	f := newTPMTFixture(t, tpmtRoutes[1])
+	ctx := context.Background()
+
+	blobs, _, err := tpmkey.Create(f.tpm)
+	require.NoError(t, err)
+	signer, err := tpmkey.Open(f.tpm, blobs)
+	require.NoError(t, err)
+	credID := make([]byte, 32)
+	_, err = rand.Read(credID)
+	require.NoError(t, err)
+	_, enrollReq, err := softauthn.NewEnrollmentRequest(signer, aaguidRPID, tpmtAgent, credID)
+	require.NoError(t, err)
+
+	acct, err := f.server.loadAccountFromStore(ctx, tpmtAgent, "")
+	require.NoError(t, err)
+	acct.EnrollmentLinkHash, acct.EnrollmentLinkExpiresAt = "", time.Time{}
+	acct.ApprovedKey = newApprovedEnrollmentKey(enrollReq, "admin-id", time.Now(), time.Hour)
+	require.NoError(t, f.server.persistAccount(ctx, acct, "test"))
+	dropAccountCache(f.server)
+
+	nonceRaw := make([]byte, 32)
+	_, err = rand.Read(nonceRaw)
+	require.NoError(t, err)
+	return &tpmtApproved{tpmtFixture: f, blobs: blobs, signer: signer, credID: credID, nonceRaw: nonceRaw}
+}
+
+// post calls handler with the three approved-key enrollment headers.
+func (a *tpmtApproved) post(handler http.HandlerFunc, body []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/enroll-key/x", bytes.NewReader(body))
+	req.Header.Set(enrollmentAccountHeader, tpmtAgent)
+	req.Header.Set(enrollmentCredentialHeader, base64.RawURLEncoding.EncodeToString(a.credID))
+	req.Header.Set(enrollmentCeremonyHeader, base64.RawURLEncoding.EncodeToString(a.nonceRaw))
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	return rec
+}
+
+// register runs begin with the TPM material, activates the challenge and answers it with
+// the TPM-attested authenticator whose credential key is blobs, returning the finish
+// response.
+func (a *tpmtApproved) register(blobs tpmkey.Blobs) *httptest.ResponseRecorder {
+	a.t.Helper()
+	options := beginData(a.t, a.post(a.server.handleEnrollKeyBegin, a.beginBody()))
+	var extra struct {
+		CfgmsTpm tpmChallenge `json:"cfgmsTpm"`
+	}
+	require.NoError(a.t, json.Unmarshal(options, &extra))
+	require.NotEmpty(a.t, extra.CfgmsTpm.CredentialBlob, "the options carry the cfgmsTpm member")
+	secret, err := tpmkey.Activate(a.tpm, a.prepared, extra.CfgmsTpm.CredentialBlob, extra.CfgmsTpm.EncryptedSecret)
+	require.NoError(a.t, err)
+	signer, err := tpmkey.Open(a.tpm, blobs)
+	require.NoError(a.t, err)
+	auth, err := softauthn.New(softauthn.Config{
+		Signer: signer, RPID: aaguidRPID, Origin: aaguidOrigin, CredentialID: a.credID,
+		Attester: tpmkey.NewAttester(a.tpm, blobs, secret),
+	})
+	require.NoError(a.t, err)
+	body, err := auth.Register(options)
+	require.NoError(a.t, err)
+	return a.post(a.server.handleEnrollKeyFinish, body)
+}
+
+// requireApprovalKept asserts nothing was stored and the approval stands.
+func (a *tpmtApproved) requireApprovalKept() {
+	a.t.Helper()
+	stored, err := a.server.loadAccountFromStore(context.Background(), tpmtAgent, "")
+	require.NoError(a.t, err)
+	assert.Empty(a.t, stored.Credentials, "nothing is stored on refusal")
+	require.NotNil(a.t, stored.ApprovedKey, "a refusal leaves the approval in place")
+	assert.Equal(a.t, a.credID, stored.ApprovedKey.CredentialID)
+}
+
+// Epic #6825: a root agent account registers by an approved key. The credential key is
+// the TPM-held key the signed enrollment request names; the begin carries the TPM
+// material and the finish carries the attestation, as on the link route.
+func TestRootAgentRegistration_ApprovedKey(t *testing.T) {
+	a := newTPMTApproved(t)
+
+	// Without TPM material the begin is refused and starts no ceremony.
+	refused := a.post(a.server.handleEnrollKeyBegin, nil)
+	require.Equal(t, http.StatusBadRequest, refused.Code, refused.Body.String())
+	assert.Equal(t, errCodeTPMAttestationRequired, errCode(t, refused.Body.Bytes()))
+
+	rec := a.register(a.blobs)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	stored, err := a.server.loadAccountFromStore(context.Background(), tpmtAgent, "")
+	require.NoError(t, err)
+	require.Len(t, stored.Credentials, 1)
+	assert.Equal(t, a.credID, stored.Credentials[0].ID)
+	assert.Equal(t, "tpm", stored.Credentials[0].AttestationFormat)
+	assert.True(t, stored.Credentials[0].tpmAttested())
+	assert.Nil(t, stored.ApprovedKey, "the approval is consumed")
+	events := tpmtAuditEvents(t, a.server, "account.passkey_enrolled")
+	require.Len(t, events, 1)
+	assert.Equal(t, "approved_key", events[0].Details["delivery_channel"])
+	assert.Equal(t, true, events[0].Details["tpm_attested"])
+}
+
+// With the root_agent_accounts setting off, an attested registration of the approved TPM
+// key is refused by the registration policy and the approval stays.
+func TestRootAgentRegistration_ApprovedKey_SettingOff(t *testing.T) {
+	a := newTPMTApproved(t)
+	a.server.SetSoftwareAuthenticatorRootAgentAccounts(false)
+
+	rec := a.register(a.blobs)
+	a.requireRefused(rec, http.StatusForbidden, errCodeSoftwareAuthenticatorNotAllowed,
+		registrationDeniedAction, reasonRootAgentSettingOff)
+	a.requireApprovalKept()
+}
+
+// A TPM-attested key that is not the approved key, registered under the approved
+// credential ID, is refused and the approval stays: the TPM attestation proves where a
+// key is held, not that it is the key the administrator approved.
+func TestRootAgentRegistration_ApprovedKey_OtherTPMKey(t *testing.T) {
+	a := newTPMTApproved(t)
+	otherBlobs, _, err := tpmkey.Create(a.tpm)
+	require.NoError(t, err)
+
+	rec := a.register(otherBlobs)
+	a.requireRefused(rec, http.StatusForbidden, errCodeEnrollmentKeyMismatch,
+		registrationDeniedAction, reasonEnrollmentKeyMismatch)
+	a.requireApprovalKept()
+
+	// The approved key still registers.
+	_, err = rand.Read(a.nonceRaw)
+	require.NoError(t, err)
+	ok := a.register(a.blobs)
+	require.Equal(t, http.StatusCreated, ok.Code, ok.Body.String())
 }

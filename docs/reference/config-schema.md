@@ -372,7 +372,7 @@ applied by the `Get*` accessors on that type, not by `DefaultConfig`.
 | `ip_trust_threshold` | duration | `"30m"` (`GetIPTrustThreshold`) | optional | Minimum continuous liveness before an IP is promoted to trusted |
 | `ip_trust_dark_window` | duration | `"720h"` (30 days, `GetIPTrustDarkWindow`) | optional | Consecutive inactivity after which a non-pre-seeded trusted IP range is auto-revoked |
 | `pending_review_timeout` | duration | `"120h"` (5 days, `GetPendingReviewTimeout`) | optional | Maximum time a pending registration waits for operator action before it expires |
-| `enrollment_link_ttl` | duration | `"72h"` (`GetEnrollmentLinkTTL`) | optional | Validity window for a single-use passkey enrollment link minted on web-account creation or reset |
+| `enrollment_link_ttl` | duration | `"72h"` (`GetEnrollmentLinkTTL`) | optional | Validity window for a single-use passkey enrollment link minted on web-account creation or reset, and for an agent enrollment key approved there |
 
 ---
 

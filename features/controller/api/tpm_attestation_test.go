@@ -97,8 +97,14 @@ func newTPMTestPKI(t *testing.T) *tpmtPKI {
 // directoryName with the TCG manufacturer, model and firmware attributes.
 func tpmtDeviceSAN(t *testing.T) pkix.Extension {
 	t.Helper()
+	return tpmtDeviceSANFor(t, "id:41434D45")
+}
+
+// tpmtDeviceSANFor is tpmtDeviceSAN with the given TCG manufacturer attribute.
+func tpmtDeviceSANFor(t *testing.T, manufacturer string) pkix.Extension {
+	t.Helper()
 	dn, err := asn1.Marshal(pkix.RDNSequence{
-		{{Type: tpmtOIDManufacturer, Value: "id:41434D45"}},
+		{{Type: tpmtOIDManufacturer, Value: manufacturer}},
 		{{Type: tpmtOIDModel, Value: "ACME-TPM-2"}},
 		{{Type: tpmtOIDFirmware, Value: "id:00070002"}},
 	})
