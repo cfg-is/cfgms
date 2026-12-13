@@ -297,15 +297,27 @@ if make -C "$REPO_ROOT" -n build-steward STEWARD_CONTROLLER_ROOT_FP="ABC" >/dev/
 else
     pass "test9e: Makefile refuses malformed STEWARD_CONTROLLER_ROOT_FP"
 fi
-if make -C "$REPO_ROOT" -n build-steward STEWARD_CONTROLLER_ROOT_FP="$ROOT_FP_A" 2>/dev/null | grep -q "main.ControllerRootFingerprints=${ROOT_FP_A}"; then
-    pass "test9e: Makefile stamps STEWARD_CONTROLLER_ROOT_FP"
+# Capture the whole dry run before matching: piping make into `grep -q` lets
+# grep exit at the first match, make then dies of SIGPIPE on its next write and
+# pipefail turns the pipeline false. Checking make's own exit status also keeps
+# a failed dry run from passing the "omits" check.
+if T9E_STAMP_OUT="$(make -C "$REPO_ROOT" -n build-steward STEWARD_CONTROLLER_ROOT_FP="$ROOT_FP_A" 2>/dev/null)"; then
+    if [[ "$T9E_STAMP_OUT" == *"main.ControllerRootFingerprints=${ROOT_FP_A}"* ]]; then
+        pass "test9e: Makefile stamps STEWARD_CONTROLLER_ROOT_FP"
+    else
+        fail "test9e: Makefile should stamp STEWARD_CONTROLLER_ROOT_FP"
+    fi
 else
-    fail "test9e: Makefile should stamp STEWARD_CONTROLLER_ROOT_FP"
+    fail "test9e: make -n build-steward failed (STEWARD_CONTROLLER_ROOT_FP set)"
 fi
-if make -C "$REPO_ROOT" -n build-steward 2>/dev/null | grep -q "ControllerRootFingerprints"; then
-    fail "test9e: Makefile stamped root fingerprints when unset"
+if T9E_UNSET_OUT="$(make -C "$REPO_ROOT" -n build-steward 2>/dev/null)"; then
+    if [[ "$T9E_UNSET_OUT" == *"ControllerRootFingerprints"* ]]; then
+        fail "test9e: Makefile stamped root fingerprints when unset"
+    else
+        pass "test9e: Makefile omits root fingerprints when unset"
+    fi
 else
-    pass "test9e: Makefile omits root fingerprints when unset"
+    fail "test9e: make -n build-steward failed (STEWARD_CONTROLLER_ROOT_FP unset)"
 fi
 
 rm -rf "$VERSION_BIN_DIR"
