@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +96,9 @@ func (p *SQLiteProvider) ClusterCapable() bool { return false }
 // "file:x?mode=memory"). sqlitefile.IsMemoryDSN decides, the same rule openDB
 // uses. Every other path is a file path, including one that holds the text
 // "mode=memory" elsewhere (a directory name, a bare path's query): its directory
-// must exist and be writable. For a non-existent path it returns false.
+// must exist and be writable. For a bare path that is the directory of the name
+// before its first "?", the file openDB opens. For a non-existent path it
+// returns false.
 func (p *SQLiteProvider) Available() (bool, error) {
 	if p.basePath == "" {
 		return true, nil // library is available; no specific path to verify
@@ -106,10 +109,15 @@ func (p *SQLiteProvider) Available() (bool, error) {
 		return true, nil
 	}
 
-	dir := p.basePath
-	if ext := filepath.Ext(p.basePath); ext != "" {
+	// A bare path's query is not part of the file name (see splitBarePath).
+	name := p.basePath
+	if !strings.HasPrefix(name, "file:") {
+		name, _ = splitBarePath(name)
+	}
+	dir := name
+	if ext := filepath.Ext(name); ext != "" {
 		// basePath looks like a file path — check its parent directory
-		dir = filepath.Dir(p.basePath)
+		dir = filepath.Dir(name)
 	}
 
 	info, err := os.Stat(dir)
@@ -199,7 +207,12 @@ func openDB(path string) (*sql.DB, error) {
 		}
 		dsn = path + sep + filePragmas
 	default:
-		dsn = "file:" + path + "?" + filePragmas
+		// A bare path is a plain file name, not a URI. Its query is not handed
+		// to SQLite whole: with "file:" in front it would become URI parameters
+		// (a "mode=memory" there would open a private memory database the
+		// pool is not pinned for) and would swallow the first pragma.
+		name, driverParams := splitBarePath(path)
+		dsn = "file:" + name + "?" + strings.Join(append(driverParams, filePragmas), "&")
 	}
 
 	if err := sqlitefile.Prepare(dsn); err != nil {
@@ -220,6 +233,30 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("sqlite: failed to ping %s: %w", path, err)
 	}
 	return db, nil
+}
+
+// splitBarePath splits a bare (not "file:") configured path the way the driver
+// reads a bare name: name is the file, the text before the first "?"; of the
+// query it keeps only the parameters the driver itself applies (keys that start
+// with "_", such as _pragma and _txlock, and vfs), in their order. The driver
+// ignores SQLite's own URI parameters (mode, cache, immutable, ...) in a bare
+// name's query, and sqlitefile.IsMemoryDSN calls a bare path a file whatever its
+// query holds, so they are dropped. The kept params come before openDB's own
+// pragmas, as they do in a "file:" URI path's DSN. openDB opens name with
+// driverParams and Available checks name's directory, so both act on the file
+// SQLite opens.
+func splitBarePath(path string) (name string, driverParams []string) {
+	name, query, _ := strings.Cut(path, "?")
+	for _, param := range strings.Split(query, "&") {
+		rawKey, _, _ := strings.Cut(param, "=")
+		// A key that does not unescape is passed on: the driver rejects the
+		// query, as it would for the bare name.
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || strings.HasPrefix(key, "_") || key == "vfs" {
+			driverParams = append(driverParams, param)
+		}
+	}
+	return name, driverParams
 }
 
 // pinToOneConnection pins db, a pool on an in-memory database, to a single,
