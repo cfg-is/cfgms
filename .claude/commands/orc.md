@@ -946,8 +946,9 @@ reason with `no owner run is active` is not a red PR: it goes under
    - Read the required checks:
      `./.claude/tooling/scripts/pr-review-helper.sh pr-checks <PR>`. It runs
      `gh pr checks --required` and also prints required contexts that never
-     reported. Some required contexts (`unit-tests`, `integration-tests`,
-     the Build Gate) are aggregator jobs with no test output. So take only
+     reported. Some required contexts (`integration-tests`, the Build Gate)
+     are aggregator jobs with no test output, and `validator` is a commit
+     status from the host-side PR validator with no Actions run. So take only
      the run id from each failed link (`/actions/runs/<run_id>/…`).
    - List the failed jobs of each such run, with its attempt and workflow:
      `gh run view --repo cfg-is/cfgms <run_id> --json attempt,workflowName,jobs --jq '{attempt, workflowName, failed: [.jobs[] | select(.conclusion=="failure") | {name, databaseId}]}'`.
@@ -958,8 +959,7 @@ reason with `no owner run is active` is not a red PR: it goes under
      When one names the job and the test, the defect is filed: file nothing
      more for it.
 2. **Read the failure.** For each failed job that is not an aggregator or
-   gate job (for example `unit-tests-rest`, or
-   `Windows Unit Tests (controller/api)`), with `<id>` its `databaseId`:
+   gate job (for example `Windows Unit Tests (controller/api)`), with `<id>` its `databaseId`:
 
    ```bash
    gh run view --repo cfg-is/cfgms --job <id> --log-failed

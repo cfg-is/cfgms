@@ -146,8 +146,7 @@ Phase 2 reduction targets will reference a pinned develop commit SHA, re-measure
 ### Where the gate runs
 
 - `make test-commit` runs `complexity-check` locally.
-- The `complexity-gate` job in `.github/workflows/test-suite.yml` runs `make complexity-check` on every `pull_request` and `merge_group`, with a full-history checkout and no path filter. The `unit-tests` aggregator lists it in `needs:` and checks its result before the docs-only exit, so a docs-only pull request cannot skip it.
-- In the merge queue the job runs and posts its own `complexity-gate` context, but blocking is pull-request-side only, through the aggregator. The context is not in the branch ruleset's required checks.
+- The `validator` required status runs `make test-agent-complete` on every pull request head, docs-only included; it reaches `make complexity-check` through `test-commit`. No workflow job runs the gate.
 
 ### Baseline
 

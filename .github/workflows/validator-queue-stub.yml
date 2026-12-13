@@ -15,9 +15,9 @@ name: Validator (merge queue stub)
 #
 # A workflow with no `pull_request` trigger cannot post anything on a PR --
 # not even a skipped run, which GitHub accepts as satisfying a required
-# check (see unit-tests-queue-stub.yml and the "Stub exclusivity" section of
-# CLAUDE.md). That is an invariant of the trigger list, not of an `if:`
-# expression a later edit can weaken.
+# check (see the "Stub exclusivity" section of CLAUDE.md). That is an
+# invariant of the trigger list, not of an `if:` expression a later edit can
+# weaken.
 #
 # DO NOT add `pull_request:` (or any other trigger) to this file, and do not
 # name a job `validator` in any other workflow. On a PR the `validator`

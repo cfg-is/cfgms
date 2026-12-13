@@ -13,9 +13,9 @@ on:
       - '.gitignore'
       - '.editorconfig'
   merge_group:
+  # Release tags. Pushes to main do not trigger this workflow: the daily
+  # schedule and release tags cover the default branch.
   push:
-    branches:
-      - main  # Run on main for release security validation
     tags:
       - 'v*'
   # Daily full scan of the default branch (CI trim phase 1b, founder decision
@@ -98,10 +98,12 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    # PR-REAL (Issue #4220): the PR already runs this against the same source,
-    # and it is not a required context, so the merge queue does not repeat it.
-    # It still runs on main, release tags and workflow_dispatch.
-    if: github.event_name != 'merge_group'
+    # Release tags, the daily schedule and workflow_dispatch only. Pull
+    # requests get both checks from the `validator` required status:
+    # `make security-scan` runs scripts/check-binary-artifacts.sh, and
+    # `make test` runs features/controller/api, which holds
+    # TestEveryHTTPRouteHasSecurityClassification.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -325,9 +327,9 @@ jobs:
 
   # release-gate-security: posted only by a pull request to main (a release). The merge queue
   # advances develop to the commit it tested, and that commit already carries
-  # the queue's passing integration-tests, security-deployment-gate, unit-tests
-  # and Build Gate runs, so a develop -> main pull request at that SHA shows
-  # main's four required contexts green before its own jobs post. This context
+  # the queue's passing integration-tests, security-deployment-gate and Build
+  # Gate runs, so a develop -> main pull request at that SHA shows those
+  # required contexts green before its own jobs post. This context
   # comes from no merge_group run: it passes only when every job it needs ran
   # on this pull request and succeeded. Main's ruleset requires it.
   #
@@ -387,7 +389,7 @@ jobs:
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ env.GO_VERSION }}
-        # This workflow also runs on pushes to `main` and on `v*` tags, so its
+        # This workflow also runs on `v*` tags, so its
         # module cache is writable from a release context. zizmor flags that as
         # cache poisoning: a cache entry populated by one run is restored by a
         # later publishing run. The scan jobs re-resolve modules in well under a
@@ -433,12 +435,13 @@ jobs:
         echo "status=passed" >> "$GITHUB_OUTPUT"
         echo "issues-found=false" >> "$GITHUB_OUTPUT"
 
-  # PR-REAL (#2595): advisory — see nancy-scan comment above.
+  # workflow_dispatch only. Pull requests run gosec in the `validator` required
+  # status (`make security-scan` -> security-gosec, through test-commit).
   gosec-scan:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 10
     outputs:
       status: ${{ steps.scan.outputs.status }}
@@ -501,12 +504,14 @@ jobs:
         path: sarif-results/
         retention-days: 30
 
-  # PR-REAL (#2595): advisory — see nancy-scan comment above.
+  # workflow_dispatch only. Pull requests run the staticcheck analyzers in the
+  # `validator` required status: `make lint` runs the golangci-lint staticcheck
+  # linter (see the security-scan target in the Makefile).
   staticcheck-scan:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 10
     outputs:
       status: ${{ steps.scan.outputs.status }}
@@ -619,15 +624,17 @@ jobs:
         # initialization failure, and an unexpected skip are failures, never
         # implicit approvals.
         #
-        #   source-security-contract  required everywhere but merge_group
-        #   gosec / staticcheck       required on pull_request
+        #   source-security-contract  required on release tags, schedule and
+        #                             workflow_dispatch
+        #   gosec / staticcheck       required on workflow_dispatch
         #   nancy                     filtered on pull_request and merge_group
         #                             (suite `nancy`); required on schedule
         #   trivy                     filtered on merge_group (suite `deps`);
-        #                             required on main, release tags, schedule
-        #                             and a pull request to main
+        #                             required on release tags, schedule,
+        #                             workflow_dispatch and a pull request to
+        #                             main
         #
-        # workflow_dispatch runs every job; trivy is required there.
+        # workflow_dispatch runs every job.
         gate_failed=0
 
         # required: the job runs on this event and must have passed.
@@ -660,18 +667,22 @@ jobs:
           fi
         }
 
-        # source-security-contract runs everywhere except the merge queue (#4220).
-        if [ "$EVENT_NAME" = "merge_group" ]; then
-          off_split "source-security-contract" "$SOURCE_RESULT"
-        else
-          required "source-security-contract" "$SOURCE_RESULT"
-        fi
+        # source-security-contract does not run on pull requests or in the
+        # merge queue: the validator covers it there.
+        case "$EVENT_NAME" in
+          pull_request|merge_group)
+            off_split "source-security-contract" "$SOURCE_RESULT"
+            ;;
+          *)
+            required "source-security-contract" "$SOURCE_RESULT"
+            ;;
+        esac
 
         case "$EVENT_NAME" in
           pull_request)
             filtered "nancy-scan" "$NANCY_RESULT" "$NANCY_CHANGES"
-            required "gosec-scan" "$GOSEC_RESULT"
-            required "staticcheck-scan" "$STATICCHECK_RESULT"
+            off_split "gosec-scan" "$GOSEC_RESULT"
+            off_split "staticcheck-scan" "$STATICCHECK_RESULT"
             if [ "$BASE_REF" = "main" ]; then
               required "trivy-scan" "$TRIVY_RESULT"
             else
@@ -689,6 +700,12 @@ jobs:
             required "nancy-scan" "$NANCY_RESULT"
             off_split "gosec-scan" "$GOSEC_RESULT"
             off_split "staticcheck-scan" "$STATICCHECK_RESULT"
+            ;;
+          workflow_dispatch)
+            required "trivy-scan" "$TRIVY_RESULT"
+            off_split "nancy-scan" "$NANCY_RESULT"
+            required "gosec-scan" "$GOSEC_RESULT"
+            required "staticcheck-scan" "$STATICCHECK_RESULT"
             ;;
           *)
             required "trivy-scan" "$TRIVY_RESULT"

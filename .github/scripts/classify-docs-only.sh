@@ -7,16 +7,16 @@
 # `code=false`. Always exits 0 -- the caller copies that line to
 # $GITHUB_OUTPUT. Used by test-suite.yml's `changes` job (Issue #4215).
 #
-# THIS MUST FAIL CLOSED. `code=false` skips the unit-test legs and posts a
-# PASSING `unit-tests` context with zero tests run. Every defect -- a missing
-# or empty input, a failed grep -- resolves to `code=true`. A needlessly run
-# suite costs runner minutes; a wrongly skipped one ships untested code.
+# THIS MUST FAIL CLOSED. A consumer that skips work on `code=false` would
+# skip it with zero tests run. Every defect -- a missing or empty input, a
+# failed grep -- resolves to `code=true`. A needlessly run suite costs runner
+# minutes; a wrongly skipped one ships untested code.
 #
 # "Documentation" is decided by path, but some documentation paths are read
 # by code under test. `.claude/tooling/security-review/docs/methodology.md` is loaded by
 # harness_runner.py at import time and has a size ceiling. PR #4201 changed
-# only that file, was classified docs-only, skipped the legs, and left
-# develop red for `unit-tests-scripts` until the next code PR ran them. So a
+# only that file, was classified docs-only, skipped the unit-test legs, and
+# left develop red until the next code PR ran them. So a
 # doc path counts as CODE when any code tree references it by its full
 # repo-relative path. That set is derived here on every run, never listed by
 # hand, so a new harness input cannot slip past the gate.

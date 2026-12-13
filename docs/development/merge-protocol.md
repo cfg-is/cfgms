@@ -12,8 +12,9 @@ This replaced the `strict_required_status_checks_policy` (strict mode, Story #79
 
 1. A PR is marked for merge (`gh pr merge --squash` or the GitHub UI)
 2. GitHub creates a temporary branch: `develop` tip + the PR's changes
-3. All 11 required checks run against that combined state:
-   - `unit-tests`
+3. The required checks run against that combined state (`validator` is a
+   queue stub there: the host validator already passed the PR head):
+   - `validator`
    - `integration-tests`
    - `Build Gate`
    - `Controller Integration Tests (Linux)`

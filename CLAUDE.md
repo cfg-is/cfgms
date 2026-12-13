@@ -195,7 +195,10 @@ A passing or skipped check does not prove that validation ran. Inspect the
 check's workflow, event, job, SHA and result. A stub must not satisfy a context
 while the real required validation is pending or failed. In particular, PR and
 queue `Build Gate` workflows run real checks on their respective events; do not
-call the PR platform job a stub. `unit-tests` has a separate queue stub.
+call the PR platform job a stub. `validator` is a commit status the host-side
+PR validator posts after `make test-agent-complete` passes on the PR head;
+`validator-queue-stub.yml` posts it in the merge queue, and no other workflow
+may define a job named `validator`.
 Review trigger overlap and `needs:` barriers when editing workflow topology.
 
 Docs-only changes may skip suites or receive stub contexts; they do not bypass
@@ -285,7 +288,7 @@ raftIsLeader := haManager.IsRaftLeader() //architecture:allow-raw-leader -- <rea
 
 ### Architecture Checker: No Python Under Core Product Paths
 
-Never track a `.py` file under `cmd/`, `pkg/`, `features/`, `api/`, `web/` or `test/`; there is no annotation escape hatch. Python tooling belongs under `scripts/` or `.claude/`. Enforced by `scripts/check-no-python-in-core.sh` in `make check-architecture` and CI.
+Never track a `.py` file under `cmd/`, `pkg/`, `features/`, `api/`, `web/` or `test/`; there is no annotation escape hatch. Python tooling belongs under `scripts/` or `.claude/`. Enforced by `scripts/check-no-python-in-core.sh` in `make check-architecture`, which the `validator` required status runs on every PR.
 
 ### Modules
 

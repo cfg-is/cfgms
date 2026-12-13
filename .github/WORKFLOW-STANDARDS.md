@@ -25,7 +25,7 @@ This document defines standards and best practices for GitHub Actions workflows 
 ### Develop Branch
 
 **Required Status Checks** (all must pass for merge):
-- `unit-tests` - Core functionality validation (~3-5 min)
+- `validator` - Host-side PR validator commit status (`make test-agent-complete`); `validator-queue-stub.yml` in the merge queue
 - `integration-tests` - Fast comprehensive + production-critical tests (~5-10 min)
 - `Build Gate` - Cross-platform compilation (~3-5 min)
 - `Controller Integration Tests (Linux)` - Controller integration suite

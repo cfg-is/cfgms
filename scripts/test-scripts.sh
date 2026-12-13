@@ -1011,9 +1011,9 @@ test_check_no_banned_exec_patterns() {
 # packages need no entry, and the gate fails closed (exit 2) outside a module
 # root. These assertions are the only thing validating that algorithm, so they
 # must run under `make test`, not only under `make check-architecture` — which
-# runs the gate but nothing that proves the gate is correct, and which no CI
-# workflow invokes at all (`unit-tests-scripts` is this gate's only automated
-# runner). Same shape as test_check_no_python_in_core above.
+# runs the gate but nothing that proves the gate is correct (`make test` in the
+# `validator` required status is this gate's only automated runner). Same shape
+# as test_check_no_python_in_core above.
 #
 # Also runs the gate against the real repo (2s, four `go list` passes), so a
 # package that stops being reachable from any main package — or an allowlist
@@ -1068,102 +1068,32 @@ test_check_dead_packages() {
     rm -f "$out_file"
 }
 
-# Regression guard for the `unit-tests` aggregator's no-Python gate (Issue
-# #4303). Extracts the "Aggregate group results" step's actual `run:` block
-# from .github/workflows/test-suite.yml -- rather than reimplementing the
-# logic by hand, which could drift from what CI really runs or paper over a
-# bug in the nested `if:` -- substitutes the `${{ }}` expressions GitHub
-# Actions would normally interpolate with test values, and executes it under
-# bash to check its exit code and messaging for all three trigger shapes:
-#   A. pull_request with a planted .py under pkg/ (no_python_ok=false) -> fail
-#   B. a clean pull_request (no_python_ok=true)                        -> pass
-#   C. push-to-main / workflow_dispatch, where the `changes` job never runs
-#      and no_python_ok is empty                                       -> pass
-# Case C is the specific bug this gate must not reintroduce: an unguarded
-# `!= 'true'` comparison against an empty output would fail every such run.
-test_unit_tests_aggregator_no_python_gate() {
-    log_test "Testing unit-tests aggregator's no-Python gate (Issue #4303)..."
+# The no-Python gate (Issue #4303) blocks pull requests through the
+# `validator` required status: the validator runs `make test-agent-complete`,
+# which depends on test-commit, which depends on check-architecture, whose
+# recipe runs scripts/check-no-python-in-core.sh. Read from make's database and
+# `make -n` output, so nothing runs.
+test_no_python_gate_in_validator() {
+    log_test "Testing the validator runs the no-Python gate (Issue #4303)..."
 
-    local workflow="${1:-.github/workflows/test-suite.yml}"
-    if [[ ! -f "$workflow" ]]; then
-        log_fail "unit-tests aggregator no-Python gate: $workflow not found"
+    local db agent commit recipe
+    db=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null || true)
+    agent=$(grep -m1 -E '^test-agent-complete:' <<< "$db" || true)
+    commit=$(grep -E '^test-commit:' <<< "$db" | grep -v 'CFGMS_IN_TEST_COMMIT' | head -1 || true)
+    if ! grep -qE '[: ]test-commit( |$)' <<< "$agent"; then
+        log_fail "test-agent-complete does not depend on test-commit (prerequisites: ${agent})"
         return
     fi
-
-    local block
-    block="$(awk '
-        /^      - name: Aggregate group results$/ { infound=1; next }
-        infound && /^        run: \|$/ { inrun=1; next }
-        inrun {
-          if ($0 ~ /^          /) { print substr($0, 11) }
-          else if ($0 == "") { print "" }
-          else { exit }
-        }
-        ' "$workflow")"
-
-    if [[ -z "$block" ]]; then
-        log_fail "unit-tests aggregator no-Python gate: could not extract the 'Aggregate group results' run block from $workflow"
+    if ! grep -qE '[: ]check-architecture( |$)' <<< "$commit"; then
+        log_fail "test-commit does not depend on check-architecture (prerequisites: ${commit})"
         return
     fi
-
-    # run_case <event_name> <no_python_ok> <code> — substitutes the extracted
-    # block's GitHub Actions expressions with the given test values (the five
-    # unit-tests-*.result expressions are always "success": this gate only
-    # cares about the no_python_ok/code short-circuits ahead of that check),
-    # executes it, and sets AGG_RC / AGG_OUT.
-    run_case() {
-        local event_name="$1" no_python_ok="$2" code="$3"
-        local substituted="$block"
-        substituted="${substituted//\$\{\{ github.event_name \}\}/$event_name}"
-        substituted="${substituted//\$\{\{ needs.changes.outputs.no_python_ok \}\}/$no_python_ok}"
-        substituted="${substituted//\$\{\{ needs.changes.outputs.code \}\}/$code}"
-        substituted="${substituted//\$\{\{ needs.unit-tests-controller-core.result \}\}/success}"
-        substituted="${substituted//\$\{\{ needs.unit-tests-heavy-providers.result \}\}/success}"
-        substituted="${substituted//\$\{\{ needs.unit-tests-rest.result \}\}/success}"
-        substituted="${substituted//\$\{\{ needs.unit-tests-api.result \}\}/success}"
-        substituted="${substituted//\$\{\{ needs.unit-tests-scripts.result \}\}/success}"
-        # `|| AGG_RC=$?` is load-bearing: this file runs under `set -e`, and
-        # case A below deliberately expects exit 1 — without the `||` guard
-        # the bare non-zero exit from this command substitution would abort
-        # the whole test-scripts.sh run right here (see the identical fix
-        # documented on test_log_injection_linter above).
-        AGG_RC=0
-        AGG_OUT=$(bash -c "$substituted" 2>&1) || AGG_RC=$?
-    }
-
-    # A. PR with a planted .py file under pkg/ — must fail with the named message.
-    run_case "pull_request" "false" "true"
-    if [[ "$AGG_RC" -eq 1 ]] && [[ "$AGG_OUT" == *"contains a tracked .py file"* ]]; then
-        log_pass "aggregator fails a PR with no_python_ok=false, naming the reason"
-    else
-        log_fail "aggregator should fail (exit 1, naming the reason) when no_python_ok=false on a PR (rc=$AGG_RC, out: $AGG_OUT)"
+    recipe=$(CFGMS_IN_TEST_COMMIT=1 make --no-print-directory -n check-architecture 2>&1)
+    if ! grep -qF 'bash ./scripts/check-no-python-in-core.sh' <<< "$recipe"; then
+        log_fail "check-architecture does not run scripts/check-no-python-in-core.sh"
+        return
     fi
-
-    # B. A clean PR — must pass.
-    run_case "pull_request" "true" "true"
-    if [[ "$AGG_RC" -eq 0 ]]; then
-        log_pass "aggregator passes a clean PR (no_python_ok=true)"
-    else
-        log_fail "aggregator should pass a clean PR (rc=$AGG_RC, out: $AGG_OUT)"
-    fi
-
-    # C. push-to-main / workflow_dispatch: `changes` never runs, so
-    # no_python_ok is empty. The bug this guard fixes: without the nested
-    # `github.event_name == 'pull_request'` check, an empty output reads as
-    # `!= 'true'` and fails every such run.
-    run_case "push" "" ""
-    if [[ "$AGG_RC" -eq 0 ]]; then
-        log_pass "aggregator does not fail a push/workflow_dispatch run when no_python_ok is empty"
-    else
-        log_fail "aggregator must not fail when changes never ran and no_python_ok is empty (rc=$AGG_RC, out: $AGG_OUT)"
-    fi
-
-    run_case "workflow_dispatch" "" ""
-    if [[ "$AGG_RC" -eq 0 ]]; then
-        log_pass "aggregator does not fail a workflow_dispatch run when no_python_ok is empty"
-    else
-        log_fail "aggregator must not fail a workflow_dispatch run when no_python_ok is empty (rc=$AGG_RC, out: $AGG_OUT)"
-    fi
+    log_pass "test-agent-complete -> test-commit -> check-architecture runs check-no-python-in-core.sh"
 }
 
 
@@ -1884,8 +1814,7 @@ ci_context_posters() {
 # context|workflow|job; a context's lines are every job that may post it.
 #
 # merge_group: exactly one poster per context. A job skipped by its `if:`
-# posts its raw name text, so test-suite.yml's PR aggregator (skipped in the
-# queue) does not post `unit-tests` beside unit-tests-queue-stub.yml's stub.
+# posts its raw name text, never the plain context name.
 #
 # `validator` is listed here and in no pull_request table: on a PR head the
 # host-side validator posts it as a commit status, so no workflow job may
@@ -1901,7 +1830,6 @@ integration-tests|test-suite.yml|integration-tests-gate
 security-deployment-gate|production-gates.yml|security-deployment-gate-result
 steward-compat-e2e|steward-compat-e2e.yml|steward-compat-e2e-gate
 trivy-scan|security-scan.yml|trivy-scan-gate
-unit-tests|unit-tests-queue-stub.yml|unit-tests-mq-stub
 validator|validator-queue-stub.yml|validator
 zizmor|zizmor.yml|zizmor-gate'
 # pull_request (and pull_request_target): every job that may post, across
@@ -1923,7 +1851,6 @@ security-deployment-gate|production-gates.yml|security-deployment-gate-result
 steward-compat-e2e|fleet-e2e-pr-stub.yml|steward-compat-e2e-pr-stub
 trivy-scan|documentation.yml|trivy-scan
 trivy-scan|security-scan.yml|trivy-scan-gate
-unit-tests|test-suite.yml|unit-tests
 zizmor|zizmor.yml|zizmor-gate'
 
 # The five contexts documentation.yml used to stub: exactly one poster on a
@@ -1941,14 +1868,13 @@ integration-tests|test-suite.yml|integration-tests-gate
 security-deployment-gate|production-gates.yml|security-deployment-gate-result
 trivy-scan|security-scan.yml|trivy-scan-gate'
 
-# A pull request to main (a release): main requires these four contexts and
-# has no merge queue, so each must come from a job that runs the check, and
-# the real job behind every gate whose pull-request side is a stub or a
-# path filter must run.
+# A pull request to main (a release): main requires these workflow-posted
+# contexts and has no merge queue, so each must come from a job that runs the
+# check, and the real job behind every gate whose pull-request side is a stub
+# or a path filter must run.
 CI_POSTERS_MAIN_PR='Build Gate|cross-platform-build-pr.yml|build-gate-pr-stub
 integration-tests|test-suite.yml|integration-tests-gate
-security-deployment-gate|production-gates.yml|security-deployment-gate-result
-unit-tests|test-suite.yml|unit-tests'
+security-deployment-gate|production-gates.yml|security-deployment-gate-result'
 CI_MAIN_PR_REAL_JOBS='production-gates.yml|integration-tests-controller
 production-gates.yml|security-deployment-gate
 security-scan.yml|secret-scan
@@ -1957,7 +1883,7 @@ test-suite.yml|integration-tests
 zizmor.yml|zizmor'
 
 # The release gates (main's ruleset requires each). The merge queue's runs on
-# the develop head make main's four contexts green on a develop -> main pull
+# the develop head make main's other contexts green on a develop -> main pull
 # request before its own jobs post, so each of these is posted only by a pull
 # request to main, from one job that needs the real jobs listed and passes
 # only when every one succeeded. No other event or pull request posts the
@@ -1965,7 +1891,7 @@ zizmor.yml|zizmor'
 # context|workflow|job|needs (in order)
 CI_RELEASE_GATES='release-gate-production|production-gates.yml|release-gate-production|security-deployment-gate,integration-tests-controller
 release-gate-security|security-scan.yml|release-gate-security|trivy-scan,secret-scan
-release-gate-tests|test-suite.yml|release-gate-tests|unit-tests,integration-tests
+release-gate-tests|test-suite.yml|release-gate-tests|integration-tests
 release-gate-zizmor|zizmor.yml|release-gate-zizmor|zizmor'
 
 # release_gate_jobs_ok <dir>: each release gate needs exactly its listed jobs,
@@ -2211,7 +2137,7 @@ test_ci_required_context_posters() {
         "the real trivy-scan named like the context and the gate removed (a skipped real job posts its plain name)|security-scan.yml|/^  trivy-scan:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan/};/^  trivy-scan-gate:\$/,/^    name:/{s/^    name: .*/    name: trivy-scan gate/}"
         "test-suite integration-tests gate skips docs-only pull requests again (bricks every docs-only PR)|test-suite.yml|/^  integration-tests-gate:\$/,/^    if:/{s/^    needs: \[integration-tests\]\$/    needs: [changes, integration-tests]/;s/^    if: always()\$/    if: always() \&\& (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')/}"
         "queue Build Gate named unconditionally (posts on schedule and dispatch)|cross-platform-build.yml|/^  build-gate:\$/,/^    name:/{s/^    name: .*/    name: Build Gate/}"
-        "unit-tests aggregator names its scheduled run like the context|test-suite.yml|s/format('unit-tests ({0})', github.event_name)/'unit-tests'/"
+        "integration-tests gate names its scheduled run like the context|test-suite.yml|s/format('integration-tests ({0})', github.event_name)/'integration-tests'/"
         "docs Build Gate stub posts on every pull request again|documentation.yml|/^  build-gate:\$/,/^    if:/{s/^    name: .*/    name: \${{ contains(fromJSON('[\"pull_request\"]'), github.event_name) \&\& 'Build Gate' || format('Build Gate ({0})', github.event_name) }}/;s/^    if: .*/    if: github.event_name == 'pull_request'/}"
         "integration-tests real job no longer runs on a pull request to main|test-suite.yml|s/ || (github.event_name == 'pull_request' \&\& github.base_ref == 'main')\$//"
         "security-deployment-gate scan no longer runs on a pull request to main|production-gates.yml|/^  security-deployment-gate:\$/,/^    outputs:/{/^        (github.event_name == 'pull_request' \&\& github.base_ref == 'main') ||\$/d}"
@@ -2225,7 +2151,7 @@ test_ci_required_context_posters() {
         "docs-only classifier reads the PR's own filter|documentation.yml|/^          ref: \${{ github.event.pull_request.base.sha }}\$/d"
         "production-gates.yml no longer paths-ignores docs (its stubs and documentation.yml both post on a docs-only PR)|production-gates.yml|/^    paths-ignore:\$/,/^  [a-z]/{/^      - 'docs\/\*\*'\$/d}"
         "schedule added to the event list of the PR Build Gate, which also runs on schedule|cross-platform-build-pr.yml|s/fromJSON('\[\"pull_request\"\]'), github.event_name) \&\& 'Build Gate'/fromJSON('[\"pull_request\",\"schedule\"]'), github.event_name) \&\& 'Build Gate'/;s/^    if: always() \&\& github.event_name == 'pull_request'\$/    if: always()/"
-        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|s/^    needs: \[unit-tests, integration-tests\]\$/    needs: [unit-tests]/"
+        "release-gate-tests no longer needs the real integration-tests|test-suite.yml|/^  release-gate-tests:\$/,/^    if:/{s/^    needs: \[integration-tests\]\$/    needs: [changes]/}"
         "release-gate-security no longer needs secret-scan|security-scan.yml|s/^    needs: \[trivy-scan, secret-scan\]\$/    needs: [trivy-scan]/"
         "release-gate-zizmor named plainly (posts the plain name, skipped, on every other event)|zizmor.yml|/^  release-gate-zizmor:\$/,/^    name:/{s/^    name: .*/    name: release-gate-zizmor/}"
         "release-gate-production without always() (skipped, not failed, when a needed job fails)|production-gates.yml|s/^    if: always() \&\& github.event_name == 'pull_request' \&\& github.base_ref == 'main'\$/    if: github.event_name == 'pull_request' \&\& github.base_ref == 'main'/"
@@ -2253,7 +2179,7 @@ test_ci_required_context_posters() {
         fi
     done
     rm -rf "$tmp_dir"
-    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's four contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
+    log_pass "each required context has its agreed posters on merge_group (one each) and pull_request (one per docs-stubbed context on a docs-only PR and on a code PR, the real one on the latter), each listed poster runs (a job skipped by its if: posts its raw name text), a pull request to main gets main's workflow-posted contexts from jobs that run the check and runs every gated real job, none on schedule, workflow_dispatch or push; each release gate is posted only on a pull request to main, by a job that needs its real jobs and passes only when every one succeeded; the docs-only classifier fails closed; ${#muts[@]} mutations are rejected"
 }
 
 # ci_go_list_memo <dir>: writes <dir>/go, a `go` that runs the real one and
@@ -3528,8 +3454,7 @@ test_validator_gate_makefile_contract() {
         return
     fi
 
-    # make test runs its four Go groups with CFGMS_TEST_INTEGRATION=0, as the
-    # CI unit legs do.
+    # make test runs its four Go groups with CFGMS_TEST_INTEGRATION=0.
     local grp
     for grp in test-go-group-controller-core test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded; do
         if ! sed -n '/^test: fix-git-bare$/,/^$/p' Makefile | grep -qxF "	@CFGMS_TEST_INTEGRATION=0 \$(MAKE) ${grp}"; then
@@ -4345,8 +4270,8 @@ test_macos_gate_rule() {
         fi
     done
     # The eight legs sit in their own loop whose body calls the rule script;
-    # none of them may also sit in the generic loop that accepts a skipped
-    # result on any docs-only PR, or the rule would be bypassed.
+    # none of them may also sit in another loop, which would judge them by a
+    # different rule.
     local macos_loop_re='for result in "\$MACOS_PROVIDERS_RESULT" "\$MACOS_STEWARD_RESULT" "\$MACOS_CMD_STEWARD_1_RESULT" "\$MACOS_CMD_STEWARD_2_RESULT" "\$MACOS_CMD_STEWARD_3_RESULT" "\$MACOS_CMD_STEWARD_4_RESULT" "\$MACOS_REST_1_RESULT" "\$MACOS_REST_2_RESULT"; do'
     if ! grep -A2 -E "$macos_loop_re" <<< "$run_block" | grep -qE 'macos-gate-rule\.sh "\$CHANGES_RESULT" "\$MACOS_CHANGES" "\$result"'; then
         log_fail "the eight macOS legs are not each passed to macos-gate-rule.sh (changes result, macos output, leg result) in one loop"
@@ -4395,8 +4320,8 @@ test_macos_gate_rule() {
         fi
     done
 
-    # The eight legs themselves are gated on the macos output; the e2e leg
-    # still on code. The Windows legs are covered by test_build_gate_windows_legs.
+    # The eight legs themselves are gated on the macos output. The Windows
+    # legs are covered by test_build_gate_windows_legs.
     local leg
     for leg in macos-providers macos-steward macos-cmd-steward-1 macos-cmd-steward-2 macos-cmd-steward-3 macos-cmd-steward-4 macos-rest-1 macos-rest-2; do
         if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
@@ -4405,56 +4330,21 @@ test_macos_gate_rule() {
             return
         fi
     done
-    for leg in e2e; do
-        if ! awk -v job="  ${leg}:" '$0 == job { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on && /^    if:/ { print }' "$wf" \
-            | grep -qF "needs.changes.outputs.code == 'true'"; then
-            log_fail "$leg is no longer gated on needs.changes.outputs.code == 'true'"
-            return
-        fi
-    done
-
     log_pass "macos-gate-rule.sh: 11-row table holds (with and without the Windows label); build-gate-pr-stub calls it for all eight macOS legs and the legs are gated on the macos output"
 }
 
 # The macOS legs are skipped on a PR outside the macOS package closure, so the
-# Linux compile job is what still fails a PR that breaks only the darwin test
-# build (Issue #5974). The Build Gate must need it, check its result in the
-# leg loop and the job must run `make test-macos-compile`.
-test_build_gate_requires_macos_test_compile() {
-    log_test "Testing build-gate-pr-stub needs macos-test-compile, checks it, and the job runs make test-macos-compile..."
+# darwin/arm64 compile of the macOS test binaries is what still fails a PR that
+# breaks only the darwin test build (Issue #5974). The `validator` required
+# status runs it: test-agent-complete depends on test-macos-compile, which
+# compiles the test binaries with GOOS=darwin GOARCH=arm64.
+test_macos_test_compile_in_validator() {
+    log_test "Testing test-agent-complete runs test-macos-compile, which compiles for darwin/arm64..."
 
-    local wf=.github/workflows/cross-platform-build-pr.yml
-    local gate job
-    gate=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
-    job=$(awk '$0 == "  macos-test-compile:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$wf")
-    if [[ -z "$gate" || -z "$job" ]]; then
-        log_fail "build-gate-pr-stub or macos-test-compile not found in $wf"
-        return
-    fi
-
-    if ! grep -qE '^      - macos-test-compile$' <<< "$gate"; then
-        log_fail "build-gate-pr-stub does not list macos-test-compile in needs:"
-        return
-    fi
-    if ! grep -qF 'MACOS_COMPILE_RESULT: ${{ needs.macos-test-compile.result }}' <<< "$gate"; then
-        log_fail "build-gate-pr-stub does not read needs.macos-test-compile.result"
-        return
-    fi
-    # It sits in the loop that accepts skipped only on a docs-only PR.
-    if ! grep -E '^[[:space:]]*for result in ' <<< "$gate" | grep -qF '"$MACOS_COMPILE_RESULT"'; then
-        log_fail "MACOS_COMPILE_RESULT is not in build-gate-pr-stub's leg loop"
-        return
-    fi
-    if ! grep -qE '^    if: always\(\) && needs\.changes\.outputs\.code == .true.$' <<< "$job"; then
-        log_fail "macos-test-compile is not gated on needs.changes.outputs.code == 'true'"
-        return
-    fi
-    if ! grep -qE '^      run: make test-macos-compile$' <<< "$job"; then
-        log_fail "macos-test-compile does not run make test-macos-compile"
-        return
-    fi
-    if ! grep -qE '^    runs-on: ubuntu-latest$' <<< "$job"; then
-        log_fail "macos-test-compile does not run on ubuntu-latest"
+    local prereqs
+    prereqs=$(make --no-print-directory -pq __cfgms_no_such_target__ 2>/dev/null | grep -m1 -E '^test-agent-complete:' || true)
+    if ! grep -qE '[: ]test-macos-compile( |$)' <<< "$prereqs"; then
+        log_fail "test-agent-complete does not depend on test-macos-compile (prerequisites: ${prereqs})"
         return
     fi
     if ! grep -qE '^test-macos-compile:' Makefile || ! grep -A12 -E '^test-macos-compile:' Makefile | grep -q 'GOOS=darwin GOARCH=arm64 go test'; then
@@ -4462,13 +4352,13 @@ test_build_gate_requires_macos_test_compile() {
         return
     fi
 
-    log_pass "build-gate-pr-stub needs macos-test-compile and checks its result; the job runs make test-macos-compile on Linux"
+    log_pass "test-agent-complete runs test-macos-compile, which compiles the test binaries with GOOS=darwin GOARCH=arm64"
 }
 
 # The live root-to-owner job (Issue #6464) builds the brewlive test binary and
 # runs it under sudo on a hosted macOS runner. It is judged by its own
-# macos-gate-rule.sh call, never by the unit-leg loop or the docs-only generic
-# loop, and it runs on exactly the macOS-closure trigger.
+# macos-gate-rule.sh call, never by the unit-leg loop, and it runs on exactly
+# the macOS-closure trigger.
 test_build_gate_requires_macos_brew_live() {
     log_test "Testing build-gate-pr-stub needs macos-brew-live and judges it with macos-gate-rule.sh..."
 
@@ -4497,8 +4387,7 @@ test_build_gate_requires_macos_brew_live() {
         log_fail "build-gate-pr-stub summary has no row for MACOS_BREW_LIVE_RESULT"
         return
     fi
-    # Not in any `for result in` loop: the docs-only generic loop would accept
-    # skipped on any docs-only PR, and the unit-leg loop is a different call.
+    # Not in any `for result in` loop: the unit-leg loop is a different call.
     if grep -E '^[[:space:]]*for result in ' <<< "$gate" | grep -qF 'MACOS_BREW_LIVE_RESULT'; then
         log_fail "MACOS_BREW_LIVE_RESULT is in a for-result loop of build-gate-pr-stub"
         return
@@ -5958,7 +5847,8 @@ test_tier1_bootstrap() {
 # Regression test (Issue #5972, CI trim 2026-12-04): the merge queue's Linux
 # native build is one job that runs `make build` only. Every unit group
 # (api, controller-core, heavy-providers, rest) already runs on every pull
-# request with the same make targets and flags (test-suite.yml), so rerunning
+# request with the same make targets and flags (`make test` in the `validator`
+# required status), so rerunning
 # any of them in the queue is cost with no coverage. `build-gate` must still
 # `needs:` both the native build and the Postgres job, require the native
 # build to be `success` and judge the Postgres job with ci-gate-rule.sh (a
@@ -6005,7 +5895,7 @@ test_queue_native_build_runs_only_shard_1_content() {
     local group ok=true
     for group in test-go-group-heavy-providers test-go-group-rest test-framework-api-sharded test-go-group-controller-core; do
         if echo "$native_code" | grep -qE "(^|[^A-Za-z0-9-])${group}([^A-Za-z0-9-]|\$)"; then
-            log_fail "queue native-builds runs ${group}, which every pull request already runs (test-suite.yml)"
+            log_fail "queue native-builds runs ${group}, which every pull request already runs (the validator's make test)"
             ok=false
         fi
     done
@@ -6109,7 +5999,7 @@ DISPATCH_TABLE=(
     "test_check_build_boundary:core"
     "test_check_no_banned_exec_patterns:core"
     "test_check_dead_packages:core"
-    "test_unit_tests_aggregator_no_python_gate:core"
+    "test_no_python_gate_in_validator:core"
     "test_codeql_context_present_on_merge_group:core"
     "test_codeql_merge_group_stub_behaviour:core"
     "test_post_merge_check_and_zizmor_push_kept:core"
@@ -6151,7 +6041,7 @@ DISPATCH_TABLE=(
     "test_windows_pr_filter:core"
     "test_build_gate_windows_legs:core"
     "test_agent_image_filter:core"
-    "test_build_gate_requires_macos_test_compile:core"
+    "test_macos_test_compile_in_validator:core"
     "test_build_gate_requires_macos_brew_live:core"
     "test_windows_steward_groups_cover_exactly_steward_and_cmd:core"
     "test_windows_cmd_steward_timeout_and_streaming:core"
