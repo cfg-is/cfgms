@@ -110,9 +110,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
   navigation after Automation grants) to list, register and remove a tenant's notify channels. The
   address is sent once and is not shown again (Issue #6490).
+- Each script version carries a permission list of existing permission ids, read with
+  `GET /api/v1/scripts/{id}/versions/{version}/permissions` and set with `PUT` on the same path
+  (`script:admin`, strong assurance, a person only, a presence tap on `PUT`). A direct run
+  (`POST /api/v1/runs/script`) takes its relay scope from the effective list of the exact version it
+  pins, and automation refuses a version whose list holds a permission beyond the basic set. The
+  controller relay still applies its own refusal lists on every call. `cfg script permissions show`
+  and `set`, and the script privilege panel in the web console, read and edit the list.
 
 ### Changed
 
+- **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
+  `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables
   `CFGMS_PARAM_<NAME>`: the controller resolves them per device (run literal, admin DNA binding,
   `dna_path`, default; a value outside the parameter's allowed values refuses the run) for direct

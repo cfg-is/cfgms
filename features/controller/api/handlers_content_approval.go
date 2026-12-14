@@ -161,12 +161,22 @@ func (s *Server) humanApprover(w http.ResponseWriter, r *http.Request) (*Princip
 	if !ok {
 		return nil, false
 	}
-	switch p.Channel {
-	case AuthChannelWebCookie, AuthChannelCfgBearer, AuthChannelMTLS:
+	if isHumanChannel(p.Channel) {
 		return p, true
 	}
 	s.writeErrorResponse(w, http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS")
 	return nil, false
+}
+
+// isHumanChannel reports whether c is a channel only a person uses: a web
+// session, a cfg session bearer or an mTLS admin certificate. An API key, a relay
+// or a grant principal is not.
+func isHumanChannel(c AuthChannel) bool {
+	switch c {
+	case AuthChannelWebCookie, AuthChannelCfgBearer, AuthChannelMTLS:
+		return true
+	}
+	return false
 }
 
 // recordContentApprovalAudit stores the audit event in the audit store and returns

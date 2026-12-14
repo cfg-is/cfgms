@@ -101,9 +101,11 @@ func RetryNotDeliveredText(reason string) string {
 // grant is neither revoked nor expired. A non-nil error fails the guard.
 type GuardResolver func(ctx context.Context, runID, grantID string) error
 
-// PrivilegeScopeLookup returns the script's current RequiredAPIScope. Prepare
-// consults it only for an execution that refuses API access; an error fails closed.
-type PrivilegeScopeLookup func(ctx context.Context, tenantID, scriptID string) ([]string, error)
+// PrivilegeScopeLookup returns the API permissions the pinned version vs, held in
+// ownerTenant's library, may use now (beyond what every version may). Prepare
+// consults it only for an execution that refuses API access; a non-empty answer
+// refuses it and an error fails closed.
+type PrivilegeScopeLookup func(ctx context.Context, ownerTenant string, vs *VersionedScript) ([]string, error)
 
 type executionPin struct {
 	ownerTenant, version, approvalHash string
@@ -294,7 +296,7 @@ func (q *ExecutionQueue) SetGuardResolver(r GuardResolver) {
 }
 
 // SetPrivilegeScopeLookup registers the lookup prepare uses to read the current
-// RequiredAPIScope of the script of an execution that refuses API access.
+// API permissions of the pinned version of an execution that refuses API access.
 func (q *ExecutionQueue) SetPrivilegeScopeLookup(l PrivilegeScopeLookup) {
 	q.guardMu.Lock()
 	q.scopeLookup = l
@@ -364,7 +366,7 @@ func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef
 		return nil, err
 	}
 	if e.refusesAPIAccess() {
-		if err := q.checkPinnedScope(ctx, tenantForExecution(runTenant, e), scriptRef, e); err != nil {
+		if err := q.checkPinnedScope(ctx, p.ownerTenant, vs, e); err != nil {
 			return nil, err
 		}
 	}
@@ -398,9 +400,9 @@ func (p *executionPin) verify(vs *VersionedScript) error {
 }
 
 // checkPinnedScope refuses an execution whose script requires an API scope, either
-// in the queued Metadata or in the script's current RequiredAPIScope. A failed
-// lookup fails closed.
-func (q *ExecutionQueue) checkPinnedScope(ctx context.Context, tenant, scriptRef string, e *QueuedExecution) error {
+// in the queued Metadata or in the current permission list of the pinned version.
+// A failed lookup fails closed.
+func (q *ExecutionQueue) checkPinnedScope(ctx context.Context, ownerTenant string, vs *VersionedScript, e *QueuedExecution) error {
 	if !emptyScope(e.Metadata["required_api_scope"]) {
 		return ErrAPIScopeNotGrantable
 	}
@@ -410,7 +412,7 @@ func (q *ExecutionQueue) checkPinnedScope(ctx context.Context, tenant, scriptRef
 	if lookup == nil {
 		return nil
 	}
-	scope, err := lookup(ctx, tenant, scriptRef)
+	scope, err := lookup(ctx, ownerTenant, vs)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrAPIScopeNotGrantable, errScopeLookupFailed)
 	}

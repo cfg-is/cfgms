@@ -26,6 +26,10 @@ var (
 	// ErrOriginUnreachable is returned when the git origin cannot be contacted.
 	ErrOriginUnreachable = errors.New("gitsync: origin unreachable")
 
+	// ErrReservedNamespace is returned when a binding names a namespace that only
+	// a controller route writes.
+	ErrReservedNamespace = errors.New("gitsync: namespace is reserved and cannot be bound")
+
 	// ErrAuthFailed is returned when credentials are rejected by the git origin.
 	ErrAuthFailed = errors.New("gitsync: authentication failed")
 

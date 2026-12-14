@@ -752,6 +752,84 @@ A failure after this request stored the version (moving `latest` or reading the 
 | `500` | `AUDIT_UNAVAILABLE` (nothing stored), `PUBLISH_INCOMPLETE` (the version is stored, `latest` may not have moved; repeat the identical publish to finish), `PUBLISH_OUTCOME_UNKNOWN` (the controller cannot tell whether the version was stored; repeat the identical publish to settle it) or `INTERNAL_ERROR` |
 | `503` | The controller has no script library that can publish, or its store cannot make the write atomic across controller nodes |
 
+### Script Version Permissions
+
+Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. The list is the most a run of that version can get; the controller relay still applies its own fixed refusal lists on every call (unknown ids, the never list, permissions held for a decision and permissions that need a presence tap in the tenant), so an item on the list can still be refused.
+
+The effective list of a version is the person-set items, when a record exists and is bound to the version's current approval hash, together with the script basic set. Otherwise it is the basic set alone and the state is `received`: the version came from git sync, share-down or import, was never edited, or changed after its list was set. The basic set holds no API permission today, because running a script on the endpoint needs none. The record is stored per version in the owner tenant's config store; only the `PUT` route writes it. Library sync, share-down and import never do, and a git sync binding may not name the `content-permissions-` namespaces. A stored entry the route did not write (another source, or a key that is not exactly the version's) is not a person-set list: the version reads as `received` and the controller logs a warning. A record the route wrote that cannot be decoded fails closed: `GET` answers `500` `INTERNAL_ERROR`, and a run or an automation evaluation of that version is refused.
+
+**Required permission:** `script:admin` at strong assurance, on both routes.
+
+#### GET /api/v1/scripts/{id}/versions/{version}/permissions
+
+Reads the list of one version. No presence tap. The version is resolved from the caller's tenant library, then its ancestors; the nearest library holding the script id wins.
+
+`200 OK`:
+
+```json
+{
+  "data": {
+    "script_id": "disk-cleanup",
+    "version": "1.2.0",
+    "state": "edited",
+    "items": ["steward:read-scripts"],
+    "basic_set": [],
+    "effective": ["steward:read-scripts"],
+    "set_by": "alice",
+    "set_at": "2026-12-01T10:00:00Z",
+    "revision": 3,
+    "approval_hash": "<hash>"
+  }
+}
+```
+
+`state` is `edited` or `received`. `set_by` and `set_at` appear only for state `edited` and only when the version is in the caller's own library. `revision` is the stored record's revision (0 when none). `approval_hash` is the version's current approval hash.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 401 | | Not authenticated |
+| 403 | `INSUFFICIENT_PERMISSIONS` | Missing `script:admin` |
+| 403 | `NO_TENANT_SCOPE` | The caller has no tenant |
+| 404 | `NOT_FOUND` | Unknown script or version |
+| 500 | `INTERNAL_ERROR` | The stored list of the version is damaged |
+| 503 | `SERVICE_UNAVAILABLE` | The library or the list cannot be read |
+
+#### PUT /api/v1/scripts/{id}/versions/{version}/permissions
+
+Replaces the list of one version.
+
+**Authentication:** Required, a person only: a web session, a `cfg` session bearer or an mTLS admin certificate. An API key, a relay or a grant principal is refused with `403` `INSUFFICIENT_PERMISSIONS`.  
+**Assurance:** Strong session and a presence tap (`X-Presence-Token`).
+
+```json
+{"items": ["steward:read-scripts"], "approval_hash": "<hash>", "revision": 3}
+```
+
+`items` is the new list (an empty list is allowed; items are stored sorted and de-duplicated). `approval_hash` is required and must be the one `GET` returned. `revision` is the revision `GET` returned, 0 when there is no record. Unknown fields are refused. The version must be in the caller's own tenant library; a version shared down from an ancestor answers `404`.
+
+Checks run in this order. The approval hash must be the version's current one. Every id must be a known permission. Then, under a compare-and-set of the stored record, the revision must match, and the editor must hold every item added relative to the items currently approved on that version (the stored list when it is bound to the current approval hash, otherwise none). Items already approved may stay, so an editor who lacks them can still narrow or keep the list. There is no never-list check at this step.
+
+`200 OK` carries the same body as `GET`, with state `edited` and the revision incremented.
+
+Every edit by an authenticated caller with a tenant is recorded as audit action `content_permissions.set`: an accepted edit with result `success`, and every refusal below (`400`, `403`, `404`, `409`, `422`, `503`) with result `denied` and its code. An accepted event is stored once, before the change. A write that fails after it is followed by a second event: `denied` with `PERMISSIONS_CHANGED` when another edit won the race, or `error` with `STORE_FAILED`, so a `success` event stands alone only for a stored list. Each event is stored before the answer; when it cannot be stored the answer is `500` `AUDIT_UNAVAILABLE` and nothing changes. The event lists at most 64 items and the item count.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `INVALID_REQUEST` | Invalid JSON or an unknown field |
+| 400 | `MISSING_FIELDS` | `approval_hash` is missing |
+| 401 | | Presence token missing or not bound to this request |
+| 403 | `INSUFFICIENT_PERMISSIONS` | Missing `script:admin`, a caller that is not a person, or an added item the editor does not hold (the message names the item) |
+| 403 | `NO_TENANT_SCOPE` | The caller has no tenant |
+| 404 | `NOT_FOUND` | Unknown version, or a version owned by an ancestor tenant |
+| 409 | `VERSION_CHANGED` | `approval_hash` is not the version's current one |
+| 409 | `PERMISSIONS_CHANGED` | `revision` does not match the stored record |
+| 422 | `PERMISSIONS_NOT_SETTABLE` | An id is not a known permission |
+| 500 | `AUDIT_UNAVAILABLE` | The audit event could not be stored; nothing changed |
+| 500 | `STORE_FAILED` | The list could not be stored (or the stored list is damaged); nothing changed |
+| 503 | `SERVICE_UNAVAILABLE` | The library or the list cannot be read |
+
+CLI: `cfg script permissions show <id> --version <v>` and `cfg script permissions set <id> --version <v> (--item <perm> [--item ...] | --none)`. `set` reads the version first and sends its approval hash and revision, and needs a presence check.
+
 ### Signed Action Envelope
 
 Steward-action endpoints accept an operator-signed envelope instead of trusting the
@@ -839,7 +917,7 @@ A human run names the version it runs. There is no default and no `latest`: a re
 
 **Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant and of its descendant tenants. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant (not of the tenants beneath it), and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
 
-A script whose privilege metadata declares a required API scope runs only on stewards of the tenant the run acts in: the steward's API access during the run is granted on that tenant, so a request whose selector matches a steward in a descendant tenant is refused with `403` `API_SCOPE_TENANT_MISMATCH` and nothing is created.
+A script version whose effective permission list is not empty (see [Script Version Permissions](#script-version-permissions)) runs only on stewards of the tenant the run acts in. The relay scope of the run is the effective list of the exact version the run pins; a list on another version never applies, and a version with an empty effective list gets no relay grant. The steward's API access during the run is granted on that tenant, so a request whose selector matches a steward in a descendant tenant is refused with `403` `API_SCOPE_TENANT_MISMATCH` and nothing is created.
 
 The controller reads the script once, from the library of the tenant the run acts in, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
 
@@ -855,11 +933,11 @@ The controller reads the script once, from the library of the tenant the run act
 | 400 | `NO_TARGETS_MATCHED` | The target selector matched no steward; no run is created |
 | 401 | | A root-scoped caller named a tenant below the root, or the selector matches a device in one, without an active crossing: the crossing challenge described above; no run is created |
 | 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
-| 403 | `API_SCOPE_TENANT_MISMATCH` | The script declares a required API scope and the selector matched a steward outside the tenant the run acts in; no run is created |
+| 403 | `API_SCOPE_TENANT_MISMATCH` | The version's effective permission list is not empty and the selector matched a steward outside the tenant the run acts in; no run is created |
 | 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
 | 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, any of the characters `: * ? < > \| "` (a drive-letter prefix included), a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any letter case, with or without an extension), or a length that does not fit one 255-byte file name together with the version). This holds on every operating system and every config store, and the library is not read for such an id. It is also the answer when the stored script version reads back with no metadata or no version; no run is created |
 | 500 | `INTERNAL_ERROR` | The run could not be created after the script was read. The message is the generic `Failed to create run`; the cause is logged on the controller only |
-| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library could not be read: its store failed the read, or a stored version does not parse or fails its integrity check. The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
+| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library or the version's permission list could not be read: its store failed the read, or a stored version does not parse or fails its integrity check. The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
@@ -1177,7 +1255,7 @@ A script job whose `execute_script` the steward refused on receipt (for example 
 execution is not sent again. Run the command again once the cause is fixed.
 
 A library script job whose pinned version the controller can never deliver (it is missing, changed or
-damaged, or the script requires an API scope the run may not use) ends `failed` with `result_code`
+damaged, or the version needs API permissions the run may not use) ends `failed` with `result_code`
 `not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
 the device. `stderr` carries the reason as text for people to read. The retry of an idempotent run
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
@@ -4230,7 +4308,7 @@ Starts one pre-approved library script on devices of the run tenant. Body:
 |---|---|---|
 | 400 | `MISSING_SCRIPT_ID`, `INVALID_REQUEST`, `INVALID_VERSION`, `INVALID_TARGET` | Request is invalid |
 | 400 | `PARAM_REFUSED` | A param is undeclared, not a literal, mistyped, not an allowed value or a required one is missing |
-| 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version: a signature that does not verify, a script that requires API scopes, a content hash mismatch or an invalid header |
+| 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version: a signature that does not verify, a version whose effective permission list holds a permission beyond the basic set (it needs API permissions), a content hash mismatch or an invalid header |
 | 403 | `TARGET_OUT_OF_TENANT` | The target reaches a device outside the run tenant |
 | 404 | `SCRIPT_NOT_FOUND`, `NO_TARGETS` | No such script in the library chain, or no device matches |
 | 409 | `APPROVAL_PENDING` | The version awaits approval, or its header does not carry the `cfgms-preapproved: automation` declaration; an earlier approved version is never used instead |
@@ -5338,7 +5416,7 @@ and collect the enrollment link for it. Checked independently of the tenant chec
 {
   "username": "alice",
   "root_scope": true,
-  "permissions": ["steward:list", "steward:read"]
+  "permissions": ["steward:list", "steward:read-scripts"]
 }
 ```
 
@@ -5362,7 +5440,7 @@ Root authority comes only from `root_scope`; an empty tenant never means root.
     "username": "alice",
     "tenant_id": "root",
     "root_scope": true,
-    "permissions": ["steward:list", "steward:read"],
+    "permissions": ["steward:list", "steward:read-scripts"],
     "created_at": "2026-01-12T10:30:00Z",
     "has_outstanding_enrollment_link": true,
     "enrollment_magic_link": "<160-bit random token, opaque string>"
@@ -5445,7 +5523,7 @@ omitted and the list still succeeds.
       "username": "alice",
       "tenant_id": "root",
       "root_scope": true,
-      "permissions": ["steward:list", "steward:read"],
+      "permissions": ["steward:list", "steward:read-scripts"],
       "roles": ["fleet-admin"],
       "created_at": "2026-01-12T10:30:00Z"
     },
@@ -5492,7 +5570,7 @@ independent of the tenant check.
 
 ```json
 {
-  "permissions": ["steward:list", "steward:read"],
+  "permissions": ["steward:list", "steward:read-scripts"],
   "disabled": false,
   "reset_credentials": false
 }

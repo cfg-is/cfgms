@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -63,6 +64,11 @@ type ScopeBinding struct {
 	LastSyncedSHA string `json:"last_synced_sha,omitempty"`
 }
 
+// reservedNamespacePrefixes are config namespaces that only a controller route
+// writes: a binding may not sync into them. "content-permissions-" holds the
+// permission lists a person sets on a library content version.
+var reservedNamespacePrefixes = []string{"content-permissions-"}
+
 // key returns a unique string identifier for this binding.
 func (b ScopeBinding) key() string {
 	return b.TenantPath + "/" + b.Namespace
@@ -75,6 +81,11 @@ func (b ScopeBinding) validate() error {
 	}
 	if b.Namespace == "" {
 		return fmt.Errorf("gitsync: ScopeBinding has empty Namespace")
+	}
+	for _, prefix := range reservedNamespacePrefixes {
+		if strings.HasPrefix(b.Namespace, prefix) {
+			return ErrReservedNamespace
+		}
 	}
 	if b.OriginURL == "" {
 		return fmt.Errorf("gitsync: ScopeBinding has empty OriginURL")

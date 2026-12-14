@@ -325,9 +325,6 @@ describe('ScriptsView privilege', () => {
     renderScriptsView()
     await waitFor(() => expect(screen.getByTestId('script-row')).toBeInTheDocument())
     fireEvent.click(screen.getByTestId('script-row'))
-    fireEvent.change(screen.getByLabelText(/required api scopes/i), {
-      target: { value: 'steward:read-dna\n\n  script:admin  \n' },
-    })
     fireEvent.click(screen.getByTestId('privilege-add-binding-btn'))
     fireEvent.change(screen.getByLabelText('Binding parameter 1'), { target: { value: 'target' } })
     fireEvent.change(screen.getByLabelText('Binding platform 1'), { target: { value: 'linux' } })
@@ -347,7 +344,6 @@ describe('ScriptsView privilege', () => {
     await waitFor(() => expect(puts).toHaveLength(2))
     expect(puts[1]!.token).toBe('tap-token-1')
     expect(puts[1]!.body).toEqual({
-      required_api_scope: ['steward:read-dna', 'script:admin'],
       param_platform_bindings: { target: 'linux' },
     })
     await waitFor(() => expect(screen.getByTestId('privilege-saved')).toBeInTheDocument())

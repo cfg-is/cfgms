@@ -423,13 +423,13 @@ func (s *Server) requireMatchedRunTargets(w http.ResponseWriter, devices []fleet
 	return true
 }
 
-// requireAPIScopedRunInRunTenant refuses a run of a script that declares
-// required_api_scope when a matched steward is not in the run's tenant. The
+// requireAPIScopedRunInRunTenant refuses a run of a script version whose effective
+// permission list is not empty when a matched steward is not in the run's tenant. The
 // dispatcher gives such a script's steward a relay API grant on the run's tenant
 // (createRunGrant reads the tenant_id synthesis stamps from the run), so a
 // steward in a descendant tenant would hold an API grant on its parent tenant.
 // It answers 403 API_SCOPE_TENANT_MISMATCH, so nothing is created, and returns
-// false; a script without required_api_scope is not limited here.
+// false; a version with an empty list is not limited here.
 func (s *Server) requireAPIScopedRunInRunTenant(w http.ResponseWriter, tenantID string, requiredAPIScope []string, devices []fleet.StewardResult) bool {
 	if len(requiredAPIScope) == 0 {
 		return true
@@ -553,22 +553,51 @@ func (s *Server) enforceRunIDTargetScope(w http.ResponseWriter, filter fleet.Fil
 	return true
 }
 
-// lookupRunScriptPrivilege looks up admin-configured privilege metadata: DNA path
-// overrides for parameter resolution and the required API scope (Issue #1675). The
-// scope is read from the store — never from the request body — so callers cannot
-// widen it beyond what was set by script:admin.
-// Privilege metadata is tenant-scoped. A global admin (empty tenant) is not
-// bound by per-tenant script scope, so skip the lookup rather than querying the
-// store with an empty tenant key (which is undefined/store-dependent) — Issue #1990.
-func (s *Server) lookupRunScriptPrivilege(ctx context.Context, tenantID, scriptID string) (map[string]string, []string) {
+// lookupRunScriptBindings looks up the admin-configured DNA path overrides for
+// parameter resolution. Privilege metadata is tenant-scoped. A global admin (empty
+// tenant) is not bound by per-tenant script metadata, so skip the lookup rather than
+// querying the store with an empty tenant key (which is undefined/store-dependent) —
+// Issue #1990.
+func (s *Server) lookupRunScriptBindings(ctx context.Context, tenantID, scriptID string) map[string]string {
 	if s.privilegeStore == nil || tenantID == "" { //architecture:allow-root-scope -- skips per-tenant privilege metadata for root; not a grant
-		return nil, nil
+		return nil
 	}
 	meta, loadErr := s.loadPrivilegeMetadata(ctx, tenantID, scriptID)
 	if loadErr != nil || meta == nil {
-		return nil, nil
+		return nil
 	}
-	return meta.ParamPlatformBindings, meta.RequiredAPIScope
+	return meta.ParamPlatformBindings
+}
+
+// runScriptPermissions returns the effective permission list of the exact version
+// vs the run pins, held in tenantID's library (Issue #6900). It is read from the
+// store, never from the request body, and becomes the run's relay scope. A list
+// that cannot be read refuses the run with 503 rather than running it with a list
+// it does not have; it writes the refusal and returns ok=false.
+func (s *Server) runScriptPermissions(w http.ResponseWriter, r *http.Request, tenantID string, vs *scriptmodule.VersionedScript) ([]string, bool) {
+	st, err := scriptVersionPerms(r.Context(), s.PrivilegeStore(), tenantID, vs)
+	if err != nil {
+		s.logger.Error("Run script refused: the permission list could not be read",
+			"script_id", logging.SanitizeLogValue(vs.Metadata.ID), "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
+		return nil, false
+	}
+	return st.effective, true
+}
+
+// runScriptScope returns the DNA path overrides and the relay scope of a run of
+// the pinned version vs in tenantID's library: the bindings from the privilege
+// metadata and the version's effective permission list, which every matched
+// steward must be in the run's tenant to receive. It writes the refusal and
+// returns ok=false when the list cannot be read or a steward is outside the
+// tenant.
+func (s *Server) runScriptScope(w http.ResponseWriter, r *http.Request, tenantID, scriptID string, vs *scriptmodule.VersionedScript, devices []fleet.StewardResult) (map[string]string, []string, bool) {
+	paramPlatformBindings := s.lookupRunScriptBindings(r.Context(), tenantID, scriptID)
+	requiredAPIScope, ok := s.runScriptPermissions(w, r, tenantID, vs)
+	if !ok || !s.requireAPIScopedRunInRunTenant(w, tenantID, requiredAPIScope, devices) {
+		return nil, nil, false
+	}
+	return paramPlatformBindings, requiredAPIScope, true
 }
 
 // ScriptParamBindings returns the admin-configured DNA key paths bound to the
@@ -916,8 +945,8 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	paramPlatformBindings, requiredAPIScope := s.lookupRunScriptPrivilege(r.Context(), tenantID, req.ScriptID)
-	if !s.requireAPIScopedRunInRunTenant(w, tenantID, requiredAPIScope, devices) {
+	paramPlatformBindings, requiredAPIScope, ok := s.runScriptScope(w, r, tenantID, req.ScriptID, vs, devices)
+	if !ok {
 		return
 	}
 
@@ -1820,7 +1849,7 @@ func (s *Server) loadPrivilegeMetadata(ctx context.Context, tenantID, scriptID s
 	}
 	entry, err := s.privilegeStore.GetConfig(ctx, &cfgconfig.ConfigKey{
 		TenantID:  tenantID,
-		Namespace: "script-privilege",
+		Namespace: privilegeNamespace,
 		Name:      scriptID,
 	})
 	if err != nil {

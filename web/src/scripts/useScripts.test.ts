@@ -34,6 +34,9 @@ import {
   useRunJobs,
   useJobList,
   setPrivilege,
+  getVersionPermissions,
+  setVersionPermissions,
+  parseVersionPermissions,
   cancelRun,
   RUN_POLL_INTERVAL,
   RUN_TERMINAL,
@@ -1392,7 +1395,6 @@ describe('useScripts setPrivilege', () => {
   it('sends the exact body', async () => {
     fetchMock.mockResolvedValue(makeSuccessResponse({ script_id: 'script-1' }))
     await setPrivilege('script-1', {
-      required_api_scope: ['steward:read-dna'],
       param_platform_bindings: { target: 'linux' },
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -1400,14 +1402,14 @@ describe('useScripts setPrivilege', () => {
     expect(String(url)).toBe('/api/v1/scripts/script-1/privilege')
     expect(init?.method).toBe('PUT')
     expect(JSON.parse(String(init?.body))).toEqual({
-      required_api_scope: ['steward:read-dna'],
       param_platform_bindings: { target: 'linux' },
     })
+    expect(Object.keys(JSON.parse(String(init?.body)))).not.toContain('required_api_scope')
   })
 
   it('url-encodes the script id', async () => {
     fetchMock.mockResolvedValue(makeSuccessResponse({}))
-    await setPrivilege('a/b', { required_api_scope: [], param_platform_bindings: {} })
+    await setPrivilege('a/b', { param_platform_bindings: {} })
     expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/scripts/a%2Fb/privilege')
   })
 
@@ -1419,8 +1421,91 @@ describe('useScripts setPrivilege', () => {
       ),
     )
     await expect(
-      setPrivilege('script-1', { required_api_scope: [], param_platform_bindings: { p: 'amiga' } }),
+      setPrivilege('script-1', { param_platform_bindings: { p: 'amiga' } }),
     ).rejects.toThrow('bad platform "amiga"')
+  })
+})
+
+// ── per-version permissions (Issue #6900) ────────────────────────────────────
+
+function makePerms(overrides: Record<string, unknown> = {}) {
+  return {
+    script_id: 'script-1',
+    version: '1.2.3',
+    state: 'edited',
+    items: ['steward:read-dna'],
+    basic_set: [],
+    effective: ['steward:read-dna'],
+    set_by: 'alice',
+    set_at: '2026-01-01T00:00:00Z',
+    revision: 4,
+    approval_hash: 'hash-1',
+    ...overrides,
+  }
+}
+
+function errorResponse(status: number, code: string, message: string) {
+  return new Response(JSON.stringify({ error: { code, message } }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+describe('parseVersionPermissions', () => {
+  it('parses a valid record', () => {
+    expect(parseVersionPermissions(makePerms())).toMatchObject({ revision: 4, set_by: 'alice' })
+  })
+
+  it('omits set_by and set_at when absent', () => {
+    const rec = parseVersionPermissions(makePerms({ set_by: undefined, set_at: undefined }))
+    expect(rec).not.toBeNull()
+    expect(rec).not.toHaveProperty('set_by')
+  })
+
+  it.each([
+    ['null', null],
+    ['bad state', makePerms({ state: 'weird' })],
+    ['non-array items', makePerms({ items: 'a' })],
+    ['non-string item', makePerms({ items: [1] })],
+    ['missing basic_set', makePerms({ basic_set: undefined })],
+    ['negative revision', makePerms({ revision: -1 })],
+    ['string revision', makePerms({ revision: '4' })],
+    ['missing approval_hash', makePerms({ approval_hash: undefined })],
+    ['non-string set_by', makePerms({ set_by: 5 })],
+  ])('rejects %s', (_name, value) => {
+    expect(parseVersionPermissions(value)).toBeNull()
+  })
+})
+
+describe('useScripts version permissions', () => {
+  it('GETs the encoded path and parses the record', async () => {
+    fetchMock.mockResolvedValue(makeSuccessResponse(makePerms()))
+    const rec = await getVersionPermissions('a/b', '1.0.0-rc.1')
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      '/api/v1/scripts/a%2Fb/versions/1.0.0-rc.1/permissions',
+    )
+    expect(rec.state).toBe('edited')
+  })
+
+  it('rejects a malformed success body', async () => {
+    fetchMock.mockResolvedValue(makeSuccessResponse({ state: 'edited' }))
+    await expect(getVersionPermissions('script-1', '1.2.3')).rejects.toThrow('unexpected response shape')
+  })
+
+  it('PUTs items, approval_hash and revision', async () => {
+    fetchMock.mockResolvedValue(makeSuccessResponse(makePerms({ items: [] })))
+    await setVersionPermissions('script-1', '1.2.3', { items: [], approval_hash: 'hash-1', revision: 4 })
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('/api/v1/scripts/script-1/versions/1.2.3/permissions')
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ items: [], approval_hash: 'hash-1', revision: 4 })
+  })
+
+  it('throws the server message with the status on 409', async () => {
+    fetchMock.mockResolvedValue(errorResponse(409, 'PERMISSIONS_CHANGED', 'someone else edited it'))
+    await expect(
+      setVersionPermissions('script-1', '1.2.3', { items: [], approval_hash: 'h', revision: 1 }),
+    ).rejects.toMatchObject({ message: 'someone else edited it', status: 409 })
   })
 })
 

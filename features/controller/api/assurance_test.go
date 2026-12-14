@@ -332,9 +332,10 @@ func TestPermissionAssurance_Issue3687_StrongCredentialFloor(t *testing.T) {
 			PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}", "POST /api/v1/runs/command"},
 		},
 		"script:admin": {
-			Min:                  session.AssuranceStrong,
-			RequireUserPresence:  true,
-			PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}"},
+			Min:                 session.AssuranceStrong,
+			RequireUserPresence: true,
+			PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
+				"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
 		},
 		"operator-payload:sign":      {Min: session.AssuranceStrong},
 		"signing-credential:request": {Min: session.AssuranceStrong, RequireUserPresence: true},

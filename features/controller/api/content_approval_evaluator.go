@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -115,12 +114,12 @@ type WorkflowPublicationVerifier func(ctx context.Context, tenantID string, vw *
 type ContentApprovalEvaluator struct {
 	store       *ContentApprovalStore
 	keys        ScriptTrustedKeyResolver
-	privilege   cfgconfig.ConfigStore
+	privilege   cfgconfig.ConfigStore // holds the version permission lists
 	publication WorkflowPublicationVerifier
 }
 
 // NewContentApprovalEvaluator builds an evaluator over the approval store, a
-// trusted key resolver and the store that holds script privilege metadata.
+// trusted key resolver and the store that holds the version permission lists.
 func NewContentApprovalEvaluator(store *ContentApprovalStore, keys ScriptTrustedKeyResolver, privilege cfgconfig.ConfigStore) (*ContentApprovalEvaluator, error) {
 	if store == nil || keys == nil || privilege == nil {
 		return nil, errors.New("content approval evaluator: approval store, key resolver and privilege store are required")
@@ -156,7 +155,7 @@ func (e *ContentApprovalEvaluator) Evaluate(ctx context.Context, runTenant strin
 		d.Reason = "stored content hash does not match the content"
 		return d, nil
 	}
-	if denied, err := e.checkPrivilege(ctx, &d, ownerTenant, vs.Metadata.ID); denied {
+	if denied, err := e.checkPermissions(ctx, &d, ownerTenant, vs); denied {
 		return d, err
 	}
 	mode, err := e.store.GetMode(ctx, ownerTenant, LibraryKindScript)
@@ -206,24 +205,17 @@ func failClosed(d Decision, reason string, cause error) (Decision, error) {
 	return d, fmt.Errorf("content approval evaluator: %s: %w", reason, cause)
 }
 
-// checkPrivilege denies a script whose privilege metadata names API scopes:
-// automation never runs such a script. It reports whether d is now final.
-func (e *ContentApprovalEvaluator) checkPrivilege(ctx context.Context, d *Decision, ownerTenant, scriptID string) (bool, error) {
-	entry, err := e.privilege.GetConfig(ctx, &cfgconfig.ConfigKey{TenantID: ownerTenant, Namespace: privilegeNamespace, Name: scriptID})
-	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-		return false, nil
-	}
+// checkPermissions denies a version whose effective permission list holds a
+// permission beyond the script basic set: automation never runs such a version.
+// It reports whether d is now final.
+func (e *ContentApprovalEvaluator) checkPermissions(ctx context.Context, d *Decision, ownerTenant string, vs *script.VersionedScript) (bool, error) {
+	st, err := scriptVersionPerms(ctx, e.privilege, ownerTenant, vs)
 	if err != nil {
-		*d, err = failClosed(*d, "script privilege metadata could not be read", err)
+		*d, err = failClosed(*d, "script permission list could not be read", err)
 		return true, err
 	}
-	var meta ScriptPrivilegeMetadata
-	if err := json.Unmarshal(entry.Data, &meta); err != nil {
-		*d, err = failClosed(*d, "script privilege metadata could not be decoded", err)
-		return true, err
-	}
-	if len(meta.RequiredAPIScope) > 0 {
-		d.Reason = "script requires API scopes and is not available to automation"
+	if len(st.beyondBasic()) > 0 {
+		d.Reason = "script version needs API permissions and is not available to automation"
 		return true, nil
 	}
 	return false, nil

@@ -211,12 +211,14 @@ var permissionAssurance = map[string]Requirement{
 		RequireUserPresence:  true,
 		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}", "POST /api/v1/runs/command"},
 	},
-	// script:admin: PUT /scripts/{id}/privilege is gated; the two reads are exempt
-	// because they change nothing.
+	// script:admin: PUT /scripts/{id}/privilege and PUT
+	// /scripts/{id}/versions/{version}/permissions are gated; the three reads are
+	// exempt because they change nothing.
 	"script:admin": {
-		Min:                  session.AssuranceStrong,
-		RequireUserPresence:  true,
-		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}"},
+		Min:                 session.AssuranceStrong,
+		RequireUserPresence: true,
+		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
+			"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
 	},
 	// script:publish: POST /scripts and POST /scripts/{id}/versions add a version to
 	// the caller's tenant library. Every route under it takes a tap, none is exempt.

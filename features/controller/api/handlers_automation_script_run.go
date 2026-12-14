@@ -165,31 +165,20 @@ func (s *Server) automationRunGuard(ctx context.Context, runID, grantID string) 
 	return nil
 }
 
-// automationScopeLookup returns the RequiredAPIScope that applies to scriptID for a
-// run in tenantID. Privilege metadata is kept in the tenant that owns the script,
-// which the lookup does not know, so it reads the run tenant and every ancestor and
-// returns the first non-empty scope. A failed read fails the lookup (closed).
-func (s *Server) automationScopeLookup(ctx context.Context, tenantID, scriptID string) ([]string, error) {
-	if s.tenantManager == nil {
-		return nil, errors.New("tenant manager is not wired")
+// automationScopeLookup returns the permissions beyond the script basic set in the
+// effective permission list of the pinned version vs, held in ownerTenant's
+// library. The queue refuses a grant command when it is non-empty. A failed read
+// fails the lookup (closed).
+func (s *Server) automationScopeLookup(ctx context.Context, ownerTenant string, vs *script.VersionedScript) ([]string, error) {
+	store := s.PrivilegeStore()
+	if store == nil {
+		return nil, errors.New("permission list store is not wired")
 	}
-	path, err := s.tenantManager.GetTenantPath(ctx, tenantID)
+	st, err := scriptVersionPerms(ctx, store, ownerTenant, vs)
 	if err != nil {
 		return nil, err
 	}
-	for _, owner := range path {
-		meta, err := s.loadPrivilegeMetadata(ctx, owner, scriptID)
-		if err != nil {
-			if configMissing(err) {
-				continue
-			}
-			return nil, err
-		}
-		if meta != nil && len(meta.RequiredAPIScope) > 0 {
-			return meta.RequiredAPIScope, nil
-		}
-	}
-	return nil, nil
+	return st.beyondBasic(), nil
 }
 
 // handleAutomationPostScriptRun handles POST /api/v1/automation/runs/{run_id}/scripts.

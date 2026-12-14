@@ -19,4 +19,9 @@ func registerScriptRoutes(s *Server, api *mux.Router) {
 	scripts.Handle("/{id}/versions", publish).Methods("POST")
 	scripts.Handle("/{id}", s.requirePermission("script", "admin")(http.HandlerFunc(s.handleGetScriptLibraryItem))).Methods("GET")
 	scripts.Handle("/{id}/privilege", s.requirePermission("script", "admin")(http.HandlerFunc(s.handlePutScriptPrivilege))).Methods("PUT")
+	// Per-version permission list (Issue #6900): the read is tap-free, the write takes a tap.
+	scripts.Handle("/{id}/versions/{version}/permissions",
+		s.requirePermission("script", "admin")(http.HandlerFunc(s.handleGetScriptVersionPermissions))).Methods("GET")
+	scripts.Handle("/{id}/versions/{version}/permissions",
+		s.requirePermission("script", "admin")(http.HandlerFunc(s.handlePutScriptVersionPermissions))).Methods("PUT")
 }

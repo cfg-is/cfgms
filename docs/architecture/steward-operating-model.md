@@ -818,7 +818,7 @@ Results are reported back to the controller. Ad-hoc scripts do not modify the cf
 
 #### Script API Relay
 
-A library script that declares an API scope reaches the cfg API through the steward's
+A library script run whose version has a non-empty permission list reaches the cfg API through the steward's
 relay (`features/steward/script_relay`), never with an API key. The steward opens a
 unix socket (a named pipe on Windows) for the one execution, points
 `CFGMS_API_SOCKET` at it and prepends a helper to the script: `cfgms_api METHOD PATH

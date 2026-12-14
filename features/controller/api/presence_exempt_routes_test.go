@@ -67,6 +67,9 @@ var exemptCases = []exemptCase{
 	// script:publish (Epic #6537): both publish routes take a tap.
 	{http.MethodPost, "/api/v1/scripts", "/api/v1/scripts", "script:publish", "script", "publish", true},
 	{http.MethodPost, "/api/v1/scripts/{id}/versions", "/api/v1/scripts/s1/versions", "script:publish", "script", "publish", true},
+	// script:admin per-version permission list (Issue #6900): the write takes a tap, the read does not.
+	{http.MethodPut, "/api/v1/scripts/{id}/versions/{version}/permissions", "/api/v1/scripts/s1/versions/1.0.0/permissions", "script:admin", "script", "admin", true},
+	{http.MethodGet, "/api/v1/scripts/{id}/versions/{version}/permissions", "/api/v1/scripts/s1/versions/1.0.0/permissions", "script:admin", "script", "admin", false},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {

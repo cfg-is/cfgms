@@ -72,9 +72,6 @@ var (
 	scriptLibServerName  string
 )
 
-// scriptPrivilegeScopes holds the --scope flag values for set-privilege.
-var scriptPrivilegeScopes []string
-
 // scriptPrivilegeBindings holds the --param-binding flag values for set-privilege.
 var scriptPrivilegeBindings []string
 
@@ -104,16 +101,16 @@ Examples:
 // scriptSetPrivilegeCmd sets controller-side privilege metadata for a script.
 var scriptSetPrivilegeCmd = &cobra.Command{
 	Use:   "set-privilege <id>",
-	Short: "Set privilege metadata for a script",
-	Long: `Configure controller-side privilege constraints for a library script.
+	Short: "Set parameter bindings for a script",
+	Long: `Configure controller-side parameter bindings for a library script.
 
-  --scope       Required API scope for consumers of this script (repeatable).
   --param-binding  Parameter→DNA-key binding in the form key=dna.path (repeatable).
 
-Caller must hold every scope they grant and must have steward:read-dna to bind DNA paths.
+Caller must have steward:read-dna to bind DNA paths. What a script version may
+do through the API is its permission list: see "cfg script permissions".
 
 Examples:
-  cfg script set-privilege backup-all --scope steward:execute-scripts \
+  cfg script set-privilege backup-all --param-binding os_version=OS.Version \
     --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	Args: cobra.ExactArgs(1),
 	RunE: runScriptSetPrivilege,
@@ -126,7 +123,6 @@ func init() {
 		cmd.Flags().BoolVar(&scriptLibTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		cmd.Flags().StringVar(&scriptLibServerName, "server-name", "", "Override TLS server name for certificate verification")
 	}
-	scriptSetPrivilegeCmd.Flags().StringArrayVar(&scriptPrivilegeScopes, "scope", nil, "Required API scope (repeatable)")
 	scriptSetPrivilegeCmd.Flags().StringArrayVar(&scriptPrivilegeBindings, "param-binding", nil, "Parameter→DNA binding key=path (repeatable)")
 
 	scriptCmd.AddCommand(scriptListCmd)
@@ -243,7 +239,6 @@ func runScriptSetPrivilege(_ *cobra.Command, args []string) error {
 	}
 
 	reqBody := map[string]interface{}{
-		"required_api_scope":      scriptPrivilegeScopes,
 		"param_platform_bindings": paramBindings,
 	}
 	reqJSON, err := json.Marshal(reqBody)

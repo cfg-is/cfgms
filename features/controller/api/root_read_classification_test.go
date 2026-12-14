@@ -169,6 +169,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/runs/{run_id}/jobs":                                     {rootReadCrossing, ""},
 	"/api/v1/scripts":                                                {rootReadSharedReference, "script library items carry no tenant (shared reference data)"},
 	"/api/v1/scripts/{id}":                                           {rootReadSharedReference, "script library items carry no tenant (shared reference data)"},
+	"/api/v1/scripts/{id}/versions/{version}/permissions":            {rootReadOwnScope, ""},
 	"/api/v1/sessions":                                               {rootReadCrossing, ""},
 	"/api/v1/stewards":                                               {rootReadCrossing, ""},
 	"/api/v1/stewards/connections/all":                               {rootReadCrossing, ""},

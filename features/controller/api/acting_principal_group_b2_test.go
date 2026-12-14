@@ -137,7 +137,7 @@ func TestHandlePutScriptPrivilege_NoActor_Returns401(t *testing.T) {
 	server, repo := setupScriptLibraryServer(t)
 	const tenantID = "test-tenant"
 	seedLibraryScript(t, repo, "b2-priv", "B2 Priv")
-	body := []byte(`{"required_api_scope": []}`)
+	body := []byte(`{"param_platform_bindings": {}}`)
 	put := func(p *Principal) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		server.handlePutScriptPrivilege(rec, actorRequest(http.MethodPut, "/api/v1/scripts/b2-priv/privilege", body,
