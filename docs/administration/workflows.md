@@ -28,7 +28,7 @@ Each workflow version carries a permission list: existing permission ids a perso
 | Step kinds | Runs when |
 |---|---|
 | Control flow: `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` | always |
-| `script` | always (the script version's own list decides what its run may do) |
+| `script` | always; its relay serves the items on both the script version's list and the workflow version's list (plus the script basic set) |
 | `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
 | `workflow`, `composite`, `error_workflow` | `workflow:execute` is on the list; the child workflow runs under its own version's list |
 | `query_ring_health` | `steward:list` is on the list |

@@ -60,8 +60,9 @@ type RelayHandler struct {
 	// versions chooses the signing payload version from the target steward's
 	// connection. Nil signs every relay_response over v2.
 	versions cpTypes.SigningVersionSource
-	// permissions narrows each grant's scope to what a script run may hold in the
-	// grant's tenant (ADR-036 Amendment 3). Nil refuses every relay request.
+	// permissions turns each grant's scope into the relay principal's permissions:
+	// exactly the scope's known permission IDs (Epic #6900). Nil refuses every relay
+	// request.
 	permissions RunPermissionFilter
 	// terms stamps every relay_response with the current fencing term, exactly as
 	// the dispatcher stamps its commands. Nil stamps term 0.
@@ -116,9 +117,9 @@ const maxRelayResponseParamsBytes = 64 * 1024
 // SetRelayOriginSource binds the source of the operator-origin marker.
 func (h *RelayHandler) SetRelayOriginSource(src RelayOriginSource) { h.origins = src }
 
-// SetRunPermissionFilter binds the rule that narrows each relay principal's
-// permissions to the run-grantable part of its grant (the controller's *Server).
-// Unset, every relay request is refused.
+// SetRunPermissionFilter binds the rule that turns each grant's scope into the
+// relay principal's permissions (the controller's *Server). Unset, every relay
+// request is refused.
 func (h *RelayHandler) SetRunPermissionFilter(f RunPermissionFilter) { h.permissions = f }
 
 // SetSigningVersionSource binds the source that chooses each relay_response's
@@ -182,7 +183,7 @@ const relayPathPrefix = "/api/v1/"
 //  1. Reads deviceID (from event.StewardID — trusted) and the request fields.
 //  2. Refuses a method, path or body a script may not relay.
 //  3. Validates the grant keyed on (deviceID, executionID) and builds a scoped,
-//     non-admin Principal holding only the run-grantable part of its scope.
+//     non-admin Principal holding exactly its scope's known permissions.
 //  4. Routes the embedded HTTP request through the REST handler, locked to the
 //     grant's tenant.
 //  5. Sends the response back as CommandRelayResponse.
@@ -320,7 +321,7 @@ func relayPathAllowed(path string) bool {
 // relayPrincipal looks up the grant for (deviceID, executionID) and builds the
 // relay principal from it. On refusal it returns nil and the status to answer:
 // 403 for a missing, consumed or expired grant, 503 when the run permission rule
-// is not wired or the tenant's assurance policy cannot be read.
+// is not wired or fails.
 func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*Principal, int) {
 	grant, err := h.runManager.LookupGrant(rr.deviceID, rr.executionID)
 	if err != nil {
@@ -335,8 +336,8 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 			"device_id", logging.SanitizeLogValue(rr.deviceID))
 		return nil, http.StatusServiceUnavailable
 	}
-	// Decided on every call, so a tenant policy that adds a presence tap to a
-	// permission takes it away from running scripts on their next call.
+	// The grant's scope is the run's content permission list, decided when the
+	// command was dispatched (Epic #6900); the relay serves exactly it.
 	perms, err := h.permissions.RunGrantablePermissions(ctx, grant.TenantID, grant.Scope)
 	if err != nil {
 		h.logger.Error("relay: run permissions could not be decided; refusing relay request",
@@ -347,10 +348,11 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 	if perms == nil {
 		perms = []string{}
 	}
-	// TenantID comes from the grant (set at dispatch time from device registration),
-	// not from the event body. AssuranceMachine is deliberate: it makes the
-	// relay-script principal fail every Assurance >= AssuranceBasic check by
-	// construction (ADR-021, Issue #2780). GlobalScope: false and the exact-tenant
+	// TenantID comes from the grant (set at dispatch time from the run's tenant),
+	// not from the event body. AssuranceMachine is deliberate: the principal fails
+	// every Assurance >= AssuranceBasic check by construction (ADR-021, Issue
+	// #2780) except requirePermission's floors for a permission on its own list
+	// (relayListsPermission, Epic #6900). GlobalScope: false and the exact-tenant
 	// lock confine it to the grant's tenant alone.
 	return &Principal{
 		Channel:     AuthChannelRelay,

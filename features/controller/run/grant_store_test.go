@@ -31,12 +31,12 @@ func TestRunStore_CreateGrantKeepsTheExpiryOfALiveGrant(t *testing.T) {
 	first, err := store.LookupGrant("dev-1", "exec-1")
 	require.NoError(t, err)
 
-	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-1", []string{"runs:write"}, 50*time.Minute))
+	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-1", []string{"runs:read", "runs:write"}, 50*time.Minute))
 	g, err := store.LookupGrant("dev-1", "exec-1")
 	require.NoError(t, err)
 	assert.True(t, first.CreatedAt.Equal(g.CreatedAt), "a re-create keeps created_at")
 	assert.True(t, first.ExpiresAt.Equal(g.ExpiresAt), "a re-create never extends a live grant")
-	assert.Equal(t, []string{"runs:read"}, g.Scope)
+	assert.Equal(t, []string{"runs:read"}, g.Scope, "a re-create never widens a live grant")
 }
 
 func TestRunStore_FailedSendEndIsRevivedWithinTheScriptTimeoutCap(t *testing.T) {

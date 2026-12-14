@@ -473,9 +473,15 @@ func TestPublished_QueuedCommandIsPinnedToTheVersionRead(t *testing.T) {
 // command it queued for the run-tenant device, dequeued.
 func (f *publishedFixture) dequeuePublished(t *testing.T, step workflow.Step) *script.QueuedExecution {
 	t.Helper()
-	vw := &workflow.VersionedWorkflow{
+	return f.dequeueVersion(t, &workflow.VersionedWorkflow{
 		Workflow: workflow.Workflow{Name: "api-access", Steps: []workflow.Step{step}},
-	}
+	})
+}
+
+// dequeueVersion publishes and starts vw and returns the single command it queued
+// for the run-tenant device, dequeued.
+func (f *publishedFixture) dequeueVersion(t *testing.T, vw *workflow.VersionedWorkflow) *script.QueuedExecution {
+	t.Helper()
 	f.publisher.publish(t, rsRunTenant, vw)
 	exec, err := f.start(t, vw)
 	require.NoError(t, err)
@@ -487,16 +493,94 @@ func (f *publishedFixture) dequeuePublished(t *testing.T, step workflow.Step) *s
 	return entries[0]
 }
 
-func TestPublished_StepOfScriptRequiringAPIScopeIsRefusedAtPrepare(t *testing.T) {
+// withVersionLists rebuilds the fixture's engine with a workflow version list
+// lookup that reports every version's list as set (with no items).
+func (f *publishedFixture) withVersionLists(t *testing.T) {
+	t.Helper()
+	f.engine = workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
+		workflow.WithScriptStepExecutor(f.executor()),
+		workflow.WithPublicationVerifier(f.publisher.verifier()),
+		workflow.WithContentPermissionLookup(func(context.Context, string, string, string, string) (bool, []string, error) {
+			return true, nil, nil
+		}))
+	t.Cleanup(f.engine.Shutdown)
+}
+
+// A published step's command carries the pinned script version and the pinned
+// workflow version: its relay scope is decided from both lists at dispatch, and a
+// script that has a list is delivered (Epic #6900).
+func TestPublished_StepPinsBothVersionsForItsRelayScope(t *testing.T) {
 	f := newPublishedFixture(t)
+	f.withVersionLists(t)
 	f.queue.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 		return []string{"steward:read-scripts"}, nil
 	})
-	entry := f.dequeuePublished(t, publishedStep("collect", "inventory"))
+	vw := &workflow.VersionedWorkflow{
+		Workflow:        workflow.Workflow{Name: "api-access", Steps: []workflow.Step{publishedStep("collect", "inventory")}},
+		SemanticVersion: workflow.SemanticVersion{Major: 2},
+	}
+	hash, err := workflow.CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+	entry := f.dequeueVersion(t, vw)
+	assert.Equal(t, "step", entry.Metadata[script.MetaPinAPIScope])
 
 	prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
-	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
-	assert.Nil(t, prepared)
+	require.NoError(t, err, "a script with a permission list is delivered; the old refusal is gone")
+	assert.True(t, prepared.APIScopeDecided)
+	reqs := f.scopeRequests()
+	require.Len(t, reqs, 1)
+	assert.True(t, reqs[0].Step)
+	assert.Equal(t, rsRunTenant, reqs[0].ScriptOwner)
+	assert.Equal(t, "1.0.0", reqs[0].Script.Metadata.Version.String())
+	assert.Equal(t, &script.ContentScopeWorkflow{OwnerTenant: rsRunTenant, ID: "api-access", Version: "2.0.0", ContentHash: hash}, reqs[0].Workflow)
+}
+
+// An engine without version lists names no workflow version: the step's relay
+// scope is then the script basic set.
+func TestPublished_StepWithoutAWorkflowListPinsNoWorkflowVersion(t *testing.T) {
+	f := newPublishedFixture(t)
+	entry := f.dequeuePublished(t, publishedStep("collect", "inventory"))
+	assert.Equal(t, "step", entry.Metadata[script.MetaPinAPIScope])
+	assert.NotContains(t, entry.Metadata, script.MetaPinWorkflowID)
+
+	_, err := f.queue.PrepareExecutionForDevice(context.Background(), rsDevice, rsRunTenant, entry)
+	require.NoError(t, err)
+	reqs := f.scopeRequests()
+	require.Len(t, reqs, 1)
+	assert.True(t, reqs[0].Step)
+	assert.Nil(t, reqs[0].Workflow)
+}
+
+// A restricted (grant-started) step pins the version its run names for its list,
+// keeps its guard, and is decided the same way.
+func TestRestricted_StepPinsTheRunsListVersionAndKeepsItsGuard(t *testing.T) {
+	f := newRestrictedFixture(t)
+	f.put(t, rsOwnerTenant, "inventory", "echo hello\n")
+	engine := workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
+		workflow.WithScriptStepExecutor(f.executor()),
+		workflow.WithContentPermissionLookup(func(context.Context, string, string, string, string) (bool, []string, error) {
+			return true, nil, nil
+		}))
+	t.Cleanup(engine.Shutdown)
+	steward := f.serveSteward(t, rsDevice, "hello\n")
+	vw := &workflow.VersionedWorkflow{Workflow: scriptWorkflow(), SemanticVersion: workflow.SemanticVersion{Major: 1}}
+	hash, err := workflow.CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+
+	exec, err := engine.ExecuteRestrictedWorkflow(workflow.WithPermissionListOf(tenantCtx(), vw, rsOwnerTenant), vw.Workflow, nil,
+		workflow.RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: rsOwnerTenant})
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+
+	run := receive(t, steward)
+	require.NoError(t, run.prepErr)
+	assert.Equal(t, "step", run.entry.Metadata[script.MetaPinAPIScope])
+	assert.Equal(t, "run-1", run.entry.Metadata[script.MetaGuardRunID])
+	reqs := f.scopeRequests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, rsOwnerTenant, reqs[0].ScriptOwner)
+	assert.Equal(t, &script.ContentScopeWorkflow{OwnerTenant: rsOwnerTenant, ID: "gather-inventory", Version: "1.0.0", ContentHash: hash}, reqs[0].Workflow)
 }
 
 // startOwnedBy runs vw in the run tenant as a version owned by owner, the way the

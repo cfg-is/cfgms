@@ -15,8 +15,9 @@ import (
 
 // Reserved QueuedExecution.Metadata keys. They carry the evaluated pin and the
 // persisted run guard through the durable queue store. Only QueueExecution writes
-// them, from values set by WithPin, WithPinNoAPIAccess and WithGuard; raw Metadata
-// that already holds any pin_* or guard_* key is rejected.
+// them, from values set by WithPin, WithPinNoAPIAccess, WithPinScriptScope,
+// WithPinStepScope and WithGuard; raw Metadata that already holds any pin_* or
+// guard_* key is rejected.
 const (
 	MetaPinOwnerTenant  = "pin_owner_tenant"
 	MetaPinVersion      = "pin_version"
@@ -28,6 +29,24 @@ const (
 	// WithPinNoAPIAccess, a guarded one, and every entry pinned before the key
 	// existed.
 	MetaPinAPIAccess = "pin_api_access"
+	// MetaPinAPIScope is stored for a pin whose API scope is decided at dispatch
+	// from the pinned content's permission lists: "script" (WithPinScriptScope) or
+	// "step" (WithPinStepScope). A controller that predates the key (N-1) reads such
+	// an entry as a pin without API access and never gives it a relay. During a
+	// mixed-version window an N-1 node that dispatches a grant run or a workflow
+	// script step whose script version's list holds a permission beyond the basic
+	// set therefore fails it for good (not_delivered, ReasonScopeDenied); one whose
+	// list holds none runs without a relay.
+	MetaPinAPIScope = "pin_api_scope"
+	// The pinned workflow version of a "step" pin (WithPinStepScope): all four are
+	// stored, or none when the step's workflow version names no list.
+	MetaPinWorkflowOwner       = "pin_wf_owner"
+	MetaPinWorkflowID          = "pin_wf_id"
+	MetaPinWorkflowVersion     = "pin_wf_version"
+	MetaPinWorkflowContentHash = "pin_wf_content_hash"
+
+	pinAPIScopeScript = "script"
+	pinAPIScopeStep   = "step"
 
 	// maxQueueMetadataEntries bounds caller Metadata before it is copied.
 	maxQueueMetadataEntries = 1024
@@ -56,6 +75,15 @@ var (
 	// whose content does not match its stored hash.
 	ErrStoredScriptDamaged = errors.New("stored script is damaged")
 
+	// ErrAPIScopeUnavailable reports that the API scope of a pinned execution
+	// could not be decided now: no APIScopeLookup is registered or it failed to
+	// read a permission list. It may clear, so the entry stays queued.
+	ErrAPIScopeUnavailable = errors.New("the API scope of the pinned content could not be read")
+	// ErrAPIScopeRecordDamaged reports a stored record the API scope is decided
+	// from that is damaged: a permission list record, or the queue entry's own
+	// scope keys. It never clears, so the entry fails for good.
+	ErrAPIScopeRecordDamaged = errors.New("a record the API scope is decided from is damaged")
+
 	// errScopeLookupFailed marks an ErrAPIScopeNotGrantable that came from a failed
 	// privilege lookup, not from a scope the script really requires. It still fails
 	// closed, but it may clear on the next attempt.
@@ -70,6 +98,8 @@ const (
 
 	ReasonPinMismatch = notDeliveredPrefix + "the pinned script version is no longer in the library or was changed"
 	ReasonScopeDenied = notDeliveredPrefix + "the script requires an API scope this run may not use"
+	// ReasonScopeDamaged is the reason of ErrAPIScopeRecordDamaged.
+	ReasonScopeDamaged = notDeliveredPrefix + "a stored permission list of the pinned content is damaged"
 
 	retryNotDeliveredPrefix = "retry not delivered: an earlier attempt ran on the device and failed; "
 )
@@ -78,12 +108,16 @@ const (
 // execution. final is true, with the operator-facing reason, only for a failure
 // that cannot clear by itself: the pinned version is missing, changed or damaged
 // (ErrPinMismatch), or the script definitely requires an API scope the execution
-// may not carry. Every other error, including a failed privilege lookup and a
+// may not carry, or a record its API scope is decided from is damaged
+// (ErrAPIScopeRecordDamaged). Every other error, including a failed privilege
+// lookup, an API scope that could not be read (ErrAPIScopeUnavailable) and a
 // library read error, returns ("", false): it may clear, so the entry is retried.
 func PrepareFailure(err error) (reason string, final bool) {
 	switch {
 	case errors.Is(err, ErrPinMismatch):
 		return ReasonPinMismatch, true
+	case errors.Is(err, ErrAPIScopeRecordDamaged):
+		return ReasonScopeDamaged, true
 	case errors.Is(err, ErrAPIScopeNotGrantable) && !errors.Is(err, errScopeLookupFailed):
 		return ReasonScopeDenied, true
 	}
@@ -107,9 +141,66 @@ type GuardResolver func(ctx context.Context, runID, grantID string) error
 // refuses it and an error fails closed.
 type PrivilegeScopeLookup func(ctx context.Context, ownerTenant string, vs *VersionedScript) ([]string, error)
 
+// ContentScopeWorkflow names the pinned workflow version a script step runs in:
+// version Version of workflow ID held in OwnerTenant's library, whose canonical
+// content hash is ContentHash. Its permission list bounds the step's API scope.
+type ContentScopeWorkflow struct {
+	OwnerTenant string
+	ID          string
+	Version     string
+	ContentHash string
+}
+
+func (w *ContentScopeWorkflow) complete() bool {
+	return w != nil && w.OwnerTenant != "" && w.ID != "" && w.Version != "" && w.ContentHash != ""
+}
+
+// APIScopeRequest is what an APIScopeLookup decides the API scope of: the pinned
+// script version Script held in ScriptOwner's library and, for a workflow script
+// step (Step true), the pinned workflow version Workflow. A step whose Workflow is
+// nil runs in a workflow version that names no permission list.
+type APIScopeRequest struct {
+	ScriptOwner string
+	Script      *VersionedScript
+	Step        bool
+	Workflow    *ContentScopeWorkflow
+}
+
+// APIScopeLookup returns the API permissions a pinned execution's relay grant
+// holds, read from the stored permission lists now. Prepare calls it at every
+// dispatch of an execution pinned by WithPinScriptScope or WithPinStepScope, and
+// of one pinned by WithPin whose Metadata names a required_api_scope. An error
+// that wraps ErrAPIScopeRecordDamaged fails the execution for good; any other
+// error leaves it queued.
+type APIScopeLookup func(ctx context.Context, req APIScopeRequest) ([]string, error)
+
+// pinScope says how a pinned execution's API scope is decided at dispatch.
+type pinScope int
+
+const (
+	// pinScopeNone: no API access (WithPinNoAPIAccess, a guarded WithPin, and an
+	// entry pinned before any scope key existed).
+	pinScopeNone pinScope = iota
+	// pinScopeQueued: WithPin. The required_api_scope its Metadata names when it
+	// is queued, narrowed at dispatch to what the script version's list allows.
+	pinScopeQueued
+	// pinScopeScript: WithPinScriptScope. Decided at dispatch from the script
+	// version's list.
+	pinScopeScript
+	// pinScopeStep: WithPinStepScope. Decided at dispatch from the script version's
+	// list and the workflow version's list.
+	pinScopeStep
+)
+
+func (s pinScope) fromContent() bool { return s == pinScopeScript || s == pinScopeStep }
+
 type executionPin struct {
 	ownerTenant, version, approvalHash string
-	apiAccess                          bool
+	scope                              pinScope
+	workflow                           *ContentScopeWorkflow
+	// damaged marks a stored pin whose scope keys are not a set QueueExecution
+	// writes. Prepare fails it for good.
+	damaged bool
 }
 
 type executionGuard struct{ runID, grantID string }
@@ -120,7 +211,30 @@ type executionGuard struct{ runID, grantID string }
 // access: unless the execution is also guarded, it may run a script that requires
 // an API scope.
 func (e *QueuedExecution) WithPin(ownerTenant, version, approvalHash string) *QueuedExecution {
-	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash, apiAccess: true}
+	e.pin = &executionPin{ownerTenant: ownerTenant, version: version, approvalHash: approvalHash, scope: pinScopeQueued}
+	return e
+}
+
+// WithPinScriptScope is WithPin for a script run outside a workflow whose relay
+// grant holds what the pinned script version's permission list allows: prepare
+// asks the APIScopeLookup at every dispatch, so a list narrowed after queueing
+// reaches the run. A guard does not take the scope away.
+func (e *QueuedExecution) WithPinScriptScope(ownerTenant, version, approvalHash string) *QueuedExecution {
+	e.WithPin(ownerTenant, version, approvalHash)
+	e.pin.scope = pinScopeScript
+	return e
+}
+
+// WithPinStepScope is WithPinScriptScope for a workflow script step: the scope is
+// decided from the pinned script version's list and the list of workflow, the
+// pinned workflow version the step runs in (nil when that version names no list).
+func (e *QueuedExecution) WithPinStepScope(ownerTenant, version, approvalHash string, workflow *ContentScopeWorkflow) *QueuedExecution {
+	e.WithPin(ownerTenant, version, approvalHash)
+	e.pin.scope = pinScopeStep
+	if workflow != nil {
+		w := *workflow
+		e.pin.workflow = &w
+	}
 	return e
 }
 
@@ -137,6 +251,16 @@ func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
 	if e.pin == nil {
 		return base
 	}
+	if e.pin.scope.fromContent() {
+		// Runs of one script version under different scope rules or workflow
+		// versions are separate executions: each relay grant is its own.
+		var wf ContentScopeWorkflow
+		if e.pin.workflow != nil {
+			wf = *e.pin.workflow
+		}
+		return ApprovalDigest("cfgms/queue-dedup/pinned-scoped/v1", base, e.pin.ownerTenant, e.pin.version,
+			e.pin.approvalHash, e.pin.scopeValue(), wf.OwnerTenant, wf.ID, wf.Version, wf.ContentHash)
+	}
 	return ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, e.pin.ownerTenant, e.pin.version, e.pin.approvalHash)
 }
 
@@ -145,15 +269,19 @@ func (e *QueuedExecution) dedupKey(scriptRef, deviceID string) string {
 // execution.
 func (e *QueuedExecution) WithPinNoAPIAccess(ownerTenant, version, approvalHash string) *QueuedExecution {
 	e.WithPin(ownerTenant, version, approvalHash)
-	e.pin.apiAccess = false
+	e.pin.scope = pinScopeNone
 	return e
 }
 
 // refusesAPIAccess reports whether prepare must refuse a script that requires an
-// API scope. Only an unguarded pin that carries API access, and an execution with
-// no pin at all, are not refused.
+// API scope. A pin whose scope is decided from its content is never refused; of
+// the others, only an unguarded pin that carries API access, and an execution
+// with no pin at all, are not refused.
 func (e *QueuedExecution) refusesAPIAccess() bool {
-	return e.guard != nil || (e.pin != nil && !e.pin.apiAccess)
+	if e.pin != nil && e.pin.scope.fromContent() {
+		return false
+	}
+	return e.guard != nil || (e.pin != nil && e.pin.scope == pinScopeNone)
 }
 
 // WithGuard attaches a persisted run guard reference. The queue evaluates it at
@@ -245,10 +373,33 @@ func (p *executionPin) putReserved(m map[string]interface{}) error {
 	m[MetaPinOwnerTenant] = p.ownerTenant
 	m[MetaPinVersion] = p.version
 	m[MetaPinApprovalHash] = p.approvalHash
-	if p.apiAccess {
+	switch p.scope {
+	case pinScopeQueued:
 		m[MetaPinAPIAccess] = true
+	case pinScopeScript, pinScopeStep:
+		m[MetaPinAPIScope] = p.scopeValue()
+	}
+	if p.workflow != nil {
+		if !p.workflow.complete() {
+			return fmt.Errorf("%w: a step pin's workflow version needs owner tenant, id, version and content hash", ErrPinMismatch)
+		}
+		m[MetaPinWorkflowOwner] = p.workflow.OwnerTenant
+		m[MetaPinWorkflowID] = p.workflow.ID
+		m[MetaPinWorkflowVersion] = p.workflow.Version
+		m[MetaPinWorkflowContentHash] = p.workflow.ContentHash
 	}
 	return nil
+}
+
+// scopeValue is the stored MetaPinAPIScope value of a content-scoped pin.
+func (p *executionPin) scopeValue() string {
+	switch p.scope {
+	case pinScopeScript:
+		return pinAPIScopeScript
+	case pinScopeStep:
+		return pinAPIScopeStep
+	}
+	return ""
 }
 
 // putReserved writes the guard's reserved keys into m. A nil guard writes
@@ -274,17 +425,69 @@ func reservedFromMetadata(m map[string]interface{}) (*executionPin, *executionGu
 	var guard *executionGuard
 	for k := range m {
 		switch {
-		case strings.HasPrefix(k, reservedPinPrefix):
-			apiAccess, _ := m[MetaPinAPIAccess].(bool)
-			pin = &executionPin{
-				ownerTenant: str(MetaPinOwnerTenant), version: str(MetaPinVersion),
-				approvalHash: str(MetaPinApprovalHash), apiAccess: apiAccess,
-			}
+		case strings.HasPrefix(k, reservedPinPrefix) && pin == nil:
+			pin = pinFromMetadata(m, str)
 		case strings.HasPrefix(k, reservedGuardPrefix):
 			guard = &executionGuard{str(MetaGuardRunID), str(MetaGuardGrantID)}
 		}
 	}
 	return pin, guard
+}
+
+// pinFromMetadata rebuilds a stored pin. A scope key set QueueExecution never
+// writes (an unknown scope value, API access together with a content scope,
+// workflow keys on a pin that is not a step pin, or an incomplete workflow)
+// makes it damaged.
+func pinFromMetadata(m map[string]interface{}, str func(string) string) *executionPin {
+	p := &executionPin{ownerTenant: str(MetaPinOwnerTenant), version: str(MetaPinVersion), approvalHash: str(MetaPinApprovalHash)}
+	scope, ok := pinScopeFromMetadata(m)
+	p.scope, p.damaged = scope, !ok
+	wf, present, complete := pinWorkflowFromMetadata(m, str)
+	if present {
+		p.workflow = wf
+		if p.scope != pinScopeStep || !complete {
+			p.damaged = true
+		}
+	}
+	return p
+}
+
+// pinScopeFromMetadata reads a stored pin's scope; ok is false for a set of scope
+// keys QueueExecution never writes.
+func pinScopeFromMetadata(m map[string]interface{}) (pinScope, bool) {
+	apiAccess, _ := m[MetaPinAPIAccess].(bool)
+	scopeVal, hasScope := m[MetaPinAPIScope]
+	switch {
+	case !hasScope && apiAccess:
+		return pinScopeQueued, true
+	case !hasScope:
+		return pinScopeNone, true
+	case apiAccess:
+		return pinScopeNone, false
+	case scopeVal == pinAPIScopeScript:
+		return pinScopeScript, true
+	case scopeVal == pinAPIScopeStep:
+		return pinScopeStep, true
+	}
+	return pinScopeNone, false
+}
+
+// pinWorkflowFromMetadata reads a stored step pin's workflow version: present when
+// any of its keys is stored, complete when all four are non-empty.
+func pinWorkflowFromMetadata(m map[string]interface{}, str func(string) string) (wf *ContentScopeWorkflow, present, complete bool) {
+	keys := []string{MetaPinWorkflowOwner, MetaPinWorkflowID, MetaPinWorkflowVersion, MetaPinWorkflowContentHash}
+	stored := 0
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			stored++
+		}
+	}
+	if stored == 0 {
+		return nil, false, false
+	}
+	wf = &ContentScopeWorkflow{OwnerTenant: str(MetaPinWorkflowOwner), ID: str(MetaPinWorkflowID),
+		Version: str(MetaPinWorkflowVersion), ContentHash: str(MetaPinWorkflowContentHash)}
+	return wf, true, stored == len(keys) && wf.complete()
 }
 
 // SetGuardResolver registers the resolver that evaluates guard references. A
@@ -301,6 +504,23 @@ func (q *ExecutionQueue) SetPrivilegeScopeLookup(l PrivilegeScopeLookup) {
 	q.guardMu.Lock()
 	q.scopeLookup = l
 	q.guardMu.Unlock()
+}
+
+// SetAPIScopeLookup registers the lookup prepare uses to decide the API scope of
+// a pinned execution from the stored permission lists at dispatch. Without one,
+// such an execution stays queued (ErrAPIScopeUnavailable).
+func (q *ExecutionQueue) SetAPIScopeLookup(l APIScopeLookup) {
+	q.guardMu.Lock()
+	q.apiScopeLookup = l
+	q.guardMu.Unlock()
+}
+
+// APIScopeLookupSet reports whether an APIScopeLookup is registered. Exposed so
+// startup wiring can be tested.
+func (q *ExecutionQueue) APIScopeLookupSet() bool {
+	q.guardMu.RLock()
+	defer q.guardMu.RUnlock()
+	return q.apiScopeLookup != nil
 }
 
 // checkGuard evaluates the guard reference, if any. It fails closed.
@@ -347,9 +567,8 @@ func (q *ExecutionQueue) cancelGuarded(deviceID string, e *QueuedExecution, reas
 }
 
 // resolvePinned reads the pinned owner's exact version once and verifies it
-// against the evaluated approval hash. An execution that refuses API access must
-// also pass the no-API-scope rule.
-func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef string, e *QueuedExecution) (*VersionedScript, error) {
+// against the evaluated approval hash.
+func (q *ExecutionQueue) resolvePinned(scriptRef string, e *QueuedExecution) (*VersionedScript, error) {
 	p := e.pin
 	if p.ownerTenant == "" || p.version == "" || p.approvalHash == "" {
 		return nil, fmt.Errorf("%w: incomplete pin", ErrPinMismatch)
@@ -365,12 +584,99 @@ func (q *ExecutionQueue) resolvePinned(ctx context.Context, runTenant, scriptRef
 	if err := p.verify(vs); err != nil {
 		return nil, err
 	}
+	return vs, nil
+}
+
+// decideAPIScope returns the API scope the relay grant of the pinned execution e,
+// whose script resolved to vs, holds when it is dispatched now. It is never nil.
+//
+//   - WithPinScriptScope and WithPinStepScope: what the APIScopeLookup reads from
+//     the pinned content's permission lists now.
+//   - WithPin: the required_api_scope named when it was queued, narrowed to what
+//     the APIScopeLookup reads from the script version's list now; none when it
+//     names none.
+//   - A pin without API access: none, and a script that requires an API scope is
+//     refused (checkPinnedScope).
+func (q *ExecutionQueue) decideAPIScope(ctx context.Context, e *QueuedExecution, vs *VersionedScript) ([]string, error) {
+	p := e.pin
+	if p.damaged {
+		return nil, fmt.Errorf("%w: the queued entry's API scope keys", ErrAPIScopeRecordDamaged)
+	}
+	if p.scope.fromContent() {
+		return q.lookupAPIScope(ctx, APIScopeRequest{ScriptOwner: p.ownerTenant, Script: vs, Step: p.scope == pinScopeStep, Workflow: p.workflow})
+	}
 	if e.refusesAPIAccess() {
 		if err := q.checkPinnedScope(ctx, p.ownerTenant, vs, e); err != nil {
 			return nil, err
 		}
+		return []string{}, nil
 	}
-	return vs, nil
+	queued := MetaStringSlice(e.Metadata, "required_api_scope")
+	if len(queued) == 0 {
+		return []string{}, nil
+	}
+	current, err := q.lookupAPIScope(ctx, APIScopeRequest{ScriptOwner: p.ownerTenant, Script: vs})
+	if err != nil {
+		return nil, err
+	}
+	return intersectScope(queued, current), nil
+}
+
+// lookupAPIScope asks the registered APIScopeLookup. A missing lookup and a
+// failed read are ErrAPIScopeUnavailable unless the lookup reported a damaged
+// record.
+func (q *ExecutionQueue) lookupAPIScope(ctx context.Context, req APIScopeRequest) ([]string, error) {
+	q.guardMu.RLock()
+	lookup := q.apiScopeLookup
+	q.guardMu.RUnlock()
+	if lookup == nil {
+		return nil, fmt.Errorf("%w: no API scope lookup is registered", ErrAPIScopeUnavailable)
+	}
+	scope, err := lookup(ctx, req)
+	if errors.Is(err, ErrAPIScopeRecordDamaged) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAPIScopeUnavailable, err)
+	}
+	return intersectScope(scope, scope), nil
+}
+
+// intersectScope returns the entries of a that b holds, in a's order, without
+// duplicates or empty entries. It is never nil.
+func intersectScope(a, b []string) []string {
+	in := make(map[string]bool, len(b))
+	for _, s := range b {
+		in[s] = true
+	}
+	out := make([]string, 0, len(a))
+	seen := make(map[string]bool, len(a))
+	for _, s := range a {
+		if s != "" && in[s] && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// MetaStringSlice reads a string list from execution metadata. A durable queue
+// store returns it through a JSON round trip as []interface{}; non-string and
+// empty entries are dropped. Any other value is nil.
+func MetaStringSlice(meta map[string]interface{}, key string) []string {
+	switch s := meta[key].(type) {
+	case []string:
+		return s
+	case []interface{}:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // readPinnedVersion reads the pinned object. A version that is not in the library

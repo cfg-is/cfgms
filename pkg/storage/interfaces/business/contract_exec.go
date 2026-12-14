@@ -194,9 +194,9 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 }
 
 // grantRecreateContract proves a grant lives for one run: a re-create of a valid
-// grant keeps its creation, expiry, scope and device; an expired grant stays
+// grant keeps its creation, expiry, tenant and device and only narrows its scope; an expired grant stays
 // expired; and only a grant ended by a failed send is revived, never past its
-// first creation + MaxLifetime.
+// first creation + MaxLifetime, with the scope and tenant of the re-create.
 func grantRecreateContract(t *testing.T, store ScriptRunStore, tenant string) {
 	t.Helper()
 	ctx := context.Background()
@@ -209,14 +209,38 @@ func grantRecreateContract(t *testing.T, store ScriptRunStore, tenant string) {
 		CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute), MaxLifetime: time.Hour,
 	}))
 	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
-		DeviceID: "steward-0", TenantID: tenant, ExecutionID: liveID, Scope: []string{"config:write"},
+		DeviceID: "steward-0", TenantID: tenant, ExecutionID: liveID, Scope: []string{"config:read", "config:write"},
 		CreatedAt: now.Add(5 * time.Minute), ExpiresAt: now.Add(50 * time.Minute), MaxLifetime: time.Hour,
 	}))
 	g, err := store.LookupGrant(ctx, "steward-0", liveID)
 	require.NoError(t, err)
 	assert.WithinDuration(t, now, g.CreatedAt, time.Second, "a re-create keeps the first created_at")
 	assert.WithinDuration(t, now.Add(10*time.Minute), g.ExpiresAt, time.Second, "a re-create never extends a valid grant")
-	assert.Equal(t, []string{"config:read"}, g.Scope, "a re-create keeps the scope")
+	assert.Equal(t, []string{"config:read"}, g.Scope, "a re-create never widens a live grant's scope")
+
+	// A re-create of a live grant with a narrower scope narrows it: the re-send's
+	// scope was decided again at its dispatch.
+	narrowLiveID := "grant-live-narrow-" + suffix
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-0", TenantID: tenant, ExecutionID: narrowLiveID, Scope: []string{"config:read", "config:list"},
+		CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute), MaxLifetime: time.Hour,
+	}))
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-0", TenantID: tenant + "-moved", ExecutionID: narrowLiveID, Scope: []string{"config:list", "config:write"},
+		CreatedAt: now.Add(time.Minute), ExpiresAt: now.Add(50 * time.Minute), MaxLifetime: time.Hour,
+	}))
+	g, err = store.LookupGrant(ctx, "steward-0", narrowLiveID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"config:list"}, g.Scope, "a live grant is narrowed to old ∩ new, never widened")
+	assert.Equal(t, tenant, g.TenantID, "a live grant keeps its tenant")
+	assert.WithinDuration(t, now.Add(10*time.Minute), g.ExpiresAt, time.Second, "and its expiry")
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-1", TenantID: tenant, ExecutionID: narrowLiveID, Scope: []string{},
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), MaxLifetime: time.Hour,
+	}))
+	g, err = store.LookupGrant(ctx, "steward-0", narrowLiveID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"config:list"}, g.Scope, "another device never narrows the grant")
 
 	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
 		DeviceID: "steward-1", TenantID: tenant, ExecutionID: liveID, Scope: []string{"config:read"},
@@ -261,6 +285,23 @@ func grantRecreateContract(t *testing.T, store ScriptRunStore, tenant string) {
 	require.NoError(t, err, "the re-send of a failed send revives the grant")
 	assert.WithinDuration(t, first, g.CreatedAt, time.Second, "the revival keeps the first created_at")
 	assert.WithinDuration(t, first.Add(time.Hour), g.ExpiresAt, time.Second, "the revival never passes first created_at + MaxLifetime")
+
+	// The re-send carries the scope decided at its dispatch: the revival takes it
+	// and its tenant, so a list narrowed between the sends reaches the grant.
+	narrowID := "grant-send-narrow-" + suffix
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-0", TenantID: tenant, ExecutionID: narrowID, Scope: []string{"config:read", "config:write"},
+		CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute), MaxLifetime: time.Hour,
+	}))
+	require.NoError(t, store.EndGrantAfterFailedSend(ctx, "steward-0", narrowID))
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-0", TenantID: tenant + "-moved", ExecutionID: narrowID, Scope: []string{"config:read"},
+		CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute), MaxLifetime: time.Hour,
+	}))
+	g, err = store.LookupGrant(ctx, "steward-0", narrowID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"config:read"}, g.Scope, "a revival rewrites the scope")
+	assert.Equal(t, tenant+"-moved", g.TenantID, "a revival rewrites the tenant")
 
 	// A revival within the cap takes the new expiry.
 	shortID := "grant-send-short-" + suffix

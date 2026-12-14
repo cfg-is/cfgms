@@ -99,7 +99,7 @@ func (s *Server) automationWorkflowEnv() (*automationWorkflowEnv, error) {
 		return nil, errors.New("tenant manager is not wired")
 	}
 	ev, err := NewContentApprovalEvaluator(s.ContentApprovalStore(),
-		NewConfigServiceTrustedKeyResolver(s.configService), s.PrivilegeStore())
+		NewConfigServiceTrustedKeyResolver(s.configService))
 	if err != nil {
 		return nil, err
 	}

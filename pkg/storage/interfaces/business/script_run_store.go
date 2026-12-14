@@ -76,6 +76,23 @@ type ScriptRunJob struct {
 	ScriptHash    string
 }
 
+// NarrowGrantScope returns the entries of held that decided also holds, in held's
+// order and never nil: the scope of a live grant whose execution is dispatched
+// again with the scope decided then. A live grant is narrowed, never widened.
+func NarrowGrantScope(held, decided []string) []string {
+	in := make(map[string]bool, len(decided))
+	for _, p := range decided {
+		in[p] = true
+	}
+	out := make([]string, 0, len(held))
+	for _, p := range held {
+		if in[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ExecutionGrant is a per-execution API access grant created at dispatch time.
 type ExecutionGrant struct {
 	DeviceID    string
@@ -135,12 +152,17 @@ type ScriptRunStore interface {
 	UpdateRunCounts(ctx context.Context, runID string, completedJobs, failedJobs int) error
 	// CreateExecutionGrant records the grant of one execution. A grant lives for
 	// one run and is never stretched: when a grant for the execution id already
-	// exists the call never changes its created_at, its expiry, its scope or its
-	// device, and never clears an end set by EndGrant or by expiry. The one
+	// exists the call never changes its created_at, its expiry, its tenant or its
+	// device, never widens its scope, and never clears an end set by EndGrant or by expiry. The one
 	// exception is a grant of the same device ended by EndGrantAfterFailedSend:
 	// it is made valid again with expires_at = min(grant.ExpiresAt, first
 	// created_at + grant.MaxLifetime), keeping the first created_at, so repeated
 	// failed sends never extend access past MaxLifetime from the first creation.
+	// The revival takes grant.Scope and grant.TenantID: the re-send's scope is
+	// decided again at its dispatch, so a narrowed permission list reaches it.
+	// A live grant of the same device (a re-send while the first send's grant
+	// still holds) keeps everything but its scope, which is narrowed to
+	// NarrowGrantScope(its scope, grant.Scope): never widened.
 	CreateExecutionGrant(ctx context.Context, grant *ExecutionGrant) error
 	// LookupGrant returns ErrExecutionGrantNotFound when no grant exists or it
 	// has expired, and ErrExecutionGrantConsumed when it has been ended.

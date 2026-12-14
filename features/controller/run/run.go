@@ -226,8 +226,8 @@ type RunStore interface {
 	// The grant expires after ttl elapses and is also ended by EndGrant.
 	// A grant already recorded for the execution id is never stretched, moved or
 	// revived, except one of the same device ended by EndGrantAfterFailedSend: it
-	// is made valid again, expiring no later than its first creation +
-	// script.MaxScriptTimeout.
+	// is made valid again with the given scope and tenant, expiring no later than
+	// its first creation + script.MaxScriptTimeout.
 	CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error
 
 	// LookupGrant returns the grant for (deviceID, executionID).
@@ -825,9 +825,11 @@ func (s *RunStoreSQL) CreateExecutionGrant(deviceID, tenantID, executionID strin
 
 // createExecutionGrantAt stores a grant created at now that expires at now+ttl.
 // When the execution id already has a grant the row is left as it is (its
-// created_at, expiry, scope, device and end mark), except that a grant of the
+// created_at, expiry, tenant, device and end mark; a live grant's scope is only
+// narrowed, narrowLiveGrant), except that a grant of the
 // same device ended by EndGrantAfterFailedSend is made valid again with
-// expires_at = min(now+ttl, first created_at + maxLifetime). The revival is a
+// expires_at = min(now+ttl, first created_at + maxLifetime) and the given scope
+// and tenant: the re-send's scope is decided again at its dispatch. The revival is a
 // compare-and-set on the failed-send mark, so an EndGrant that lands between
 // the read and the update keeps the grant ended.
 func (s *RunStoreSQL) createExecutionGrantAt(now time.Time, deviceID, tenantID, executionID string, scope []string, ttl, maxLifetime time.Duration) error {
@@ -851,22 +853,51 @@ ON CONFLICT(execution_id) DO NOTHING`
 
 	var firstCreated time.Time
 	var consumed int
-	err = s.db.QueryRow(`SELECT created_at, consumed FROM execution_grants WHERE execution_id = ? AND device_id = ?`,
-		executionID, deviceID).Scan(&firstCreated, &consumed)
+	var heldJSON string
+	err = s.db.QueryRow(`SELECT created_at, consumed, scope_json FROM execution_grants WHERE execution_id = ? AND device_id = ?`,
+		executionID, deviceID).Scan(&firstCreated, &consumed, &heldJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // another device's grant: never moved
 	}
 	if err != nil {
 		return fmt.Errorf("run store create grant: read existing: %w", err)
 	}
+	if consumed == grantLive {
+		return s.narrowLiveGrant(deviceID, executionID, heldJSON, scope)
+	}
 	if consumed != grantEndedSendFailed {
 		return nil
 	}
-	const revive = `UPDATE execution_grants SET consumed = ?, expires_at = ?
+	const revive = `UPDATE execution_grants SET consumed = ?, expires_at = ?, scope_json = ?, tenant_id = ?
 WHERE execution_id = ? AND device_id = ? AND consumed = ?`
 	if _, err := s.db.Exec(revive, grantLive, revivedGrantExpiry(now.Add(ttl), firstCreated, maxLifetime),
-		executionID, deviceID, grantEndedSendFailed); err != nil {
+		string(scopeJSON), tenantID, executionID, deviceID, grantEndedSendFailed); err != nil {
 		return fmt.Errorf("run store create grant: revive: %w", err)
+	}
+	return nil
+}
+
+// narrowLiveGrant narrows the scope of a live grant whose execution was dispatched
+// again to the entries the new scope also holds (business.NarrowGrantScope); it
+// never widens it. It is a compare-and-set on the live mark and the scope read, so
+// a concurrent end or narrowing is never overwritten.
+func (s *RunStoreSQL) narrowLiveGrant(deviceID, executionID, heldJSON string, scope []string) error {
+	var held []string
+	if err := json.Unmarshal([]byte(heldJSON), &held); err != nil {
+		return fmt.Errorf("run store create grant: unmarshal scope: %w", err)
+	}
+	narrowed := business.NarrowGrantScope(held, scope)
+	if len(narrowed) == len(held) {
+		return nil
+	}
+	narrowedJSON, err := json.Marshal(narrowed)
+	if err != nil {
+		return fmt.Errorf("run store create grant: marshal scope: %w", err)
+	}
+	const narrow = `UPDATE execution_grants SET scope_json = ?
+WHERE execution_id = ? AND device_id = ? AND consumed = ? AND scope_json = ?`
+	if _, err := s.db.Exec(narrow, string(narrowedJSON), executionID, deviceID, grantLive, heldJSON); err != nil {
+		return fmt.Errorf("run store create grant: narrow: %w", err)
 	}
 	return nil
 }

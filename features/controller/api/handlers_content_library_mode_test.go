@@ -174,10 +174,11 @@ func TestLibraryMode_APIKeyAndGrantPrincipalsRefused(t *testing.T) {
 	rec := f.do(http.MethodPut, "script", `{"mode":"comment"}`, apiKey, true)
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 
-	// A grant-derived principal (the relay path) holding the permission verbatim.
+	// A grant-derived principal (the relay path) whose run's list does not name the
+	// permission. (A relay principal is served exactly its list, Epic #6900.)
 	grant := &Principal{
 		ID: "grant-1", Channel: AuthChannelRelay, Assurance: session.AssuranceMachine, TenantID: libraryModeTestTenant,
-		Permissions: []string{"content-library:set-mode"},
+		Permissions: []string{"content-library:read"},
 	}
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/automation/libraries/script/mode", strings.NewReader(`{"mode":"comment"}`))
 	req = withPrincipal(req, grant)

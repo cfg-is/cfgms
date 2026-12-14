@@ -30,8 +30,9 @@ const (
 	// stepRuleControlFlow steps only decide which nested steps run, or wait: they
 	// always run and need no permission. Their nested steps are checked in turn.
 	stepRuleControlFlow stepRuleKind = iota + 1
-	// stepRuleScript is the library-script step. It always runs; what its relay may
-	// do is decided by the script version's own list, not here.
+	// stepRuleScript is the library-script step. It always runs; its relay serves
+	// (script version list ∩ this version's list) ∪ the script basic set, decided
+	// at dispatch from the versions the step pins (api.Server.ContentAPIScope).
 	stepRuleScript
 	// stepRulePermission steps need permission on the version's list.
 	stepRulePermission
@@ -426,4 +427,26 @@ func stepPermsSourceOf(execution *WorkflowExecution) *stepPermsSource {
 	}
 	c := *execution.stepPerms.source
 	return &c
+}
+
+// ListVersion names a stored workflow version whose permission list governs a run:
+// version Version of workflow Name held in Owner's library, whose canonical content
+// hash is ContentHash.
+type ListVersion struct {
+	Owner       string
+	Name        string
+	Version     string
+	ContentHash string
+}
+
+// PermissionListVersion returns the stored version whose permission list governs
+// execution, or nil for a run that names none (it follows the received rule). A
+// script step pins it with its queued commands: the API scope of a step's relay is
+// decided at dispatch from the script version's list and this version's list.
+func (execution *WorkflowExecution) PermissionListVersion() *ListVersion {
+	source := stepPermsSourceOf(execution)
+	if source == nil {
+		return nil
+	}
+	return &ListVersion{Owner: source.Owner, Name: source.Name, Version: source.Version, ContentHash: source.ContentHash}
 }

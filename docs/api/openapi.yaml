@@ -1033,8 +1033,10 @@ paths:
         resolved from the caller's tenant library, then its ancestors; the nearest
         library holding the id wins. set_by and set_at are present only for state
         edited and only when the version is in the caller's own library. revision is
-        0 when no record is stored. The effective list is the most a run can get;
-        the controller relay still applies its own refusal lists on every call.
+        0 when no record is stored. A run outside a workflow reaches the API through
+        the steward relay with the effective list; a workflow script step gets the
+        items on both this list and the workflow version's list, plus the basic
+        set. Both are read when the run's command is dispatched.
       operationId: getScriptVersionPermissions
       tags:
         - Scripts

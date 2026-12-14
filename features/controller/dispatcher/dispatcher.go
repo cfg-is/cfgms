@@ -1189,10 +1189,22 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 		params["environment"] = prepared.Environment
 	}
 
-	if scope := extractMetaStringSlice(exec.Metadata, "required_api_scope"); len(scope) > 0 {
+	// The steward starts the relay only for a command that names a scope; it is
+	// the scope the grant below holds.
+	if scope := runAPIScope(exec, prepared); len(scope) > 0 {
 		params["required_api_scope"] = scope
 	}
 	return params
+}
+
+// runAPIScope is the API scope of exec's relay grant at this dispatch: for a
+// pinned execution the scope prepare decided from the pinned content's permission
+// lists now; for an unpinned one the required_api_scope its Metadata names.
+func runAPIScope(exec *script.QueuedExecution, prepared *script.PreparedExecution) []string {
+	if prepared != nil && prepared.APIScopeDecided {
+		return prepared.APIScope
+	}
+	return extractMetaStringSlice(exec.Metadata, "required_api_scope")
 }
 
 // sendCommand builds and transmits a CommandExecuteScript via the control plane.
@@ -1210,7 +1222,7 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 		return err
 	}
 
-	grantCreated, err := d.createRunGrant(deviceID, exec)
+	grantCreated, err := d.createRunGrant(deviceID, exec, runAPIScope(exec, prepared), prepared != nil && prepared.APIScopeDecided)
 	if err != nil {
 		return err
 	}
@@ -1279,15 +1291,23 @@ func (d *Dispatcher) checkAdhocSigned(signed *controlplaneTypes.SignedCommand) e
 	return nil
 }
 
-// createRunGrant creates the per-run relay grant of exec when its script
-// requires API access, then confirms the entry is still dispatched. It reports
+// createRunGrant creates the per-run relay grant of exec holding scope when the
+// scope is not empty, then confirms the entry is still dispatched. It reports
 // whether a grant was created; on a failed confirm the grant is already ended.
-func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecution) (bool, error) {
+//
+// decided is true when prepare decided scope from the pinned content: an empty
+// decided scope ends a grant an earlier send of this execution left live, so the
+// grant never outlasts a list that now allows nothing.
+func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecution, scope []string, decided bool) (bool, error) {
 	// Issue #1675: create JIT relay grant when the script requires API access.
-	// The scope comes from QueuedExecution.Metadata["required_api_scope"] which is set
-	// by SynthesizeScriptRun from the stored permission list of the pinned script
-	// version — never from runtime input.
-	scope := extractMetaStringSlice(exec.Metadata, "required_api_scope")
+	// scope is runAPIScope: for a pinned execution it was decided from the stored
+	// permission lists of the pinned content at this dispatch (Epic #6900), never
+	// from runtime input. A re-send that revives a grant ended by a failed send
+	// gives it this scope; a re-send while the grant is live narrows it to the
+	// entries this scope also holds, never widens it.
+	if len(scope) == 0 && decided {
+		d.endGrant(deviceID, exec.ExecutionID, grantEndFinal)
+	}
 	if len(scope) == 0 || d.grantManager == nil {
 		return false, nil
 	}
@@ -1722,26 +1742,7 @@ func (d *Dispatcher) finishCompletion(executionID, deviceID string) {
 // extractMetaStringSlice extracts a []string value from a metadata map.
 // Handles []interface{} (JSON-decoded) and []string (direct).
 func extractMetaStringSlice(meta map[string]interface{}, key string) []string {
-	if meta == nil {
-		return nil
-	}
-	v := meta[key]
-	if v == nil {
-		return nil
-	}
-	if s, ok := v.([]interface{}); ok {
-		result := make([]string, 0, len(s))
-		for _, item := range s {
-			if str, ok := item.(string); ok && str != "" {
-				result = append(result, str)
-			}
-		}
-		return result
-	}
-	if s, ok := v.([]string); ok {
-		return s
-	}
-	return nil
+	return script.MetaStringSlice(meta, key)
 }
 
 // Steward-action dispatch and expiry (Issue #4625).

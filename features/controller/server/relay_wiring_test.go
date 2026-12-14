@@ -178,6 +178,7 @@ func TestRelayWiring(t *testing.T) {
 	srv, stop := relayWiringStart(t, cfg)
 	require.NotNil(t, srv.relayHandler, "a controller with a transport and a run manager builds the relay handler")
 	require.NotNil(t, srv.runManager)
+	require.True(t, srv.executionQueue.APIScopeLookupSet(), "the queue decides each pinned run's relay scope at dispatch")
 	relayWiringTenant(t, srv)
 
 	// The restart check's grant is created on the first controller, before it stops.
