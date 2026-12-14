@@ -444,10 +444,20 @@ Windows):
 | `launchers/pending.json` | the change in progress (target version, SHA-256 of both launchers) |
 | `launchers/commit.json` | written by the new launcher once the steward under it stayed up past the startup window |
 | `launchers/result.json` | how the last change ended: `committed` or `rolled_back` |
+| `launchers/guard.log` | the guard runs' log, appended with a header line per run once the guard holds `guard.lock` and the directories passed the trust check (also written to the guard's stderr) |
 
-On Linux and macOS the steward refuses to place a launcher when the launcher root,
-`launchers/` or `launchers/previous/` is not a directory owned by root, or is writable by group
-or other; the guard makes the same check before it acts.
+On Linux and macOS the steward refuses to place a launcher, or to start a guard, when the
+launcher root, `versions/`, `launchers/` or `launchers/previous/` is not a directory owned by
+root, or is writable by group or other; the guard makes the same check before it acts.
+
+On Windows the same four directories must be plain directories (no reparse point) owned by
+SYSTEM or BUILTIN\Administrators. The launcher root and `versions\` may grant read access to
+anyone (as `C:\Program Files` does) but write access only to SYSTEM, Administrators,
+TrustedInstaller and CREATOR OWNER. `launchers\` and `launchers\previous\` are private: the
+steward creates `launchers\` with owner Administrators and a protected ACL that grants full
+control to SYSTEM and Administrators only, which everything below it inherits (`guard.lock`,
+the markers, `guard-task.xml`, `guard.log`). Any grant there to another account, read
+included, is refused, so no standard user can hold `guard.lock` open.
 
 The steward writes `launchers/pending.json` first. Then it moves the new launcher to the fixed
 path (`/usr/local/bin/cfgms-launcher`, or `C:\Program Files\CFGMS\cfgms-steward-launcher.exe`)
@@ -466,9 +476,38 @@ guard again; that guard does not restart the service and waits a full window of 
 
 On Linux the guard runs as the transient systemd unit `cfgms-launcher-guard`
 (`systemd-run --collect`), which ends with the guard. A Linux steward without
-`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher. The Windows
-and macOS mechanisms are not built yet: on those systems a steward refuses to place a
-launcher before it downloads or writes anything.
+`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher.
+
+On Windows the guard runs as the scheduled task `\CFGMS\LauncherGuard` as SYSTEM. The
+steward writes the task definition to `launchers\guard-task.xml`, registers it with
+`schtasks.exe` from the Windows system directory (`/Create /XML`, after deleting any earlier
+registration), reads the registration back to check that it runs the guard as SYSTEM, and
+starts it with `/Run`. The task has no trigger, runs on battery power, never starts a second
+instance and is ended after 30 minutes. The read-back must show exactly one principal (SYSTEM),
+one Exec action of exactly the guard and no trigger; otherwise the steward deletes the task.
+Task Scheduler starts it outside the steward service's job object, so it lives through the
+service stop. The steward then waits up to 30 seconds for the guard to take
+`launchers\guard.lock` (or record that it restarted the service); when it does not, the steward
+puts the previous launcher back and ends the change. A guard is running only while it holds
+`guard.lock`; the task's own status is not consulted.
+
+Windows does not let a running executable be overwritten, but it can be renamed: the running
+launcher is first renamed into `launchers\aside\`, then the new one is renamed into the fixed
+path, so the service's binary path never changes. Each rename is retried for up to 20 seconds
+while another process holds the file. If the new launcher cannot be moved in and the old one
+cannot be moved back either, the steward copies `launchers\previous\` to the fixed path; if
+that fails too, the change stays pending and the steward starts a guard, whose rollback
+retries the restore and restarts the service. Files in `launchers\aside\` that
+no process runs any more are deleted at the next placement. The guard restarts the
+`CFGMSSteward` service through the service control manager. A finished task stays registered
+until the next change replaces it; `cfgms-steward install` and `uninstall` end and delete it.
+
+On macOS the guard runs as the one-shot LaunchDaemon `com.cfgms.launcher-guard`. Its job
+file is written to `launchers/guard.plist` under the launcher root, not to
+`/Library/LaunchDaemons`, and loaded with `launchctl bootstrap system`, so it runs once and is
+not loaded again at boot. A finished guard job is booted out before the next one is loaded.
+The guard restarts the steward with `launchctl kickstart -k system/com.cfgms.steward`.
+Renaming over a running executable is allowed on macOS, as on Linux.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
 launcher root.

@@ -3,10 +3,11 @@
 
 // End-to-end guard tests: the real launcher (built from
 // cmd/cfgms-steward-launcher) runs under a service runner from a temporary
-// fixed path and supervises a small real steward stand-in. They move files
-// into the fixed path, which needs installAtFixedPath; on Windows that is a
-// stub (ErrUnsupported) until the Windows slice of epic #6896 builds it, and
-// the runner uses POSIX process groups, so they build on Linux and macOS.
+// fixed path and supervises a small real steward stand-in. The service runner
+// uses POSIX process groups, so they build on Linux and macOS. The Windows
+// mechanism (rename-aside, SCM restart, scheduled-task guard) has its own
+// real-mechanism tests in *_windows_test.go; a Windows end-to-end run comes
+// separately.
 
 //go:build !windows
 

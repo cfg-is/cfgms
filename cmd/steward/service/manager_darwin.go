@@ -110,6 +110,7 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 	// reuses the launcher's own "swap" surface, so the on-disk layout is identical
 	// to what a subsequent push-upgrade produces.
 	fmt.Printf("Staging steward %s under %s...\n", ver, darwinLauncherRoot)
+	// #nosec G204 -- launcher path and root are fixed constants; ver comes from the installed binary version.
 	if out, err := exec.Command(darwinLauncherPath, "swap", "--root", darwinLauncherRoot, ver, m.binaryPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to stage steward binary via launcher: %w\n%s", err, out)
 	}
@@ -138,11 +139,11 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 
 // prepareDarwinReinstall cancels an in-flight launcher change and unloads an
 // existing daemon (idempotent — an unload failure is ignored), before the
-// installer writes anything. The macOS guard mechanism is built in another
-// slice of epic #6896; removing pending.json already makes a running guard
-// leave the fixed path alone.
+// installer writes anything. A running launcher guard is booted out, and
+// removing pending.json makes any guard still running leave the fixed path
+// alone.
 func prepareDarwinReinstall() error {
-	if err := cancelLauncherChange(darwinLauncherChangePaths(), nil); err != nil {
+	if err := cancelLauncherChange(darwinLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
 		return err
 	}
 	if _, err := os.Stat(darwinPlistPath); err == nil {
@@ -185,7 +186,7 @@ func (m *darwinManager) Uninstall(purge bool) error {
 		return fmt.Errorf("uninstall requires root privileges: re-run with sudo")
 	}
 
-	if err := cancelLauncherChange(darwinLauncherChangePaths(), nil); err != nil {
+	if err := cancelLauncherChange(darwinLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
 		return err
 	}
 
@@ -212,6 +213,7 @@ func (m *darwinManager) Uninstall(purge bool) error {
 func unloadAndRemovePlist(path string) error {
 	if _, err := os.Stat(path); err == nil {
 		fmt.Println("Unloading daemon...")
+		// #nosec G204 -- fixed launchctl verb; path is the fixed LaunchDaemon plist path.
 		_ = exec.Command("launchctl", "unload", path).Run()
 
 		fmt.Printf("Removing %s...\n", path)

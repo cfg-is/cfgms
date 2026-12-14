@@ -29,6 +29,8 @@ func buildLauncherGuardCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			// RunGuard also appends to launchers/guard.log once it holds
+			// guard.lock and the launcher directories passed the trust check.
 			return launcherupdate.RunGuard(ctx, os.Stderr)
 		},
 	}

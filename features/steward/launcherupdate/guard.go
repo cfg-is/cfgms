@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/atomicfile"
@@ -46,12 +47,20 @@ type Guard struct {
 	Now func() time.Time
 	// Log receives one plain line per step; nil discards them.
 	Log io.Writer
+	// OpenLog, when set, opens a log file that the guard also writes to once
+	// it holds guard.lock and the launcher directories passed the trust
+	// check. A failure to open it is logged and the guard goes on.
+	OpenLog func() (io.WriteCloser, error)
 }
 
 // RunGuard is the production guard: the fixed paths and the real service
 // controller of the running OS.
 func RunGuard(ctx context.Context, log io.Writer) error {
-	g := &Guard{Paths: DefaultPaths(), Service: NewServiceController(), Log: log}
+	p := DefaultPaths()
+	g := &Guard{
+		Paths: p, Service: NewServiceController(), Log: log,
+		OpenLog: func() (io.WriteCloser, error) { return OpenGuardLog(p) },
+	}
 	_, err := g.Run(ctx)
 	return err
 }
@@ -94,6 +103,7 @@ func (g *Guard) Run(ctx context.Context) (State, error) {
 		g.logf("refusing to act: %v", err)
 		return "", err
 	}
+	defer g.attachLogFile(started)()
 
 	windowStart, notBefore, err := g.begin(ctx, pending, started)
 	if err != nil {
@@ -148,6 +158,23 @@ func (g *Guard) defaults() {
 	if g.Log == nil {
 		g.Log = io.Discard
 	}
+}
+
+// attachLogFile opens the log file (OpenLog), writes a run header to it and
+// sends the following log lines to it as well. It returns the function that
+// closes the file.
+func (g *Guard) attachLogFile(started time.Time) func() {
+	if g.OpenLog == nil {
+		return func() {}
+	}
+	f, err := g.OpenLog()
+	if err != nil {
+		g.logf("open guard log file: %v", err)
+		return func() {}
+	}
+	_, _ = fmt.Fprintf(f, "launcher-guard: run started %s (pid %d)\n", started.UTC().Format(time.RFC3339), os.Getpid())
+	g.Log = io.MultiWriter(g.Log, f)
+	return func() { _ = f.Close() }
 }
 
 func (g *Guard) logf(format string, args ...any) {

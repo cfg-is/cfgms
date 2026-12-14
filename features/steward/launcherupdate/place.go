@@ -67,7 +67,9 @@ var moveToFixedPath = putAtFixedPath
 // after the move leaves a change that EnsureGuard hands to a guard at the next
 // steward start; a crash before the move leaves pending.json with the old bytes
 // still at the fixed path, and the guard's rollback to previous restores the
-// same bytes. If the move fails, pending.json is removed. If the guard cannot
+// same bytes. If the move fails, pending.json is removed; if the move may have
+// left the fixed path empty, previous is put back, and when even that fails
+// pending.json stays and a guard is started to retry the restore. If the guard cannot
 // be started, the previous launcher is put back and then pending.json is
 // removed, so a new launcher never stays at the fixed path without a guard.
 func Place(ctx context.Context, p Paths, req PlaceRequest, spawner GuardSpawner, now func() time.Time) error {
@@ -97,6 +99,9 @@ func Place(ctx context.Context, p Paths, req PlaceRequest, spawner GuardSpawner,
 		return fmt.Errorf("launcherupdate: write pending change: %w", err)
 	}
 	if err := moveToFixedPath(p, staged, req.SHA256); err != nil {
+		if errors.Is(err, ErrFixedPathMayBeEmpty) {
+			return recoverEmptyFixedPath(ctx, p, prevSHA, err, spawner, req.StewardExe)
+		}
 		return withdrawPending(p, err)
 	}
 	if err := spawner.Spawn(ctx, req.StewardExe); err != nil {
@@ -116,6 +121,11 @@ func EnsureGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewardExe 
 	}
 	if pending == nil {
 		return nil
+	}
+	// The guard acts on these directories as SYSTEM or root: never start one
+	// on a launcher root another account could change.
+	if err := checkTrustedDirs(p); err != nil {
+		return err
 	}
 	if err := spawner.Preflight(stewardExe); err != nil {
 		return fmt.Errorf("launcherupdate: no launcher guard can run: %w", err)
@@ -226,6 +236,22 @@ func withdrawPending(p Paths, cause error) error {
 	return cause
 }
 
+// recoverEmptyFixedPath handles a move that may have left the fixed path
+// empty: it puts launchers/previous/ back and ends the change. When even that
+// fails, pending.json stays and a guard is started, whose rollback retries
+// the restore and restarts the service.
+func recoverEmptyFixedPath(ctx context.Context, p Paths, prevSHA string, cause error, spawner GuardSpawner, stewardExe string) error {
+	err := putAtFixedPath(p, p.PreviousPath(), prevSHA)
+	if err == nil {
+		return withdrawPending(p, cause)
+	}
+	cause = errors.Join(cause, fmt.Errorf("launcherupdate: restore previous launcher: %w", err))
+	if err := spawner.Spawn(ctx, stewardExe); err != nil && !errors.Is(err, ErrGuardRunning) {
+		return errors.Join(cause, fmt.Errorf("launcherupdate: start launcher guard: %w", err))
+	}
+	return cause
+}
+
 // restorePrevious puts <Root>/launchers/previous/ back at the fixed path and
 // then removes pending.json, after a placement that could not be guarded. When
 // the restore itself fails, pending.json stays so that EnsureGuard starts a
@@ -247,7 +273,15 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := ensureDirs0755(p.Dir(), filepath.Dir(p.PreviousPath())); err != nil {
+	if err := ensureDirs0755(p.Dir()); err != nil {
+		return "", err
+	}
+	// launchers\ gets its private ACL (Windows) before anything is created
+	// in it, so everything below inherits it.
+	if err := securePrivateDir(p.Dir()); err != nil {
+		return "", fmt.Errorf("launcherupdate: secure %s: %w", p.Dir(), err)
+	}
+	if err := ensureDirs0755(filepath.Dir(p.PreviousPath())); err != nil {
 		return "", err
 	}
 	if err := checkTrustedDirs(p); err != nil {

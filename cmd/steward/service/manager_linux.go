@@ -6,6 +6,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -237,8 +239,18 @@ func linuxLauncherChangePaths() launcherupdate.Paths {
 // that is not loaded is already stopped.
 func stopLinuxLauncherGuard() error {
 	out, err := exec.Command("systemctl", "stop", linuxLauncherGuardUnit).CombinedOutput()
-	return guardStopResult(out, err)
+	if err := guardStopResult(out, err); err != nil {
+		return err
+	}
+	// systemctl stop returns once the unit is stopped; the guard's lock is
+	// released with its process, so wait for it before the change is cancelled.
+	ctx, cancel := context.WithTimeout(context.Background(), linuxGuardStopWait)
+	defer cancel()
+	return launcherupdate.WaitGuardStopped(ctx, linuxLauncherChangePaths())
 }
+
+// linuxGuardStopWait bounds the wait for the guard to release its lock.
+const linuxGuardStopWait = 30 * time.Second
 
 func guardStopResult(out []byte, err error) error {
 	if err == nil || strings.Contains(string(out), "not loaded") {

@@ -88,12 +88,24 @@ func newPlaceFixture(t *testing.T) placeFixture {
 	// The launcher root exists on an installed steward, root-owned and 0755
 	// whatever the test process's umask is.
 	require.NoError(t, os.MkdirAll(f.p.Root, 0o755))
-	require.NoError(t, os.Chmod(f.p.Root, 0o755))
+	// launchers\ and previous\ that Place creates inherit the root's ACL on
+	// Windows.
+	trustTestDir(t, f.p.Root)
+	require.NoError(t, os.MkdirAll(filepath.Join(f.p.Root, "versions"), 0o755))
+	trustTestDir(t, filepath.Join(f.p.Root, "versions"))
 	require.NoError(t, os.MkdirAll(filepath.Dir(f.p.LauncherPath), 0o755))
 	require.NoError(t, os.WriteFile(f.p.LauncherPath, f.oldBytes, 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Dir(f.sourcePath), 0o700))
 	require.NoError(t, os.WriteFile(f.sourcePath, f.newBytes, 0o600))
 	return f
+}
+
+// pendingChange leaves the files of a change Place started: trusted
+// launchers/ and launchers/previous/ and pending.json.
+func (f placeFixture) pendingChange(t *testing.T) {
+	t.Helper()
+	trustDirs(t, f.p)
+	require.NoError(t, WritePending(f.p, Pending{Version: "v1.1.0", SHA256: f.newSHA, PreviousSHA256: f.oldSHA, PlacedAt: placeTestNow}))
 }
 
 func (f placeFixture) request(version, running string) PlaceRequest {
@@ -316,14 +328,14 @@ func TestEnsureGuard(t *testing.T) {
 	t.Run("a pending change starts the guard", func(t *testing.T) {
 		f := newPlaceFixture(t)
 		sp := &recordingSpawner{}
-		require.NoError(t, WritePending(f.p, Pending{Version: "v1.1.0", SHA256: f.newSHA, PreviousSHA256: f.oldSHA, PlacedAt: placeTestNow}))
+		f.pendingChange(t)
 		require.NoError(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe))
 		assert.Equal(t, []string{testStewardExe}, sp.spawned())
 	})
 	t.Run("a guard that already runs is fine", func(t *testing.T) {
 		f := newPlaceFixture(t)
 		sp := &recordingSpawner{err: ErrGuardRunning}
-		require.NoError(t, WritePending(f.p, Pending{Version: "v1.1.0", SHA256: f.newSHA, PreviousSHA256: f.oldSHA, PlacedAt: placeTestNow}))
+		f.pendingChange(t)
 		require.NoError(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe))
 		assert.Len(t, sp.spawned(), 1)
 	})
@@ -331,7 +343,7 @@ func TestEnsureGuard(t *testing.T) {
 		f := newPlaceFixture(t)
 		boom := errors.New("spawn failed")
 		sp := &recordingSpawner{err: boom}
-		require.NoError(t, WritePending(f.p, Pending{Version: "v1.1.0", SHA256: f.newSHA, PreviousSHA256: f.oldSHA, PlacedAt: placeTestNow}))
+		f.pendingChange(t)
 		require.ErrorIs(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe), boom)
 	})
 	t.Run("an unreadable pending marker is returned", func(t *testing.T) {
@@ -470,9 +482,22 @@ func TestEnsureGuard_PreflightFailureStartsNoGuard(t *testing.T) {
 	f := newPlaceFixture(t)
 	boom := errors.New("systemd-run missing")
 	sp := &recordingSpawner{preflightErr: boom}
-	require.NoError(t, WritePending(f.p, Pending{Version: "v1.1.0", SHA256: f.newSHA, PreviousSHA256: f.oldSHA, PlacedAt: placeTestNow}))
+	f.pendingChange(t)
 
 	require.ErrorIs(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe), boom)
 	assert.Equal(t, []string{testStewardExe}, sp.preflighted())
+	assert.Empty(t, sp.spawned())
+}
+
+// TestEnsureGuard_UntrustedRootStartsNoGuard: a pending change on a launcher
+// root another account could change starts no guard.
+func TestEnsureGuard_UntrustedRootStartsNoGuard(t *testing.T) {
+	f := newPlaceFixture(t)
+	sp := &recordingSpawner{}
+	f.pendingChange(t)
+	require.NoError(t, os.RemoveAll(filepath.Join(f.p.Root, "versions")))
+
+	require.ErrorIs(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe), ErrUntrustedDir)
+	assert.Empty(t, sp.preflighted())
 	assert.Empty(t, sp.spawned())
 }
