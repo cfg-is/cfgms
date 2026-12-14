@@ -834,7 +834,8 @@ parent), keeps it at mode 0711 (anyone may pass through it, only the steward use
 list or change it) and refuses it when it is a symlink, not a directory or not owned by
 the steward user; the helper directory has an unpredictable name, mode 0700 and files
 0700/0600 (a `logged_in_user` run shares it with the user, see below). On Windows it is
-created in the admin-only `%ProgramData%\cfgms\script-staging`:
+created in the admin-only `%ProgramData%\cfgms\script-staging`, or for a `logged_in_user`
+run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below):
 - bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
   with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
   22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
@@ -916,14 +917,74 @@ refuses when the session token's user is no longer that account.
   example a `ScriptHelperDir` override below a 0700 directory), the run fails before the
   script starts.
 - Windows: the pipe DACL adds an ACE for the session user's SID granting read and write,
-  not `FILE_CREATE_PIPE_INSTANCE`. Windows `logged_in_user` scripts still cannot read
-  their staged files: the staged script and the helper directory stay in the admin-only
-  staging base, because an entry there that grants the user access would fail the
-  admin-only check every other staging call makes on the base. A powershell or pwsh
-  library script with an API scope is refused at relay start in this context ("relay
-  start failed"; the steward log carries the reason), and any other `logged_in_user`
-  script cannot read its staged file. Staging that the session user can read is a later
-  change.
+  not `FILE_CREATE_PIPE_INSTANCE`. The staged script and the helper directory are each
+  created in their own new directory of the user staging base
+  `%ProgramData%\cfgms\script-user-staging` (never the admin-only staging base), under
+  the staging lock, and written there by the steward. Only then does the directory get
+  a protected DACL that Windows passes on to everything in it: full control for SYSTEM
+  and Administrators and `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` for the session
+  user's SID (`security.GrantUserReadExecute`). The user can read and run the script and
+  load the module through `PSModulePath`, and cannot create, change, rename or delete an
+  entry or change its owner or DACL; the owner stays SYSTEM or Administrators, and no
+  other non-administrator account gets access. Before granting, the steward refuses a
+  reparse point or an entry with an untrusted owner below the directory, and checks the
+  result afterwards.
+  - The user staging base is in the steward data directory `%ProgramData%\cfgms`, which
+    only SYSTEM and Administrators can write, so no other user can create anything at
+    its path. The steward creates it at start, after the data-directory check, and every
+    `logged_in_user` staging call ensures it again (`security.EnsureUserReadableBase`),
+    with an admin-only descriptor (owner Administrators, protected DACL for SYSTEM and
+    Administrators, inherited by files and directories); the steward never deletes the
+    base itself. The subtree has three levels, each holding directories only (a file or
+    a reparse point at any of them is refused), each owned by SYSTEM or the
+    Administrators group itself (never an administrator's own account: creation and the
+    grant set that owner explicitly): the base, whose DACL is protected, grants nobody
+    else access and is inherited by files and directories; the process subdirectories
+    in it, admin-only; and the run directories in those, which may carry at most one
+    other allow ACE, read and execute only, for a user account. When the account cannot
+    be looked up (an offline laptop and a domain user), a SID of the form
+    `S-1-5-21-<a>-<b>-<c>-<RID>` with RID 1000 or above, or of an Entra ID account
+    `S-1-12-1-<a>-<b>-<c>-<d>`, is accepted in an existing run
+    directory and logged at debug level, so the start check never latches over it; a
+    definite group or well-known answer still refuses, and a new grant at staging time
+    requires a resolvable user account. An entry being deleted is skipped. No directory on the way to the base may let anyone but an administrator
+    replace it (`security.VerifyAdminOnlyPath`).
+  - The data-directory check (`security.AdoptStewardDataDir`, run by the installer, at
+    every start and by a repair) keeps the admin-only rule for everything under
+    `%ProgramData%\cfgms` except exactly this one subtree (`security.UserStagingDirName`,
+    matched by its exact name; another spelling keeps the admin-only rule), which it still
+    checks by the rules above. Files in run directories are not opened, and a run
+    directory being deleted (the user kept it open across a restart) is skipped, so a run
+    the user still holds never trips the check. Nothing in the subtree is adopted. A user
+    ACE anywhere else, or a write right inside the subtree, still refuses the directory.
+    When the data directory's own DACL already is the protected admin-only DACL (the
+    normal case) it is not rewritten, so nothing is propagated below it; when it must be
+    reset while the subtree exists, it is written to the directory alone, and an entry
+    that still inherits a non-admin ACE refuses the directory until a repair.
+  - A repair (`security.TakeOverForRepair`) resets the subtree on the same terms: the
+    base, the process subdirectories and the run directories each get owner
+    Administrators and the admin-only DACL as objects alone; a link is removed as a link,
+    a run directory being deleted is skipped, and nothing inside a run directory is
+    opened, so a file the user holds or locks, or one with a second hard link, never
+    fails or stalls the repair. The reset run directories are left for the staging
+    sweep.
+  - Each process that stages (the steward, and the out-of-process script module binary)
+    works in its own subdirectory of the base, `p<pid>-<creation time>`, created
+    admin-only. It creates run directories only there and removes only that
+    subdirectory's entries and the subdirectory of a process that provably no longer
+    runs (no process has the pid, the process with the pid started at another time, or
+    it has exited); a process that cannot be queried counts as running.
+  - A run directory is removed when the run ends without the staging lock, by a
+    background worker the run waits for at most 5 seconds; a directory whose sharing
+    failed after access was granted goes to the same workers. At most 4 removals run at
+    once and never two for one directory; a removal that fails, times out or cannot
+    start is logged and left. The session user can delay the removal of its own staged
+    directories by keeping a file open or holding an opportunistic lock on it (a removal
+    stuck that way keeps its worker until the user lets go); meanwhile the directory
+    stays owned by SYSTEM or Administrators and readable only by that user. Every later
+    `logged_in_user` staging call starts removing each directory of its process
+    subdirectory that no current run uses and that no removal is working on, so no
+    directory is forgotten: it goes once the user releases it and a worker is free.
 
 No interpreter reads code from the user's home before the script, in any context: zsh
 runs with `-f`, python and python3 with `-I` (also on Windows), PowerShell with

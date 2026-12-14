@@ -233,11 +233,11 @@ func TestCheckEntries_SkipsEntryRemovedAfterListing(t *testing.T) {
 	require.NoError(t, os.WriteFile(kept, []byte("x"), 0600))
 	require.NoError(t, EnsureAdminOnlyDir(dir))
 
-	require.NoError(t, checkEntries(dir, []string{"gone.ps1", "kept.ps1", "gone-dir"}, true))
+	require.NoError(t, checkEntries(dir, []string{"gone.ps1", "kept.ps1", "gone-dir"}, daclIsAdminOnly, allLevels))
 
 	planted := filepath.Join(dir, "planted")
 	require.NoError(t, os.Symlink(t.TempDir(), planted))
-	err := checkEntries(dir, []string{"gone.ps1", "planted"}, true)
+	err := checkEntries(dir, []string{"gone.ps1", "planted"}, daclIsAdminOnly, allLevels)
 	require.ErrorIs(t, err, ErrUntrustedDirEntry)
 }
 

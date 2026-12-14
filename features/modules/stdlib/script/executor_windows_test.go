@@ -484,7 +484,7 @@ func TestBuildWindowsCommand_PythonIsolated(t *testing.T) {
 	base := stagingBaseOwnedBy(t, "O:BA")
 	for shell, exe := range map[ShellType]string{ShellPython: "python.exe", ShellPython3: "python3.exe"} {
 		e := &Executor{config: &ScriptConfig{Content: "print(1)", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-		cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+		cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 		require.NoError(t, err)
 		require.Len(t, cmd.Args, 3, "%v", cmd.Args)
 		assert.Equal(t, []string{exe, "-I"}, cmd.Args[:2])
@@ -500,7 +500,7 @@ func TestBuildWindowsCommand_PowerShellNoProfile(t *testing.T) {
 	for _, shell := range []ShellType{ShellPowerShell, ShellPwsh} {
 		t.Run(string(shell), func(t *testing.T) {
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			defer cleanup()
 			require.Len(t, cmd.Args, 5, "%v", cmd.Args)
@@ -645,7 +645,7 @@ func TestBuildWindowsCommand_StagesInSecuredBase(t *testing.T) {
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			defer cleanup()
 
@@ -670,7 +670,7 @@ func TestBuildWindowsCommand_RefusesBaseOwnedByUsers(t *testing.T) {
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			if cleanup != nil {
 				cleanup()
 			}
@@ -692,7 +692,7 @@ func TestBuildWindowsCommand_CleanupRemovesStagedScript(t *testing.T) {
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			path := stagedScriptPath(t, shell, cmd)
 			require.FileExists(t, path)
@@ -705,6 +705,63 @@ func TestBuildWindowsCommand_CleanupRemovesStagedScript(t *testing.T) {
 	entries, err := os.ReadDir(base)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "the staging base must be empty after cleanup")
+}
+
+// TestBuildWindowsCommand_LoggedInUserStagesSharedScript: for a
+// logged_in_user script (runAs set) each Windows shell's staged script is in
+// its own new directory of the user staging base, that directory and the
+// script grant the session user read and execute only, the base stays
+// admin-only, and cleanup removes the directory.
+func TestBuildWindowsCommand_LoggedInUserStagesSharedScript(t *testing.T) {
+	base := newUserStagingBase(t)
+	runAs := windowsTestUser(t)
+
+	for _, shell := range windowsStagedShells {
+		t.Run(string(shell), func(t *testing.T) {
+			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), runAs)
+			require.NoError(t, err)
+
+			path := stagedScriptPath(t, shell, cmd)
+			runDir := filepath.Dir(path)
+			assert.True(t, strings.EqualFold(filepath.Dir(runDir), ownStagingDir(t, base)),
+				"staged script %q must be in a run directory in this process's subdirectory of %q", path, base)
+			assert.True(t, strings.HasPrefix(filepath.Base(runDir), "cfgms-run-"), runDir)
+			content, err := os.ReadFile(path) // #nosec G304 - test reads the script it staged
+			require.NoError(t, err)
+			assert.Equal(t, "echo hi", string(content))
+			assertUserReadOnly(t, runDir, runAs)
+			assertUserReadOnly(t, path, runAs)
+
+			cleanup()
+			_, err = os.Stat(runDir)
+			assert.True(t, os.IsNotExist(err), "cleanup must remove the run directory %q", runDir)
+		})
+	}
+	assert.Equal(t, map[string]uint32{testSIDSystem: testFileAllAccess, testSIDAdministrators: testFileAllAccess},
+		aceMasks(t, base), "the user staging base must stay admin-only")
+}
+
+// TestResolveRunAs_Windows: the system context runs as no account, a
+// logged_in_user script runs as the account the caller resolved, and
+// otherwise as the session user resolved here, so the staged files are shared
+// with the account whose token runs the script.
+func TestResolveRunAs_Windows(t *testing.T) {
+	runAs, err := resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextSystem})
+	require.NoError(t, err)
+	assert.Nil(t, runAs)
+
+	given := windowsTestUser(t)
+	runAs, err = resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextLoggedInUser, RunAs: given})
+	require.NoError(t, err)
+	assert.Same(t, given, runAs)
+
+	old := windowsGetSessionID
+	windowsGetSessionID = func() (uint32, error) { return 0, ErrNoUserLoggedIn }
+	defer func() { windowsGetSessionID = old }()
+	runAs, err = resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextLoggedInUser})
+	assert.ErrorIs(t, err, ErrNoUserLoggedIn, "an unresolved session user must be resolved here, not staged admin-only")
+	assert.Nil(t, runAs)
 }
 
 func TestPlatformScriptStagingBase(t *testing.T) {

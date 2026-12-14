@@ -52,7 +52,7 @@ func TestTakeOverForRepair_TakesTreeOwnedByNonAdmin(t *testing.T) {
 		assert.True(t, protected, p)
 		assert.ElementsMatch(t, []string{sidSystem, sidAdministrators}, sids, p)
 	}
-	require.NoError(t, checkTree(root, true))
+	require.NoError(t, checkTree(root, daclIsAdminOnly))
 	got, err := os.ReadFile(file)
 	require.NoError(t, err)
 	assert.Equal(t, "pem-bytes", string(got))
