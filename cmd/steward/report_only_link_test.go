@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -589,7 +591,7 @@ func TestNormalClient_TamperStateLocked_SwitchesToReportOnly(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	tc, err := connectWithApprovedRegistration(ctx, bundle, dir, "tok", trustSourceCompileBaked, "", "",
+	tc, err := connectWithApprovedRegistration(ctx, bundle, dir, "tok", "", trustSourceCompileBaked, "", "",
 		stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -659,4 +661,102 @@ func TestDNACollectorAdapter_FullAdapterStillCarriesModuleSource(t *testing.T) {
 		assert.True(t, strings.HasPrefix(k, "cluster:node"), k)
 		assert.Equal(t, v, attrs[k], "full adapter must carry module attribute %s", k)
 	}
+}
+
+// manifestServer is an HTTPS controller API whose certificate is issued by mgr
+// (the controller CA). It counts GET requests for the steward revocation
+// manifest and answers every request 404.
+func manifestServer(t *testing.T, mgr *cert.Manager) (string, *atomic.Int64) {
+	t.Helper()
+	httpCert, err := mgr.GenerateServerCertificate(&cert.ServerCertConfig{
+		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
+	})
+	require.NoError(t, err)
+	keyPair, err := tls.X509KeyPair(httpCert.CertificatePEM, httpCert.PrivateKeyPEM)
+	require.NoError(t, err)
+
+	var manifestGets atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/public/steward-revocation-manifest" {
+			manifestGets.Add(1)
+		}
+		http.NotFound(w, r)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{keyPair}, MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv.URL, &manifestGets
+}
+
+func requireManifestFetched(t *testing.T, gets *atomic.Int64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return gets.Load() > 0 }, 15*time.Second, 50*time.Millisecond,
+		"the steward must fetch the revocation manifest from the controller URL it registers with")
+}
+
+func TestConnectReportOnly_FetchesRevocationManifestWithoutHTTPSEnv(t *testing.T) {
+	unsetHTTPSEnv(t)
+	f := newROFixture(t, trustSourceCompileBaked)
+	url, gets := manifestServer(t, f.srv.mgr)
+
+	tc, err := connectReportOnlyLink(context.Background(), f.dir, trustSourceCompileBaked,
+		reportOnlyLinkOptions{controllerURL: url}, logging.NewLogger("error"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tc.Disconnect(ctx)
+	})
+
+	requireManifestFetched(t, gets)
+}
+
+func TestTamperAlarmOpenLink_FetchesRevocationManifestFromInstallURL(t *testing.T) {
+	unsetHTTPSEnv(t)
+	f := newROFixture(t, trustSourceCompileBaked)
+	url, gets := manifestServer(t, f.srv.mgr)
+	prev := certStoreDirResolver
+	certStoreDirResolver = func() string { return f.dir }
+	t.Cleanup(func() { certStoreDirResolver = prev })
+
+	alarm := &tamperAlarm{controllerURL: url, latch: &tamperLatch{}, logger: logging.NewLogger("error")}
+	tc, err := alarm.openLink(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tc.Disconnect(ctx)
+	})
+
+	requireManifestFetched(t, gets)
+}
+
+func TestConnectWithApprovedRegistration_FetchesRevocationManifestWithoutHTTPSEnv(t *testing.T) {
+	unsetHTTPSEnv(t)
+	srv := newROServer(t)
+	url, gets := manifestServer(t, srv.mgr)
+	clientCert, err := srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
+	require.NoError(t, err)
+	serverCert, err := srv.mgr.GenerateServerCertificate(&cert.ServerCertConfig{
+		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
+	})
+	require.NoError(t, err)
+	bundle := approvedRegistration{
+		StewardID: roStewardID, TenantID: "tenant-ro", TransportAddress: srv.addr,
+		ClientCert: string(clientCert.CertificatePEM), ClientKey: string(clientCert.PrivateKeyPEM),
+		CACert: srv.caPEM, ServerCert: string(serverCert.CertificatePEM),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	tc, err := connectWithApprovedRegistration(ctx, bundle, t.TempDir(), "tok", url, trustSourceCompileBaked, "", "",
+		stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		_ = tc.Disconnect(dctx)
+		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
+	})
+
+	requireManifestFetched(t, gets)
 }

@@ -100,6 +100,9 @@ type reportOnlyLinkOptions struct {
 	// prepare runs on the client before it connects, so a handler it installs
 	// sees everything the controller sends on connect.
 	prepare func(tc *client.TransportClient)
+	// controllerURL is the controller URL the steward registers with; the
+	// revocation manifest base defaults to it.
+	controllerURL string
 }
 
 // connectReportOnlyLink is connectReportOnly with options.
@@ -133,7 +136,7 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 		Logger:       logger,
 		// The revocation manifest for locked operator actions is fetched from
 		// here and verified against the baked root alone.
-		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(logger),
+		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(opts.controllerURL, logger),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("report-only link: failed to create client: %w", err)
@@ -159,19 +162,36 @@ func connectReportOnlyLink(ctx context.Context, certStoreDir string, trustSrc Tr
 // certificate in it: the report-only link authenticates with the stored
 // identity and never enrolls.
 func loadReportOnlyCertManager(certStoreDir string) (*cert.Manager, error) {
+	certMgr, err := loadStoredCertManager(certStoreDir)
+	switch {
+	case errors.Is(err, errNoValidClientCert):
+		return nil, errReportOnlyNoClientCert
+	case err != nil:
+		return nil, fmt.Errorf("report-only link: %w", err)
+	}
+	return certMgr, nil
+}
+
+// errNoValidClientCert is returned by loadStoredCertManager when the store holds
+// no valid client certificate.
+var errNoValidClientCert = errors.New("no valid client certificate found in cert store")
+
+// loadStoredCertManager opens the cert store and requires a valid (non-expired)
+// client certificate in it.
+func loadStoredCertManager(certStoreDir string) (*cert.Manager, error) {
 	certMgr, err := cert.NewManager(&cert.ManagerConfig{
 		StoragePath:    certStoreDir,
 		LoadExistingCA: true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("report-only link: cert store not loadable: %w", err)
+		return nil, fmt.Errorf("cert store not loadable: %w", err)
 	}
 	certs, err := certMgr.ListCertificates()
 	if err != nil {
-		return nil, fmt.Errorf("report-only link: cert list unavailable: %w", err)
+		return nil, fmt.Errorf("cert list unavailable: %w", err)
 	}
 	if !hasValidClientCert(certs) {
-		return nil, errReportOnlyNoClientCert
+		return nil, errNoValidClientCert
 	}
 	return certMgr, nil
 }

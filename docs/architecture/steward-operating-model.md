@@ -939,9 +939,16 @@ gate — not the deeper risk of silently stealing a years-old credential.
 
 Delivery (Issue #4400): `features/steward/client/client_transport.go`'s
 `setupCommandHandler` fetches the manifest on startup and refreshes it every 5 minutes
-for the life of the connection, from `GET /api/v1/public/steward-revocation-manifest`
+for the life of the connection, from `GET /api/v1/public/steward-revocation-manifest` on
+the controller's HTTPS base. That base is the one the `desired_version` self-fetch uses:
+by default the controller URL the steward is configured to register with (the install
+`--controller-url`, else the compiled `ControllerURL`) normalized to
+`scheme://host[:port]` when it is an `https` URL with a host, with
+`CFGMS_CONTROLLER_HTTPS_URL` as an optional override. An override that is not a valid
+`https` URL, or a configured URL that is not `https`, leaves the steward with no base and
+no manifest. The report-only link of a locked steward fetches from the same base. The route
 (`features/controller/api/handlers_revocation_manifest.go`'s
-`handleGetStewardRevocationManifest`) — a route separate from the fleet-wide,
+`handleGetStewardRevocationManifest`) is separate from the fleet-wide,
 `certificate:list`-gated `GET /api/v1/certificates/revocation-manifest` above, because a
 steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate against
 `certificate:list` at all. The steward route instead authorizes the caller from its own
