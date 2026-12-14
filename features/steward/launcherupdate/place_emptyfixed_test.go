@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-// Not built on Windows yet: the Windows launcher-guard mechanism (rename-aside
-// move, guard start and log, trusted-directory check) lands in its own slice,
-// which enables these tests there.
-
-//go:build !windows
-
 package launcherupdate
 
 import (

@@ -407,14 +407,16 @@ func (m *windowsManager) stageInstall(launcherSrc, caCertPEM, token string) erro
 }
 
 // prepareInstallDir creates the install directory and cancels an in-flight
-// launcher change before the installer writes the launcher. The Windows guard
-// mechanism is built in another slice of epic #6896; removing pending.json
-// already makes a running guard leave the fixed path alone.
+// launcher change before the installer writes the launcher: StopGuard ends
+// and deletes the guard task, and removing pending.json makes any guard still
+// running leave the fixed path alone.
 func prepareInstallDir() error {
+	// #nosec G301 -- the mode is ignored on Windows; the install root takes the
+	// Program Files ACL, which the launcher trust check requires.
 	if err := os.MkdirAll(windowsInstallDir, 0755); err != nil {
 		return fmt.Errorf("failed to create install directory %s: %w", windowsInstallDir, err)
 	}
-	return cancelLauncherChange(windowsLauncherChangePaths(), nil)
+	return cancelLauncherChange(windowsLauncherChangePaths(), launcherupdate.StopGuard)
 }
 
 // windowsLauncherChangePaths are the launcher change files of this install
@@ -562,17 +564,18 @@ func (m *windowsManager) Uninstall(purge bool) error {
 		return fmt.Errorf("uninstall requires Administrator privileges: right-click the binary and select 'Run as administrator'")
 	}
 
-	if err := cancelLauncherChange(windowsLauncherChangePaths(), nil); err != nil {
-		return err
-	}
-
 	scm, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("failed to connect to Windows Service Control Manager: %w", err)
 	}
 	defer func() { _ = scm.Disconnect() }()
 
+	// The steward goes first, so it cannot start a new guard; then the guard
+	// is stopped and the change cancelled.
 	if err := stopAndDeleteService(scm); err != nil {
+		return err
+	}
+	if err := cancelLauncherChange(windowsLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
 		return err
 	}
 
