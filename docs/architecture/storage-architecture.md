@@ -493,6 +493,10 @@ phases:
    correctness. Statements go through `lockSafe`, so a valid existing index issues
    nothing.
 
+The create phase refuses a `CONCURRENTLY` statement: the executor its create function
+receives returns an error naming the store and the online phase from `ExecContext` or
+`QueryContext`, and issues nothing.
+
 No `CONCURRENTLY` statement runs while a schema advisory lock is held or awaited by the
 node that issues it, and nothing ever waits on the online lock. A build can still wait
 briefly for another node that is blocked on a different store's schema lock; the holder
@@ -579,6 +583,7 @@ Automatic:
 | Destructive-statement check | `TestSchemaContractCheck_CurrentTreePasses` scans every non-test `.go` file of the package and every `migrations/*.sql` file; a destructive statement without a contract marker, or not in the baseline, fails. |
 | Lock-hazard check | `TestSchemaLockCheck_CurrentTreePasses` scans the same files for `CREATE INDEX` without `CONCURRENTLY`, `ADD CONSTRAINT` without `NOT VALID` or `USING INDEX`, and `CONCURRENTLY` inside a multi-statement literal or after `Begin`/`BeginTx`. A `CREATE TABLE` with no line in the table baseline also fails. |
 | Lock-safe re-apply | `lockSafe` in `lock_safe_db.go` reads the catalog before `ADD COLUMN IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS` and `SET NOT NULL`, and issues nothing when it would change nothing. An up-to-date database re-apply takes none of these locks. |
+| Create-phase guard | The executor `runCreatePhase` in `schema_advisory_lock.go` passes to a store's create function refuses, in `ExecContext` and `QueryContext`, any statement containing `CONCURRENTLY` outside comments, string literals, quoted identifiers and dollar-quoted bodies, and issues nothing for it; `lockSafe` keeps the guard outermost, so the refusal does not depend on the catalog. `QueryRowContext` (catalog reads) and the `*sql.DB` that `applyTenantRLSVia` reaches through the guard are not checked. It covers stores that use `createSchemaUnderAdvisoryLock` or `createSchemaUnderAdvisoryLockThenOnline`, not those that take their schema lock inline. `TestCreateSchemaThenOnline_CreatePhaseRefusesConcurrently` proves it. |
 | Policy re-apply | `applyTenantRLS` in `rls_apply.go` compares a hash stored on each policy and issues no DDL in steady state; a real change runs in one transaction with `ALTER POLICY`. A node still running the older inline drop-and-create can open the deny-all window when it restarts. |
 | Mixed-revision compat run | `scripts/check-schema-compat.sh` runs the base revision's database suite against the head revision's schema, and the head revision's suite against the base revision's schema. |
 
@@ -594,9 +599,6 @@ Review-only:
 - Rule 1 beyond what the existing test suites exercise: the compat run proves the two
   revisions pass each other's tests, not that every column access is compatible.
 - Whether a contract step's `UnusedSince` names the right version.
-- Whether a `CONCURRENTLY` statement sits in a create phase (under a schema advisory
-  lock) rather than in the online phase of `createSchemaUnderAdvisoryLockThenOnline`:
-  no tool checks it.
 
 The operator view of this contract is in the
 [rolling cluster upgrade runbook](../operations/rolling-cluster-upgrade.md#mixed-version-rollout-n-and-n-1).

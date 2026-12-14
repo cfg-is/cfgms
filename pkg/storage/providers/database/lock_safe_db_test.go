@@ -290,6 +290,32 @@ func TestLockSafeWrapsOnce(t *testing.T) {
 	assert.Same(t, base, schemaExecutor(raw))
 }
 
+// TestLockSafeKeepsCreatePhaseDBOutermost: lockSafe wraps the executor inside a
+// createPhaseDB, never the guard itself, so the guard sees every statement before
+// lockSafeDB could skip one; underlyingSQLDB steps through the guard.
+func TestLockSafeKeepsCreatePhaseDBOutermost(t *testing.T) {
+	base := &sql.DB{}
+	guarded := &createPhaseDB{schemaExecutor: base, name: "guarded store"}
+
+	wrapped := lockSafe(guarded)
+	outer, ok := wrapped.(*createPhaseDB)
+	require.True(t, ok, "lockSafe of a createPhaseDB must return a createPhaseDB, got %T", wrapped)
+	assert.Equal(t, "guarded store", outer.name)
+	inner, ok := outer.schemaExecutor.(*lockSafeDB)
+	require.True(t, ok, "the guard must embed a lockSafeDB, got %T", outer.schemaExecutor)
+	assert.Same(t, base, inner.schemaExecutor)
+
+	again, ok := lockSafe(wrapped).(*createPhaseDB)
+	require.True(t, ok)
+	assert.Same(t, inner, again.schemaExecutor, "wrapping twice must not wrap the lockSafeDB again")
+
+	for _, e := range []schemaExecutor{wrapped, guarded} {
+		raw, err := underlyingSQLDB(e)
+		require.NoError(t, err)
+		assert.Same(t, base, raw)
+	}
+}
+
 func TestUnderlyingSQLDBRejectsExecutorWithoutDB(t *testing.T) {
 	_, err := underlyingSQLDB(struct{ schemaExecutor }{})
 	require.Error(t, err)
