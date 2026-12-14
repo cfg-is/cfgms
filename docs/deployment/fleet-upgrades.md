@@ -368,6 +368,19 @@ steward binary never covers a launcher, and the reverse. Both kinds use the same
 permissions: `installer:publish:steward` to publish and `installer:approve:steward` (with a
 passkey tap) to approve.
 
+### Which launcher a steward runs
+
+Every steward heartbeat carries the launcher that supervises the steward: its version
+(empty for launchers that predate version reporting), the SHA-256 of the launcher binary at
+its fixed path, and the state and target version of the most recent launcher change on that
+steward (`pending`, `committed` or `rolled_back`; empty when no change was ever made or the
+steward is not launcher-managed). The steward re-reads the change state on every heartbeat. The controller keeps the last reported change until the steward reports a new state: a heartbeat with an empty state, from an older steward or after a marker read error, does not clear it.
+The steward API returns them as `launcher_version`, `launcher_sha256`,
+`launcher_change_state` and `launcher_change_version`. `cfg steward status` prints a
+`Launcher:` line and, when a change state is present, a `Launcher change:` line such as
+`Launcher change:  rolled back (v1.4.0)`. In the web UI, the fleet view has optional
+**Launcher** and **Launcher change** columns and the steward drawer shows both values.
+
 ### Sign a launcher
 
 The launcher signature covers `cfgms-launcher-v1|content_hash|version|platform|arch`. The
@@ -450,15 +463,6 @@ On Linux and macOS the steward refuses to place a launcher, or to start a guard,
 launcher root, `versions/`, `launchers/` or `launchers/previous/` is not a directory owned by
 root, or is writable by group or other; the guard makes the same check before it acts.
 
-On Windows the same four directories must be plain directories (no reparse point) owned by
-SYSTEM or BUILTIN\Administrators. The launcher root and `versions\` may grant read access to
-anyone (as `C:\Program Files` does) but write access only to SYSTEM, Administrators,
-TrustedInstaller and CREATOR OWNER. `launchers\` and `launchers\previous\` are private: the
-steward creates `launchers\` with owner Administrators and a protected ACL that grants full
-control to SYSTEM and Administrators only, which everything below it inherits (`guard.lock`,
-the markers, `guard-task.xml`, `guard.log`). Any grant there to another account, read
-included, is refused, so no standard user can hold `guard.lock` open.
-
 The steward writes `launchers/pending.json` first. Then it moves the new launcher to the fixed
 path (`/usr/local/bin/cfgms-launcher`, or `C:\Program Files\CFGMS\cfgms-steward-launcher.exe`)
 by a rename on the same volume, after a last SHA-256 check. If the steward stops between the
@@ -478,29 +482,8 @@ On Linux the guard runs as the transient systemd unit `cfgms-launcher-guard`
 (`systemd-run --collect`), which ends with the guard. A Linux steward without
 `systemd-run` and `systemctl` at their fixed paths refuses to place a launcher.
 
-On Windows the guard runs as the scheduled task `\CFGMS\LauncherGuard` as SYSTEM. The
-steward writes the task definition to `launchers\guard-task.xml`, registers it with
-`schtasks.exe` from the Windows system directory (`/Create /XML`, after deleting any earlier
-registration), reads the registration back to check that it runs the guard as SYSTEM, and
-starts it with `/Run`. The task has no trigger, runs on battery power, never starts a second
-instance and is ended after 30 minutes. The read-back must show exactly one principal (SYSTEM),
-one Exec action of exactly the guard and no trigger; otherwise the steward deletes the task.
-Task Scheduler starts it outside the steward service's job object, so it lives through the
-service stop. The steward then waits up to 30 seconds for the guard to take
-`launchers\guard.lock` (or record that it restarted the service); when it does not, the steward
-puts the previous launcher back and ends the change. A guard is running only while it holds
-`guard.lock`; the task's own status is not consulted.
-
-Windows does not let a running executable be overwritten, but it can be renamed: the running
-launcher is first renamed into `launchers\aside\`, then the new one is renamed into the fixed
-path, so the service's binary path never changes. Each rename is retried for up to 20 seconds
-while another process holds the file. If the new launcher cannot be moved in and the old one
-cannot be moved back either, the steward copies `launchers\previous\` to the fixed path; if
-that fails too, the change stays pending and the steward starts a guard, whose rollback
-retries the restore and restarts the service. Files in `launchers\aside\` that
-no process runs any more are deleted at the next placement. The guard restarts the
-`CFGMSSteward` service through the service control manager. A finished task stays registered
-until the next change replaces it; `cfgms-steward install` and `uninstall` end and delete it.
+The Windows mechanism is not built yet: a Windows steward refuses to place a launcher before
+it downloads or writes anything.
 
 On macOS the guard runs as the one-shot LaunchDaemon `com.cfgms.launcher-guard`. Its job
 file is written to `launchers/guard.plist` under the launcher root, not to

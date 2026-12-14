@@ -176,6 +176,14 @@ type StewardRecord struct {
 	LauncherVersion string `json:"launcher_version,omitempty"`
 	LauncherSHA256  string `json:"launcher_sha256,omitempty"`
 
+	// LauncherChangeState and LauncherChangeVersion are the state ("pending",
+	// "committed" or "rolled_back") and target version of the most recent
+	// launcher change the steward reported. Written only by SetLauncherIdentity.
+	// Both are empty when no change was reported and for records written before
+	// the fields existed.
+	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
+
 	// Capabilities is the steward's durable capability record, keyed to the
 	// connection that wrote it. It is nil (absent) for records written before the
 	// field existed and for stewards that have never connected since. Written only
@@ -430,10 +438,11 @@ type StewardStore interface {
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
 
 	// SetLauncherIdentity replaces the launcher identity on the steward's record
-	// with the given pair (either may be empty). It touches only those two
-	// fields and not the heartbeat timestamps. Returns ErrStewardNotFound if no
-	// record exists.
-	SetLauncherIdentity(ctx context.Context, stewardID, launcherVersion, launcherSHA256 string) error
+	// with the given values (any may be empty): the launcher version and hash,
+	// and the state and target version of its most recent launcher change. It
+	// touches only those fields and not the heartbeat timestamps. Returns
+	// ErrStewardNotFound if no record exists.
+	SetLauncherIdentity(ctx context.Context, stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) error
 
 	// ResetCapabilities starts a new connection's capability record: state
 	// pending, the given connection ID, connect time now, no declared sets. It

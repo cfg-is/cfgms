@@ -52,6 +52,3 @@ func securePrivateDir(string) error { return nil }
 
 // openNoFollow makes an open fail on a symlink at the last path element.
 const openNoFollow = syscall.O_NOFOLLOW
-
-// accountNameIsSystem is false off Windows: only the SID names SYSTEM.
-func accountNameIsSystem(string) bool { return false }

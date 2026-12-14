@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
+// Not built on Windows yet: the Windows launcher-guard mechanism (rename-aside
+// move, guard start and log, trusted-directory check) lands in its own slice,
+// which enables these tests there.
+
+//go:build !windows
+
 package launcherupdate
 
 import (
@@ -8,7 +14,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -33,11 +38,9 @@ func TestOpenGuardLog_AppendsAndNeverCreatesLaunchersDir(t *testing.T) {
 	got, err := os.ReadFile(GuardLogPath(p))
 	require.NoError(t, err)
 	assert.Equal(t, "last run\nthis run\n", string(got), "each run appends")
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(GuardLogPath(p))
-		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
-	}
+	info, err := os.Stat(GuardLogPath(p))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
 // TestGuard_OpensLogFileAfterLockAndTrustCheck: the guard opens its log file

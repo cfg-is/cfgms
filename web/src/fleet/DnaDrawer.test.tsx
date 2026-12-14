@@ -124,6 +124,25 @@ describe('DNA fetch and grouped rendering', () => {
     expect(await screen.findByText('unknown (sha256 abcdef012345)')).toBeTruthy()
   })
 
+  it('shows the launcher change state next to the launcher version', async () => {
+    mockDNA({
+      'steward.launcher.version': '1.3.0',
+      'steward.launcher.change_state': 'rolled_back',
+      'steward.launcher.change_version': 'v1.4.0',
+    })
+    renderDrawer()
+    expect(await screen.findByText('Launcher change')).toBeTruthy()
+    expect(screen.getByText('rolled back (v1.4.0)')).toBeTruthy()
+    expect(screen.queryByText('Other attributes')).toBeNull()
+  })
+
+  it('shows no launcher change row when none is reported', async () => {
+    mockDNA({ 'steward.launcher.version': '1.3.0' })
+    renderDrawer()
+    await screen.findByText('1.3.0')
+    expect(screen.queryByText('Launcher change')).toBeNull()
+  })
+
   it('shows no launcher row when none is reported', async () => {
     mockDNA({ primary_ip: '10.0.0.1' })
     renderDrawer()

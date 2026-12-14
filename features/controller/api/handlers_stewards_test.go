@@ -5300,7 +5300,7 @@ func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
 		LauncherVersion: "v1.4.0", LauncherSHA256: strings.ToUpper(sum),
 	}
 	require.True(t, svc.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp))
-	svc.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256)
+	svc.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, "", "")
 
 	info, ok := svc.GetStewardInfo(id)
 	require.True(t, ok)
@@ -5365,7 +5365,7 @@ func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
 
 	// A heartbeat without the fields keeps the last reported identity.
 	require.True(t, svc.RecordHeartbeat(id, "v2.0.2", time.Now()))
-	svc.RecordLauncherIdentity(id, "", "")
+	svc.RecordLauncherIdentity(id, "", "", "", "")
 	got = getStewardAsRoot(t, server, id)
 	assertIdentity(t, "after bare heartbeat", got.LauncherVersion, got.LauncherSHA256)
 	rec, err = st.GetSteward(ctx, id)
@@ -5387,7 +5387,7 @@ func TestStewards_NoLauncherIdentityForBareSteward(t *testing.T) {
 	}))
 	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
 	require.True(t, svc.RecordHeartbeat(id, "v2.0.1", time.Now()))
-	svc.RecordLauncherIdentity(id, "", "")
+	svc.RecordLauncherIdentity(id, "", "", "", "")
 
 	got := getStewardAsRoot(t, server, id)
 	assert.Empty(t, got.LauncherVersion)
@@ -5400,4 +5400,108 @@ func TestStewards_NoLauncherIdentityForBareSteward(t *testing.T) {
 	require.True(t, found)
 	assert.Empty(t, v)
 	assert.Empty(t, h)
+}
+
+// launcherChangeOf returns the launcher change status the API reports for id in
+// a steward list or resolve response, and whether id is present.
+func launcherChangeOf(list []StewardInfo, id string) (state, changeVersion string, found bool) {
+	for _, s := range list {
+		if s.ID == id {
+			return s.LauncherChangeState, s.LauncherChangeVersion, true
+		}
+	}
+	return "", "", false
+}
+
+// TestStewards_LauncherChangeFromHeartbeat proves the launcher change status a
+// steward sends in its heartbeat reaches every read path: get, list, fleet
+// resolve, a peer node sharing the durable store that never saw the steward,
+// and a restarted node. A steward that never reported a change has none.
+func TestStewards_LauncherChangeFromHeartbeat(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-change"
+	const bare = "s-nochange"
+	sum := strings.Repeat("ab", 32)
+	for _, sid := range []string{id, bare} {
+		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+			ID: sid, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, svc.RegisterSteward(sid, "test-tenant", "addr", "active"))
+		require.True(t, svc.RecordHeartbeat(sid, "v2.0.1", time.Now()))
+	}
+	svc.RecordLauncherIdentity(id, "v1.3.0", sum, "rolled_back", "v1.4.0")
+	svc.RecordLauncherIdentity(bare, "v1.3.0", sum, "", "")
+
+	check := func(where string, s *Server) {
+		t.Helper()
+		got := getStewardAsRoot(t, s, id)
+		assert.Equal(t, "rolled_back", got.LauncherChangeState, where+" get")
+		assert.Equal(t, "v1.4.0", got.LauncherChangeVersion, where+" get")
+		state, cv, found := launcherChangeOf(listStewardsAsRoot(t, s, ""), id)
+		require.True(t, found, where+" list")
+		assert.Equal(t, "rolled_back", state, where+" list")
+		assert.Equal(t, "v1.4.0", cv, where+" list")
+		state, cv, found = launcherChangeOf(resolveAllAsRoot(t, s), id)
+		require.True(t, found, where+" resolve")
+		assert.Equal(t, "rolled_back", state, where+" resolve")
+		assert.Equal(t, "v1.4.0", cv, where+" resolve")
+	}
+	check("node", server)
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+	check("peer", peer)
+
+	restarted := setupTestServer(t)
+	restartedSvc := service.NewControllerService(logging.NewNoopLogger())
+	restartedSvc.SetStewardStore(st)
+	require.NoError(t, restartedSvc.LoadFromStorage(ctx))
+	restarted.controllerService = restartedSvc
+	restarted.SetStewardStore(st)
+	restarted.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: restartedSvc})
+	check("restarted", restarted)
+
+	none := getStewardAsRoot(t, server, bare)
+	assert.Empty(t, none.LauncherChangeState)
+	assert.Empty(t, none.LauncherChangeVersion)
+	state, cv, found := launcherChangeOf(listStewardsAsRoot(t, server, ""), bare)
+	require.True(t, found)
+	assert.Empty(t, state)
+	assert.Empty(t, cv)
+}
+
+// TestApplyDurableRecord_LauncherChangeIndependentOfIdentity verifies the
+// durable record supplies the launcher change status whenever the live view has
+// no change state, even when the view already has a launcher identity, and that
+// a live change state is never replaced.
+func TestApplyDurableRecord_LauncherChangeIndependentOfIdentity(t *testing.T) {
+	rec := &business.StewardRecord{
+		ID: "s", LauncherVersion: "v1.3.0", LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+	}
+
+	live := StewardInfo{ID: "s", LauncherVersion: "v1.5.0", LauncherSHA256: strings.Repeat("ab", 32)}
+	applyDurableRecord(&live, rec)
+	assert.Equal(t, "v1.5.0", live.LauncherVersion, "the live identity is kept")
+	assert.Equal(t, "committed", live.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", live.LauncherChangeVersion)
+
+	withChange := StewardInfo{ID: "s", LauncherChangeState: "pending", LauncherChangeVersion: "v1.6.0"}
+	applyDurableRecord(&withChange, rec)
+	assert.Equal(t, "pending", withChange.LauncherChangeState)
+	assert.Equal(t, "v1.6.0", withChange.LauncherChangeVersion)
+
+	// An empty attribute never overrides, and a state attribute carries its version.
+	view := StewardInfo{LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0"}
+	applyLauncherIdentity(&view, map[string]string{})
+	assert.Equal(t, "committed", view.LauncherChangeState)
+	applyLauncherIdentity(&view, map[string]string{
+		"steward.launcher.change_state": "rolled_back", "steward.launcher.change_version": "v1.7.0",
+	})
+	assert.Equal(t, "rolled_back", view.LauncherChangeState)
+	assert.Equal(t, "v1.7.0", view.LauncherChangeVersion)
 }

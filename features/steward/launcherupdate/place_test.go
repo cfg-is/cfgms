@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -492,6 +493,9 @@ func TestEnsureGuard_PreflightFailureStartsNoGuard(t *testing.T) {
 // TestEnsureGuard_UntrustedRootStartsNoGuard: a pending change on a launcher
 // root another account could change starts no guard.
 func TestEnsureGuard_UntrustedRootStartsNoGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows trusted-directory check lands with the Windows launcher-guard mechanism; until then Windows refuses placement in Preflight")
+	}
 	f := newPlaceFixture(t)
 	sp := &recordingSpawner{}
 	f.pendingChange(t)

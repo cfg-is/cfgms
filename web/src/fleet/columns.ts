@@ -34,6 +34,8 @@ export interface Steward {
   version?: string
   launcher_version?: string
   launcher_sha256?: string
+  launcher_change_state?: string
+  launcher_change_version?: string
   dna?: StewardDNA | null
   hidden?: boolean
   tags?: string[]
@@ -55,6 +57,7 @@ export type ColumnKey =
   | 'os'
   | 'agent'
   | 'launcher'
+  | 'launcher_change'
   | 'serial'
   | 'model'
   | 'mac'
@@ -96,6 +99,30 @@ function attr(s: Steward, key: string): string {
 export function launcherDisplay(version: string, sha256: string): string {
   if (version) return version
   return sha256 ? `unknown (sha256 ${sha256.slice(0, 12)})` : ''
+}
+
+/**
+ * Display text for a steward's most recent launcher change: the state and its
+ * target version, for example "rolled back (v1.4.0)", or '' when the steward
+ * reported none. Shared by the fleet column and the DNA drawer.
+ */
+export function launcherChangeDisplay(state: string, version: string): string {
+  if (!state) return ''
+  const label = state.replace(/_/g, ' ')
+  return version ? `${label} (${version})` : label
+}
+
+/* Launcher change column value. State and version come from one source, never
+ * mixed per field: the API fields when the API reports a state, otherwise the
+ * DNA attributes. */
+function launcherChangeValue(s: Steward): string {
+  if (s.launcher_change_state) {
+    return launcherChangeDisplay(s.launcher_change_state, s.launcher_change_version ?? '')
+  }
+  return launcherChangeDisplay(
+    attr(s, 'steward.launcher.change_state'),
+    attr(s, 'steward.launcher.change_version'),
+  )
 }
 
 /* Launcher column value. Precedence for both the version and the sha256 is
@@ -171,6 +198,14 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: false,
     kind: 'mono',
     value: launcherValue,
+  },
+  {
+    key: 'launcher_change',
+    label: 'Launcher change',
+    pickerLabel: 'Launcher change',
+    defaultVisible: false,
+    kind: 'mono',
+    value: launcherChangeValue,
   },
   {
     key: 'serial',

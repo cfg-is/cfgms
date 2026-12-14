@@ -958,8 +958,15 @@ type Heartbeat struct {
 	// Steward-controlled and untrusted: the receiver bounds and validates both.
 	LauncherVersion string `protobuf:"bytes,12,opt,name=launcher_version,json=launcherVersion,proto3" json:"launcher_version,omitempty"`
 	LauncherSha256  string `protobuf:"bytes,13,opt,name=launcher_sha256,json=launcherSha256,proto3" json:"launcher_sha256,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// State of the most recent launcher change on the steward, read from the
+	// launcher-change markers: "pending", "committed" or "rolled_back", empty when
+	// there is none, when the steward is not launcher-managed and for older
+	// stewards. launcher_change_version is the target version of that change.
+	// Steward-controlled and untrusted: the receiver bounds and validates both.
+	LauncherChangeState   string `protobuf:"bytes,14,opt,name=launcher_change_state,json=launcherChangeState,proto3" json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string `protobuf:"bytes,15,opt,name=launcher_change_version,json=launcherChangeVersion,proto3" json:"launcher_change_version,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Heartbeat) Reset() {
@@ -1072,6 +1079,20 @@ func (x *Heartbeat) GetLauncherVersion() string {
 func (x *Heartbeat) GetLauncherSha256() string {
 	if x != nil {
 		return x.LauncherSha256
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherChangeState() string {
+	if x != nil {
+		return x.LauncherChangeState
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherChangeVersion() string {
+	if x != nil {
+		return x.LauncherChangeVersion
 	}
 	return ""
 }
@@ -1280,7 +1301,7 @@ const file_transport_control_proto_rawDesc = "" +
 	"\bseverity\x18\b \x01(\x0e2\x19.cfgms.transport.SeverityR\bseverity\x1a:\n" +
 	"\fDetailsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xee\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xda\x05\n" +
 	"\tHeartbeat\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1b\n" +
@@ -1294,7 +1315,9 @@ const file_transport_control_proto_rawDesc = "" +
 	"\x10connection_state\x18\t \x01(\tR\x0fconnectionState\x127\n" +
 	"\areasons\x18\v \x03(\v2\x1d.cfgms.transport.HealthReasonR\areasons\x12)\n" +
 	"\x10launcher_version\x18\f \x01(\tR\x0flauncherVersion\x12'\n" +
-	"\x0flauncher_sha256\x18\r \x01(\tR\x0elauncherSha256\x1a:\n" +
+	"\x0flauncher_sha256\x18\r \x01(\tR\x0elauncherSha256\x122\n" +
+	"\x15launcher_change_state\x18\x0e \x01(\tR\x13launcherChangeState\x126\n" +
+	"\x17launcher_change_version\x18\x0f \x01(\tR\x15launcherChangeVersion\x1a:\n" +
 	"\fMetricsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\n" +

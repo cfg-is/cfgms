@@ -51,6 +51,7 @@ func TestHeartbeatRegistryBridge_RecordsLauncherIdentity(t *testing.T) {
 	require.NoError(t, clientCP.SendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
 		StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
 		Version: "v2.0.1", LauncherVersion: "v1.4.0", LauncherSHA256: sum,
+		LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
 	}))
 
 	require.Eventually(t, func() bool {
@@ -61,10 +62,14 @@ func TestHeartbeatRegistryBridge_RecordsLauncherIdentity(t *testing.T) {
 	rec, err := st.GetSteward(ctx, id)
 	require.NoError(t, err)
 	assert.Equal(t, "v1.4.0", rec.LauncherVersion)
+	assert.Equal(t, "committed", rec.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", rec.LauncherChangeVersion)
 	assert.Equal(t, "v2.0.1", rec.Version)
 	info, ok := svc.GetStewardInfo(id)
 	require.True(t, ok)
 	assert.Equal(t, "v1.4.0", info.LauncherVersion)
 	assert.Equal(t, sum, info.LauncherSHA256)
+	assert.Equal(t, "committed", info.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", info.LauncherChangeVersion)
 	assert.Equal(t, "v2.0.1", info.Version)
 }

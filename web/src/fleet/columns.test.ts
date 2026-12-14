@@ -2,7 +2,7 @@
 // Copyright 2026 Jordan Ritz
 
 import { describe, expect, it } from 'vitest'
-import { COLUMNS, launcherDisplay } from './columns.ts'
+import { COLUMNS, launcherChangeDisplay, launcherDisplay } from './columns.ts'
 import type { Steward } from './columns.ts'
 
 const launcher = COLUMNS.find((c) => c.key === 'launcher')
@@ -64,5 +64,60 @@ describe('launcherDisplay', () => {
     expect(launcherDisplay('1.4.2', 'ff'.repeat(32))).toBe('1.4.2')
     expect(launcherDisplay('', 'abcdef0123456789')).toBe('unknown (sha256 abcdef012345)')
     expect(launcherDisplay('', '')).toBe('')
+  })
+})
+
+describe('launcher change column', () => {
+  const change = COLUMNS.find((c) => c.key === 'launcher_change')
+
+  it('is an optional mono column labelled Launcher change', () => {
+    expect(change?.label).toBe('Launcher change')
+    expect(change?.defaultVisible).toBe(false)
+    expect(change?.kind).toBe('mono')
+  })
+
+  it('shows the API state and version', () => {
+    const s = { id: 's', launcher_change_state: 'committed', launcher_change_version: 'v1.4.0' }
+    expect(change?.value(s)).toBe('committed (v1.4.0)')
+  })
+
+  it('falls back to the DNA attributes and prefers the API fields', () => {
+    const attrs = {
+      'steward.launcher.change_state': 'pending',
+      'steward.launcher.change_version': 'v1.3.0',
+    }
+    expect(change?.value(withAttrs(attrs))).toBe('pending (v1.3.0)')
+    expect(
+      change?.value(
+        withAttrs(attrs, { launcher_change_state: 'rolled_back', launcher_change_version: 'v1.4.0' }),
+      ),
+    ).toBe('rolled back (v1.4.0)')
+  })
+
+  it('does not mix the API state with a DNA version', () => {
+    const s = withAttrs(
+      { 'steward.launcher.change_version': 'v9.9.9' },
+      { launcher_change_state: 'pending' },
+    )
+    expect(change?.value(s)).toBe('pending')
+    const dnaOnly = withAttrs(
+      { 'steward.launcher.change_state': 'committed', 'steward.launcher.change_version': 'v1.3.0' },
+      { launcher_change_version: 'v9.9.9' },
+    )
+    expect(change?.value(dnaOnly)).toBe('committed (v1.3.0)')
+  })
+
+  it('is empty when no change is reported', () => {
+    expect(change?.value({ id: 's' })).toBe('')
+    expect(change?.value(withAttrs({}))).toBe('')
+  })
+})
+
+describe('launcherChangeDisplay', () => {
+  it('renders the state with its version, or nothing without a state', () => {
+    expect(launcherChangeDisplay('pending', 'v1.4.0')).toBe('pending (v1.4.0)')
+    expect(launcherChangeDisplay('rolled_back', 'v1.4.0')).toBe('rolled back (v1.4.0)')
+    expect(launcherChangeDisplay('committed', '')).toBe('committed')
+    expect(launcherChangeDisplay('', 'v1.4.0')).toBe('')
   })
 })

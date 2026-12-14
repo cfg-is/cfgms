@@ -367,6 +367,9 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 			Hidden:          rec.Hidden,
 			LauncherVersion: rec.LauncherVersion,
 			LauncherSHA256:  rec.LauncherSHA256,
+
+			LauncherChangeState:   rec.LauncherChangeState,
+			LauncherChangeVersion: rec.LauncherChangeVersion,
 		})
 	}
 	return stewardList
@@ -423,6 +426,9 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		Hidden:          steward.Hidden,
 		LauncherVersion: steward.LauncherVersion,
 		LauncherSHA256:  steward.LauncherSHA256,
+
+		LauncherChangeState:   steward.LauncherChangeState,
+		LauncherChangeVersion: steward.LauncherChangeVersion,
 	}
 	if steward.ClockOffsetKnown {
 		ms := steward.ClockOffset.Milliseconds()
@@ -450,7 +456,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	return info
 }
 
-// applyLauncherIdentity copies the launcher identity attributes onto the API
+// applyLauncherIdentity copies the launcher identity and change status attributes onto the API
 // view. The fleet index carries them (service.FleetDNAAttributes, fed by the
 // heartbeat); a value an attribute map does not carry leaves the view's
 // value, taken from the registry entry or the durable record, in place.
@@ -461,12 +467,16 @@ func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
 	if h := attrs[service.FleetLauncherSHA256Attr]; h != "" {
 		info.LauncherSHA256 = h
 	}
+	if st := attrs[service.FleetLauncherChangeStateAttr]; st != "" {
+		info.LauncherChangeState = st
+		info.LauncherChangeVersion = attrs[service.FleetLauncherChangeVersionAttr]
+	}
 }
 
 // applyDurableRecord copies the facts only the durable record carries (key
 // protection and health reasons) onto the API view, and its launcher identity
-// when the view has none (a registry entry that has had no heartbeat with one
-// on this node). A nil record leaves it unchanged.
+// when the view has none and its launcher change status when the view has no
+// change state (a registry entry that has had no heartbeat with one on this node). A nil record leaves it unchanged.
 func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if rec == nil {
 		return
@@ -476,6 +486,12 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	info.HealthReasons = healthReasonsFromRecord(rec)
 	if info.LauncherVersion == "" && info.LauncherSHA256 == "" {
 		info.LauncherVersion, info.LauncherSHA256 = rec.LauncherVersion, rec.LauncherSHA256
+	}
+	// The change status is independent of the identity: the durable record
+	// supplies it whenever the live source has no change state, state and
+	// version together.
+	if info.LauncherChangeState == "" {
+		info.LauncherChangeState, info.LauncherChangeVersion = rec.LauncherChangeState, rec.LauncherChangeVersion
 	}
 }
 
@@ -610,6 +626,9 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 		ConnectionState: connectionState,
 		LauncherVersion: stewardInfo.LauncherVersion,
 		LauncherSHA256:  stewardInfo.LauncherSHA256,
+
+		LauncherChangeState:   stewardInfo.LauncherChangeState,
+		LauncherChangeVersion: stewardInfo.LauncherChangeVersion,
 	}
 	if stewardInfo.ClockOffsetKnown {
 		ms := stewardInfo.ClockOffset.Milliseconds()
