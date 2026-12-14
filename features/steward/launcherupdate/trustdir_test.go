@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 CFGMS Contributors
+
+package launcherupdate
+
+import (
+	"os"
+	"testing"
+)
+
+// trustTestDir makes dir pass checkTrustedDir: mode 0755 whatever the umask
+// (it is owned by the test's effective uid already).
+func trustTestDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // test: the guard requires 0755 directories
+		t.Fatal(err)
+	}
+}

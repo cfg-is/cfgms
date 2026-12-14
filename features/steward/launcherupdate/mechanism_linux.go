@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
+	"time"
 )
 
 // The Linux mechanism (ADR-013 Amendment 1, point 6): the steward service is
@@ -65,38 +65,6 @@ func guardRunArgv(stewardExe string) []string {
 	}
 }
 
-// validateGuardExe accepts only an absolute, clean path strictly below
-// <root>/versions/ (the steward binary at its versioned path) made of the
-// characters A-Z a-z 0-9 . _ + / -, so that no whitespace, control character,
-// quote, $ or % (a systemd specifier) reaches the unit's ExecStart.
-func validateGuardExe(root, stewardExe string) error {
-	if !guardExeChars(stewardExe) {
-		return fmt.Errorf("launcherupdate: guard executable path has a character outside [A-Za-z0-9._+/-]: %q", stewardExe)
-	}
-	if !filepath.IsAbs(stewardExe) || filepath.Clean(stewardExe) != stewardExe {
-		return fmt.Errorf("launcherupdate: guard executable must be an absolute clean path: %q", stewardExe)
-	}
-	versions := filepath.Join(root, "versions")
-	rel, err := filepath.Rel(versions, stewardExe)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("launcherupdate: guard executable %q is not under %s", stewardExe, versions)
-	}
-	return nil
-}
-
-// guardExeChars reports whether s is non-empty and uses only A-Z a-z 0-9 . _ + / -.
-func guardExeChars(s string) bool {
-	return s != "" && strings.IndexFunc(s, notGuardExeChar) < 0
-}
-
-func notGuardExeChar(r rune) bool {
-	switch {
-	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
-		return false
-	}
-	return !strings.ContainsRune("._+/-", r)
-}
-
 // alreadyExists reports whether systemd-run failed because a unit with the
 // guard's name is still loaded.
 func alreadyExists(out []byte) bool {
@@ -131,7 +99,18 @@ type systemdSpawner struct {
 	root       string
 	systemctl  string
 	systemdRun string
+	// startWait bounds the wait for the started guard; zero means
+	// guardStartTimeout.
+	startWait time.Duration
 }
+
+// guardStartTimeout bounds the wait, after systemd-run, for the guard to take
+// guard.lock or record RestartedAt: systemd-run returns after the fork, not
+// after the exec of the guard.
+const (
+	guardStartTimeout = 30 * time.Second
+	guardStartPoll    = 250 * time.Millisecond
+)
 
 // NewGuardSpawner returns the spawner that starts the guard as the transient
 // unit cfgms-launcher-guard.service.
@@ -162,24 +141,20 @@ func (s systemdSpawner) Preflight(stewardExe string) error {
 	return nil
 }
 
-// requireRegularFile reports an error unless path is a regular file.
-func requireRegularFile(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("launcherupdate: %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("launcherupdate: %s is not a regular file", path)
-	}
-	return nil
-}
-
 // Spawn starts `<stewardExe> launcher-guard` as a transient systemd unit and
 // waits until systemd has started it, so a unit that fails to start is
 // reported here. It returns ErrGuardRunning when the guard unit is still
 // loaded. --collect unloads the unit after it ends, also when it failed.
 func (s systemdSpawner) Spawn(ctx context.Context, stewardExe string) error {
 	if err := validateGuardExe(s.root, stewardExe); err != nil {
+		return err
+	}
+	if err := checkTrustedDirs(Paths{Root: s.root}); err != nil {
+		return err
+	}
+	// RestartedAt already set (a re-spawn) is no sign of the new guard.
+	restarted, err := pendingRestarted(Paths{Root: s.root})
+	if err != nil {
 		return err
 	}
 	if s.guardActive(ctx) {
@@ -194,7 +169,16 @@ func (s systemdSpawner) Spawn(ctx context.Context, stewardExe string) error {
 		}
 		return fmt.Errorf("launcherupdate: systemd-run %s: %w: %s", guardUnitName, err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	// Confirm the guard runs, so that Place restores the previous launcher
+	// when it never does.
+	return waitGuardStarted(ctx, Paths{Root: s.root}, restarted, s.startTimeout(), guardStartPoll)
+}
+
+func (s systemdSpawner) startTimeout() time.Duration {
+	if s.startWait > 0 {
+		return s.startWait
+	}
+	return guardStartTimeout
 }
 
 // guardActive asks systemd whether the guard unit is still there. is-active

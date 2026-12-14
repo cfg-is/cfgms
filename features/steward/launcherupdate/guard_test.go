@@ -106,15 +106,16 @@ func newChangeFixture(t *testing.T, restartedAt time.Time) *changeFixture {
 	return f
 }
 
-// trustDirs sets the launcher directories to 0755, as the guard requires
-// (owned by the effective uid, not group or other writable), whatever the
-// umask of the test run.
+// trustDirs makes the launcher directories pass the guard's trusted-dir
+// check (trustTestDir: 0755 on POSIX, a SYSTEM and Administrators ACL on
+// Windows), whatever the umask or inherited ACL of the test run.
 func trustDirs(t *testing.T, p Paths) {
 	t.Helper()
-	for _, dir := range []string{p.Root, p.Dir(), filepath.Dir(p.PreviousPath())} {
-		if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // test: the guard requires 0755 directories
+	for _, dir := range trustedDirList(p) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		trustTestDir(t, dir)
 	}
 }
 

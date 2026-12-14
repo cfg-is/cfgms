@@ -3,7 +3,15 @@
 
 package launcherupdate
 
-// checkTrustedDirs has no Windows check yet: the launcher root sits under
-// Program Files, whose ACL only administrators and SYSTEM can write. The
-// Windows slice of epic #6896 decides whether the guard checks the ACL itself.
+// The Windows launcher-guard mechanism is not built yet: Preflight returns
+// ErrUnsupported, so a Windows steward never places a launcher or starts a
+// guard, and these hooks have nothing to protect.
+
+// checkTrustedDirs has no Windows check yet; see above.
 func checkTrustedDirs(Paths) error { return nil }
+
+// securePrivateDir does nothing on Windows yet; see above.
+func securePrivateDir(string) error { return nil }
+
+// openNoFollow is zero on Windows: no guard runs there yet (see above).
+const openNoFollow = 0

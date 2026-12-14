@@ -113,9 +113,9 @@ func newLauncherFixture(t *testing.T, cfg selfFetchServerConfig, ts trust.TrustS
 		oldBytes: []byte("running launcher v1.0.0"),
 		newBytes: cfg.content,
 	}
-	// The launcher root exists on an installed steward, 0755 whatever the umask.
-	require.NoError(t, os.MkdirAll(f.paths.Root, 0o755))
-	require.NoError(t, os.Chmod(f.paths.Root, 0o755))
+	// The launcher root and versions/ exist on an installed steward and pass
+	// the guard's trusted-directory check.
+	trustedLauncherRoot(t, f.paths.Root)
 	require.NoError(t, os.MkdirAll(filepath.Dir(f.paths.LauncherPath), 0o755))
 	require.NoError(t, os.WriteFile(f.paths.LauncherPath, f.oldBytes, 0o755))
 	c.mu.Lock()
@@ -396,11 +396,16 @@ func TestEnsureLauncherGuardAt(t *testing.T) {
 	dir := t.TempDir()
 	p := launcherupdate.Paths{Root: filepath.Join(dir, "root"), LauncherPath: filepath.Join(dir, "bin", "cfgms-launcher"), LauncherName: "cfgms-steward-launcher"}
 	sp := &recordingGuardSpawner{}
+	trustedLauncherRoot(t, p.Root)
 
 	require.NoError(t, ensureLauncherGuardAt(context.Background(), p, sp))
 	assert.Empty(t, sp.spawned(), "no pending change, no guard")
 
 	require.NoError(t, launcherupdate.WritePending(p, launcherupdate.Pending{Version: placeVersion}))
+	// A pending change always has launchers/previous/ beside it.
+	prev := filepath.Dir(p.PreviousPath())
+	require.NoError(t, os.MkdirAll(prev, 0o755))
+	require.NoError(t, os.Chmod(prev, 0o755)) //nolint:gosec // test: the guard requires 0755 directories
 	require.NoError(t, ensureLauncherGuardAt(context.Background(), p, sp))
 	exe, err := os.Executable()
 	require.NoError(t, err)

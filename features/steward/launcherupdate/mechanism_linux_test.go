@@ -145,6 +145,7 @@ func installProbe(t *testing.T) (root, exe string) {
 	root = t.TempDir()
 	exe = filepath.Join(root, "versions", "probe", "cfgms-steward")
 	writeFile(t, exe, readFile(t, probe))
+	trustDirs(t, Paths{Root: root})
 	return root, exe
 }
 

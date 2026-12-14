@@ -457,10 +457,11 @@ Windows):
 | `launchers/pending.json` | the change in progress (target version, SHA-256 of both launchers) |
 | `launchers/commit.json` | written by the new launcher once the steward under it stayed up past the startup window |
 | `launchers/result.json` | how the last change ended: `committed` or `rolled_back` |
+| `launchers/guard.log` | the guard runs' log, appended with a header line per run once the guard holds `guard.lock` and the directories passed the trust check (also written to the guard's stderr) |
 
-On Linux and macOS the steward refuses to place a launcher when the launcher root,
-`launchers/` or `launchers/previous/` is not a directory owned by root, or is writable by group
-or other; the guard makes the same check before it acts.
+On Linux and macOS the steward refuses to place a launcher, or to start a guard, when the
+launcher root, `versions/`, `launchers/` or `launchers/previous/` is not a directory owned by
+root, or is writable by group or other; the guard makes the same check before it acts.
 
 The steward writes `launchers/pending.json` first. Then it moves the new launcher to the fixed
 path (`/usr/local/bin/cfgms-launcher`, or `C:\Program Files\CFGMS\cfgms-steward-launcher.exe`)
@@ -479,9 +480,17 @@ guard again; that guard does not restart the service and waits a full window of 
 
 On Linux the guard runs as the transient systemd unit `cfgms-launcher-guard`
 (`systemd-run --collect`), which ends with the guard. A Linux steward without
-`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher. The Windows
-and macOS mechanisms are not built yet: on those systems a steward refuses to place a
-launcher before it downloads or writes anything.
+`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher.
+
+The Windows mechanism is not built yet: a Windows steward refuses to place a launcher before
+it downloads or writes anything.
+
+On macOS the guard runs as the one-shot LaunchDaemon `com.cfgms.launcher-guard`. Its job
+file is written to `launchers/guard.plist` under the launcher root, not to
+`/Library/LaunchDaemons`, and loaded with `launchctl bootstrap system`, so it runs once and is
+not loaded again at boot. A finished guard job is booted out before the next one is loaded.
+The guard restarts the steward with `launchctl kickstart -k system/com.cfgms.steward`.
+Renaming over a running executable is allowed on macOS, as on Linux.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
 launcher root.

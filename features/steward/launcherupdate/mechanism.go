@@ -17,6 +17,12 @@ const GuardSubcommand = "launcher-guard"
 // an active guard registration.
 var ErrGuardRunning = errors.New("launcherupdate: a launcher guard is already running")
 
+// ErrFixedPathMayBeEmpty is returned when moving a launcher into the fixed
+// path failed and putting the launcher that was there back failed too. The
+// fixed path may then be empty; the caller keeps pending.json and restores
+// launchers/previous/.
+var ErrFixedPathMayBeEmpty = errors.New("launcherupdate: the launcher fixed path may be empty")
+
 // ErrUnsupported is returned by a mechanism that is not built for this OS yet.
 var ErrUnsupported = errors.New("launcherupdate: launcher replacement is not supported on this OS")
 

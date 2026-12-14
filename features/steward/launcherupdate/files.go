@@ -38,9 +38,7 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	// #nosec G301 -- the launcher root is root-owned and must stay traversable
-	// like versions/ beside it.
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensureLaunchersDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
@@ -77,4 +75,23 @@ func removeIfExists(path string) error {
 		return err
 	}
 	return nil
+}
+
+// ensureLaunchersDir creates the launchers directory dir when it is missing
+// and gives it the private ACL securePrivateDir sets (Windows), so that the
+// markers, guard.lock and guard.log created in it inherit that ACL.
+func ensureLaunchersDir(dir string) error {
+	_, err := os.Lstat(dir)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// #nosec G301 -- the launcher root is root-owned and must stay traversable
+	// like versions/ beside it.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return securePrivateDir(dir)
 }
