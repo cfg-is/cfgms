@@ -30,7 +30,14 @@ type ServiceController interface {
 // GuardSpawner starts `<stewardExe> launcher-guard` outside the steward
 // service, through the OS's one-shot facility (ADR-013 Amendment 1, point 6),
 // so that the guard lives through the service restart it performs.
+//
+// Preflight reports, without starting or changing anything, whether Spawn can
+// start a guard from stewardExe on this host: ErrUnsupported when the OS
+// mechanism is not built or its facility is missing, another error when
+// stewardExe is not a valid guard executable. Place and EnsureGuard call it
+// before they write anything.
 type GuardSpawner interface {
+	Preflight(stewardExe string) error
 	Spawn(ctx context.Context, stewardExe string) error
 }
 

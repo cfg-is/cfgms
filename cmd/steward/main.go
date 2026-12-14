@@ -633,6 +633,10 @@ var rootRunSteward = runSteward
 // ctx is cancelled. It is called from both the root cobra command and the
 // Windows service handler.
 func runSteward(ctx context.Context, regToken, controllerURL, configPath string) error {
+	// A launcher change that is still pending needs its guard. Starting it does
+	// not depend on the controller or the data directory, so it runs before
+	// either is touched.
+	ensureLauncherGuardAtStart(ctx, logging.NewLogger(logLevelFromEnv()))
 	return runStewardInternal(ctx, regToken, controllerURL, configPath, nil)
 }
 
@@ -657,6 +661,17 @@ func newStartupSubsystemState(logger logging.Logger) *subsystemState {
 	subsysState.markDegraded("dna")        // degraded until initial DNA collection succeeds
 	reportRunAccount(subsysState.reasons, probeRunAccount(runAccountProbeDirs()), logger)
 	return subsysState
+}
+
+// ensureLauncherGuardAtStart starts the guard of a pending launcher change
+// whose guard is gone (for example after a reboot); the guard exits on its own
+// when another guard holds its lock (ADR-013 Amendment 1, point 6). It does
+// nothing for a steward no launcher supervises. A failure is logged, never fatal.
+func ensureLauncherGuardAtStart(ctx context.Context, logger logging.Logger) {
+	if err := client.EnsureLauncherGuard(ctx); err != nil {
+		logger.Warn("Could not start the guard for a pending launcher change",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // runStewardInternal is the testable core of runSteward. cf is the connect

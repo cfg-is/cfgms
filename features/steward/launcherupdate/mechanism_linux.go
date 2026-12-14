@@ -147,6 +147,33 @@ func newSystemdSpawner(root string) systemdSpawner {
 	}
 }
 
+// Preflight checks, without running anything, that stewardExe is a valid
+// guard executable and that systemd-run and systemctl are at their fixed
+// paths. A missing tool is ErrUnsupported: without systemd there is no guard.
+func (s systemdSpawner) Preflight(stewardExe string) error {
+	if err := validateGuardExe(s.root, stewardExe); err != nil {
+		return err
+	}
+	for _, tool := range []string{s.systemdRun, s.systemctl} {
+		if err := requireRegularFile(tool); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnsupported, err)
+		}
+	}
+	return nil
+}
+
+// requireRegularFile reports an error unless path is a regular file.
+func requireRegularFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("launcherupdate: %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("launcherupdate: %s is not a regular file", path)
+	}
+	return nil
+}
+
 // Spawn starts `<stewardExe> launcher-guard` as a transient systemd unit and
 // waits until systemd has started it, so a unit that fails to start is
 // reported here. It returns ErrGuardRunning when the guard unit is still

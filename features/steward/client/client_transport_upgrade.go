@@ -452,85 +452,26 @@ func (c *TransportClient) scheduleGracefulShutdownAfterSwap() {
 // Any failure degrades safe: the temp file is removed, the steward stays on its current
 // version, and the next convergence cycle retries.
 func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVersion string) error {
-	c.mu.RLock()
-	baseURL := c.controllerHTTPSBaseURL
-	certStoreDir := c.certStoreDir
-	ownTenant := c.tenantID
-	c.mu.RUnlock()
-
-	if baseURL == "" {
-		return errSelfFetchNotConfigured
-	}
-	if certStoreDir == "" {
-		return fmt.Errorf("self-fetch: cert store dir not configured")
-	}
-
-	// Coordinates are the steward's own — NEVER controller-supplied.
-	platform := runtime.GOOS
-	arch := runtime.GOARCH
-	if !isSupportedInstallerPlatform(platform) || !isSupportedInstallerArch(arch) {
-		return fmt.Errorf("self-fetch: unsupported platform/arch %q/%q", platform, arch)
-	}
-
-	// Parse and host-pin the base once: scheme must be https and the host must match the
-	// controller transport endpoint, so a misconfigured or hostile base cannot redirect
-	// the fetch to another host.
-	base, err := url.Parse(baseURL)
+	target, err := c.prepareSelfFetch()
 	if err != nil {
-		return fmt.Errorf("self-fetch: cannot parse controller HTTPS base %q: %w", baseURL, err)
+		return err
 	}
-	if base.Scheme != "https" {
-		return fmt.Errorf("self-fetch: controller HTTPS base scheme must be https, got %q", base.Scheme)
-	}
-	controllerHost := c.controllerEndpointHost()
-	if base.Hostname() != controllerHost {
-		return fmt.Errorf("self-fetch: HTTPS base host %q does not match controller endpoint host %q",
-			base.Hostname(), controllerHost)
-	}
+	tmpPath := target.tmpPath
 
-	upgradesDir := filepath.Join(certStoreDir, "upgrades")
-	if err := os.MkdirAll(upgradesDir, 0o700); err != nil {
-		return fmt.Errorf("self-fetch: create upgrades dir: %w", err)
-	}
-
-	// Tenant resolution: own tenant first (a per-tenant override), then "default"
-	// (the fleet-wide binary an MSP/root admin publishes). The steward only ever
-	// requests tenants it is registered under.
-	tenants := []string{ownTenant}
-	if ownTenant != "default" {
-		tenants = append(tenants, "default")
-	}
-
-	seq := upgradeSeq.Add(1)
-	tmpPath := filepath.Join(upgradesDir, fmt.Sprintf("upgrade-%d.bin", seq))
-
-	res, fetched, err := c.fetchSelfBinary(ctx, base, tenants, desiredVersion, platform, arch, tmpPath)
+	res, fetched, err := c.fetchSelfBinary(ctx, target.base, target.tenants, desiredVersion, target.platform, target.arch, tmpPath)
 	if err != nil {
 		return err
 	}
 	if !fetched {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("self-fetch: %s not found for %s/%s under any tenant", desiredVersion, platform, arch)
+		return fmt.Errorf("self-fetch: %s not found for %s/%s under any tenant", desiredVersion, target.platform, target.arch)
 	}
 	recomputedSHA, sizeBytes, headers, fetchURL := res.sha, res.size, res.headers, res.url
 
-	// The X-CFGMS-Publisher header is a hint only. Reject if it disagrees with the
-	// baked-in identity; never use it to select a verification key.
-	expectedPublisher := trust.CFGMSPublisherIdentity().Name
-	if hdrPub := headers.Get("X-CFGMS-Publisher"); hdrPub != "" && hdrPub != expectedPublisher {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("self-fetch: publisher header %q does not match expected %q", hdrPub, expectedPublisher)
-	}
-
-	sigB64 := headers.Get("X-CFGMS-Signature")
-	if sigB64 == "" {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("self-fetch: response missing X-CFGMS-Signature header")
-	}
-	sigBytes, err := base64.RawURLEncoding.DecodeString(sigB64)
+	sigBytes, err := selfFetchSignature(headers)
 	if err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("self-fetch: decode signature header: %w", err)
+		return err
 	}
 
 	// Coordinates below are all steward-derived (desiredVersion, platform, arch) or the
@@ -540,9 +481,9 @@ func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVe
 		Version:         desiredVersion,
 		DownloadURL:     fetchURL,
 		SHA256:          headers.Get("X-CFGMS-SHA256"),
-		Platform:        platform,
-		Arch:            arch,
-		Publisher:       expectedPublisher,
+		Platform:        target.platform,
+		Arch:            target.arch,
+		Publisher:       trust.CFGMSPublisherIdentity().Name,
 		BundleSignature: sigBytes,
 	}
 	if params.SHA256 == "" {
@@ -552,12 +493,107 @@ func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVe
 
 	c.logger.Info("self-fetch: binary downloaded; verifying and staging",
 		"version", logging.SanitizeLogValue(desiredVersion),
-		"platform", platform, "arch", arch)
+		"platform", target.platform, "arch", target.arch)
 
 	if err := c.finalizeStewardBinaryUpgrade(ctx, tmpPath, recomputedSHA, sizeBytes, params); err != nil {
 		return fmt.Errorf("self-fetch: %w", err)
 	}
 	return nil
+}
+
+// selfFetchTarget is where a self-fetch downloads from and to: the host-pinned
+// controller HTTPS base, the tenants to try in order, the steward's own platform
+// and arch, and a fresh temp file under <certStoreDir>/upgrades.
+type selfFetchTarget struct {
+	base           *url.URL
+	tenants        []string
+	platform, arch string
+	tmpPath        string
+}
+
+// prepareSelfFetch resolves the self-fetch target that the steward-binary
+// self-fetch and the launcher placement share. Coordinates are the steward's own
+// (runtime.GOOS/GOARCH), never controller-supplied; the base must be https on the
+// controller transport host, so a misconfigured or hostile base cannot redirect the
+// fetch to another host.
+func (c *TransportClient) prepareSelfFetch() (selfFetchTarget, error) {
+	c.mu.RLock()
+	baseURL := c.controllerHTTPSBaseURL
+	certStoreDir := c.certStoreDir
+	ownTenant := c.tenantID
+	c.mu.RUnlock()
+
+	if baseURL == "" {
+		return selfFetchTarget{}, errSelfFetchNotConfigured
+	}
+	if certStoreDir == "" {
+		return selfFetchTarget{}, fmt.Errorf("self-fetch: cert store dir not configured")
+	}
+	platform, arch := runtime.GOOS, runtime.GOARCH
+	if !isSupportedInstallerPlatform(platform) || !isSupportedInstallerArch(arch) {
+		return selfFetchTarget{}, fmt.Errorf("self-fetch: unsupported platform/arch %q/%q", platform, arch)
+	}
+	base, err := c.pinnedSelfFetchBase(baseURL)
+	if err != nil {
+		return selfFetchTarget{}, err
+	}
+	upgradesDir := filepath.Join(certStoreDir, "upgrades")
+	if err := os.MkdirAll(upgradesDir, 0o700); err != nil {
+		return selfFetchTarget{}, fmt.Errorf("self-fetch: create upgrades dir: %w", err)
+	}
+	// Tenant resolution: own tenant first (a per-tenant override), then "default"
+	// (the fleet-wide binary an MSP/root admin publishes). The steward only ever
+	// requests tenants it is registered under.
+	tenants := []string{ownTenant}
+	if ownTenant != "default" {
+		tenants = append(tenants, "default")
+	}
+	seq := upgradeSeq.Add(1)
+	return selfFetchTarget{
+		base:     base,
+		tenants:  tenants,
+		platform: platform,
+		arch:     arch,
+		tmpPath:  filepath.Join(upgradesDir, fmt.Sprintf("upgrade-%d.bin", seq)),
+	}, nil
+}
+
+// pinnedSelfFetchBase parses the controller HTTPS base and requires the https
+// scheme and the controller transport endpoint's host.
+func (c *TransportClient) pinnedSelfFetchBase(baseURL string) (*url.URL, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("self-fetch: cannot parse controller HTTPS base %q: %w", baseURL, err)
+	}
+	if base.Scheme != "https" {
+		return nil, fmt.Errorf("self-fetch: controller HTTPS base scheme must be https, got %q", base.Scheme)
+	}
+	controllerHost := c.controllerEndpointHost()
+	if base.Hostname() != controllerHost {
+		return nil, fmt.Errorf("self-fetch: HTTPS base host %q does not match controller endpoint host %q",
+			base.Hostname(), controllerHost)
+	}
+	return base, nil
+}
+
+// selfFetchSignature returns the publisher signature a self-fetch response
+// carries in X-CFGMS-Signature. The X-CFGMS-Publisher header is a hint only: a
+// value that disagrees with the baked-in identity is rejected, and it never
+// selects a verification key.
+func selfFetchSignature(headers http.Header) ([]byte, error) {
+	expectedPublisher := trust.CFGMSPublisherIdentity().Name
+	if hdrPub := headers.Get("X-CFGMS-Publisher"); hdrPub != "" && hdrPub != expectedPublisher {
+		return nil, fmt.Errorf("self-fetch: publisher header %q does not match expected %q", hdrPub, expectedPublisher)
+	}
+	sigB64 := headers.Get("X-CFGMS-Signature")
+	if sigB64 == "" {
+		return nil, fmt.Errorf("self-fetch: response missing X-CFGMS-Signature header")
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return nil, fmt.Errorf("self-fetch: decode signature header: %w", err)
+	}
+	return sigBytes, nil
 }
 
 const (
@@ -821,25 +857,27 @@ func (c *TransportClient) buildHTTPClientForUpgrade() (*http.Client, error) {
 // (Issue #2834). hexSHA256 MUST be the digest recomputed locally over the received
 // bytes — never a value echoed by the serving controller.
 func (c *TransportClient) verifyBinarySignature(hexSHA256 string, params *pushStewardBinaryParams) error {
-	c.mu.RLock()
-	overrideStore := c.upgradePublisherTrustStore
-	c.mu.RUnlock()
-
-	var store trust.TrustStore
-	if overrideStore != nil {
-		store = overrideStore
-	} else {
-		ts := trust.NewInMemoryTrustStore()
-		_ = ts.AddPublisher(trust.CFGMSPublisherIdentity())
-		store = ts
-	}
-
 	sig := bundle.BundleSignature{
 		Publisher: params.Publisher,
 		Algorithm: "ed25519",
 		Signature: params.BundleSignature,
 	}
-	return trust.VerifyStewardBinarySignature(hexSHA256, params.Version, params.Platform, params.Arch, sig, store)
+	return trust.VerifyStewardBinarySignature(hexSHA256, params.Version, params.Platform, params.Arch, sig, c.publisherTrustStore())
+}
+
+// publisherTrustStore returns the trust store that holds the publisher key
+// built into the steward (CFGMSPublisherIdentity). Tests may override it with
+// c.upgradePublisherTrustStore.
+func (c *TransportClient) publisherTrustStore() trust.TrustStore {
+	c.mu.RLock()
+	overrideStore := c.upgradePublisherTrustStore
+	c.mu.RUnlock()
+	if overrideStore != nil {
+		return overrideStore
+	}
+	ts := trust.NewInMemoryTrustStore()
+	_ = ts.AddPublisher(trust.CFGMSPublisherIdentity())
+	return ts
 }
 
 // isVersionRevoked checks whether v is in the cached revoked versions list.

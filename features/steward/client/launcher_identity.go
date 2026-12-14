@@ -58,14 +58,23 @@ func (c *TransportClient) enrichDNAAttrs(attrs map[string]string) map[string]str
 // a launcher that predates version.EnvLauncherVersion; the hash is empty while
 // the launcher binary cannot be read.
 func (c *TransportClient) launcherIdentity() (launcherVersion, launcherSHA256 string) {
-	c.mu.RLock()
-	managed := c.launcherManaged
-	c.mu.RUnlock()
-	if !managed {
+	if !c.isLauncherManaged() {
 		return "", ""
 	}
-	return os.Getenv(version.EnvLauncherVersion), c.launcherBinarySHA256()
+	return launcherVersionFromEnv(), c.launcherBinarySHA256()
 }
+
+// isLauncherManaged reports whether a launcher supervises this steward.
+func (c *TransportClient) isLauncherManaged() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.launcherManaged
+}
+
+// launcherVersionFromEnv returns the running launcher's version as the
+// launcher passes it to its child (version.EnvLauncherVersion); empty under a
+// launcher that predates it. Callers gate on isLauncherManaged.
+func launcherVersionFromEnv() string { return os.Getenv(version.EnvLauncherVersion) }
 
 // launcherBinarySHA256 returns the hex SHA-256 of the launcher binary. Only a
 // successful hash is cached (the launcher cannot change without a service
