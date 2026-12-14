@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -378,4 +379,94 @@ func TestPublisherKey_DefaultStillAllowedWithoutFlag(t *testing.T) {
 	path := writeBinary(t, []byte("installer-bytes"))
 	var out bytes.Buffer
 	require.NoError(t, run([]string{"--installer", path, "v1.2.3", "windows", "amd64"}, &out))
+}
+
+// TestRun_LauncherModeSignsLauncherMessage proves --launcher signs the domain-separated
+// launcher message, and that the result is refused as a steward-binary signature.
+func TestRun_LauncherModeSignsLauncherMessage(t *testing.T) {
+	t.Setenv(publisherSeedEnv, "")
+
+	content := []byte("launcher binary bytes")
+	path := writeBinary(t, content)
+
+	var out bytes.Buffer
+	require.NoError(t, run([]string{"--launcher", path, "v0.9.41", "linux", "amd64"}, &out))
+	fields := parseOutput(t, out.String())
+
+	sum := sha256.Sum256(content)
+	wantHash := hex.EncodeToString(sum[:])
+	assert.Equal(t, wantHash, fields["sha256"])
+
+	wantMessage, err := trust.LauncherMessage(wantHash, "v0.9.41", "linux", "amd64")
+	require.NoError(t, err)
+	assert.Equal(t, wantMessage, fields["message"])
+	assert.True(t, strings.HasPrefix(fields["message"], "cfgms-launcher-v1|"))
+
+	sig, err := base64.RawURLEncoding.DecodeString(fields["signature"])
+	require.NoError(t, err)
+	onDisk, err := os.ReadFile(path + ".sig")
+	require.NoError(t, err)
+	assert.Equal(t, sig, onDisk)
+
+	pub, err := base64.StdEncoding.DecodeString(fields["pub"])
+	require.NoError(t, err)
+	store := trust.NewInMemoryTrustStore()
+	require.NoError(t, store.AddPublisher(trust.PublisherIdentity{Name: "cfgms", PublicKey: pub}))
+	bsig := bundle.BundleSignature{Publisher: "cfgms", Algorithm: "ed25519", Signature: sig}
+	require.NoError(t, trust.VerifyLauncherSignature(wantHash, "v0.9.41", "linux", "amd64", bsig, store))
+	assert.ErrorIs(t, trust.VerifyStewardBinarySignature(wantHash, "v0.9.41", "linux", "amd64", bsig, store),
+		trust.ErrInvalidSignature, "a launcher signature must never verify as a steward binary")
+}
+
+func TestRun_LauncherModeRejectsWrongArgumentCount(t *testing.T) {
+	path := writeBinary(t, []byte("launcher binary bytes"))
+	err := run([]string{"--launcher", path, "v0.9.41", "linux"}, io.Discard)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--launcher")
+}
+
+// TestRun_RequirePublisherSeed_LauncherMode: --require-publisher-seed binds launcher mode
+// in both accepted flag orders: it refuses without a seed and signs the launcher message
+// with the supplied seed.
+func TestRun_RequirePublisherSeed_LauncherMode(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x50 + i)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	content := []byte("launcher release bytes")
+	sum := sha256.Sum256(content)
+	message, err := trust.LauncherMessage(hex.EncodeToString(sum[:]), "v0.9.41", "windows", "amd64")
+	require.NoError(t, err)
+
+	for name, flags := range map[string][]string{
+		"seed flag first":     {"--require-publisher-seed", "--launcher"},
+		"launcher flag first": {"--launcher", "--require-publisher-seed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(publisherSeedEnv, "")
+			path := writeBinary(t, content)
+			args := append(append([]string{}, flags...), path, "v0.9.41", "windows", "amd64")
+
+			var out bytes.Buffer
+			err := run(args, &out)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), publisherSeedEnv)
+			assert.Empty(t, out.String(), "no signature may reach stdout without a seed")
+			assert.NoFileExists(t, path+".sig")
+
+			t.Setenv(publisherSeedEnv, base64.StdEncoding.EncodeToString(seed))
+			out.Reset()
+			require.NoError(t, run(args, &out))
+			fields := parseOutput(t, out.String())
+			assert.Equal(t, message, fields["message"])
+			sig, err := base64.RawURLEncoding.DecodeString(fields["signature"])
+			require.NoError(t, err)
+			assert.True(t, ed25519.Verify(priv.Public().(ed25519.PublicKey), []byte(message), sig),
+				"the launcher signature comes from the supplied seed")
+			dev := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+			assert.False(t, ed25519.Verify(dev.Public().(ed25519.PublicKey), []byte(message), sig),
+				"the signature must not come from the dev key")
+		})
+	}
 }

@@ -227,6 +227,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"PUT", "/api/v1/rollout-settings/unattended", "rollout-automation:set"},
 	// Steward binary approval (Issue #6053): presence-gated, no machine access.
 	{"POST", "/api/v1/installer/steward-binaries/v1.0.0/linux/amd64/approve", "installer:approve:steward"},
+	// Launcher approval (ADR-013 Amendment 1): presence-gated like the steward binary, no machine access.
+	{"POST", "/api/v1/installer/launchers/v1.0.0/linux/amd64/approve", "installer:approve:steward"},
 	// Rollout credential mint (Issue #6066): presence-gated, no machine access.
 	{"POST", "/api/v1/rollout-credentials", "rollout-credential:create"},
 	// Tenant notify channels (ADR-036 section 3): create is presence-gated, delete needs Strong and no tap.

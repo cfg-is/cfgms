@@ -50,6 +50,8 @@ var publicRouteSecurityPolicies = map[string]routeSecurityPolicy{
 	// (stewardTenantFromPeerCertificate), like the revocation manifest below.
 	"GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}": publicReadPolicy(
 		"steward mTLS certificate resolved to a registered device", "signed binary download"),
+	"GET /api/v1/public/launchers-authenticated/{version}/{platform}/{arch}": publicReadPolicy(
+		"steward mTLS certificate resolved to a registered device", "signed launcher download"),
 	// Issue #4400: authenticated by the caller's own mTLS certificate resolved to a
 	// registered device (stewardTenantFromPeerCertificate), not by API key, admin
 	// cert, or session — hence "public" exposure (outside the api subrouter) despite

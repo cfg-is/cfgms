@@ -29,7 +29,14 @@
 //
 //	go run ./scripts/sign-steward-binary --installer <file> <version> <platform> <arch> > installer.sig
 //
-// Release use: --require-publisher-seed (leading flag, either mode) refuses to run when
+// Launchers (`cfg installer publish --kind launcher`) are signed in launcher mode over
+// trust.LauncherMessage (cfgms-launcher-v1|contentHash|version|platform|arch, ADR-013
+// Amendment 1). The output is the same as for a steward binary: a <binary>.sig file and
+// the content hash, message and URL-safe base64 signature:
+//
+//	go run ./scripts/sign-steward-binary --launcher cfgms-steward-launcher v0.9.41 linux amd64
+//
+// Release use: --require-publisher-seed (leading flag, any mode) refuses to run when
 // CFGMS_PUBLISHER_SEED is empty instead of falling back to the zero-seed dev key, so a
 // misconfigured release job fails closed rather than signing with a public key:
 //
@@ -78,9 +85,23 @@ func run(args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "--installer" {
 		return runInstaller(args[1:], out)
 	}
-	if len(args) != 4 {
-		return fmt.Errorf("usage: sign-steward-binary <binary> <version> <platform> <arch>\n" +
+	if len(args) > 0 && args[0] == "--launcher" {
+		return signBinary(args[1:], out, trust.LauncherMessage,
+			"usage: sign-steward-binary --launcher <binary> <version> <platform> <arch>\n"+
+				"  e.g. sign-steward-binary --launcher cfgms-steward-launcher.exe v0.9.41 windows amd64")
+	}
+	return signBinary(args, out, trust.StewardBinaryMessage,
+		"usage: sign-steward-binary <binary> <version> <platform> <arch>\n"+
 			"  e.g. sign-steward-binary cfgms-steward.exe v0.9.41 windows amd64")
+}
+
+// signBinary signs a steward binary or a launcher over the message messageFn builds,
+// writes the raw signature to <binary>.sig and prints the public key, content hash,
+// message and URL-safe base64 signature. messageFn is one of the trust helpers the
+// controller and steward verify with, so signer and verifier cannot drift.
+func signBinary(args []string, out io.Writer, messageFn func(contentHash, version, platform, arch string) (string, error), usage string) error {
+	if len(args) != 4 {
+		return fmt.Errorf("%s", usage)
 	}
 	path, version, platform, arch := args[0], args[1], args[2], args[3]
 
@@ -95,7 +116,7 @@ func run(args []string, out io.Writer) error {
 
 	// Build the canonical message through the shared helper so the bytes signed here
 	// are exactly the bytes the controller and steward verify.
-	message, err := trust.StewardBinaryMessage(contentHash, version, platform, arch)
+	message, err := messageFn(contentHash, version, platform, arch)
 	if err != nil {
 		return err
 	}

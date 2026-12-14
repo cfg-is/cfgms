@@ -96,13 +96,19 @@ type createdUpgrade struct {
 	upgradeID string
 }
 
-// writeApprovalUnavailable answers an approval check that could not be made: 503
-// with APPROVAL_UNAVAILABLE. The check fails closed and never reads as approved.
+// writeApprovalUnavailable answers a steward binary approval check that could not be
+// made: 503 with APPROVAL_UNAVAILABLE. The check fails closed and never reads as approved.
 func (s *Server) writeApprovalUnavailable(w http.ResponseWriter, err error) {
+	s.writeBinaryApprovalUnavailable(w, stewardBinaryKind, err)
+}
+
+// writeBinaryApprovalUnavailable is writeApprovalUnavailable for an artifact of kind k;
+// the message names the kind whose approval could not be checked.
+func (s *Server) writeBinaryApprovalUnavailable(w http.ResponseWriter, k binaryArtifactKind, err error) {
 	if !errors.Is(err, errStewardBinaryApprovalUnavailable) {
-		s.logger.Error("Steward binary approval check failed", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error(k.title+" approval check failed", "error", logging.SanitizeLogValue(err.Error()))
 	}
-	s.writeErrorResponse(w, http.StatusServiceUnavailable, "Steward binary approval status unavailable", "APPROVAL_UNAVAILABLE")
+	s.writeErrorResponse(w, http.StatusServiceUnavailable, k.title+" approval status unavailable", "APPROVAL_UNAVAILABLE")
 }
 
 // loadApprovedBinary fetches the steward binary blob, recomputes its SHA-256 from
