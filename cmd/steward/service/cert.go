@@ -69,6 +69,28 @@ func verifyCACertFingerprint(caCertPEM, expectedFingerprint string) error {
 	return nil
 }
 
+// verifyPinnedCACert checks the fingerprint when both a CA cert and an
+// expected fingerprint were given; with either missing there is nothing to pin.
+func verifyPinnedCACert(caCertPEM, expectedFingerprint string) error {
+	if caCertPEM == "" || expectedFingerprint == "" {
+		return nil
+	}
+	return verifyCACertFingerprint(caCertPEM, expectedFingerprint)
+}
+
+// writeCACertIfSet writes caCertPEM to destPath when it is non-empty, before
+// the service is registered so the service finds it on first start.
+func writeCACertIfSet(caCertPEM, destPath string) error {
+	if caCertPEM == "" {
+		return nil
+	}
+	fmt.Printf("Writing CA cert to %s...\n", destPath)
+	if err := writeCACert(caCertPEM, destPath); err != nil {
+		return fmt.Errorf("failed to write CA cert: %w", err)
+	}
+	return nil
+}
+
 // writeCACert writes caCertPEM to destPath with mode 0444, creating any missing
 // parent directories. ADR-013 §3: the pinned CA is public material; 0444 (immutable
 // to non-root) makes it tamper-evident without hiding it.

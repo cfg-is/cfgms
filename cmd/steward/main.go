@@ -580,6 +580,7 @@ Entry paths:
 		buildStatusCommand(),
 		buildPrepareImageCommand(),
 		buildDexSpikeCommand(),
+		buildLauncherGuardCommand(),
 	)
 
 	return root

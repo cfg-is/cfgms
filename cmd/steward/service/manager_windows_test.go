@@ -568,8 +568,19 @@ func TestConfigureServiceRecovery_AppliesToNonCrashFailures(t *testing.T) {
 func TestRemoveLauncherStateFiles_RemovesStateAndLockOnly(t *testing.T) {
 	root := t.TempDir()
 	msiOwned := filepath.Join(root, "cfgms-steward.exe")
-	for _, name := range []string{"state.json", "state.lock", "current.txt", "previous.txt", filepath.Base(msiOwned)} {
+	for _, name := range []string{"state.json", "state.lock", "current.txt", "previous.txt",
+		".cfgms-steward-launcher.exe.incoming", filepath.Base(msiOwned)} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, name), nil, 0o600))
+	}
+	// A launcher change leaves launchers\ (staged, previous, markers, aside).
+	for _, f := range []string{
+		filepath.Join(root, "launchers", "1.1.0", "cfgms-steward-launcher.exe"),
+		filepath.Join(root, "launchers", "previous", "cfgms-steward-launcher.exe"),
+		filepath.Join(root, "launchers", "pending.json"),
+		filepath.Join(root, "launchers", "aside", "cfgms-steward-launcher.exe"),
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(f), 0o755))
+		require.NoError(t, os.WriteFile(f, nil, 0o600))
 	}
 
 	require.NoError(t, removeLauncherStateFiles(root))
@@ -580,4 +591,10 @@ func TestRemoveLauncherStateFiles_RemovesStateAndLockOnly(t *testing.T) {
 	assert.Equal(t, filepath.Base(msiOwned), entries[0].Name())
 
 	require.NoError(t, removeLauncherStateFiles(root), "a root with no state files is not an error")
+}
+
+func TestWindowsLauncherChangePaths(t *testing.T) {
+	p := windowsLauncherChangePaths()
+	assert.Equal(t, `C:\Program Files\CFGMS\launchers\pending.json`, p.PendingPath())
+	assert.Equal(t, `C:\Program Files\CFGMS\.cfgms-steward-launcher.exe.incoming`, p.IncomingPath())
 }

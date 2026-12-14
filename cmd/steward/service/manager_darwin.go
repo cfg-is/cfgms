@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -72,10 +73,8 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 	}
 	// Verify fingerprint before any privileged operations so the caller gets a
 	// clear error without needing to undo partial changes.
-	if caCertPEM != "" && expectedFingerprint != "" {
-		if err := verifyCACertFingerprint(caCertPEM, expectedFingerprint); err != nil {
-			return err
-		}
+	if err := verifyPinnedCACert(caCertPEM, expectedFingerprint); err != nil {
+		return err
 	}
 
 	// A launcher-managed install (steward supervised by cfgms-launcher, staged
@@ -95,10 +94,8 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 		return fmt.Errorf("install requires root privileges: re-run with sudo")
 	}
 
-	// Unload existing daemon if present (idempotent — ignore failure).
-	if _, err := os.Stat(darwinPlistPath); err == nil {
-		fmt.Println("Unloading existing daemon...")
-		_ = exec.Command("launchctl", "unload", darwinPlistPath).Run()
+	if err := prepareDarwinReinstall(); err != nil {
+		return err
 	}
 
 	ver := version.Short()
@@ -118,11 +115,8 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 	}
 
 	// Write CA cert before loading the daemon so the service finds it on first start.
-	if caCertPEM != "" {
-		fmt.Printf("Writing CA cert to %s...\n", platformCACertPath())
-		if err := writeCACert(caCertPEM, platformCACertPath()); err != nil {
-			return fmt.Errorf("failed to write CA cert: %w", err)
-		}
+	if err := writeCACertIfSet(caCertPEM, platformCACertPath()); err != nil {
+		return err
 	}
 
 	fmt.Println("Writing registration token and launchd plist...")
@@ -140,6 +134,28 @@ func (m *darwinManager) Install(token, controllerURL, caCertPEM, expectedFingerp
 	fmt.Printf("  Status:  cfgms-steward status\n")
 	fmt.Printf("  Remove:  cfgms-steward uninstall\n")
 	return nil
+}
+
+// prepareDarwinReinstall cancels an in-flight launcher change and unloads an
+// existing daemon (idempotent — an unload failure is ignored), before the
+// installer writes anything. The macOS guard mechanism is built in another
+// slice of epic #6896; removing pending.json already makes a running guard
+// leave the fixed path alone.
+func prepareDarwinReinstall() error {
+	if err := cancelLauncherChange(darwinLauncherChangePaths(), nil); err != nil {
+		return err
+	}
+	if _, err := os.Stat(darwinPlistPath); err == nil {
+		fmt.Println("Unloading existing daemon...")
+		_ = exec.Command("launchctl", "unload", darwinPlistPath).Run()
+	}
+	return nil
+}
+
+// darwinLauncherChangePaths are the launcher change files of this install
+// (features/steward/launcherupdate, rooted at darwinLauncherRoot).
+func darwinLauncherChangePaths() launcherupdate.Paths {
+	return launcherupdate.Paths{Root: darwinLauncherRoot, LauncherPath: darwinLauncherPath}
 }
 
 // writeDaemonFiles writes the root-only registration token file and then the
@@ -169,16 +185,12 @@ func (m *darwinManager) Uninstall(purge bool) error {
 		return fmt.Errorf("uninstall requires root privileges: re-run with sudo")
 	}
 
-	if _, err := os.Stat(darwinPlistPath); err == nil {
-		fmt.Println("Unloading daemon...")
-		_ = exec.Command("launchctl", "unload", darwinPlistPath).Run()
+	if err := cancelLauncherChange(darwinLauncherChangePaths(), nil); err != nil {
+		return err
+	}
 
-		fmt.Printf("Removing %s...\n", darwinPlistPath)
-		if err := os.Remove(darwinPlistPath); err != nil {
-			return fmt.Errorf("failed to remove plist: %w", err)
-		}
-	} else {
-		fmt.Println("Daemon plist not found — nothing to remove.")
+	if err := unloadAndRemovePlist(darwinPlistPath); err != nil {
+		return err
 	}
 
 	if err := purgeRegistrationToken(purge); err != nil {
@@ -195,30 +207,27 @@ func (m *darwinManager) Uninstall(purge bool) error {
 	return nil
 }
 
+// unloadAndRemovePlist unloads the daemon and removes its plist at path, when
+// the plist exists.
+func unloadAndRemovePlist(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		fmt.Println("Unloading daemon...")
+		_ = exec.Command("launchctl", "unload", path).Run()
+
+		fmt.Printf("Removing %s...\n", path)
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("failed to remove plist: %w", err)
+		}
+		return nil
+	}
+	fmt.Println("Daemon plist not found — nothing to remove.")
+	return nil
+}
+
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *darwinManager) purgeInstalledBinaries() error {
-	// Launcher binary + layout (versions/, state.json) for launcher-managed installs.
-	if _, err := os.Stat(darwinLauncherPath); err == nil {
-		fmt.Printf("Removing %s...\n", darwinLauncherPath)
-		if err := os.Remove(darwinLauncherPath); err != nil {
-			return fmt.Errorf("failed to remove launcher: %w", err)
-		}
-	}
-	if _, err := os.Stat(darwinLauncherRoot); err == nil {
-		fmt.Printf("Removing %s...\n", darwinLauncherRoot)
-		if err := os.RemoveAll(darwinLauncherRoot); err != nil {
-			return fmt.Errorf("failed to remove launcher root: %w", err)
-		}
-	}
-	// Legacy bare-steward binary (pre-launcher direct-service installs).
-	if _, err := os.Stat(darwinInstallPath); err == nil {
-		fmt.Printf("Removing %s...\n", darwinInstallPath)
-		if err := os.Remove(darwinInstallPath); err != nil {
-			return fmt.Errorf("failed to remove binary: %w", err)
-		}
-	}
-	return nil
+	return purgeLauncherInstall(darwinLauncherPath, darwinLauncherRoot, darwinInstallPath)
 }
 
 // Stop unloads the launchd daemon so launchd does not restart it. The plist
