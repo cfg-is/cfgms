@@ -590,12 +590,14 @@ type TransportConfig struct {
 	ControllerURL string
 
 	// ControllerHTTPSBaseURL is the controller's HTTPS REST base (e.g.
-	// "https://controller:9080"), used by the desired_version self-fetch path to
-	// construct the installer download URL (Issue #2833). Distinct from ControllerURL,
-	// which is the QUIC transport address. Sourced from steward config/env
-	// (CFGMS_CONTROLLER_HTTPS_URL); when empty the steward cannot self-fetch and
-	// degrades safe to awaiting a controller push. Its host is pinned to the transport
-	// host before any fetch, so it can never point at another host.
+	// "https://controller:9080"). The desired_version self-fetch builds the binary
+	// download URL from it (Issue #2833), and the operator revocation manifest is
+	// fetched from it. Distinct from ControllerURL, which is the QUIC transport address.
+	// The steward defaults it to the controller URL it is configured to register with
+	// (install URL, else compiled URL) as scheme://host[:port] when that URL is https;
+	// CFGMS_CONTROLLER_HTTPS_URL is an optional override, and an invalid override leaves
+	// it empty. When empty the steward cannot self-fetch or fetch the manifest. The
+	// self-fetch pins its host to the transport host before any download.
 	ControllerHTTPSBaseURL string
 
 	// RegistrationToken for initial registration

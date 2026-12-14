@@ -183,7 +183,7 @@ func connectWithin(bound time.Duration, cancel context.CancelFunc, connect func(
 // handshake with the bundle's certificates to the bundle's address.
 func connectLifecycle(ctx context.Context, cancel context.CancelFunc, bound time.Duration, bundle approvedRegistration, dir string) (*client.TransportClient, error) {
 	tc, err := connectWithin(bound, cancel, func() (*client.TransportClient, error) {
-		return connectWithApprovedRegistration(ctx, bundle, dir, "tok", trustSourceCompileBaked, "", "",
+		return connectWithApprovedRegistration(ctx, bundle, dir, "tok", "", trustSourceCompileBaked, "", "",
 			stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	})
 	if !errors.Is(err, errConnectBoundExceeded) {

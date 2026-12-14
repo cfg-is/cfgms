@@ -1458,23 +1458,30 @@ func logLevelFromEnv() string {
 }
 
 // resolveControllerHTTPSBaseURL returns the controller HTTPS REST base URL used by the
-// desired_version self-fetch path (Issue #2833), read from CFGMS_CONTROLLER_HTTPS_URL.
-// Distinct from the QUIC transport address the steward connects on. Returns "" when
-// unset or malformed (not https) — the steward then degrades safe to awaiting a
-// controller push rather than self-fetching. The steward host-pins this URL's host to
-// the transport host before any fetch, so a stray value can never redirect the download.
-func resolveControllerHTTPSBaseURL(logger logging.Logger) string {
-	raw := strings.TrimSpace(os.Getenv("CFGMS_CONTROLLER_HTTPS_URL"))
-	if raw == "" {
-		return ""
+// desired_version self-fetch path (Issue #2833) and the operator revocation manifest
+// fetch. CFGMS_CONTROLLER_HTTPS_URL wins when set; an invalid value yields "" and never
+// falls back. When unset it defaults to controllerURL if that is an https URL, and ""
+// otherwise (for example a bare QUIC host:port). The base carries no trust of its own:
+// the self-fetch pins its host to the transport host, and the manifest is verified
+// against the controller CA roots whatever host serves it.
+func resolveControllerHTTPSBaseURL(controllerURL string, logger logging.Logger) string {
+	if raw := strings.TrimSpace(os.Getenv("CFGMS_CONTROLLER_HTTPS_URL")); raw != "" {
+		base := httpsBaseOf(raw)
+		if base == "" {
+			logger.Warn("CFGMS_CONTROLLER_HTTPS_URL is set but not a valid https URL; self-fetch and revocation manifest fetch disabled",
+				"value", logging.SanitizeLogValue(raw))
+		}
+		return base
 	}
+	return httpsBaseOf(strings.TrimSpace(controllerURL))
+}
+
+// httpsBaseOf normalizes raw to scheme://host[:port], or "" when it is not an https URL with a host.
+func httpsBaseOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		logger.Warn("CFGMS_CONTROLLER_HTTPS_URL is set but not a valid https URL; self-fetch disabled",
-			"value", logging.SanitizeLogValue(raw))
 		return ""
 	}
-	// Normalize to scheme://host[:port] with no path/query.
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
@@ -1662,7 +1669,7 @@ func registerAndConnect(ctx context.Context, token, controllerURL string, trustS
 	}
 
 	// Attempt cert-reuse reconnect (skips HTTP registration on restart).
-	tc, reconnErr := tryReconnectWithStoredIdentity(ctx, certStoreDir, token, trustSrc, runtimeCfg, publicBeta, logger)
+	tc, reconnErr := tryReconnectWithStoredIdentity(ctx, certStoreDir, token, controllerURL, trustSrc, runtimeCfg, publicBeta, logger)
 	if tc != nil {
 		clearReadmissionState(certStoreDir)
 		return tc, nil
@@ -1681,51 +1688,8 @@ func registerAndConnect(ctx context.Context, token, controllerURL string, trustS
 		return registerAsClone(ctx, certStoreDir, token, controllerURL, trustSrc, installCAPEM, priorCAPinFingerprint, ks, runtimeCfg, publicBeta, logger)
 	}
 
-	// Re-admission (Issue #4532): a steward is never left unable to get back in.
-	// Whenever its stored identity fails — refused by the controller, locally
-	// unusable (e.g. an expired client certificate), or unreachable for the whole
-	// connect budget — it asks the controller to re-admit this device, proving it
-	// with its device key. Tenant policy decides whether that is granted at once
-	// or queued for operator approval; the stored identity is kept until a
-	// replacement is issued, and the next cycle tries it again first.
-	if reconnErr != nil {
-		logger.Warn("Stored-identity reconnect failed; requesting re-admission with the device key",
-			"error", logging.SanitizeLogValue(reconnErr.Error()))
-		unreachable := errors.Is(reconnErr, errStoredIdentityUnreachable)
-		if ks == nil || ks.DeviceID() == "" {
-			if unreachable {
-				return nil, reconnErr
-			}
-		} else if unreachable && !hasOpenReadmission(certStoreDir) && !unreachableReadmission.due(certStoreDir, time.Now()) {
-			// An unreachable control plane files new re-admission requests on a
-			// jittered, hourly pace: across a fleet-wide outage every steward would
-			// otherwise re-admit together every budget cycle. A refusal is never
-			// paced, nor is collecting a request already filed.
-			return nil, reconnErr
-		} else {
-			storedID, _ := loadIdentity(certStoreDir)
-			tc, readmitErr := readmitWithDeviceKey(ctx, storedID, ks, certStoreDir, token, controllerURL, trustSrc, installCAPEM, runtimeCfg, publicBeta, logger)
-			switch {
-			case readmitErr == nil:
-				clearReadmissionState(certStoreDir)
-				return tc, nil
-			case errors.Is(readmitErr, registration.ErrRefreshPending),
-				errors.Is(readmitErr, registration.ErrRefreshRejected),
-				errors.Is(readmitErr, errStoredIdentityUnreachable):
-				// errStoredIdentityUnreachable here: re-admission issued and stored a
-				// new identity but its connect failed; the next cycle tries it first.
-				return nil, readmitErr
-			case errors.Is(readmitErr, registration.ErrRefreshUnknownDevice):
-				logger.Warn("Controller has no record of this device; registering with the configured token")
-			case errors.Is(reconnErr, errStoredIdentityUnreachable):
-				// Neither the control plane nor the re-admission endpoint answered:
-				// retry the stored identity on the next cycle.
-				return nil, fmt.Errorf("%w; re-admission unavailable: %v", reconnErr, readmitErr)
-			default:
-				logger.Warn("Re-admission failed; registering with the configured token",
-					"error", logging.SanitizeLogValue(readmitErr.Error()))
-			}
-		}
+	if tc, handled, err := cp.readmitAfterReconnectFailure(ctx, reconnErr); handled {
+		return tc, err
 	}
 
 	return registerNewDevice(ctx, certStoreDir, token, controllerURL, trustSrc, installCAPEM, priorCAPinFingerprint, ks, "", runtimeCfg, publicBeta, logger)
@@ -1853,7 +1817,7 @@ func seedRegistrationHost(regReq *registration.RegistrationRequest) {
 func resumePendingRegistration(
 	ctx context.Context,
 	httpClient *registration.HTTPClient,
-	certStoreDir, token string,
+	certStoreDir, token, controllerURL string,
 	pollTimeout time.Duration,
 	trustSrc TrustSource,
 	installCAPEM, priorCAPinFingerprint string,
@@ -1902,7 +1866,7 @@ func resumePendingRegistration(
 			if approved != nil {
 				enrichApprovedWithDeviceIdentity(approved, ks)
 				_ = clearPendingState(certStoreDir)
-				tc, err := connectWithApprovedRegistration(ctx, *approved, certStoreDir, token, trustSrc, installCAPEM, priorCAPinFingerprint, runtimeCfg, publicBeta, logger)
+				tc, err := connectWithApprovedRegistration(ctx, *approved, certStoreDir, token, controllerURL, trustSrc, installCAPEM, priorCAPinFingerprint, runtimeCfg, publicBeta, logger)
 				return tc, true, err
 			}
 			// approved == nil: pending record expired (HTTP 410); fall through to fresh registration.
@@ -1946,7 +1910,7 @@ func registerWithToken(
 
 	pollTimeout := registrationPollTimeout(runtimeCfg)
 
-	if tc, handled, err := resumePendingRegistration(ctx, httpClient, certStoreDir, token, pollTimeout, trustSrc, installCAPEM, priorCAPinFingerprint, ks, runtimeCfg, publicBeta, logger); handled {
+	if tc, handled, err := resumePendingRegistration(ctx, httpClient, certStoreDir, token, controllerURL, pollTimeout, trustSrc, installCAPEM, priorCAPinFingerprint, ks, runtimeCfg, publicBeta, logger); handled {
 		return tc, err
 	}
 
@@ -1969,40 +1933,9 @@ func registerWithToken(
 	}
 
 	if pendingResp != nil {
-		// Controller returned HTTP 202: registration is pending operator approval.
-		// Persist the pending_id so restarts resume this record rather than creating
-		// a duplicate (Issue #1899).
-		logger.Info("Registration is pending operator approval — polling for approval",
-			"pending_id", logging.SanitizeLogValue(pendingResp.PendingID),
-			"steward_id", logging.SanitizeLogValue(pendingResp.StewardID),
-			"tenant_id", logging.SanitizeLogValue(pendingResp.TenantID))
-		// Persist the private key generated for this CSR alongside the pending ID
-		// (Issue #3780 follow-up) so a restart during the quarantine poll window can
-		// resume this same key rather than losing the ability to pair an eventually
-		// claimed certificate with a usable identity.
-		pendingKeyPEM, pendingKeyErr := httpClient.PendingClientKeyPEM()
-		if pendingKeyErr != nil {
-			logger.Warn("Failed to retrieve steward private key for pending-registration persistence; a restart during quarantine will require re-registration",
-				"error", logging.SanitizeLogValue(pendingKeyErr.Error()))
-		}
-		if saveErr := savePendingState(certStoreDir, PendingState{PendingID: pendingResp.PendingID, ClientKeyPEM: pendingKeyPEM}); saveErr != nil {
-			logger.Warn("Failed to persist pending registration ID; restart will re-register", "error", saveErr)
-		}
-		approved, pollErr := pollForApproval(ctx, httpClient, pendingResp.PendingID, token,
-			pollTimeout, 5*time.Second, 60*time.Second, logger)
-		if pollErr != nil {
-			// A stop mid-poll keeps the pending registration (see the resume path).
-			clearPendingUnlessStopped(ctx, certStoreDir)
-			return nil, pollErr
-		}
-		if approved == nil {
-			// 410 immediately after registration — controller record vanished unexpectedly.
-			_ = clearPendingState(certStoreDir)
-			return nil, fmt.Errorf("registration approval timed out after %s; re-run with a fresh token if needed", pollTimeout)
-		}
-		enrichApprovedWithDeviceIdentity(approved, ks)
-		_ = clearPendingState(certStoreDir)
-		return connectWithApprovedRegistration(ctx, *approved, certStoreDir, token, trustSrc, installCAPEM, priorCAPinFingerprint, runtimeCfg, publicBeta, logger)
+		return connectParams{certStoreDir: certStoreDir, token: token, controllerURL: controllerURL, trustSrc: trustSrc,
+			installCAPEM: installCAPEM, priorCAPin: priorCAPinFingerprint, ks: ks, runtimeCfg: runtimeCfg,
+			publicBeta: publicBeta, logger: logger}.awaitPendingApproval(ctx, httpClient, pendingResp, pollTimeout)
 	}
 
 	// Immediate approval (HTTP 200): proceed directly to transport setup.
@@ -2025,7 +1958,7 @@ func registerWithToken(
 		IssuerChain:      regResp.IssuerChain,
 	}
 	enrichApprovedWithDeviceIdentity(&bundle, ks)
-	return connectWithApprovedRegistration(ctx, bundle, certStoreDir, token, trustSrc, installCAPEM, priorCAPinFingerprint, runtimeCfg, publicBeta, logger)
+	return connectWithApprovedRegistration(ctx, bundle, certStoreDir, token, controllerURL, trustSrc, installCAPEM, priorCAPinFingerprint, runtimeCfg, publicBeta, logger)
 }
 
 // pollForApproval polls GET /api/v1/registration/status/{pendingID} with exponential
@@ -2126,7 +2059,7 @@ func pollForApproval(
 func connectWithApprovedRegistration(
 	ctx context.Context,
 	reg approvedRegistration,
-	certStoreDir, token string,
+	certStoreDir, token, controllerURL string,
 	trustSrc TrustSource,
 	installCAPEM string,
 	priorCAPinFingerprint string,
@@ -2197,7 +2130,7 @@ func connectWithApprovedRegistration(
 
 	transportClient, err := client.NewTransportClient(&client.TransportConfig{
 		ControllerURL:                   reg.TransportAddress,
-		ControllerHTTPSBaseURL:          resolveControllerHTTPSBaseURL(logger),
+		ControllerHTTPSBaseURL:          resolveControllerHTTPSBaseURL(controllerURL, logger),
 		RegistrationToken:               token,
 		CACertPEM:                       reg.CACert,
 		ClientCertPEM:                   reg.ClientCert,
@@ -2445,7 +2378,7 @@ func checkStoredIdentityUsable(id *StewardIdentity, trustSrc TrustSource) error 
 // errStoredIdentityUnreachable when the controller could not be reached (retry
 // the stored identity), otherwise for a rejected or locally unusable identity
 // (fall back to refresh or registration).
-func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token string, trustSrc TrustSource, runtimeCfg stewardconfig.StewardConfig, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
+func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, controllerURL string, trustSrc TrustSource, runtimeCfg stewardconfig.StewardConfig, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
 	id, err := loadIdentity(certStoreDir)
 	if err != nil {
 		// corrupt/unreadable identity: log and treat as absent so the caller falls through
@@ -2460,22 +2393,9 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token str
 		return nil, err
 	}
 
-	// Load the cert manager from the existing cert store.
-	certMgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath:    certStoreDir,
-		LoadExistingCA: true,
-	})
+	certMgr, err := loadStoredCertManager(certStoreDir)
 	if err != nil {
-		return nil, fmt.Errorf("cert store not loadable: %w", err)
-	}
-
-	// Require at least one valid (non-expired) client cert in the store.
-	certs, err := certMgr.ListCertificates()
-	if err != nil {
-		return nil, fmt.Errorf("cert list unavailable: %w", err)
-	}
-	if !hasValidClientCert(certs) {
-		return nil, fmt.Errorf("no valid client certificate found in cert store")
+		return nil, err
 	}
 
 	logger.Info("Stored identity and cert found; reconnecting without HTTP registration",
@@ -2496,14 +2416,15 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token str
 	dnaAdapterReconnect := newDNACollectorAdapter(logger, nil)
 
 	dials := storedIdentityDialer{
-		token:        token,
-		publicBeta:   publicBeta,
-		certStoreDir: certStoreDir,
-		certMgr:      certMgr,
-		secretStore:  secretStore,
-		runtimeCfg:   runtimeCfg,
-		dnaAdapter:   dnaAdapterReconnect,
-		logger:       logger,
+		token:         token,
+		controllerURL: controllerURL,
+		publicBeta:    publicBeta,
+		certStoreDir:  certStoreDir,
+		certMgr:       certMgr,
+		secretStore:   secretStore,
+		runtimeCfg:    runtimeCfg,
+		dnaAdapter:    dnaAdapterReconnect,
+		logger:        logger,
 	}
 	transportClient, err := connectStoredIdentityWithFallback(id, func(addr string) (*client.TransportClient, error) {
 		return dials.connect(ctx, id, addr)
@@ -2543,14 +2464,15 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token str
 // storedIdentityDialer carries the process-level dependencies a stored-identity
 // reconnect needs to build a transport client for any controller address.
 type storedIdentityDialer struct {
-	token        string
-	publicBeta   bool
-	certStoreDir string
-	certMgr      *cert.Manager
-	secretStore  secretsif.SecretStore
-	runtimeCfg   stewardconfig.StewardConfig
-	dnaAdapter   *dnaCollectorAdapter
-	logger       logging.Logger
+	token         string
+	controllerURL string
+	publicBeta    bool
+	certStoreDir  string
+	certMgr       *cert.Manager
+	secretStore   secretsif.SecretStore
+	runtimeCfg    stewardconfig.StewardConfig
+	dnaAdapter    *dnaCollectorAdapter
+	logger        logging.Logger
 }
 
 // connect builds a transport client for addr with the stored identity and
@@ -2590,7 +2512,7 @@ func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, 
 func (d storedIdentityDialer) baseConfig(id *StewardIdentity, addr string) *client.TransportConfig {
 	return &client.TransportConfig{
 		ControllerURL:          addr,
-		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(d.logger),
+		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(d.controllerURL, d.logger),
 		RegistrationToken:      d.token,
 		CACertPEM:              id.CACertPEM,
 		ServerCertPEM:          id.ServerCertPEM,
@@ -2887,7 +2809,7 @@ func readmitWithDeviceKey(
 	if err != nil {
 		return nil, err
 	}
-	tc, err := connectWithApprovedRegistration(ctx, cred.bundle, certStoreDir, token, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, runtimeCfg, publicBeta, logger)
+	tc, err := connectWithApprovedRegistration(ctx, cred.bundle, certStoreDir, token, controllerURL, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, runtimeCfg, publicBeta, logger)
 	if adopted {
 		// The identity is rewritten under the old steward ID before connecting,
 		// so the link is complete: this device now runs as the old steward.
