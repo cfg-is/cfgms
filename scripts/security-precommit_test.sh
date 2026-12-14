@@ -17,7 +17,10 @@
 # allowlist, .gitleaksignore, gitleaks:allow, no base config).
 #
 # The fake credential is generated at run time from /dev/urandom in the
-# scratch repositories; no token-shaped string is stored in this file.
+# scratch repositories; no token-shaped string is stored in this file. A token
+# holding a stopword of the base .gitleaks.toml (gitleaks drops such a finding)
+# is never used: the stopwords are read from that file, and the suite fails
+# before any fixture when they cannot be read.
 #
 # Needs gitleaks. Without it the suite exits 3 (skip), except under
 # CFGMS_VALIDATOR=1, where gitleaks is required and its absence fails.
@@ -51,13 +54,82 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 unset CFGMS_BASE_BRANCH
 
-# fake_token prints a random string in the shape of a GitHub personal access
-# token (a default gitleaks rule). It is generated here, never stored.
-fake_token() {
-    local raw
-    raw=$(head -c 96 /dev/urandom | base64 | tr -d '\n' | LC_ALL=C tr -dc 'A-Za-z0-9')
-    printf '%s_%s' "ghp" "${raw:0:36}"
+# read_stopwords FILE prints, one per line and in lower case, the stopwords of
+# the top-level [allowlist] table of a gitleaks config. It fails when the file
+# cannot be read or the list is missing or empty.
+read_stopwords() {
+    local words
+    [[ -r "$1" ]] || return 1
+    words=$(awk '
+        /^[[:space:]]*\[/ && !in_list {
+            in_allowlist = ($0 ~ /^[[:space:]]*\[allowlist\][[:space:]]*(#.*)?$/)
+        }
+        in_allowlist && !in_list && /^[[:space:]]*stopwords[[:space:]]*=[[:space:]]*\[/ {
+            in_list = 1
+            sub(/^[^[]*\[/, "")
+        }
+        in_list {
+            # Walk the line: a quoted string is a word, # starts a comment
+            # (the rest of the line), and ] closes the list.
+            line = $0
+            while (match(line, /"[^"]*"|\047[^\047]*\047|#|\]/)) {
+                tok = substr(line, RSTART, RLENGTH)
+                if (tok == "#") break
+                if (tok == "]") { in_list = 0; break }
+                word = substr(tok, 2, length(tok) - 2)
+                if (word != "") print word
+                line = substr(line, RSTART + RLENGTH)
+            }
+        }
+    ' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]') || return 1
+    [[ -n "$words" ]] || return 1
+    printf '%s\n' "$words"
 }
+
+# has_stopword STRING succeeds when STRING, in lower case, contains one of
+# STOPWORDS, the comparison gitleaks makes before it drops a finding.
+has_stopword() {
+    local lower word
+    lower=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    while IFS= read -r word; do
+        [[ -n "$word" && "$lower" == *"$word"* ]] && return 0
+    done <<<"$STOPWORDS"
+    return 1
+}
+
+# fake_token prints a random string in the shape of a GitHub personal access
+# token (a default gitleaks rule). It is generated here, never stored. A token
+# holding a stopword is drawn again; without stopwords it prints nothing and
+# fails.
+fake_token() {
+    local raw token tries=0
+    if [[ -z "${STOPWORDS:-}" ]]; then
+        echo "fake_token: no gitleaks stopwords loaded; refusing to make a token" >&2
+        return 1
+    fi
+    while [[ $tries -lt 100 ]]; do
+        tries=$((tries + 1))
+        raw=$(head -c 96 /dev/urandom | base64 | tr -d '\n' | LC_ALL=C tr -dc 'A-Za-z0-9')
+        token=$(printf '%s_%s' "ghp" "${raw:0:36}")
+        if ! has_stopword "$token"; then
+            printf '%s' "$token"
+            return 0
+        fi
+    done
+    echo "fake_token: every token drawn held a gitleaks stopword" >&2
+    return 1
+}
+
+if ! STOPWORDS=$(read_stopwords "$REPO_ROOT/.gitleaks.toml"); then
+    echo "[FAIL] could not read the [allowlist] stopwords from $REPO_ROOT/.gitleaks.toml; no fake token is made without them"
+    exit 1
+fi
+# The self-check below runs a copy of this script against a config without
+# stopwords and needs only the load above. It asks for that with an argument,
+# not an environment variable, so a stray export cannot skip the fixtures.
+if [[ "${1:-}" == "--stopword-load-only" ]]; then
+    exit 0
+fi
 
 # new_clone prints a clone of a fresh origin whose develop carries the target's
 # inputs; the clone is on branch feature at origin/develop. With the argument
@@ -319,6 +391,99 @@ test_allowlisted_path_passes() {
         echo "$OUT" | tail -15 | sed 's/^/    /'
     fi
 }
+
+# --- Self-check of the stopword filter (before any fixture) -----------------
+# None of the strings below is token-shaped.
+
+selfcheck_stopword_filter() {
+    if has_stopword "xxTeStxx"; then
+        _pass "self-check: a string holding a stopword in mixed case is refused"
+    else
+        _fail "self-check: has_stopword accepted xxTeStxx"
+    fi
+    if has_stopword "XXMOCKXX"; then
+        _pass "self-check: a string holding a stopword in upper case is refused"
+    else
+        _fail "self-check: has_stopword accepted XXMOCKXX"
+    fi
+    if ! has_stopword "xxqzqzxx"; then
+        _pass "self-check: a string with no stopword is accepted"
+    else
+        _fail "self-check: has_stopword refused xxqzqzxx"
+    fi
+    local tok
+    tok=$(fake_token)
+    if [[ -n "$tok" ]] && ! has_stopword "$tok"; then
+        _pass "self-check: fake_token returns a token with no stopword"
+    else
+        _fail "self-check: fake_token returned an empty token or one holding a stopword"
+    fi
+    # Every character a token can hold is a stopword here, so every draw must
+    # be refused: fake_token gives up and prints nothing.
+    local rc=0 every
+    every=$(printf '%s\n' 0 1 2 3 4 5 6 7 8 9 a b c d e f g h i j k l m n o p q r s t u v w x y z _)
+    tok=$(STOPWORDS="$every" fake_token 2>/dev/null) || rc=$?
+    if [[ $rc -ne 0 && -z "$tok" ]]; then
+        _pass "self-check: fake_token never returns a token that holds a stopword"
+    else
+        _fail "self-check: fake_token returned a token holding a stopword (rc=$rc)"
+    fi
+}
+
+# The stopwords cannot be read: the reader fails, fake_token makes no token,
+# and the suite stops before any fixture.
+selfcheck_unreadable_stopwords() {
+    local dir out rc
+    dir="$(mktemp -d "$SCRATCH/stopwords.XXXXXX")"
+    printf '[allowlist]\npaths = []\n' >"$dir/none.toml"
+    printf '[allowlist]\nstopwords = []\n' >"$dir/empty.toml"
+    printf '[[rules]]\nid = "r"\n[rules.allowlist]\nstopwords = ["xx"]\n[allowlist]\npaths = []\n' >"$dir/rule-only.toml"
+    # A ] inside a comment does not end the list early.
+    printf '[allowlist]\nstopwords = [\n    "aa", # was [bb]\n    # "cc"\n    "dd",\n]\n' >"$dir/comments.toml"
+    out=$(read_stopwords "$dir/comments.toml" | tr '\n' ' ') || true
+    if [[ "$out" == "aa dd " ]]; then
+        _pass "self-check: read_stopwords reads every word of a list with comments"
+    else
+        _fail "self-check: read_stopwords read [$out] from a list with comments"
+    fi
+    local f
+    for f in missing none empty rule-only; do
+        if read_stopwords "$dir/$f.toml" >/dev/null; then
+            _fail "self-check: read_stopwords accepted a config with no [allowlist] stopwords ($f)"
+        else
+            _pass "self-check: read_stopwords fails on a config with no [allowlist] stopwords ($f)"
+        fi
+    done
+
+    rc=0
+    out=$(STOPWORDS="" fake_token 2>/dev/null) || rc=$?
+    if [[ $rc -ne 0 && -z "$out" ]]; then
+        _pass "self-check: fake_token makes no token when no stopwords are loaded"
+    else
+        _fail "self-check: fake_token made a token without stopwords (rc=$rc)"
+    fi
+
+    # The whole suite, from a copy whose repository root has a .gitleaks.toml
+    # without the stopwords list, fails at load.
+    mkdir -p "$dir/repo/scripts"
+    cp "${BASH_SOURCE[0]}" "$dir/repo/scripts/security-precommit_test.sh"
+    sed 's/^stopwords[[:space:]]*=/stopwords_removed =/' "$REPO_ROOT/.gitleaks.toml" >"$dir/repo/.gitleaks.toml"
+    if ! grep -q '^stopwords_removed =' "$dir/repo/.gitleaks.toml"; then
+        _fail "self-check setup: the stopwords key edit did not apply"
+        return
+    fi
+    rc=0
+    out=$(bash "$dir/repo/scripts/security-precommit_test.sh" --stopword-load-only 2>&1) || rc=$?
+    if [[ $rc -eq 1 && "$out" == *"could not read the [allowlist] stopwords"* ]]; then
+        _pass "self-check: the suite fails when .gitleaks.toml has no stopwords list"
+    else
+        _fail "self-check: the suite did not fail without a stopwords list (rc=$rc)"
+        echo "$out" | tail -5 | sed 's/^/    /'
+    fi
+}
+
+selfcheck_stopword_filter
+selfcheck_unreadable_stopwords
 
 test_clean_change_passes
 test_secret_added_then_removed
