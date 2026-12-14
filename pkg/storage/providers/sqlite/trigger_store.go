@@ -57,7 +57,10 @@ func (s *SQLiteTriggerStore) Close() error {
 }
 
 // StoreTrigger creates or updates a trigger record using an upsert.
-// The record must have non-empty ID and TenantID.
+// The record must have non-empty ID and TenantID. The stored updated_at is read and the
+// record written in one BEGIN IMMEDIATE transaction, so the new updated_at is later than
+// the one it replaces (business.NextTriggerUpdatedAt). The value is computed in Go, not
+// in SQL: updated_at is RFC3339Nano text, which does not compare in time order.
 func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.TriggerRecord) error {
 	if record == nil {
 		return fmt.Errorf("sqlite: trigger record cannot be nil")
@@ -74,14 +77,49 @@ func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.
 		return fmt.Errorf("sqlite: failed to marshal webhook_method: %w", err)
 	}
 
+	// A BEGIN IMMEDIATE that meets another writer's lock rolls back whole, so a retry
+	// reads the stored updated_at again.
+	var updatedAt time.Time
+	err = retryOnBusy(ctx, func() error {
+		return inImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			var err error
+			updatedAt, err = storeTriggerOnConn(ctx, conn, record, methodJSON)
+			return err
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: failed to store trigger %s: %w", record.ID, err)
+	}
+	record.UpdatedAt = updatedAt
+	return nil
+}
+
+// storeTriggerOnConn reads the stored updated_at and writes record on conn, inside the
+// caller's transaction. It returns the updated_at it wrote; record.UpdatedAt is left for
+// the caller to set once the transaction has committed.
+func storeTriggerOnConn(ctx context.Context, conn *sql.Conn, record *business.TriggerRecord, methodJSON string) (time.Time, error) {
+	var stored time.Time
+	var storedStr string
+	switch err := conn.QueryRowContext(ctx, `SELECT updated_at FROM triggers WHERE id = ?`, record.ID).Scan(&storedStr); {
+	case err == nil:
+		// Every write stores formatTime text. A value that does not parse reads as the
+		// zero time here and in every reader (scanTriggerRow), so now still differs from
+		// what other nodes hold, and the write repairs the row.
+		stored = parseTime(storedStr)
+	case errors.Is(err, sql.ErrNoRows):
+		// No record yet: a first write stores now.
+	default:
+		return time.Time{}, err
+	}
+
 	now := nowUTC()
 	if record.CreatedAt.IsZero() {
 		record.CreatedAt = now
 	}
-	record.UpdatedAt = now
+	updatedAt := business.NextTriggerUpdatedAt(stored, now)
 
 	// Use INSERT OR REPLACE for upsert semantics.
-	_, err = s.db.ExecContext(ctx, `
+	_, err := conn.ExecContext(ctx, `
 		INSERT OR REPLACE INTO triggers
 			(id, tenant_id, name, type, status, workflow_name,
 			 created_at, updated_at,
@@ -96,7 +134,7 @@ func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.
 		record.Status,
 		record.WorkflowName,
 		formatTime(record.CreatedAt),
-		formatTime(record.UpdatedAt),
+		formatTime(updatedAt),
 		record.WebhookPath,
 		methodJSON,
 		record.BearerTokenRef,
@@ -106,10 +144,7 @@ func (s *SQLiteTriggerStore) StoreTrigger(ctx context.Context, record *business.
 		record.BasicCredentialRef,
 		record.ConfigPayload,
 	)
-	if err != nil {
-		return fmt.Errorf("sqlite: failed to store trigger %s: %w", record.ID, err)
-	}
-	return nil
+	return updatedAt, err
 }
 
 // GetTrigger retrieves a trigger by ID. Returns ErrTriggerNotFound when absent.

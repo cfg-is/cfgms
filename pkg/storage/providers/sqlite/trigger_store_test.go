@@ -4,6 +4,8 @@ package sqlite_test
 
 import (
 	"context"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -290,6 +292,83 @@ func TestSQLiteTriggerStore_ListTriggers_Empty(t *testing.T) {
 	results, err := store.ListTriggers(ctx, business.TriggerStoreFilter{})
 	require.NoError(t, err)
 	assert.Empty(t, results)
+}
+
+// TestSQLiteTriggerStore_StoreTriggerUpdatedAtAdvances: a write stores an updated_at
+// later than the stored one, even when the stored value is ahead of this writer's clock,
+// so another node's reconcile and a fire record's conditional write see the change.
+func TestSQLiteTriggerStore_StoreTriggerUpdatedAtAdvances(t *testing.T) {
+	dir := t.TempDir()
+	p := sqlite.NewSQLiteProvider(dir)
+	created, err := p.CreateTriggerStore(map[string]interface{}{"path": filepath.Join(dir, "triggers.db")})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = created.Close() })
+	store := created.(*sqlite.SQLiteTriggerStore)
+	ctx := context.Background()
+
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("adv-1", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "adv-1")
+	require.NoError(t, err)
+	future := time.Now().UTC().Add(time.Hour)
+	ok, err := store.UpdateTriggerState(ctx, "adv-1", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rec := testTriggerRecord("adv-1", "tenant-a")
+	rec.Name = "renamed"
+	require.NoError(t, store.StoreTrigger(ctx, rec))
+	got, err := store.GetTrigger(ctx, "adv-1")
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", got.Name)
+	assert.True(t, got.UpdatedAt.After(future), "updated_at %s must be after the stored %s", got.UpdatedAt, future)
+	assert.True(t, rec.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
+}
+
+// TestSQLiteTriggerStore_ConcurrentStoreTriggerUpdatedAtDistinct: writers on two pools
+// over one file store the same trigger at once; every write succeeds and every write
+// stores an updated_at no other write stored.
+func TestSQLiteTriggerStore_ConcurrentStoreTriggerUpdatedAtDistinct(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "triggers.db")
+	stores := make([]*sqlite.SQLiteTriggerStore, 2)
+	for i := range stores {
+		created, err := sqlite.NewSQLiteProvider(dir).CreateTriggerStore(map[string]interface{}{"path": path})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = created.Close() })
+		stores[i] = created.(*sqlite.SQLiteTriggerStore)
+	}
+	ctx := context.Background()
+	const writers, writes = 6, 10
+	stamps := make(chan time.Time, writers*writes)
+	errs := make(chan error, writers*writes)
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(store *sqlite.SQLiteTriggerStore) {
+			defer wg.Done()
+			for i := 0; i < writes; i++ {
+				rec := testTriggerRecord("conc-1", "tenant-a")
+				if err := store.StoreTrigger(ctx, rec); err != nil {
+					errs <- err
+					continue
+				}
+				stamps <- rec.UpdatedAt
+			}
+		}(stores[w%len(stores)])
+	}
+	wg.Wait()
+	close(stamps)
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	seen := make(map[string]bool, writers*writes)
+	for ts := range stamps {
+		key := ts.UTC().Format(time.RFC3339Nano)
+		assert.False(t, seen[key], "updated_at %s stored twice", key)
+		seen[key] = true
+	}
+	assert.Len(t, seen, writers*writes)
 }
 
 // TestSQLiteTriggerStore_UpdateTriggerState: the conditional update changes only status

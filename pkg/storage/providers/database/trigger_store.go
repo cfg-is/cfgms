@@ -78,7 +78,9 @@ func (s *DatabaseTriggerStore) Close() error {
 }
 
 // StoreTrigger creates or updates a trigger record using upsert semantics.
-// The record must have non-empty ID and TenantID.
+// The record must have non-empty ID and TenantID. The upsert stores an updated_at later
+// than the one it replaces (business.NextTriggerUpdatedAt, applied atomically in SQL) and
+// record.UpdatedAt is set to the stored value.
 func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *business.TriggerRecord) error {
 	if record == nil {
 		return fmt.Errorf("database: trigger record cannot be nil")
@@ -94,14 +96,15 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 	if record.CreatedAt.IsZero() {
 		record.CreatedAt = now
 	}
-	record.UpdatedAt = now
 
 	methodJSON, err := json.Marshal(record.WebhookMethod)
 	if err != nil {
 		return fmt.Errorf("database: failed to marshal webhook_method for trigger %s: %w", record.ID, err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	// The GREATEST step matches business.TriggerUpdatedAtStep.
+	var stored time.Time
+	err = s.db.QueryRowContext(ctx, `
 		INSERT INTO cfgms_triggers
 			(id, tenant_id, name, type, status, workflow_name,
 			 created_at, updated_at,
@@ -115,7 +118,7 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 			type               = EXCLUDED.type,
 			status             = EXCLUDED.status,
 			workflow_name      = EXCLUDED.workflow_name,
-			updated_at         = EXCLUDED.updated_at,
+			updated_at         = GREATEST(EXCLUDED.updated_at, cfgms_triggers.updated_at + interval '1 microsecond'),
 			webhook_path       = EXCLUDED.webhook_path,
 			webhook_method     = EXCLUDED.webhook_method,
 			bearer_token_ref   = EXCLUDED.bearer_token_ref,
@@ -123,7 +126,8 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 			apikey_ref         = EXCLUDED.apikey_ref,
 			basic_username_ref = EXCLUDED.basic_username_ref,
 			basic_password_ref = EXCLUDED.basic_password_ref,
-			config_payload     = EXCLUDED.config_payload`,
+			config_payload     = EXCLUDED.config_payload
+		RETURNING updated_at`,
 		record.ID,
 		record.TenantID,
 		record.Name,
@@ -131,7 +135,7 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 		record.Status,
 		record.WorkflowName,
 		record.CreatedAt,
-		record.UpdatedAt,
+		now,
 		record.WebhookPath,
 		methodJSON,
 		nullableString(record.BearerTokenRef),
@@ -140,10 +144,11 @@ func (s *DatabaseTriggerStore) StoreTrigger(ctx context.Context, record *busines
 		nullableString(record.BasicUsernameRef),
 		nullableString(record.BasicCredentialRef),
 		nullableBytes(record.ConfigPayload),
-	)
+	).Scan(&stored)
 	if err != nil {
 		return fmt.Errorf("database: failed to store trigger %s: %w", record.ID, err)
 	}
+	record.UpdatedAt = stored.UTC()
 	return nil
 }
 

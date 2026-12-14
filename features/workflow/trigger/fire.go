@@ -689,8 +689,10 @@ func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
 	stored.Stopped = &s
 	stored.Status = TriggerStatusInactive
 	// Microseconds: the PostgreSQL store keeps that precision, so this node's copy
-	// compares equal to what was written.
-	stored.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	// compares equal to what was written. stored.UpdatedAt is still the value as read, the
+	// one the conditional write replaces; the stop stores a later one so other nodes'
+	// reconcile sees it even within one clock tick.
+	stored.UpdatedAt = business.NextTriggerUpdatedAt(stored.UpdatedAt, time.Now().UTC().Truncate(time.Microsecond))
 	return true
 }
 
