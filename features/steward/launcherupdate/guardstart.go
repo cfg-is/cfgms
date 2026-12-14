@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-// Used by the Linux and macOS guard spawners; the Windows mechanism, in its
-// own slice, uses it there too.
-
-//go:build !windows
-
 package launcherupdate
 
 import (

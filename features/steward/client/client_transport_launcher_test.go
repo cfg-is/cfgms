@@ -403,9 +403,7 @@ func TestEnsureLauncherGuardAt(t *testing.T) {
 
 	require.NoError(t, launcherupdate.WritePending(p, launcherupdate.Pending{Version: placeVersion}))
 	// A pending change always has launchers/previous/ beside it.
-	prev := filepath.Dir(p.PreviousPath())
-	require.NoError(t, os.MkdirAll(prev, 0o755))
-	require.NoError(t, os.Chmod(prev, 0o755)) //nolint:gosec // test: the guard requires 0755 directories
+	trustedLauncherDirs(t, filepath.Dir(p.PreviousPath()))
 	require.NoError(t, ensureLauncherGuardAt(context.Background(), p, sp))
 	exe, err := os.Executable()
 	require.NoError(t, err)

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -89,8 +88,7 @@ func newPlaceFixture(t *testing.T) placeFixture {
 	// The launcher root exists on an installed steward, root-owned and 0755
 	// whatever the test process's umask is.
 	require.NoError(t, os.MkdirAll(f.p.Root, 0o755))
-	// launchers\ and previous\ that Place creates inherit the root's ACL on
-	// Windows.
+	// On Windows Place gives launchers\ and previous\ their owner and ACL.
 	trustTestDir(t, f.p.Root)
 	require.NoError(t, os.MkdirAll(filepath.Join(f.p.Root, "versions"), 0o755))
 	trustTestDir(t, filepath.Join(f.p.Root, "versions"))
@@ -119,16 +117,6 @@ func (f placeFixture) request(version, running string) PlaceRequest {
 	}
 }
 
-// skipIfInstallUnsupported skips once Place reached the per-OS move into the
-// fixed path on an OS whose installAtFixedPath is not built yet (Windows, until
-// its rename-aside mechanism lands). Everything before the move already ran.
-func skipIfInstallUnsupported(t *testing.T, err error) {
-	t.Helper()
-	if errors.Is(err, ErrUnsupported) {
-		t.Skip("installAtFixedPath is not built for this OS yet (ADR-013 Amendment 1 point 6 mechanism pending)")
-	}
-}
-
 // assertNothingPlaced proves a refused placement left the running launcher,
 // the launcher root and the guard alone.
 func assertNothingPlaced(t *testing.T, f placeFixture, sp *recordingSpawner) {
@@ -147,7 +135,6 @@ func TestPlace_PlacesStagesKeepsPreviousAndSpawnsGuard(t *testing.T) {
 	sp := &recordingSpawner{}
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
-	skipIfInstallUnsupported(t, err)
 	require.NoError(t, err)
 
 	staged, err := f.p.StagedPath("v1.1.0")
@@ -220,7 +207,6 @@ func TestPlace_DowngradeRule(t *testing.T) {
 		req := f.request("v0.9.0", "v1.0.0")
 		req.DowngradeAuthorized = true
 		err := Place(context.Background(), f.p, req, sp, fixedNow)
-		skipIfInstallUnsupported(t, err)
 		require.NoError(t, err)
 		fixed, err := os.ReadFile(f.p.LauncherPath)
 		require.NoError(t, err)
@@ -231,7 +217,6 @@ func TestPlace_DowngradeRule(t *testing.T) {
 		f := newPlaceFixture(t)
 		sp := &recordingSpawner{}
 		err := Place(context.Background(), f.p, f.request("v0.1.0", ""), sp, fixedNow)
-		skipIfInstallUnsupported(t, err)
 		require.NoError(t, err)
 		pending, err := ReadPending(f.p)
 		require.NoError(t, err)
@@ -280,7 +265,6 @@ func TestPlace_SameVersionDifferentBytesIsReplaced(t *testing.T) {
 	sp := &recordingSpawner{}
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.1.0"), sp, fixedNow)
-	skipIfInstallUnsupported(t, err)
 	require.NoError(t, err)
 	fixed, err := os.ReadFile(f.p.LauncherPath)
 	require.NoError(t, err)
@@ -306,7 +290,6 @@ func TestPlace_SpawnFailureRestoresPreviousAndRemovesPending(t *testing.T) {
 			sp := &recordingSpawner{err: spawnErr}
 
 			err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
-			skipIfInstallUnsupported(t, err)
 			require.ErrorIs(t, err, spawnErr)
 
 			fixed, readErr := os.ReadFile(f.p.LauncherPath)
@@ -382,7 +365,6 @@ func TestPlace_WritesPendingBeforeTheMove(t *testing.T) {
 	})
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
-	skipIfInstallUnsupported(t, err)
 	require.NoError(t, err)
 
 	require.NotNil(t, atMove, "pending.json must exist when the launcher is moved into the fixed path")
@@ -420,7 +402,6 @@ func TestPlace_CrashAfterTheMoveLeavesAGuardableChange(t *testing.T) {
 		}()
 		placeErr = Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
 	}()
-	skipIfInstallUnsupported(t, placeErr)
 	require.NoError(t, placeErr, "Place must have stopped inside the move")
 
 	fixed, err := os.ReadFile(f.p.LauncherPath)
@@ -473,7 +454,6 @@ func TestPlace_PreflightsBeforeTheGuardStarts(t *testing.T) {
 	sp := &recordingSpawner{}
 
 	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
-	skipIfInstallUnsupported(t, err)
 	require.NoError(t, err)
 	assert.Equal(t, []string{testStewardExe}, sp.preflighted())
 	assert.Equal(t, []string{testStewardExe}, sp.spawned())
@@ -493,9 +473,6 @@ func TestEnsureGuard_PreflightFailureStartsNoGuard(t *testing.T) {
 // TestEnsureGuard_UntrustedRootStartsNoGuard: a pending change on a launcher
 // root another account could change starts no guard.
 func TestEnsureGuard_UntrustedRootStartsNoGuard(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Windows trusted-directory check lands with the Windows launcher-guard mechanism; until then Windows refuses placement in Preflight")
-	}
 	f := newPlaceFixture(t)
 	sp := &recordingSpawner{}
 	f.pendingChange(t)

@@ -281,8 +281,15 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	if err := securePrivateDir(p.Dir()); err != nil {
 		return "", fmt.Errorf("launcherupdate: secure %s: %w", p.Dir(), err)
 	}
-	if err := ensureDirs0755(filepath.Dir(p.PreviousPath())); err != nil {
+	previous := filepath.Dir(p.PreviousPath())
+	if err := ensureDirs0755(previous); err != nil {
 		return "", err
+	}
+	// previous\ gets the private ACL and owner explicitly too (Windows): a
+	// directory takes its owner from the creating token, not from launchers\,
+	// and the guard trusts only a SYSTEM or Administrators owner.
+	if err := securePrivateDir(previous); err != nil {
+		return "", fmt.Errorf("launcherupdate: secure %s: %w", previous, err)
 	}
 	if err := checkTrustedDirs(p); err != nil {
 		return "", err

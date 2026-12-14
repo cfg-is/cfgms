@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 CFGMS Contributors
+
+//go:build windows
+
+package launcherupdate
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+// These tests drive the real Service Control Manager and Task Scheduler. They
+// always use throwaway names, never CFGMSSteward or \CFGMS\LauncherGuard, so a
+// run on a host with a live steward cannot disturb it.
+
+func TestWindowsProductionMechanismNames(t *testing.T) {
+	ciReportOnFailure(t)
+	c, ok := NewServiceController().(windowsServiceController)
+	require.True(t, ok)
+	assert.Equal(t, "CFGMSSteward", c.name)
+
+	s, ok := NewGuardSpawner().(windowsGuardSpawner)
+	require.True(t, ok)
+	assert.Equal(t, `\CFGMS\LauncherGuard`, s.taskName)
+	assert.Equal(t, DefaultPaths().Root, s.root)
+}
+
+func TestWindowsSchtasksPath(t *testing.T) {
+	ciReportOnFailure(t)
+	sysDir, err := windows.GetSystemDirectory()
+	mustNoError(t, err)
+	assert.Equal(t, filepath.Join(sysDir, "schtasks.exe"), schtasksPath())
+	mustNoError(t, requireRegularFile(schtasksPath()))
+}
+
+// longTempDir is t.TempDir with 8.3 short names (RUNNER~1) expanded, so the
+// guard path allowlist accepts paths under it.
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	short, err := windows.UTF16FromString(dir)
+	mustNoError(t, err)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(&short[0], &buf[0], uint32(len(buf)))
+	mustNoError(t, err)
+	return windows.UTF16ToString(buf[:n])
+}
+
+// TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError: deleting a task that
+// was never registered succeeds.
+func TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	name := fmt.Sprintf(`\CFGMSLauncherGuardTest_none_%d_%d`, os.Getpid(), time.Now().UnixNano())
+	assert.False(t, guardTaskRegistered(name))
+	mustNoError(t, deleteGuardTask(context.Background(), schtasksPath(), name))
+}
+
+func TestWindowsValidateGuardExe_IgnoresCase(t *testing.T) {
+	ciReportOnFailure(t)
+	root := `C:\Program Files\CFGMS`
+	mustNoError(t, validateWindowsGuardExe(root, `c:\program files\cfgms\VERSIONS\1.2.3\cfgms-steward.exe`))
+	require.Error(t, validateWindowsGuardExe(root, `C:\Program Files\CFGMS\cfgms-steward.exe`))
+	require.Error(t, validateWindowsGuardExe(root, `\\host\share\CFGMS\versions\1\cfgms-steward.exe`))
+}
+
+// throwawayServiceName creates a stopped, manual-start service whose binary
+// is this test binary in service-helper mode, and stops and deletes it at
+// cleanup.
+func throwawayService(t *testing.T) (string, *mgr.Service) {
+	t.Helper()
+	return throwawayServiceIgnoringStop(t, "-")
+}
+
+// throwawayServiceIgnoringStop is throwawayService whose helper ignores Stop
+// while the file ignoreStop exists ("-" for never). Cleanup removes the file
+// before it stops the service.
+func throwawayServiceIgnoringStop(t *testing.T, ignoreStop string) (string, *mgr.Service) {
+	t.Helper()
+	scm, err := mgr.Connect()
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = scm.Disconnect() })
+
+	name := fmt.Sprintf("CFGMSLauncherUpdateTest_%d_%d", os.Getpid(), time.Now().UnixNano())
+	exe, err := os.Executable()
+	mustNoError(t, err)
+	s, err := scm.CreateService(name, exe, mgr.Config{
+		StartType:   mgr.StartManual,
+		DisplayName: name,
+	}, helperSentinel, "service", ignoreStop)
+	mustNoError(t, err)
+	t.Cleanup(func() {
+		if ignoreStop != "-" {
+			_ = os.Remove(ignoreStop)
+		}
+		if st, err := s.Query(); err == nil && st.State != svc.Stopped {
+			_, _ = s.Control(svc.Stop)
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) {
+				if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		_ = s.Delete()
+		_ = s.Close()
+	})
+	return name, s
+}
+
+// runningPID waits until s is Running and returns its process id.
+func runningPID(t *testing.T, s *mgr.Service) uint32 {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		st, err := s.Query()
+		mustNoError(t, err)
+		if st.State == svc.Running && st.ProcessId != 0 {
+			return st.ProcessId
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("service did not reach Running within 30s (state %d)", st.State)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func testServiceController(name string) windowsServiceController {
+	return windowsServiceController{name: name, stopTimeout: 60 * time.Second, poll: 100 * time.Millisecond}
+}
+
+// TestRealWindowsServiceController_RestartRunsNewProcess: Restart on a running
+// service stops it through the SCM and starts it again; the service then runs
+// in a new process.
+func TestRealWindowsServiceController_RestartRunsNewProcess(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	name, s := throwawayService(t)
+	mustNoError(t, s.Start())
+	before := runningPID(t, s)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	mustNoError(t, testServiceController(name).Restart(ctx))
+
+	after := runningPID(t, s)
+	assert.NotEqual(t, before, after, "the restarted service runs in a new process")
+}
+
+// TestRealWindowsServiceController_TerminatesServiceThatIgnoresStop: a service
+// that does not stop within stopTimeout has its process terminated and is
+// started again in a new process.
+func TestRealWindowsServiceController_TerminatesServiceThatIgnoresStop(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	ignore := filepath.Join(t.TempDir(), "ignore-stop")
+	mustNoError(t, os.WriteFile(ignore, []byte("1"), 0o600))
+	name, s := throwawayServiceIgnoringStop(t, ignore)
+	mustNoError(t, s.Start())
+	before := runningPID(t, s)
+
+	c := windowsServiceController{name: name, stopTimeout: 2 * time.Second, poll: 100 * time.Millisecond, killWait: 30 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	mustNoError(t, c.Restart(ctx))
+
+	after := runningPID(t, s)
+	assert.NotEqual(t, before, after, "the hung service was terminated and runs in a new process")
+}
+
+// TestRealWindowsServiceController_StartsStoppedService: a service that is
+// already stopped is just started.
+func TestRealWindowsServiceController_StartsStoppedService(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	name, s := throwawayService(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	mustNoError(t, testServiceController(name).Restart(ctx))
+	assert.NotZero(t, runningPID(t, s))
+}
+
+// TestRealWindowsServiceController_MissingServiceFails: a service that does
+// not exist is an error, not a silent success.
+func TestRealWindowsServiceController_MissingServiceFails(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	name := fmt.Sprintf("CFGMSLauncherUpdateMissing_%d_%d", os.Getpid(), time.Now().UnixNano())
+	err := testServiceController(name).Restart(context.Background())
+	require.Error(t, err)
+}
+
+// throwawayTask returns a unique root-level task name and ends and deletes the
+// task at cleanup. release is the file whose presence lets the guard helper
+// exit; helperExe, when not empty, is the helper's executable, which cleanup
+// deletes once no process runs it any more (bounded), before t.TempDir
+// removes its directory.
+func throwawayTask(t *testing.T, release, helperExe string) string {
+	t.Helper()
+	name := fmt.Sprintf(`\CFGMSLauncherGuardTest_%d_%d`, os.Getpid(), time.Now().UnixNano())
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, []byte("release"), 0o600)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := deleteGuardTask(ctx, schtasksPath(), name); err != nil {
+			t.Errorf("delete throwaway task: %v", err)
+		}
+		assert.False(t, guardTaskRegistered(name), "the task is gone after deleteGuardTask")
+		if helperExe != "" {
+			removeWhenNotRunning(t, helperExe, 30*time.Second)
+		}
+	})
+	return name
+}
+
+// removeWhenNotRunning deletes exe, retrying while a process still runs it
+// (Windows refuses to delete a running image), for at most timeout.
+func removeWhenNotRunning(t *testing.T, exe string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := os.Remove(exe)
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("guard helper %s still in use after %s: %v", exe, timeout, err)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestRealWindowsGuardSpawner_RunsGuardAsSystem: Spawn registers and runs the
+// one-time task through schtasks.exe; the guard runs as SYSTEM with the fixed
+// launcher-guard argument; a second Spawn while it runs returns
+// ErrGuardRunning; once it finished, the still-registered task is replaced and
+// run again by the next Spawn.
+func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
+	copySelf(t, exe)
+	trustDirs(t, Paths{Root: root})
+	dir := filepath.Dir(exe)
+	ran := filepath.Join(dir, guardRanFile)
+	release := filepath.Join(dir, guardReleaseFile)
+	sp := windowsGuardSpawner{taskName: throwawayTask(t, release, exe), root: root}
+
+	// A change is pending, so Spawn waits until the guard holds guard.lock.
+	mustNoError(t, WritePending(Paths{Root: root}, Pending{Version: "2"}))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	mustNoError(t, sp.Spawn(ctx, exe))
+	assert.Equal(t, "S-1-5-18", waitForFile(t, ran, 60*time.Second), "the guard runs as LocalSystem")
+	assert.True(t, guardTaskRegistered(sp.taskName))
+	// #nosec G204 -- fixed schtasks argv, test task name
+	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(sp.taskName)...).Output()
+	mustNoError(t, err)
+	mustNoError(t, verifyGuardTask(def, exe), "the registered task runs the guard as SYSTEM")
+	for _, want := range []string{"IgnoreNew", "PT30M"} {
+		assert.Contains(t, string(decodeSchtasksText(def)), want)
+	}
+
+	require.ErrorIs(t, sp.Spawn(ctx, exe), ErrGuardRunning, "a running guard is never started twice")
+
+	mustNoError(t, os.WriteFile(release, []byte("release"), 0o600))
+	require.Eventually(t, func() bool {
+		held, err := guardLockHeld(ctx, Paths{Root: root})
+		return err == nil && !held
+	}, 60*time.Second, 200*time.Millisecond, "the guard task finishes once released")
+
+	mustNoError(t, os.Remove(ran))
+	mustNoError(t, os.Remove(release))
+	mustNoError(t, sp.Spawn(ctx, exe), "a finished task is replaced by the next Spawn")
+	assert.Equal(t, "S-1-5-18", waitForFile(t, ran, 60*time.Second))
+
+	// Stopping ends the running guard (which holds guard.lock), deletes the
+	// task and returns only once guard.lock is free.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer stopCancel()
+	mustNoError(t, stopGuardTask(stopCtx, schtasksPath(), sp.taskName, Paths{Root: root}))
+	held, err := guardLockHeld(ctx, Paths{Root: root})
+	mustNoError(t, err)
+	assert.False(t, held, "no guard holds guard.lock after stopGuardTask")
+	assert.False(t, guardTaskRegistered(sp.taskName))
+}
+
+// TestRealWindowsGuardSpawner_ExePathWithSpace: a steward path with a space,
+// as under C:\Program Files, is registered and run unchanged.
+func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "Program Files Test", "CFGMS")
+	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
+	copySelf(t, exe)
+	trustDirs(t, Paths{Root: root})
+	release := filepath.Join(filepath.Dir(exe), guardReleaseFile)
+	sp := windowsGuardSpawner{taskName: throwawayTask(t, release, exe), root: root}
+	mustNoError(t, WritePending(Paths{Root: root}, Pending{Version: "2"}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	mustNoError(t, sp.Spawn(ctx, exe))
+	assert.Equal(t, "S-1-5-18", waitForFile(t, filepath.Join(filepath.Dir(exe), guardRanFile), 60*time.Second))
+	// #nosec G204 -- fixed schtasks argv, test task name
+	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(sp.taskName)...).Output()
+	mustNoError(t, err)
+	mustNoError(t, verifyGuardTask(def, exe), "the registered command is the path with its space")
+}
+
+// TestRealWindowsGuardSpawner_GuardThatNeverStartsFails: when the task runs
+// but no guard takes guard.lock or records RestartedAt, Spawn returns an
+// error (Place then restores the previous launcher). The task's command is a
+// steward path with no file behind it, so the task starts nothing.
+func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
+	trustDirs(t, Paths{Root: root})
+	sp := windowsGuardSpawner{
+		taskName:  throwawayTask(t, filepath.Join(t.TempDir(), guardReleaseFile), ""),
+		root:      root,
+		startWait: 3 * time.Second,
+	}
+	mustNoError(t, WritePending(Paths{Root: root}, Pending{Version: "2"}))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := sp.Spawn(ctx, exe)
+	require.ErrorIs(t, err, ErrGuardNotStarted)
+}
+
+// TestWindowsGuardSpawner_RejectsExeOutsideVersions: the spawner refuses a
+// path outside <root>\versions\ before it calls schtasks.
+func TestWindowsGuardSpawner_RejectsExeOutsideVersions(t *testing.T) {
+	ciReportOnFailure(t)
+	root := `C:\Program Files\CFGMS`
+	sp := windowsGuardSpawner{taskName: `\CFGMSLauncherGuardTest_never_created`, root: root}
+	err := sp.Spawn(context.Background(), filepath.Join(root, "cfgms-steward.exe"))
+	require.ErrorContains(t, err, "is not under")
+	assert.NotErrorIs(t, err, ErrGuardRunning)
+}
+
+// Preflight accepts a steward exe under <root>\versions\ when schtasks.exe is
+// present, refuses any other path, and changes nothing.
+func TestWindowsGuardSpawner_Preflight(t *testing.T) {
+	ciReportOnFailure(t)
+	root := `C:\Program Files\CFGMS`
+	sp := windowsGuardSpawner{taskName: `\CFGMSLauncherGuardTest_preflight_never_created`, root: root}
+	mustNoError(t, sp.Preflight(root+`\versions\1.2.3\cfgms-steward.exe`))
+	require.Error(t, sp.Preflight(`C:\Windows\System32\cmd.exe`))
+	require.Error(t, sp.Preflight(root+`\versions\1.2.3\"cfgms-steward.exe`))
+}
+
+// TestWindowsStillServiceProcess: the service process is terminated only
+// while the SCM still reports the service, not Stopped, in the same process.
+func TestWindowsStillServiceProcess(t *testing.T) {
+	ciReportOnFailure(t)
+	assert.True(t, stillServiceProcess(svc.Status{State: svc.StopPending, ProcessId: 42}, 42))
+	assert.True(t, stillServiceProcess(svc.Status{State: svc.Running, ProcessId: 42}, 42))
+	assert.False(t, stillServiceProcess(svc.Status{State: svc.Stopped, ProcessId: 42}, 42), "stopped meanwhile")
+	assert.False(t, stillServiceProcess(svc.Status{State: svc.Running, ProcessId: 43}, 42), "restarted in another process")
+	assert.False(t, stillServiceProcess(svc.Status{State: svc.Running}, 0), "no process")
+}
