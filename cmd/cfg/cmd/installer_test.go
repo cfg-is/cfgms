@@ -882,3 +882,138 @@ func TestApproveCLI_RegisteredUnderInstaller(t *testing.T) {
 		assert.NotNil(t, installerApproveCmd.Flags().Lookup(flag), "--%s", flag)
 	}
 }
+
+// TestPublishCLI_LauncherKindUsesLauncherRoute: --kind launcher publishes to the
+// launcher route, never the steward-binary route, and names the kind in the output.
+func TestPublishCLI_LauncherKindUsesLauncherRoute(t *testing.T) {
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, "cfgms-steward-launcher")
+	require.NoError(t, os.WriteFile(binaryPath, []byte("launcher content"), 0600))
+	sigPath := filepath.Join(dir, "cfgms-steward-launcher.sig")
+	require.NoError(t, os.WriteFile(sigPath, bytes.Repeat([]byte{1}, 64), 0600))
+
+	origKind, origVersion, origPlatform, origArch := publishKind, publishVersion, installerPlatform, installerArch
+	origBinary, origSig, origURL, origNoBundle := publishBinary, publishSignature, installerAPIURL, noBundle
+	t.Cleanup(func() {
+		publishKind, publishVersion, installerPlatform, installerArch = origKind, origVersion, origPlatform, origArch
+		publishBinary, publishSignature, installerAPIURL, noBundle = origBinary, origSig, origURL, origNoBundle
+	})
+	publishKind, publishVersion, installerPlatform, installerArch = "launcher", "v1.2.3", "darwin", "arm64"
+	publishBinary, publishSignature = binaryPath, sigPath
+
+	var receivedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+			"version": "v1.2.3", "platform": "darwin", "arch": "arm64", "size": 16,
+			"sha256": "abc123", "published_by": "admin@example.com", "publisher": "cfgms",
+		}})
+	}))
+	defer server.Close()
+	installerAPIURL = server.URL
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runInstallerPublish(installerPublishCmd, []string{}))
+	})
+	assert.Equal(t, "/api/v1/installer/launchers/v1.2.3/darwin/arm64", receivedPath)
+	assert.Contains(t, output, "Published launcher v1.2.3 darwin/arm64")
+}
+
+// TestPublishCLI_VersionSegmentIsEscaped: the version is sent as one escaped path
+// segment. "+" is legal in a segment and stays literal (never read as a space);
+// "/" and " " are percent-encoded so the version cannot split into extra segments,
+// and the server decodes each back to the version that was given.
+func TestPublishCLI_VersionSegmentIsEscaped(t *testing.T) {
+	tests := []struct {
+		version     string
+		escapedPath string
+	}{
+		{version: "v1.0.0+build", escapedPath: "/api/v1/installer/steward-binaries/v1.0.0+build/linux/amd64"},
+		{version: "v1.0.0/rc 1", escapedPath: "/api/v1/installer/steward-binaries/v1.0.0%2Frc%201/linux/amd64"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			dir := t.TempDir()
+			binaryPath := filepath.Join(dir, "cfgms-steward")
+			require.NoError(t, os.WriteFile(binaryPath, []byte("steward content"), 0600))
+			sigPath := filepath.Join(dir, "cfgms-steward.sig")
+			require.NoError(t, os.WriteFile(sigPath, bytes.Repeat([]byte{2}, 64), 0600))
+
+			origKind, origVersion, origPlatform, origArch := publishKind, publishVersion, installerPlatform, installerArch
+			origBinary, origSig, origURL, origNoBundle := publishBinary, publishSignature, installerAPIURL, noBundle
+			t.Cleanup(func() {
+				publishKind, publishVersion, installerPlatform, installerArch = origKind, origVersion, origPlatform, origArch
+				publishBinary, publishSignature, installerAPIURL, noBundle = origBinary, origSig, origURL, origNoBundle
+			})
+			publishKind, publishVersion, installerPlatform, installerArch = "steward", tt.version, "linux", "amd64"
+			publishBinary, publishSignature = binaryPath, sigPath
+
+			var escapedPath, decodedPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				escapedPath = r.URL.EscapedPath()
+				decodedPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+					"version": tt.version, "platform": "linux", "arch": "amd64", "size": 15,
+					"sha256": "abc123", "published_by": "admin@example.com", "publisher": "cfgms",
+				}})
+			}))
+			defer server.Close()
+			installerAPIURL = server.URL
+
+			captureStdout(t, func() {
+				require.NoError(t, runInstallerPublish(installerPublishCmd, []string{}))
+			})
+			assert.Equal(t, tt.escapedPath, escapedPath)
+			assert.Equal(t, "/api/v1/installer/steward-binaries/"+tt.version+"/linux/amd64", decodedPath)
+		})
+	}
+}
+
+// TestApproveCLI_LauncherKindUsesLauncherRoute: --kind launcher approves on the
+// launcher route and says so.
+func TestApproveCLI_LauncherKindUsesLauncherRoute(t *testing.T) {
+	resetApproveFlags(t)
+	want := strings.Repeat("cd", 32)
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+			"version": "v1.2.3", "platform": "windows", "arch": "amd64", "sha256": want,
+			"approved_by": "alice", "approved_at": "2026-12-13T10:00:00Z", "created": true,
+		}})
+	}))
+	defer server.Close()
+
+	approveKind, approveVersion = "launcher", "v1.2.3"
+	installerPlatform, installerArch = "windows", "amd64"
+	approveSHA256 = want
+	installerAPIURL = server.URL
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runInstallerApprove(installerApproveCmd, nil))
+	})
+	assert.Equal(t, "/api/v1/installer/launchers/v1.2.3/windows/amd64/approve", gotPath)
+	assert.Contains(t, output, "Approved launcher v1.2.3 windows/amd64")
+}
+
+// TestInstallerCLI_UnknownKindRefused: a kind other than steward or launcher is
+// refused before any request.
+func TestInstallerCLI_UnknownKindRefused(t *testing.T) {
+	resetApproveFlags(t)
+	approveKind, approveVersion = "installer", "v1.2.3"
+	installerPlatform, installerArch = "linux", "amd64"
+	approveSHA256 = strings.Repeat("ab", 32)
+	err := runInstallerApprove(installerApproveCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"launcher"`)
+
+	origKind := publishKind
+	t.Cleanup(func() { publishKind = origKind })
+	publishKind = "module"
+	err = runInstallerPublish(installerPublishCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"steward" or "launcher"`)
+}

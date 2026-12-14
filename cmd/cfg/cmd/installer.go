@@ -58,6 +58,33 @@ var validInstallerArchs = map[string]bool{
 	"arm64": true,
 }
 
+// binaryKind is one kind of publisher-signed binary the controller publishes and
+// approves: the steward binary or the launcher (ADR-013 Amendment 1). Each kind has
+// its own routes; publishing or approving one never touches the other.
+type binaryKind struct {
+	routeSegment string // path segment under /api/v1/installer/
+	noun         string // used in output and errors
+}
+
+var binaryKinds = map[string]binaryKind{
+	"steward":  {routeSegment: "steward-binaries", noun: "steward binary"},
+	"launcher": {routeSegment: "launchers", noun: "launcher"},
+}
+
+// lookupBinaryKind returns the kind named by --kind, or an error naming the valid kinds.
+func lookupBinaryKind(name string) (binaryKind, error) {
+	k, ok := binaryKinds[name]
+	if !ok {
+		return binaryKind{}, fmt.Errorf("--kind must be %q or %q; got %q", "steward", "launcher", name)
+	}
+	return k, nil
+}
+
+// path returns the route of the binary at version/platform/arch, each segment escaped.
+func (k binaryKind) path(version, platform, arch string) string {
+	return "/api/v1/installer/" + k.routeSegment + "/" + url.PathEscape(version) + "/" + url.PathEscape(platform) + "/" + url.PathEscape(arch)
+}
+
 var installerCmd = &cobra.Command{
 	Use:   "installer",
 	Short: "Manage installer artifacts",
@@ -88,31 +115,41 @@ Examples:
 
 var installerPublishCmd = &cobra.Command{
 	Use:   "publish",
-	Short: "Publish a versioned steward binary to the controller",
-	Long: `Publish a publisher-signed steward binary to the controller blob store.
+	Short: "Publish a versioned steward binary or launcher to the controller",
+	Long: `Publish a publisher-signed steward binary or launcher to the controller blob store.
 
-Uploads the binary to POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}
-and verifies the Ed25519 publisher signature on the server before storing. Only binaries
-signed by the CFGMS publisher identity are accepted.
+--kind steward uploads to POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch};
+--kind launcher uploads to POST /api/v1/installer/launchers/{version}/{platform}/{arch}.
+The controller verifies the Ed25519 publisher signature before storing. Only binaries
+signed by the CFGMS publisher identity for that kind are accepted: a steward binary
+signature is refused for a launcher and the reverse. Sign a launcher with
+  go run ./scripts/sign-steward-binary --launcher <binary> <version> <platform> <arch>
+
+A published binary must be approved (cfg installer approve, same --kind) before it can
+be handed to any steward.
 
 Examples:
   cfg installer publish --kind steward --version v0.5.12 --platform linux --arch amd64 \
       --binary ./cfgms-steward --signature ./cfgms-steward.sig
   cfg installer publish --kind steward --version v1.0.0 --platform windows --arch amd64 \
-      --binary cfgms-steward.exe --signature cfgms-steward.exe.sig --force`,
+      --binary cfgms-steward.exe --signature cfgms-steward.exe.sig --force
+  cfg installer publish --kind launcher --version v0.5.12 --platform linux --arch amd64 \
+      --binary ./cfgms-steward-launcher --signature ./cfgms-steward-launcher.sig`,
 	RunE: runInstallerPublish,
 }
 
 var installerApproveCmd = &cobra.Command{
 	Use:   "approve",
-	Short: "Approve a published steward binary so it can be handed to stewards",
-	Long: `Approve a published steward binary.
+	Short: "Approve a published steward binary or launcher so it can be handed to stewards",
+	Long: `Approve a published steward binary or launcher.
 
-Sends POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve with
-the SHA-256 of the binary you reviewed. The approval is bound to those exact bytes: the
+Sends POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve
+(--kind steward) or POST /api/v1/installer/launchers/{version}/{platform}/{arch}/approve
+(--kind launcher) with the SHA-256 of the binary you reviewed. Approving one kind never
+approves the other. The approval is bound to those exact bytes: the
 controller recomputes the SHA-256 of the stored binary and refuses a mismatch, and a
 binary re-published with different bytes must be approved again. The command needs the
-installer:approve:steward permission and a passkey tap.
+installer:approve:steward permission and a passkey tap, for both kinds.
 
 Give the binary itself with --binary (the SHA-256 of the file is sent), or the SHA-256
 you reviewed with --sha256, for example the hash printed by cfg installer publish.
@@ -121,7 +158,9 @@ Examples:
   cfg installer approve --kind steward --version v0.5.12 --platform linux --arch amd64 \
       --binary ./cfgms-steward
   cfg installer approve --kind steward --version v0.5.12 --platform linux --arch amd64 \
-      --sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08`,
+      --sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+  cfg installer approve --kind launcher --version v0.5.12 --platform linux --arch amd64 \
+      --binary ./cfgms-steward-launcher`,
 	RunE: runInstallerApprove,
 }
 
@@ -159,7 +198,7 @@ func init() {
 	_ = installerDownloadURLCmd.MarkFlagRequired("platform")
 	_ = installerDownloadURLCmd.MarkFlagRequired("arch")
 
-	installerPublishCmd.Flags().StringVar(&publishKind, "kind", "", "Binary kind: steward (required)")
+	installerPublishCmd.Flags().StringVar(&publishKind, "kind", "", "Binary kind: steward or launcher (required)")
 	installerPublishCmd.Flags().StringVar(&publishVersion, "version", "", "Semantic version, e.g. v0.5.12 (required)")
 	installerPublishCmd.Flags().StringVar(&installerPlatform, "platform", "", "Target platform: windows, darwin, linux (required)")
 	installerPublishCmd.Flags().StringVar(&installerArch, "arch", "", "Target architecture: amd64, arm64 (required)")
@@ -176,7 +215,7 @@ func init() {
 	_ = installerPublishCmd.MarkFlagRequired("binary")
 	_ = installerPublishCmd.MarkFlagRequired("signature")
 
-	installerApproveCmd.Flags().StringVar(&approveKind, "kind", "", "Binary kind: steward (required)")
+	installerApproveCmd.Flags().StringVar(&approveKind, "kind", "", "Binary kind: steward or launcher (required)")
 	installerApproveCmd.Flags().StringVar(&approveVersion, "version", "", "Semantic version, e.g. v0.5.12 (required)")
 	installerApproveCmd.Flags().StringVar(&installerPlatform, "platform", "", "Target platform: windows, darwin, linux (required)")
 	installerApproveCmd.Flags().StringVar(&installerArch, "arch", "", "Target architecture: amd64, arm64 (required)")
@@ -300,38 +339,58 @@ func runInstallerDownloadURL(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func runInstallerPublish(cmd *cobra.Command, args []string) error {
-	if publishKind != "steward" {
-		return fmt.Errorf("--kind must be %q; got %q", "steward", publishKind)
+// installerTarget returns the binary kind named by kindName after checking it and
+// the --platform and --arch flags. Publish and approve share it.
+func installerTarget(kindName string) (binaryKind, error) {
+	kind, err := lookupBinaryKind(kindName)
+	if err != nil {
+		return binaryKind{}, err
 	}
 	if !validInstallerPlatforms[installerPlatform] {
-		return fmt.Errorf("unknown platform %q; valid values: windows, darwin, linux", installerPlatform)
+		return binaryKind{}, fmt.Errorf("unknown platform %q; valid values: windows, darwin, linux", installerPlatform)
 	}
 	if !validInstallerArchs[installerArch] {
-		return fmt.Errorf("unknown arch %q; valid values: amd64, arm64", installerArch)
+		return binaryKind{}, fmt.Errorf("unknown arch %q; valid values: amd64, arm64", installerArch)
 	}
+	return kind, nil
+}
 
+// readPublishSignature checks that the binary to publish exists and is not empty,
+// and returns the signature file's bytes.
+func readPublishSignature() ([]byte, error) {
 	binaryInfo, err := os.Stat(publishBinary)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("binary file not found: %s", publishBinary)
+			return nil, fmt.Errorf("binary file not found: %s", publishBinary)
 		}
-		return fmt.Errorf("cannot access binary file %s: %w", publishBinary, err)
+		return nil, fmt.Errorf("cannot access binary file %s: %w", publishBinary, err)
 	}
 	if binaryInfo.Size() == 0 {
-		return fmt.Errorf("binary file is empty: %s", publishBinary)
+		return nil, fmt.Errorf("binary file is empty: %s", publishBinary)
 	}
 
 	// #nosec G304 - file path provided by user via CLI flag
 	sigBytes, err := os.ReadFile(publishSignature)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("signature file not found: %s", publishSignature)
+			return nil, fmt.Errorf("signature file not found: %s", publishSignature)
 		}
-		return fmt.Errorf("cannot read signature file %s: %w", publishSignature, err)
+		return nil, fmt.Errorf("cannot read signature file %s: %w", publishSignature, err)
 	}
 	if len(sigBytes) == 0 {
-		return fmt.Errorf("signature file is empty: %s", publishSignature)
+		return nil, fmt.Errorf("signature file is empty: %s", publishSignature)
+	}
+	return sigBytes, nil
+}
+
+func runInstallerPublish(cmd *cobra.Command, args []string) error {
+	kind, err := installerTarget(publishKind)
+	if err != nil {
+		return err
+	}
+	sigBytes, err := readPublishSignature()
+	if err != nil {
+		return err
 	}
 
 	// #nosec G304 - file path provided by user via CLI flag
@@ -346,21 +405,16 @@ func runInstallerPublish(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	return client.PublishStewardBinary(context.Background(),
+	return client.PublishBinary(context.Background(), kind,
 		publishVersion, installerPlatform, installerArch, sigBytes, publishForce, f)
 }
 
-// runInstallerApprove approves the published steward binary named by the flags,
-// sending the SHA-256 of the file or the hash given.
+// runInstallerApprove approves the published steward binary or launcher named by
+// the flags, sending the SHA-256 of the file or the hash given.
 func runInstallerApprove(cmd *cobra.Command, args []string) error {
-	if approveKind != "steward" {
-		return fmt.Errorf("--kind must be %q; got %q", "steward", approveKind)
-	}
-	if !validInstallerPlatforms[installerPlatform] {
-		return fmt.Errorf("unknown platform %q; valid values: windows, darwin, linux", installerPlatform)
-	}
-	if !validInstallerArchs[installerArch] {
-		return fmt.Errorf("unknown arch %q; valid values: amd64, arm64", installerArch)
+	kind, err := installerTarget(approveKind)
+	if err != nil {
+		return err
 	}
 	sum, err := approvalSHA256(approveBinary, approveSHA256)
 	if err != nil {
@@ -370,7 +424,7 @@ func runInstallerApprove(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
-	return client.ApproveStewardBinary(context.Background(), approveVersion, installerPlatform, installerArch, sum)
+	return client.ApproveBinary(context.Background(), kind, approveVersion, installerPlatform, installerArch, sum)
 }
 
 // approvalSHA256 returns the lowercase hex SHA-256 to approve: the hash of the file
@@ -434,19 +488,19 @@ type stewardBinaryApproveAPIResponse struct {
 	} `json:"data"`
 }
 
-// ApproveStewardBinary posts the SHA-256 reviewed to
-// POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve and
-// prints the approval on success. Approving bytes that are already approved succeeds
+// ApproveBinary posts the SHA-256 reviewed to the approve route of kind
+// (POST /api/v1/installer/{steward-binaries|launchers}/{version}/{platform}/{arch}/approve)
+// and prints the approval on success. Approving bytes that are already approved succeeds
 // and reports the first approval.
-func (c *APIClient) ApproveStewardBinary(ctx context.Context, version, platform, arch, sha string) error {
+func (c *APIClient) ApproveBinary(ctx context.Context, kind binaryKind, version, platform, arch, sha string) error {
 	body, err := json.Marshal(map[string]string{"sha256": sha})
 	if err != nil {
 		return fmt.Errorf("failed to encode approval: %w", err)
 	}
-	path := "/api/v1/installer/steward-binaries/" + url.PathEscape(version) + "/" + url.PathEscape(platform) + "/" + url.PathEscape(arch) + "/approve"
+	path := kind.path(version, platform, arch) + "/approve"
 	resp, err := c.doRequest(ctx, "POST", path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("failed to approve steward binary: %w", err)
+		return fmt.Errorf("failed to approve %s: %w", kind.noun, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -461,8 +515,8 @@ func (c *APIClient) ApproveStewardBinary(ctx context.Context, version, platform,
 	if !apiResp.Data.Created {
 		verb = "Already approved"
 	}
-	fmt.Printf("%s steward binary %s %s/%s (sha256: %s, approved_by: %s, approved_at: %s)\n",
-		verb, apiResp.Data.Version, apiResp.Data.Platform, apiResp.Data.Arch,
+	fmt.Printf("%s %s %s %s/%s (sha256: %s, approved_by: %s, approved_at: %s)\n",
+		verb, kind.noun, apiResp.Data.Version, apiResp.Data.Platform, apiResp.Data.Arch,
 		apiResp.Data.SHA256, apiResp.Data.ApprovedBy, apiResp.Data.ApprovedAt)
 	return nil
 }
@@ -481,10 +535,11 @@ type stewardBinaryPublishAPIResponse struct {
 	} `json:"data"`
 }
 
-// PublishStewardBinary streams r to POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}
-// with the base64-encoded signature as a query param. Prints the confirmation on success.
-func (c *APIClient) PublishStewardBinary(
-	ctx context.Context, version, platform, arch string, sigBytes []byte, force bool, r io.Reader,
+// PublishBinary streams r to the publish route of kind
+// (POST /api/v1/installer/{steward-binaries|launchers}/{version}/{platform}/{arch}) with the
+// base64-encoded signature as a query param. Prints the confirmation on success.
+func (c *APIClient) PublishBinary(
+	ctx context.Context, kind binaryKind, version, platform, arch string, sigBytes []byte, force bool, r io.Reader,
 ) error {
 	q := url.Values{}
 	// Use URL-safe base64 without padding so the signature survives query-param sanitization.
@@ -492,11 +547,11 @@ func (c *APIClient) PublishStewardBinary(
 	if force {
 		q.Set("force", "true")
 	}
-	path := "/api/v1/installer/steward-binaries/" + version + "/" + platform + "/" + arch + "?" + q.Encode()
+	path := kind.path(version, platform, arch) + "?" + q.Encode()
 
 	resp, err := c.doRequestWithContentType(ctx, "POST", path, r, "application/octet-stream")
 	if err != nil {
-		return fmt.Errorf("failed to publish steward binary: %w", err)
+		return fmt.Errorf("failed to publish %s: %w", kind.noun, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -509,7 +564,8 @@ func (c *APIClient) PublishStewardBinary(
 		return fmt.Errorf("failed to decode response: %w", err)
 	}
 
-	fmt.Printf("Published steward binary %s %s/%s (%d bytes, sha256: %s, published_by: %s)\n",
+	fmt.Printf("Published %s %s %s/%s (%d bytes, sha256: %s, published_by: %s)\n",
+		kind.noun,
 		apiResp.Data.Version,
 		apiResp.Data.Platform,
 		apiResp.Data.Arch,

@@ -1,6 +1,6 @@
 # Fleet Upgrades
 
-This document describes the operator workflow for upgrading steward binaries across a fleet using the `cfg` CLI.
+This document describes the operator workflow for upgrading steward binaries across a fleet using the `cfg` CLI, and for publishing and approving launchers (see [Launchers](#launchers)).
 
 ## Overview
 
@@ -357,6 +357,79 @@ DEVICE                                STATUS
 ------                                ------
 steward-1780659937223058807           rolled_back
 ```
+
+## Launchers
+
+The launcher (`cfgms-steward-launcher`) is the process the OS service runs; it starts,
+swaps and rolls back the steward. It is its own signed artifact kind, `launcher`
+([ADR-013 Amendment 1](../architecture/decisions/013-steward-controller-trust-and-distribution.md#amendment-1-2026-12-11-the-launcher-is-its-own-signed-artifact)),
+signed, published and approved apart from the steward binary. Publishing or approving a
+steward binary never covers a launcher, and the reverse. Both kinds use the same
+permissions: `installer:publish:steward` to publish and `installer:approve:steward` (with a
+passkey tap) to approve.
+
+### Sign a launcher
+
+The launcher signature covers `cfgms-launcher-v1|content_hash|version|platform|arch`. The
+prefix keeps the kinds apart: a steward binary signature is refused for a launcher, and a
+launcher signature is refused for a steward binary.
+
+```
+go run ./scripts/sign-steward-binary --launcher /path/to/cfgms-steward-launcher v0.5.12 linux amd64
+```
+
+Key material and output are the same as for a steward binary (Step 1): it writes
+`<binary>.sig` and prints the content hash, the message and the signature.
+
+### Publish a launcher
+
+```
+cfg installer publish \
+  --kind launcher \
+  --version v0.5.12 \
+  --platform linux \
+  --arch amd64 \
+  --binary /path/to/cfgms-steward-launcher \
+  --signature /path/to/cfgms-steward-launcher.sig
+```
+
+The command calls `POST /api/v1/installer/launchers/{version}/{platform}/{arch}`. The
+controller verifies the launcher signature for the exact version, platform and arch before
+it stores the launcher, and refuses a mismatch with `SIGNATURE_VERIFICATION_FAILED`.
+`--force` overwrites an existing launcher at the same coordinates. In the web UI, the
+Installer page's **Publish binary** form does the same with **Kind** set to **Launcher**.
+
+A launcher published by the rollout credential is approved at publish, as a steward binary
+is ([ADR-036 Amendment 1](../architecture/decisions/036-scoped-automation-grants-and-pre-approved-content.md)).
+
+### Approve a launcher
+
+```
+cfg installer approve \
+  --kind launcher \
+  --version v0.5.12 \
+  --platform linux \
+  --arch amd64 \
+  --binary /path/to/cfgms-steward-launcher
+```
+
+The command calls `POST /api/v1/installer/launchers/{version}/{platform}/{arch}/approve`
+with `{"sha256": "<hex>"}`. The approval follows the steward binary rules in Step 3: it is
+bound to the SHA-256 of the stored bytes, a mismatch is refused with 409 `HASH_MISMATCH`,
+a re-publish with different bytes needs a new approval, and the approval is audited
+(`launcher.approve`). In the web UI, use the Installer page's **Approve binary** form with
+**Kind** set to **Launcher**; the same form approves steward binaries with **Kind** set to
+**Steward binary**.
+
+Stewards download an approved launcher from the steward-authenticated route
+
+```
+GET /api/v1/public/launchers-authenticated/{version}/{platform}/{arch}?tenant=<namespace>
+```
+
+with the same four mTLS conditions as the steward binary route, and shares its download
+budgets (one download in flight per steward across both kinds, `steward_binary_download.max_concurrent`
+per node). An unapproved launcher returns 404. There is no anonymous launcher route.
 
 ## Upgrade state machine
 
