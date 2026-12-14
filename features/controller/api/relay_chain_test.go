@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	scriptrelay "github.com/cfgis/cfgms/features/steward/script_relay"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -128,13 +129,49 @@ func writeChainScript(t *testing.T, name, content string) string {
 	return p
 }
 
+// helperEnviron returns the environment the steward gives a script of shell
+// that uses the relay: the test's own environment plus the relay's
+// CFGMS_API_SOCKET and the helper's search-path entry. The script text is never
+// changed. The relay removes the helper directory when it stops.
+func (c *relayChain) helperEnviron(t *testing.T, shell script.ShellType) []string {
+	t.Helper()
+	add, err := c.relay.InstallHelper(shell, t.TempDir(), os.Environ())
+	require.NoError(t, err)
+	env := os.Environ()
+	for k, v := range add {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// runChainScript runs interpreter with args in env and returns its output.
+func runChainScript(t *testing.T, env []string, interpreter string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(interpreter, args...) // #nosec G204 -- interpreter from PATH, test-owned script file
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	return string(out)
+}
+
+// answeredStatuses returns the HTTP status of every relay_response the steward
+// received, in order.
+func (c *relayChain) answeredStatuses() []float64 {
+	var out []float64
+	for _, a := range c.received() {
+		status, _ := a.Params["status"].(float64)
+		out = append(out, status)
+	}
+	return out
+}
+
 // bashScript calls a permitted route, one outside the grant, then reports the
-// status the helper saw for each.
+// return code the helper gave for each (0 below HTTP 400, 22 from 400).
 const chainBashScript = `
 cfgms_api GET /api/v1/stewards >/dev/null
-echo "permitted=$CFGMS_API_STATUS"
+echo "permitted=$?"
 cfgms_api GET /api/v1/runs >/dev/null
-echo "outside=$CFGMS_API_STATUS"
+echo "outside=$?"
 `
 
 func TestRelayChain_BashHelper_GrantBoundsTheCalls(t *testing.T) {
@@ -150,19 +187,20 @@ func TestRelayChain_BashHelper_GrantBoundsTheCalls(t *testing.T) {
 	}
 	c := newRelayChain(t, "exec-chain-bash", nil)
 	c.grant(t, "steward:list")
-	script := writeChainScript(t, "chain.sh", scriptrelay.InjectBashPreamble(chainBashScript, c.relay.SocketPath()))
+	scriptPath := writeChainScript(t, "chain.sh", chainBashScript)
+	env := c.helperEnviron(t, script.ShellBash)
 
-	out, err := exec.Command(bash, script).CombinedOutput() // #nosec G204 -- bash from PATH, test-owned script file
-	require.NoError(t, err, string(out))
-	assert.Contains(t, string(out), "permitted=200", "a route the grant covers is served")
-	assert.Contains(t, string(out), "outside=403", "a route outside the grant is refused")
+	out := runChainScript(t, env, bash, scriptPath)
+	assert.Contains(t, out, "permitted=0", "a route the grant covers is served")
+	assert.Contains(t, out, "outside=22", "a route outside the grant is refused")
+	assert.Equal(t, []float64{200, 403}, c.answeredStatuses())
 
 	// After the run ends the grant is gone: the same permitted call is refused.
 	c.endGrant(t)
-	out, err = exec.Command(bash, script).CombinedOutput() // #nosec G204 -- bash from PATH, test-owned script file
-	require.NoError(t, err, string(out))
-	assert.Contains(t, string(out), "permitted=403", "an ended grant serves nothing")
-	assert.Contains(t, string(out), "outside=403")
+	out = runChainScript(t, env, bash, scriptPath)
+	assert.Contains(t, out, "permitted=22", "an ended grant serves nothing")
+	assert.Contains(t, out, "outside=22")
+	assert.Equal(t, []float64{200, 403, 403, 403}, c.answeredStatuses())
 }
 
 const chainPowerShellScript = `
@@ -177,18 +215,19 @@ func TestRelayChain_PowerShellHelper_GrantBoundsTheCalls(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("the PowerShell helper chain runs on Windows, where the relay is a named pipe and PowerShell 5.1 is present")
 	}
+	shell := script.ShellPwsh
 	ps, err := exec.LookPath("pwsh")
 	if err != nil {
+		shell = script.ShellPowerShell
 		ps, err = exec.LookPath("powershell")
 	}
 	require.NoError(t, err, "PowerShell must be installed on a Windows runner")
 	c := newRelayChain(t, "exec-chain-ps", nil)
 	c.grant(t, "steward:list")
-	script := writeChainScript(t, "chain.ps1", scriptrelay.InjectPowerShellPreamble(chainPowerShellScript, c.relay.SocketPath()))
+	scriptPath := writeChainScript(t, "chain.ps1", chainPowerShellScript)
+	env := c.helperEnviron(t, shell)
 	run := func() string {
-		out, err := exec.Command(ps, "-NoProfile", "-NonInteractive", "-File", script).CombinedOutput() // #nosec G204 -- PowerShell from PATH, test-owned script file
-		require.NoError(t, err, string(out))
-		return string(out)
+		return runChainScript(t, env, ps, "-NoProfile", "-NonInteractive", "-File", scriptPath)
 	}
 
 	out := run()
@@ -217,9 +256,8 @@ func TestRelayChain_ResponseCarriesTheCurrentTerm(t *testing.T) {
 	}
 	c := newRelayChain(t, "exec-chain-term", fixedTerm(7))
 	c.grant(t, "steward:list")
-	script := writeChainScript(t, "term.sh", scriptrelay.InjectBashPreamble(chainBashScript, c.relay.SocketPath()))
-	out, err := exec.Command(bash, script).CombinedOutput() // #nosec G204 -- bash from PATH, test-owned script file
-	require.NoError(t, err, string(out))
+	scriptPath := writeChainScript(t, "term.sh", chainBashScript)
+	runChainScript(t, c.helperEnviron(t, script.ShellBash), bash, scriptPath)
 
 	answers := c.received()
 	require.Len(t, answers, 2)

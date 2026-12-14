@@ -120,6 +120,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steward sets them for library scripts only. Before, resolved values never reached the steward.
   The controller never rewrites script text: the `$DNA.` text injection and the script step's
   controller-local execution path are removed; a script step without an execution queue refuses.
+- The steward no longer prepends the API relay helper to a library script: the shell runs exactly
+  the bytes the command carried, so a signed or constrained-language script is not changed. For
+  each relay the steward writes the helper into a private directory and removes it when the relay
+  stops: on Linux and macOS in the steward-owned 0700 base `/var/lib/cfgms/steward/script-helpers`
+  (macOS: under the steward's `Library/Application Support`), never in the temporary directory; on
+  Windows in the admin-only script staging base. bash, sh and zsh get `cfgms_api`, first on
+  `PATH`; powershell and pwsh get the `CfgmsApi` module exporting `Invoke-CfgApi`, first on
+  `PSModulePath`, so scripts call them without an import line. The module files are not signed,
+  so where policy requires signed PowerShell code (execution policy `AllSigned`, or
+  ConstrainedLanguage mode) `Invoke-CfgApi` is not usable. `cfgms_api` now runs in its own
+  process and reports through its exit code only: `CFGMS_API_STATUS` is removed.
 - A person's library script run names the exact version it runs. `POST /api/v1/runs/script`
   refuses a request with an empty or missing `script_version` (`400` `MISSING_SCRIPT_VERSION`)
   and one that is not a single exact version, such as `latest`, a leading `v` or build metadata

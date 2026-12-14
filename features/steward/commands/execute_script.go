@@ -109,7 +109,6 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 		return nil
 	}
 	h.warnInlineScope(cmd, executionID, isLibraryScript, requiredAPIScope)
-	var relay *scriptrelay.Relay
 	if isLibraryScript && len(requiredAPIScope) > 0 {
 		r, err := h.startScriptRelay(ctx, executionID, cfg)
 		if err != nil {
@@ -123,7 +122,12 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 			})
 			return nil
 		}
-		relay = r
+		// Deferred, so a panic in the executor (recovered by the handler) still
+		// stops the relay and removes its socket and helper directory.
+		defer func() {
+			r.Stop()
+			h.unregisterRelay(executionID)
+		}()
 	}
 
 	// Log only non-sensitive correlation data: SHA-256 prefix + byte length, never content.
@@ -143,12 +147,6 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 
 	executor := script.NewExecutor(cfg)
 	result, execErr := executor.Execute(timeoutCtx)
-
-	// Stop relay after execution regardless of outcome so the socket is cleaned up.
-	if relay != nil {
-		relay.Stop()
-		h.unregisterRelay(executionID)
-	}
 
 	if execErr != nil {
 		h.logger.Error("execute_script: executor failed",
@@ -217,10 +215,14 @@ func (h *Handler) sendScriptFailed(ctx context.Context, cmd *cpTypes.Command, de
 	})
 }
 
-// startScriptRelay opens and starts the per-execution API relay, registers it
-// for CommandRelayResponse dispatch, and points cfg at it: CFGMS_API_SOCKET in
-// the environment and the shell's helper function prepended to the content.
-// On error nothing is left running or registered.
+// startScriptRelay opens the per-execution API relay, writes the helper for the
+// script's shell (scriptrelay.Relay.InstallHelper), starts the relay, registers
+// it for CommandRelayResponse dispatch and points cfg at it through the
+// environment only: CFGMS_API_SOCKET, and the helper directory first on PATH
+// (bash, sh, zsh) or PSModulePath (powershell, pwsh). cfg.Content is never
+// changed, so the shell runs exactly the bytes the command carried. Stopping the
+// relay removes the helper directory. On error nothing is left running,
+// registered or on disk.
 func (h *Handler) startScriptRelay(ctx context.Context, executionID string, cfg *script.ScriptConfig) (*scriptrelay.Relay, error) {
 	// The socket is chowned to the UID the script runs as: a logged_in_user
 	// script (launched via sudo -u) could not otherwise connect to the 0700/0600
@@ -230,17 +232,17 @@ func (h *Handler) startScriptRelay(ctx context.Context, executionID string, cfg 
 	if err != nil {
 		return nil, err
 	}
+	// The executor builds the script's environment from os.Environ() plus
+	// cfg.Environment, so the helper's search-path entry is built on the same
+	// inherited value and replaces it.
+	env, err := r.InstallHelper(cfg.Shell, h.scriptHelperDir, os.Environ())
+	if err != nil {
+		r.Stop()
+		return nil, err
+	}
 	r.Start(ctx)
 	h.registerRelay(executionID, r)
-	cfg.Environment = mergeEnv(cfg.Environment, map[string]string{
-		"CFGMS_API_SOCKET": r.SocketPath(),
-	})
-	switch cfg.Shell {
-	case script.ShellBash, script.ShellSh, script.ShellZsh:
-		cfg.Content = scriptrelay.InjectBashPreamble(cfg.Content, r.SocketPath())
-	case script.ShellPowerShell, script.ShellPwsh:
-		cfg.Content = scriptrelay.InjectPowerShellPreamble(cfg.Content, r.SocketPath())
-	}
+	cfg.Environment = mergeEnv(cfg.Environment, env)
 	return r, nil
 }
 

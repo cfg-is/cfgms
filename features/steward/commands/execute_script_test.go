@@ -432,7 +432,7 @@ func runScriptProbe(t *testing.T, h *Handler, getEvents func() []*cpTypes.Event,
 // relay socket — i.e. the relay IS created.
 func TestExecuteScriptHandler_LibraryScriptWithScope_CreatesRelaySocket(t *testing.T) {
 	cb, getEvents := collectEvents()
-	h, err := New(&Config{StewardID: "steward-test", OnStatus: cb, Logger: newTestLogger(t), ControllerCARoots: inlineTestCARoots(t), RevocationVerifier: inlineTestRevocationVerifier(t)})
+	h, err := New(&Config{StewardID: "steward-test", ScriptHelperDir: t.TempDir(), OnStatus: cb, Logger: newTestLogger(t), ControllerCARoots: inlineTestCARoots(t), RevocationVerifier: inlineTestRevocationVerifier(t)})
 	require.NoError(t, err)
 	h.RegisterExecuteScriptHandler()
 

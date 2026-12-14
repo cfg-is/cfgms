@@ -133,6 +133,11 @@ type Handler struct {
 	// relays maps executionID → *scriptrelay.Relay for CommandRelayResponse dispatch.
 	relays sync.Map
 
+	// scriptHelperDir is the base the per-execution relay helper directories are
+	// created in on Linux and macOS; empty means the platform default. See
+	// Config.ScriptHelperDir.
+	scriptHelperDir string
+
 	// eventEmitter streams script output events to the controller via LogStream (Issue #2143).
 	// When nil, script output emission is skipped (e.g. tests without a live gRPC connection).
 	eventEmitter EventEmitter
@@ -220,6 +225,16 @@ type Config struct {
 	// EventEmitter, when non-nil, receives script output LogEntry events after each
 	// CommandExecuteScript completes (Issue #2143). Enqueue must never block.
 	EventEmitter EventEmitter
+
+	// ScriptHelperDir is the steward-owned directory the per-execution script API
+	// relay helper directories are created in on Linux and macOS. Empty means the
+	// platform default (/var/lib/cfgms/steward/script-helpers on Linux, the
+	// steward's Library/Application Support/cfgms/steward/script-helpers on
+	// macOS). It is created with mode 0700 and refused when it is a symlink or
+	// not owned by the steward user. Not used on Windows, where the helper
+	// directory is always created in the admin-only script staging base. Tests
+	// set it to a temporary directory.
+	ScriptHelperDir string
 
 	// RevocationVerifier answers whether an operator certificate has been revoked,
 	// from the last signed revocation manifest independently verified against this
@@ -315,6 +330,7 @@ func New(cfg *Config) (*Handler, error) {
 		webauthnManifestFloor:   &manifestFreshnessFloor{},
 		revocationVerifier:      cfg.RevocationVerifier,
 		eventEmitter:            cfg.EventEmitter,
+		scriptHelperDir:         cfg.ScriptHelperDir,
 	}
 
 	// Startup sweep: flip stale "executing" records from a previous run to "failed".

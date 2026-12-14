@@ -1829,8 +1829,8 @@ with term 0 would never reach the script waiting for it. Both are built in
 
 A script a steward runs for a library run that declares an API scope calls the cfg
 API through the steward's relay (a unix socket or named pipe per execution, with the
-`cfgms_api` / `Invoke-CfgApi` helper injected into the script); no API key reaches
-the device. The steward sends each call as a `relay_request` event and waits for a
+`cfgms_api` / `Invoke-CfgApi` helper reaching the script through its environment; the
+script text is never changed); no API key reaches the device. The steward sends each call as a `relay_request` event and waits for a
 `relay_response` command.
 
 - **Built and started with the transport.** `server.New` builds one

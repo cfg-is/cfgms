@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
+
+// Package scriptrelay implements the per-execution API relay for library
+// scripts with a non-empty RequiredAPIScope. The relay opens a unix socket
+// (Linux/macOS) or named pipe (Windows) and proxies the script's REST calls over
+// the steward's existing mTLS connection to the controller. The script reaches
+// the relay through its environment only (CFGMS_API_SOCKET and a helper on the
+// shell's search path, see InstallHelper); the steward never changes the
+// script text.
 package scriptrelay
 
 import (
@@ -114,6 +122,13 @@ type Relay struct {
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
+	// helperMu guards removeHelper, which removes the helper directory
+	// InstallHelper wrote (nil when there is none), and helperClosed, set by
+	// Stop so no helper directory is written after it.
+	helperMu     sync.Mutex
+	removeHelper func()
+	helperClosed bool
+
 	logger logging.Logger
 }
 
@@ -158,7 +173,7 @@ func (r *Relay) Start(ctx context.Context) {
 }
 
 // Stop stops accepting connections, closes the connection being served, waits
-// for the serve loop to end and cleans up the socket.
+// for the serve loop to end and cleans up the socket and the helper directory.
 func (r *Relay) Stop() {
 	r.stopOnce.Do(func() {
 		close(r.stopCh)
@@ -172,6 +187,7 @@ func (r *Relay) Stop() {
 		r.connMu.Unlock()
 		r.wg.Wait()
 		cleanupSocket(r)
+		r.removeHelperDir()
 	})
 }
 

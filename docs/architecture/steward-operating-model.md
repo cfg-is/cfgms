@@ -820,12 +820,31 @@ Results are reported back to the controller. Ad-hoc scripts do not modify the cf
 
 A library script that declares an API scope reaches the cfg API through the steward's
 relay (`features/steward/script_relay`), never with an API key. The steward opens a
-unix socket (a named pipe on Windows) for the one execution, points
-`CFGMS_API_SOCKET` at it and prepends a helper to the script: `cfgms_api METHOD PATH
-[curl args...]` for bash and POSIX sh (output is the body; the return code is 0 below
-HTTP 400 and 22 from 400; `CFGMS_API_STATUS` holds the last status, which is not
-visible inside `$(...)`) and `Invoke-CfgApi -Method -Path [-Body]` for PowerShell
-(returns the body, throws from 400; `$global:CfgApiStatus` holds the last status).
+unix socket (a named pipe on Windows) for the one execution and points
+`CFGMS_API_SOCKET` at it. It never changes the script text: the shell runs exactly the
+bytes the command carried, so a signed or constrained-language script still verifies.
+The helper reaches the script through its environment only. For the one execution the
+steward writes it into a new private directory and removes the directory when the relay
+stops. On Linux and macOS that directory is created in a steward-owned base,
+`/var/lib/cfgms/steward/script-helpers` (macOS: the steward's `Library/Application
+Support/cfgms/steward/script-helpers`), never in the temporary directory, which is often
+mounted `noexec`. The base is created with mode 0700 and refused when it is a symlink or
+not owned by the steward user; the helper directory is 0700 and its files 0700/0600. On
+Windows it is created in the admin-only `%ProgramData%\cfgms\script-staging`:
+- bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
+  with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
+  22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
+  curl's own code when no HTTP answer arrived. It runs in its own process, so the exit
+  code is the only status it reports.
+- powershell and pwsh get the module `CfgmsApi`, with its directory first on
+  `PSModulePath`, so command auto-loading finds `Invoke-CfgApi -Method -Path [-Body]`
+  without an import line. It returns the body, throws from 400, and
+  `$global:CfgApiStatus` holds the last status. PowerShell may put its own user,
+  shared and system module paths ahead of the helper directory when it starts. The
+  module files are not signed: where policy requires signed PowerShell code
+  (execution policy `AllSigned`, or application control that runs unsigned code in
+  ConstrainedLanguage mode) the helper is not usable.
+- cmd and python get no helper.
 Each call is sent as a `relay_request` event; the controller answers with a signed,
 term-stamped `relay_response` command, and the relay writes it to the script. A call
 the controller does not answer within 30 seconds returns 504. The controller serves
