@@ -4298,7 +4298,9 @@ While the setting is off, a rollout credential is refused on `POST /api/v1/rollo
 
 #### Start a rollout
 
-`POST /api/v1/rollout` with `{ "target_version": "1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+`POST /api/v1/rollout` with `{ "target_version": "v1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+`target_version` is required: a missing or empty value is refused with `400` `MISSING_FIELDS`. It must match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$`, for example `v1.2.3` or `v1.2.3-rc1`; any other value, including one without the leading `v`, is refused with `400` `INVALID_VERSION`.
 
 **Required permission:** `installer:dispatch:steward`  
 **Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap and no Strong session.
