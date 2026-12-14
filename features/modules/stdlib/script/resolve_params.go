@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package script
+
+import (
+	"fmt"
+)
+
+// ResolveParams resolves script parameters from three sources in priority order:
+//
+//  1. runtimeParams — operator-supplied at call time (highest priority)
+//  2. DNA bindings — first checks paramPlatformBindings[name] for an admin-configured
+//     DNA key path; if the path is absent or not found in stewardDNA, falls back to
+//     ScriptParameter.DNAPath resolved against stewardDNA
+//  3. Static default — ScriptParameter.Default cast to string
+//
+// A required parameter (ScriptParameter.Required == true) with no value from any
+// source is an error at synthesis time, before the execution is enqueued.
+//
+// A declared parameter with AllowedValues accepts only one of them, whichever
+// source supplied the value (runtime literal, admin binding, dna_path or default);
+// any other value is an error. Errors name the parameter, never a value, because
+// parameters may carry secrets.
+func ResolveParams(
+	scriptMeta *ScriptMetadata,
+	paramPlatformBindings map[string]string,
+	runtimeParams map[string]string,
+	stewardDNA map[string]string,
+) (map[string]string, error) {
+	resolved := make(map[string]string, len(runtimeParams))
+	if scriptMeta != nil {
+		for _, param := range scriptMeta.Parameters {
+			value, ok := resolveParam(param, paramPlatformBindings, runtimeParams, stewardDNA)
+			if ok {
+				if !param.AllowsValue(value) {
+					return nil, fmt.Errorf("the value of parameter %q is not one of its allowed values", param.Name)
+				}
+				resolved[param.Name] = value
+				continue
+			}
+			// Required parameter with no value from any source is a synthesis-time error.
+			if param.Required {
+				return nil, fmt.Errorf("required parameter %q has no value from any source (runtime, DNA binding, or default)", param.Name)
+			}
+		}
+	}
+
+	// Carry through runtime params not declared in script metadata.
+	for k, v := range runtimeParams {
+		if _, already := resolved[k]; !already {
+			resolved[k] = v
+		}
+	}
+
+	return resolved, nil
+}
+
+// resolveParam resolves one declared parameter from the first source that has a
+// value, in the priority order ResolveParams documents. ok is false when no source
+// has one.
+func resolveParam(
+	param ScriptParameter,
+	paramPlatformBindings map[string]string,
+	runtimeParams map[string]string,
+	stewardDNA map[string]string,
+) (value string, ok bool) {
+	// Priority 1: runtime override.
+	if v, found := runtimeParams[param.Name]; found {
+		return v, true
+	}
+
+	// Priority 2a: admin-configured DNA path (ParamPlatformBindings). A path that
+	// is absent from the device's DNA falls through to 2b.
+	if dnaPath := paramPlatformBindings[param.Name]; dnaPath != "" {
+		if v, found := stewardDNA[dnaPath]; found {
+			return v, true
+		}
+	}
+
+	// Priority 2b: author-defined DNA path from ScriptParameter.DNAPath.
+	if param.DNAPath != "" {
+		if v, found := stewardDNA[param.DNAPath]; found {
+			return v, true
+		}
+	}
+
+	// Priority 3: static default.
+	if param.Default != nil {
+		return fmt.Sprintf("%v", param.Default), true
+	}
+	return "", false
+}

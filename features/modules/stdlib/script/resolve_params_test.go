@@ -1,75 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
-package run
+package script
 
 import (
-	"context"
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
-// capturingLogger records all log entries in memory for inspection.
-// It implements the full logging.Logger interface so it can substitute
-// for any logger in tests.
-type capturingLogger struct {
-	entries []string
-}
-
-func (l *capturingLogger) append(level, msg string, keysAndValues ...interface{}) {
-	var sb strings.Builder
-	sb.WriteString(level)
-	sb.WriteString(" ")
-	sb.WriteString(msg)
-	for i := 0; i+1 < len(keysAndValues); i += 2 {
-		fmt.Fprintf(&sb, " %v=%v", keysAndValues[i], keysAndValues[i+1])
-	}
-	l.entries = append(l.entries, sb.String())
-}
-
-func (l *capturingLogger) Debug(msg string, kv ...interface{}) { l.append("DEBUG", msg, kv...) }
-func (l *capturingLogger) Info(msg string, kv ...interface{})  { l.append("INFO", msg, kv...) }
-func (l *capturingLogger) Warn(msg string, kv ...interface{})  { l.append("WARN", msg, kv...) }
-func (l *capturingLogger) Error(msg string, kv ...interface{}) { l.append("ERROR", msg, kv...) }
-func (l *capturingLogger) Fatal(msg string, kv ...interface{}) { l.append("FATAL", msg, kv...) }
-
-func (l *capturingLogger) DebugCtx(_ context.Context, msg string, kv ...interface{}) {
-	l.append("DEBUG", msg, kv...)
-}
-func (l *capturingLogger) InfoCtx(_ context.Context, msg string, kv ...interface{}) {
-	l.append("INFO", msg, kv...)
-}
-func (l *capturingLogger) WarnCtx(_ context.Context, msg string, kv ...interface{}) {
-	l.append("WARN", msg, kv...)
-}
-func (l *capturingLogger) ErrorCtx(_ context.Context, msg string, kv ...interface{}) {
-	l.append("ERROR", msg, kv...)
-}
-func (l *capturingLogger) FatalCtx(_ context.Context, msg string, kv ...interface{}) {
-	l.append("FATAL", msg, kv...)
-}
-
-var _ logging.Logger = (*capturingLogger)(nil)
-
-func (l *capturingLogger) combined() string {
-	return strings.Join(l.entries, "\n")
-}
-
 // sampleScriptMeta returns a ScriptMetadata with three parameters for testing resolution.
-func sampleScriptMeta() *script.ScriptMetadata {
-	return &script.ScriptMetadata{
+func sampleScriptMeta() *ScriptMetadata {
+	return &ScriptMetadata{
 		ID:       "script-test",
 		Name:     "Test Script",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{
 				Name:     "runtime_param",
 				Type:     "string",
@@ -109,7 +57,7 @@ func TestResolveParams_ThreeSourceCombined(t *testing.T) {
 		"device.runtime":          "go-1.21",
 	}
 
-	resolved, err := ResolveParams(nil, meta, platformBindings, runtimeParams, stewardDNA)
+	resolved, err := ResolveParams(meta, platformBindings, runtimeParams, stewardDNA)
 	require.NoError(t, err)
 
 	// Priority 1: runtime override wins for runtime_param
@@ -127,77 +75,38 @@ func TestResolveParams_ThreeSourceCombined(t *testing.T) {
 
 // [REQUIRED TEST] A required parameter with no value from any source returns an error.
 func TestResolveParams_MissingRequired_ReturnsError(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-req",
 		Name:     "Required Param Script",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "required_field", Type: "string", Required: true},
 		},
 	}
 
-	_, err := ResolveParams(nil, meta, nil, nil, nil)
+	_, err := ResolveParams(meta, nil, nil, nil)
 	require.Error(t, err, "should fail when required parameter has no value")
 	assert.Contains(t, err.Error(), "required_field",
 		"error must name the missing required parameter")
 }
 
-// [REQUIRED TEST] Verify that resolved parameter VALUES never appear in log output;
-// only parameter names and source key paths are logged.
-func TestResolveParams_NoValuesInLogs(t *testing.T) {
-	logger := &capturingLogger{}
-
-	meta := sampleScriptMeta()
-	runtimeParams := map[string]string{
-		"runtime_param": "secret-runtime-value",
-	}
-	platformBindings := map[string]string{
-		"dna_param": "device.os",
-	}
-	stewardDNA := map[string]string{
-		"device.os":      "secret-os-value",
-		"device.runtime": "secret-runtime-value",
-	}
-
-	resolved, err := ResolveParams(logger, meta, platformBindings, runtimeParams, stewardDNA)
-	require.NoError(t, err)
-	require.NotEmpty(t, resolved)
-
-	logOutput := logger.combined()
-
-	// Values must not appear anywhere in log output.
-	assert.NotContains(t, logOutput, "secret-runtime-value",
-		"runtime param value must not appear in logs")
-	assert.NotContains(t, logOutput, "secret-os-value",
-		"DNA-sourced param value must not appear in logs")
-	assert.NotContains(t, logOutput, "fallback-value",
-		"default param value must not appear in logs")
-
-	// Param names and source paths are allowed (and expected).
-	assert.Contains(t, logOutput, "runtime_param",
-		"param name must appear in log for traceability")
-	assert.Contains(t, logOutput, "dna_param",
-		"param name must appear in log for traceability")
-}
-
 // TestResolveParams_RuntimeOverrideTakesPriority verifies the runtime override wins
 // over both DNA binding and the static default for the same parameter.
 func TestResolveParams_RuntimeOverrideTakesPriority(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-prio",
 		Name:     "Priority Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "p", Type: "string", DNAPath: "dna.p", Default: "default-p"},
 		},
 	}
 
 	resolved, err := ResolveParams(
-		nil,
 		meta,
 		map[string]string{"p": "dna.p"}, // admin binding
 		map[string]string{"p": "runtime-wins"},
@@ -211,13 +120,13 @@ func TestResolveParams_RuntimeOverrideTakesPriority(t *testing.T) {
 // TestResolveParams_AdminBindingTakesPriorityOverDNAPath verifies that
 // ParamPlatformBindings overrides ScriptParameter.DNAPath for the same parameter.
 func TestResolveParams_AdminBindingTakesPriorityOverDNAPath(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-binding",
 		Name:     "Binding Priority Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "param", Type: "string", DNAPath: "dna.author_path"},
 		},
 	}
@@ -231,7 +140,7 @@ func TestResolveParams_AdminBindingTakesPriorityOverDNAPath(t *testing.T) {
 		"param": "dna.admin_path",
 	}
 
-	resolved, err := ResolveParams(nil, meta, platformBindings, nil, stewardDNA)
+	resolved, err := ResolveParams(meta, platformBindings, nil, stewardDNA)
 	require.NoError(t, err)
 	assert.Equal(t, "admin-value", resolved["param"],
 		"admin-configured DNA path must take precedence over author DNAPath")
@@ -240,20 +149,20 @@ func TestResolveParams_AdminBindingTakesPriorityOverDNAPath(t *testing.T) {
 // TestResolveParams_DNAPathFallback verifies the author-defined DNAPath is used
 // when no admin binding is configured for that parameter.
 func TestResolveParams_DNAPathFallback(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-dnapath",
 		Name:     "DNA Path Fallback Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "os", Type: "string", DNAPath: "device.os"},
 		},
 	}
 
 	stewardDNA := map[string]string{"device.os": "linux"}
 
-	resolved, err := ResolveParams(nil, meta, nil, nil, stewardDNA)
+	resolved, err := ResolveParams(meta, nil, nil, stewardDNA)
 	require.NoError(t, err)
 	assert.Equal(t, "linux", resolved["os"],
 		"parameter must resolve from ScriptParameter.DNAPath when no admin binding")
@@ -262,18 +171,18 @@ func TestResolveParams_DNAPathFallback(t *testing.T) {
 // TestResolveParams_StaticDefault verifies the static default is used when no
 // runtime override or DNA binding exists.
 func TestResolveParams_StaticDefault(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-default",
 		Name:     "Default Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "timeout", Type: "int", Default: 30},
 		},
 	}
 
-	resolved, err := ResolveParams(nil, meta, nil, nil, nil)
+	resolved, err := ResolveParams(meta, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "30", resolved["timeout"],
 		"parameter must resolve to string representation of Default value")
@@ -282,18 +191,18 @@ func TestResolveParams_StaticDefault(t *testing.T) {
 // TestResolveParams_OptionalParam_NoValueOmitted verifies that optional parameters
 // with no value from any source are omitted from the resolved map (not an error).
 func TestResolveParams_OptionalParam_NoValueOmitted(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-optional",
 		Name:     "Optional Param Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "opt", Type: "string", Required: false},
 		},
 	}
 
-	resolved, err := ResolveParams(nil, meta, nil, nil, nil)
+	resolved, err := ResolveParams(meta, nil, nil, nil)
 	require.NoError(t, err)
 	_, present := resolved["opt"]
 	assert.False(t, present, "optional param with no value must be omitted, not an error")
@@ -305,7 +214,7 @@ func TestResolveParams_OptionalParam_NoValueOmitted(t *testing.T) {
 func TestResolveParams_NilMetadata_PassesThroughRuntimeParams(t *testing.T) {
 	runtimeParams := map[string]string{"key": "value", "env": "prod"}
 
-	resolved, err := ResolveParams(nil, nil, nil, runtimeParams, nil)
+	resolved, err := ResolveParams(nil, nil, runtimeParams, nil)
 	require.NoError(t, err)
 	assert.Equal(t, runtimeParams, resolved,
 		"nil metadata must pass runtime params through unchanged")
@@ -315,13 +224,13 @@ func TestResolveParams_NilMetadata_PassesThroughRuntimeParams(t *testing.T) {
 // the admin-configured DNA path key is not present in the steward's DNA attributes,
 // resolution falls back to the author's DNAPath.
 func TestResolveParams_AdminBindingPathMissing_FallsBackToDNAPath(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-fallback",
 		Name:     "Admin Binding Fallback",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "p", Type: "string", DNAPath: "dna.fallback"},
 		},
 	}
@@ -330,7 +239,7 @@ func TestResolveParams_AdminBindingPathMissing_FallsBackToDNAPath(t *testing.T) 
 	platformBindings := map[string]string{"p": "dna.admin_missing"}
 	stewardDNA := map[string]string{"dna.fallback": "fallback-from-dnapath"}
 
-	resolved, err := ResolveParams(nil, meta, platformBindings, nil, stewardDNA)
+	resolved, err := ResolveParams(meta, platformBindings, nil, stewardDNA)
 	require.NoError(t, err)
 	assert.Equal(t, "fallback-from-dnapath", resolved["p"],
 		"when admin binding path is missing from DNA, must fall back to DNAPath")
@@ -339,13 +248,13 @@ func TestResolveParams_AdminBindingPathMissing_FallsBackToDNAPath(t *testing.T) 
 // TestResolveParams_ExtraRuntimeParams_PassedThrough verifies that runtime params
 // that are not declared in the script metadata are still included in the output.
 func TestResolveParams_ExtraRuntimeParams_PassedThrough(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-extra",
 		Name:     "Extra Params Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "declared", Type: "string", Default: "default-val"},
 		},
 	}
@@ -355,7 +264,7 @@ func TestResolveParams_ExtraRuntimeParams_PassedThrough(t *testing.T) {
 		"undeclared": "extra-value",
 	}
 
-	resolved, err := ResolveParams(nil, meta, nil, runtimeParams, nil)
+	resolved, err := ResolveParams(meta, nil, runtimeParams, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "runtime-override", resolved["declared"])
 	assert.Equal(t, "extra-value", resolved["undeclared"],
@@ -365,18 +274,85 @@ func TestResolveParams_ExtraRuntimeParams_PassedThrough(t *testing.T) {
 // TestResolveParams_EmptyRuntimeAndDNA_UsesDefault verifies that with empty runtime
 // params and empty DNA, only the static default is used.
 func TestResolveParams_EmptyRuntimeAndDNA_UsesDefault(t *testing.T) {
-	meta := &script.ScriptMetadata{
+	meta := &ScriptMetadata{
 		ID:       "script-empty",
 		Name:     "Empty Sources Test",
-		Version:  &script.Version{Major: 1},
-		Shell:    script.ShellBash,
+		Version:  &Version{Major: 1},
+		Shell:    ShellBash,
 		Platform: []string{"linux"},
-		Parameters: []script.ScriptParameter{
+		Parameters: []ScriptParameter{
 			{Name: "p", Type: "string", Default: "static-default"},
 		},
 	}
 
-	resolved, err := ResolveParams(nil, meta, map[string]string{}, map[string]string{}, map[string]string{})
+	resolved, err := ResolveParams(meta, map[string]string{}, map[string]string{}, map[string]string{})
 	require.NoError(t, err)
 	assert.Equal(t, "static-default", resolved["p"])
+}
+
+// TestResolveParams_AllowedValuesEnforcedPerSource verifies that a declared
+// parameter with AllowedValues accepts only one of them whichever source supplies
+// the value, and that the refusal names the parameter but never the value.
+func TestResolveParams_AllowedValuesEnforcedPerSource(t *testing.T) {
+	const (
+		allowed   = "region-east"
+		rejected  = "zz-not-allowed-9f3c"
+		authorKey = "dna.author_region"
+		adminKey  = "dna.admin_region"
+	)
+	meta := func(def interface{}) *ScriptMetadata {
+		return &ScriptMetadata{
+			ID: "script-allowed", Name: "Allowed Values", Version: &Version{Major: 1},
+			Shell: ShellBash, Platform: []string{"linux"},
+			Parameters: []ScriptParameter{{
+				Name: "region", Type: "string", DNAPath: authorKey, Default: def,
+				AllowedValues: []string{allowed, "region-west"},
+			}},
+		}
+	}
+	// Each source supplies v as the only value of "region".
+	sources := map[string]func(v string) (map[string]string, error){
+		"runtime literal": func(v string) (map[string]string, error) {
+			return ResolveParams(meta(nil), nil, map[string]string{"region": v}, nil)
+		},
+		"admin binding": func(v string) (map[string]string, error) {
+			return ResolveParams(meta(nil), map[string]string{"region": adminKey}, nil, map[string]string{adminKey: v})
+		},
+		"dna_path": func(v string) (map[string]string, error) {
+			return ResolveParams(meta(nil), nil, nil, map[string]string{authorKey: v})
+		},
+		"default": func(v string) (map[string]string, error) {
+			return ResolveParams(meta(v), nil, nil, nil)
+		},
+	}
+	for name, resolve := range sources {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := resolve(allowed)
+			require.NoError(t, err)
+			assert.Equal(t, allowed, resolved["region"])
+
+			resolved, err = resolve(rejected)
+			require.Error(t, err, "a value outside AllowedValues must be refused")
+			assert.Nil(t, resolved, "a refusal resolves nothing")
+			assert.Contains(t, err.Error(), `"region"`, "the error names the parameter")
+			assert.NotContains(t, err.Error(), rejected, "the error must never carry the value")
+		})
+	}
+}
+
+// TestResolveParams_AllowedValuesHigherPriorityRejectedDoesNotFallThrough
+// verifies that a value outside AllowedValues from a higher-priority source is
+// refused rather than skipped in favour of a lower-priority source that would pass.
+func TestResolveParams_AllowedValuesHigherPriorityRejectedDoesNotFallThrough(t *testing.T) {
+	meta := &ScriptMetadata{
+		ID: "script-allowed", Name: "Allowed Values", Version: &Version{Major: 1},
+		Shell: ShellBash, Platform: []string{"linux"},
+		Parameters: []ScriptParameter{{
+			Name: "mode", Type: "string", DNAPath: "dna.mode", Default: "safe",
+			AllowedValues: []string{"safe", "full"},
+		}},
+	}
+	_, err := ResolveParams(meta, nil, nil, map[string]string{"dna.mode": "rm-rf-secret"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "rm-rf-secret")
 }

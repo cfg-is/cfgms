@@ -351,7 +351,7 @@ func synthesizeScriptRun(
 func resolveDeviceParams(devices []fleet.StewardResult, scriptMeta *scriptmodule.ScriptMetadata, paramPlatformBindings, runtimeParams map[string]string) (map[string]map[string]string, error) {
 	resolvedByDevice := make(map[string]map[string]string, len(devices))
 	for _, device := range devices {
-		resolved, err := ResolveParams(nil, scriptMeta, paramPlatformBindings, runtimeParams, device.DNAAttributes)
+		resolved, err := scriptmodule.ResolveParams(scriptMeta, paramPlatformBindings, runtimeParams, device.DNAAttributes)
 		if err != nil {
 			return nil, fmt.Errorf("synthesize script run: resolve params for device %s: %w", device.ID, err)
 		}
@@ -517,7 +517,7 @@ func SynthesizeCommandRunForDevices(
 
 		// Inline scripts have no declared parameters; nil metadata means ResolveParams
 		// passes runtime params through unchanged.
-		resolved, err := ResolveParams(nil, nil, nil, params, device.DNAAttributes)
+		resolved, err := scriptmodule.ResolveParams(nil, nil, params, device.DNAAttributes)
 		if err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: resolve params for device %s: %w", device.ID, err))
 		}
@@ -529,23 +529,7 @@ func SynthesizeCommandRunForDevices(
 		}
 		stampOperatorPrincipal(metadata, createdBy)
 		if commandSignature != nil {
-			metadata["signature_algorithm"] = commandSignature.Algorithm
-			metadata["signature_value"] = commandSignature.Value
-			metadata["signature_public_key"] = commandSignature.PublicKey
-			for key, value := range map[string]string{
-				"webauthn_authenticator_data": commandSignature.WebAuthnAuthenticatorData,
-				"webauthn_client_data_json":   commandSignature.WebAuthnClientDataJSON,
-				"webauthn_signature":          commandSignature.WebAuthnSignature,
-				"webauthn_credential_id":      commandSignature.WebAuthnCredentialID,
-				"webauthn_manifest":           manifests[device.ID],
-			} {
-				if value != "" {
-					metadata[key] = value
-				}
-			}
-			metadata["targets"] = targets
-			metadata["nonce"] = nonce
-			metadata["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+			stampCommandSignature(metadata, commandSignature, manifests[device.ID], targets, nonce, expiresAt)
 		}
 
 		qe := &scriptmodule.QueuedExecution{
@@ -565,6 +549,30 @@ func SynthesizeCommandRunForDevices(
 	}
 
 	return runID, nil
+}
+
+// stampCommandSignature forwards the operator's signature proof, the device's
+// WebAuthn roster manifest, the signed target list, the nonce and the expiry into
+// a queue entry's metadata unmodified, so whichever node dispatches the entry
+// sends exactly what the operator signed.
+func stampCommandSignature(metadata map[string]interface{}, sig *CommandSignature, manifest string, targets []string, nonce string, expiresAt time.Time) {
+	metadata["signature_algorithm"] = sig.Algorithm
+	metadata["signature_value"] = sig.Value
+	metadata["signature_public_key"] = sig.PublicKey
+	for key, value := range map[string]string{
+		"webauthn_authenticator_data": sig.WebAuthnAuthenticatorData,
+		"webauthn_client_data_json":   sig.WebAuthnClientDataJSON,
+		"webauthn_signature":          sig.WebAuthnSignature,
+		"webauthn_credential_id":      sig.WebAuthnCredentialID,
+		"webauthn_manifest":           manifest,
+	} {
+		if value != "" {
+			metadata[key] = value
+		}
+	}
+	metadata["targets"] = targets
+	metadata["nonce"] = nonce
+	metadata["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 }
 
 // SynthesizeActionRunForDevices creates a steward-action RunRecord plus one

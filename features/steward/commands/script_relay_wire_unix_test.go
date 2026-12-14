@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 )
 
 // relayHelperScript calls cfgms_api twice through the relay, then once with an
@@ -110,4 +112,19 @@ func TestScriptRelayWire_ShellHelperReportsStatus(t *testing.T) {
 			require.Len(t, fx.seenRequests(), 2, out)
 		})
 	}
+}
+
+// TestExecuteScriptHandler_LibraryParameters_BashEnvVar proves a library
+// script's parameters reach the script as CFGMS_PARAM_<NAME> environment
+// variables, byte for byte, even with spaces and quotes in the value.
+func TestExecuteScriptHandler_LibraryParameters_BashEnvVar(t *testing.T) {
+	events, _ := runParamScript(t, "bash", paramProbeBody(), map[string]interface{}{
+		"script_id":  "lib-1",
+		"parameters": map[string]interface{}{"target_host": "a b'c"},
+	})
+	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed))
+	done := firstEventOfType(events, cpTypes.EventScriptCompleted)
+	require.NotNil(t, done)
+	require.Equal(t, 0, done.Details["exit_code"])
+	require.Equal(t, "V[a b'c]", done.Details["stdout"])
 }

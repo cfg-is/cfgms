@@ -571,6 +571,28 @@ func (s *Server) lookupRunScriptPrivilege(ctx context.Context, tenantID, scriptI
 	return meta.ParamPlatformBindings, meta.RequiredAPIScope
 }
 
+// ScriptParamBindings returns the admin-configured DNA key paths bound to the
+// script's parameters in tenantID, read by loadPrivilegeMetadata like a direct
+// run. A script with no stored privilege metadata, an empty tenant or an unwired
+// store has no bindings (nil, nil); any other read failure is returned so the
+// caller can refuse rather than resolve against a partial binding set.
+func (s *Server) ScriptParamBindings(ctx context.Context, tenantID, scriptID string) (map[string]string, error) {
+	if s.privilegeStore == nil || tenantID == "" { //architecture:allow-root-scope -- skips per-tenant privilege metadata for root; not a grant
+		return nil, nil
+	}
+	meta, err := s.loadPrivilegeMetadata(ctx, tenantID, scriptID)
+	if err != nil {
+		if configMissing(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if meta == nil {
+		return nil, nil
+	}
+	return meta.ParamPlatformBindings, nil
+}
+
 // decodeRunScriptRequest decodes and validates the body of POST /api/v1/runs/script
 // and parses its target. It writes the response and returns ok=false on refusal.
 func (s *Server) decodeRunScriptRequest(w http.ResponseWriter, r *http.Request) (req postRunScriptRequest, filter fleet.Filter, ok bool) {

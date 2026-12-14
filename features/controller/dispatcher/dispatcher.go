@@ -1128,6 +1128,19 @@ func hasParams(params map[string]interface{}, keys []string) bool {
 	return true
 }
 
+// copyDeclaredParameters returns the command's own copy of the resolved
+// parameters, or nil when there are none.
+func copyDeclaredParameters(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for name, value := range in {
+		out[name] = value
+	}
+	return out
+}
+
 // BuildScriptCommandParams builds the execute_script command params for a prepared
 // execution. For a library run (exec.ScriptRef set) it forwards the library identity
 // and the stored signature (script_id, signature_algorithm, signature_value,
@@ -1156,6 +1169,12 @@ func BuildScriptCommandParams(exec *script.QueuedExecution, prepared *script.Pre
 		params["signature_algorithm"] = prepared.SignatureAlgorithm
 		params["signature_value"] = prepared.SignatureValue
 		params["signature_public_key"] = prepared.SignaturePublicKey
+		// The declared parameters the controller resolved when the run was
+		// queued travel as data; the steward hands them to the script as
+		// environment variables. Never logged: a value may be a secret.
+		if declared := copyDeclaredParameters(exec.Parameters); declared != nil {
+			params["parameters"] = declared
+		}
 	}
 
 	if exec.ExecutionContext != "" {

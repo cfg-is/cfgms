@@ -2616,6 +2616,34 @@ func TestBuildScriptCommandParams_InlineRunHasNoLibraryParams(t *testing.T) {
 	assert.Equal(t, "exec-inline", params["execution_id"])
 }
 
+func TestBuildScriptCommandParams_LibraryRunCarriesResolvedParameters(t *testing.T) {
+	execution := &script.QueuedExecution{
+		ExecutionID: "exec-lib", ScriptRef: "lib-script", Shell: script.ShellBash,
+		Parameters: map[string]string{"site": "site-a", "mode": "fast"},
+	}
+	params := BuildScriptCommandParams(execution, &script.PreparedExecution{ScriptContent: "echo hi"})
+
+	assert.Equal(t, map[string]string{"site": "site-a", "mode": "fast"}, params["parameters"])
+	// The command owns its copy: changing the queue entry later does not change it.
+	execution.Parameters["site"] = "changed"
+	assert.Equal(t, "site-a", params["parameters"].(map[string]string)["site"])
+}
+
+func TestBuildScriptCommandParams_LibraryRunWithoutParametersHasNoKey(t *testing.T) {
+	execution := &script.QueuedExecution{ExecutionID: "exec-lib", ScriptRef: "lib-script", Shell: script.ShellBash}
+	params := BuildScriptCommandParams(execution, &script.PreparedExecution{ScriptContent: "echo hi"})
+	assert.NotContains(t, params, "parameters")
+}
+
+func TestBuildScriptCommandParams_InlineRunNeverCarriesParameters(t *testing.T) {
+	execution := &script.QueuedExecution{
+		ExecutionID: "exec-inline", Shell: script.ShellBash,
+		Parameters: map[string]string{"site": "site-a"},
+	}
+	params := BuildScriptCommandParams(execution, &script.PreparedExecution{ScriptContent: "hostname"})
+	assert.NotContains(t, params, "parameters")
+}
+
 func TestBuildScriptCommandParams_LibraryRunIgnoresMetadataSignature(t *testing.T) {
 	execution := &script.QueuedExecution{
 		ExecutionID: "exec-lib", ScriptRef: "lib-script", Shell: script.ShellBash,

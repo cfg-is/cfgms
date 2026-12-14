@@ -8,6 +8,7 @@ package security
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -297,7 +298,7 @@ func (a *adopter) adoptTree(path string) error {
 		return fmt.Errorf("list directory %s: %w", path, err)
 	}
 	for _, e := range entries {
-		if err := a.adoptTree(filepath.Join(path, e.Name())); err != nil {
+		if err := a.adoptTree(filepath.Join(path, e.Name())); err != nil && !entryVanished(err) {
 			return err
 		}
 	}
@@ -401,19 +402,42 @@ func checkTree(root string, checkDACL bool) error {
 	if err != nil {
 		return fmt.Errorf("list directory %s: %w", root, err)
 	}
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		p := filepath.Join(root, e.Name())
+		names = append(names, e.Name())
+	}
+	return checkEntries(root, names, checkDACL)
+}
+
+// checkEntries checks the named entries of root, descending into plain
+// directories. An entry removed after root was listed is skipped: it no longer
+// exists, so there is nothing left to trust. Another process sharing the tree
+// (for example a second steward test binary staging and removing its own
+// scripts in the same staging base) removes entries between the listing and
+// the open; refusing the whole tree for that would fail an unrelated caller.
+func checkEntries(root string, names []string, checkDACL bool) error {
+	for _, name := range names {
+		p := filepath.Join(root, name)
 		isDir, err := checkEntry(p, checkDACL)
+		if entryVanished(err) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if isDir {
-			if err := checkTree(p, checkDACL); err != nil {
+			if err := checkTree(p, checkDACL); err != nil && !entryVanished(err) {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// entryVanished reports whether err says the object is gone (file or path not
+// found). Every other error, including access denied, still refuses the tree.
+func entryVanished(err error) bool {
+	return err != nil && errors.Is(err, fs.ErrNotExist)
 }
 
 // checkEntry inspects one entry on a handle that does not follow reparse

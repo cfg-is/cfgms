@@ -98,13 +98,17 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	// required_api_scope — the steward enforces this invariant here at the
 	// handler layer rather than trusting the dispatcher to omit the param.
 	isLibraryScript := scriptID != ""
-	if !isLibraryScript && len(requiredAPIScope) > 0 {
-		// Anomaly: an inline command carrying required_api_scope indicates a
-		// dispatcher bug or tampering. Drop the scope and proceed without a relay.
-		h.logger.Warn("execute_script: ignoring required_api_scope on inline command — relay sockets are library-script only",
+	if err := h.bindScriptParameters(cmd, cfg, isLibraryScript, executionID); err != nil {
+		h.logger.Error("execute_script: refusing invalid parameters",
 			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"execution_id", logging.SanitizeLogValue(executionID))
+		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
+			"execution_id": executionID,
+			"error":        err.Error(),
+		})
+		return nil
 	}
+	h.warnInlineScope(cmd, executionID, isLibraryScript, requiredAPIScope)
 	var relay *scriptrelay.Relay
 	if isLibraryScript && len(requiredAPIScope) > 0 {
 		r, err := h.startScriptRelay(ctx, executionID, cfg)
@@ -738,4 +742,15 @@ func authorizeX509Signer(parsedCert *x509.Certificate, revocation *operatorroste
 		return nil
 	}
 	return matchErr
+}
+
+// warnInlineScope logs the anomaly of an inline command carrying
+// required_api_scope: the scope is dropped and the command runs without a relay.
+func (h *Handler) warnInlineScope(cmd *cpTypes.Command, executionID string, isLibrary bool, scope []string) {
+	if isLibrary || len(scope) == 0 {
+		return
+	}
+	h.logger.Warn("execute_script: ignoring required_api_scope on inline command — relay sockets are library-script only",
+		"command_id", logging.SanitizeLogValue(cmd.ID),
+		"execution_id", logging.SanitizeLogValue(executionID))
 }
