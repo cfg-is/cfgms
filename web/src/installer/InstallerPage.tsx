@@ -55,7 +55,7 @@ import { apiFetch } from '../api/client.ts'
 import ErrorCard from '../shell/ErrorCard.tsx'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { isTerminalRolloutStatus, useRollout } from './useRollout.ts'
-import { useArtifacts, type UseArtifacts } from './useArtifacts.ts'
+import { useArtifacts, normalizeSha256, type BinaryKind, type UseArtifacts } from './useArtifacts.ts'
 import { ARCHES as UPGRADE_ARCHES, PLATFORMS as UPGRADE_PLATFORMS, isTerminalUpgradeStatus, useUpgrade } from './useUpgrade.ts'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -520,10 +520,16 @@ function CommandAssembler() {
 // Both are Strong + a passkey tap (apiFetch runs the ceremony). The File is
 // handed to the hook as-is so the post-tap replay re-sends the full body.
 function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
-  const { busy, error, note, upload, publish } = artifacts
+  const { busy, error, note, upload, publish, approve } = artifacts
   const [upPlatform, setUpPlatform] = useState('')
   const [upArch, setUpArch] = useState('')
   const [upFile, setUpFile] = useState<File | null>(null)
+  const [pubKind, setPubKind] = useState<BinaryKind>('steward')
+  const [apKind, setApKind] = useState<BinaryKind>('steward')
+  const [apVersion, setApVersion] = useState('')
+  const [apPlatform, setApPlatform] = useState('')
+  const [apArch, setApArch] = useState('')
+  const [apSha, setApSha] = useState('')
   const [pubVersion, setPubVersion] = useState('')
   const [pubPlatform, setPubPlatform] = useState('')
   const [pubArch, setPubArch] = useState('')
@@ -535,6 +541,9 @@ function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
   const canUpload = !busy && upPlatform !== '' && upArch !== '' && upVersion.trim() !== '' && upSignature.trim() !== '' && upFile !== null
   const canPublish =
     !busy && pubVersion.trim() !== '' && pubPlatform !== '' && pubArch !== '' && pubSignature.trim() !== '' && pubFile !== null
+
+  const apShaValid = normalizeSha256(apSha) !== null
+  const canApprove = !busy && apVersion.trim() !== '' && apPlatform !== '' && apArch !== '' && apShaValid
 
   return (
     <section className="panel" aria-labelledby="artifact-manage-heading" data-testid="artifact-manage-section">
@@ -606,8 +615,15 @@ function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
         </div>
       </div>
 
-      <h3>Publish steward binary</h3>
+      <h3>Publish binary</h3>
       <div className="assembler-form">
+        <label className="field-label">
+          Kind
+          <select className="wf-input" value={pubKind} onChange={(e) => setPubKind(e.target.value as BinaryKind)} data-testid="publish-kind">
+            <option value="steward">Steward binary</option>
+            <option value="launcher">Launcher</option>
+          </select>
+        </label>
         <label className="field-label">
           Version
           <input
@@ -638,7 +654,7 @@ function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
           </select>
         </label>
         <label className="field-label">
-          Signature (base64, from the build pipeline)
+          Signature (base64, from {pubKind === 'launcher' ? 'sign-steward-binary --launcher' : 'sign-steward-binary'})
           <input
             type="text"
             className="wf-input mono2"
@@ -648,7 +664,7 @@ function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
           />
         </label>
         <label className="field-label">
-          Steward binary
+          {pubKind === 'launcher' ? 'Launcher' : 'Steward binary'}
           <input
             type="file"
             className="wf-input"
@@ -663,11 +679,82 @@ function ArtifactManageSection({ artifacts }: { artifacts: UseArtifacts }) {
             disabled={!canPublish}
             onClick={() =>
               pubFile !== null &&
-              void publish({ version: pubVersion, platform: pubPlatform, arch: pubArch, signature: pubSignature, file: pubFile })
+              void publish({ kind: pubKind, version: pubVersion, platform: pubPlatform, arch: pubArch, signature: pubSignature, file: pubFile })
             }
             data-testid="publish-btn"
           >
             Publish binary
+          </button>
+        </div>
+      </div>
+
+      <h3>Approve binary</h3>
+      <p className="mut">
+        Approve a published binary by its SHA-256. Steward binaries and launchers are approved
+        separately; each approval needs its own passkey tap.
+      </p>
+      <div className="assembler-form">
+        <label className="field-label">
+          Kind
+          <select className="wf-input" value={apKind} onChange={(e) => setApKind(e.target.value as BinaryKind)} data-testid="approve-kind">
+            <option value="steward">Steward binary</option>
+            <option value="launcher">Launcher</option>
+          </select>
+        </label>
+        <label className="field-label">
+          Version
+          <input
+            type="text"
+            className="wf-input mono2"
+            value={apVersion}
+            onChange={(e) => setApVersion(e.target.value)}
+            placeholder="1.2.3"
+            data-testid="approve-version"
+          />
+        </label>
+        <label className="field-label">
+          Platform
+          <select className="wf-input" value={apPlatform} onChange={(e) => setApPlatform(e.target.value)} data-testid="approve-platform">
+            <option value="">Select platform…</option>
+            {UPGRADE_PLATFORMS.map((x) => (
+              <option key={x} value={x}>{x}</option>
+            ))}
+          </select>
+        </label>
+        <label className="field-label">
+          Architecture
+          <select className="wf-input" value={apArch} onChange={(e) => setApArch(e.target.value)} data-testid="approve-arch">
+            <option value="">Select arch…</option>
+            {UPGRADE_ARCHES.map((x) => (
+              <option key={x} value={x}>{x}</option>
+            ))}
+          </select>
+        </label>
+        <label className="field-label">
+          SHA-256 (64 hex characters)
+          <input
+            type="text"
+            className="wf-input mono2"
+            value={apSha}
+            onChange={(e) => setApSha(e.target.value)}
+            aria-invalid={apSha.trim() !== '' && !apShaValid}
+            data-testid="approve-sha256"
+          />
+        </label>
+        {apSha.trim() !== '' && !apShaValid && (
+          <span className="wf-form-error" data-testid="approve-sha256-hint">
+            The SHA-256 must be 64 hex characters.
+          </span>
+        )}
+        <div>
+          <button
+            type="button"
+            className="wf-btn-sm"
+            disabled={!canApprove}
+            onClick={() => void approve({ kind: apKind, version: apVersion, platform: apPlatform, arch: apArch, sha256: apSha })}
+            data-testid="approve-btn"
+          >
+            Approve
           </button>
         </div>
       </div>

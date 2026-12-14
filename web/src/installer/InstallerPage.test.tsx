@@ -1354,3 +1354,80 @@ describe('InstallerPage upload, delete and publish', () => {
     expect(mutationCalls()).toHaveLength(0)
   })
 })
+
+// ── Launcher publish and binary approve ───────────────────────────────────────
+
+describe('InstallerPage launcher publish and approve', () => {
+  const HASH = 'cd'.repeat(32)
+  const approved = (created: boolean) =>
+    jsonRes(200, envelope({ version: '1.2.3', platform: 'linux', arch: 'amd64', sha256: HASH, approved_by: 'alice', approved_at: 't', created }))
+
+  function fillApprove(kind: string, sha: string) {
+    fireEvent.change(screen.getByTestId('approve-kind'), { target: { value: kind } })
+    fireEvent.change(screen.getByTestId('approve-version'), { target: { value: '1.2.3' } })
+    fireEvent.change(screen.getByTestId('approve-platform'), { target: { value: 'linux' } })
+    fireEvent.change(screen.getByTestId('approve-arch'), { target: { value: 'amd64' } })
+    fireEvent.change(screen.getByTestId('approve-sha256'), { target: { value: sha } })
+  }
+
+  it('publishes a launcher to the launchers route', async () => {
+    installArtifactRoutes({ presence: false })
+    await fillPublish(new File(['bin'], 'launcher'))
+    fireEvent.change(screen.getByTestId('publish-kind'), { target: { value: 'launcher' } })
+    fireEvent.click(screen.getByTestId('publish-btn'))
+    await waitFor(() => expect(mutationCalls()).toHaveLength(1))
+    expect(mutationCalls()[0]![0]).toBe('/api/v1/installer/launchers/1.2.3/linux/amd64?signature=c2ln')
+    await waitFor(() => expect(screen.getByTestId('artifact-note')).toHaveTextContent('Published launcher 1.2.3'))
+  })
+
+  it.each([
+    ['steward', 'steward-binaries', 'steward binary'],
+    ['launcher', 'launchers', 'launcher'],
+  ])('approves a %s on its own route', async (kind, segment, noun) => {
+    installArtifactRoutes({ presence: false })
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('artifact-manage-section')).toBeInTheDocument())
+    fillApprove(kind, `SHA256:${HASH.toUpperCase()}`)
+    fetchMock.mockImplementationOnce(() => Promise.resolve(approved(true)))
+    fireEvent.click(screen.getByTestId('approve-btn'))
+    await waitFor(() => expect(mutationCalls()).toHaveLength(1))
+    expect(mutationCalls()[0]![0]).toBe(`/api/v1/installer/${segment}/1.2.3/linux/amd64/approve`)
+    expect(JSON.parse(String(mutationCalls()[0]![1]?.body))).toEqual({ sha256: HASH })
+    await waitFor(() => expect(screen.getByTestId('artifact-note')).toHaveTextContent(`Approved ${noun} 1.2.3 linux/amd64 (approved by alice)`))
+  })
+
+  it('shows Already approved when created is false', async () => {
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('artifact-manage-section')).toBeInTheDocument())
+    fillApprove('launcher', HASH)
+    fetchMock.mockImplementationOnce(() => Promise.resolve(approved(false)))
+    fireEvent.click(screen.getByTestId('approve-btn'))
+    await waitFor(() => expect(screen.getByTestId('artifact-note')).toHaveTextContent(/Already approved launcher 1\.2\.3/))
+  })
+
+  it.each([
+    ['steward', 'steward binary'],
+    ['launcher', 'launcher'],
+  ])('shows the %s mismatch message on 409, naming the kind', async (kind, noun) => {
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('artifact-manage-section')).toBeInTheDocument())
+    fillApprove(kind, HASH)
+    fetchMock.mockImplementationOnce(() => Promise.resolve(jsonRes(409, { error: { code: 'HASH_MISMATCH', message: 'm' } })))
+    fireEvent.click(screen.getByTestId('approve-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('artifact-error')).toHaveTextContent(
+        `The SHA-256 does not match the published ${noun} 1.2.3 linux/amd64 — nothing was approved.`,
+      ),
+    )
+  })
+
+  it('disables Approve for an invalid sha256 and sends nothing', async () => {
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('artifact-manage-section')).toBeInTheDocument())
+    fillApprove('steward', 'not-a-hash')
+    expect(screen.getByTestId('approve-btn')).toBeDisabled()
+    expect(screen.getByTestId('approve-sha256-hint')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('approve-btn'))
+    expect(mutationCalls()).toHaveLength(0)
+  })
+})
