@@ -757,3 +757,141 @@ func TestHeartbeatService_BulkRootCallback(t *testing.T) {
 	assert.Equal(t, []string{"steward-bulk=bulk-root"}, roots, "only the bulk-root heartbeat reaches the bulk callback")
 	assert.Equal(t, 1, hostCalls, "the host callback fires only for the host root")
 }
+
+// TestHeartbeatService_SyncRequestHold is the REQUIRED TEST for the sync-request
+// hold: a steward with no expected root is asked for a full sync once per
+// heartbeat root within DNASyncRequestInterval, a different root or
+// SetExpectedDNAHash ends the hold at once, and a held heartbeat logs no
+// mismatch Warn.
+func TestHeartbeatService_SyncRequestHold(t *testing.T) {
+	const (
+		mismatchWarn = "DNA hash mismatch detected — requesting full sync"
+		heldDebug    = "DNA hash mismatch — full sync already requested for this root"
+	)
+	logger := logging.NewCapturingLogger()
+	calls := 0
+	svc, cp := newTestService(t, func(cfg *Config) {
+		cfg.Logger = logger
+		cfg.OnDNAHashMismatch = func(string) { calls++ }
+	})
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return clock }
+	ctx := context.Background()
+	const id = "steward-hold"
+	rootA, rootB, rootC := testRoot("A"), testRoot("B"), testRoot("C")
+	send := func(root string) {
+		t.Helper()
+		require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAAggregateRoot: root,
+		}))
+	}
+	// (a) Repeated heartbeats with root A inside the interval: one request.
+	for i := 0; i < 4; i++ {
+		send(rootA)
+		clock = clock.Add(10 * time.Second)
+	}
+	assert.Equal(t, 1, calls, "root A must be requested once within the interval")
+	assert.Equal(t, 1, countMessages(logger.WarnMessages, mismatchWarn), "held heartbeats must log no mismatch Warn")
+	assert.Equal(t, 3, countMessages(logger.DebugMessages, heldDebug), "each held heartbeat logs at Debug")
+
+	// (b) A different root inside the interval requests at once.
+	send(rootB)
+	assert.Equal(t, 2, calls, "a different root must request a sync at once")
+	send(rootB)
+	assert.Equal(t, 2, calls, "root B repeated inside the interval must be held")
+
+	// (c) SetExpectedDNAHash ends the hold: root B inside the interval requests at once.
+	svc.SetExpectedDNAHash(id, rootC)
+	send(rootB)
+	assert.Equal(t, 3, calls, "after SetExpectedDNAHash a differing root must request at once")
+
+	// (d) Past the interval root B is requested exactly once more.
+	clock = clock.Add(svc.dnaSyncRequestInterval)
+	send(rootB)
+	assert.Equal(t, 4, calls, "root B must be requested again once the interval has passed")
+	send(rootB)
+	assert.Equal(t, 4, calls, "root B right after the new request must be held")
+	assert.Equal(t, 4, countMessages(logger.WarnMessages, mismatchWarn), "only requests log the mismatch Warn")
+}
+
+// TestHeartbeatService_SyncRequestHold_MatchingRootClears verifies that a
+// heartbeat with the expected root ends a held request, and that an empty or
+// malformed root leaves it in place.
+func TestHeartbeatService_SyncRequestHold_MatchingRootClears(t *testing.T) {
+	calls := 0
+	svc, cp := newTestService(t, func(cfg *Config) {
+		cfg.OnDNAHashMismatch = func(string) { calls++ }
+	})
+	ctx := context.Background()
+	const id = "steward-hold-clear"
+	expected, other := testRoot("expected"), testRoot("other")
+	svc.SetExpectedDNAHash(id, expected)
+	send := func(root string) {
+		t.Helper()
+		require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAAggregateRoot: root,
+		}))
+	}
+
+	send(other)
+	require.Equal(t, 1, calls)
+	send("")
+	send(other[:63])
+	send(other)
+	assert.Equal(t, 1, calls, "an empty or malformed root must not end the hold")
+
+	send(expected)
+	send(other)
+	assert.Equal(t, 2, calls, "a heartbeat with the expected root must end the hold")
+}
+
+// TestHeartbeatService_SyncRequestHold_LateWiring verifies that mismatches seen
+// before a callback is registered hold nothing: the first heartbeat after
+// SetOnDNAHashMismatch with the same root requests a sync at once.
+func TestHeartbeatService_SyncRequestHold_LateWiring(t *testing.T) {
+	svc, cp := newTestService(t)
+	ctx := context.Background()
+	const id = "steward-hold-late-wiring"
+	root := testRoot("late")
+	send := func() {
+		t.Helper()
+		require.NoError(t, cp.sendHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAAggregateRoot: root,
+		}))
+	}
+
+	send()
+	calls := 0
+	svc.SetOnDNAHashMismatch(func(string) { calls++ })
+	send()
+	send()
+	assert.Equal(t, 1, calls, "the first heartbeat after late wiring must request once, then hold")
+}
+
+// TestHeartbeatService_DefaultDNASyncRequestInterval is the REQUIRED TEST for
+// the interval default: zero in the config means defaultDNASyncRequestInterval,
+// which is two minutes, and a set value is kept.
+func TestHeartbeatService_DefaultDNASyncRequestInterval(t *testing.T) {
+	assert.Equal(t, 2*time.Minute, defaultDNASyncRequestInterval)
+
+	svc, _ := newTestService(t)
+	assert.Equal(t, defaultDNASyncRequestInterval, svc.dnaSyncRequestInterval)
+
+	set, _ := newTestService(t, func(cfg *Config) { cfg.DNASyncRequestInterval = 7 * time.Second })
+	assert.Equal(t, 7*time.Second, set.dnaSyncRequestInterval)
+}
+
+// countMessages returns how many entries of messages equal msg. The heartbeat
+// handler logs on the test goroutine, so reading the logger's slices needs no lock.
+func countMessages(messages []string, msg string) int {
+	n := 0
+	for _, m := range messages {
+		if m == msg {
+			n++
+		}
+	}
+	return n
+}

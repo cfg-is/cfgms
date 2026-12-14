@@ -406,3 +406,71 @@ func TestWarmExpectedDNAHashes_UsesFragmentRoot(t *testing.T) {
 	require.Len(t, ids, 1, "a different valid root must request exactly one sync")
 	assert.Equal(t, stewardID, ids[0])
 }
+
+// newLateRegistrationFixture wires a controller as server startup wires it, with
+// no warm-up, and registers one steward afterwards, so the heartbeat service
+// holds no expected root for it.
+func newLateRegistrationFixture(t *testing.T, stewardID string) (*testDNAWiringControlPlane, *service.ControllerService) {
+	t.Helper()
+	logger := logging.NewNoopLogger()
+	cp := &testDNAWiringControlPlane{}
+	heartbeatSvc, pub := newDNAWiringServices(t, cp)
+	svc := newDurableControllerService(t, logger)
+
+	wireDNAHashMismatchTrigger(logger, heartbeatSvc, pub)
+	wirePostDNASyncExpectedHash(logger, svc, heartbeatSvc)
+
+	require.NoError(t, svc.RegisterSteward(stewardID, "tenant-1", "", "active"))
+	return cp, svc
+}
+
+// TestServerWiring_RejectedFullSync_DoesNotRequestEveryHeartbeat is the
+// REQUIRED TEST for a rejected full sync: the integrity check rejects a
+// degenerate snapshot and sets no expected root, yet heartbeats with the same
+// root inside the default interval request no further sync.
+func TestServerWiring_RejectedFullSync_DoesNotRequestEveryHeartbeat(t *testing.T) {
+	const stewardID = "steward-rejected-sync"
+	cp, svc := newLateRegistrationFixture(t, stewardID)
+	frags := validDNA(stewardID, 1).GetFragments()
+
+	sendStewardHeartbeat(t, cp, stewardID, frags)
+	require.Len(t, cp.syncDNAStewardIDs(), 1,
+		"the first heartbeat with a root from a never-synced steward must request one full sync")
+
+	status, err := svc.SyncDNA(context.Background(), &commonpb.DNA{Id: stewardID})
+	require.NoError(t, err)
+	require.Equal(t, "DNA rejected: degenerate snapshot (missing core identity fields)", status.Message,
+		"the snapshot must take the integrity-rejection branch")
+
+	for i := 0; i < 5; i++ {
+		sendStewardHeartbeat(t, cp, stewardID, frags)
+		assert.Len(t, cp.syncDNAStewardIDs(), 1,
+			"heartbeat %d with the same root after a rejected sync must not request another sync", i)
+	}
+}
+
+// TestServerWiring_HeartbeatsDuringFullSync_SendOneRequest is the REQUIRED
+// TEST for heartbeats that arrive while a requested full sync is running: they
+// carry the same root and request nothing more, and once the sync succeeds the
+// steward is compared against the expected root as before.
+func TestServerWiring_HeartbeatsDuringFullSync_SendOneRequest(t *testing.T) {
+	const stewardID = "steward-sync-in-flight"
+	cp, svc := newLateRegistrationFixture(t, stewardID)
+	frags := validDNA(stewardID, 1).GetFragments()
+
+	sendStewardHeartbeat(t, cp, stewardID, frags)
+	require.Len(t, cp.syncDNAStewardIDs(), 1)
+
+	for i := 0; i < 3; i++ {
+		sendStewardHeartbeat(t, cp, stewardID, frags)
+		assert.Len(t, cp.syncDNAStewardIDs(), 1,
+			"heartbeat %d before the full sync completes must not request another sync", i)
+	}
+
+	requireFullSync(t, svc, decodedDNA(stewardID, frags))
+	for i := 0; i < 2; i++ {
+		sendStewardHeartbeat(t, cp, stewardID, frags)
+		assert.Len(t, cp.syncDNAStewardIDs(), 1,
+			"heartbeat %d with the synced root must not request another sync", i)
+	}
+}

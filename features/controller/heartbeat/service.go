@@ -68,6 +68,15 @@ type StewardStatus struct {
 	// well-formed heartbeat root then counts as a mismatch, so the steward is
 	// asked for the full sync the controller is missing.
 	expectedDNAHash string
+
+	// syncRequestRoot is the heartbeat root the last full-sync request was made
+	// for, and syncRequestAt the controller time (Service.now) of that request.
+	// While both are set and less than the sync-request interval has passed,
+	// a mismatch with the same root requests no further sync. A heartbeat whose
+	// root equals expectedDNAHash, or SetExpectedDNAHash, clears them. They are
+	// ephemeral: after a restart the next mismatch requests a sync at once.
+	syncRequestRoot string
+	syncRequestAt   time.Time
 }
 
 // StatusChangeCallback is called when a steward's status changes.
@@ -77,7 +86,10 @@ type StatusChangeCallback func(stewardID string, healthy bool, status StewardSta
 // aggregate root that differs from the expected hash. No expected hash yet (a
 // steward the controller has never fully synced) counts as a mismatch. The
 // controller should respond by sending CommandSyncDNA to request a full sync
-// over the data plane.
+// over the data plane. It is called at most once per steward and heartbeat root
+// within Config.DNASyncRequestInterval, so a sync that is still running or was
+// rejected is not requested again on every heartbeat; a different root, or
+// SetExpectedDNAHash, ends that hold at once.
 type DNAHashMismatchCallback func(stewardID string)
 
 // HeartbeatReceivedCallback is called on every heartbeat, unconditionally.
@@ -139,6 +151,10 @@ type Service struct {
 	stewardOfflineTimeout time.Duration // Steward-liveness detection (epic #1664, 60 s)
 	checkInterval         time.Duration // How often to check for timeouts
 
+	dnaSyncRequestInterval time.Duration
+	// now is the clock of the sync-request hold only, so tests can move it.
+	now func() time.Time
+
 	// Callbacks
 	onStatusChange      StatusChangeCallback
 	onDNAHashMismatch   DNAHashMismatchCallback
@@ -186,8 +202,15 @@ type Config struct {
 	// SetExpectedDNAHash). No expected hash yet counts as a mismatch, so a
 	// steward the controller has never fully synced is asked for one.
 	// The controller should respond by sending CommandSyncDNA to the steward.
+	// It is called at most once per steward and heartbeat root within
+	// DNASyncRequestInterval (see DNAHashMismatchCallback).
 	// Optional — if nil hash-mismatch detection is disabled.
 	OnDNAHashMismatch DNAHashMismatchCallback
+
+	// DNASyncRequestInterval is how long a full-sync request for one steward
+	// and heartbeat root holds further requests for that same root.
+	// Default: 2 minutes.
+	DNASyncRequestInterval time.Duration
 
 	// OnHeartbeatReceived is called unconditionally on every heartbeat, after
 	// status fields are updated. Use this to trigger work that must happen on
@@ -225,6 +248,8 @@ type Config struct {
 	Logger logging.Logger
 }
 
+const defaultDNASyncRequestInterval = 2 * time.Minute
+
 // New creates a new heartbeat monitoring service.
 func New(cfg *Config) (*Service, error) {
 	if cfg.ControlPlane == nil {
@@ -246,6 +271,11 @@ func New(cfg *Config) (*Service, error) {
 		checkInterval = 5 * time.Second
 	}
 
+	dnaSyncRequestInterval := cfg.DNASyncRequestInterval
+	if dnaSyncRequestInterval == 0 {
+		dnaSyncRequestInterval = defaultDNASyncRequestInterval
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Service{
@@ -264,6 +294,9 @@ func New(cfg *Config) (*Service, error) {
 		ctx:                   ctx,
 		cancel:                cancel,
 		logger:                cfg.Logger,
+
+		dnaSyncRequestInterval: dnaSyncRequestInterval,
+		now:                    time.Now,
 	}, nil
 }
 
@@ -431,9 +464,11 @@ func (s *Service) applyHeartbeat(hb *controlplaneTypes.Heartbeat, reasons []cont
 }
 
 // trackDNAHash records the heartbeat's DNA attribute hash for status output and
-// reports whether the heartbeat's host aggregate root differs from the root the
-// controller expects, so the caller can request a full sync once it has
-// released s.mu. The caller holds s.mu; trackDNAHash calls no callback.
+// reports whether the caller should request a full sync once it has released
+// s.mu: the heartbeat's host aggregate root differs from the root the controller
+// expects, and no request for that same root was made within the sync-request
+// interval. A heartbeat whose root equals the expected root clears the held
+// request. The caller holds s.mu; trackDNAHash calls no callback.
 //
 // Only DNAAggregateRoot is compared. DNAHash is a hash of the flat attribute
 // map, a different definition from the expected root, and never decides a sync.
@@ -444,11 +479,10 @@ func (s *Service) trackDNAHash(status *StewardStatus, hb *controlplaneTypes.Hear
 	}
 
 	if aggregateRootMismatch(status.expectedDNAHash, hb.DNAAggregateRoot) {
-		s.logger.Warn("DNA hash mismatch detected — requesting full sync",
-			"steward_id", logging.SanitizeLogValue(hb.StewardID),
-			"heartbeat_root", logging.SanitizeLogValue(hb.DNAAggregateRoot),
-			"expected_hash", logging.SanitizeLogValue(status.expectedDNAHash))
-		return true
+		return s.claimSyncRequest(status, hb.StewardID, hb.DNAAggregateRoot)
+	}
+	if hb.DNAAggregateRoot != "" && hb.DNAAggregateRoot == status.expectedDNAHash {
+		status.clearSyncRequest()
 	}
 	if hb.DNAHash != "" && prevHash != hb.DNAHash {
 		s.logger.Debug("Steward DNA hash updated",
@@ -457,6 +491,35 @@ func (s *Service) trackDNAHash(status *StewardStatus, hb *controlplaneTypes.Hear
 			"new_hash", logging.SanitizeLogValue(hb.DNAHash))
 	}
 	return false
+}
+
+// claimSyncRequest reports whether a mismatch for root should request a full
+// sync. A request for the same root less than the sync-request interval ago
+// holds this one. A request is recorded only while a mismatch callback is set,
+// so heartbeats before late wiring do not hold the first real request. The
+// caller holds s.mu.
+func (s *Service) claimSyncRequest(status *StewardStatus, stewardID, root string) bool {
+	now := s.now()
+	if status.syncRequestRoot == root && now.Sub(status.syncRequestAt) < s.dnaSyncRequestInterval {
+		s.logger.Debug("DNA hash mismatch — full sync already requested for this root",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"heartbeat_root", logging.SanitizeLogValue(root))
+		return false
+	}
+	if s.onDNAHashMismatch != nil {
+		status.syncRequestRoot = root
+		status.syncRequestAt = now
+	}
+	s.logger.Warn("DNA hash mismatch detected — requesting full sync",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"heartbeat_root", logging.SanitizeLogValue(root),
+		"expected_hash", logging.SanitizeLogValue(status.expectedDNAHash))
+	return true
+}
+
+func (status *StewardStatus) clearSyncRequest() {
+	status.syncRequestRoot = ""
+	status.syncRequestAt = time.Time{}
 }
 
 // aggregateRootMismatch reports whether a heartbeat's aggregate root differs
@@ -603,7 +666,8 @@ func (s *Service) FreshHeartbeatCount() int {
 // SetExpectedDNAHash records the host aggregate root the controller expects the
 // steward to report in future heartbeats (Heartbeat.DNAAggregateRoot). Call this
 // after a successful full DNA sync via the data plane so that subsequent
-// heartbeats can be validated against the root of what was received.
+// heartbeats can be validated against the root of what was received. It clears
+// any held full-sync request, so a later differing root requests a sync at once.
 func (s *Service) SetExpectedDNAHash(stewardID, hash string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -617,6 +681,7 @@ func (s *Service) SetExpectedDNAHash(stewardID, hash string) {
 		s.stewards[stewardID] = status
 	}
 	status.expectedDNAHash = hash
+	status.clearSyncRequest()
 }
 
 // GetUnhealthyStewards returns a list of unhealthy steward IDs.
@@ -636,7 +701,8 @@ func (s *Service) GetUnhealthyStewards() []string {
 
 // SetOnDNAHashMismatch registers the callback that fires when a heartbeat carries
 // a well-formed DNA aggregate root that differs from the expected hash, or when
-// no expected hash is set yet for the steward. This setter allows
+// no expected hash is set yet for the steward, at most once per steward and
+// heartbeat root within the sync-request interval. This setter allows
 // late-wiring after construction — the same pattern used by signingRotationSvc.SetPublisher
 // in server.go — so commandPublisher can be registered once available, breaking
 // the init cycle between heartbeat.Service and commands.Publisher.
