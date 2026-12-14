@@ -8,21 +8,30 @@
 // the relay through its environment only (CFGMS_API_SOCKET and a helper on the
 // shell's search path, see InstallHelper); the steward never changes the
 // script text.
+//
+// A relay serves only the process tree of its own run: before a request on a
+// connection is read, the connecting process must be the script's root process
+// (reported by the executor through ScriptStarted) or one of its descendants
+// (Linux, macOS), or a member of the run's Job Object (Windows). Any other
+// connection is closed unread.
 package scriptrelay
 
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -86,12 +95,23 @@ type Relay struct {
 	executionID string
 	stewardID   string
 
-	// uid is the numeric UID the script executes as. The per-execution socket
-	// directory and socket file are chowned to this UID so a script running
-	// under a different user (logged_in_user context) can connect. A value < 0
-	// or equal to the steward process UID makes the chown a no-op. Unused on
-	// Windows, where the named pipe is access-controlled via an explicit DACL.
-	uid int
+	// runAs is the account a logged_in_user script runs as, nil when the script
+	// runs as the steward's own account. On Linux and macOS the socket
+	// directory, the socket and the helper directory are given to its primary
+	// group (owner unchanged); on Windows the pipe DACL grants its SID read and
+	// write.
+	runAs *script.ExecutionUser
+
+	// rootOnce guards the single write of root; rootReady is closed after it,
+	// by ScriptStarted or by Stop. root is the run's script process tree, nil
+	// when it was never reported or could not be recorded: every connection is
+	// then refused.
+	rootOnce  sync.Once
+	rootReady chan struct{}
+	root      *processRoot
+
+	// refused counts refused connections (atomic), for refuse and Stop.
+	refused int64
 
 	// socketPath is the path advertised to the script via CFGMS_API_SOCKET.
 	socketPath string
@@ -133,24 +153,27 @@ type Relay struct {
 }
 
 // NewRelay creates a Relay for the given execution. Call Start to begin
-// accepting connections. The caller is responsible for calling Stop after
-// script execution completes to clean up the socket directory.
+// accepting connections, and pass ScriptStarted to the executor
+// (script.Executor.SetOnStart) so the relay learns the process tree it serves.
+// The caller is responsible for calling Stop after script execution completes
+// to clean up the socket directory.
 //
-// uid is the numeric UID the script executes as; the per-execution socket
-// directory and socket file are chowned to it so a script running under a
-// different user can connect. Pass the steward process UID (or -1) to make the
-// chown a no-op for system-context scripts.
-func NewRelay(executionID, stewardID string, uid int, publish StatusCallback, logger logging.Logger) (*Relay, error) {
+// runAs is the account a logged_in_user script runs as (script.ResolveExecutionUser),
+// nil for a script that runs as the steward's own account. The socket (Linux,
+// macOS: group access for its primary group; Windows: a pipe ACE for its SID)
+// and the helper directory are made usable by it.
+func NewRelay(executionID, stewardID string, runAs *script.ExecutionUser, publish StatusCallback, logger logging.Logger) (*Relay, error) {
 	if executionID == "" {
 		return nil, fmt.Errorf("relay: executionID must not be empty")
 	}
 	r := &Relay{
 		executionID:     executionID,
 		stewardID:       stewardID,
-		uid:             uid,
+		runAs:           runAs,
 		publish:         publish,
 		responseTimeout: defaultResponseTimeout,
 		readTimeout:     defaultReadTimeout,
+		rootReady:       make(chan struct{}),
 		stopCh:          make(chan struct{}),
 		logger:          logger,
 	}
@@ -172,11 +195,33 @@ func (r *Relay) Start(ctx context.Context) {
 	}()
 }
 
+// ScriptStarted records the run's script process: its root process and, on
+// Windows, the Job Object that holds it and every process it starts. It is the
+// hook the executor calls right after the process started
+// (script.Executor.SetOnStart). Only the first call counts, and none after
+// Stop. When the root cannot be recorded (the process is already gone, or on
+// Windows it has no job) every connection is refused.
+func (r *Relay) ScriptStarted(p script.StartedProcess) {
+	r.rootOnce.Do(func() {
+		root, err := newProcessRoot(p, r.expectedPeerUID())
+		if err != nil {
+			r.logger.Warn("relay: cannot record the script process; every connection will be refused",
+				"execution_id", logging.SanitizeLogValue(r.executionID),
+				"error", logging.SanitizeLogValue(err.Error()))
+			root = nil
+		}
+		r.root = root
+		close(r.rootReady)
+	})
+}
+
 // Stop stops accepting connections, closes the connection being served, waits
 // for the serve loop to end and cleans up the socket and the helper directory.
 func (r *Relay) Stop() {
 	r.stopOnce.Do(func() {
 		close(r.stopCh)
+		// A ScriptStarted after Stop records nothing.
+		r.rootOnce.Do(func() { close(r.rootReady) })
 		if r.ln != nil {
 			_ = r.ln.Close()
 		}
@@ -186,6 +231,14 @@ func (r *Relay) Stop() {
 		}
 		r.connMu.Unlock()
 		r.wg.Wait()
+		if r.root != nil {
+			r.root.close()
+		}
+		if n := atomic.LoadInt64(&r.refused); n > 1 {
+			r.logger.Warn("relay: refused connections from processes outside the script's process tree",
+				"execution_id", logging.SanitizeLogValue(r.executionID),
+				"count", n)
+		}
 		cleanupSocket(r)
 		r.removeHelperDir()
 	})
@@ -262,6 +315,7 @@ func (r *Relay) serveLoop(ctx context.Context) {
 		}
 
 		conn, err := r.ln.Accept()
+		acceptedAt := peerClockNow()
 		if err != nil {
 			select {
 			case <-r.stopCh:
@@ -281,9 +335,66 @@ func (r *Relay) serveLoop(ctx context.Context) {
 			_ = conn.Close()
 			return
 		}
-		r.handleConn(ctx, conn)
+		if r.admit(conn, acceptedAt) {
+			r.handleConn(ctx, conn)
+		} else {
+			_ = conn.Close()
+		}
 		r.trackConn(nil)
 	}
+}
+
+// admit reports whether conn comes from the run's script process tree. Nothing
+// is read from conn. A connection that arrives before the executor reported the
+// script process (ScriptStarted) is held until it does, for at most the read
+// timeout, and then judged; one that is still unjudged then, or arrives when the
+// process could not be recorded, is refused. acceptedAt is the peerClockNow
+// reading taken when conn was accepted: a peer process that started after it
+// cannot be the one that connected (its process id was reused).
+func (r *Relay) admit(conn net.Conn, acceptedAt uint64) bool {
+	hold := time.NewTimer(r.readTimeout)
+	defer hold.Stop()
+	select {
+	case <-r.rootReady:
+	case <-r.stopCh:
+		return false
+	case <-hold.C:
+		r.refuse(errors.New("the script process was not reported in time"))
+		return false
+	}
+	if r.root == nil {
+		r.refuse(errors.New("the script process is not recorded"))
+		return false
+	}
+	if err := r.root.admits(conn, acceptedAt); err != nil {
+		r.refuse(err)
+		return false
+	}
+	return true
+}
+
+// expectedPeerUID is the user id a served process must run as: the session
+// user's for a logged_in_user run, the steward's otherwise (-1 on Windows,
+// where the job decides).
+func (r *Relay) expectedPeerUID() int {
+	if r.runAs != nil {
+		return r.runAs.UID
+	}
+	return os.Geteuid()
+}
+
+// refuse logs a refused connection: the first of a relay at Warn with the
+// execution ID only, later ones at Debug (Stop reports their number), so a
+// process that keeps dialing cannot flood the log. The reason is logged at
+// Debug.
+func (r *Relay) refuse(reason error) {
+	if atomic.AddInt64(&r.refused, 1) == 1 {
+		r.logger.Warn("relay: refused a connection from a process outside the script's process tree",
+			"execution_id", logging.SanitizeLogValue(r.executionID))
+	}
+	r.logger.Debug("relay: connection refusal reason",
+		"execution_id", logging.SanitizeLogValue(r.executionID),
+		"error", logging.SanitizeLogValue(reason.Error()))
 }
 
 // trackConn records conn as the connection being served (nil when none). It

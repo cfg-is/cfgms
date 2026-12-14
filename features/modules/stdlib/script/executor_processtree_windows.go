@@ -183,6 +183,11 @@ func (p *processTree) killTopLevel(cmd *exec.Cmd) {
 	}
 }
 
+// jobHandle returns the Job Object the tracked process belongs to, or 0 when
+// none was created or the assignment failed. The handle stays owned by the
+// tree: it is valid until close.
+func (p *processTree) jobHandle() uintptr { return uintptr(p.job) }
+
 // releaseJob closes and clears the job handle so terminate/close fall back to the
 // top-level path.
 func (p *processTree) releaseJob() {

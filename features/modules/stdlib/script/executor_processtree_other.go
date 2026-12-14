@@ -42,5 +42,8 @@ func (p *processTree) terminate(cmd *exec.Cmd) {
 	}
 }
 
+// jobHandle is always 0 on non-Windows platforms: there is no Job Object.
+func (p *processTree) jobHandle() uintptr { return 0 }
+
 // close is a no-op on non-Windows platforms.
 func (p *processTree) close() {}

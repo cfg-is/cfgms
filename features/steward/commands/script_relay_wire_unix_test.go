@@ -6,11 +6,16 @@ package commands
 
 import (
 	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -222,4 +227,72 @@ func TestExecuteScriptHandler_LibraryParameters_BashEnvVar(t *testing.T) {
 	require.NotNil(t, done)
 	require.Equal(t, 0, done.Details["exit_code"])
 	require.Equal(t, "V[a b'c]", done.Details["stdout"])
+}
+
+// relayPeerScript writes the relay socket path where the test can read it,
+// waits for the test's gate file, then calls cfgms_api (bash -> cfgms_api ->
+// curl: the request comes from a grandchild of the script process).
+const relayPeerScript = `printf '%s' "$CFGMS_API_SOCKET" > "$CFGMS_TEST_SOCKET_OUT"
+i=0
+while [ ! -e "$CFGMS_TEST_GATE" ] && [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+cfgms_api GET /api/v1/x
+printf '\nRC=%s\n' "$?"
+`
+
+// TestScriptRelayWire_PeerCheck_OnlyTheScriptTreeIsServed runs a library script
+// through the real handler, executor and relay. While it runs, the test process
+// dials the relay socket and a sibling process (curl started by the test, not
+// by the script) calls it: both are refused and neither request reaches the
+// test controller. The script's own helper call, made by a descendant of the
+// script process, is served.
+func TestScriptRelayWire_PeerCheck_OnlyTheScriptTreeIsServed(t *testing.T) {
+	requireRelayShell(t, "/bin/bash")
+	dir := t.TempDir()
+	socketOut, gate := filepath.Join(dir, "socket"), filepath.Join(dir, "gate")
+	t.Setenv("CFGMS_TEST_SOCKET_OUT", socketOut)
+	t.Setenv("CFGMS_TEST_GATE", gate)
+
+	fx := newRelayWireFx(t, map[string]relayAnswer{"/api/v1/x": {status: 200, body: `{"items":[1]}`}})
+	// The script never waits on the gate past the test, whatever fails first.
+	// Registered after the fixture, so it runs before the fixture's cleanup
+	// waits for the run.
+	openGate := func() { _ = os.WriteFile(gate, nil, 0o600) }
+	t.Cleanup(openGate)
+	done := make(chan *cpTypes.Event, 1)
+	go func() { done <- fx.run(t, "bash", relayPeerScript, "exec-relay-peer") }()
+
+	var socketPath string
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(socketOut) // #nosec G304 -- the test's own temp file
+		socketPath = string(b)
+		return err == nil && socketPath != ""
+	}, 60*time.Second, 20*time.Millisecond, "the script must report its relay socket")
+
+	// The test process: connected, request written, closed unanswered (an
+	// end of stream, or a reset because the request was never read).
+	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
+	require.NoError(t, err)
+	_, err = fmt.Fprintf(conn, "GET /api/v1/from-test HTTP/1.1\r\nHost: cfgms\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	reply, readErr := io.ReadAll(conn)
+	_ = conn.Close()
+	if readErr != nil {
+		require.ErrorIs(t, readErr, syscall.ECONNRESET, "the relay closes a refused connection rather than leaving it open")
+	}
+	require.Empty(t, reply, "a process outside the script's tree gets no answer")
+
+	// A sibling process of the script.
+	sibling := exec.Command("curl", "--silent", "--show-error", "--max-time", "30", "--unix-socket", socketPath, "http://localhost/api/v1/from-sibling") // #nosec G204 -- fixed test arguments
+	sibOut, sibErr := sibling.CombinedOutput()
+	require.Error(t, sibErr, "a sibling process gets no answer: %s", sibOut)
+
+	openGate()
+	completed := <-done
+	out := fx.scriptOutput(completed)
+	require.Equal(t, 0, completed.Details["exit_code"], out)
+	require.Equal(t, `{"items":[1]}`+"\nRC=0\n", completed.Details["stdout"], out)
+	reqs := fx.seenRequests()
+	require.Len(t, reqs, 1, "only the script's own request reaches the controller\n%s", out)
+	require.Equal(t, "/api/v1/x", reqs[0].path, out)
 }
