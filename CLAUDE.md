@@ -121,12 +121,22 @@ Installs pre-commit (artifact detection) and pre-push (`make test`) hooks. Bypas
     `create-epic|create-story --cap`, inherited epic→story). They are
     descriptive only: orthogonal to Projects-V2 queue state, never a gate on
     dispatch or merge. Vocabulary: `docs/product/roadmap.md` → Capability Tags.
-  - Defects found after an epic's scope was defined do not hang off that epic.
-    `techlead` files them with `pipeline-helper.sh file-fix`, the strict form of
-    `create-fix-issue` (locked + `internal` + `bug`, no epic parent), because a
-    later bug attached to a delivered epic grows its denominator and the epic
-    can never close on delivery. An epic closes when the scope it declared is
-    delivered and verified; follow-up defects are tracked on their own.
+  - Before an epic closes, a gap or defect inside its own scope (its Goal, its
+    criteria or its files) is fixed inside that epic, whoever finds it (an
+    audit, a review or the owner). An agent may not call such a gap out of
+    scope. When it is unclear which side a gap is on, it is inside. The epic's
+    own written Out of Scope still binds: this rule never widens an epic past
+    it, and a gap that the epic text explicitly puts out of scope is a question
+    about the epic text, not a case for this rule. A defect outside the epic's
+    files and not needed for its Goal, or one found after the epic is delivered
+    and closed, is a separate fix issue: `techlead` files it with
+    `pipeline-helper.sh file-fix`, the strict form of `create-fix-issue`
+    (locked + `internal` + `bug`, no epic parent). An open epic does not wait
+    for such an issue unless it blocks the epic's gates. A delivered epic never
+    reopens, because a later bug attached to a delivered epic grows its
+    denominator and the epic can never close on delivery. An epic closes when
+    the scope it declared is delivered and verified; follow-up defects found
+    after that are tracked on their own.
   - Exception: in an interactive session a human may direct Claude to file a
     community issue (public, unlocked, `community`-labeled) via
     `pipeline-helper.sh create-community-issue` — the only issue creation
