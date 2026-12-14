@@ -80,6 +80,7 @@ type changeFixture struct {
 
 func newChangeFixture(t *testing.T, restartedAt time.Time) *changeFixture {
 	t.Helper()
+	ciReportOnFailure(t)
 	f := &changeFixture{
 		p: Paths{
 			Root:         t.TempDir(),
