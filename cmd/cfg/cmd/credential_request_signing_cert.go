@@ -56,13 +56,21 @@ authenticate cfg itself (see 'cfg connect'): it exists specifically to sign
 operatorpayload.Envelopes (a future 'cfg payload sign' command), never for
 mTLS session authentication.
 
-The credential is stored per controller connection: by default the key is named
+Without --authenticator, the credential is stored per controller connection: by
+default the key is named
 signing-key.<active connection> and the certificate is written to
 <user config dir>/cfgms/signing-cert.<active connection>.pem, and signing commands
 ('cfg steward exec', 'cfg steward run-command', 'cfg steward service|process')
 pick it automatically while that connection is active. Without a session the
 legacy name signing-key is used. --signing-credential <name> stores (and later
 selects) the credential under an explicit name instead.
+
+Under --authenticator <name> (or CFGMS_AUTHENTICATOR) the credential belongs to
+that authenticator's identity, not to the active connection: the key is named
+signing-key.authenticator.<name>, the certificate is written to
+<user config dir>/cfgms/signing-cert.authenticator.<name>.pem, and signing
+commands run with the same --authenticator pick it automatically. The stored
+'cfg connect' session and the legacy signing-key are not used then.
 
 Run it with --bundle <path> (or CFGMS_ADMIN_BUNDLE): an admin mTLS bundle bound
 to the account that holds the signing-credential:request permission. The
@@ -75,6 +83,7 @@ has confirmed with its passkey.
 
 Examples:
   cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
+  cfg --authenticator ops-agent credential request-signing-cert
   cfg credential request-signing-cert --cert-out ~/.config/cfgms/signing-cert.pem
   cfg credential request-signing-cert --export-plaintext-key --key-out ./dev-signing-key.pem`,
 	RunE: runCredentialRequestSigningCert,
@@ -86,8 +95,11 @@ func init() {
 	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertServerName, "server-name", "", "Override TLS server name for certificate verification")
 	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertKeyOut, "key-out", "", "path for the cleartext private key PEM export; requires --export-plaintext-key (default: <user config dir>/cfgms/<signing credential name>.pem)")
 	credentialRequestSigningCertCmd.Flags().BoolVar(&credentialRequestSigningCertExportPlain, "export-plaintext-key", false, "also export the private key as a cleartext PEM file (development only; the key is always stored encrypted regardless)")
-	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertCertOut, "cert-out", "", "path to write the issued certificate PEM (default: <user config dir>/cfgms/signing-cert.<connection>.pem; signing-cert.pem for the legacy signing-key)")
-	credentialRequestSigningCertCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", "name the encrypted signing key is stored under; select it with the same flag when signing (default: signing-key.<active connection>, or the legacy signing-key when no session is active)")
+	credentialRequestSigningCertCmd.Flags().StringVar(&credentialRequestSigningCertCertOut, "cert-out", "", "path to write the issued certificate PEM (default: <user config dir>/cfgms/signing-cert.authenticator.<name>.pem under --authenticator <name>, "+
+		"else signing-cert.<connection>.pem; signing-cert.pem for the legacy signing-key)")
+	credentialRequestSigningCertCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", "name the encrypted signing key is stored under; select it with the same flag when signing "+
+		"(default: signing-key.authenticator.<name> under --authenticator <name>, else signing-key.<active connection>, "+
+		"or the legacy signing-key when no session is active)")
 
 	credentialCmd.AddCommand(credentialRequestSigningCertCmd)
 	rootCmd.AddCommand(credentialCmd)
@@ -256,7 +268,11 @@ func printSigningCredentialIssued(w io.Writer, ref signingCredentialRef, certOut
 	_, _ = fmt.Fprintf(w, "Private key: stored encrypted as credential %q\n", ref.KeyName)
 	_, _ = fmt.Fprintf(w, "Certificate: %s\n", certOutPath)
 	_, _ = fmt.Fprintf(w, "Select this credential with: --signing-credential %s\n", ref.KeyName)
-	if ref.Connection != "" {
+	switch {
+	case ref.Authenticator != "":
+		_, _ = fmt.Fprintf(w, "It is chosen automatically while --authenticator %s (or %s=%s) is in effect.\n",
+			ref.Authenticator, authenticatorEnvVar, ref.Authenticator)
+	case ref.Connection != "":
 		_, _ = fmt.Fprintf(w, "It is chosen automatically while connection %q is active.\n", ref.Connection)
 	}
 }
