@@ -3218,6 +3218,14 @@ func TestDispatcher_AckFailureOfStillActiveIdempotentEntryIsRetried(t *testing.T
 	require.Eventually(t, func() bool { return env.dLog.sentCount(execID) == 1 },
 		10*time.Second, 20*time.Millisecond, "the dispatch must finish sending")
 
+	// RequeueStale(0) requeues an entry only once its dispatch time is strictly
+	// in the past; the Windows clock ticks coarsely, so wait for that first.
+	require.Eventually(t, func() bool {
+		entries, err := store.List(stewardID)
+		return err == nil && len(entries) == 1 && entries[0].DispatchedAt != nil &&
+			time.Since(*entries[0].DispatchedAt) > 0
+	}, 10*time.Second, 5*time.Millisecond, "the dispatch must be in the past")
+
 	var requeued int
 	store.beforeFirstAck(execID, func() {
 		n, err := store.RequeueStale(0)
