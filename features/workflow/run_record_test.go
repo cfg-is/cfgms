@@ -100,7 +100,7 @@ func TestRunRecord_RejectedRunKeepsRecord(t *testing.T) {
 	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	wf := twoStepWorkflow("inputs-wf")
 	wf.Inputs = []InputSpec{{Name: "required_in", Type: "string", Required: true}}
-	exec, err := e.ExecuteWorkflow(runRecordCtx("client-1", manualRunRecord), wf, nil)
+	exec, err := runEdited(e, runRecordCtx("client-1", manualRunRecord), wf, nil)
 	require.Error(t, err)
 	require.NotNil(t, exec)
 
@@ -195,7 +195,7 @@ type previousApprovalCheckpoint struct {
 // execution and its pending approval.
 func suspendWithRecord(t *testing.T, h *approvalHarness, e *Engine, rec RunRecord) (*WorkflowExecution, *business.WorkflowApproval) {
 	t.Helper()
-	exec, err := e.ExecuteWorkflow(WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
+	exec, err := runEdited(e, WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
@@ -321,7 +321,7 @@ func TestRunRecord_SurvivesApprovalResumeOnAnotherEngine(t *testing.T) {
 
 	rec := manualRunRecord
 	rec.OwnerTenant = ""
-	exec, err := first.ExecuteWorkflow(WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
+	exec, err := runEdited(first, WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
@@ -381,14 +381,14 @@ func TestPublication_VerifiedInOwnerTenant(t *testing.T) {
 	publishIn(t, publisher, vw, "msp-a")
 	clientCtx := context.WithValue(context.Background(), ctxkeys.TenantID, "client-1")
 
-	exec, err := e.ExecuteWorkflow(WithRunRecord(WithExecutingVersionOwnedBy(clientCtx, vw, "msp-a"), manualRunRecord), vw.Workflow, nil)
+	exec, err := runEdited(e, WithRunRecord(WithExecutingVersionOwnedBy(clientCtx, vw, "msp-a"), manualRunRecord), vw.Workflow, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	assert.True(t, exec.PublicationVerified)
 	assert.Equal(t, "client-1", exec.TenantID, "the run stays in the run tenant")
 	assert.Equal(t, int32(1), scripts.runs.Load())
 
-	_, err = e.ExecuteWorkflow(WithExecutingVersion(clientCtx, vw), vw.Workflow, nil)
+	_, err = runEdited(e, WithExecutingVersion(clientCtx, vw), vw.Workflow, nil)
 	require.ErrorIs(t, err, ErrScriptStepNotRestricted, "checked in the run tenant, the owner's Publication does not verify")
 	assert.Equal(t, []string{"msp-a", "client-1"}, asked)
 	assert.Equal(t, int32(1), scripts.runs.Load())
@@ -416,7 +416,7 @@ func TestRunRecord_VersionOwnerMustMatchRecordOwner(t *testing.T) {
 		"different owners":               WithRunRecord(WithExecutingVersionOwnedBy(client, vw, "msp-b"), manualRunRecord),
 	}
 	for name, ctx := range refused {
-		exec, err := e.ExecuteWorkflow(ctx, vw.Workflow, nil)
+		exec, err := runEdited(e, ctx, vw.Workflow, nil)
 		require.ErrorIs(t, err, ErrExecutingVersionOwnerMismatch, name)
 		require.NotNil(t, exec, name)
 		assert.Equal(t, StatusFailed, exec.GetStatus(), name)
@@ -430,7 +430,7 @@ func TestRunRecord_VersionOwnerMustMatchRecordOwner(t *testing.T) {
 		"record owner, no version": WithRunRecord(client, manualRunRecord),
 	}
 	for name, ctx := range started {
-		exec, err := e.ExecuteWorkflow(ctx, vw.Workflow, nil)
+		exec, err := runEdited(e, ctx, vw.Workflow, nil)
 		require.NoError(t, err, name)
 		waitForWorkflowCompletion(t, exec, 5*time.Second)
 		assert.Equal(t, StatusCompleted, exec.GetStatus(), name)
@@ -596,7 +596,7 @@ func TestRunRecord_ExpiredApprovalKeepsRecordWhenStoreReadFails(t *testing.T) {
 			store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 			first := h.engine(WithExecutionStore(store))
 			wf := Workflow{Name: "gated", Steps: []Step{delayStep("before", time.Millisecond), gateStep("gate", 50*time.Millisecond)}}
-			exec, err := first.ExecuteWorkflow(runRecordCtx(approvalTestTenant, manualRunRecord), wf, nil)
+			exec, err := runEdited(first, runRecordCtx(approvalTestTenant, manualRunRecord), wf, nil)
 			require.NoError(t, err)
 			waitForWorkflowCompletion(t, exec, 5*time.Second)
 			require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())

@@ -278,11 +278,14 @@ func getWorkflowClient() (*APIClient, error) {
 
 // submitWorkflow POSTs the workflow definition to the controller and executes it,
 // printing the execution ID. executeBody is the raw JSON body for the execute
-// endpoint — pass []byte("{}") for no variables.
+// endpoint — pass []byte("{}") for no variables. needed are permissions the saved
+// version's permission list must hold before it runs (ensureWorkflowPermissions):
+// cfg puts them on the list, which takes a presence check and needs the caller to
+// hold them.
 //
 // url.PathEscape on the workflow name closes the SSRF path-injection sink
 // (CWE-918); the workflowNameRE validation at call sites is defense-in-depth.
-func submitWorkflow(ctx context.Context, client *APIClient, def workflowDefinition, executeBody []byte) error {
+func submitWorkflow(ctx context.Context, client *APIClient, def workflowDefinition, executeBody []byte, needed ...string) error {
 	body, err := json.Marshal(def)
 	if err != nil {
 		return fmt.Errorf("failed to marshal workflow: %w", err)
@@ -299,6 +302,12 @@ func submitWorkflow(ctx context.Context, client *APIClient, def workflowDefiniti
 		return fmt.Errorf("failed to create workflow: %s - %s", createResp.Status, string(respBody))
 	}
 	_, _ = io.Copy(io.Discard, createResp.Body)
+
+	if len(needed) > 0 {
+		if err := prepareSavedVersion(ctx, client, def, needed); err != nil {
+			return err
+		}
+	}
 
 	executePath := "/api/v1/workflows/" + url.PathEscape(def.Name) + "/execute"
 	executeResp, err := client.doRequest(ctx, http.MethodPost, executePath, bytes.NewReader(executeBody))
@@ -459,7 +468,34 @@ func runWorkflowPromoteHVRole(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to marshal execute body: %w", err)
 	}
 
-	return submitWorkflow(context.Background(), client, def, executeBody)
+	return submitWorkflow(context.Background(), client, def, executeBody, promoteHVRolePermissions...)
+}
+
+// promoteHVRolePermissions is what the promote-hv-role version's permission list must
+// hold: its set_ha_role and move_resource_to_cluster steps write steward config.
+var promoteHVRolePermissions = []string{"steward:write-config"}
+
+// prepareSavedVersion makes the version cfg saved for def hold needed on its
+// permission list, prints what it added, and refuses unless def's name resolves to
+// that version, the one the execute route will run.
+func prepareSavedVersion(ctx context.Context, client *APIClient, def workflowDefinition, needed []string) error {
+	added, err := ensureWorkflowPermissions(client, def, needed)
+	if err != nil {
+		return err
+	}
+	if len(added) > 0 {
+		fmt.Printf("Permission list of %s %s changed: added %s\n", def.Name, savedWorkflowVersion(def), strings.Join(added, ", "))
+	}
+	return requireLatestVersion(ctx, client, def.Name, savedWorkflowVersion(def))
+}
+
+// savedWorkflowVersion is the version the controller saves def as: its own, or 1.0.0
+// when it names none.
+func savedWorkflowVersion(def workflowDefinition) string {
+	if def.Version == "" {
+		return "1.0.0"
+	}
+	return def.Version
 }
 
 func runWorkflowList(cmd *cobra.Command, args []string) error {

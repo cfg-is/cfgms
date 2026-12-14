@@ -219,6 +219,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/workflows/{id}":                                         {rootReadCrossing, ""},
 	"/api/v1/workflows/{id}/executions":                              {rootReadCrossing, ""},
 	"/api/v1/workflows/{id}/executions/{exec_id}":                    {rootReadCrossing, ""},
+	"/api/v1/workflows/{id}/versions/{version}/permissions":          {rootReadCrossing, ""},
 }
 
 // rootReadAlwaysVisible pins the routes classified platform or aggregate: the

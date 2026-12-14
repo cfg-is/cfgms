@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
 // notifyReceiver is a real local HTTPS server standing in for a channel endpoint.
@@ -65,7 +66,8 @@ func newNotifyRunFixture(t *testing.T, rcv *notifyReceiver) (*workflowRunFixture
 	client := workflow.NewHTTPClient(workflow.HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: caPEM})
 	f.engine.Shutdown()
 	f.engine = workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithNotifyChannels(f.srv.NotifyChannelResolver()), workflow.WithHTTPClient(client))
+		workflow.WithNotifyChannels(f.srv.NotifyChannelResolver()), workflow.WithHTTPClient(client),
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)))
 	t.Cleanup(f.engine.Shutdown)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger()))
 	return f, store
@@ -80,7 +82,9 @@ func notifyRunStep(url string) workflow.Step {
 // and begins a run for client-1.
 func stageNotifyWorkflow(t *testing.T, f *workflowRunFixture, url string) string {
 	t.Helper()
-	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(url)))
+	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(url)))
+	// A notify step runs only in a version a person set a list on (Epic #6900).
+	setWorkflowPerms(t, f.raw, runMSP, stored)
 	return f.beginOK(t, f.cred, runClient1, "ticket-1")
 }
 
@@ -206,4 +210,40 @@ func TestNotifyChannelRun_FailedDeliveryErrorCarriesNoPathOrQueryToGrantReads(t 
 		assert.NotContains(t, body, queryToken, name)
 		assert.NotContains(t, body, "/hooks/", name)
 	}
+}
+
+// A grant-started run of a version whose list no person set is received: its notify
+// step is refused before any step runs, and nothing is delivered (Epic #6900).
+func TestNotifyChannelRun_ReceivedVersionIsRefused(t *testing.T) {
+	rcv := newNotifyReceiver(t)
+	f, store := newNotifyRunFixture(t, rcv)
+	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
+	require.NoError(t, err)
+	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+
+	rec := f.start(runID, wfRunName, map[string]any{"version": "1.0.0"})
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "STEP_NOT_PERMITTED", codeOf(t, rec))
+	assert.Empty(t, rcv.received())
+}
+
+// A grant run whose version's list cannot be read is refused with 503, not a 500.
+func TestNotifyChannelRun_UnreadableListIs503(t *testing.T) {
+	rcv := newNotifyReceiver(t)
+	f, store := newNotifyRunFixture(t, rcv)
+	_, err := store.Create(context.Background(), runClient1, "ops", rcv.URL, "admin-1")
+	require.NoError(t, err)
+	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(rcv.URL)))
+	tg, refusal := workflowPermsTarget(runMSP, stored)
+	require.Nil(t, refusal)
+	require.NoError(t, f.raw.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
+		Key:  contentPermsKey(contentPermsKindWorkflow, runMSP, tg.id, tg.version),
+		Data: []byte("{not json"), Format: cfgconfig.ConfigFormatJSON, Source: contentPermsSource,
+	}))
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+
+	rec := f.start(runID, wfRunName, map[string]any{"version": "1.0.0"})
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.Equal(t, "SERVICE_UNAVAILABLE", codeOf(t, rec))
 }

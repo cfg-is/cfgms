@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,9 @@ func (f *permissionIndependenceFixture) do(t *testing.T, p *Principal, method, p
 
 func workflowBody(t *testing.T, name string) []byte {
 	t.Helper()
-	b, err := json.Marshal(CreateWorkflowRequest{Name: name, Steps: []workflow.Step{{Name: "s1", Type: workflow.StepTypeTask}}})
+	// Control flow only: the run starts without a permission list (Epic #6900).
+	b, err := json.Marshal(CreateWorkflowRequest{Name: name, Steps: []workflow.Step{
+		{Name: "s1", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond}}}})
 	require.NoError(t, err)
 	return b
 }

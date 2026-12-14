@@ -3277,7 +3277,21 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
-**Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran. `500` for any other start failure.
+**Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
+
+**Response:** `403 Forbidden` `STEP_NOT_PERMITTED` when the version's [permission list](#workflow-version-permissions) does not allow one of its steps. The engine checks every step, nested ones included, before any step runs, so nothing ran. The body names the step, its type and, when the step needs one, the permission:
+
+```json
+{
+  "error": "step \"set-ha-role\" (type \"set_ha_role\") needs permission \"steward:write-config\", which is not on the workflow version's permission list",
+  "code": "STEP_NOT_PERMITTED",
+  "step": "set-ha-role",
+  "step_type": "set_ha_role",
+  "permission": "steward:write-config"
+}
+```
+
+**Response:** `503` `STEP_PERMISSIONS_UNAVAILABLE` when the version's permission list could not be read; nothing ran. `500` for any other start failure.
 
 #### POST /api/v1/workflows/{id}/fanout
 
@@ -3491,6 +3505,74 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
+
+### Workflow Version Permissions
+
+Each workflow version carries a permission list: existing permission ids from the RBAC registry. A person sets it; a run of the version never does more than its list. A workflow has no basic set of its own.
+
+Before any step of a run starts, the engine walks every step, nested steps, `try`/`catch`/`finally` blocks, `switch` cases, fallback steps and fan-out worker templates included, and refuses the run when a step is not allowed. It checks each step again as it runs; a step that needs a permission (every row below except control flow and `script`) is checked against the list read again at that moment, so a list narrowed while a run goes on stops its later steps, and a list that cannot be read then refuses the step. What each step kind needs:
+
+| Step kinds | Runs when |
+|---|---|
+| `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` (control flow) | always |
+| `script` | always; what the script run may do is decided by the script version's own list |
+| `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
+| `workflow`, `composite`, `error_workflow` (and a workflow-level `error_workflows` entry) | `workflow:execute` is on the list; the child workflow runs under its own version's list |
+| `query_ring_health` | `steward:list` is on the list |
+| `task`, `http`, `api`, `webhook`, `notify`, `approval` | a person set a list on the version (any list, an empty one too). Which permission these need is an open decision |
+| any other step type | never |
+
+A version whose list no person set is **received**: it came from git sync, an MSP share-down or an import, was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A run that names no stored version follows the same rule, as does a run whose definition is not exactly the stored version's.
+
+The list of a version is the one set in its owner tenant. A version an MSP shares down runs under the list the MSP set on it; the share-down adds nothing, and only the owner tenant sets the list. The list is read again at each start, at each step that needs a permission, when a run resumes after an approval gate (the steps left to run are checked against the list as it is then, and a checkpoint that does not hold the definition the run was admitted with refuses the resume), and for each child workflow; it is never stored with the execution. A list that cannot be read refuses the run; the execution record says only that the list could not be read.
+
+The record is stored per version in the owner tenant's config store under namespace `content-permissions-workflow`, and counts only while it is bound to the version's current approval hash, which covers the canonical content hash: when the stored body of a version changes, its list no longer counts. The `GET`, `PUT`, compare-and-set, audit and refusal rules are those of [Script Version Permissions](#script-version-permissions), with the differences below.
+
+**Required permission:** `workflow:read` for `GET` (no presence tap), `workflow:write` for `PUT` (strong assurance and a presence tap; a person only).
+
+#### GET /api/v1/workflows/{id}/versions/{version}/permissions
+
+Reads the list of one version the caller sees. The name resolves as for [GET /api/v1/workflows/{id}](#get-apiv1workflowsid): the caller's tenant (or `?tenant=`), `?origin=` naming the holder, and versions ancestors share down. A version held through a share is the pinned version only, and `set_by` and `set_at` are not shown for it.
+
+`200 OK`:
+
+```json
+{
+  "data": {
+    "workflow_id": "promote-hv-role",
+    "version": "1.0.0",
+    "state": "edited",
+    "items": ["steward:write-config"],
+    "basic_set": [],
+    "effective": ["steward:write-config"],
+    "set_by": "alice",
+    "set_at": "2026-12-14T10:00:00Z",
+    "revision": 1,
+    "approval_hash": "<hash>",
+    "content_hash": "<canonical content hash>",
+    "editable": true
+  }
+}
+```
+
+`editable` is true when the caller may set this list: the version is in the caller's own tenant's library and the caller holds `workflow:write`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `INSUFFICIENT_PERMISSIONS` | Missing `workflow:read` |
+| 404 | `NOT_FOUND` | Unknown workflow or version, or a version of a sharing ancestor other than the shared one |
+| 409 | `AMBIGUOUS_WORKFLOW` | More than one tenant the caller sees holds the name; name one with `?origin=` |
+| 422 | `PERMISSIONS_NOT_SETTABLE` | The stored version has no canonical content hash |
+| 500 | `INTERNAL_ERROR` | The stored list of the version is damaged |
+| 503 | `SERVICE_UNAVAILABLE` | The workflow library or the list cannot be read |
+
+A refused `?tenant=` answers as on the other workflow read routes.
+
+#### PUT /api/v1/workflows/{id}/versions/{version}/permissions
+
+Replaces the list of one version in the caller's own tenant's workflow library, as the script `PUT`: `?tenant=` is not read, because the editor's permissions are held in its own tenant. The body, the checks and their order, the audit (`content_permissions.set`, resource type `workflow_permissions`, detail `kind` `workflow`, with the version's `content_hash`) and the answers are those of the [script `PUT`](#put-apiv1scriptsidversionsversionpermissions): every item added must be held by the editor, items already on the list may stay, the request carries the `approval_hash` and `revision` of the last `GET`, and an edit made against another body of the version is refused with `409` `VERSION_CHANGED`. A version shared down from an ancestor is not in the caller's library and answers `404` `NOT_FOUND`. A version that is not a semantic version answers `404`.
+
+CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
 
 ### Validate a Workflow
 
@@ -4331,6 +4413,8 @@ Starts one pinned workflow version as a restricted execution under the run tenan
 | 404 | `WORKFLOW_NOT_FOUND` | No such version in the library chain |
 | 409 | `APPROVAL_PENDING` | The version awaits approval, or does not opt in with `preapproved_for_automation` (set it in the `POST` or `PUT /api/v1/workflows` body, the workflow file, or the builder; saving a changed value needs a new publication or approval) |
 | 422 | `WORKFLOW_NOT_RESTRICTED_SAFE` | A step type is not allowed in restricted automation; nothing ran |
+| 403 | `STEP_NOT_PERMITTED` | The version's [permission list](#workflow-version-permissions) does not allow one of its steps; nothing ran |
+| 503 | `SERVICE_UNAVAILABLE` | The version's permission list cannot be read; nothing ran |
 | 503 | `SERVICE_UNAVAILABLE` | The workflow engine is not wired or authorization data is unavailable |
 
 The restricted step set in v1 is the control-flow types, `delay`, `notify` to a channel configured for the run tenant and the library-script step. Automated workflow runs refuse sub-workflow steps. A restricted run is bounded to 500 steps, 250 loop iterations, 10 parallel branches at once and 15 minutes, and the run guard is checked before every step. Audit event `automation.workflow.run`.

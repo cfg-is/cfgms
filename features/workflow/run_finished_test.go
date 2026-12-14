@@ -71,14 +71,14 @@ func TestRunFinishedHook_CompletedFailedCancelledRefused(t *testing.T) {
 	require.Equal(t, StatusFailed, failed.GetStatus())
 	assert.Equal(t, StatusFailed, reports.waitOne(t, failed.ID).Status)
 
-	slow, err := e.ExecuteWorkflow(runRecordCtx("client-1", manualRunRecord), Workflow{Name: "slow-wf", Steps: []Step{delayStep("wait", 30*time.Second)}}, nil)
+	slow, err := runEdited(e, runRecordCtx("client-1", manualRunRecord), Workflow{Name: "slow-wf", Steps: []Step{delayStep("wait", 30*time.Second)}}, nil)
 	require.NoError(t, err)
 	eventually(t, "the slow run is running", func() bool { return slow.GetStatus() == StatusRunning })
 	require.NoError(t, e.CancelExecution(slow.ID))
 	waitForWorkflowCompletion(t, slow, 5*time.Second)
 	assert.Equal(t, StatusCancelled, reports.waitOne(t, slow.ID).Status, "the cancel's write and the run's own final write report once")
 
-	refused, err := e.ExecuteWorkflow(runRecordCtx("client-1", manualRunRecord),
+	refused, err := runEdited(e, runRecordCtx("client-1", manualRunRecord),
 		Workflow{Name: "needs-input", Steps: []Step{delayStep("x", time.Millisecond)}, Inputs: []InputSpec{{Name: "ring", Type: InputTypeString, Required: true}}}, nil)
 	require.Error(t, err)
 	require.NotNil(t, refused)

@@ -284,6 +284,7 @@ var goldenRouteTable = []string{
 	"POST /api/v1/terminal/tickets/{steward_id}",
 	"GET /api/v1/web/csrf",
 	"GET /api/v1/web/session",
+	"GET /api/v1/workflows/{id}/versions/{version}/permissions",
 	"OPTIONS /api/v1/health",
 	"OPTIONS /api/v1/ready",
 	"OPTIONS /api/v1/register",
@@ -441,6 +442,7 @@ var goldenRouteTable = []string{
 	"PUT /api/v1/tenants/{tenant_id}/reboot-window",
 	"PUT /api/v1/tenants/{tenant_path:.+}/assurance-policy",
 	"PUT /api/v1/tenants/{tenant_path:.+}/refresh-policy",
+	"PUT /api/v1/workflows/{id}/versions/{version}/permissions",
 }
 
 // TestRouteTableParity verifies that the refactored self-registering route architecture

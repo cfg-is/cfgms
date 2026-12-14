@@ -100,6 +100,17 @@ function createWorkflowApi(): WorkflowApi {
         jsonResponse(200, { executions: api.executions, count: api.executions.length }),
       )
     }
+    if (method === 'GET' && /\/api\/v1\/workflows\/[^/]+\/versions\/[^/]+\/permissions$/.test(url)) {
+      return Promise.resolve(
+        jsonResponse(200, {
+          success: true,
+          data: {
+            workflow_id: 'onboard-user', version: '1.5.0', state: 'received', items: [], basic_set: [],
+            effective: [], revision: 0, approval_hash: 'approval-1', content_hash: 'content-1',
+          },
+        }),
+      )
+    }
     if (method === 'PUT' && /\/api\/v1\/workflows\/[^/]+$/.test(url)) {
       return Promise.resolve(updateWorkflow(api, url, init))
     }
@@ -307,6 +318,16 @@ describe('WorkflowDrawer — tab bar', () => {
     expect(screen.getByTestId('drawer-tab-run')).not.toHaveClass('on')
     expect(screen.getByTestId('drawer-pane-schedule')).toBeInTheDocument()
     expect(screen.queryByTestId('drawer-pane-run')).toBeNull()
+  })
+
+  it('clicking Permissions shows the list of the drawer version (Epic #6900)', async () => {
+    renderDrawer()
+    fireEvent.click(screen.getByTestId('drawer-tab-permissions'))
+    expect(screen.getByTestId('drawer-tab-permissions')).toHaveClass('on')
+    expect(screen.getByTestId('drawer-pane-permissions')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('permissions-state')).toHaveTextContent('received'))
+    expect(api.calls).toContain('GET /api/v1/workflows/onboard-user/versions/1.5.0/permissions')
+    expect(screen.getByTestId('permissions-content-hash')).toHaveTextContent('content-1')
   })
 
   it('clicking Preview tab activates it and shows the preview pane', () => {

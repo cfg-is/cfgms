@@ -93,6 +93,8 @@ func TestWorkflow_NestedByName_ResolvesFromExecutionTenantStore(t *testing.T) {
 	require.Equal(t, http.StatusCreated, postWorkflowAsTenant(t, router, http.MethodPost, "/workflows", "tenant-a", mustMarshal(child)).Code)
 	for _, tenant := range []string{"tenant-a", "tenant-b"} {
 		require.Equal(t, http.StatusCreated, postWorkflowAsTenant(t, router, http.MethodPost, "/workflows", tenant, mustMarshal(outer)).Code)
+		// Calling a child workflow needs workflow:execute on the outer version's list.
+		setWorkflowPerms(t, configStore, tenant, storedWorkflow(t, configStore, tenant, "outer", "1.0.0"), "workflow:execute")
 	}
 
 	run := func(tenant string) workflow.ExecutionStatus {

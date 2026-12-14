@@ -124,7 +124,7 @@ func versionOf(wf Workflow, major int) *VersionedWorkflow {
 
 // start runs vw naming it as the stored version being run.
 func (h *publicationHarness) start(vw *VersionedWorkflow) (*WorkflowExecution, error) {
-	return h.engine.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
+	return runEdited(h.engine, WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
 }
 
 func (h *publicationHarness) run(t *testing.T, vw *VersionedWorkflow) *WorkflowExecution {
@@ -201,7 +201,7 @@ func TestPublication_UnpublishedScriptStepRefusedBeforeAnyStep(t *testing.T) {
 			wf := Workflow{Name: "unpublished", Steps: afterDelay(steps...)}
 
 			for how, start := range map[string]func() (*WorkflowExecution, error){
-				"no version named": func() (*WorkflowExecution, error) { return h.engine.ExecuteWorkflow(tenantCtx(), wf, nil) },
+				"no version named": func() (*WorkflowExecution, error) { return runEdited(h.engine, tenantCtx(), wf, nil) },
 				"version without a publication": func() (*WorkflowExecution, error) {
 					return h.start(versionOf(wf, 1))
 				},
@@ -258,7 +258,7 @@ func TestPublication_WorkflowWithoutScriptStepIsUnaffected(t *testing.T) {
 	h := newPublicationHarness(t)
 	wf := Workflow{Name: "plain", Steps: []Step{delayStep("d", time.Millisecond)}}
 
-	plain, err := h.engine.ExecuteWorkflow(tenantCtx(), wf, nil)
+	plain, err := runEdited(h.engine, tenantCtx(), wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, plain, 5*time.Second)
 	named := h.run(t, versionOf(wf, 1))
@@ -278,7 +278,7 @@ func TestPublication_NoVerifierRefusesEveryScriptStep(t *testing.T) {
 	vw := versionOf(wf, 1)
 	newEnginePublisher(t).publish(t, vw)
 
-	_, err := engine.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), wf, nil)
+	_, err := runEdited(engine, WithExecutingVersion(tenantCtx(), vw), wf, nil)
 
 	require.ErrorIs(t, err, ErrScriptStepNotRestricted)
 	assert.Zero(t, scripts.runs.Load())
@@ -384,7 +384,7 @@ func TestPublication_ScriptStepInResumedTailIsRefused(t *testing.T) {
 	}}, 1)
 	publisher.publish(t, vw)
 
-	exec, err := engine.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
+	exec, err := runEdited(engine, WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
 	require.NoError(t, err, "the version is published, so the run starts and reaches the gate")
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
@@ -413,7 +413,7 @@ func TestPublication_CallerNamingNoVersionIsRefused(t *testing.T) {
 
 	// The registration approval hook runs vw.Workflow with no version in the context,
 	// published or not.
-	exec, err := h.engine.ExecuteWorkflow(tenantCtx(), vw.Workflow, map[string]interface{}{"registration_id": "r-1"})
+	exec, err := runEdited(h.engine, tenantCtx(), vw.Workflow, map[string]interface{}{"registration_id": "r-1"})
 
 	require.ErrorIs(t, err, ErrScriptStepNotRestricted)
 	require.NotNil(t, exec)
@@ -481,7 +481,7 @@ func TestPublication_VersionMustBeTheRunsDefinition(t *testing.T) {
 	h.publisher.publish(t, signed)
 	swapped := Workflow{Name: "wf", Steps: []Step{scriptStep("smuggled")}}
 
-	_, err := h.engine.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), signed), swapped, nil)
+	_, err := runEdited(h.engine, WithExecutingVersion(tenantCtx(), signed), swapped, nil)
 
 	require.ErrorIs(t, err, ErrScriptStepNotRestricted)
 	assert.Zero(t, h.scripts.runs.Load())

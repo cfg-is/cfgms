@@ -838,6 +838,26 @@ type promoteTestCapture struct {
 	createBody      map[string]interface{}
 	executeBody     map[string]interface{}
 	executePath     string
+	// permsState is the state the permission list GET answers ("received" when empty);
+	// permsItems its items. permsPut is the PUT body cfg sent, if any.
+	permsState string
+	permsItems []string
+	permsPut   map[string]interface{}
+	order      []string
+	// contentHash overrides the content hash the GET answers (default: the hash of
+	// the template cfg saves); latest overrides the version the name resolves to.
+	contentHash string
+	latest      string
+}
+
+// promoteTemplateHash is the content hash of the version cfg saves for the template.
+func promoteTemplateHash(t *testing.T) string {
+	t.Helper()
+	def, err := parseWorkflowFile(promoteHVRoleTemplateData)
+	require.NoError(t, err)
+	hash, err := savedContentHash(def)
+	require.NoError(t, err)
+	return hash
 }
 
 func makePromoteServer(t *testing.T, cap *promoteTestCapture, stewards []map[string]interface{}) *httptest.Server {
@@ -855,11 +875,38 @@ func makePromoteServer(t *testing.T, cap *promoteTestCapture, stewards []map[str
 			})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workflows":
+			cap.order = append(cap.order, "create")
 			_ = json.NewDecoder(r.Body).Decode(&cap.createBody)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{})
 
+		case r.URL.Path == "/api/v1/workflows/promote-hv-role/versions/1.0.0/permissions":
+			cap.order = append(cap.order, r.Method+" permissions")
+			if r.Method == http.MethodPut {
+				_ = json.NewDecoder(r.Body).Decode(&cap.permsPut)
+			}
+			state, content := cap.permsState, cap.contentHash
+			if state == "" {
+				state = "received"
+			}
+			if content == "" {
+				content = promoteTemplateHash(t)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "data": map[string]interface{}{
+				"workflow_id": "promote-hv-role", "version": "1.0.0", "state": state, "items": cap.permsItems,
+				"revision": 3, "approval_hash": "approval-1", "content_hash": content,
+			}})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/workflows/promote-hv-role":
+			cap.order = append(cap.order, "GET workflow")
+			latest := cap.latest
+			if latest == "" {
+				latest = "1.0.0"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"name": "promote-hv-role", "version": latest})
+
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/execute"):
+			cap.order = append(cap.order, "execute")
 			cap.executePath = r.URL.Path
 			_ = json.NewDecoder(r.Body).Decode(&cap.executeBody)
 			w.WriteHeader(http.StatusAccepted)
@@ -918,6 +965,57 @@ func TestRunWorkflowPromoteHVRole_HappyPath_SingleCluster(t *testing.T) {
 	assert.Equal(t, "steward-hv01", vars["steward_id"])
 	assert.Equal(t, "fc-prod", vars["cluster_name"])
 	assert.Equal(t, "acme/prod", vars["tenant_id"])
+
+	// The saved version's permission list is set to hold steward:write-config before
+	// the run starts, bound to the version and list revision cfg read.
+	assert.Equal(t, []string{"create", "GET permissions", "PUT permissions", "GET workflow", "execute"}, cap.order)
+	assert.Contains(t, output, "Permission list of promote-hv-role 1.0.0 changed: added steward:write-config")
+	assert.Equal(t, []interface{}{"steward:write-config"}, cap.permsPut["items"])
+	assert.Equal(t, "approval-1", cap.permsPut["approval_hash"])
+	assert.Equal(t, float64(3), cap.permsPut["revision"])
+}
+
+// A version whose list already holds steward:write-config is run without a change to
+// the list; items a person put on it are kept when cfg adds the permission.
+func TestRunWorkflowPromoteHVRole_PermissionList(t *testing.T) {
+	steward := map[string]interface{}{
+		"id": "steward-hv01", "tenant_id": "acme/prod", "status": "online", "last_seen": "2026-07-01T00:00:00Z",
+		"dna": map[string]interface{}{"hostname": "hv01", "fragments": []map[string]interface{}{{"fragment_id": "cluster:fc-prod"}}},
+	}
+	origURL, origInsecure, origCluster := workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster
+	t.Cleanup(func() {
+		workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster = origURL, origInsecure, origCluster
+	})
+	run := func(cap *promoteTestCapture) error {
+		srv := makePromoteServer(t, cap, []map[string]interface{}{steward})
+		defer srv.Close()
+		workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster = srv.URL, true, ""
+		var err error
+		captureStdout(t, func() { err = runWorkflowPromoteHVRole(workflowPromoteHVRoleCmd, []string{"MyVM", "hv01"}) })
+		return err
+	}
+
+	held := promoteTestCapture{permsState: "edited", permsItems: []string{"steward:list", "steward:write-config"}}
+	require.NoError(t, run(&held))
+	assert.Equal(t, []string{"create", "GET permissions", "GET workflow", "execute"}, held.order)
+
+	kept := promoteTestCapture{permsState: "edited", permsItems: []string{"steward:list"}}
+	require.NoError(t, run(&kept))
+	assert.Equal(t, []interface{}{"steward:list", "steward:write-config"}, kept.permsPut["items"])
+
+	// The stored version holds other content than cfg posted: no list is set, nothing runs.
+	other := promoteTestCapture{contentHash: "someone-elses-content"}
+	err := run(&other)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "other content")
+	assert.Equal(t, []string{"create", "GET permissions"}, other.order)
+
+	// The name resolves to another version than the one whose list cfg set: nothing runs.
+	moved := promoteTestCapture{latest: "2.0.0"}
+	err = run(&moved)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2.0.0")
+	assert.NotContains(t, moved.order, "execute")
 }
 
 func TestRunWorkflowPromoteHVRole_ZeroStewards_ErrorBeforeWorkflow(t *testing.T) {

@@ -641,11 +641,17 @@ type CreateWorkflowRequest struct {
 // the request carries (the automation opt-in included) reaches the stored version on
 // both routes.
 func (h *WorkflowHandler) versionedWorkflowFromRequest(w http.ResponseWriter, name string, req *CreateWorkflowRequest) (*workflow.VersionedWorkflow, bool) {
-	version := req.Version
-	if version == "" {
-		version = "1.0.0"
-	}
-	semver, err := workflow.ParseSemanticVersion(version)
+	vw, err := workflow.SavedVersion(workflow.Workflow{
+		Name:           name,
+		Description:    req.Description,
+		Version:        req.Version,
+		Steps:          req.Steps,
+		Variables:      req.Variables,
+		Inputs:         req.Inputs,
+		Timeout:        req.Timeout,
+		OnFailure:      req.OnFailure,
+		ErrorWorkflows: req.ErrorWorkflows,
+	}, req.PreapprovedForAutomation)
 	if err != nil {
 		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid version format: %s", err))
 		return nil, false
@@ -653,21 +659,6 @@ func (h *WorkflowHandler) versionedWorkflowFromRequest(w http.ResponseWriter, na
 	if err := workflow.ValidateInputSpecs(req.Inputs); err != nil {
 		h.sendError(w, http.StatusBadRequest, err.Error())
 		return nil, false
-	}
-	vw := &workflow.VersionedWorkflow{
-		Workflow: workflow.Workflow{
-			Name:           name,
-			Description:    req.Description,
-			Version:        version,
-			Steps:          req.Steps,
-			Variables:      req.Variables,
-			Inputs:         req.Inputs,
-			Timeout:        req.Timeout,
-			OnFailure:      req.OnFailure,
-			ErrorWorkflows: req.ErrorWorkflows,
-		},
-		SemanticVersion:          *semver,
-		PreapprovedForAutomation: req.PreapprovedForAutomation,
 	}
 	if !h.refuseUnsupportedDefinition(w, &vw.Workflow) {
 		return nil, false

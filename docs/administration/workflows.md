@@ -19,6 +19,32 @@ cfg workflow run features/workflow/examples/simple-file-deployment.yaml --url=ht
 
 The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. A file may set `preapproved_for_automation: true` to request that [automation grants](../security/automation-grants.md#how-a-workflow-opts-in) may run the saved version; the flag is sent to the controller with the definition and stored on the version. The files in `features/workflow/examples/` are valid inputs.
 
+The saved version runs only the steps its [permission list](#workflow-version-permissions) allows. A version nobody set a list on runs script steps and control flow only, so a file with `task`, `http` or other steps is refused at the execute step (`STEP_NOT_PERMITTED`, naming the step). Set the list once with `cfg workflow permissions set` and run the file again: saving the same content keeps the list.
+
+### Workflow version permissions
+
+Each workflow version carries a permission list: existing permission ids a person sets. A run never does more than its version's list. Before any step runs, the controller checks every step, nested ones included:
+
+| Step kinds | Runs when |
+|---|---|
+| Control flow: `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` | always |
+| `script` | always (the script version's own list decides what its run may do) |
+| `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
+| `workflow`, `composite`, `error_workflow` | `workflow:execute` is on the list; the child workflow runs under its own version's list |
+| `query_ring_health` | `steward:list` is on the list |
+| `task`, `http`, `api`, `webhook`, `notify`, `approval` | a person set a list on the version (any list, an empty one too) |
+
+A version whose list nobody set is **received**: it came from git sync, an MSP share-down or an import, or was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A version an MSP shares down runs under the list the MSP set on it; only the owner tenant sets the list, and a client tenant can read it. Every permission you add must be one you hold; items already on the list may stay. Setting the list needs a presence tap.
+
+```bash
+cfg workflow permissions show nightly-maintenance --version 1.2.0 --url=https://controller.example.com
+cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission workflow:execute --url=https://controller.example.com
+# Bind the edit to the content you reviewed (the content hash "show" prints):
+cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission steward:list --content-hash <hash> --url=https://controller.example.com
+```
+
+`set` without `--permission` sets an empty list, which still marks the version edited. In the web console the workflow drawer has a **Permissions** tab with the same list. See [Workflow Version Permissions](../api/rest-api.md#workflow-version-permissions) for the routes.
+
 ### cfg workflow list
 
 List all workflow definitions registered on the controller.
@@ -311,6 +337,8 @@ one is always a hard error, never a silent pick. Use a tenant-path prefix or
 When the resolved host belongs to exactly one cluster, `--cluster` is optional.
 When it belongs to more than one cluster, `--cluster` is required to name which
 cluster the VM should be promoted into.
+
+The template's `set_ha_role` and `move_resource_to_cluster` steps need `steward:write-config`. After it saves the template version, `cfg workflow promote-hv-role` puts `steward:write-config` on that version's [permission list](#workflow-version-permissions) (keeping any items already on it) before it starts the run, so you need `steward:write-config` yourself and confirm a presence tap. When the list already holds it, nothing changes; otherwise cfg prints the items it added. cfg refuses, and runs nothing, when the stored version does not hold exactly the template content it saved (another change to the same version) or when the workflow name no longer resolves to that version.
 
 On success, prints the execution ID and status, which can be observed with:
 

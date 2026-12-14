@@ -95,7 +95,7 @@ func gatedWorkflow(tail time.Duration) Workflow {
 // runToGate runs wf until it suspends and returns the execution and its approval.
 func (h *approvalHarness) runToGate(e *Engine, wf Workflow, vars map[string]interface{}) (*WorkflowExecution, *business.WorkflowApproval) {
 	h.t.Helper()
-	exec, err := e.ExecuteWorkflow(tenantCtx(), wf, vars)
+	exec, err := runEdited(e, tenantCtx(), wf, vars)
 	require.NoError(h.t, err)
 	waitForWorkflowCompletion(h.t, exec, 5*time.Second)
 	require.Equal(h.t, StatusAwaitingApproval, exec.GetStatus(), "error: %s", exec.GetError())
@@ -510,7 +510,7 @@ func TestApproval_ConcurrentResumeRunsOnce(t *testing.T) {
 func TestApproval_StepFailsWithoutApprovalStore(t *testing.T) {
 	e := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	t.Cleanup(e.Shutdown)
-	exec, err := e.ExecuteWorkflow(tenantCtx(), gatedWorkflow(time.Millisecond), nil)
+	exec, err := runEdited(e, tenantCtx(), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	assert.Equal(t, StatusFailed, exec.GetStatus())
@@ -520,7 +520,7 @@ func TestApproval_StepFailsWithoutApprovalStore(t *testing.T) {
 func TestApproval_StepFailsWithoutTenant(t *testing.T) {
 	h := newApprovalHarness(t)
 	e := h.engine()
-	exec, err := e.ExecuteWorkflow(context.Background(), gatedWorkflow(time.Millisecond), nil)
+	exec, err := runEdited(e, context.Background(), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	assert.Equal(t, StatusFailed, exec.GetStatus())
@@ -533,7 +533,7 @@ func TestApproval_NestedStepFailsAtRuntime(t *testing.T) {
 	wf := Workflow{Name: "nested", Steps: []Step{{
 		Name: "seq", Type: StepTypeSequential, Steps: []Step{gateStep("gate", time.Hour)},
 	}}}
-	exec, err := e.ExecuteWorkflow(tenantCtx(), wf, nil)
+	exec, err := runEdited(e, tenantCtx(), wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	assert.Equal(t, StatusFailed, exec.GetStatus())

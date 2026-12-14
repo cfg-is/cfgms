@@ -89,7 +89,7 @@ func TestEngine_ExecuteWorkflow_Simple(t *testing.T) {
 		"nested_run": "yes",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 	assert.NotNil(t, execution)
 	assert.Equal(t, workflow.Name, execution.WorkflowName)
@@ -139,7 +139,7 @@ func TestEngine_ExecuteWorkflow_ResolvesAuthenticatedTenantFromContext(t *testin
 		"tenant_id":  "tenant-attacker",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, wf, variables)
+	execution, err := runEdited(engine, ctx, wf, variables)
 	require.NoError(t, err)
 	assert.Equal(t, "tenant-owner", execution.TenantID,
 		"ExecuteWorkflow must resolve the authenticated tenant from ctxkeys.TenantID into execution.TenantID")
@@ -195,7 +195,7 @@ func TestEngine_ExecuteWorkflow_Parallel(t *testing.T) {
 		"existing_var": "expected",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
@@ -226,7 +226,7 @@ func TestEngine_CancelExecution(t *testing.T) {
 
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to reach running state before cancelling
@@ -272,10 +272,10 @@ func TestEngine_ListExecutions(t *testing.T) {
 	}
 
 	// Execute multiple workflows
-	execution1, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution1, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 
-	execution2, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution2, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 
 	// List executions
@@ -460,7 +460,7 @@ func TestExecuteStepTransformDispatches(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -497,7 +497,7 @@ func TestContinueWithStepExecution(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -532,7 +532,7 @@ func TestContinueWithStepNotFound(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -573,7 +573,7 @@ func TestFallbackStepExecution(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -648,7 +648,7 @@ func TestRetryMaxAttempts(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
@@ -692,7 +692,7 @@ func TestRetryNilConfig(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -772,7 +772,7 @@ func TestRingHealthExecutor_NilReturnsError(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -804,7 +804,7 @@ func TestRingHealthExecutor_Injected_IsCalled(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -841,7 +841,7 @@ func TestSetHARoleExecutor_NilReturnsError(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -866,7 +866,7 @@ func TestMoveResourceToClusterExecutor_NilReturnsError(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 
 	waitForWorkflowCompletion(t, execution, 2*time.Second)
@@ -905,7 +905,7 @@ func TestEngine_StepResults_KeyedByStepID(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 3*time.Second)
 
@@ -962,7 +962,7 @@ func TestEngine_LoopBody_StableID(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, wf, nil)
+	execution, err := runEdited(engine, ctx, wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 3*time.Second)
 

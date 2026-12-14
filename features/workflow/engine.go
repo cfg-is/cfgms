@@ -128,6 +128,9 @@ type Engine struct {
 	scriptExecutor                ScriptStepExecutor
 	publicationVerifier           PublicationVerifier
 	notifyChannels                NotifyChannelResolver
+	// contentPerms reads a workflow version's permission list (step_permissions.go).
+	// Without one every run follows the received rule.
+	contentPerms ContentPermissionLookup
 
 	// Durable execution history (engine_execution_store.go). A nil store keeps
 	// executions node-local.
@@ -487,6 +490,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// The version the caller named is for this execution only: take it out of the
 	// context the execution runs under, so a nested run never inherits it.
 	version, owner, ctx := takeExecutingVersion(ctx)
+	permsVersion, ctx := takePermissionVersion(ctx)
 
 	// Resolve the caller's authenticated tenant from the canonical context key —
 	// never from logging.ExtractTenantFromContext, a logging-only accessor never
@@ -504,8 +508,12 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// the definition is read from the record's owner: one value, or no start.
 	err := checkVersionOwner(tenantID, version, owner, record)
 	var publicationVerified bool
+	var grant *stepGrant
 	if err == nil {
 		publicationVerified, variables, err = e.admitWorkflow(ctx, workflow, variables, restricted, version, owner)
+	}
+	if err == nil {
+		grant, err = e.admitStepPermissions(ctx, workflow, version, owner, permsVersion, tenantID)
 	}
 	if err != nil {
 		return e.recordRejectedExecution(ctx, workflow, err, record), err
@@ -550,6 +558,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		Restricted:          restricted,
 		PublicationVerified: publicationVerified,
 		PublishedScripts:    publishedScripts(publicationVerified, version),
+		stepPerms:           grant,
 		Record:              record,
 		Status:              StatusPending,
 		StartTime:           time.Now(),
@@ -957,6 +966,9 @@ func (e *Engine) dispatchStep(ctx context.Context, step Step, execution *Workflo
 	if !ok {
 		return fmt.Errorf("unknown step type: %s", step.Type)
 	}
+	if err := e.checkDispatchedStep(ctx, execution, step); err != nil {
+		return err
+	}
 	return run(e, ctx, step, execution, key)
 }
 
@@ -1304,7 +1316,9 @@ func (e *Engine) GetDebugEngine() DebugEngine {
 // name (a nested workflow step, an error workflow, a composite component). It is
 // given the execution's authenticated tenant and must resolve only within it
 // (Issue #4638).
-type WorkflowResolver func(ctx context.Context, tenantID, name string) (Workflow, error)
+// It returns the stored version, so the composed workflow runs under that version's
+// own permission list.
+type WorkflowResolver func(ctx context.Context, tenantID, name string) (*VersionedWorkflow, error)
 
 // SetWorkflowResolver wires how executions resolve workflows by name. The
 // controller resolves through the execution tenant's workflow store; once a

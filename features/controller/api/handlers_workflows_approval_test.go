@@ -54,7 +54,7 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, secrets, nil, nil, nil, nil,
-		workflow.WithApprovalStore(store))
+		workflow.WithApprovalStore(store), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(sm.GetConfigStore())))
 	t.Cleanup(engine.Shutdown)
 
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
@@ -93,9 +93,11 @@ func (f *approvalFixture) startGatedRun(approverPermission string) (*workflow.Wo
 			{Name: "after", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond}},
 		},
 	}
+	// A stored version with a list a person set: an approval step runs only then.
+	vw := storeEditedVersion(f.t, f.handler.configStore, approvalTenant, wf)
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, approvalTenant)
 	ctx = context.WithValue(ctx, ctxkeys.UserIDKey, approvalStarter)
-	exec, err := f.engine.ExecuteWorkflow(ctx, wf, nil)
+	exec, err := f.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
 	require.NoError(f.t, err)
 	require.Eventually(f.t, func() bool { return exec.GetStatus() == workflow.StatusAwaitingApproval },
 		5*time.Second, 10*time.Millisecond, "run must suspend at the gate; error: %s", exec.GetError())

@@ -265,7 +265,8 @@ func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationI
 		vars["token_expiry"] = input.Token.ExpiresAt.UTC().Format(time.RFC3339)
 	}
 
-	exec, err := h.engine.ExecuteWorkflow(ctx, vw.Workflow, vars)
+	// The run is held to the permission list a person set on this version (Epic #6900).
+	exec, err := h.engine.ExecuteWorkflow(workflow.WithPermissionListOf(ctx, vw, input.Token.TenantID), vw.Workflow, vars)
 	if err != nil {
 		return DecisionApprove, "", fmt.Errorf("registration approval workflow failed to start: %w", err)
 	}
@@ -278,16 +279,22 @@ func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationI
 		return DecisionApprove, "", ctx.Err()
 	}
 
-	// Read the decision variable written by the workflow steps.
+	decision, reason := registrationDecisionOf(exec)
+	return decision, reason, nil
+}
+
+// registrationDecisionOf reads the decision and rejection reason the finished
+// registration workflow wrote into its variables.
+func registrationDecisionOf(exec *workflow.WorkflowExecution) (ApprovalDecision, string) {
 	decisionVal, ok := exec.GetVariable(registrationDecisionVar)
 	if !ok {
 		// Workflow completed without setting a decision: approve.
-		return DecisionApprove, "", nil
+		return DecisionApprove, ""
 	}
 
 	decisionStr, ok := decisionVal.(string)
 	if !ok {
-		return DecisionApprove, "", nil
+		return DecisionApprove, ""
 	}
 
 	var reason string
@@ -299,10 +306,10 @@ func (h *WorkflowApprovalHook) Evaluate(ctx context.Context, input RegistrationI
 
 	switch ApprovalDecision(decisionStr) {
 	case DecisionReject, DecisionQuarantine:
-		return ApprovalDecision(decisionStr), reason, nil
+		return ApprovalDecision(decisionStr), reason
 	default:
 		// "approve" and any unrecognised value → approve.
-		return DecisionApprove, "", nil
+		return DecisionApprove, ""
 	}
 }
 

@@ -76,7 +76,7 @@ func TestNotifyStep_FailureReportsSchemeAndHostOnly(t *testing.T) {
 			if restricted {
 				exec, err = runRestricted(engine, wf, nil)
 			} else {
-				exec, err = engine.ExecuteWorkflow(restrictedCtx(), wf, nil)
+				exec, err = runEdited(engine, restrictedCtx(), wf, nil)
 			}
 			require.NoError(t, err)
 			waitExecution(t, exec)
@@ -161,7 +161,7 @@ func TestNotifyStep_RestrictedRunFollowsNoRedirect(t *testing.T) {
 
 	t.Run("unrestricted run keeps the redirect rules", func(t *testing.T) {
 		before := rcv.second.Load()
-		exec, err := newEngine(t).ExecuteWorkflow(restrictedCtx(), wf, nil)
+		exec, err := runEdited(newEngine(t), restrictedCtx(), wf, nil)
 		require.NoError(t, err)
 		waitExecution(t, exec)
 		assert.Equal(t, StatusCompleted, exec.GetStatus(), exec.Error)
@@ -186,7 +186,7 @@ func probeExecution(t *testing.T, dest string, restricted bool) *WorkflowExecuti
 	if restricted {
 		exec, err = runRestricted(engine, wf, nil)
 	} else {
-		exec, err = engine.ExecuteWorkflow(restrictedCtx(), wf, nil)
+		exec, err = runEdited(engine, restrictedCtx(), wf, nil)
 	}
 	require.NoError(t, err)
 	waitExecution(t, exec)

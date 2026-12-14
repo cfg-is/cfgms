@@ -29,6 +29,14 @@
  * more when the run turns terminal.
  */
 import { useCallback, useEffect, useState } from 'react'
+import {
+  fetchVersionPermissions,
+  parseVersionPermissionsCore,
+  putVersionPermissions,
+  serverErrorMessage,
+  type SetVersionPermissionsBody,
+  type VersionPermissionsCore,
+} from '../permissions/versionPermissions.ts'
 import { apiFetch } from '../api/client.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
@@ -740,15 +748,6 @@ export interface SetPrivilegeBody {
   param_platform_bindings: Record<string, string>
 }
 
-async function serverErrorMessage(response: Response): Promise<string> {
-  const errBody = (await response.json().catch(() => null)) as Record<string, unknown> | null
-  const err = errBody?.error
-  return typeof err === 'string'
-    ? err
-    : typeof err === 'object' && err !== null
-      ? str((err as Record<string, unknown>).message)
-      : ''
-}
 
 /**
  * PUT /api/v1/scripts/{id}/privilege (platform bindings only; the permission
@@ -772,99 +771,30 @@ export async function setPrivilege(scriptId: string, body: SetPrivilegeBody): Pr
 
 // ── Per-version permission list ───────────────────────────────────────────────
 
-export type VersionPermissionsState = 'edited' | 'received'
+export type { VersionPermissionsState, SetVersionPermissionsBody } from '../permissions/versionPermissions.ts'
+export { VersionPermissionsError } from '../permissions/versionPermissions.ts'
 
-export interface VersionPermissions {
+/** The permission list of one script version. */
+export interface VersionPermissions extends VersionPermissionsCore {
   script_id: string
-  version: string
-  state: VersionPermissionsState
-  items: string[]
-  basic_set: string[]
-  effective: string[]
-  /** Absent when received, and when the list is owned by an ancestor tenant. */
-  set_by?: string
-  set_at?: string
-  /** Compare-and-set token; 0 when no record exists. */
-  revision: number
-  approval_hash: string
-}
-
-export interface SetVersionPermissionsBody {
-  items: string[]
-  approval_hash: string
-  revision: number
-}
-
-/** A non-ok permissions response; status drives the reload offer on 409. */
-export class VersionPermissionsError extends Error {
-  readonly status: number
-  constructor(message: string, status: number) {
-    super(message)
-    this.name = 'VersionPermissionsError'
-    this.status = status
-  }
-}
-
-function strictStringArray(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null
-  const out: string[] = []
-  for (const v of value) {
-    if (typeof v !== 'string') return null
-    out.push(v)
-  }
-  return out
 }
 
 /** Validates the permissions record; null when any required field is malformed. */
 export function parseVersionPermissions(value: unknown): VersionPermissions | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
-  if (typeof r.script_id !== 'string' || typeof r.version !== 'string') return null
-  if (r.state !== 'edited' && r.state !== 'received') return null
-  const items = strictStringArray(r.items)
-  const basic = strictStringArray(r.basic_set)
-  const effective = strictStringArray(r.effective)
-  if (items === null || basic === null || effective === null) return null
-  if (typeof r.revision !== 'number' || !Number.isInteger(r.revision) || r.revision < 0) return null
-  if (typeof r.approval_hash !== 'string') return null
-  if (r.set_by !== undefined && typeof r.set_by !== 'string') return null
-  if (r.set_at !== undefined && typeof r.set_at !== 'string') return null
-  const out: VersionPermissions = {
-    script_id: r.script_id,
-    version: r.version,
-    state: r.state,
-    items,
-    basic_set: basic,
-    effective,
-    revision: r.revision,
-    approval_hash: r.approval_hash,
-  }
-  if (r.set_by) out.set_by = r.set_by as string
-  if (r.set_at) out.set_at = r.set_at as string
-  return out
+  if (typeof r.script_id !== 'string') return null
+  const core = parseVersionPermissionsCore(r)
+  return core === null ? null : { script_id: r.script_id, ...core }
 }
 
 function versionPermissionsPath(scriptId: string, version: string): string {
   return `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/permissions`
 }
 
-async function readVersionPermissions(response: Response, failure: string): Promise<VersionPermissions> {
-  if (!response.ok) {
-    throw new VersionPermissionsError(
-      (await serverErrorMessage(response)) || `${failure} — ${response.status}`,
-      response.status,
-    )
-  }
-  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null
-  const parsed = parseVersionPermissions(body?.data)
-  if (parsed === null) throw new VersionPermissionsError('unexpected response shape', response.status)
-  return parsed
-}
-
 /** GET /api/v1/scripts/{id}/versions/{version}/permissions (script:admin, no tap). */
 export async function getVersionPermissions(scriptId: string, version: string): Promise<VersionPermissions> {
-  const response = await apiFetch(versionPermissionsPath(scriptId, version))
-  return readVersionPermissions(response, 'Loading permissions failed')
+  return fetchVersionPermissions(versionPermissionsPath(scriptId, version), parseVersionPermissions)
 }
 
 /**
@@ -877,18 +807,7 @@ export async function setVersionPermissions(
   version: string,
   body: SetVersionPermissionsBody,
 ): Promise<VersionPermissions> {
-  const response = await apiFetch(versionPermissionsPath(scriptId, version), {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (response.status === 401) {
-    throw new VersionPermissionsError(
-      'Passkey confirmation was cancelled or failed — nothing was saved',
-      401,
-    )
-  }
-  return readVersionPermissions(response, 'Saving permissions failed')
+  return putVersionPermissions(versionPermissionsPath(scriptId, version), body, parseVersionPermissions)
 }
 
 /**

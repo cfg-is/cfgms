@@ -1739,7 +1739,12 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: START_REFUSED ({"error", "code"}; the version owner and run-record owner differ, nothing ran), or the permission or assurance is not met
+          description: >-
+            START_REFUSED ({"error", "code"}; the version owner and run-record owner
+            differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
+            "step_type", "permission"}; the version's permission list does not allow a
+            step, checked for every step before any runs, nothing ran), or the
+            permission or assurance is not met
         '404':
           description: Unknown workflow, or TENANT_NOT_FOUND for a tenant the caller may not act in
         '409':
@@ -1747,7 +1752,10 @@ paths:
         '500':
           description: The engine could not start the run
         '503':
-          description: Workflow engine or tenant resolution not available
+          description: >-
+            Workflow engine or tenant resolution not available, or
+            STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
+            read; nothing ran)
 
   /workflows/{id}/executions:
     get:
@@ -3753,7 +3761,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: CONTENT_NOT_APPROVED or AUTOMATION_RUN_DENIED
+          description: CONTENT_NOT_APPROVED, AUTOMATION_RUN_DENIED or STEP_NOT_PERMITTED (the version's permission list does not allow a step; nothing ran)
         '404':
           description: WORKFLOW_NOT_FOUND
         '409':
@@ -4222,6 +4230,166 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '503':
           description: The audit trail or the unattended rollout store is not available
+
+  /workflows/{id}/versions/{version}/permissions:
+    get:
+      summary: Read the permission list of one workflow version
+      description: >-
+        Requires workflow:read; no presence tap. The name resolves as for GET
+        /workflows/{id} (the caller's tenant or tenant, origin, and versions
+        ancestors share down; a shared version is the pinned version only). set_by
+        and set_at are present only for state edited and not for a version held
+        through a share. A run of the version never does more than its list: control
+        flow and script steps always run; set_ha_role and move_resource_to_cluster
+        need steward:write-config; workflow, composite and error_workflow need
+        workflow:execute (the child runs under its own list); query_ring_health needs
+        steward:list; task, http, api, webhook, notify and approval run only when a
+        person set a list (state edited). A received version runs script steps and
+        control flow only.
+      operationId: getWorkflowVersionPermissions
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - name: version
+          in: path
+          required: true
+          description: Exact semantic version
+          schema:
+            type: string
+        - $ref: '#/components/parameters/workflowTargetTenant'
+        - $ref: '#/components/parameters/workflowOrigin'
+      responses:
+        '200':
+          description: The version's permission list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersionPermissionsEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: INSUFFICIENT_PERMISSIONS (missing workflow:read)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            NOT_FOUND: unknown workflow or version, or a version of a sharing ancestor
+            other than the shared one
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: AMBIGUOUS_WORKFLOW (several tenants hold the name; name one with origin)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: PERMISSIONS_NOT_SETTABLE (the stored version has no canonical content hash)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: INTERNAL_ERROR (the stored list of the version is damaged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE (the workflow library or the list cannot be read)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      summary: Replace the permission list of one workflow version
+      description: >-
+        Requires workflow:write at strong assurance and a presence tap; a person only
+        (web session, cfg bearer or mTLS admin certificate). Only a version in the
+        caller's own tenant's workflow library (tenant is not read); a version shared
+        down from an ancestor or held by a descendant is 404.
+        The body, checks, compare-and-set, audit (content_permissions.set, kind
+        workflow) and answers are those of PUT
+        /scripts/{id}/versions/{version}/permissions: approval_hash must be the
+        version's current one, which covers its canonical content hash (409
+        VERSION_CHANGED, also for an edit made against another body); every id must
+        be a known permission (422); revision must match (409 PERMISSIONS_CHANGED);
+        every item added must be held by the editor (403).
+      operationId: setWorkflowVersionPermissions
+      tags:
+        - Workflows
+      parameters:
+        - $ref: '#/components/parameters/workflowPublishId'
+        - name: version
+          in: path
+          required: true
+          description: Exact semantic version
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScriptVersionPermissionsRequest'
+      responses:
+        '200':
+          description: The stored list, state edited, revision incremented
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersionPermissionsEnvelope'
+        '400':
+          description: INVALID_REQUEST (invalid JSON or an unknown field) or MISSING_FIELDS (approval_hash missing)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: >-
+            INSUFFICIENT_PERMISSIONS (missing workflow:write, a caller that is not a
+            person, or an added item the editor does not hold) or NO_TENANT_SCOPE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: NOT_FOUND (unknown version, or a version owned by an ancestor tenant)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: VERSION_CHANGED or PERMISSIONS_CHANGED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: PERMISSIONS_NOT_SETTABLE (an id is not a known permission, or the version has no canonical content hash)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: AUDIT_UNAVAILABLE or STORE_FAILED; nothing changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: SERVICE_UNAVAILABLE (the workflow library or the list cannot be read)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /workflows/{id}/versions/{version}/publish/begin:
     post:
@@ -5301,6 +5469,39 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/ScriptVersionPermissions'
+        timestamp:
+          type: string
+          format: date-time
+
+    WorkflowVersionPermissions:
+      type: object
+      properties:
+        workflow_id: {type: string}
+        version: {type: string}
+        state:
+          type: string
+          enum: [edited, received]
+        items:
+          type: array
+          items: {type: string}
+        basic_set:
+          type: array
+          items: {type: string}
+          description: Always empty; a workflow has no basic set of its own
+        effective:
+          type: array
+          items: {type: string}
+        set_by: {type: string, description: Only for state edited, not for a version held through a share}
+        set_at: {type: string, format: date-time, description: Only for state edited, not for a version held through a share}
+        revision: {type: integer}
+        approval_hash: {type: string}
+        content_hash: {type: string, description: Canonical content hash of the version the list is bound to}
+        editable: {type: boolean, description: True when the caller may set this list (its own tenant's version and workflow:write held)}
+    WorkflowVersionPermissionsEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/WorkflowVersionPermissions'
         timestamp:
           type: string
           format: date-time

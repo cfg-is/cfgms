@@ -63,7 +63,7 @@ func twoStepWorkflow(name string) Workflow {
 
 func runToCompletion(t *testing.T, e *Engine, ctx context.Context, wf Workflow) *WorkflowExecution {
 	t.Helper()
-	exec, err := e.ExecuteWorkflow(ctx, wf, nil)
+	exec, err := runEdited(e, ctx, wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 5*time.Second)
 	return exec
@@ -134,7 +134,7 @@ func TestExecutionStoreRecordsRejectedInputsRun(t *testing.T) {
 
 	wf := twoStepWorkflow("inputs-wf")
 	wf.Inputs = []InputSpec{{Name: "required_in", Type: "string", Required: true}}
-	exec, err := engineA.ExecuteWorkflow(execStoreCtx(executionTestTenant), wf, nil)
+	exec, err := runEdited(engineA, execStoreCtx(executionTestTenant), wf, nil)
 	require.Error(t, err)
 	require.NotNil(t, exec)
 
@@ -285,7 +285,7 @@ func TestExecutionShutdownStopsStoreWrites(t *testing.T) {
 	wf := Workflow{Name: "long-wf", Steps: []Step{
 		{Name: "slow", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Minute}},
 	}}
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), wf, nil)
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), wf, nil)
 	require.NoError(t, err)
 
 	e.Shutdown()
@@ -343,7 +343,7 @@ func TestDoneClosesAfterDurableTerminalWriteNotAfterPrune(t *testing.T) {
 	t.Cleanup(releasePrune)
 
 	start := time.Now()
-	exec, err := engine.ExecuteWorkflow(execStoreCtx(executionTestTenant), twoStepWorkflow("slow-wf"), nil)
+	exec, err := runEdited(engine, execStoreCtx(executionTestTenant), twoStepWorkflow("slow-wf"), nil)
 	require.NoError(t, err)
 
 	// Every Prune is held until releasePrune, so Done can only close here if it

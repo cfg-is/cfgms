@@ -52,7 +52,7 @@ func TestErrorWorkflowStep(t *testing.T) {
 	engine.RegisterWorkflow(errorHandlerWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -98,7 +98,7 @@ steps:
 	}
 
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-	execution, err := engine.ExecuteWorkflow(context.Background(), workflow, nil)
+	execution, err := runEdited(engine, context.Background(), workflow, nil)
 	require.NoError(t, err)
 
 	final := waitForTerminal(t, engine, execution.ID)
@@ -149,7 +149,7 @@ func TestErrorWorkflowAsync(t *testing.T) {
 	engine.RegisterWorkflow(errorHandlerWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -184,7 +184,7 @@ func TestErrorWorkflowMissingConfiguration(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -219,7 +219,7 @@ func TestErrorWorkflowMissingWorkflowSpec(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -266,7 +266,7 @@ func TestErrorWorkflowWithRecoveryActions(t *testing.T) {
 			engine.RegisterWorkflow(errorHandlerWorkflow)
 			ctx := context.Background()
 
-			execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+			execution, err := runEdited(engine, ctx, workflow, nil)
 			require.NoError(t, err)
 			require.NotNil(t, execution)
 
@@ -325,7 +325,7 @@ func TestErrorWorkflowParameterAndOutputMappings(t *testing.T) {
 	engine.RegisterWorkflow(errorHandlerWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -369,7 +369,7 @@ func TestErrorWorkflowTimeout(t *testing.T) {
 	engine.RegisterWorkflow(errorHandlerWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 

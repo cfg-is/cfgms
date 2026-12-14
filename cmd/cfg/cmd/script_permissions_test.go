@@ -75,8 +75,8 @@ func usePermsServer(t *testing.T, p *permsServer) {
 }
 
 func receivedPerms() scriptVersionPermissions {
-	return scriptVersionPermissions{ScriptID: "backup-all", Version: "1.2.0", State: "received",
-		Items: []string{}, BasicSet: []string{}, Effective: []string{}, Revision: 4, ApprovalHash: "hash-1"}
+	return scriptVersionPermissions{ScriptID: "backup-all", versionPermissions: versionPermissions{Version: "1.2.0", State: "received",
+		Items: []string{}, BasicSet: []string{}, Effective: []string{}, Revision: 4, ApprovalHash: "hash-1"}}
 }
 
 func runPermsCmd(t *testing.T, cmd *cobra.Command, run func() error) (string, error) {
@@ -89,9 +89,9 @@ func runPermsCmd(t *testing.T, cmd *cobra.Command, run func() error) (string, er
 }
 
 func TestScriptPermissionsShow_PrintsTheList(t *testing.T) {
-	p := &permsServer{current: scriptVersionPermissions{ScriptID: "backup-all", Version: "1.2.0", State: "edited",
+	p := &permsServer{current: scriptVersionPermissions{ScriptID: "backup-all", versionPermissions: versionPermissions{Version: "1.2.0", State: "edited",
 		Items: []string{"steward:read-scripts"}, BasicSet: []string{}, Effective: []string{"steward:read-scripts"},
-		SetBy: "admin-1", SetAt: "2026-12-14T10:00:00Z", Revision: 2, ApprovalHash: "hash-1"}}
+		SetBy: "admin-1", SetAt: "2026-12-14T10:00:00Z", Revision: 2, ApprovalHash: "hash-1"}}}
 	usePermsServer(t, p)
 
 	out, err := runPermsCmd(t, scriptPermissionsShowCmd, func() error {

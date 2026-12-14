@@ -27,7 +27,7 @@ func newNotifyEngine() *Engine {
 func runNotifyWorkflow(t *testing.T, engine *Engine, step Step, vars map[string]interface{}) *WorkflowExecution {
 	t.Helper()
 	wf := Workflow{Name: "notify-wf", Variables: vars, Steps: []Step{step}}
-	execution, err := engine.ExecuteWorkflow(context.Background(), wf, nil)
+	execution, err := runEdited(engine, context.Background(), wf, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 	final, err := engine.GetExecution(context.Background(), "", execution.ID)

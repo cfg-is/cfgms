@@ -468,7 +468,8 @@ func (f *triggerFireFixture) withNotifyEngine(t *testing.T, rcv *notifyReceiver)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rcv.Certificate().Raw})
 	client := workflow.NewHTTPClient(workflow.HTTPClientConfig{AllowPrivateNetworks: true, RootCAPEM: caPEM})
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithNotifyChannels(f.server.NotifyChannelResolver()), workflow.WithHTTPClient(client))
+		workflow.WithNotifyChannels(f.server.NotifyChannelResolver()), workflow.WithHTTPClient(client),
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.server.workflowHandler.configStore)))
 	t.Cleanup(engine.Shutdown)
 	f.engine, f.firer.Engine, f.server.workflowHandler.engine = engine, engine, engine
 	return store
@@ -485,6 +486,9 @@ func TestTriggerGrantFire_NotifyOnlyToRegisteredChannels(t *testing.T) {
 	vw := approvedVersion("1.0.0")
 	vw.Steps = []workflow.Step{notifyRunStep(rcv.URL)}
 	f.publishVersion(t, vw)
+	// A notify step runs only in a version a person set a list on (Epic #6900).
+	cs := f.server.workflowHandler.configStore
+	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, vw.Name, "1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	grantID := f.newGrant(t, tsMSPA, nil)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("n", "1.0.0", grantID, tenantsScope(scClient1))))

@@ -85,7 +85,7 @@ func TestWorkflowHandler_ExecutionReads_CarryNoStackTrace(t *testing.T) {
 	require.NotNil(t, execStore)
 
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithExecutionStore(execStore))
+		workflow.WithExecutionStore(execStore), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(storage.GetConfigStore())))
 	t.Cleanup(engine.Shutdown)
 	h := NewWorkflowHandler(engine, storage.GetConfigStore(), nil, logging.NewNoopLogger())
 	router := newWorkflowRouter(h)
@@ -93,6 +93,8 @@ func TestWorkflowHandler_ExecutionReads_CarryNoStackTrace(t *testing.T) {
 	wf := failingStepWorkflow("fails")
 	rec := serveWorkflowJSON(t, h, http.MethodPost, "/workflows", tenant, map[string]any{"name": wf.Name, "variables": wf.Variables, "steps": wf.Steps})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	// A task step runs only in a version a person set a list on.
+	setWorkflowPerms(t, storage.GetConfigStore(), tenant, storedWorkflow(t, storage.GetConfigStore(), tenant, "fails", "1.0.0"))
 	rec = serveWorkflowJSON(t, h, http.MethodPost, "/workflows/fails/execute", tenant, map[string]any{})
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	assertNoStackLeak(t, rec.Body.String(), "execute 202 body")
@@ -186,7 +188,7 @@ func TestAutomationWorkflowRun_ExecutionReadsCarryNoStackTrace(t *testing.T) {
 // the live execution must carry no stack frames or variable snapshot through it.
 func TestWorkflowHandler_ExecutionRead_FanOutErrorsCarryNoStackTrace(t *testing.T) {
 	const tenant = "tenant-a"
-	h, _, engine := newTestWorkflowHandlerAndEngine(t)
+	h, configStore, engine := newTestWorkflowHandlerAndEngine(t)
 	router := newWorkflowRouter(h)
 	body := map[string]any{
 		"name":      "fan",
@@ -197,6 +199,7 @@ func TestWorkflowHandler_ExecutionRead_FanOutErrorsCarryNoStackTrace(t *testing.
 		}}},
 	}
 	require.Equal(t, http.StatusCreated, serveWorkflowJSON(t, h, http.MethodPost, "/workflows", tenant, body).Code)
+	setWorkflowPerms(t, configStore, tenant, storedWorkflow(t, configStore, tenant, "fan", "1.0.0"))
 	rec := serveWorkflowJSON(t, h, http.MethodPost, "/workflows/fan/execute", tenant, map[string]any{})
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	var started struct {

@@ -67,7 +67,7 @@ func TestHTTPStep_TemplateRendering(t *testing.T) {
 		"runner_name":        "runner-01",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -112,7 +112,7 @@ func TestHTTPStep_TemplateRendering_UndefinedVar(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -152,7 +152,7 @@ func TestHTTPStep_JSONResponseBinding(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -227,7 +227,7 @@ func TestHTTPStep_JSONResponse_DownstreamTemplate(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -287,7 +287,7 @@ func TestWhileCondition_TemplateSupport(t *testing.T) {
 		"counter": 0,
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -336,7 +336,7 @@ func TestWhileCondition_TemplateSupport_UndefinedVar(t *testing.T) {
 
 	ctx := context.Background()
 	// No variables provided, so `.missing` is undefined.
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -674,7 +674,7 @@ func TestAPIStep_TemplateRendering(t *testing.T) {
 		"name": "alice",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
@@ -739,7 +739,7 @@ func TestWebhookStep_TemplateRendering(t *testing.T) {
 		"actor":      "runner-01",
 	}
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, variables)
+	execution, err := runEdited(engine, ctx, workflow, variables)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, execution, 5*time.Second)
 
