@@ -596,44 +596,63 @@ func TestValidateGrantParams(t *testing.T) {
 	assert.False(t, paramMatchesType("bool", "yes please"))
 }
 
-// [REQUIRED TEST] A version whose effective permission list holds an API permission
-// is refused under a grant, both when the run is requested and, if the list is set
-// after the evaluation, when the queue prepares the command. A received version runs.
-func TestAutomationScriptRun_VersionPermissionListRefused(t *testing.T) {
-	storeScope := func(t *testing.T, f *scriptRunFixture, owner, id string) {
+// [REQUIRED TEST] A run an automation grant starts acts with its script version's
+// permission list, like any other run (Epic #6900): the route accepts a version
+// with a list, and each dispatch decides the relay scope from the list as it is
+// then, so a list narrowed after the route reaches the queued command.
+func TestAutomationScriptRun_HoldsItsVersionPermissionList(t *testing.T) {
+	storeScope := func(t *testing.T, f *scriptRunFixture, owner, id string, items ...string) {
 		t.Helper()
 		vs, err := f.repo.GetForTenant(owner, id, "")
 		require.NoError(t, err)
-		setScriptPerms(t, f.cs, owner, vs, "steward:read-scripts")
+		setScriptPerms(t, f.cs, owner, vs, items...)
+	}
+	prepareOnly := func(t *testing.T, f *scriptRunFixture) *script.PreparedExecution {
+		t.Helper()
+		execs, err := f.queue.DequeueForDevice(f.c1Steward)
+		require.NoError(t, err)
+		require.Len(t, execs, 1)
+		assert.Equal(t, "script", execs[0].Metadata[script.MetaPinAPIScope])
+		assert.NotEmpty(t, execs[0].Metadata[script.MetaGuardGrantID], "the run keeps its guard")
+		prepared, err := f.queue.PrepareExecutionForDevice(context.Background(), f.c1Steward, runClient1, execs[0])
+		require.NoError(t, err)
+		require.True(t, prepared.APIScopeDecided)
+		return prepared
 	}
 
-	t.Run("at the route", func(t *testing.T) {
+	t.Run("the list is the relay scope", func(t *testing.T) {
 		f := newScriptRunFixture(t)
 		f.setMode(t, runMSP, ApprovalModeComment)
 		f.publish(t, runMSP, "s1", requestedBody, nil)
-		storeScope(t, f, runMSP, "s1")
+		storeScope(t, f, runMSP, "s1", "steward:read-scripts")
 		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
 		rec := f.post(runID, f.runBody("s1", nil))
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-		assert.Equal(t, "CONTENT_NOT_APPROVED", codeOf(t, rec))
-		f.assertNothingStarted(t)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		assert.Equal(t, []string{"steward:read-scripts"}, prepareOnly(t, f).APIScope)
 	})
 
-	t.Run("added after the evaluation, refused at queue prepare", func(t *testing.T) {
+	t.Run("a list narrowed after the route reaches the command", func(t *testing.T) {
+		f := newScriptRunFixture(t)
+		f.setMode(t, runMSP, ApprovalModeComment)
+		f.publish(t, runMSP, "s1", requestedBody, nil)
+		storeScope(t, f, runMSP, "s1", "steward:read-scripts", "steward:read-dna")
+		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+		rec := f.post(runID, f.runBody("s1", nil))
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		storeScope(t, f, runMSP, "s1", "steward:read-dna")
+		assert.Equal(t, []string{"steward:read-dna"}, prepareOnly(t, f).APIScope)
+	})
+
+	t.Run("a received version holds the basic set", func(t *testing.T) {
 		f := newScriptRunFixture(t)
 		f.setMode(t, runMSP, ApprovalModeComment)
 		f.publish(t, runMSP, "s1", requestedBody, nil)
 		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 		rec := f.post(runID, f.runBody("s1", nil))
 		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-
-		storeScope(t, f, runMSP, "s1")
-		execs, err := f.queue.DequeueForDevice(f.c1Steward)
-		require.NoError(t, err)
-		require.Len(t, execs, 1)
-		_, err = f.queue.PrepareExecutionForDevice(context.Background(), f.c1Steward, runClient1, execs[0])
-		require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
+		assert.ElementsMatch(t, ScriptBasicSet, prepareOnly(t, f).APIScope)
 	})
 }
 

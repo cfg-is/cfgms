@@ -42,13 +42,19 @@ function PermissionsSection({ script }: { script: ScriptMetadata }) {
     [script.id],
   )
   return (
-    <VersionPermissionsSection
-      title="Permissions for a version"
-      versionLabel="Script version"
-      defaultVersion={formatScriptVersion(script.version) ?? ''}
-      load={load}
-      save={save}
-    />
+    <>
+      <span className="mut" data-testid="script-permissions-relay-rule">
+        A run of a version reaches the API only through the steward relay, which serves exactly its list. As a
+        workflow step it gets only the items the workflow version&apos;s list also holds, plus the basic set.
+      </span>
+      <VersionPermissionsSection
+        title="Permissions for a version"
+        versionLabel="Script version"
+        defaultVersion={formatScriptVersion(script.version) ?? ''}
+        load={load}
+        save={save}
+      />
+    </>
   )
 }
 

@@ -69,7 +69,8 @@ export default function WorkflowPermissionsPanel({
         <div className="cfg-push-field">
           <span className="mut">
             A run of this version never does more than its list. A version whose list no person set
-            runs only script steps and control flow.
+            runs only script steps and control flow. A script step reaches the API only with the items on
+            both this list and the script version&apos;s list, plus the script basic set.
             {readOnly && ' This version is shared down to you: its owner sets the list.'}
           </span>
           <ul className="mut" data-testid="permissions-step-rules">

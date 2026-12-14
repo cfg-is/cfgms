@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An allowed fire records the list on the run record of the run it starts (not on nested or
   resumed runs). Run now of such a trigger is owner-only. Script runs do not receive API access
   from it yet: a schedule or trigger, with or without a set-up grant, gives its script runs no
-  API access, and automation runs keep refusing a script that requires an API scope (Epic #6621).
+  API access from it (Epic #6621).
 - `cfg workflow trigger claim` and `set` gain `--grant-permission <id>` (repeatable, at most 32) and
   `set` gains `--clear-grant`, to choose a trigger's set-up grant; `list` has a SETUP GRANT column
   and `show` prints the permissions (`setup_grant`) with who set them and when. The web trigger
@@ -132,6 +132,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A script run's relay serves exactly its content's permission list, decided when its command is
+  dispatched: a run outside a workflow (a direct library run, an automation grant's script run)
+  gets the script version's list; every workflow script step (plain, published or grant-started)
+  gets the items on both the script version's and the workflow version's lists, plus the script
+  basic set (a received script or workflow version, or a run that names no stored version,
+  contributes the basic set only). Workflow script steps and grant runs now get a relay grant with
+  that scope instead of no API access, and automation no longer refuses a script version that has
+  a list. A list narrowed after
+  a run was queued reaches it at dispatch, also when a failed send is retried (the revived grant
+  takes the new scope); a person's library run never holds more than it was queued with. A list
+  that cannot be read leaves the run queued; a damaged list ends it `not_delivered`. The relay no
+  longer refuses never-list, held or presence-gated permissions that are on the list: the person
+  who set the list held them, with a presence tap. Unknown ids and anything not listed are still
+  refused. The never and held lists now bind trigger set-up grants only (Epic #6900).
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,

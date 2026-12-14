@@ -14,6 +14,112 @@ import (
 // permissions its script runs get. One function decides a permission in a tenant for an
 // account, and the set-up check and the fire-time check both call it.
 
+// SetupGrantRefusal is why the set-up grant of a schedule or trigger may not hold a
+// permission in a tenant (ADR-036 Amendment 3, points 2 and 5). The empty value
+// means it may. This rule binds set-up grants only: a run's relay serves its
+// content's permission list (RunGrantablePermissions).
+type SetupGrantRefusal string
+
+const (
+	// SetupGrantUnknown: the permission is not a known permission ID.
+	SetupGrantUnknown SetupGrantRefusal = "unknown_permission"
+	// SetupGrantNeverList: the permission is on setupGrantNeverListPermissions.
+	SetupGrantNeverList SetupGrantRefusal = "never_list"
+	// SetupGrantNeedsPresence: the permission's requirement in that tenant asks
+	// for a presence tap.
+	SetupGrantNeedsPresence SetupGrantRefusal = "needs_presence"
+	// SetupGrantHeldForDecision: the permission is on setupGrantHeldForDecisionPermissions.
+	SetupGrantHeldForDecision SetupGrantRefusal = "held_for_decision"
+)
+
+// setupGrantNeverListPermissions are the permissions no set-up grant may hold,
+// whatever its owner holds: the never list of ADR-036 Amendment 3 point 2
+// ("config push, service control, terminal (remote shell), or the creation of a
+// key or a grant"), read by action, not by permission name. Each entry names the
+// never-list word it stands for.
+var setupGrantNeverListPermissions = map[string]string{
+	"config:push":            "config push",
+	"config:rollback":        "config push",
+	"steward:write-config":   "config push",
+	"steward:delete-config":  "config push", // changes the stored config a steward converges to
+	"jobs:write":             "config push", // a batch job sends sync_config and can roll back to a chosen ref
+	"reboot_window:override": "config push", // its PUT routes rewrite the steward's stored configuration
+
+	"steward:service-control": "service control",
+
+	"terminal:create": "terminal",
+
+	"api-key:create":          "creation of a key or a grant",
+	"automation-grant:create": "creation of a key or a grant",
+	"trigger:create":          "creation of a key or a grant",
+	"trigger:update":          "creation of a key or a grant",
+	"tenant:crossing-grant":   "creation of a key or a grant",
+}
+
+// setupGrantHeldForDecisionPermissions are refused exactly like the never list,
+// under their own reason. A founder decision on whether the never list of ADR-036 Amendment 3
+// point 2 covers them is pending; they are refused until it arrives, and the answer
+// changes only this list. Each entry names why it is held.
+var setupGrantHeldForDecisionPermissions = map[string]string{
+	"session:create":             "mints credentials or trust material",
+	"enrolment-token:mint":       "mints credentials or trust material",
+	"registration:create-token":  "mints credentials or trust material",
+	"registration:rotate-token":  "mints credentials or trust material",
+	"certificate:provision":      "mints credentials or trust material",
+	"certificate:rotate":         "mints credentials or trust material",
+	"steward:rotate-credentials": "mints credentials or trust material",
+
+	"registration:approve":         "approves access",
+	"registration:manage-ip-trust": "approves access",
+	"refresh:approve":              "approves access",
+	"steward:move-identity":        "approves access",
+	"cli-login:approve":            "approves access",
+	"operator-payload:sign":        "approves access",
+	"workflow:approve":             "approves access",
+	"steward:tamper-restore":       "approves access",
+
+	"steward:tag:write": "changes which stored configuration applies to a steward",
+
+	"steward:process-control": "imperative steward action",
+	"steward:tamper-repair":   "imperative steward action",
+
+	"tenant:manage":              "stores outside credentials",
+	"notification:configure":     "stores outside credentials",
+	"notification:configure-msp": "stores outside credentials",
+}
+
+// setupGrantRuleRefusal decides whether a set-up grant may hold permissionID in
+// tenantID. It refuses, in this order, an unknown permission, a never-list
+// permission, a held-for-decision permission, and a permission whose requirement
+// resolved for that tenant (the registry entry plus the tenant's assurance-policy
+// overrides) asks for presence. AllowMachine and PresenceExemptRoutes do not lift the
+// presence refusal: a permission with a presence requirement is refused whole.
+//
+// The rule refuses these by itself. It never relies on the assurance floor
+// (requirePermission's Min check against a machine principal), so a later
+// AllowMachine entry or a lowered Min cannot open a never-list or presence
+// permission to a set-up grant. The error is a failed read of the tenant's assurance
+// policy; callers fail closed on it.
+func (s *Server) setupGrantRuleRefusal(ctx context.Context, tenantID, permissionID string) (SetupGrantRefusal, error) {
+	if !isKnownPermission(permissionID) {
+		return SetupGrantUnknown, nil
+	}
+	if _, never := setupGrantNeverListPermissions[permissionID]; never {
+		return SetupGrantNeverList, nil
+	}
+	if _, held := setupGrantHeldForDecisionPermissions[permissionID]; held {
+		return SetupGrantHeldForDecision, nil
+	}
+	req, _, err := s.resolveAssuranceRequirement(ctx, tenantID, permissionID)
+	if err != nil {
+		return "", err
+	}
+	if req.RequireUserPresence {
+		return SetupGrantNeedsPresence, nil
+	}
+	return "", nil
+}
+
 // setupGrantDecision is the answer of setupGrantPermissionDecision.
 type setupGrantDecision int
 
@@ -21,18 +127,18 @@ const (
 	// setupGrantAllowed: the rule allows the permission in the tenant and the account
 	// holds it there.
 	setupGrantAllowed setupGrantDecision = iota
-	// setupGrantRuleRefused: the run-permission rule refuses it (see the RunPermissionRefusal).
+	// setupGrantRuleRefused: the set-up grant rule refuses it (see the SetupGrantRefusal).
 	setupGrantRuleRefused
 	// setupGrantNotHeld: the rule allows it but the account does not hold it in the tenant.
 	setupGrantNotHeld
 )
 
-// setupGrantPermissionDecision reports whether the run-permission rule allows
-// permission in tenantID (runPermissionRefusal) and acct holds it there
+// setupGrantPermissionDecision reports whether the set-up grant rule allows
+// permission in tenantID (setupGrantRuleRefusal) and acct holds it there
 // (accountMayActIn, the logic ownerMayRunIn applies to workflow:execute). The rule is
 // asked first. An error is a failed policy or permission read; callers fail closed.
-func (s *Server) setupGrantPermissionDecision(ctx context.Context, acct *account, tenantID, permission string) (setupGrantDecision, RunPermissionRefusal, error) {
-	refusal, err := s.runPermissionRefusal(ctx, tenantID, permission)
+func (s *Server) setupGrantPermissionDecision(ctx context.Context, acct *account, tenantID, permission string) (setupGrantDecision, SetupGrantRefusal, error) {
+	refusal, err := s.setupGrantRuleRefusal(ctx, tenantID, permission)
 	if err != nil {
 		return 0, "", err
 	}
@@ -76,17 +182,17 @@ func (a *triggerSetupAuthorizer) checkSetupGrant(ctx context.Context, acct *acco
 }
 
 // setupGrantRefusalError maps a decision to the set-up refusal, nil when allowed.
-func setupGrantRefusalError(d setupGrantDecision, refusal RunPermissionRefusal) error {
+func setupGrantRefusalError(d setupGrantDecision, refusal SetupGrantRefusal) error {
 	switch d {
 	case setupGrantNotHeld:
 		return trigger.NewSetupError(trigger.ErrSetupForbidden, trigger.SetupReasonGrantMissing, "you do not hold a permission of the set-up grant in a tenant the trigger targets")
 	case setupGrantRuleRefused:
 		switch refusal {
-		case RunPermissionUnknown:
+		case SetupGrantUnknown:
 			return trigger.NewSetupError(trigger.ErrSetupInvalid, trigger.SetupReasonGrantUnknown, "the set-up grant names a permission that does not exist")
-		case RunPermissionNeverList:
+		case SetupGrantNeverList:
 			return trigger.NewSetupError(trigger.ErrSetupForbidden, trigger.SetupReasonGrantNeverList, "a permission of the set-up grant can never be held by a script run")
-		case RunPermissionNeedsPresence:
+		case SetupGrantNeedsPresence:
 			return trigger.NewSetupError(trigger.ErrSetupForbidden, trigger.SetupReasonGrantNeedsPresence, "a permission of the set-up grant requires a presence tap")
 		default:
 			return trigger.NewSetupError(trigger.ErrSetupForbidden, trigger.SetupReasonGrantHeld, "a permission of the set-up grant is held back by the controller")

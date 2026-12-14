@@ -375,9 +375,11 @@ type scriptExecutionSpec struct {
 }
 
 // newScriptExecution builds the queue entry of one device. Every entry carries the
-// pin; an operator run (a pin without guard) also records the operator on it, and a
-// grant run carries the guard reference instead and is never stamped with an
-// operator principal.
+// pin; an operator run (a pin without guard) also records the operator on it and
+// keeps the requiredAPIScope it was queued with, narrowed at dispatch to the
+// version's list (WithPin). A grant run carries the guard reference instead, is
+// never stamped with an operator principal, and holds what the version's list
+// allows at each dispatch (WithPinScriptScope).
 func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution {
 	meta := map[string]interface{}{
 		"workflow_run_id": spec.runID,
@@ -402,11 +404,13 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		Metadata:      meta,
 		Timeout:       spec.timeout,
 	}
-	qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
 	if spec.pin.guarded() {
-		qe.WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
+		// A grant run acts with its script version's list like any other run: its
+		// relay scope is decided from that list at every dispatch (Epic #6900).
+		return qe.WithPinScriptScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash).
+			WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
 	}
-	return qe
+	return qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
 }
 
 // SynthesizeCommandRun resolves matching devices and creates a RunRecord plus one

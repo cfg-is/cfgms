@@ -2190,6 +2190,33 @@ type permissionRequest struct {
 	// floor and the presence check. Human principals are unaffected. RBAC and tenant
 	// scoping still apply.
 	machineAllowed bool
+	// relayListed: a script relay principal whose permission list names the
+	// permission skips the Min floor and the presence check (Epic #6900). The list
+	// is its run's content permission list, and the person who set it held each
+	// item, with a presence tap, when they set it. RBAC (the list itself), the
+	// exact-tenant lock and tenant scoping still apply; anything not listed is 403.
+	relayListed bool
+}
+
+// floorsLifted reports whether the Min floor and the presence check do not apply
+// to pr: an AllowMachine permission for an API-key principal, or a permission on a
+// relay principal's list.
+func (pr *permissionRequest) floorsLifted() bool {
+	return pr.machineAllowed || pr.relayListed
+}
+
+// relayListsPermission reports whether p is a script relay principal whose own
+// permission list names permissionID exactly.
+func relayListsPermission(p *Principal, permissionID string) bool {
+	if p == nil || p.Channel != AuthChannelRelay || p.ImplicitAdmin || p.RootAgent {
+		return false
+	}
+	for _, listed := range p.Permissions {
+		if listed == permissionID {
+			return true
+		}
+	}
+	return false
 }
 
 // serveWithoutAuthorizationService refuses a request with 503 when the authorization
@@ -2276,6 +2303,7 @@ func (s *Server) resolveAssuranceRequirementFor(w http.ResponseWriter, r *http.R
 	pr.assuranceReq = req
 	pr.assuranceFound = found
 	pr.machineAllowed = found && req.AllowMachine && pr.principal.Assurance == session.AssuranceMachine
+	pr.relayListed = relayListsPermission(pr.principal, pr.permissionID)
 	return true
 }
 
@@ -2285,7 +2313,7 @@ func (s *Server) resolveAssuranceRequirementFor(w http.ResponseWriter, r *http.R
 // caller gets a step-up challenge (ADR-021 Decision 6).
 func (s *Server) checkAssuranceFloor(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
 	req := pr.assuranceReq
-	if !pr.assuranceFound || pr.machineAllowed || pr.principal.Assurance >= req.Min {
+	if !pr.assuranceFound || pr.floorsLifted() || pr.principal.Assurance >= req.Min {
 		return true
 	}
 	decision := s.denyAuthorization(r, pr,
@@ -2343,7 +2371,7 @@ func (s *Server) writePresenceRejection(w http.ResponseWriter, levelName, permis
 // continuous session cannot fake a present human (ADR-021 Decision 4 threat model).
 func (s *Server) checkUserPresence(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
 	req := pr.assuranceReq
-	if !pr.assuranceFound || pr.machineAllowed || !req.RequireUserPresence || presenceExemptForRequest(r, req) {
+	if !pr.assuranceFound || pr.floorsLifted() || !req.RequireUserPresence || presenceExemptForRequest(r, req) {
 		return true
 	}
 	levelName := req.Min.String()

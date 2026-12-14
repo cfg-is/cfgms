@@ -2596,6 +2596,14 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 	}
 	s.egDNAWriter = egDNAWriter
 
+	// Epic #6900: the queue decides each pinned script run's relay scope at dispatch
+	// from the stored permission lists, through the one function that decides it.
+	// SetRunManager registers it too; this covers a controller whose run manager
+	// could not be built, whose workflow steps still dispatch through the queue.
+	if s.executionQueue != nil {
+		s.executionQueue.SetAPIScopeLookup(httpServer.ContentAPIScope)
+	}
+
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
 	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {

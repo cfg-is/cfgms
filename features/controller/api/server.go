@@ -2153,12 +2153,17 @@ func (s *Server) SetGitSyncWebhookHandler(h http.Handler) {
 }
 
 // SetRunManager wires the run manager and execution queue for ad-hoc run endpoints
-// (Issue #1673). Call this after New() returns but before Start() is called.
+// (Issue #1673), and makes the queue decide each pinned run's relay scope at
+// dispatch through ContentAPIScope (Epic #6900). Call this after New() returns but
+// before Start() is called.
 func (s *Server) SetRunManager(m *controllerrun.Manager, queue *script.ExecutionQueue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runManager = m
 	s.runExecutionQueue = queue
+	if queue != nil {
+		queue.SetAPIScopeLookup(s.ContentAPIScope)
+	}
 }
 
 // SetPendingStore wires the durable pending-registration store (Issue #1696).

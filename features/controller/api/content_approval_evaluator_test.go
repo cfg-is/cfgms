@@ -116,7 +116,7 @@ func newEvalEnv(t *testing.T) *evalEnv {
 	repo, err := script.NewTenantScriptRepository(cs)
 	require.NoError(t, err)
 	env := &evalEnv{t: t, cs: cs, store: store, repo: repo, keys: map[string][]script.TrustedKeyEntry{}}
-	env.ev, err = NewContentApprovalEvaluator(store, env.resolveKeys, cs)
+	env.ev, err = NewContentApprovalEvaluator(store, env.resolveKeys)
 	require.NoError(t, err)
 	return env
 }
@@ -346,7 +346,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 		vs := env.publish(evalMSP, "s1", requestedBody, nil)
 		failing, err := NewContentApprovalStore(approvalReadFailStore{env.cs})
 		require.NoError(t, err)
-		ev, err := NewContentApprovalEvaluator(failing, env.resolveKeys, env.cs)
+		ev, err := NewContentApprovalEvaluator(failing, env.resolveKeys)
 		require.NoError(t, err)
 		d, err := ev.Evaluate(ctx, evalMSP, vs, evalMSP)
 		require.Error(t, err)
@@ -368,7 +368,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 		env.approve(evalMSP, vs)
 		ev, err := NewContentApprovalEvaluator(env.store, func(context.Context, string) ([]script.TrustedKeyEntry, error) {
 			return nil, errors.New("config service down")
-		}, env.cs)
+		})
 		require.NoError(t, err)
 		d, err := ev.Evaluate(ctx, evalMSP, vs, evalMSP)
 		require.Error(t, err)
@@ -383,7 +383,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 				return nil, errors.New("config service down")
 			}
 			return env.keys[tenant], nil
-		}, env.cs)
+		})
 		require.NoError(t, err)
 		d, err := ev.Evaluate(ctx, evalClient, vs, evalMSP)
 		require.Error(t, err)
@@ -396,17 +396,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 		env.approve(evalMSP, vs)
 		failing, err := NewContentApprovalStore(namespaceFailStore{env.cs, contentApprovalNamespace})
 		require.NoError(t, err)
-		ev, err := NewContentApprovalEvaluator(failing, env.resolveKeys, env.cs)
-		require.NoError(t, err)
-		d, err := ev.Evaluate(ctx, evalMSP, vs, evalMSP)
-		require.Error(t, err)
-		assert.Equal(t, ContentDecisionDenied, d.State)
-	})
-	t.Run("permission list read failure", func(t *testing.T) {
-		env := newEvalEnv(t)
-		env.setMode(evalMSP, ApprovalModeComment)
-		vs := env.publish(evalMSP, "s1", requestedBody, nil)
-		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys, namespaceFailStore{env.cs, "content-permissions-script"})
+		ev, err := NewContentApprovalEvaluator(failing, env.resolveKeys)
 		require.NoError(t, err)
 		d, err := ev.Evaluate(ctx, evalMSP, vs, evalMSP)
 		require.Error(t, err)
@@ -426,11 +416,9 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 	})
 	t.Run("constructor requires dependencies", func(t *testing.T) {
 		env := newEvalEnv(t)
-		_, err := NewContentApprovalEvaluator(nil, env.resolveKeys, env.cs)
+		_, err := NewContentApprovalEvaluator(nil, env.resolveKeys)
 		assert.Error(t, err)
-		_, err = NewContentApprovalEvaluator(env.store, nil, env.cs)
-		assert.Error(t, err)
-		_, err = NewContentApprovalEvaluator(env.store, env.resolveKeys, nil)
+		_, err = NewContentApprovalEvaluator(env.store, nil)
 		assert.Error(t, err)
 	})
 }
@@ -498,9 +486,10 @@ func TestContentApprovalEvaluator_SignedNeedsOwnerAndRunTenantKeys(t *testing.T)
 	}
 }
 
-// A version whose effective permission list holds an API permission is denied in
-// every mode; a received version (no list set by a person) is evaluated as usual.
-func TestContentApprovalEvaluator_VersionPermissionListDeniesAutomation(t *testing.T) {
+// A version's permission list does not decide whether automation may run it: a
+// version with a list is evaluated like a received one in every mode. What its run
+// may do through the API is its list, decided at dispatch (Epic #6900).
+func TestContentApprovalEvaluator_VersionPermissionListDoesNotDecide(t *testing.T) {
 	for _, mode := range []ApprovalMode{ApprovalModeSigned, ApprovalModeApprove, ApprovalModeComment} {
 		env := newEvalEnv(t)
 		env.setMode(evalMSP, mode)
@@ -510,17 +499,8 @@ func TestContentApprovalEvaluator_VersionPermissionListDeniesAutomation(t *testi
 
 		setScriptPerms(t, env.cs.ConfigStore, evalMSP, vs, "steward:read-scripts")
 		d := env.eval(evalMSP, vs, evalMSP)
-		assert.Equal(t, ContentDecisionDenied, d.State, "mode %s", mode)
-		assert.Contains(t, d.Reason, "not available to automation")
+		assert.Equal(t, ContentDecisionApproved, d.State, "mode %s: %s", mode, d.Reason)
 	}
-
-	// An empty list is the basic set; another tenant's list is not read.
-	env := newEvalEnv(t)
-	env.setMode(evalMSP, ApprovalModeComment)
-	vs := env.publish(evalMSP, "s1", requestedBody, nil)
-	setScriptPerms(t, env.cs.ConfigStore, evalMSP, vs)
-	setScriptPerms(t, env.cs.ConfigStore, evalOther, vs, "steward:read-scripts")
-	assert.Equal(t, ContentDecisionApproved, env.eval(evalMSP, vs, evalMSP).State)
 }
 
 func TestTrustedKeyEntries(t *testing.T) {

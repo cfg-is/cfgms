@@ -610,6 +610,9 @@ func TestSynthesizeScriptRunForDevicesPinned_CarriesPinAndGuard(t *testing.T) {
 		assert.Equal(t, "hash-1", md[scriptmodule.MetaPinApprovalHash])
 		assert.Equal(t, "run-1", md[scriptmodule.MetaGuardRunID])
 		assert.Equal(t, "grant-1", md[scriptmodule.MetaGuardGrantID])
+		assert.Equal(t, "script", md[scriptmodule.MetaPinAPIScope], "a grant run holds its script version's list, decided at dispatch")
+		assert.NotContains(t, md, scriptmodule.MetaPinAPIAccess)
+		assert.NotContains(t, md, "required_api_scope")
 		assert.NotContains(t, md, scriptmodule.MetaOperatorPrincipal, "a grant is not an operator")
 		assert.Equal(t, "a; rm -rf /", queued[0].Parameters["p"], "the value stays data")
 	}

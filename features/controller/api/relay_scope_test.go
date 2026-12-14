@@ -158,20 +158,27 @@ func relayRunGrantableKnownPermissions(t *testing.T, srv *Server, tenantID strin
 	return perms
 }
 
-func TestRelayPrincipal_HoldsOnlyRunGrantablePermissions(t *testing.T) {
+// The relay serves exactly the grant's scope (Epic #6900): a listed permission is
+// served whatever its assurance floor or presence requirement, and a permission
+// outside the list is 403.
+func TestRelayPrincipal_ServesExactlyTheGrantScope(t *testing.T) {
 	env := newRelayScopeEnv(t)
-	env.grant(t, "dev-a", "msp-a", "exec-mixed", []string{"config:push", "workflow:execute", "api-key:create", "steward:list"})
+	require.True(t, permissionAssurance["api-key:create"].RequireUserPresence, "precondition: a presence-gated permission")
+	env.grant(t, "dev-a", "msp-a", "exec-listed", []string{"api-key:create", "steward:list"})
 
-	read := env.call(t, "dev-a", "exec-mixed", http.MethodGet, "/api/v1/stewards", "")
+	read := env.call(t, "dev-a", "exec-listed", http.MethodGet, "/api/v1/stewards", "")
 	require.Equal(t, http.StatusOK, read.status, string(read.body))
 	assert.Contains(t, string(read.body), env.stewards["msp-a"])
+
+	created := env.call(t, "dev-a", "exec-listed", http.MethodPost, "/api/v1/api-keys", b64(`{"name":"k","permissions":["steward:list"]}`))
+	assert.Equal(t, http.StatusCreated, created.status, "a listed presence-gated permission is served: %s", created.body)
 
 	for _, tc := range []struct{ name, method, path, body string }{
 		{"config:push", http.MethodPost, "/api/v1/config/push", `{}`},
 		{"workflow:execute", http.MethodPost, "/api/v1/workflows/wf-1/execute", `{}`},
-		{"api-key:create", http.MethodPost, "/api/v1/api-keys", `{"name":"k","permissions":["steward:list"]}`},
+		{"steward:read-scripts", http.MethodGet, "/api/v1/runs", ""},
 	} {
-		res := env.call(t, "dev-a", "exec-mixed", tc.method, tc.path, b64(tc.body))
+		res := env.call(t, "dev-a", "exec-listed", tc.method, tc.path, b64(tc.body))
 		assert.Equal(t, http.StatusForbidden, res.status, "%s: %s", tc.name, res.body)
 		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", res.code(t), "%s: %s", tc.name, res.body)
 	}
@@ -179,7 +186,7 @@ func TestRelayPrincipal_HoldsOnlyRunGrantablePermissions(t *testing.T) {
 
 func TestRelayPrincipal_OnlyRefusedPermissionsGivesEmptyNonNilList(t *testing.T) {
 	env := newRelayScopeEnv(t)
-	env.grant(t, "dev-a", "msp-a", "exec-refused", []string{"config:push", "workflow:execute", "api-key:create", "*"})
+	env.grant(t, "dev-a", "msp-a", "exec-refused", []string{"*", "nonexistent:perm", ""})
 
 	var seen *Principal
 	env.handler.apiHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +214,8 @@ func TestRelayHandler_NoPermissionRuleRefusesEveryCall(t *testing.T) {
 	assert.Zero(t, env.routed.Load(), "no request may be routed without the run permission rule")
 }
 
+// A tenant policy that cannot be read still fails the relay request closed: the
+// route's permission gate cannot resolve its requirement.
 func TestRelayHandler_PolicyReadErrorAnswers503(t *testing.T) {
 	env := newRelayScopeEnv(t)
 	env.srv.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"msp-a": {testRootTenantID, "msp-a"}}))
@@ -214,13 +223,13 @@ func TestRelayHandler_PolicyReadErrorAnswers503(t *testing.T) {
 	env.grant(t, "dev-a", "msp-a", "exec-policy-err", []string{"steward:list"})
 
 	res := env.call(t, "dev-a", "exec-policy-err", http.MethodGet, "/api/v1/stewards", "")
-	assert.Equal(t, http.StatusServiceUnavailable, res.status)
-	assert.Zero(t, env.routed.Load())
+	assert.Equal(t, http.StatusServiceUnavailable, res.status, string(res.body))
 }
 
-// A tenant policy that adds a tap to a permission takes it from a running script
-// on its next call.
-func TestRelayHandler_PermissionsDecidedOnEveryCall(t *testing.T) {
+// A tenant policy that adds a presence tap to a permission does not take a listed
+// permission from a run: the person who set the list was checked when they set it
+// (Epic #6900).
+func TestRelayHandler_TenantPresenceOverrideDoesNotRefuseAListedPermission(t *testing.T) {
 	env := newRelayScopeEnv(t)
 	policies := newTestAssurancePolicyStore()
 	env.srv.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"msp-a": {testRootTenantID, "msp-a"}}))
@@ -234,7 +243,7 @@ func TestRelayHandler_PermissionsDecidedOnEveryCall(t *testing.T) {
 		Overrides: []business.AssurancePolicyOverride{{PermissionID: "steward:list", RequireUserPresence: true}},
 	}))
 	res := env.call(t, "dev-a", "exec-live", http.MethodGet, "/api/v1/stewards", "")
-	assert.Equal(t, http.StatusForbidden, res.status, string(res.body))
+	assert.Equal(t, http.StatusOK, res.status, string(res.body))
 }
 
 func TestRelayRouteGuard_UngatedRoutesRefused(t *testing.T) {
@@ -452,17 +461,23 @@ func TestRelayRouteGuard_OversizedBodyAnswers413(t *testing.T) {
 	assert.Equal(t, "RELAY_BODY_TOO_LARGE", res.code(t))
 }
 
-// The handlers that list a tenant's children (fan-out, M365 client configs) are not
-// reachable by a relay principal: the fan-out needs workflow:execute and the M365
-// routes need tenant:manage, both of which the run rule refuses (presence, held for
-// decision). This pins both refusals at the relay level.
-func TestRelayChildListingHandlersUnreachable(t *testing.T) {
+// The handlers that list a tenant's children (fan-out, M365 client configs) read
+// them through the tenant manager, which honours the relay's exact-tenant lock: a
+// relay principal whose list names their permissions sees no child of its tenant.
+func TestRelayChildListingSeesNoChildren(t *testing.T) {
 	env := newRelayScopeEnv(t)
-	env.grant(t, "dev-a", "msp-a", "exec-kids", []string{"tenant:manage", "workflow:execute", "workflow:read"})
+	ctx := context.Background()
+	active, inactive, err := env.srv.directChildren(ctx, "msp-a")
+	require.NoError(t, err)
+	require.Contains(t, active, "client-1", "precondition: msp-a has a child")
+	assert.Empty(t, inactive)
 
-	for _, path := range []string{"/api/v1/tenants/msp-a/m365-gdap-customers", "/api/v1/tenants/msp-a/m365-gdap-links", "/api/v1/workflows/wf-1/fanout"} {
-		res := env.call(t, "dev-a", "exec-kids", http.MethodPost, path, b64(`{"all_clients":true}`))
-		assert.Equal(t, http.StatusForbidden, res.status, "%s: %s", path, res.body)
-		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", res.code(t), "%s: %s", path, res.body)
-	}
+	locked := ctxkeys.WithExactTenantLock(ctx, "msp-a")
+	active, inactive, err = env.srv.directChildren(locked, "msp-a")
+	require.NoError(t, err)
+	assert.Empty(t, active, "under the relay's lock no child is listed")
+	assert.Empty(t, inactive)
+	children, err := env.srv.tenantManager.ListTenants(locked, &business.TenantFilter{ParentID: "msp-a"})
+	require.NoError(t, err)
+	assert.Empty(t, children, "the M365 client listing reads the same filtered list")
 }

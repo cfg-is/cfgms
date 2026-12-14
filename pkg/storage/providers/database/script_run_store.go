@@ -358,27 +358,61 @@ func (s *DatabaseScriptRunStore) insertExecutionGrant(ctx context.Context, g *bu
 }
 
 // reviveExecutionGrant revives the existing grant of g's execution id when it
-// belongs to g's device and was ended by EndGrantAfterFailedSend; any other
-// existing grant is left untouched.
+// belongs to g's device and was ended by EndGrantAfterFailedSend, with g's scope
+// and tenant (decided again at the re-send's dispatch), and narrows a live one of
+// g's device (narrowLiveGrant); any other existing grant is left untouched.
 func (s *DatabaseScriptRunStore) reviveExecutionGrant(ctx context.Context, g *business.ExecutionGrant) error {
 	var firstCreated time.Time
 	var consumed bool
-	var endReason string
-	err := s.db.QueryRowContext(ctx, `SELECT created_at, consumed, end_reason FROM cfgms_execution_grants
-		WHERE execution_id = $1 AND device_id = $2`, g.ExecutionID, g.DeviceID).Scan(&firstCreated, &consumed, &endReason)
+	var endReason, heldJSON string
+	err := s.db.QueryRowContext(ctx, `SELECT created_at, consumed, end_reason, scope_json FROM cfgms_execution_grants
+		WHERE execution_id = $1 AND device_id = $2`, g.ExecutionID, g.DeviceID).Scan(&firstCreated, &consumed, &endReason, &heldJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // another device's grant: never moved
 	}
 	if err != nil {
 		return fmt.Errorf("database: create execution grant: read existing: %w", err)
 	}
-	if !consumed || endReason != grantEndSendFailed {
+	if !consumed {
+		return s.narrowLiveGrant(ctx, g, heldJSON)
+	}
+	if endReason != grantEndSendFailed {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = false, end_reason = '', expires_at = $1
-		WHERE execution_id = $2 AND device_id = $3 AND consumed AND end_reason = $4`,
-		revivedGrantExpiry(g, firstCreated), g.ExecutionID, g.DeviceID, grantEndSendFailed); err != nil {
+	scope, err := json.Marshal(g.Scope)
+	if err != nil {
+		return fmt.Errorf("database: marshal grant scope: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET consumed = false, end_reason = '', expires_at = $1,
+		scope_json = $2, tenant_id = $3
+		WHERE execution_id = $4 AND device_id = $5 AND consumed AND end_reason = $6`,
+		revivedGrantExpiry(g, firstCreated), string(scope), g.TenantID, g.ExecutionID, g.DeviceID, grantEndSendFailed); err != nil {
 		return fmt.Errorf("database: revive execution grant: %w", err)
+	}
+	return nil
+}
+
+// narrowLiveGrant narrows the scope of g's live grant, dispatched again, to the
+// entries g's scope also holds (business.NarrowGrantScope); it never widens it. It
+// is a compare-and-set on the live mark and the scope read, so a concurrent end or
+// narrowing is never overwritten.
+func (s *DatabaseScriptRunStore) narrowLiveGrant(ctx context.Context, g *business.ExecutionGrant, heldJSON string) error {
+	var held []string
+	if err := json.Unmarshal([]byte(heldJSON), &held); err != nil {
+		return fmt.Errorf("database: unmarshal grant scope: %w", err)
+	}
+	narrowed := business.NarrowGrantScope(held, g.Scope)
+	if len(narrowed) == len(held) {
+		return nil
+	}
+	scope, err := json.Marshal(narrowed)
+	if err != nil {
+		return fmt.Errorf("database: marshal grant scope: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cfgms_execution_grants SET scope_json = $1
+		WHERE execution_id = $2 AND device_id = $3 AND NOT consumed AND scope_json = $4`,
+		string(scope), g.ExecutionID, g.DeviceID, heldJSON); err != nil {
+		return fmt.Errorf("database: narrow execution grant: %w", err)
 	}
 	return nil
 }

@@ -124,6 +124,12 @@ type ScriptNode struct {
 	// from step.Config. A published step runs only a script version it finds here
 	// whose approval hash still matches (see checkPublishedBinding).
 	publishedScripts []workflow.ScriptBinding
+	// listVersion is the stored workflow version whose permission list governs the
+	// execution (WorkflowExecution.PermissionListVersion), set by the engine
+	// through the step executor, never from step.Config; nil when it names none.
+	// A published or restricted step pins it with each command: the relay scope is
+	// decided at dispatch from the script version's list and this version's list.
+	listVersion *script.ContentScopeWorkflow
 	// resultWait bounds how long a restricted step waits for the queued results.
 	resultWait time.Duration
 	// paramBindings reads the admin DNA bindings of a library script's parameters in
@@ -282,7 +288,10 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 }
 
 // executeQueued enqueues each device. A step naming a library script reads it once
-// and pins every entry to that version; a step without one queues unpinned.
+// and pins every entry to that version and to the execution's list version
+// (WithPinStepScope): its relay scope is (script list ∩ workflow list) ∪ the script
+// basic set, decided at dispatch, as for every workflow script step. A step without
+// one queues unpinned (an inline script, which never gets a relay).
 // StartExecution is called per device so each queue entry has a unique ExecutionID
 // (the queue store uses ExecutionID as the map key).
 func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput, devices []fleet.StewardResult) (workflow.NodeOutput, error) {
@@ -327,7 +336,8 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			Metadata:         queueMeta,
 		}
 		if vs != nil {
-			qe.WithPin(n.stepPin(vs))
+			owner, version, approvalHash := n.stepPin(vs)
+			qe.WithPinStepScope(owner, version, approvalHash, n.listVersion)
 		}
 		if err := n.executionQueue.QueueExecution(deviceID, qe); err != nil {
 			if err == script.ErrDuplicateExecution {
@@ -796,7 +806,8 @@ func (n *ScriptNode) restrictedTimeout(vs *script.VersionedScript) time.Duration
 // restrictedQueuedExecution builds the queue entry for one device from the
 // approver's decision: the pin is the decision's owner tenant, resolved version
 // and approval hash, and the guard is the run's id and grant id. The shell comes
-// from the approved script, never from the step.
+// from the approved script, never from the step. Its relay scope is the step
+// scope decided at dispatch (WithPinStepScope over the execution's list version).
 func (n *ScriptNode) restrictedQueuedExecution(executionID string, vs *script.VersionedScript, d workflow.ScriptApprovalDecision, meta map[string]interface{}, params map[string]string) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
@@ -808,7 +819,8 @@ func (n *ScriptNode) restrictedQueuedExecution(executionID string, vs *script.Ve
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
 	}
-	return qe.WithPin(d.OwnerTenant, d.Version, d.ApprovalHash).WithGuard(n.restricted.RunID, n.restricted.GrantID)
+	return qe.WithPinStepScope(d.OwnerTenant, d.Version, d.ApprovalHash, n.listVersion).
+		WithGuard(n.restricted.RunID, n.restricted.GrantID)
 }
 
 // queueRestricted queues one pinned, guarded command per device. A failure
@@ -1086,8 +1098,9 @@ func (n *ScriptNode) checkPublishedBinding(vs *script.VersionedScript) error {
 // owner tenant's library and refuses when its content hash differs, so a version edited after this
 // step queued never runs. The shell comes from the library script, never from the
 // step. The pin carries no guard: the Publication, not a grant, covers this run.
-// It refuses API access: the queue does not run a script that requires an API
-// scope.
+// Its relay scope is decided at every dispatch from the pinned script version's
+// list and the execution's list version (WithPinStepScope): (script list ∩
+// workflow list) ∪ the script basic set.
 func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.VersionedScript, meta map[string]interface{}, params map[string]string) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
@@ -1099,7 +1112,8 @@ func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.Ver
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
 	}
-	return qe.WithPinNoAPIAccess(n.stepPin(vs))
+	owner, version, approvalHash := n.stepPin(vs)
+	return qe.WithPinStepScope(owner, version, approvalHash, n.listVersion)
 }
 
 // stepPin returns the pin of the library version vs in libraryTenantID: owner
@@ -1127,6 +1141,17 @@ func (n *ScriptNode) SetPublishedFrom(libraryTenant string, scripts []workflow.S
 	n.SetPublished()
 	n.libraryTenant = libraryTenant
 	n.publishedScripts = scripts
+}
+
+// SetWorkflowListVersion names the stored workflow version whose permission list
+// governs the execution (nil: none). The engine sets it through the step executor,
+// from the execution and never from step.Config.
+func (n *ScriptNode) SetWorkflowListVersion(v *workflow.ListVersion) {
+	if v == nil {
+		n.listVersion = nil
+		return
+	}
+	n.listVersion = &script.ContentScopeWorkflow{OwnerTenant: v.Owner, ID: v.Name, Version: v.Version, ContentHash: v.ContentHash}
 }
 
 // SetRestricted marks the node as the script step of a restricted automation
@@ -1299,8 +1324,10 @@ func checkRestrictedStep(step workflow.Step, execution *workflow.WorkflowExecuti
 
 // configureRestricted marks the node of a restricted execution and gives it the
 // approver, or marks the node of a publication-verified execution as published.
-// Both come from the execution, never from step.Config.
+// Both, and the version whose list bounds the step's relay scope, come from the
+// execution, never from step.Config.
 func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *workflow.WorkflowExecution) {
+	node.SetWorkflowListVersion(execution.PermissionListVersion())
 	if execution.Restricted == nil {
 		if execution.PublicationVerified {
 			node.SetPublishedFrom(execution.DefinitionTenant(), execution.PublishedScripts)

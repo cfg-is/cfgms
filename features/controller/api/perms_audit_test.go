@@ -199,7 +199,8 @@ func TestScriptVersionPermissions_ForeignEntryIsNotAList(t *testing.T) {
 }
 
 // A record the route wrote that does not decode fails closed: the read is an
-// error, GET answers 500, a run and automation refuse, and a PUT stores nothing.
+// error, GET answers 500, a run refuses, a dispatch fails for good, and a PUT
+// stores nothing.
 func TestScriptVersionPermissions_DamagedRecordFailsClosed(t *testing.T) {
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
@@ -220,13 +221,17 @@ func TestScriptVersionPermissions_DamagedRecordFailsClosed(t *testing.T) {
 	_, err = f.srv.automationScopeLookup(context.Background(), permsMSP, vs)
 	require.Error(t, err)
 
-	approvals, err := NewContentApprovalStore(f.cs)
-	require.NoError(t, err)
-	ev, err := NewContentApprovalEvaluator(approvals, func(context.Context, string) ([]script.TrustedKeyEntry, error) { return nil, nil }, f.cs)
-	require.NoError(t, err)
-	d, err := ev.Evaluate(context.Background(), permsMSP, vs, permsMSP)
-	require.Error(t, err)
-	assert.Equal(t, ContentDecisionDenied, d.State)
+	// A dispatch fails the run for good: the damaged list never clears.
+	for _, req := range []script.APIScopeRequest{
+		{ScriptOwner: permsMSP, Script: vs},
+		{ScriptOwner: permsMSP, Script: vs, Step: true},
+	} {
+		_, err = contentAPIScope(context.Background(), f.cs, req)
+		require.ErrorIs(t, err, script.ErrAPIScopeRecordDamaged)
+		reason, final := script.PrepareFailure(err)
+		assert.True(t, final)
+		assert.Equal(t, script.ReasonScopeDamaged, reason)
+	}
 
 	rr := httptest.NewRecorder()
 	req := withPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/runs/script", nil), runPrincipal("op", nil, permsMSP))

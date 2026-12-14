@@ -469,6 +469,31 @@ func TestStepPermissions_ResumeWithListCompletes(t *testing.T) {
 	assert.Equal(t, int32(1), ha.calls.Load())
 }
 
+func TestStepPermissions_PermissionListVersionNamesTheGoverningVersion(t *testing.T) {
+	lists := newPermsLists()
+	lists.set("msp", "promote", "1.0.0", "steward:write-config")
+	e, _ := newPermsEngine(t, lists)
+	vw := storedVersion(haRoleWorkflow())
+	hash, err := CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+
+	exec, err := e.ExecuteWorkflow(WithPermissionListOf(tenantContext("msp/client"), vw, "msp"), vw.Workflow, nil)
+	require.NoError(t, err)
+	assert.Equal(t, &ListVersion{Owner: "msp", Name: "promote", Version: "1.0.0", ContentHash: hash}, exec.PermissionListVersion())
+
+	// A version with no list of its own still names itself: its list may be set later.
+	script := Workflow{Name: "plain", Steps: []Step{{Name: "pause", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}}}
+	exec, err = e.ExecuteWorkflow(WithPermissionListOf(tenantContext("msp"), storedVersion(script), "msp"), script, nil)
+	require.NoError(t, err)
+	require.NotNil(t, exec.PermissionListVersion())
+	assert.Equal(t, "plain", exec.PermissionListVersion().Name)
+
+	// A run that names no version has none.
+	exec, err = e.ExecuteWorkflow(tenantContext("msp"), script, nil)
+	require.NoError(t, err)
+	assert.Nil(t, exec.PermissionListVersion())
+}
+
 // A list narrowed while a run goes on stops its later steps: each step that needs a
 // permission is checked against the list read again as it is dispatched.
 func TestStepPermissions_ListNarrowedMidRunStopsLaterSteps(t *testing.T) {

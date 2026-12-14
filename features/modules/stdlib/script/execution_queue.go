@@ -44,6 +44,7 @@ type ExecutionQueue struct {
 	guardMu         sync.RWMutex
 	guardResolver   GuardResolver        // optional; a guarded command is cancelled when none is registered
 	scopeLookup     PrivilegeScopeLookup // optional; current RequiredAPIScope, read for an execution that refuses API access
+	apiScopeLookup  APIScopeLookup       // decides a pinned execution's API scope at dispatch; without it such an execution stays queued
 	maxAge          time.Duration        // Maximum time to keep queued executions
 	dispatchTimeout time.Duration        // Maximum time a dispatched execution may wait before re-queue
 	stopCh          chan struct{}
@@ -393,6 +394,13 @@ func (q *ExecutionQueue) PrepareExecutionForDevice(ctx context.Context, deviceID
 		ScriptRef:   scriptRef,
 	}
 	setPreparedContent(prepared, script, execution)
+	if execution.pin != nil {
+		scope, err := q.decideAPIScope(ctx, execution, script)
+		if err != nil {
+			return nil, err
+		}
+		prepared.APIScope, prepared.APIScopeDecided = scope, true
+	}
 
 	for k, v := range execution.Environment {
 		prepared.Environment[k] = v
@@ -416,7 +424,7 @@ func (q *ExecutionQueue) resolveLibraryScript(ctx context.Context, tenantID, scr
 		}
 		// Pinned: one read of the owner's exact version; the hash check and the
 		// bytes sent both come from this object.
-		return q.resolvePinned(ctx, tenantID, scriptRef, execution)
+		return q.resolvePinned(scriptRef, execution)
 	}
 	if scriptRef == "" || q.scriptRepo == nil {
 		return nil, nil
@@ -482,6 +490,13 @@ type PreparedExecution struct {
 	SignatureAlgorithm string `json:"signature_algorithm,omitempty"`
 	SignatureValue     string `json:"signature_value,omitempty"`
 	SignaturePublicKey string `json:"signature_public_key,omitempty"`
+
+	// APIScope is the API scope the execution's relay grant holds, decided at this
+	// dispatch from the pinned content (decideAPIScope); APIScopeDecided is true
+	// for every pinned execution. An unpinned execution leaves both unset and
+	// keeps the required_api_scope of its Metadata.
+	APIScope        []string `json:"api_scope,omitempty"`
+	APIScopeDecided bool     `json:"-"`
 }
 
 // ListQueuedExecutions returns all active (queued + dispatched) executions.

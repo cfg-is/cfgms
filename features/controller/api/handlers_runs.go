@@ -569,20 +569,22 @@ func (s *Server) lookupRunScriptBindings(ctx context.Context, tenantID, scriptID
 	return meta.ParamPlatformBindings
 }
 
-// runScriptPermissions returns the effective permission list of the exact version
-// vs the run pins, held in tenantID's library (Issue #6900). It is read from the
-// store, never from the request body, and becomes the run's relay scope. A list
-// that cannot be read refuses the run with 503 rather than running it with a list
-// it does not have; it writes the refusal and returns ok=false.
+// runScriptPermissions returns the relay scope of a run of the exact version vs the
+// run pins, held in tenantID's library: ContentAPIScope for a run outside a
+// workflow, the version's list ∪ the script basic set (Epic #6900). It is read
+// from the store, never from the request body; each dispatch narrows it again to
+// what the list says then. A list that cannot be read refuses the run with 503
+// rather than running it with a list it does not have; it writes the refusal and
+// returns ok=false.
 func (s *Server) runScriptPermissions(w http.ResponseWriter, r *http.Request, tenantID string, vs *scriptmodule.VersionedScript) ([]string, bool) {
-	st, err := scriptVersionPerms(r.Context(), s.PrivilegeStore(), tenantID, vs)
+	scope, err := s.ContentAPIScope(r.Context(), scriptmodule.APIScopeRequest{ScriptOwner: tenantID, Script: vs})
 	if err != nil {
 		s.logger.Error("Run script refused: the permission list could not be read",
 			"script_id", logging.SanitizeLogValue(vs.Metadata.ID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
-	return st.effective, true
+	return scope, true
 }
 
 // runScriptScope returns the DNA path overrides and the relay scope of a run of

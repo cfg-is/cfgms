@@ -42,8 +42,9 @@ than its list. Before any step runs, the controller checks every step against it
   sequential, parallel, conditional, delay, for, while, foreach, switch, try,
   break, continue, barrier, semaphore, lock, waitgroup, fanout, fanin,
   transform                          always run (control flow)
-  script                             always runs (the script version's own list
-                                     decides what its run may do)
+  script                             always runs; its relay gets the items on
+                                     both the script version's list and this
+                                     version's list, plus the script basic set
   set_ha_role, move_resource_to_cluster   need steward:write-config
   workflow, composite, error_workflow     need workflow:execute (the child
                                           workflow runs under its own list)

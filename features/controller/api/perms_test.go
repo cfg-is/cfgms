@@ -19,6 +19,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
+	"github.com/cfgis/cfgms/features/workflow"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -431,4 +432,68 @@ func TestContentPermissionRecordsHaveOneWriter(t *testing.T) {
 	src, err := os.ReadFile("perms.go")
 	require.NoError(t, err)
 	assert.Equal(t, 2, strings.Count(string(src), "casContentPerms("), "one definition and one caller (storePermsEdit) of casContentPerms")
+}
+
+// ContentAPIScope is the one function that decides a script run's relay scope
+// (Epic #6900): (script list ∩ workflow list) ∪ the basic set for a workflow
+// step, script list ∪ the basic set for a run outside a workflow. A received
+// script or workflow version contributes only the basic set.
+func TestContentAPIScope_FromThePinnedVersionsLists(t *testing.T) {
+	f := newPermsFixture(t)
+	ctx := context.Background()
+	edited := f.publish(t, permsMSP, "s1", "1.0.0")
+	setScriptPerms(t, f.cs, permsMSP, edited, permRead, permDNA)
+	received := f.publish(t, permsMSP, "s2", "1.0.0")
+
+	sv, err := workflow.ParseSemanticVersion("1.0.0")
+	require.NoError(t, err)
+	wfVersion := func(name string, items ...string) *script.ContentScopeWorkflow {
+		vw := &workflow.VersionedWorkflow{Workflow: workflow.Workflow{Name: name}, SemanticVersion: *sv}
+		if items != nil {
+			setWorkflowPerms(t, f.cs, permsMSP, vw, items...)
+		}
+		hash, err := workflow.CanonicalWorkflowHash(vw)
+		require.NoError(t, err)
+		return &script.ContentScopeWorkflow{OwnerTenant: permsMSP, ID: name, Version: "1.0.0", ContentHash: hash}
+	}
+	wfBoth := wfVersion("wf-both", permRead, "steward:list")
+	wfEmpty := wfVersion("wf-empty", []string{}...)
+	wfReceived := wfVersion("wf-received")
+	wfChanged := *wfBoth
+	wfChanged.ContentHash = strings.Repeat("0", 64) // a list bound to other content does not count
+
+	for _, tc := range []struct {
+		name string
+		req  script.APIScopeRequest
+		want []string
+	}{
+		{"direct run: the script list", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited}, []string{permDNA, permRead}},
+		{"direct run, received script: the basic set", script.APIScopeRequest{ScriptOwner: permsMSP, Script: received}, ScriptBasicSet},
+		{"step: the intersection", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfBoth}, []string{permRead}},
+		{"step, empty workflow list", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfEmpty}, ScriptBasicSet},
+		{"step, received workflow", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfReceived}, ScriptBasicSet},
+		{"step, workflow list bound to other content", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: &wfChanged}, ScriptBasicSet},
+		{"step naming no workflow version", script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true}, ScriptBasicSet},
+		{"step, received script", script.APIScopeRequest{ScriptOwner: permsMSP, Script: received, Step: true, Workflow: wfBoth}, ScriptBasicSet},
+		{"another tenant's script list is not read", script.APIScopeRequest{ScriptOwner: permsClient, Script: edited, Step: true, Workflow: wfBoth}, ScriptBasicSet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := f.srv.ContentAPIScope(ctx, tc.req)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.ElementsMatch(t, tc.want, got)
+		})
+	}
+
+	// A list narrowed later is what the next call reads.
+	setScriptPerms(t, f.cs, permsMSP, edited, permDNA)
+	got, err := f.srv.ContentAPIScope(ctx, script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfBoth})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	// A store failure is not a damaged record: the dispatch retries it.
+	_, err = contentAPIScope(ctx, namespaceFailStore{f.cs, "content-permissions-workflow"},
+		script.APIScopeRequest{ScriptOwner: permsMSP, Script: edited, Step: true, Workflow: wfBoth})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, script.ErrAPIScopeRecordDamaged)
 }

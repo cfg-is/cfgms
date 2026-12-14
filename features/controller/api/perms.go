@@ -246,6 +246,62 @@ func (st contentPerms) beyondBasic() []string {
 	return out
 }
 
+// ContentAPIScope is the one function that decides what a script run may do
+// through the steward relay (Epic #6900), read from the stored permission lists of
+// the exact versions the run pins. The execution queue asks it at every dispatch
+// (script.APIScopeLookup) and the direct run asks it when the run is queued.
+//
+//   - A workflow script step (req.Step): (script version list ∩ workflow version
+//     list) ∪ the script basic set. A received script version, or a step whose
+//     workflow version names no list or whose list nobody set, has the basic set.
+//   - A script run outside a workflow (the direct run, an automation grant's script
+//     run): the script version list ∪ the basic set.
+//
+// A store read failure is an error the dispatch retries; a damaged list record
+// wraps script.ErrAPIScopeRecordDamaged, which fails the run for good.
+func (s *Server) ContentAPIScope(ctx context.Context, req script.APIScopeRequest) ([]string, error) {
+	return contentAPIScope(ctx, s.PrivilegeStore(), req)
+}
+
+// contentAPIScope is ContentAPIScope over store.
+func contentAPIScope(ctx context.Context, store cfgconfig.ConfigStore, req script.APIScopeRequest) ([]string, error) {
+	sc, err := scriptVersionPerms(ctx, store, req.ScriptOwner, req.Script)
+	if err != nil {
+		return nil, apiScopeReadError(err)
+	}
+	if !req.Step {
+		return sc.effective, nil
+	}
+	if !sc.edited || req.Workflow == nil {
+		return normalizePerms(sc.basic), nil
+	}
+	wf := req.Workflow
+	wst, err := readContentPerms(ctx, store, contentPermsKindWorkflow, wf.OwnerTenant, wf.ID, wf.Version,
+		WorkflowApprovalHash(wf.OwnerTenant, wf.ID, wf.Version, wf.ContentHash))
+	if err != nil {
+		return nil, apiScopeReadError(err)
+	}
+	inWorkflow := make(map[string]bool, len(wst.items))
+	for _, it := range wst.items {
+		inWorkflow[it] = wst.edited
+	}
+	scope := append([]string{}, sc.basic...)
+	for _, it := range sc.items {
+		if inWorkflow[it] {
+			scope = append(scope, it)
+		}
+	}
+	return normalizePerms(scope), nil
+}
+
+// apiScopeReadError marks a damaged list record as script.ErrAPIScopeRecordDamaged.
+func apiScopeReadError(err error) error {
+	if errors.Is(err, errPermsRecordDamaged) {
+		return fmt.Errorf("%w: %w", script.ErrAPIScopeRecordDamaged, err)
+	}
+	return err
+}
+
 // view renders the state; showSetBy is false for a list an ancestor owns.
 func (st contentPerms) view(version string, showSetBy bool) VersionPermissions {
 	v := VersionPermissions{Version: version, State: permsStateReceived,

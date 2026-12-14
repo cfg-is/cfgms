@@ -366,9 +366,7 @@ func TestQueuePin_UnguardedPinWithAPIScopePrepares(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
-		return []string{"steward:read-scripts"}, nil
-	})
+	q.SetAPIScopeLookup((&scopeLookup{scope: []string{"steward:read-scripts"}}).lookup)
 	qe := pinned("e1", "msp", vs)
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
 	require.NoError(t, q.QueueExecution(pinDevice, qe))
@@ -376,6 +374,7 @@ func TestQueuePin_UnguardedPinWithAPIScopePrepares(t *testing.T) {
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 	require.NoError(t, err)
 	assert.Equal(t, "echo ok\n", prep.ScriptContent)
+	assert.Equal(t, []string{"steward:read-scripts"}, prep.APIScope)
 }
 
 func retryFixture(vs *script.VersionedScript) *script.QueuedExecution {
@@ -577,6 +576,7 @@ func TestQueuePin_APIAccessSurvivesRestartAndRetry(t *testing.T) {
 	require.NoError(t, f.queue(t).QueueExecution(pinDevice, qe))
 
 	q := f.queue(t)
+	q.SetAPIScopeLookup((&scopeLookup{scope: []string{"steward:read-scripts"}}).lookup)
 	first := f.dequeueOne(t, q)
 	assert.Equal(t, true, first.Metadata[script.MetaPinAPIAccess])
 	require.NoError(t, q.AcknowledgeCompletion(first.ExecutionID, pinDevice, script.QueueStateFailed, nil))

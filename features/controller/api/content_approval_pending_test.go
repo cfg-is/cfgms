@@ -53,8 +53,7 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 
 	var err error
 	f.eval, err = NewContentApprovalEvaluator(f.store,
-		func(context.Context, string) ([]script.TrustedKeyEntry, error) { return nil, nil },
-		f.store.store)
+		func(context.Context, string) ([]script.TrustedKeyEntry, error) { return nil, nil })
 	require.NoError(t, err)
 	return f
 }

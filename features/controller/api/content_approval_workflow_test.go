@@ -339,7 +339,7 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 	t.Run("mode unreadable", func(t *testing.T) {
 		store, err := NewContentApprovalStore(namespaceFailStore{ConfigStore: env.cs, namespace: contentApprovalModeNamespace})
 		require.NoError(t, err)
-		ev, err := NewContentApprovalEvaluator(store, env.resolveKeys, env.cs)
+		ev, err := NewContentApprovalEvaluator(store, env.resolveKeys)
 		require.NoError(t, err)
 		d, err := ev.EvaluateWorkflow(ctx, wfOwner, vw, wfOwner)
 		assert.Error(t, err)
@@ -350,7 +350,7 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 		env.setWFMode(ApprovalModeApprove)
 		store, err := NewContentApprovalStore(namespaceFailStore{ConfigStore: env.cs, namespace: contentApprovalNamespace})
 		require.NoError(t, err)
-		ev, err := NewContentApprovalEvaluator(store, env.resolveKeys, env.cs)
+		ev, err := NewContentApprovalEvaluator(store, env.resolveKeys)
 		require.NoError(t, err)
 		d, err := ev.EvaluateWorkflow(ctx, wfOwner, vw, wfOwner)
 		assert.Error(t, err)
@@ -360,7 +360,7 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 	t.Run("trusted keys unresolvable", func(t *testing.T) {
 		env.setWFMode(ApprovalModeSigned)
 		ev, err := NewContentApprovalEvaluator(env.store,
-			func(context.Context, string) ([]script.TrustedKeyEntry, error) { return nil, errors.New("down") }, env.cs)
+			func(context.Context, string) ([]script.TrustedKeyEntry, error) { return nil, errors.New("down") })
 		require.NoError(t, err)
 		d, err := ev.EvaluateWorkflow(ctx, wfOwner, vw, wfOwner)
 		assert.Error(t, err)
@@ -369,7 +369,7 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 
 	t.Run("publication verifier not wired", func(t *testing.T) {
 		env.setWFMode(ApprovalModeComment)
-		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys, env.cs)
+		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys)
 		require.NoError(t, err)
 		d, err := ev.EvaluateWorkflow(ctx, wfOwner, published, wfOwner)
 		assert.Error(t, err)
@@ -378,7 +378,7 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 
 	t.Run("publication verifier refuses", func(t *testing.T) {
 		env.setWFMode(ApprovalModeComment)
-		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys, env.cs)
+		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys)
 		require.NoError(t, err)
 		ev.WithWorkflowPublicationVerifier(func(context.Context, string, *workflow.VersionedWorkflow) error {
 			return workflow.ErrPublicationInvalid

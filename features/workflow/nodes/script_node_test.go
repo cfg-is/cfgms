@@ -878,6 +878,10 @@ type queuedPinFixture struct {
 	repo    *script.TenantScriptRepository
 	queue   *script.ExecutionQueue
 	monitor *script.ExecutionMonitor
+	// scopeReqs are the API scope requests prepare made; the lookup answers scope.
+	scopeMu   sync.Mutex
+	scopeReqs []script.APIScopeRequest
+	scope     []string
 }
 
 func newQueuedPinFixture(t *testing.T, scriptIDs ...string) *queuedPinFixture {
@@ -886,6 +890,12 @@ func newQueuedPinFixture(t *testing.T, scriptIDs ...string) *queuedPinFixture {
 	f := &queuedPinFixture{repo: repo, monitor: script.NewExecutionMonitor()}
 	f.queue = script.NewExecutionQueue(f.monitor, 0, script.NewInMemoryQueueStore(), repo, 0)
 	t.Cleanup(f.queue.Stop)
+	f.queue.SetAPIScopeLookup(func(_ context.Context, req script.APIScopeRequest) ([]string, error) {
+		f.scopeMu.Lock()
+		defer f.scopeMu.Unlock()
+		f.scopeReqs = append(f.scopeReqs, req)
+		return append([]string{}, f.scope...), nil
+	})
 	return f
 }
 
@@ -1035,11 +1045,46 @@ func TestScriptNode_QueuedStepEntryCarriesPinAndNoGuard(t *testing.T) {
 	assert.Equal(t, "test-tenant", entries[0].Metadata["pin_owner_tenant"])
 	assert.Equal(t, "1.0.0", entries[0].Metadata["pin_version"])
 	assert.NotEmpty(t, entries[0].Metadata["pin_approval_hash"])
-	assert.Equal(t, true, entries[0].Metadata[script.MetaPinAPIAccess])
+	assert.Equal(t, "step", entries[0].Metadata[script.MetaPinAPIScope], "a plain workflow step's scope is decided from its content")
+	assert.NotContains(t, entries[0].Metadata, script.MetaPinAPIAccess)
 	for key := range entries[0].Metadata {
 		assert.NotContains(t, key, "guard_")
 	}
 	assert.Equal(t, script.ShellBash, entries[0].Shell)
+}
+
+// A plain (unpublished, unrestricted) workflow script step pins the execution's list
+// version like a published one: its relay scope is (script ∩ workflow) ∪ basic,
+// and a run that names no version gives the workflow side nothing (basic only).
+func TestScriptNode_QueuedStepPinsTheWorkflowListVersion(t *testing.T) {
+	for name, lv := range map[string]*workflow.ListVersion{
+		"named version": {Owner: "test-tenant", Name: "wf", Version: "1.0.0", ContentHash: "abc"},
+		"no version":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQueuedPinFixture(t, "lib")
+			f.scope = []string{"steward:list"}
+			node := f.node(queuedStepConfig(""), f.repo, "test-tenant")
+			node.SetWorkflowListVersion(lv)
+
+			output, err := node.Execute(context.Background(), workflow.NodeInput{})
+			require.NoError(t, err)
+			require.True(t, output.Success)
+			prepared := f.prepare(t, "lib")
+			assert.Equal(t, []string{"steward:list"}, prepared.APIScope)
+
+			f.scopeMu.Lock()
+			defer f.scopeMu.Unlock()
+			require.Len(t, f.scopeReqs, 1)
+			assert.True(t, f.scopeReqs[0].Step)
+			assert.Equal(t, "test-tenant", f.scopeReqs[0].ScriptOwner)
+			if lv == nil {
+				assert.Nil(t, f.scopeReqs[0].Workflow)
+			} else {
+				assert.Equal(t, &script.ContentScopeWorkflow{OwnerTenant: "test-tenant", ID: "wf", Version: "1.0.0", ContentHash: "abc"}, f.scopeReqs[0].Workflow)
+			}
+		})
+	}
 }
 
 func TestScriptNode_QueuedInlineStepStaysUnpinned(t *testing.T) {
@@ -1556,6 +1601,18 @@ type restrictedFixture struct {
 	monitor  *script.ExecutionMonitor
 	approver *libraryApprover
 	revoked  atomic.Bool
+
+	// scopeMu guards scopeReqs: the API scope requests the queue's lookup answered
+	// (with no scope) at prepare.
+	scopeMu   sync.Mutex
+	scopeReqs []script.APIScopeRequest
+}
+
+// scopeRequests returns the API scope requests prepare made so far.
+func (f *restrictedFixture) scopeRequests() []script.APIScopeRequest {
+	f.scopeMu.Lock()
+	defer f.scopeMu.Unlock()
+	return append([]script.APIScopeRequest(nil), f.scopeReqs...)
 }
 
 func newRestrictedFixture(t *testing.T) *restrictedFixture {
@@ -1571,6 +1628,12 @@ func newRestrictedFixture(t *testing.T) *restrictedFixture {
 			return fmt.Errorf("grant %s of run %s is revoked", grantID, runID)
 		}
 		return nil
+	})
+	f.queue.SetAPIScopeLookup(func(_ context.Context, req script.APIScopeRequest) ([]string, error) {
+		f.scopeMu.Lock()
+		defer f.scopeMu.Unlock()
+		f.scopeReqs = append(f.scopeReqs, req)
+		return []string{}, nil
 	})
 	f.approver = &libraryApprover{repo: repo, owner: rsOwnerTenant, state: workflow.ScriptApprovalApproved}
 	return f

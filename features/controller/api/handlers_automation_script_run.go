@@ -100,7 +100,7 @@ func (s *Server) automationScriptEnv() (*automationScriptEnv, error) {
 		return nil, errors.New("tenant manager is not wired")
 	}
 	ev, err := NewContentApprovalEvaluator(s.ContentApprovalStore(),
-		NewConfigServiceTrustedKeyResolver(s.configService), s.PrivilegeStore())
+		NewConfigServiceTrustedKeyResolver(s.configService))
 	if err != nil {
 		return nil, err
 	}
@@ -129,9 +129,11 @@ func (s *Server) refuseScriptRun(w http.ResponseWriter, r *http.Request, run *Ru
 
 // registerAutomationQueueGuards registers on the run queue the guard that cancels a
 // command whose run has ended or whose grant is revoked or expired, and the lookup
-// that refuses a pinned script that now requires an API scope. Both are re-read from
-// the durable stores on every call, so a revocation or an end is seen by the next
-// dequeue or dispatch. Registering the same functions again is harmless.
+// that refuses a script with an API scope on an entry that carries no API access
+// (one queued before a grant run's relay scope came from its content, Epic #6900).
+// Both are re-read from the durable stores on every call, so a revocation or an end
+// is seen by the next dequeue or dispatch. Registering the same functions again is
+// harmless.
 func (s *Server) registerAutomationQueueGuards() {
 	q := s.runExecutionQueue
 	q.SetGuardResolver(s.automationRunGuard)
@@ -167,7 +169,8 @@ func (s *Server) automationRunGuard(ctx context.Context, runID, grantID string) 
 
 // automationScopeLookup returns the permissions beyond the script basic set in the
 // effective permission list of the pinned version vs, held in ownerTenant's
-// library. The queue refuses a grant command when it is non-empty. A failed read
+// library. The queue refuses an entry without API access when it is non-empty; a
+// grant run queued now holds its list instead (WithPinScriptScope). A failed read
 // fails the lookup (closed).
 func (s *Server) automationScopeLookup(ctx context.Context, ownerTenant string, vs *script.VersionedScript) ([]string, error) {
 	store := s.PrivilegeStore()
