@@ -346,6 +346,26 @@ func TestApproveAndRevokeWorkflow_AuditFailureChangesNothing(t *testing.T) {
 	assert.NotNil(t, f.approvalRecord(t, f.approvalHash()), "revoke must remove nothing without an audit event")
 }
 
+// A running audit manager whose store cannot write must refuse approve and revoke.
+func TestApproveWorkflow_AuditStoreWriteFailureChangesNothing(t *testing.T) {
+	f := newWorkflowApprovalFixture(t)
+	auditMgr := f.server.auditManager
+	useAppendFailingAuditManager(t, f.server)
+	body := f.body(f.approvalHash())
+	rec := f.tappedApprove(t, body, body)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	assert.Empty(t, f.records(t), "approve must write nothing when the audit write fails")
+
+	f.server.auditManager = auditMgr
+	f.approve(t)
+	useAppendFailingAuditManager(t, f.server)
+	rec = f.serve(f.adminRequest(t, http.MethodDelete, f.revokePath(), ""))
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	assert.NotNil(t, f.approvalRecord(t, f.approvalHash()), "revoke must remove nothing when the audit write fails")
+}
+
 func TestListWorkflowApprovals_ShowsStateReasonAndHashes(t *testing.T) {
 	f := newWorkflowApprovalFixture(t)
 	f.seed(t, testRootTenantID, "cleanup", "1.1.0")

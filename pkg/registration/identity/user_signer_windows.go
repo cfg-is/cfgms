@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -36,6 +38,28 @@ const PlatformCryptoProvider = platformCryptoProvider
 // Provider (TPM) first, then the Software Key Storage Provider. Both keep the
 // private key inside the provider, where it cannot be read back out.
 var userKeyProviders = []string{platformCryptoProvider, softwareKeyStorageProvider}
+
+// Transient TPM statuses: the TPM was busy or interrupted and the same call may
+// succeed when made again.
+const (
+	tpm20ECanceled = 0x80280909 // TPM_20_E_CANCELED
+	tpm20EYielded  = 0x80280908 // TPM_20_E_YIELDED
+	tpm20ERetry    = 0x80280922 // TPM_20_E_RETRY
+)
+
+// userKeySignAttempts is how many times Sign tries in total when the TPM
+// answers with a transient status.
+const userKeySignAttempts = 5
+
+// userKeySignRetryWaits are the waits before the second and later attempts.
+var userKeySignRetryWaits = []time.Duration{
+	20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond,
+}
+
+// userKeySignMu serializes the CNG calls of every UserKeySigner.Sign in the
+// process. It is one lock for all signers, since OpenUserKey returns a new value
+// for each call and the TPM fails concurrent use of one key.
+var userKeySignMu sync.Mutex
 
 // ErrUserKeyUnavailable means no platform key provider can hold a user key on
 // this host. The caller may fall back to another way of keeping its key.
@@ -83,7 +107,9 @@ func validateUserKeyRef(provider, keyName string) error {
 // UserKeySigner is a crypto.Signer whose P-256 or P-384 private key is a persisted,
 // non-exportable, sign-only key of the calling user in a CNG key storage
 // provider. The private key bytes never exist in this process. Provider and
-// key handles are opened per operation and freed before it returns.
+// key handles are opened per operation and freed before it returns. Sign runs
+// one signature at a time per process, across every UserKeySigner, and retries a
+// bounded number of times when the TPM answers with a transient status.
 //
 // No CNG call returns the private key. In the Platform Crypto Provider it never
 // leaves the TPM. The Software Key Storage Provider enforces the export policy
@@ -289,6 +315,14 @@ func (s *UserKeySigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts)
 	if len(digest) != cv.hash.Size() {
 		return nil, fmt.Errorf("digest must be %d bytes, got %d", cv.hash.Size(), len(digest))
 	}
+	return retryTransientTPM(func() ([]byte, error) { return s.signOnce(digest, cv.size) })
+}
+
+// signOnce makes one signature attempt with userKeySignMu held: open the
+// provider, open the key, sign, free both handles.
+func (s *UserKeySigner) signOnce(digest []byte, size int) ([]byte, error) {
+	userKeySignMu.Lock()
+	defer userKeySignMu.Unlock()
 	prov, err := openProvider(s.cfg.provider)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", s.cfg.provider, err)
@@ -299,5 +333,43 @@ func (s *UserKeySigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts)
 		return nil, fmt.Errorf("open user key: %w", err)
 	}
 	defer freeObject(h)
-	return signDigest(h, digest, cv.size)
+	return signDigest(h, digest, size)
+}
+
+// transientTPMStatus reports whether err carries a SECURITY_STATUS meaning the
+// TPM was busy or interrupted, so the same call may succeed when made again.
+func transientTPMStatus(err error) bool {
+	switch cngStatus(err) {
+	case tpm20ECanceled, tpm20EYielded, tpm20ERetry, nteDeviceNotReady:
+		return true
+	}
+	return false
+}
+
+// retryTransientTPM runs op up to userKeySignAttempts times. It runs op again,
+// after the next wait of userKeySignRetryWaits, only after a transient TPM
+// status; any other error is returned at once. When every attempt fails with a
+// transient status the last error is returned, wrapped with the attempt count.
+func retryTransientTPM(op func() ([]byte, error)) ([]byte, error) {
+	var err error
+	for attempt := 1; attempt <= userKeySignAttempts; attempt++ {
+		if attempt > 1 {
+			time.Sleep(retryWait(attempt - 2))
+		}
+		var out []byte
+		out, err = op()
+		if err == nil || !transientTPMStatus(err) {
+			return out, err
+		}
+	}
+	return nil, fmt.Errorf("TPM busy after %d attempts: %w", userKeySignAttempts, err)
+}
+
+// retryWait is the i-th wait of userKeySignRetryWaits, the last one repeated
+// past its end, or none when the list is empty.
+func retryWait(i int) time.Duration {
+	if len(userKeySignRetryWaits) == 0 {
+		return 0
+	}
+	return userKeySignRetryWaits[min(i, len(userKeySignRetryWaits)-1)]
 }

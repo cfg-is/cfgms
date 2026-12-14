@@ -464,6 +464,14 @@ type TransportClient struct {
 	// launcher path returned by launcherPath(). Injectable for testing. (Issue #1943)
 	launcherPathOverride string
 
+	// launcherIdentityMu guards launcherSHA256 and launcherSHA256Done. The
+	// launcher binary is hashed at most once successfully per process (it cannot
+	// change without a service restart); a failed read is not cached, so a later
+	// DNA enrichment retries it.
+	launcherIdentityMu sync.Mutex
+	launcherSHA256     string
+	launcherSHA256Done bool
+
 	// shutdownFunc triggers a graceful shutdown of the steward process. After a
 	// successful push_steward_binary swap the upgrade handler schedules this so
 	// the launcher's supervise loop re-execs the now-current staged binary. In
@@ -2368,6 +2376,8 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 		connectionState = "connected"
 	}
 
+	launcherVersion, launcherSHA256 := c.launcherIdentity()
+
 	heartbeat := &cpTypes.Heartbeat{
 		StewardID:        stewardID,
 		TenantID:         tenantID,
@@ -2381,6 +2391,8 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 		ConnectionState:  connectionState,
 		Version:          version.Short(),
 		Reasons:          cpTypes.TruncateHealthReasons(c.HealthReasons()),
+		LauncherVersion:  launcherVersion,
+		LauncherSHA256:   launcherSHA256,
 	}
 
 	if err := cp.SendHeartbeat(ctx, heartbeat); err != nil {
@@ -2405,11 +2417,7 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) error {
 	// Always inject the running binary version so the controller fleet view is
 	// always current. Copy to avoid mutating the caller's map. (Issue #2260)
-	enriched := make(map[string]string, len(dnaAttrs)+1)
-	for k, v := range dnaAttrs {
-		enriched[k] = v
-	}
-	enriched["steward.version"] = version.Short()
+	enriched := c.enrichDNAAttrs(dnaAttrs)
 	dnaAttrs = enriched
 
 	// Always update local DNA state first so the hash is available for heartbeats
@@ -2800,11 +2808,7 @@ func (c *TransportClient) dnaAttrsAfterApply(ctx context.Context, collector DNAC
 // under dnaMu. It does not touch lastPublishedDNA, so heartbeat hash and
 // publish-delta state are tracked independently. (Issue #2521)
 func (c *TransportClient) setCurrentDNAFromAttrs(attrs map[string]string) {
-	enriched := make(map[string]string, len(attrs)+1)
-	for k, v := range attrs {
-		enriched[k] = v
-	}
-	enriched["steward.version"] = version.Short()
+	enriched := c.enrichDNAAttrs(attrs)
 	hash := dna.ComputeHash(enriched)
 	c.dnaMu.Lock()
 	c.currentDNAAttrs = enriched

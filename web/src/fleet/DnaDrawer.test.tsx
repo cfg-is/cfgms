@@ -111,6 +111,26 @@ describe('DNA fetch and grouped rendering', () => {
     expect(screen.getByText('svc_deploy')).toBeTruthy()
   })
 
+  it('shows the launcher version, or its sha256 prefix when no version is reported', async () => {
+    mockDNA({ 'steward.launcher.version': '1.4.2', 'steward.launcher.sha256': 'f'.repeat(64) })
+    renderDrawer()
+    expect(await screen.findByText('Launcher version')).toBeTruthy()
+    expect(screen.getByText('1.4.2')).toBeTruthy()
+    expect(screen.queryByText('Other attributes')).toBeNull()
+    cleanup()
+
+    mockDNA({ 'steward.launcher.sha256': 'abcdef0123456789' })
+    renderDrawer()
+    expect(await screen.findByText('unknown (sha256 abcdef012345)')).toBeTruthy()
+  })
+
+  it('shows no launcher row when none is reported', async () => {
+    mockDNA({ primary_ip: '10.0.0.1' })
+    renderDrawer()
+    await screen.findByText('10.0.0.1')
+    expect(screen.queryByText('Launcher version')).toBeNull()
+  })
+
   it('encodes the steward ID in the fetch URL', async () => {
     mockDNA({})
     renderDrawer('stw/special chars')

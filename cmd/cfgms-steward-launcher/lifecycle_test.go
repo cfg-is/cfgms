@@ -84,6 +84,9 @@ func TestHelperProcess(t *testing.T) {
 	if mf := os.Getenv("FAKE_STEWARD_RECORD_MANAGED_FILE"); mf != "" {
 		_ = os.WriteFile(mf, []byte(os.Getenv(version.EnvStewardLauncherManaged)), 0o600)
 	}
+	if lf := os.Getenv("FAKE_STEWARD_RECORD_LAUNCHER_VERSION_FILE"); lf != "" {
+		_ = os.WriteFile(lf, []byte(os.Getenv(version.EnvLauncherVersion)), 0o600)
+	}
 	// FAKE_STEWARD_STAGE_VERSION advances state.json to the given version before
 	// exiting, mimicking the steward's upgrade handler calling WriteCurrent after
 	// staging a binary. The install root and binary name arrive in their own env
@@ -823,6 +826,37 @@ func TestExecOnce_SetsLauncherManagedEnvOnChild(t *testing.T) {
 	if string(got) != "1" {
 		t.Errorf("child saw %s=%q, want \"1\" — execOnce must mark the steward child as launcher-managed (#2003)",
 			version.EnvStewardLauncherManaged, string(got))
+	}
+}
+
+// TestExecOnce_ChildSeesLauncherVersion proves execOnce sets
+// CFGMS_LAUNCHER_VERSION to the launcher build's version on the steward child.
+func TestExecOnce_ChildSeesLauncherVersion(t *testing.T) {
+	recordFile := filepath.Join(t.TempDir(), "launcher-version")
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("FAKE_STEWARD_RECORD_LAUNCHER_VERSION_FILE", recordFile)
+	t.Setenv("FAKE_STEWARD_EXIT_CODE", "0")
+	// A stale inherited value must be overridden by the launcher's own version.
+	t.Setenv(version.EnvLauncherVersion, "stale-inherited")
+
+	s := &Supervisor{
+		Layout:    newLayout(t),
+		Stdout:    &bytes.Buffer{},
+		Stderr:    &bytes.Buffer{},
+		ExtraArgs: []string{"-test.run=TestHelperProcess"},
+		clock:     &scriptedClock{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.execOnce(ctx, "v1", helperExe(t)); err != nil {
+		t.Fatalf("execOnce returned error: %v", err)
+	}
+	got, err := os.ReadFile(recordFile) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatalf("read recorded launcher version: %v", err)
+	}
+	if string(got) != version.Short() {
+		t.Errorf("child saw %s=%q, want %q", version.EnvLauncherVersion, string(got), version.Short())
 	}
 }
 

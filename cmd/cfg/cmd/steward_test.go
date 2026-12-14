@@ -287,6 +287,35 @@ func TestStewardStatusCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("prints launcher line forms", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, want string
+			data       map[string]interface{}
+		}{
+			{"version", "Launcher:         v1.4.0", map[string]interface{}{"id": "steward-abc123", "launcher_version": "v1.4.0", "launcher_sha256": "aabbccddeeff00112233"}},
+			{"older", "Launcher:         unknown (older launcher, sha256 aabbccddeeff)", map[string]interface{}{"id": "steward-abc123", "launcher_sha256": "aabbccddeeff00112233"}},
+			{"none", "Launcher:         unknown\n", map[string]interface{}{"id": "steward-abc123"}},
+		} {
+			data := tc.data
+			innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
+			})
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+			origURL, origInsecure := stewardURL, stewardTLSInsecure
+			t.Cleanup(func() {
+				server.Close()
+				stewardURL, stewardTLSInsecure = origURL, origInsecure
+			})
+			stewardURL = server.URL
+			stewardTLSInsecure = true
+			output := captureStdout(t, func() {
+				require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+			})
+			assert.Contains(t, output, tc.want, tc.name)
+		}
+	})
+
 	t.Run("json includes key protection fields", func(t *testing.T) {
 		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

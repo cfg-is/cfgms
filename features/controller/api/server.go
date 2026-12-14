@@ -947,6 +947,7 @@ func (s *Server) setupRouter() {
 	//   GET  /api/v1/installer/download/{platform}/{arch}
 	//   GET  /api/v1/public/steward-binaries/{version}/{platform}/{arch}
 	//   GET  /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
+	//   GET  /api/v1/public/launchers-authenticated/{version}/{platform}/{arch}   (handler authenticates the steward by its mTLS certificate)
 
 	// Health check (no auth required) — liveness / object-presence.
 	s.router.HandleFunc("/api/v1/health", s.handleHealth).Methods("GET", "OPTIONS")
@@ -1080,6 +1081,14 @@ func (s *Server) setupRouter() {
 	s.router.HandleFunc(
 		"/api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}",
 		s.handleGetStewardBinaryAuthenticated,
+	).Methods("GET")
+
+	// Launcher download (ADR-013 Amendment 1): same steward mTLS authentication and the
+	// same limiter as the steward binary route above, approved launchers only. There is
+	// no anonymous launcher route.
+	s.router.HandleFunc(
+		"/api/v1/public/launchers-authenticated/{version}/{platform}/{arch}",
+		s.handleGetLauncherAuthenticated,
 	).Methods("GET")
 
 	// Steward-scoped revocation manifest — no API key/admin-cert/session auth; the

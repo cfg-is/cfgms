@@ -72,6 +72,25 @@ func paramProbeBody() string {
 	return `printf 'V[%s]' "$CFGMS_PARAM_TARGET_HOST"`
 }
 
+// paramProbeLine returns the one stdout line paramProbeBody printed ("V[...]").
+// Windows PowerShell may write other text to a redirected stdout (for example
+// module-preparation progress on a fresh runner), so the probe line is found by
+// its markers instead of comparing the whole stream; a missing line fails with
+// the full stdout and stderr.
+func paramProbeLine(t *testing.T, done *cpTypes.Event) string {
+	t.Helper()
+	stdout, _ := done.Details["stdout"].(string)
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "V[") && strings.HasSuffix(line, "]") {
+			return line
+		}
+	}
+	t.Fatalf("no V[...] line in script output\n--- stdout ---\n%q\n--- stderr ---\n%q\nexit_code=%v",
+		stdout, done.Details["stderr"], done.Details["exit_code"])
+	return ""
+}
+
 // leakToken is carried by every offending name and value in the refusal tests; a
 // log line containing it means the handler logged a name or value of the command.
 const leakToken = "Qz7LeakToken"
@@ -136,7 +155,7 @@ func TestExecuteScriptHandler_LibraryParameters_StringMapBound(t *testing.T) {
 	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed))
 	done := firstEventOfType(events, cpTypes.EventScriptCompleted)
 	require.NotNil(t, done)
-	assert.Equal(t, "V[a b'c]", strings.TrimSpace(done.Details["stdout"].(string)))
+	assert.Equal(t, "V[a b'c]", paramProbeLine(t, done))
 	for _, line := range capLog.Lines() {
 		assert.NotContains(t, line, "a b'c", "values must never be logged")
 	}
@@ -174,7 +193,7 @@ func TestExecuteScriptHandler_InlineCommandParameters_IgnoredWithWarning(t *test
 	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed))
 	done := firstEventOfType(events, cpTypes.EventScriptCompleted)
 	require.NotNil(t, done)
-	assert.Equal(t, "V[]", strings.TrimSpace(done.Details["stdout"].(string)))
+	assert.Equal(t, "V[]", paramProbeLine(t, done))
 
 	var warned bool
 	for _, line := range capLog.Lines() {

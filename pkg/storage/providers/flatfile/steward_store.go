@@ -365,6 +365,20 @@ func (s *FlatFileStewardStore) SetHealthReasons(_ context.Context, stewardID str
 	return s.writeSteward(record)
 }
 
+// SetLauncherIdentity replaces the launcher version and hash on the record.
+func (s *FlatFileStewardStore) SetLauncherIdentity(_ context.Context, stewardID, launcherVersion, launcherSHA256 string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return err
+	}
+	record.LauncherVersion = launcherVersion
+	record.LauncherSHA256 = launcherSHA256
+	return s.writeSteward(record)
+}
+
 // ResetCapabilities starts a new connection's capability record (state pending).
 func (s *FlatFileStewardStore) ResetCapabilities(_ context.Context, stewardID, connectionID string) error {
 	rec, err := business.NewPendingStewardCapabilities(connectionID, time.Now().UTC())

@@ -28,6 +28,7 @@ import (
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/tenant"
+	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -5218,4 +5219,185 @@ func TestListStewards_FilteredAndSelectorReturnRunningVersion(t *testing.T) {
 		}
 	}
 	require.True(t, found, "steward must appear in the fleet search results")
+}
+
+// launcherIdentityOf returns the launcher identity the API reports for id in a
+// steward list or resolve response, and whether id is present.
+func launcherIdentityOf(list []StewardInfo, id string) (version, sha string, found bool) {
+	for _, s := range list {
+		if s.ID == id {
+			return s.LauncherVersion, s.LauncherSHA256, true
+		}
+	}
+	return "", "", false
+}
+
+// getStewardAsRoot calls handleGetSteward for id as a root admin.
+func getStewardAsRoot(t *testing.T, server *Server, id string) StewardInfo {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+id, nil)
+	req = withPrincipal(req, handlersstewardsCharRoot())
+	req = withVars(req, map[string]string{"id": id})
+	rec := httptest.NewRecorder()
+	server.handleGetSteward(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var info StewardInfo
+	handlersstewardsCharData(t, rec, &info)
+	return info
+}
+
+// listStewardsAsRoot calls handleListStewards with rawQuery as a root admin.
+func listStewardsAsRoot(t *testing.T, server *Server, rawQuery string) []StewardInfo {
+	t.Helper()
+	rec := handlersstewardsCharListAs(server, rawQuery, handlersstewardsCharRoot())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list []StewardInfo
+	handlersstewardsCharData(t, rec, &list)
+	return list
+}
+
+// resolveAllAsRoot calls POST /api/v1/fleet/resolve with selector "all".
+func resolveAllAsRoot(t *testing.T, server *Server) []StewardInfo {
+	t.Helper()
+	rec := postResolveSelector(server, `{"selector":"all"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list []StewardInfo
+	handlersstewardsCharData(t, rec, &list)
+	return list
+}
+
+// TestStewards_LauncherIdentityFromHeartbeat proves the launcher identity a
+// steward sends in its heartbeat reaches every read path: the node handling
+// the heartbeat (get, unfiltered and filtered list, fleet resolve), a peer node
+// sharing the durable store that never saw the steward, and a restarted node
+// serving the steward while it is offline. The steward's DNA fragments carry
+// no launcher keys, so a pass can only come from the heartbeat. A later
+// heartbeat without the fields (a steward reinstalled without a launcher, or
+// an older one) keeps the last reported identity.
+func TestStewards_LauncherIdentityFromHeartbeat(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-launcher"
+	sum := strings.Repeat("ab", 32)
+
+	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+		ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
+	status, err := svc.SyncDNA(ctx, &common.DNA{
+		Id: id,
+		Fragments: []*common.Fragment{
+			mustAPIFrag(t, "host:os", map[string]interface{}{"os": "linux"}),
+			mustAPIFrag(t, "hostname", map[string]interface{}{"hostname": "launcher-host"}),
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, common.Status_OK, status.Code)
+
+	// The heartbeat as the controller's heartbeat bridge applies it.
+	hb := &controlplaneTypes.Heartbeat{
+		StewardID: id, Timestamp: time.Now(), Version: "v2.0.1",
+		LauncherVersion: "v1.4.0", LauncherSHA256: strings.ToUpper(sum),
+	}
+	require.True(t, svc.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp))
+	svc.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256)
+
+	info, ok := svc.GetStewardInfo(id)
+	require.True(t, ok)
+	frags := service.FlattenDNAFragments(info.DNA.GetFragments())
+	require.NotContains(t, frags, "steward.launcher.version")
+	require.NotContains(t, frags, "steward.launcher.sha256")
+
+	assertIdentity := func(t *testing.T, where, gotVersion, gotSHA string) {
+		t.Helper()
+		assert.Equal(t, "v1.4.0", gotVersion, where)
+		assert.Equal(t, sum, gotSHA, where+" (hash is stored lowercase)")
+	}
+
+	// The node that handled the heartbeat.
+	got := getStewardAsRoot(t, server, id)
+	assertIdentity(t, "get", got.LauncherVersion, got.LauncherSHA256)
+	assert.Equal(t, "v2.0.1", got.Version)
+	for _, q := range []string{"", "os=linux", "q=os:linux"} {
+		v, h, found := launcherIdentityOf(listStewardsAsRoot(t, server, q), id)
+		require.True(t, found, "list %q", q)
+		assertIdentity(t, "list "+q, v, h)
+	}
+	v, h, found := launcherIdentityOf(resolveAllAsRoot(t, server), id)
+	require.True(t, found)
+	assertIdentity(t, "resolve", v, h)
+
+	// The durable record holds it, so a peer node that never saw the steward
+	// reports it too.
+	rec, err := st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assertIdentity(t, "durable record", rec.LauncherVersion, rec.LauncherSHA256)
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+	got = getStewardAsRoot(t, peer, id)
+	assertIdentity(t, "peer get", got.LauncherVersion, got.LauncherSHA256)
+	assert.Equal(t, "disconnected", got.ConnectionState)
+	v, h, found = launcherIdentityOf(listStewardsAsRoot(t, peer, ""), id)
+	require.True(t, found)
+	assertIdentity(t, "peer list", v, h)
+	v, h, found = launcherIdentityOf(resolveAllAsRoot(t, peer), id)
+	require.True(t, found)
+	assertIdentity(t, "peer resolve", v, h)
+
+	// A restarted node serves the offline steward from its warm-loaded entry.
+	restarted := setupTestServer(t)
+	restartedSvc := service.NewControllerService(logging.NewNoopLogger())
+	restartedSvc.SetStewardStore(st)
+	require.NoError(t, restartedSvc.LoadFromStorage(ctx))
+	restarted.controllerService = restartedSvc
+	restarted.SetStewardStore(st)
+	restarted.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: restartedSvc})
+	got = getStewardAsRoot(t, restarted, id)
+	assertIdentity(t, "restarted get", got.LauncherVersion, got.LauncherSHA256)
+	v, h, found = launcherIdentityOf(resolveAllAsRoot(t, restarted), id)
+	require.True(t, found)
+	assertIdentity(t, "restarted resolve", v, h)
+
+	// A heartbeat without the fields keeps the last reported identity.
+	require.True(t, svc.RecordHeartbeat(id, "v2.0.2", time.Now()))
+	svc.RecordLauncherIdentity(id, "", "")
+	got = getStewardAsRoot(t, server, id)
+	assertIdentity(t, "after bare heartbeat", got.LauncherVersion, got.LauncherSHA256)
+	rec, err = st.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assertIdentity(t, "durable after bare heartbeat", rec.LauncherVersion, rec.LauncherSHA256)
+
+	assert.Empty(t, isDNAAttributeDenylisted("steward.launcher.sha256"))
+	assert.Empty(t, isDNAAttributeDenylisted("steward.launcher.version"))
+}
+
+// TestStewards_NoLauncherIdentityForBareSteward verifies a steward that never
+// reported a launcher has no launcher fields on any path.
+func TestStewards_NoLauncherIdentityForBareSteward(t *testing.T) {
+	server, svc, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	const id = "s-bare"
+	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+		ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+	require.NoError(t, svc.RegisterSteward(id, "test-tenant", "addr", "active"))
+	require.True(t, svc.RecordHeartbeat(id, "v2.0.1", time.Now()))
+	svc.RecordLauncherIdentity(id, "", "")
+
+	got := getStewardAsRoot(t, server, id)
+	assert.Empty(t, got.LauncherVersion)
+	assert.Empty(t, got.LauncherSHA256)
+	v, h, found := launcherIdentityOf(listStewardsAsRoot(t, server, ""), id)
+	require.True(t, found)
+	assert.Empty(t, v)
+	assert.Empty(t, h)
+	v, h, found = launcherIdentityOf(resolveAllAsRoot(t, server), id)
+	require.True(t, found)
+	assert.Empty(t, v)
+	assert.Empty(t, h)
 }

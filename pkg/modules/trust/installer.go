@@ -23,6 +23,14 @@ const installerMessageDomain = "cfgms-installer-v2"
 // and an older signed installer cannot be passed off as a newer one. Empty fields and
 // fields containing the separator return ErrInvalidSignatureMessage.
 func InstallerMessage(contentHash, version, platform, arch string) (string, error) {
+	return domainMessage(installerMessageDomain, contentHash, version, platform, arch)
+}
+
+// domainMessage builds domain|contentHash|version|platform|arch, the message form shared
+// by every artifact kind that carries a domain tag (installer, launcher). The version is
+// canonicalized like StewardBinaryMessage; an empty field or one containing the
+// separator returns ErrInvalidSignatureMessage.
+func domainMessage(domain, contentHash, version, platform, arch string) (string, error) {
 	for _, f := range []struct{ name, value string }{
 		{"content hash", contentHash},
 		{"version", version},
@@ -37,7 +45,7 @@ func InstallerMessage(contentHash, version, platform, arch string) (string, erro
 				ErrInvalidSignatureMessage, f.name, stewardBinaryMessageSep)
 		}
 	}
-	return strings.Join([]string{installerMessageDomain, contentHash, canonicalStewardBinaryVersion(version), platform, arch}, stewardBinaryMessageSep), nil
+	return strings.Join([]string{domain, contentHash, canonicalStewardBinaryVersion(version), platform, arch}, stewardBinaryMessageSep), nil
 }
 
 // VerifyInstallerSignature verifies a publisher signature over the canonical

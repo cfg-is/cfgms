@@ -91,9 +91,9 @@ func TestExecuteScriptHandler_LibraryParameters_PowerShellEnvVar(t *testing.T) {
 		"script_id":  "lib-1",
 		"parameters": map[string]interface{}{"target_host": "a b'c"},
 	})
-	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed))
+	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed), "events: %+v", events)
 	done := firstEventOfType(events, cpTypes.EventScriptCompleted)
-	require.NotNil(t, done)
-	require.Equal(t, 0, done.Details["exit_code"])
-	require.Equal(t, "V[a b'c]", strings.TrimRight(done.Details["stdout"].(string), "\r\n"))
+	require.NotNil(t, done, "events: %+v", events)
+	require.Equal(t, "V[a b'c]", paramProbeLine(t, done))
+	require.Equal(t, 0, done.Details["exit_code"], "stderr: %q", done.Details["stderr"])
 }

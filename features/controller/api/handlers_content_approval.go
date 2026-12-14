@@ -169,8 +169,10 @@ func (s *Server) humanApprover(w http.ResponseWriter, r *http.Request) (*Princip
 	return nil, false
 }
 
-// recordContentApprovalAudit writes the audit event and returns its error. The
-// callers write it BEFORE changing the approval, so an audit failure changes nothing.
+// recordContentApprovalAudit stores the audit event in the audit store and returns
+// its error. The callers write it BEFORE changing the approval, so an audit failure
+// changes nothing. The wait is detached from the request and bounded by
+// auditWriteTimeout.
 func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
@@ -188,7 +190,9 @@ func (s *Server) recordContentApprovalAudit(ctx context.Context, action, owner s
 		Detail("content_hash", logging.SanitizeLogValue(contentHash)).
 		Detail("approval_hash", logging.SanitizeLogValue(approvalHash)).
 		Detail("actor", logging.SanitizeLogValue(p.ID))
-	return s.auditManager.RecordEvent(ctx, b)
+	auditCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	return s.auditManager.RecordEventDurable(auditCtx, b)
 }
 
 func (s *Server) writeAuditFailure(w http.ResponseWriter, action string, err error) {

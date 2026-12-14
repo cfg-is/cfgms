@@ -61,10 +61,15 @@ type lockSafeDB struct {
 
 // lockSafe wraps e so that re-applying an up-to-date schema takes no table lock.
 // Wrapping a lockSafeDB returns it unchanged, so schema functions that call one
-// another wrap once.
+// another wrap once. A createPhaseDB stays outermost: lockSafe wraps the executor
+// inside it, so the create-phase guard sees every statement before lockSafeDB
+// can skip one on what the catalog holds.
 func lockSafe(e schemaExecutor) schemaExecutor {
-	if l, ok := e.(*lockSafeDB); ok {
-		return l
+	switch v := e.(type) {
+	case *lockSafeDB:
+		return v
+	case *createPhaseDB:
+		return &createPhaseDB{schemaExecutor: lockSafe(v.schemaExecutor), name: v.name}
 	}
 	return &lockSafeDB{schemaExecutor: e}
 }
@@ -77,6 +82,8 @@ func underlyingSQLDB(e schemaExecutor) (*sql.DB, error) {
 		case *sql.DB:
 			return v, nil
 		case *lockSafeDB:
+			e = v.schemaExecutor
+		case *createPhaseDB:
 			e = v.schemaExecutor
 		case sqlDBSource:
 			return v.sqlDB(), nil

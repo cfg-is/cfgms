@@ -121,8 +121,9 @@ func (s *Server) workflowApprovalDeps(w http.ResponseWriter, r *http.Request) (*
 	return st, h.configStore, tenantID, true
 }
 
-// recordWorkflowApprovalAudit writes the audit event and returns its error. The callers
-// write it BEFORE changing the approval, so an audit failure changes nothing.
+// recordWorkflowApprovalAudit stores the audit event in the audit store and returns its
+// error. The callers write it BEFORE changing the approval, so an audit failure changes
+// nothing. The wait is detached from the request and bounded by auditWriteTimeout.
 func (s *Server) recordWorkflowApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
@@ -140,7 +141,9 @@ func (s *Server) recordWorkflowApprovalAudit(ctx context.Context, action, owner 
 		Detail("content_hash", logging.SanitizeLogValue(contentHash)).
 		Detail("approval_hash", logging.SanitizeLogValue(approvalHash)).
 		Detail("actor", logging.SanitizeLogValue(p.ID))
-	return s.auditManager.RecordEvent(ctx, b)
+	auditCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	return s.auditManager.RecordEventDurable(auditCtx, b)
 }
 
 // matchesStored reports whether the body names exactly what the controller holds now.

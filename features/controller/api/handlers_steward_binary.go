@@ -75,15 +75,11 @@ func installerBlobTenant(callerTenantID string) string {
 // Name format: "{version}-{platform}-{arch}" (e.g. "v0.5.12-linux-amd64").
 // The blob key Name must not contain "/" — the filesystem provider rejects path separators.
 func stewardBinaryBlobKey(tenantID, version, platform, arch string) blob.BlobKey {
-	return blob.BlobKey{
-		TenantID:  tenantID,
-		Namespace: "steward-binaries",
-		Name:      version + "-" + platform + "-" + arch,
-	}
+	return stewardBinaryKind.blobKey(tenantID, version, platform, arch)
 }
 
 func stewardBinaryDownloadCacheKey(tenantID, version, platform, arch string) string {
-	return "steward/" + tenantID + "/" + version + "/" + platform + "/" + arch
+	return stewardBinaryKind.downloadCacheKey(tenantID, version, platform, arch)
 }
 
 // installerBlobTenantForCallerScope derives the steward-binary blob namespace from
@@ -154,10 +150,70 @@ func (s *Server) publishSignatureParam(w http.ResponseWriter, r *http.Request) (
 	return sigBase64, true
 }
 
+// readVerifiedPublish reads the publisher signature and the body of a publish request and
+// verifies the signature over the kind's canonical (content hash, version, platform, arch)
+// message, writing the 4xx/5xx response and returning false when any step fails. It returns
+// the body, its hex SHA-256 and the raw signature bytes.
+func (s *Server) readVerifiedPublish(w http.ResponseWriter, r *http.Request, k binaryArtifactKind, version, platform, arch string) (body []byte, contentHash string, sigBytes []byte, ok bool) {
+	// Require a publisher signature — unsigned uploads are rejected.
+	sigBase64, sigOK := s.publishSignatureParam(w, r)
+	if !sigOK {
+		return nil, "", nil, false
+	}
+	var err error
+
+	// Signature is URL-safe base64 (no padding) so it survives query-param sanitization.
+	sigBytes, err = base64.RawURLEncoding.DecodeString(sigBase64)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"Invalid signature encoding; must be URL-safe base64 (no padding)",
+			"INVALID_SIGNATURE_ENCODING")
+		return nil, "", nil, false
+	}
+
+	// Buffer the binary body to compute SHA-256 for signature verification.
+	body, err = io.ReadAll(r.Body)
+	if err != nil {
+		s.logger.Error("Failed to read request body", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read request body", "READ_ERROR")
+		return nil, "", nil, false
+	}
+
+	sum := sha256.Sum256(body)
+	contentHash = hex.EncodeToString(sum[:])
+
+	// Verify the publisher signature over the canonical (content hash, version,
+	// platform, arch) message. Binding the release coordinates means a signature
+	// issued for one version/platform/arch cannot be replayed to publish a
+	// different one (Issue #2834). version/platform/arch are the route vars
+	// validated above, so the stored signature always covers the key it lands under.
+	sig := bundle.BundleSignature{
+		Publisher: "cfgms",
+		Algorithm: "ed25519",
+		Signature: sigBytes,
+	}
+	if verifyErr := k.verify(
+		contentHash, version, platform, arch, sig, s.stewardBinaryTrust()); verifyErr != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"Signature verification failed: "+verifyErr.Error(),
+			"SIGNATURE_VERIFICATION_FAILED")
+		return nil, "", nil, false
+	}
+
+	return body, contentHash, sigBytes, true
+}
+
 // handlePublishStewardBinary handles POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}.
 // Verifies the Ed25519 publisher signature against CFGMSPublisherIdentity before storing the blob.
 // Returns 400 if signature is absent or invalid, 409 if the binary already exists (use ?force=true to overwrite).
 func (s *Server) handlePublishStewardBinary(w http.ResponseWriter, r *http.Request) {
+	s.publishBinaryArtifact(w, r, stewardBinaryKind)
+}
+
+// publishBinaryArtifact is the publish handler of every binary artifact kind: the
+// signature is verified over the kind's own canonical message, so a signature of one
+// kind never publishes another.
+func (s *Server) publishBinaryArtifact(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "SERVICE_UNAVAILABLE")
 		return
@@ -189,55 +245,16 @@ func (s *Server) handlePublishStewardBinary(w http.ResponseWriter, r *http.Reque
 	if !s.validateStewardBinaryCoordinates(w, version, platform, arch) {
 		return
 	}
-	if s.refuseUnattendedRollout(w, r, principal, callerTenantID, gateRoutePublishBinary) {
+	if s.refuseUnattendedRollout(w, r, principal, callerTenantID, k.publishGateRoute) {
 		return
 	}
 
-	// Require a publisher signature — unsigned uploads are rejected.
-	sigBase64, sigOK := s.publishSignatureParam(w, r)
-	if !sigOK {
+	body, contentHash, sigBytes, verified := s.readVerifiedPublish(w, r, k, version, platform, arch)
+	if !verified {
 		return
 	}
 
-	// Signature is URL-safe base64 (no padding) so it survives query-param sanitization.
-	sigBytes, err := base64.RawURLEncoding.DecodeString(sigBase64)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Invalid signature encoding; must be URL-safe base64 (no padding)",
-			"INVALID_SIGNATURE_ENCODING")
-		return
-	}
-
-	// Buffer the binary body to compute SHA-256 for signature verification.
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		s.logger.Error("Failed to read request body", "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read request body", "READ_ERROR")
-		return
-	}
-
-	sum := sha256.Sum256(body)
-	contentHash := hex.EncodeToString(sum[:])
-
-	// Verify the publisher signature over the canonical (content hash, version,
-	// platform, arch) message. Binding the release coordinates means a signature
-	// issued for one version/platform/arch cannot be replayed to publish a
-	// different one (Issue #2834). version/platform/arch are the route vars
-	// validated above, so the stored signature always covers the key it lands under.
-	sig := bundle.BundleSignature{
-		Publisher: "cfgms",
-		Algorithm: "ed25519",
-		Signature: sigBytes,
-	}
-	if verifyErr := trust.VerifyStewardBinarySignature(
-		contentHash, version, platform, arch, sig, s.stewardBinaryTrust()); verifyErr != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Signature verification failed: "+verifyErr.Error(),
-			"SIGNATURE_VERIFICATION_FAILED")
-		return
-	}
-
-	key := stewardBinaryBlobKey(tenantID, version, platform, arch)
+	key := k.blobKey(tenantID, version, platform, arch)
 	force := r.URL.Query().Get("force") == "true"
 
 	// Compute signature digest (SHA-256 of raw signature bytes) for the manifest.
@@ -262,19 +279,19 @@ func (s *Server) handlePublishStewardBinary(w http.ResponseWriter, r *http.Reque
 		Labels:      labels,
 	}
 
-	if !s.storeStewardBinaryBlob(w, r, key, body, meta, force, version, platform, arch) {
+	if !s.storeBinaryBlob(w, r, k, key, body, meta, force, version, platform, arch) {
 		return
 	}
-	s.publicDownloadCache.invalidate(stewardBinaryDownloadCacheKey(tenantID, version, platform, arch))
+	s.publicDownloadCache.invalidate(k.downloadCacheKey(tenantID, version, platform, arch))
 
-	if !s.autoApprovePublish(w, r, principal, tenantID, version, platform, arch, contentHash) {
+	if !s.autoApprovePublish(w, r, k, principal, tenantID, version, platform, arch, contentHash) {
 		return
 	}
 
 	// Retrieve stored metadata — provider populates Checksum and Size during PutBlob.
 	rc, storedMeta, err := s.blobStore.GetBlob(r.Context(), key)
 	if err != nil {
-		s.logger.Error("Failed to retrieve stored steward binary metadata",
+		s.logger.Error("Failed to retrieve stored "+k.noun+" metadata",
 			"error", logging.SanitizeLogValue(err.Error()),
 			"version", logging.SanitizeLogValue(version),
 			"platform", logging.SanitizeLogValue(platform),
@@ -302,15 +319,15 @@ func (s *Server) handlePublishStewardBinary(w http.ResponseWriter, r *http.Reque
 // approval step; this path is never reachable in production. The approval is a
 // record bound to the SHA-256 of the bytes just stored (Issue #6053). It writes the
 // 500 response and returns false when the record cannot be written.
-func (s *Server) autoApproveTestPublish(w http.ResponseWriter, r *http.Request, tenantID, version, platform, arch, contentHash string) bool {
+func (s *Server) autoApproveTestPublish(w http.ResponseWriter, r *http.Request, k binaryArtifactKind, tenantID, version, platform, arch, contentHash string) bool {
 	if !s.testAutoApproveStewardBinaries {
 		return true
 	}
-	_, err := s.approveStewardBinary(r.Context(), tenantID, version, platform, arch, contentHash, stewardBinaryTestApprover)
+	_, err := s.approveBinaryArtifact(r.Context(), k, tenantID, version, platform, arch, contentHash, stewardBinaryTestApprover)
 	if err == nil {
 		return true
 	}
-	s.logger.Error("Failed to record test auto-approval of steward binary",
+	s.logger.Error("Failed to record test auto-approval of "+k.noun,
 		"error", logging.SanitizeLogValue(err.Error()),
 		"version", logging.SanitizeLogValue(version),
 		"platform", logging.SanitizeLogValue(platform),
@@ -319,10 +336,10 @@ func (s *Server) autoApproveTestPublish(w http.ResponseWriter, r *http.Request, 
 	return false
 }
 
-// storeStewardBinaryBlob writes the published bytes under key. It writes the 409
+// storeBinaryBlob writes the published bytes under key. It writes the 409
 // (DUPLICATE_BINARY, without force) or 500 response and returns false when the blob
 // cannot be stored.
-func (s *Server) storeStewardBinaryBlob(w http.ResponseWriter, r *http.Request, key blob.BlobKey, body []byte, meta blob.BlobMeta, force bool, version, platform, arch string) bool {
+func (s *Server) storeBinaryBlob(w http.ResponseWriter, r *http.Request, k binaryArtifactKind, key blob.BlobKey, body []byte, meta blob.BlobMeta, force bool, version, platform, arch string) bool {
 	// Issue #3895: force=true keeps the unconditional overwrite; the default path
 	// uses PutBlobIfAbsent so the not-found check and the write are one atomic
 	// operation at the storage layer. Two concurrent publishes without force can
@@ -337,11 +354,11 @@ func (s *Server) storeStewardBinaryBlob(w http.ResponseWriter, r *http.Request, 
 	if putErr != nil {
 		if errors.Is(putErr, blob.ErrBlobAlreadyExists) {
 			s.writeErrorResponse(w, http.StatusConflict,
-				"Steward binary already exists for this version/platform/arch; use --force to overwrite",
+				k.title+" already exists for this version/platform/arch; use --force to overwrite",
 				"DUPLICATE_BINARY")
 			return false
 		}
-		s.logger.Error("Failed to store steward binary",
+		s.logger.Error("Failed to store "+k.noun,
 			"error", logging.SanitizeLogValue(putErr.Error()),
 			"version", logging.SanitizeLogValue(version),
 			"platform", logging.SanitizeLogValue(platform),
@@ -355,9 +372,9 @@ func (s *Server) storeStewardBinaryBlob(w http.ResponseWriter, r *http.Request, 
 // autoApprovePublish runs the two publish-time auto-approval paths in order: the
 // test-mode flag, then the rollout credential. It writes the 500 response and
 // returns false when either cannot record its approval.
-func (s *Server) autoApprovePublish(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID, version, platform, arch, contentHash string) bool {
-	return s.autoApproveTestPublish(w, r, tenantID, version, platform, arch, contentHash) &&
-		s.autoApproveRolloutPublish(w, r, principal, tenantID, version, platform, arch, contentHash)
+func (s *Server) autoApprovePublish(w http.ResponseWriter, r *http.Request, k binaryArtifactKind, principal *Principal, tenantID, version, platform, arch, contentHash string) bool {
+	return s.autoApproveTestPublish(w, r, k, tenantID, version, platform, arch, contentHash) &&
+		s.autoApproveRolloutPublish(w, r, k, principal, tenantID, version, platform, arch, contentHash)
 }
 
 // autoApproveRolloutPublish approves the bytes just published when the publisher is
@@ -370,28 +387,28 @@ func (s *Server) autoApprovePublish(w http.ResponseWriter, r *http.Request, prin
 // record through approveStewardBinary, as in the approve route. It writes the 500
 // response and returns false when either cannot be written; the blob then stays
 // unapproved. With no approval store wired the publish succeeds unapproved.
-func (s *Server) autoApproveRolloutPublish(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID, version, platform, arch, contentHash string) bool {
+func (s *Server) autoApproveRolloutPublish(w http.ResponseWriter, r *http.Request, k binaryArtifactKind, principal *Principal, tenantID, version, platform, arch, contentHash string) bool {
 	if !isRolloutCredential(principal) {
 		return true
 	}
 	if s.StewardBinaryApprovalStore() == nil {
 		// Every handout path already fails closed without the store, so the binary
 		// stays unapproved; no event is written for an approval that was not made.
-		s.logger.Warn("Steward binary approval store unavailable; rollout credential publish left unapproved",
+		s.logger.Warn(k.title+" approval store unavailable; rollout credential publish left unapproved",
 			"version", logging.SanitizeLogValue(version),
 			"platform", logging.SanitizeLogValue(platform),
 			"arch", logging.SanitizeLogValue(arch))
 		return true
 	}
-	err := s.recordStewardBinaryApprovalAudit(r, auditActionStewardBinaryAutoApproved, principal, tenantID, version, platform, arch, contentHash)
+	err := s.recordBinaryApprovalAudit(r, k, k.auditAutoApproved, principal, tenantID, version, platform, arch, contentHash)
 	if err == nil {
-		_, err = s.approveStewardBinary(r.Context(), tenantID, version, platform, arch, contentHash,
+		_, err = s.approveBinaryArtifact(r.Context(), k, tenantID, version, platform, arch, contentHash,
 			stewardBinaryUnattendedApproverPrefix+principal.ID)
 	}
 	if err == nil {
 		return true
 	}
-	s.logger.Error("Failed to record auto-approval of steward binary",
+	s.logger.Error("Failed to record auto-approval of "+k.noun,
 		"error", logging.SanitizeLogValue(err.Error()),
 		"version", logging.SanitizeLogValue(version),
 		"platform", logging.SanitizeLogValue(platform),
@@ -460,10 +477,10 @@ func (s *Server) decodeStewardBinaryApproveRequest(w http.ResponseWriter, r *htt
 	return sum, true
 }
 
-// recordStewardBinaryApprovalAudit records the approval event naming the
+// recordBinaryApprovalAudit records the approval event naming the
 // principal, version, platform, arch and blob SHA-256. It returns the error: the
 // caller must not record the approval without the event.
-func (s *Server) recordStewardBinaryApprovalAudit(r *http.Request, action string, principal *Principal, blobTenant, version, platform, arch, sum string) error {
+func (s *Server) recordBinaryApprovalAudit(r *http.Request, k binaryArtifactKind, action string, principal *Principal, blobTenant, version, platform, arch, sum string) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
 	}
@@ -472,7 +489,7 @@ func (s *Server) recordStewardBinaryApprovalAudit(r *http.Request, action string
 		Type(business.AuditEventConfiguration).
 		Action(action).
 		User(principal.ID, principalAuditUserType(principal)).
-		Resource("steward_binary", version+"-"+platform+"-"+arch, "").
+		Resource(k.auditResource, version+"-"+platform+"-"+arch, "").
 		Result(business.AuditResultSuccess).
 		Severity(business.AuditSeverityHigh).
 		Detail("principal", logging.SanitizeLogValue(principal.ID)).
@@ -504,13 +521,13 @@ func (s *Server) storedStewardBinarySHA256(ctx context.Context, key blob.BlobKey
 // approveStewardBinaryCaller checks the approve route has its stores and returns the
 // authenticated principal and the blob tenant of the caller's scope, writing the
 // refusal when it cannot.
-func (s *Server) approveStewardBinaryCaller(w http.ResponseWriter, r *http.Request) (*Principal, string, bool) {
+func (s *Server) approveStewardBinaryCaller(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) (*Principal, string, bool) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "SERVICE_UNAVAILABLE")
 		return nil, "", false
 	}
 	if s.StewardBinaryApprovalStore() == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Steward binary approval not available", "APPROVAL_UNAVAILABLE")
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, k.title+" approval not available", "APPROVAL_UNAVAILABLE")
 		return nil, "", false
 	}
 	principal, ok := s.requireActingPrincipal(w, r)
@@ -533,7 +550,13 @@ func (s *Server) approveStewardBinaryCaller(w http.ResponseWriter, r *http.Reque
 // of the stored blob and refuses a mismatch, so an approval can never cover bytes
 // the approver did not see. Approving the same bytes again keeps the first record.
 func (s *Server) handleApproveStewardBinary(w http.ResponseWriter, r *http.Request) {
-	principal, tenantID, ok := s.approveStewardBinaryCaller(w, r)
+	s.approveBinaryArtifactRoute(w, r, stewardBinaryKind)
+}
+
+// approveBinaryArtifactRoute is the approve handler of every binary artifact kind. The
+// approval is recorded under the kind, so it never covers the other kind.
+func (s *Server) approveBinaryArtifactRoute(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
+	principal, tenantID, ok := s.approveStewardBinaryCaller(w, r, k)
 	if !ok {
 		return
 	}
@@ -547,13 +570,13 @@ func (s *Server) handleApproveStewardBinary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	got, err := s.storedStewardBinarySHA256(r.Context(), stewardBinaryBlobKey(tenantID, version, platform, arch))
+	got, err := s.storedStewardBinarySHA256(r.Context(), k.blobKey(tenantID, version, platform, arch))
 	if err != nil {
 		if errors.Is(err, blob.ErrBlobNotFound) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward binary not found", "BINARY_NOT_FOUND")
+			s.writeErrorResponse(w, http.StatusNotFound, k.title+" not found", "BINARY_NOT_FOUND")
 			return
 		}
-		s.logger.Error("Failed to read steward binary for approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to read "+k.noun+" for approval", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read binary", "GET_ERROR")
 		return
 	}
@@ -562,14 +585,14 @@ func (s *Server) handleApproveStewardBinary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := s.recordStewardBinaryApprovalAudit(r, auditActionStewardBinaryApprove, principal, tenantID, version, platform, arch, got); err != nil {
-		s.logger.Error("Steward binary approval refused: audit event not recorded", "error", logging.SanitizeLogValue(err.Error()))
+	if err := s.recordBinaryApprovalAudit(r, k, k.auditApprove, principal, tenantID, version, platform, arch, got); err != nil {
+		s.logger.Error(k.title+" approval refused: audit event not recorded", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Audit trail unavailable; nothing was changed", "AUDIT_UNAVAILABLE")
 		return
 	}
-	rec, created, err := s.putStewardBinaryApproval(r.Context(), tenantID, version, platform, arch, got, principal.ID)
+	rec, created, err := s.putBinaryApproval(r.Context(), k, tenantID, version, platform, arch, got, principal.ID)
 	if err != nil {
-		s.logger.Error("Failed to record steward binary approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to record "+k.noun+" approval", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to record approval", "APPROVAL_ERROR")
 		return
 	}
@@ -579,25 +602,41 @@ func (s *Server) handleApproveStewardBinary(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleGetStewardBinary handles GET /api/v1/installer/steward-binaries/{version}/{platform}/{arch}.
-// Returns the raw binary stream. Returns 404 when the binary is absent for this tenant.
-func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) {
+// binaryReadTenant checks the read route has its blob store and an authorized caller and
+// returns the blob tenant of the caller's scope, writing the refusal when it cannot.
+func (s *Server) binaryReadTenant(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "SERVICE_UNAVAILABLE")
-		return
+		return "", false
 	}
 	// Admin mTLS principals carry global scope with an empty tenant (middleware.go:173)
 	// and read from the global namespace; only a NON-admin caller with no tenant is a
 	// genuine auth failure (Issue #1999, same pattern as #1990's authRunAccess).
 	_, _, ok := s.authRunAccess(w, r)
 	if !ok {
-		return
+		return "", false
 	}
 	// Derived from ctxkeys.TenantScope, not the raw callerTenantID (Issue #4335) —
 	// see installerBlobTenantForCallerScope's doc comment.
 	tenantID, tenantOK := s.installerBlobTenantForCallerScope(r)
 	if !tenantOK {
 		s.writeErrorResponse(w, http.StatusForbidden, "Tenant scope required", "FORBIDDEN")
+		return "", false
+	}
+
+	return tenantID, true
+}
+
+// handleGetStewardBinary handles GET /api/v1/installer/steward-binaries/{version}/{platform}/{arch}.
+// Returns the raw binary stream. Returns 404 when the binary is absent for this tenant.
+func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) {
+	s.getBinaryArtifact(w, r, stewardBinaryKind)
+}
+
+// getBinaryArtifact is the read handler of every binary artifact kind.
+func (s *Server) getBinaryArtifact(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
+	tenantID, ok := s.binaryReadTenant(w, r)
+	if !ok {
 		return
 	}
 
@@ -606,33 +645,18 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 	platform := vars["platform"]
 	arch := vars["arch"]
 
-	if !stewardBinaryVersionRe.MatchString(version) {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Invalid version: "+logging.SanitizeLogValue(version)+"; must match ^v\\d+\\.\\d+\\.\\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?",
-			"INVALID_VERSION")
-		return
-	}
-	if !validPlatforms[platform] {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Unknown platform: "+logging.SanitizeLogValue(platform)+"; valid values: windows, darwin, linux",
-			"INVALID_PLATFORM")
-		return
-	}
-	if !validArchs[arch] {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Unknown arch: "+logging.SanitizeLogValue(arch)+"; valid values: amd64, arm64",
-			"INVALID_ARCH")
+	if !s.validateStewardBinaryCoordinates(w, version, platform, arch) {
 		return
 	}
 
-	key := stewardBinaryBlobKey(tenantID, version, platform, arch)
+	key := k.blobKey(tenantID, version, platform, arch)
 	rc, meta, err := s.blobStore.GetBlob(r.Context(), key)
 	if err != nil {
 		if errors.Is(err, blob.ErrBlobNotFound) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward binary not found", "BINARY_NOT_FOUND")
+			s.writeErrorResponse(w, http.StatusNotFound, k.title+" not found", "BINARY_NOT_FOUND")
 			return
 		}
-		s.logger.Error("Failed to get steward binary",
+		s.logger.Error("Failed to get "+k.noun,
 			"error", logging.SanitizeLogValue(err.Error()),
 			"version", logging.SanitizeLogValue(version),
 			"platform", logging.SanitizeLogValue(platform),
@@ -642,7 +666,7 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() {
 		if cerr := rc.Close(); cerr != nil {
-			s.logger.Warn("failed to close steward binary reader", "error", logging.SanitizeLogValue(cerr.Error()))
+			s.logger.Warn("failed to close "+k.noun+" reader", "error", logging.SanitizeLogValue(cerr.Error()))
 		}
 	}()
 
@@ -656,7 +680,7 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 	}
 	w.WriteHeader(http.StatusOK)
 	if _, copyErr := io.Copy(w, rc); copyErr != nil {
-		s.logger.Warn("Failed to stream steward binary to client", "error", logging.SanitizeLogValue(copyErr.Error()))
+		s.logger.Warn("Failed to stream "+k.noun+" to client", "error", logging.SanitizeLogValue(copyErr.Error()))
 	}
 }
 
@@ -675,13 +699,13 @@ func (s *Server) handleGetStewardBinary(w http.ResponseWriter, r *http.Request) 
 //
 //architecture:allow-unscoped-tenant-read -- pre-authentication download path, no caller identity (Issue #4335)
 func (s *Server) handleGetStewardBinaryPublic(w http.ResponseWriter, r *http.Request) {
-	s.serveApprovedStewardBinary(w, r)
+	s.serveApprovedBinary(w, r, stewardBinaryKind)
 }
 
-// serveApprovedStewardBinary serves the approved steward binary named by the route
+// serveApprovedBinary serves the approved binary of kind k named by the route
 // variables and the tenant query parameter. The anonymous and the steward-authenticated
 // download routes both end here.
-func (s *Server) serveApprovedStewardBinary(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveApprovedBinary(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Binary storage not available", "SERVICE_UNAVAILABLE")
 		return
@@ -704,30 +728,30 @@ func (s *Server) serveApprovedStewardBinary(w http.ResponseWriter, r *http.Reque
 
 	asset, release, err := s.publicDownloadCache.getOrBuildHeld(
 		r.Context(),
-		stewardBinaryDownloadCacheKey(tenantID, version, platform, arch),
+		k.downloadCacheKey(tenantID, version, platform, arch),
 		func() (*publicDownloadAsset, error) {
-			return s.buildPublicStewardBinary(r, tenantID, version, platform, arch)
+			return s.buildPublicBinary(r, k, tenantID, version, platform, arch)
 		},
 	)
 	if err != nil {
-		s.writeStewardBinaryDownloadError(w, err, version, platform, arch)
+		s.writeBinaryDownloadError(w, k, err, version, platform, arch)
 		return
 	}
 	defer release()
-	servePublicDownload(w, r, "cfgms-steward-"+platform+"-"+arch, asset)
+	servePublicDownload(w, r, k.downloadFilePrefix+platform+"-"+arch, asset)
 }
 
-// writeStewardBinaryDownloadError maps a failure to build the download asset to its response.
-func (s *Server) writeStewardBinaryDownloadError(w http.ResponseWriter, err error, version, platform, arch string) {
+// writeBinaryDownloadError maps a failure to build the download asset to its response.
+func (s *Server) writeBinaryDownloadError(w http.ResponseWriter, k binaryArtifactKind, err error, version, platform, arch string) {
 	switch {
 	case errors.Is(err, blob.ErrBlobNotFound):
-		s.writeErrorResponse(w, http.StatusNotFound, "Steward binary not found", "BINARY_NOT_FOUND")
+		s.writeErrorResponse(w, http.StatusNotFound, k.title+" not found", "BINARY_NOT_FOUND")
 	case errors.Is(err, errPublicDownloadTooLarge):
-		s.writeErrorResponse(w, http.StatusRequestEntityTooLarge, "Steward binary too large", "BINARY_TOO_LARGE")
+		s.writeErrorResponse(w, http.StatusRequestEntityTooLarge, k.title+" too large", "BINARY_TOO_LARGE")
 	case errors.Is(err, errStewardBinaryApprovalUnavailable), errors.Is(err, errStewardBinaryApprovalRead):
-		s.writeApprovalUnavailable(w, err)
+		s.writeBinaryApprovalUnavailable(w, k, err)
 	default:
-		s.logger.Error("Failed to get steward binary",
+		s.logger.Error("Failed to get "+k.noun,
 			"error", logging.SanitizeLogValue(err.Error()),
 			"version", logging.SanitizeLogValue(version),
 			"platform", logging.SanitizeLogValue(platform),
@@ -797,6 +821,12 @@ func (l *stewardBinaryDownloadLimiter) acquire(stewardID string) (release func()
 //
 //architecture:allow-unscoped-tenant-read -- caller is an authenticated steward and the query-selected namespace holds only publisher-signed, approved binaries
 func (s *Server) handleGetStewardBinaryAuthenticated(w http.ResponseWriter, r *http.Request) {
+	s.serveAuthenticatedBinary(w, r, stewardBinaryKind)
+}
+
+// serveAuthenticatedBinary authenticates the steward by its mTLS certificate, applies the
+// shared per-steward download limit and serves the approved binary of kind k.
+func (s *Server) serveAuthenticatedBinary(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
 	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
@@ -812,30 +842,31 @@ func (s *Server) handleGetStewardBinaryAuthenticated(w http.ResponseWriter, r *h
 	if release == nil {
 		w.Header().Set("Retry-After", strconv.Itoa(stewardBinaryDownloadRetryAfterSeconds))
 		w.Header().Set("Cache-Control", "no-store")
-		s.writeErrorResponse(w, http.StatusTooManyRequests, "Too many steward binary downloads in flight", "DOWNLOAD_BUDGET_EXCEEDED")
+		s.writeErrorResponse(w, http.StatusTooManyRequests, "Too many "+k.noun+" downloads in flight", "DOWNLOAD_BUDGET_EXCEEDED")
 		return
 	}
 	defer release()
 
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stewardBinaryDownloadWriteTimeout)); err != nil {
-		s.logger.Warn("Could not extend the write deadline for a steward binary download",
+		s.logger.Warn("Could not extend the write deadline for a "+k.noun+" download",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	s.serveApprovedStewardBinary(w, r)
+	s.serveApprovedBinary(w, r, k)
 }
 
-func (s *Server) buildPublicStewardBinary(
+func (s *Server) buildPublicBinary(
 	r *http.Request,
+	k binaryArtifactKind,
 	tenantID, version, platform, arch string,
 ) (*publicDownloadAsset, error) {
-	key := stewardBinaryBlobKey(tenantID, version, platform, arch)
+	key := k.blobKey(tenantID, version, platform, arch)
 	rc, meta, err := s.blobStore.GetBlob(r.Context(), key)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if cerr := rc.Close(); cerr != nil {
-			s.logger.Warn("failed to close steward binary reader (public)", "error", logging.SanitizeLogValue(cerr.Error()))
+			s.logger.Warn("failed to close "+k.noun+" reader (public)", "error", logging.SanitizeLogValue(cerr.Error()))
 		}
 	}()
 	if meta.Size > maxBinaryRequestBodyBytes {
@@ -852,7 +883,7 @@ func (s *Server) buildPublicStewardBinary(
 	// Serve only bytes an approval record covers: the SHA-256 is recomputed from
 	// what was read, not taken from BlobMeta. An unapproved binary is reported as
 	// absent so nothing is cached for it (Issue #6053).
-	if err := s.requireApprovedPublicBinary(r.Context(), tenantID, version, platform, arch, body); err != nil {
+	if err := s.requireApprovedPublicBinary(r.Context(), k, tenantID, version, platform, arch, body); err != nil {
 		return nil, err
 	}
 	return newPublicStewardBinaryAsset(body, &meta), nil
@@ -861,9 +892,9 @@ func (s *Server) buildPublicStewardBinary(
 // requireApprovedPublicBinary returns nil only when an approval record covers the
 // SHA-256 of body. An unapproved binary is blob.ErrBlobNotFound; a failed or
 // unavailable approval read is an error the handler answers with 503.
-func (s *Server) requireApprovedPublicBinary(ctx context.Context, tenantID, version, platform, arch string, body []byte) error {
+func (s *Server) requireApprovedPublicBinary(ctx context.Context, k binaryArtifactKind, tenantID, version, platform, arch string, body []byte) error {
 	sum := sha256.Sum256(body)
-	approved, err := s.stewardBinaryApproved(ctx, tenantID, version, platform, arch, hex.EncodeToString(sum[:]))
+	approved, err := s.binaryApproved(ctx, k, tenantID, version, platform, arch, hex.EncodeToString(sum[:]))
 	if err != nil {
 		if errors.Is(err, errStewardBinaryApprovalUnavailable) {
 			return err

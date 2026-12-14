@@ -32,6 +32,8 @@ export interface Steward {
   status?: string
   last_seen?: string
   version?: string
+  launcher_version?: string
+  launcher_sha256?: string
   dna?: StewardDNA | null
   hidden?: boolean
   tags?: string[]
@@ -52,6 +54,7 @@ export type ColumnKey =
   | 'ip'
   | 'os'
   | 'agent'
+  | 'launcher'
   | 'serial'
   | 'model'
   | 'mac'
@@ -83,6 +86,25 @@ function attr(s: Steward, key: string): string {
   // Entry scan instead of computed member access: attribute maps are
   // steward-supplied (untrusted), so no dynamic-key indexing into them.
   return Object.entries(attributes).find(([k]) => k === key)?.[1] ?? ''
+}
+
+/**
+ * Display text for a steward's launcher: the version, or an unknown marker
+ * naming the sha256 prefix when only the launcher hash is reported. Shared by
+ * the fleet column and the DNA drawer so both render the same text.
+ */
+export function launcherDisplay(version: string, sha256: string): string {
+  if (version) return version
+  return sha256 ? `unknown (sha256 ${sha256.slice(0, 12)})` : ''
+}
+
+/* Launcher column value. Precedence for both the version and the sha256 is
+ * the API field first, then the DNA attribute. */
+function launcherValue(s: Steward): string {
+  return launcherDisplay(
+    s.launcher_version || attr(s, 'steward.launcher.version'),
+    s.launcher_sha256 || attr(s, 'steward.launcher.sha256'),
+  )
 }
 
 /*
@@ -141,6 +163,14 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: false,
     kind: 'mono',
     value: (s) => s.version || attr(s, 'steward.version'),
+  },
+  {
+    key: 'launcher',
+    label: 'Launcher',
+    pickerLabel: 'Launcher version',
+    defaultVisible: false,
+    kind: 'mono',
+    value: launcherValue,
   },
   {
     key: 'serial',

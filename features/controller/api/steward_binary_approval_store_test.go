@@ -161,7 +161,7 @@ func TestApprovalStoreRejectsMisfiledRecord(t *testing.T) {
 	l := stewardBinaryApprovalLookup{tenant: "default", version: "v1.0.0", platform: "linux", arch: "amd64", sha256: hexSHA256([]byte("x"))}
 	forged := `{"tenant_id":"default","version":"v9.9.9","platform":"linux","arch":"amd64","sha256":"` + l.sha256 + `","approved_by":"mallory"}`
 	require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key: stewardBinaryApprovalKey(l), Data: []byte(forged), Format: cfgconfig.ConfigFormatJSON,
+		Key: approvalKeyFor(t, l), Data: []byte(forged), Format: cfgconfig.ConfigFormatJSON,
 		Checksum: hexSHA256([]byte(forged)), UpdatedAt: time.Now().UTC(), UpdatedBy: "mallory", Source: "test",
 	}))
 	rec, err := st.Get(ctx, l.tenant, l.version, l.platform, l.arch, l.sha256)
@@ -169,7 +169,7 @@ func TestApprovalStoreRejectsMisfiledRecord(t *testing.T) {
 	assert.Nil(t, rec)
 
 	require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
-		Key: stewardBinaryApprovalKey(l), Data: []byte("not json"), Format: cfgconfig.ConfigFormatJSON,
+		Key: approvalKeyFor(t, l), Data: []byte("not json"), Format: cfgconfig.ConfigFormatJSON,
 		Checksum: hexSHA256([]byte("not json")), UpdatedAt: time.Now().UTC(), UpdatedBy: "x", Source: "test",
 	}))
 	_, err = st.Get(ctx, l.tenant, l.version, l.platform, l.arch, l.sha256)
@@ -329,4 +329,103 @@ func TestApprovalStoreUsesConditionalCreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, created, "losing the conditional create is not a creation")
 	assert.Equal(t, "rival", got.ApprovedBy, "the record that won stays")
+}
+
+// TestApprovalStoreKindsAreSeparate: a launcher approval and a steward binary
+// approval of the same tenant, coordinates and bytes are two records under two keys,
+// and neither satisfies the other kind's lookup. A record without a kind (written
+// before launchers existed) reads as a steward binary.
+func TestApprovalStoreKindsAreSeparate(t *testing.T) {
+	st, cs := newTestStewardBinaryApprovalStore(t)
+	ctx := context.Background()
+	sha := hexSHA256([]byte("same bytes"))
+	base := StewardBinaryApproval{TenantID: "default", Version: "v1.0.0", Platform: "linux", Arch: "amd64", SHA256: sha, ApprovedBy: "alice"}
+
+	launcher := base
+	launcher.Kind = approvalKindLauncher
+	_, created, err := st.Put(ctx, launcher)
+	require.NoError(t, err)
+	assert.True(t, created)
+
+	rec, err := st.Get(ctx, "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	assert.Nil(t, rec, "a launcher approval is not a steward binary approval")
+
+	_, created, err = st.Put(ctx, base)
+	require.NoError(t, err)
+	assert.True(t, created, "the steward binary approval is its own record")
+
+	rec, err = st.GetKind(ctx, approvalKindLauncher, "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, approvalKindLauncher, rec.Kind)
+	rec, err = st.Get(ctx, "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Empty(t, rec.Kind)
+
+	steward := stewardBinaryApprovalLookup{tenant: "default", version: "v1.0.0", platform: "linux", arch: "amd64", sha256: sha}
+	launch := steward
+	launch.kind = approvalKindLauncher
+	assert.True(t, strings.HasPrefix(approvalKeyFor(t, steward).Name, "binary-"))
+	assert.True(t, strings.HasPrefix(approvalKeyFor(t, launch).Name, "launcher-"))
+
+	// A launcher record filed under the steward binary key never satisfies the steward lookup.
+	forged, err := json.Marshal(launcher)
+	require.NoError(t, err)
+	require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key: approvalKeyFor(t, steward), Data: forged, Format: cfgconfig.ConfigFormatJSON,
+	}))
+	rec, err = st.Get(ctx, "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	assert.Nil(t, rec, "the record's kind is re-checked on read")
+}
+
+// approvalKeyFor returns the record key of l, failing the test when l's kind has none.
+func approvalKeyFor(t *testing.T, l stewardBinaryApprovalLookup) *cfgconfig.ConfigKey {
+	t.Helper()
+	key, ok := stewardBinaryApprovalKey(l)
+	require.True(t, ok, "kind %q has a key prefix", l.kind)
+	return key
+}
+
+// TestApprovalStoreRefusesUnknownKind: a kind without a key prefix is refused on write
+// and matches nothing on read; it never falls back to the steward binary record. The
+// steward binary key keeps the derivation records were written under.
+func TestApprovalStoreRefusesUnknownKind(t *testing.T) {
+	st, cs := newTestStewardBinaryApprovalStore(t)
+	ctx := context.Background()
+	sha := hexSHA256([]byte("unknown kind bytes"))
+	steward := StewardBinaryApproval{TenantID: "default", Version: "v1.0.0", Platform: "linux", Arch: "amd64", SHA256: sha, ApprovedBy: "alice"}
+
+	unknown := steward
+	unknown.Kind = "installer"
+	rec, created, err := st.Put(ctx, unknown)
+	require.ErrorIs(t, err, errStewardBinaryApprovalUnknownKind)
+	assert.False(t, created)
+	assert.Nil(t, rec)
+
+	got, err := st.Get(ctx, "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	assert.Nil(t, got, "a refused unknown kind wrote nothing into the steward binary slot")
+
+	// An approved steward binary is not visible through an unknown kind.
+	_, created, err = st.Put(ctx, steward)
+	require.NoError(t, err)
+	require.True(t, created)
+	got, err = st.GetKind(ctx, "installer", "default", "v1.0.0", "linux", "amd64", sha)
+	require.NoError(t, err)
+	assert.Nil(t, got, "an unknown kind matches nothing")
+
+	_, ok := stewardBinaryApprovalKey(stewardBinaryApprovalLookup{kind: "installer", tenant: "default", version: "v1.0.0", platform: "linux", arch: "amd64", sha256: sha})
+	assert.False(t, ok)
+
+	// The steward binary record lives under the key derived as before launchers existed.
+	h := sha256.New()
+	for _, part := range []string{"v1.0.0", "linux", "amd64", sha} {
+		h.Write([]byte(strconv.Itoa(len(part)) + ":" + part + "\x00"))
+	}
+	entry, err := cs.GetConfig(ctx, &cfgconfig.ConfigKey{TenantID: "default", Namespace: stewardBinaryApprovalNamespace, Name: "binary-" + hex.EncodeToString(h.Sum(nil))})
+	require.NoError(t, err)
+	assert.Contains(t, string(entry.Data), `"approved_by":"alice"`)
 }

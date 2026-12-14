@@ -284,7 +284,7 @@ type Manager struct {
 	// queue is the bounded write channel feeding the drain goroutine. When it is
 	// full, producers wait for capacity or their context cancellation; entries
 	// are never silently dropped.
-	queue chan *business.AuditEntry
+	queue chan queuedEntry
 
 	// flushReq / flushAck implement a channel-based rendezvous with drainLoop.
 	// A caller sends an ack-channel on flushReq, drainLoop empties the queue
@@ -393,7 +393,7 @@ func NewManager(store business.AuditStore, source string, opts ...managerOption)
 		writeCancel: writeCancel,
 		store:       store,
 		source:      source,
-		queue:       make(chan *business.AuditEntry, defaultQueueCapacity),
+		queue:       make(chan queuedEntry, defaultQueueCapacity),
 		flushReq:    make(chan chan struct{}),
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
@@ -467,8 +467,8 @@ func (m *Manager) drainRemaining() {
 	}
 }
 
-func (m *Manager) collectBatch(first *business.AuditEntry) []*business.AuditEntry {
-	batch := make([]*business.AuditEntry, 0, defaultDrainBatchSize)
+func (m *Manager) collectBatch(first queuedEntry) []queuedEntry {
+	batch := make([]queuedEntry, 0, defaultDrainBatchSize)
 	batch = append(batch, first)
 	for len(batch) < defaultDrainBatchSize {
 		select {
@@ -505,23 +505,34 @@ const (
 // entry is counted in m.lostEntries and logged at Error — RecordEvent already
 // returned successfully for it, so the loss can no longer reach the original
 // caller directly; Flush and Stop surface the cumulative count instead
-// (Issue #4098, AC9).
+// (Issue #4098, AC9). An entry from RecordEventDurable whose caller is still
+// waiting gets its own result instead and is not counted: that caller refuses
+// its change, so nothing is lost silently.
 //
 // Writes run under m.writeCtx: once Stop gives up waiting (its context expired),
 // an in-flight append is cancelled and the rest of the batch is counted as lost
 // without touching the store (Issue #6326).
-func (m *Manager) writeBatch(entries []*business.AuditEntry) {
+func (m *Manager) writeBatch(entries []queuedEntry) {
 	ctx := m.writeCtx
-	for _, entry := range entries {
+	for _, q := range entries {
 		var err error
 		if err = ctx.Err(); err == nil {
-			err = m.appendWithRetry(ctx, entry)
+			err = m.appendWithRetry(ctx, q.entry)
+		}
+		if q.waiter.deliver(err) {
+			if err != nil {
+				m.logger.Error("audit entry not stored; its caller refuses the change",
+					"error", logging.SanitizeLogValue(err.Error()),
+					"tenant_id", logging.SanitizeLogValue(q.entry.TenantID),
+				)
+			}
+			continue
 		}
 		if err != nil {
 			m.lostEntries.Add(1)
 			m.logger.Error("audit entry permanently lost after exhausting append retries",
 				"error", logging.SanitizeLogValue(err.Error()),
-				"tenant_id", logging.SanitizeLogValue(entry.TenantID),
+				"tenant_id", logging.SanitizeLogValue(q.entry.TenantID),
 			)
 		}
 	}
@@ -564,10 +575,46 @@ func (m *Manager) lostEntriesErr() error {
 	return fmt.Errorf("audit manager has permanently lost %d entries after exhausting append retries", n)
 }
 
+// queuedEntry is one entry on the write queue. waiter is nil for RecordEvent and
+// RecordBatch entries; RecordEventDurable sets it to receive this entry's result.
+type queuedEntry struct {
+	entry  *business.AuditEntry
+	waiter *writeWaiter
+}
+
+// writeWaiter hands one entry's write result from the drain goroutine to the
+// RecordEventDurable caller waiting for it. Exactly one side claims the entry:
+// the drain goroutine (deliver) or the caller that stops waiting (abandon).
+type writeWaiter struct {
+	claimed atomic.Bool
+	result  chan error // capacity 1, so deliver never blocks
+}
+
+func newWriteWaiter() *writeWaiter {
+	return &writeWaiter{result: make(chan error, 1)}
+}
+
+// deliver hands err to the waiting caller. It returns false when there is no
+// waiter or the caller has already stopped waiting.
+func (w *writeWaiter) deliver(err error) bool {
+	if w == nil || !w.claimed.CompareAndSwap(false, true) {
+		return false
+	}
+	w.result <- err
+	return true
+}
+
+// abandon marks the caller as no longer waiting. It returns false when the
+// drain goroutine has already claimed the entry; its result is then in, or
+// about to be in, w.result.
+func (w *writeWaiter) abandon() bool {
+	return w.claimed.CompareAndSwap(false, true)
+}
+
 // enqueue waits for bounded queue capacity, manager shutdown, or caller
 // cancellation. Backpressure is preferable to silently losing authorization
 // evidence; memory remains bounded by defaultQueueCapacity.
-func (m *Manager) enqueue(ctx context.Context, entry *business.AuditEntry) error {
+func (m *Manager) enqueue(ctx context.Context, entry *business.AuditEntry, waiter *writeWaiter) error {
 	select {
 	case <-m.stop:
 		return fmt.Errorf("audit manager is stopped")
@@ -575,7 +622,7 @@ func (m *Manager) enqueue(ctx context.Context, entry *business.AuditEntry) error
 	}
 
 	select {
-	case m.queue <- entry:
+	case m.queue <- queuedEntry{entry: entry, waiter: waiter}:
 		return nil
 	case <-m.stop:
 		return fmt.Errorf("audit manager is stopped")
@@ -584,10 +631,8 @@ func (m *Manager) enqueue(ctx context.Context, entry *business.AuditEntry) error
 	}
 }
 
-// RecordEvent records an audit event with automatic metadata generation.
-// The event is enqueued for asynchronous write; use Flush to wait for
-// pending events to reach the store.
-func (m *Manager) RecordEvent(ctx context.Context, event *AuditEventBuilder) error {
+// newEntry builds and validates the entry for one event.
+func (m *Manager) newEntry(event *AuditEventBuilder) (*business.AuditEntry, error) {
 	entry := &business.AuditEntry{
 		ID:        uuid.New().String(),
 		Timestamp: time.Now().UTC(),
@@ -598,10 +643,58 @@ func (m *Manager) RecordEvent(ctx context.Context, event *AuditEventBuilder) err
 	event.build(entry)
 
 	if err := m.validateEntry(entry); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+// RecordEvent records an audit event with automatic metadata generation.
+// The event is enqueued for asynchronous write; use Flush to wait for
+// pending events to reach the store. A write that fails later is counted as
+// lost, not returned here: a caller that must not apply a change before its
+// event is stored uses RecordEventDurable.
+func (m *Manager) RecordEvent(ctx context.Context, event *AuditEventBuilder) error {
+	entry, err := m.newEntry(event)
+	if err != nil {
 		return fmt.Errorf("audit validation failed: %w", err)
 	}
+	return m.enqueue(ctx, entry, nil)
+}
 
-	return m.enqueue(ctx, entry)
+// RecordEventDurable records an audit event and returns only after this entry
+// is stored or its write has failed. It goes through the same queue and drain
+// goroutine as RecordEvent, so the manager keeps one writer and the entry is
+// written after every entry queued before it.
+//
+// It returns nil only when the entry is in the store. Otherwise it returns the
+// validation, enqueue or append error, a context error when ctx ends first, or
+// an error when the manager stops before writing the entry. The answer is about
+// this entry only. An entry whose write failed while its caller waited is not
+// counted in the lost-entry total; the caller refuses its change. When ctx ends
+// first the entry may still be written later.
+func (m *Manager) RecordEventDurable(ctx context.Context, event *AuditEventBuilder) error {
+	entry, err := m.newEntry(event)
+	if err != nil {
+		return fmt.Errorf("audit validation failed: %w", err)
+	}
+	waiter := newWriteWaiter()
+	if err := m.enqueue(ctx, entry, waiter); err != nil {
+		return err
+	}
+	select {
+	case err := <-waiter.result:
+		return err
+	case <-ctx.Done():
+		if waiter.abandon() {
+			return fmt.Errorf("audit write not confirmed before the context ended: %w", ctx.Err())
+		}
+	case <-m.done:
+		if waiter.abandon() {
+			return fmt.Errorf("audit manager stopped before the entry was written")
+		}
+	}
+	// The drain goroutine claimed the entry first; its result is on the way.
+	return <-waiter.result
 }
 
 // RecordBatch records multiple audit events. Each event is enqueued individually;
@@ -613,25 +706,16 @@ func (m *Manager) RecordBatch(ctx context.Context, events []*AuditEventBuilder) 
 	entries := make([]*business.AuditEntry, len(events))
 
 	for i, event := range events {
-		entry := &business.AuditEntry{
-			ID:        uuid.New().String(),
-			Timestamp: time.Now().UTC(),
-			Source:    m.source,
-			Version:   "1.0",
-		}
-
-		event.build(entry)
-
-		if err := m.validateEntry(entry); err != nil {
+		entry, err := m.newEntry(event)
+		if err != nil {
 			return fmt.Errorf("audit validation failed for entry %d: %w", i, err)
 		}
-
 		entries[i] = entry
 	}
 
 	// Enqueue in order so the drain loop preserves batch ordering.
 	for i, entry := range entries {
-		if err := m.enqueue(ctx, entry); err != nil {
+		if err := m.enqueue(ctx, entry, nil); err != nil {
 			return fmt.Errorf("failed to enqueue entry %d: %w", i, err)
 		}
 	}

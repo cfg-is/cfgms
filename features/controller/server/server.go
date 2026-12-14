@@ -5479,10 +5479,11 @@ func registerHeartbeatRegistryBridge(logger logging.Logger, controlPlane control
 }
 
 // newHeartbeatRegistryBridgeHandler returns the heartbeat handler behind the
-// registry bridge. It also carries Layer-3 instrumentation: it records the
-// controller-side receipt cadence per steward and warns when a gap exceeds the
-// expected steward interval, so intermittent heartbeat loss is observable
-// without changing log levels.
+// registry bridge. It records the heartbeat's version and launcher identity in
+// the registry and the durable steward record. It also carries Layer-3
+// instrumentation: it records the controller-side receipt cadence per steward
+// and warns when a gap exceeds the expected steward interval, so intermittent
+// heartbeat loss is observable without changing log levels.
 func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService *service.ControllerService) func(context.Context, *controlplaneTypes.Heartbeat) error {
 	var heartbeatGapTracker sync.Map // stewardID -> time.Time (last receipt)
 	const heartbeatGapWarnThreshold = 45 * time.Second
@@ -5491,6 +5492,7 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 			return nil
 		}
 		recorded := controllerService.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp)
+		controllerService.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256)
 
 		now := time.Now()
 		if prev, ok := heartbeatGapTracker.Load(hb.StewardID); ok {

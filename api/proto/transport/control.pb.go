@@ -950,9 +950,16 @@ type Heartbeat struct {
 	ConnectionState string                 `protobuf:"bytes,9,opt,name=connection_state,json=connectionState,proto3" json:"connection_state,omitempty"` // steward connection state ("connected", "disconnected", "connecting", "reconnecting")
 	// Machine-readable reasons the steward is not healthy (empty when healthy).
 	// Steward-controlled and untrusted: the receiver re-truncates every field.
-	Reasons       []*HealthReason `protobuf:"bytes,11,rep,name=reasons,proto3" json:"reasons,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reasons []*HealthReason `protobuf:"bytes,11,rep,name=reasons,proto3" json:"reasons,omitempty"`
+	// Identity of the launcher supervising the steward. Both are empty for a
+	// steward that is not launcher-managed and for older stewards. The version is
+	// empty under launchers that predate reporting it; the sha256 is the lowercase
+	// hex SHA-256 of the launcher binary, empty when it could not be read.
+	// Steward-controlled and untrusted: the receiver bounds and validates both.
+	LauncherVersion string `protobuf:"bytes,12,opt,name=launcher_version,json=launcherVersion,proto3" json:"launcher_version,omitempty"`
+	LauncherSha256  string `protobuf:"bytes,13,opt,name=launcher_sha256,json=launcherSha256,proto3" json:"launcher_sha256,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Heartbeat) Reset() {
@@ -1053,6 +1060,20 @@ func (x *Heartbeat) GetReasons() []*HealthReason {
 		return x.Reasons
 	}
 	return nil
+}
+
+func (x *Heartbeat) GetLauncherVersion() string {
+	if x != nil {
+		return x.LauncherVersion
+	}
+	return ""
+}
+
+func (x *Heartbeat) GetLauncherSha256() string {
+	if x != nil {
+		return x.LauncherSha256
+	}
+	return ""
 }
 
 // HealthReason explains one reason a steward reports a non-healthy status.
@@ -1259,7 +1280,7 @@ const file_transport_control_proto_rawDesc = "" +
 	"\bseverity\x18\b \x01(\x0e2\x19.cfgms.transport.SeverityR\bseverity\x1a:\n" +
 	"\fDetailsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xee\x04\n" +
 	"\tHeartbeat\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1b\n" +
@@ -1271,7 +1292,9 @@ const file_transport_control_proto_rawDesc = "" +
 	"\bdna_hash\x18\a \x01(\tR\adnaHash\x12'\n" +
 	"\x0factive_sessions\x18\b \x01(\x05R\x0eactiveSessions\x12)\n" +
 	"\x10connection_state\x18\t \x01(\tR\x0fconnectionState\x127\n" +
-	"\areasons\x18\v \x03(\v2\x1d.cfgms.transport.HealthReasonR\areasons\x1a:\n" +
+	"\areasons\x18\v \x03(\v2\x1d.cfgms.transport.HealthReasonR\areasons\x12)\n" +
+	"\x10launcher_version\x18\f \x01(\tR\x0flauncherVersion\x12'\n" +
+	"\x0flauncher_sha256\x18\r \x01(\tR\x0elauncherSha256\x1a:\n" +
 	"\fMetricsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\n" +

@@ -192,6 +192,13 @@ message Heartbeat {
   // Machine-readable reasons the steward is not healthy (empty when healthy).
   // Steward-controlled and untrusted: the receiver re-truncates every field.
   repeated HealthReason reasons = 11;
+  // Identity of the launcher supervising the steward. Both are empty for a
+  // steward that is not launcher-managed and for older stewards. The version is
+  // empty under launchers that predate reporting it; the sha256 is the lowercase
+  // hex SHA-256 of the launcher binary, empty when it could not be read.
+  // Steward-controlled and untrusted: the receiver bounds and validates both.
+  string launcher_version = 12;
+  string launcher_sha256 = 13;
 }
 
 // HealthReason explains one reason a steward reports a non-healthy status.
