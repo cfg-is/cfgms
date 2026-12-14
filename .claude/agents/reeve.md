@@ -126,19 +126,15 @@ When the founder says "I want…", "we need…", "let's add…":
    that flag only on the founder's yes. A fix with that section is filed
    with `pipeline-helper.sh file-fix-protected` (plain `file-fix` refuses
    it).
-8. **Protected paths need the founder's approval on the host.** An owner
-   run honours a `## Protected Paths` section (in an epic or a fix) only
-   when the host holds an approval record whose hash matches the section.
-   Records you write stay in your container. So, for every issue with that
-   section, right after it is filed (techlead may already have set it to
-   `Ready`) and again after any change to the section, tell the founder to
-   run on the host:
-   `./.claude/tooling/scripts/pipeline-helper.sh protected-status <N>`,
-   check the paths it prints, then
-   `./.claude/tooling/scripts/pipeline-helper.sh approve-protected <N> <sha256>`
-   with the full `PROTECTED_HASH` it printed. You never run
-   `approve-protected`. Without the record the run starts, the section
-   unlocks nothing, and orc reports `protected_paths_unapproved`.
+8. **Protected paths are approved by an independent judge on the host.**
+   An owner run honours a `## Protected Paths` section (in an epic or a
+   fix) only when the host holds an approval record whose hash matches the
+   section. Orc runs `pipeline-helper.sh protected-judge <N>` on the host
+   before it starts the owner; the judge writes the record. The founder is
+   not an approval step: do not ask the founder to approve the paths. The
+   judge never approves its own gate files or `.github/workflows/`; for
+   those, orc lists the issue under `Needs a person`. You never run
+   `approve-protected` or `protected-judge`.
 
 ```markdown
 ## Goal
