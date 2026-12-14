@@ -6,9 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,8 +16,6 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/secrets/interfaces"
-	"github.com/cfgis/cfgms/pkg/secrets/providers/steward"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -181,35 +176,6 @@ func TestScriptStepConfig_ExecutionContextField(t *testing.T) {
 	assert.Equal(t, script.ExecutionContextLoggedInUser, cfg.ExecutionContext)
 }
 
-// TestScriptNode_Execute_WiresExecutionContext verifies that the ExecutionContext from
-// ScriptStepConfig flows through ScriptNode.Execute to the script executor. Exercises
-// the production code path at script_node.go:218 (ExecutionContext: n.config.ExecutionContext).
-func TestScriptNode_Execute_WiresExecutionContext(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	config := &ScriptStepConfig{
-		InlineScript:      "echo hello",
-		Shell:             shell,
-		Timeout:           10 * time.Second,
-		ExecutionContext:  script.ExecutionContextSystem,
-		WaitForCompletion: false,
-		Devices:           []string{"test-device"},
-	}
-	node := NewScriptNode("test-node", "Test Script", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "test-device")
-
-	output, err := node.Execute(context.Background(), workflow.NodeInput{})
-
-	require.NoError(t, err, "Execute with system execution context must succeed")
-	assert.True(t, output.Success, "system execution context must produce a successful output")
-	require.NotNil(t, output.Data, "output must contain result data")
-	assert.Contains(t, output.Data, "execution_id", "output data must include execution_id")
-}
-
 // TestParseScriptStepConfig_ExecutionContextPassedToScriptConfig verifies that the
 // ExecutionContext parsed from the step config is wired through to ScriptConfig.
 // This exercises the path: parseScriptStepConfig → ScriptStepConfig.ExecutionContext
@@ -236,45 +202,6 @@ func TestParseScriptStepConfig_ExecutionContextPassedToScriptConfig(t *testing.T
 }
 
 // --- Secret injection tests (Issue #601) ---
-
-// newTestStore returns a real StewardSecretStore in a temp directory.
-// Skips the test when /etc/machine-id is absent (containers without platform identity).
-func newTestStore(t *testing.T) interfaces.SecretStore {
-	t.Helper()
-	if _, err := os.Stat("/etc/machine-id"); os.IsNotExist(err) {
-		t.Skip("skipping: /etc/machine-id not available (required for platform key derivation on Linux)")
-	}
-	provider := &steward.StewardProvider{}
-	store, err := provider.CreateSecretStore(map[string]interface{}{
-		"secrets_dir": filepath.Join(t.TempDir(), "secrets"),
-	})
-	require.NoError(t, err)
-	return store
-}
-
-// TestScriptNode_SetSecretStore verifies that SetSecretStore wires the secret
-// store field on ScriptNode so it is available during execution.
-func TestScriptNode_SetSecretStore(t *testing.T) {
-	store := newTestStore(t)
-
-	node := NewScriptNode("id", "name", &ScriptStepConfig{}, nil, nil)
-	assert.Nil(t, node.secretStore, "secretStore must be nil before SetSecretStore")
-
-	node.SetSecretStore(store)
-	assert.Equal(t, store, node.secretStore, "SetSecretStore must assign the store to the node field")
-}
-
-// TestScriptStepExecutor_SetSecretStore verifies that SetSecretStore stores the
-// reference on the executor so it is propagated to created script nodes.
-func TestScriptStepExecutor_SetSecretStore(t *testing.T) {
-	store := newTestStore(t)
-
-	executor := NewScriptStepExecutor(nil, nil)
-	assert.Nil(t, executor.secretStore, "secretStore must be nil before SetSecretStore")
-
-	executor.SetSecretStore(store)
-	assert.Equal(t, store, executor.secretStore, "SetSecretStore must assign the store to the executor field")
-}
 
 // TestParseScriptStepConfig_SecretBindings verifies that parseScriptStepConfig
 // correctly deserialises secret_bindings from a raw map.
@@ -1062,7 +989,7 @@ func TestScriptNode_QueuedStepWithoutTenantQueuesNothing(t *testing.T) {
 	f := newQueuedPinFixture(t, "lib")
 	node := f.node(queuedStepConfig(""), f.repo, "")
 
-	output, err := node.executeQueued(context.Background(), workflow.NodeInput{}, []string{"device-1"})
+	output, err := node.executeQueued(context.Background(), workflow.NodeInput{}, []fleet.StewardResult{{ID: "device-1"}})
 	require.Error(t, err)
 	assert.False(t, output.Success)
 	assert.Equal(t, 0, f.queue.GetQueueDepth("device-1"))
@@ -1337,31 +1264,6 @@ func TestScriptNode_Execute_ExecutionContextInQueue(t *testing.T) {
 		"ExecutionContext must be carried into the queue entry")
 }
 
-// TestScriptNode_Execute_NilQueue_InlineFallback verifies that when executionQueue is nil,
-// the existing inline execution path is used unchanged (backward compatibility).
-func TestScriptNode_Execute_NilQueue_InlineFallback(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	config := &ScriptStepConfig{
-		InlineScript: "echo fallback",
-		Shell:        shell,
-		Timeout:      10 * time.Second,
-		Devices:      []string{"fallback-device"},
-	}
-	// No queue set — executionQueue is nil.
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "fallback-device")
-
-	output, err := node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err, "nil queue must fall through to inline execution without error")
-	assert.True(t, output.Success, "inline execution must succeed")
-	assert.Contains(t, output.Data, "execution_id", "inline path must return execution_id")
-}
-
 // TestScriptStepExecutor_ExecuteStep_WorkflowRunIDPropagated verifies that
 // variables["workflow_run_id"] and variables["workflow_name"] from the step variables
 // map are propagated into input.Context and then into queue entry metadata.
@@ -1450,147 +1352,6 @@ func (t *inMemoryTracker) QueryByWorkflowRun(_ context.Context, workflowRunID st
 		}
 	}
 	return out, nil
-}
-
-// TestScriptNode_Execute_InlinePath_WritesTrackingRecord verifies that the
-// inline execution path writes exactly one ExecutionRecord per device when the
-// execution reaches a terminal state.
-func TestScriptNode_Execute_InlinePath_WritesTrackingRecord(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	tracker := &inMemoryTracker{}
-
-	config := &ScriptStepConfig{
-		InlineScript: "echo tracking",
-		Shell:        shell,
-		Devices:      []string{"device-track-1", "device-track-2"},
-		Timeout:      10 * time.Second,
-	}
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "device-track-1", "device-track-2")
-	node.SetExecutionTracker(tracker)
-
-	_, err := node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err)
-
-	assert.Len(t, tracker.records, 2, "one tracking record per device must be written")
-
-	deviceIDs := make(map[string]bool)
-	for _, r := range tracker.records {
-		deviceIDs[r.DeviceID] = true
-		assert.NotEmpty(t, r.ExecutionID, "ExecutionID must be set")
-		assert.NotEmpty(t, r.State, "State must be set")
-		assert.False(t, r.CompletedAt.IsZero(), "CompletedAt must be set")
-	}
-	assert.True(t, deviceIDs["device-track-1"], "record for device-track-1 must be written")
-	assert.True(t, deviceIDs["device-track-2"], "record for device-track-2 must be written")
-}
-
-// TestScriptNode_Execute_InlinePath_DeviceView verifies that QueryByDevice on
-// the tracker returns correct records for the requested device only.
-func TestScriptNode_Execute_InlinePath_DeviceView(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	tracker := &inMemoryTracker{}
-
-	config := &ScriptStepConfig{
-		InlineScript: "echo device-view",
-		Shell:        shell,
-		Devices:      []string{"dev-a", "dev-b"},
-		Timeout:      10 * time.Second,
-	}
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "dev-a", "dev-b")
-	node.SetExecutionTracker(tracker)
-
-	_, err := node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err)
-
-	byDevA, err := tracker.QueryByDevice(context.Background(), "dev-a", 10)
-	require.NoError(t, err)
-	require.Len(t, byDevA, 1, "QueryByDevice must return exactly one record for dev-a")
-	assert.Equal(t, "dev-a", byDevA[0].DeviceID)
-
-	byDevB, err := tracker.QueryByDevice(context.Background(), "dev-b", 10)
-	require.NoError(t, err)
-	require.Len(t, byDevB, 1, "QueryByDevice must return exactly one record for dev-b")
-	assert.Equal(t, "dev-b", byDevB[0].DeviceID)
-}
-
-// TestScriptNode_Execute_InlinePath_WorkflowContextPropagated verifies that
-// workflow_run_id and workflow_name from input.Context flow into the tracking
-// record, while ad-hoc executions have empty WorkflowRunID.
-func TestScriptNode_Execute_InlinePath_WorkflowContextPropagated(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	tracker := &inMemoryTracker{}
-
-	config := &ScriptStepConfig{
-		InlineScript: "echo wf-ctx",
-		Shell:        shell,
-		Devices:      []string{"dev-wf"},
-		Timeout:      10 * time.Second,
-	}
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "dev-wf")
-	node.SetExecutionTracker(tracker)
-
-	input := workflow.NodeInput{
-		Context: map[string]interface{}{
-			"workflow_run_id": "wf-run-ctx-1",
-			"workflow_name":   "my-workflow",
-		},
-	}
-	_, err := node.Execute(context.Background(), input)
-	require.NoError(t, err)
-
-	require.Len(t, tracker.records, 1)
-	assert.Equal(t, "wf-run-ctx-1", tracker.records[0].WorkflowRunID,
-		"WorkflowRunID must be populated from input.Context")
-	assert.Equal(t, "my-workflow", tracker.records[0].WorkflowName,
-		"WorkflowName must be populated from input.Context")
-}
-
-// TestScriptNode_Execute_InlinePath_AdHocHasEmptyWorkflowRunID verifies that
-// ad-hoc (non-workflow) executions produce tracking records with empty WorkflowRunID.
-func TestScriptNode_Execute_InlinePath_AdHocHasEmptyWorkflowRunID(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	tracker := &inMemoryTracker{}
-
-	config := &ScriptStepConfig{
-		InlineScript: "echo adhoc",
-		Shell:        shell,
-		Devices:      []string{"dev-adhoc"},
-		Timeout:      10 * time.Second,
-	}
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "dev-adhoc")
-	node.SetExecutionTracker(tracker)
-
-	// No Context set — ad-hoc execution
-	_, err := node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err)
-
-	require.Len(t, tracker.records, 1)
-	assert.Equal(t, "", tracker.records[0].WorkflowRunID,
-		"ad-hoc execution must produce empty WorkflowRunID")
 }
 
 // TestScriptNode_Execute_QueuePath_WritesTrackingRecord verifies that the queue
@@ -1696,43 +1457,6 @@ func TestScriptNode_Execute_QueuePath_WorkflowRunView(t *testing.T) {
 		assert.Equal(t, "wf-run-multi", r.WorkflowRunID,
 			"all records must carry the workflow run ID")
 	}
-}
-
-// TestScriptNode_Execute_InlinePath_ExactlyOneRecordPerDevice verifies that
-// even if Execute is called multiple times for the same node (recurring workflow),
-// each invocation writes exactly one record per device (no monitor duplication).
-func TestScriptNode_Execute_InlinePath_ExactlyOneRecordPerDevice(t *testing.T) {
-	shell := script.ShellBash
-	if runtime.GOOS == "windows" {
-		shell = script.ShellPowerShell
-	}
-
-	monitor := script.NewExecutionMonitor()
-	tracker := &inMemoryTracker{}
-
-	config := &ScriptStepConfig{
-		InlineScript: "echo once",
-		Shell:        shell,
-		Devices:      []string{"dev-once"},
-		Timeout:      10 * time.Second,
-	}
-	node := NewScriptNode("id", "name", config, nil, monitor)
-	wireTenantFleet(node, "test-tenant", "dev-once")
-	node.SetExecutionTracker(tracker)
-
-	// First execution
-	_, err := node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err)
-
-	// Second execution (different ExecutionID, same device)
-	_, err = node.Execute(context.Background(), workflow.NodeInput{})
-	require.NoError(t, err)
-
-	// Two records must exist — one per Execute call — not deduplicated across runs
-	// because each run produces a distinct ExecutionID.
-	records, err := tracker.QueryByDevice(context.Background(), "dev-once", 10)
-	require.NoError(t, err)
-	assert.Len(t, records, 2, "each Execute invocation must produce exactly one record per device")
 }
 
 // TestScriptNode_Execute_LibraryRunCarriesTenantID verifies a library run queued by
@@ -2779,4 +2503,25 @@ func TestScriptNode_PublishedStepWithoutBindingRefused(t *testing.T) {
 
 		assert.Contains(t, msg, "does not bind script")
 	})
+}
+
+// TestScriptNode_Execute_NoQueue_Refuses verifies a script step with no execution
+// queue is refused: the controller never runs a script itself.
+func TestScriptNode_Execute_NoQueue_Refuses(t *testing.T) {
+	monitor := script.NewExecutionMonitor()
+	config := &ScriptStepConfig{
+		InlineScript: "echo refused",
+		Shell:        script.ShellBash,
+		Timeout:      10 * time.Second,
+		Devices:      []string{"no-queue-device"},
+	}
+	node := NewScriptNode("id", "name", config, nil, monitor)
+	wireTenantFleet(node, "test-tenant", "no-queue-device")
+
+	output, err := node.Execute(context.Background(), workflow.NodeInput{})
+	require.Error(t, err)
+	assert.False(t, output.Success)
+	assert.Contains(t, output.Error, "no execution queue is configured")
+	assert.Contains(t, output.Error, "runs only through the execution queue")
+	assert.Empty(t, monitor.ListExecutions(""), "a refused step starts no execution")
 }

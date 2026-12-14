@@ -496,6 +496,8 @@ echo "$CFGMS_PARAM_INSTALL_PATH"
 Write-Output $env:CFGMS_PARAM_INSTALL_PATH
 ```
 
+Declared parameters of a library script, including those bound to a DNA path (`dna_path` or an admin binding), are resolved by the controller from the target device's DNA when the run or workflow step is queued, and reach the script as `CFGMS_PARAM_<NAME_UPPER>` (see `script.ParamEnvVarName`). The controller never changes the script text.
+
 Secret params on Windows use `CFGMS_SECRET_` to avoid logging the value via Event 4688 command-line auditing. On Unix shells, secrets use a bare uppercase name (`<NAME_UPPER>`) following the 12-factor convention.
 
 ## Documentation

@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 )
 
 // relayPowerShellScript calls Invoke-CfgApi three times through the relay: a GET
@@ -79,4 +81,19 @@ func TestScriptRelayWire_WindowsPowerShell51HelperReportsStatus(t *testing.T) {
 	fx.requireSeenRequest(t, 1, "POST", "/api/v1/y", `{"a":1}`, out)
 	fx.requireSeenRequest(t, 2, "POST", "/api/v1/z", `{"b":[1,2]}`, out)
 	require.Len(t, fx.seenRequests(), 3, out)
+}
+
+// TestExecuteScriptHandler_LibraryParameters_PowerShellEnvVar proves a library
+// script's parameters reach Windows PowerShell 5.1 as CFGMS_PARAM_<NAME>
+// environment variables, with spaces and quotes in the value intact.
+func TestExecuteScriptHandler_LibraryParameters_PowerShellEnvVar(t *testing.T) {
+	events, _ := runParamScript(t, "powershell", paramProbeBody(), map[string]interface{}{
+		"script_id":  "lib-1",
+		"parameters": map[string]interface{}{"target_host": "a b'c"},
+	})
+	require.Nil(t, firstEventOfType(events, cpTypes.EventCommandFailed))
+	done := firstEventOfType(events, cpTypes.EventScriptCompleted)
+	require.NotNil(t, done)
+	require.Equal(t, 0, done.Details["exit_code"])
+	require.Equal(t, "V[a b'c]", strings.TrimRight(done.Details["stdout"].(string), "\r\n"))
 }

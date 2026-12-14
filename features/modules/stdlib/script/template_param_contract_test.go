@@ -81,7 +81,7 @@ func stripTemplateFunctionBodies(content string) string {
 //   - reading $1/$2 at the top level is permanently broken on the real execution
 //     path, because no positional argument is ever passed;
 //   - a bare `$PARAM_NAME` token in the script text is the shape a
-//     text-substituting caller (ParameterInjector.InjectParameters) replaces with
+//     text-substituting caller (a former text-injecting caller) replaces with
 //     the parameter value before execution, turning an attacker-controlled value
 //     into literal shell source.
 //

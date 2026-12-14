@@ -443,12 +443,7 @@ func checkParamValue(decl script.ScriptParameter, value string) *paramRefusal {
 	if !paramMatchesType(decl.Type, value) {
 		return &paramRefusal{"param_type_mismatch", "A param value does not match the declared type"}
 	}
-	if len(decl.AllowedValues) > 0 {
-		for _, allowed := range decl.AllowedValues {
-			if value == allowed {
-				return nil
-			}
-		}
+	if !decl.AllowsValue(value) {
 		return &paramRefusal{"param_value_not_allowed", "A param value is not among the allowed values"}
 	}
 	return nil
