@@ -1388,17 +1388,19 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 	// pending forever even though the device lock is released, reproducing the very
 	// stall this handler exists to fix (Issue #1995, root cause B3). The run-sink
 	// update and grant consumption below therefore run regardless of ack success.
-	if err := d.queue.AcknowledgeCompletion(executionID, deviceID, state, result); err != nil {
+	ackErr := d.queue.AcknowledgeCompletion(executionID, deviceID, state, result)
+	if ackErr != nil {
 		d.logger.Error("Failed to acknowledge completion; recording terminal outcome anyway",
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(executionID),
-			"error", logging.SanitizeLogValue(err.Error()))
+			"error", logging.SanitizeLogValue(ackErr.Error()))
 	} else {
 		d.logger.Info("Script execution completed",
 			"device_id", logging.SanitizeLogValue(deviceID),
 			"execution_id", logging.SanitizeLogValue(executionID),
 			"state", state)
 	}
+	shouldRetry = d.retryAfterAck(deviceID, executionID, ackErr, shouldRetry)
 
 	if shouldRetry && meta.origQE != nil {
 		d.requeueIdempotent(deviceID, meta)
@@ -1411,6 +1413,34 @@ func (d *Dispatcher) handleCompletionEvent(ctx context.Context, event *controlpl
 
 	d.finishCompletion(executionID, deviceID)
 	return nil
+}
+
+// retryAfterAck reports whether a failed execution is still re-queued once its
+// acknowledgement returned ackErr. A failed acknowledgement keeps the retry only
+// while the entry is still active (queued or dispatched, for example after a
+// dispatch-timeout requeue). An entry that is no longer active was ended
+// elsewhere, such as by a steward refusal (HandleUnrecordedRejection) that
+// cancelled it after the completion metadata was captured; an entry whose state
+// cannot be read is treated the same way, so the execution is never sent again.
+func (d *Dispatcher) retryAfterAck(deviceID, executionID string, ackErr error, shouldRetry bool) bool {
+	if !shouldRetry || ackErr == nil {
+		return shouldRetry
+	}
+	active, err := d.queue.ActiveEntryState(deviceID, executionID)
+	switch {
+	case err != nil:
+		d.logger.Warn("Not retrying failed execution: its queue entry state could not be read",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	case active == "":
+		d.logger.Info("Not retrying failed execution: its queue entry is no longer active",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(executionID))
+		return false
+	}
+	return true
 }
 
 // completionMeta is the run-tracking metadata of a queue entry, captured before
