@@ -200,6 +200,8 @@ tenant. Markers are read with `GET /api/v1/monitoring/markers`.
 | `rollout_credential_created` | A rollout credential is minted (principal, key id, expiry) |
 | `steward_binary_auto_approved` | The rollout credential publishes a binary and it is approved automatically |
 | `steward_binary.approve` | A person approves a published binary |
+| `launcher_auto_approved` | The rollout credential publishes a launcher and it is approved automatically |
+| `launcher.approve` | A person approves a published launcher |
 | `unattended_rollout_refused` | The rollout credential is refused on a gated route (principal, route, reason) |
 | `rollout_started` | A rollout starts |
 | `rollout_completed` | A rollout completes |

@@ -28,6 +28,7 @@ var machineAllowedCases = []machineAllowedCase{
 	{http.MethodPut, "/api/v1/installer/artifacts/{platform}/{arch}", "/api/v1/installer/artifacts/linux/amd64", "installer", "upload", "installer:upload", true},
 	{http.MethodDelete, "/api/v1/installer/artifacts/{platform}/{arch}", "/api/v1/installer/artifacts/linux/amd64", "installer", "delete", "installer:delete", true},
 	{http.MethodPost, "/api/v1/installer/steward-binaries/{version}/{platform}/{arch}", "/api/v1/installer/steward-binaries/v1/linux/amd64", "installer", "publish:steward", "installer:publish:steward", true},
+	{http.MethodPost, "/api/v1/installer/launchers/{version}/{platform}/{arch}", "/api/v1/installer/launchers/v1/linux/amd64", "installer", "publish:steward", "installer:publish:steward", true},
 	{http.MethodPost, "/api/v1/rollout", "/api/v1/rollout", "installer", "dispatch:steward", "installer:dispatch:steward", true},
 	{http.MethodPost, "/api/v1/stewards/upgrade", "/api/v1/stewards/upgrade", "installer", "dispatch:steward", "installer:dispatch:steward", true},
 	{http.MethodPost, "/api/v1/rollout/{rollout_id}/halt", "/api/v1/rollout/r1/halt", "installer", "dispatch:steward", "installer:dispatch:steward", false},

@@ -19,6 +19,7 @@ const (
 	gateRouteStartRollout    = "POST /api/v1/rollout"
 	gateRouteDispatchUpgrade = "POST /api/v1/stewards/upgrade"
 	gateRoutePublishBinary   = "POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}"
+	gateRoutePublishLauncher = "POST /api/v1/installer/launchers/{version}/{platform}/{arch}"
 )
 
 // refuseUnattendedRollout is the gate for the routes that start a rollout, dispatch an

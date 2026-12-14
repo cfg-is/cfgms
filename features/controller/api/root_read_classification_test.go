@@ -126,6 +126,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/installer/artifacts":                                    {rootReadCrossing, ""},
 	"/api/v1/installer/artifacts/{platform}/{arch}":                  {rootReadCrossing, ""},
 	"/api/v1/installer/steward-binaries/{version}/{platform}/{arch}": {rootReadSharedReference, "steward binaries are published to the fleet-wide namespace"},
+	"/api/v1/installer/launchers/{version}/{platform}/{arch}":        {rootReadSharedReference, "launchers are published to the fleet-wide namespace"},
 	"/api/v1/jobs":                                                   {rootReadCrossing, ""},
 	"/api/v1/jobs/{id}":                                              {rootReadCrossing, ""},
 	"/api/v1/modules":                                                {rootReadSharedReference, "module catalogue is one fleet-wide approval decision with no owning tenant"},
