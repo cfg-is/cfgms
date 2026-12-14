@@ -358,35 +358,35 @@ func TestNewRelay_IgnoresPlantedPredictablePath(t *testing.T) {
 	assert.Empty(t, entries, "planted directory must not receive the socket")
 }
 
-func TestCheckSocketDir(t *testing.T) {
+func TestCheckPrivateDir(t *testing.T) {
 	base := t.TempDir()
 
 	good := filepath.Join(base, "good")
 	require.NoError(t, os.Mkdir(good, 0700))
 	require.NoError(t, os.Chmod(good, 0700))
-	assert.NoError(t, checkSocketDir(good))
+	assert.NoError(t, checkPrivateDir(good))
 
 	loose := filepath.Join(base, "loose")
 	require.NoError(t, os.Mkdir(loose, 0700))
 	require.NoError(t, os.Chmod(loose, 0755))
-	assert.Error(t, checkSocketDir(loose), "mode other than 0700 must be refused")
+	assert.Error(t, checkPrivateDir(loose), "mode other than 0700 must be refused")
 
 	link := filepath.Join(base, "link")
 	require.NoError(t, os.Symlink(good, link))
-	assert.Error(t, checkSocketDir(link), "symlink must be refused")
+	assert.Error(t, checkPrivateDir(link), "symlink must be refused")
 
 	file := filepath.Join(base, "file")
 	require.NoError(t, os.WriteFile(file, nil, 0600))
-	assert.Error(t, checkSocketDir(file), "non-directory must be refused")
+	assert.Error(t, checkPrivateDir(file), "non-directory must be refused")
 
-	assert.Error(t, checkSocketDir(filepath.Join(base, "missing")))
+	assert.Error(t, checkPrivateDir(filepath.Join(base, "missing")))
 
 	// A directory owned by another user is refused (needs root to create).
 	if os.Getuid() == 0 {
 		other := filepath.Join(base, "other")
 		require.NoError(t, os.Mkdir(other, 0700))
 		require.NoError(t, os.Chown(other, 12345, -1))
-		assert.Error(t, checkSocketDir(other), "foreign-owned directory must be refused")
+		assert.Error(t, checkPrivateDir(other), "foreign-owned directory must be refused")
 	}
 }
 

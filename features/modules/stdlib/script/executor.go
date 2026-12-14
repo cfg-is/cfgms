@@ -255,8 +255,9 @@ func (e *Executor) buildCommand(ctx context.Context) (*exec.Cmd, func(), error) 
 }
 
 // windowsStagingMu serializes securing the Windows staging base and creating a
-// script in it, and removing a staged script: EnsureAdminOnlyDir walks the
-// whole tree below the base, and a concurrent removal would race that walk.
+// script or a staging directory (NewStagingDir) in it, and removing either:
+// EnsureAdminOnlyDir walks the whole tree below the base, and a concurrent
+// removal would race that walk.
 var windowsStagingMu sync.Mutex
 
 // scriptStagingBase returns the directory this executor stages scripts in.

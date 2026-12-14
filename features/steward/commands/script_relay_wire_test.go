@@ -43,11 +43,12 @@ type relaySeenRequest struct {
 }
 
 type relayWireFx struct {
-	t       *testing.T
-	signer  signature.Signer
-	key     *rsa.PrivateKey
-	h       *Handler
-	answers map[string]relayAnswer // by request path
+	t         *testing.T
+	helperDir string // the handler's ScriptHelperDir
+	signer    signature.Signer
+	key       *rsa.PrivateKey
+	h         *Handler
+	answers   map[string]relayAnswer // by request path
 
 	mu       sync.Mutex
 	events   []*cpTypes.Event
@@ -59,13 +60,14 @@ func newRelayWireFx(t *testing.T, answers map[string]relayAnswer) *relayWireFx {
 	t.Helper()
 	signer, verifier := newTestSignerVerifier(t)
 	key := sigTestRSAKey(t)
-	fx := &relayWireFx{t: t, signer: signer, key: key, answers: answers}
+	fx := &relayWireFx{t: t, signer: signer, key: key, answers: answers, helperDir: t.TempDir()}
 	h, err := New(&Config{
-		StewardID:    "steward-test",
-		OnStatus:     fx.onStatus,
-		Logger:       newTestLogger(t),
-		Verifier:     verifier,
-		ReplayWindow: 5 * time.Minute,
+		StewardID:       "steward-test",
+		ScriptHelperDir: fx.helperDir,
+		OnStatus:        fx.onStatus,
+		Logger:          newTestLogger(t),
+		Verifier:        verifier,
+		ReplayWindow:    5 * time.Minute,
 		SigningConfig: script.ModuleSigningConfig{
 			TrustMode: script.TrustModeTrustedKeys,
 			TrustedKeys: []script.TrustedKeyEntry{{

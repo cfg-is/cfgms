@@ -12,30 +12,31 @@ import (
 	"syscall"
 )
 
-// checkSocketDir refuses a socket directory that another local user could have
-// prepared: a symlink, a non-directory, a directory owned by someone other than
-// the effective user, or one whose mode is not exactly 0700. It uses Lstat so a
-// symlink is never followed.
-func checkSocketDir(dir string) error {
+// checkPrivateDir refuses a directory another local user could have prepared:
+// a symlink, a non-directory, a directory owned by someone other than the
+// effective user, or one whose mode is not exactly 0700. It uses Lstat so a
+// symlink is never followed. It guards the socket directory and the helper
+// directories (newHelperDir).
+func checkPrivateDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("stat socket dir: %w", err)
+		return fmt.Errorf("stat private dir: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("socket dir %q is a symlink", dir)
+		return fmt.Errorf("private dir %q is a symlink", dir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("socket dir %q is not a directory", dir)
+		return fmt.Errorf("private dir %q is not a directory", dir)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("socket dir %q: ownership unavailable", dir)
+		return fmt.Errorf("private dir %q: ownership unavailable", dir)
 	}
 	if int(st.Uid) != os.Geteuid() {
-		return fmt.Errorf("socket dir %q is not owned by the current user", dir)
+		return fmt.Errorf("private dir %q is not owned by the current user", dir)
 	}
 	if info.Mode().Perm() != 0700 {
-		return fmt.Errorf("socket dir %q has mode %o, want 0700", dir, info.Mode().Perm())
+		return fmt.Errorf("private dir %q has mode %o, want 0700", dir, info.Mode().Perm())
 	}
 	return nil
 }
@@ -52,7 +53,7 @@ func initSocket(r *Relay) error {
 	if err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
-	if err := checkSocketDir(sockDir); err != nil {
+	if err := checkPrivateDir(sockDir); err != nil {
 		_ = os.Remove(sockDir)
 		return err
 	}

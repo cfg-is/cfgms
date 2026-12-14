@@ -5,7 +5,11 @@
 package commands
 
 import (
+	"encoding/hex"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,13 +18,13 @@ import (
 )
 
 // relayHelperScript calls cfgms_api twice through the relay, then once with an
-// unreachable socket, printing each call's return code and CFGMS_API_STATUS.
+// unreachable socket, printing each call's return code.
 const relayHelperScript = `cfgms_api GET /api/v1/x
 rc=$?
-printf '\nRC1=%s STATUS1=%s\n' "$rc" "$CFGMS_API_STATUS"
+printf '\nRC1=%s\n' "$rc"
 cfgms_api POST /api/v1/y -d '{"a":1}'
 rc=$?
-printf '\nRC2=%s STATUS2=%s\n' "$rc" "$CFGMS_API_STATUS"
+printf '\nRC2=%s\n' "$rc"
 CFGMS_API_SOCKET=/nonexistent-cfgms-dir/api.sock
 cfgms_api GET /api/v1/x
 rc=$?
@@ -33,7 +37,7 @@ printf 'RC3=%s\n' "$rc"
 // is refused with return code 2 before anything is sent.
 const relayHelperStrictScript = `rc=0
 cfgms_api POST /api/v1/y -d '{"a":1}' || rc=$?
-printf '\nRC2=%s STATUS2=%s\n' "$rc" "$CFGMS_API_STATUS"
+printf '\nRC2=%s\n' "$rc"
 rc=0
 cfgms_api 'GET /x' /api/v1/x || rc=$?
 printf 'RC4=%s\n' "$rc"
@@ -50,31 +54,48 @@ printf 'RC7=%s\n' "$rc"
 CFGMS_API_SOCKET=/nonexistent-cfgms-dir/api.sock
 rc=0
 cfgms_api GET /api/v1/x || rc=$?
-printf 'RC3=%s STATUS3=%s\n' "$rc" "$CFGMS_API_STATUS"
+printf 'RC3=%s\n' "$rc"
 echo END
 `
+
+// relayUnixShells are the shells the cfgms_api helper serves, with the
+// interpreter path the executor runs each with. A shell whose interpreter is
+// not installed is skipped; /bin/sh is dash on Debian and Ubuntu.
+var relayUnixShells = []struct{ shell, path, strict string }{
+	{"bash", "/bin/bash", "set -euo pipefail\n"},
+	{"sh", "/bin/sh", "set -eu\n"},
+	{"zsh", "/bin/zsh", "set -eu\n"},
+}
+
+// requireRelayShell skips when curl or the shell's interpreter is absent.
+func requireRelayShell(t *testing.T, path string) {
+	t.Helper()
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("cfgms_api relays through curl, which is not installed on this host")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("%s is not installed on this host", path)
+	}
+}
 
 // TestScriptRelayWire_ShellHelperUnderSetEU proves the helper keeps its return
 // codes under set -eu (and pipefail in bash) and refuses a method or path that
 // would break the HTTP request line.
 func TestScriptRelayWire_ShellHelperUnderSetEU(t *testing.T) {
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("cfgms_api relays through curl, which is not installed on this host")
-	}
-	strict := map[string]string{"bash": "set -euo pipefail\n", "sh": "set -eu\n"}
-	for _, shell := range []string{"bash", "sh"} {
-		t.Run(shell, func(t *testing.T) {
+	for _, sh := range relayUnixShells {
+		t.Run(sh.shell, func(t *testing.T) {
+			requireRelayShell(t, sh.path)
 			fx := newRelayWireFx(t, map[string]relayAnswer{
 				"/api/v1/y": {status: 403, body: `{"error":"forbidden"}`},
 			})
-			completed := fx.run(t, shell, strict[shell]+relayHelperStrictScript, "exec-relay-strict-"+shell)
+			completed := fx.run(t, sh.shell, sh.strict+relayHelperStrictScript, "exec-relay-strict-"+sh.shell)
 			out := fx.scriptOutput(completed)
 
 			require.Equal(t, 0, completed.Details["exit_code"], out)
 			require.Equal(t,
-				`{"error":"forbidden"}`+"\nRC2=22 STATUS2=403\n"+
+				`{"error":"forbidden"}`+"\nRC2=22\n"+
 					"RC4=2\nRC5=2\nRC6=2\nRC7=2\n"+
-					"RC3=7 STATUS3=0\nEND\n",
+					"RC3=7\nEND\n",
 				completed.Details["stdout"], out)
 			fx.requireSeenRequest(t, 0, "POST", "/api/v1/y", `{"a":1}`, out)
 			require.Len(t, fx.seenRequests(), 1, "refused calls must not reach the relay\n%s", out)
@@ -84,26 +105,23 @@ func TestScriptRelayWire_ShellHelperUnderSetEU(t *testing.T) {
 
 // TestScriptRelayWire_ShellHelperReportsStatus runs a library script whose
 // cfgms_api calls are answered 200 and 403 by the test controller: the bodies are
-// printed, the calls return 0 and 22, CFGMS_API_STATUS holds the status, an
-// unreachable relay returns curl's own code (7), and the controller saw the
-// method, path and body the script sent.
+// printed, the calls return 0 and 22, an unreachable relay returns curl's own
+// code (7), and the controller saw the method, path and body the script sent.
 func TestScriptRelayWire_ShellHelperReportsStatus(t *testing.T) {
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("cfgms_api relays through curl, which is not installed on this host")
-	}
-	for _, shell := range []string{"bash", "sh"} {
-		t.Run(shell, func(t *testing.T) {
+	for _, sh := range relayUnixShells {
+		t.Run(sh.shell, func(t *testing.T) {
+			requireRelayShell(t, sh.path)
 			fx := newRelayWireFx(t, map[string]relayAnswer{
 				"/api/v1/x": {status: 200, body: `{"items":[1,2]}`},
 				"/api/v1/y": {status: 403, body: `{"error":"forbidden"}`},
 			})
-			completed := fx.run(t, shell, relayHelperScript, "exec-relay-wire-"+shell)
+			completed := fx.run(t, sh.shell, relayHelperScript, "exec-relay-wire-"+sh.shell)
 			out := fx.scriptOutput(completed)
 
 			require.Equal(t, 0, completed.Details["exit_code"], out)
 			require.Equal(t,
-				`{"items":[1,2]}`+"\nRC1=0 STATUS1=200\n"+
-					`{"error":"forbidden"}`+"\nRC2=22 STATUS2=403\n"+
+				`{"items":[1,2]}`+"\nRC1=0\n"+
+					`{"error":"forbidden"}`+"\nRC2=22\n"+
 					"RC3=7\n",
 				completed.Details["stdout"], out)
 
@@ -111,6 +129,83 @@ func TestScriptRelayWire_ShellHelperReportsStatus(t *testing.T) {
 			fx.requireSeenRequest(t, 1, "POST", "/api/v1/y", `{"a":1}`, out)
 			require.Len(t, fx.seenRequests(), 2, out)
 		})
+	}
+}
+
+// relayHelperLocationScript prints where cfgms_api resolves and the PATH the
+// script got.
+const relayHelperLocationScript = `printf 'HELPER=%s\n' "$(command -v cfgms_api)"
+printf 'PATH=%s\n' "$PATH"
+`
+
+// TestScriptRelayWire_HelperOnPathThenRemoved proves cfgms_api reaches the script
+// through PATH only: it resolves to the file in a private helper directory in
+// the handler's ScriptHelperDir (never the temporary directory the script is
+// staged in), that directory is first on PATH with the steward's own PATH after
+// it unchanged, and the directory is gone when the run is done.
+func TestScriptRelayWire_HelperOnPathThenRemoved(t *testing.T) {
+	for _, sh := range relayUnixShells {
+		t.Run(sh.shell, func(t *testing.T) {
+			if _, err := os.Stat(sh.path); err != nil {
+				t.Skipf("%s is not installed on this host", sh.path)
+			}
+			fx := newRelayWireFx(t, nil)
+			completed := fx.run(t, sh.shell, relayHelperLocationScript, "exec-relay-path-"+sh.shell)
+			out := fx.scriptOutput(completed)
+			require.Equal(t, 0, completed.Details["exit_code"], out)
+
+			lines := map[string]string{}
+			stdout, _ := completed.Details["stdout"].(string)
+			for _, line := range strings.Split(stdout, "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					lines[k] = v
+				}
+			}
+			helper := lines["HELPER"]
+			require.Equal(t, "cfgms_api", filepath.Base(helper), out)
+			dir := filepath.Dir(helper)
+			require.Equal(t, fx.helperDir, filepath.Dir(dir), "the helper directory is in the handler's ScriptHelperDir\n%s", out)
+			require.True(t, strings.HasPrefix(filepath.Base(dir), "cfgms-api-"), out)
+			require.Equal(t, dir+":"+os.Getenv("PATH"), lines["PATH"], "the helper directory goes first and the inherited PATH follows unchanged\n%s", out)
+
+			_, err := os.Lstat(dir)
+			require.True(t, os.IsNotExist(err), "the helper directory %q must be removed when the run is done", dir)
+		})
+	}
+}
+
+// selfDumpScripts are library script bodies that print their own file as hex
+// with od: with a trailing newline, without one, with CRLF line ends and with
+// UTF-8 text. The CR of each CRLF line ends a comment, so the shell never sees
+// it in a command.
+var selfDumpScripts = map[string]string{
+	"trailing newline":    "od -An -tx1 -v < \"$0\"\n",
+	"no trailing newline": "od -An -tx1 -v < \"$0\"",
+	"crlf":                "# first line\r\nod -An -tx1 -v < \"$0\" #\r\n# last line\r\n",
+	"utf-8":               "# caf\u00e9 \u2713\nod -An -tx1 -v < \"$0\"\n",
+}
+
+// TestScriptRelayWire_ScriptTextUnchanged proves a library script with a relay
+// runs byte for byte as the command carried it: the script reads its own file
+// and prints it, and the bytes equal the content sent.
+func TestScriptRelayWire_ScriptTextUnchanged(t *testing.T) {
+	if _, err := exec.LookPath("od"); err != nil {
+		t.Skip("od is not installed on this host")
+	}
+	for _, sh := range relayUnixShells[:2] {
+		for name, content := range selfDumpScripts {
+			t.Run(sh.shell+"/"+name, func(t *testing.T) {
+				fx := newRelayWireFx(t, nil)
+				completed := fx.run(t, sh.shell, content, "exec-relay-bytes-"+sh.shell)
+				out := fx.scriptOutput(completed)
+				require.Equal(t, 0, completed.Details["exit_code"], out)
+
+				stdout, _ := completed.Details["stdout"].(string)
+				got, err := hex.DecodeString(strings.Join(strings.Fields(stdout), ""))
+				require.NoError(t, err, out)
+				require.Equal(t, []byte(content), got, "the shell must run exactly the bytes the command carried\n%s", out)
+			})
+		}
 	}
 }
 
