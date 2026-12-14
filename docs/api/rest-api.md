@@ -4311,11 +4311,17 @@ The start is refused, and no rollout record is created, in these cases:
 |---|---|---|
 | `403` | `UNATTENDED_ROLLOUTS_DISABLED` | The caller is a rollout credential and the cell's [unattended-rollouts setting](#unattended-rollout-setting) is off. |
 | `503` | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | The caller is a rollout credential and the unattended-rollouts setting cannot be read (the setting store is missing or the read fails). The controller refuses rather than treat the setting as either value. |
+| `403` | `NOT_APPROVED` | A (platform, arch) pair reported by stewards in the tenant scope has no approved steward binary for `target_version`. The check looks first at the binary stored for the steward's own tenant: the pair is covered when that binary has an approval record for the SHA-256 the controller recomputes from the stored content or, when that binary is absent or not approved, when the `default` binary has one. A missing binary, or a platform or arch outside the supported set (`linux`, `windows`, `darwin`; `amd64`, `arm64`), counts as not approved. The message names the version, platform and arch that have no approved binary. |
+| `503` | `FLEET_QUERY_UNAVAILABLE` | The fleet query is not configured, or the fleet query for the stewards in the tenant scope failed, so the controller cannot tell which binaries the rollout would reach. |
+| `503` | `BINARY_STORE_UNAVAILABLE` | Binary storage is not available, so no stored binary can be checked. |
+| `503` | `APPROVAL_UNAVAILABLE` | The steward binary approval store is missing, or reading a stored binary or its approval record failed. The message is `Steward binary approval status unavailable`. |
 | `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is assigned to any deployment ring. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
 | `500` | `RING_QUERY_ERROR` | The fleet query that counts ring members failed. |
 | `500` | `NO_RINGS` | No deployment rings are configured. |
 
 The `403` `UNATTENDED_ROLLOUTS_DISABLED` and `503` `UNATTENDED_ROLLOUTS_UNAVAILABLE` refusals apply only to a rollout credential. The controller identifies the credential by the kind recorded on the key, not by its permission list; every other principal, including an API key that holds the same permissions, is not affected by the setting. Each of these two refusals is audited as `unattended_rollout_refused` with the principal, the route and the reason.
+
+The approved-binary check (`NOT_APPROVED` and the three `503` refusals after it) runs after the unattended-rollouts check and before the ring checks. It queries the fleet first; when the tenant scope matches no steward, or no matched steward has reported its platform and arch, there is nothing to check and the start goes on to the ring checks. The check fails closed: an unavailable fleet query, binary store or approval store, or a failed read of a stored binary or its approval record, refuses with `503` and is never read as approved.
 
 A rollout that starts with members and then finds no steward in any ring by its final ring ends `halted` with an error, not `completed`. It is audited as `rollout_auto_halted` with `halt_reason_class` `no_ring_members`, and no `rollout_completed` event or marker is written. A single empty ring among rings that have members still passes its health gate.
 
