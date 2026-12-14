@@ -32,8 +32,8 @@
 //                origin/develop and, on PASS, creates the fix issue at Ready.
 //
 // REPRODUCIBLE: deterministic orchestration, always verifies origin/develop
-// (never a local checkout), same epic -> same process. Report-only by default;
-// close and remediate are separate opt-in flags.
+// (the local checkout only when HEAD equals origin/develop), same epic -> same
+// process. Report-only by default; close and remediate are separate opt-in flags.
 //
 // args:
 //   epic:        number   — audit ONE epic; omit to sweep every open epic
@@ -207,19 +207,33 @@ const TL_SCHEMA = {
 }
 
 // ── prompts ──────────────────────────────────────────────────────────────────
-const ORIGIN = 'ALWAYS verify against `origin/develop`, never a local checkout. Run `git fetch origin develop --quiet` first; read code with `git show origin/develop:<path>` or grep a fresh checkout of that ref. A symbol merely existing is not proof it is implemented — read the body and look for stubs (ErrNotImplemented, panic("TODO"), bare `return nil`, empty handlers).'
+const ORIGIN = `ALWAYS verify against \`origin/develop\`. Run \`git fetch origin develop\` first (exactly that, no extra flags). Then run \`git rev-parse HEAD\` and \`git rev-parse origin/develop\` as two separate calls and compare the results. If they are equal, the local checkout is at origin/develop: search and read it with the Grep, Glob and Read tools. If they differ, do not trust the local checkout: read each file with \`git cat-file -p origin/develop:<path>\` (one file per call), and list a directory with \`git cat-file -p origin/develop:<dir>\` to find paths, walking down one level per call. A symbol merely existing is not proof it is implemented — read the body and look for stubs (ErrNotImplemented, panic("TODO"), bare \`return nil\`, empty handlers).
+
+Tool rules (you run unattended; a command that asks for approval stalls the audit forever):
+- One simple command per Bash call.
+- No \`rm\`.
+- No \`cd\` with \`&&\`.
+- No \`;\` or \`&&\` chains.
+- No pipes (\`|\`).
+- No \`>\` redirects.
+- No \`git archive\` or \`tar\` into a scratch folder; use Grep/Glob/Read or \`git cat-file -p origin/develop:<path>\`.
+- No \`go test\`, \`make\` or other long builds.
+- For GitHub, use only \`gh issue view --repo cfg-is/cfgms <N> --json <fields>\` (\`--repo cfg-is/cfgms\` directly after \`gh issue view\`; it also reads pull requests) and \`gh issue list --repo cfg-is/cfgms ...\`.`
 
 const scopePrompt = (e) => `Scope epic #${e.number} ("${e.title}") for a completeness audit.
 
 ${ORIGIN}
 
-1. Read the epic body: \`gh issue view ${e.number} --repo cfg-is/cfgms --json body,title\`.
+1. Read the epic body: \`gh issue view --repo cfg-is/cfgms ${e.number} --json body,title\`.
 2. Distill the epic's INTENT — the desired end-state / capability it promises (1-3 sentences), not a restatement of its tasks.
 3. Extract concrete ACCEPTANCE CRITERIA (from the epic body AND from each sub-issue's own acceptance criteria).
-4. Enumerate SUB-ISSUES via GraphQL subIssues (number, title, state, and — crucially — whether each CLOSED one was closed by a MERGED PR vs won't-do/dedup/manual):
-   \`gh api graphql -f query='query($id:ID!){node(id:$id){... on Issue{subIssues(first:50){nodes{number title state closedByPullRequestsReferences(first:5){nodes{number mergedAt}}}}}}}' -f id="<EPIC_NODE_ID>"\` (get the node id from \`gh issue view ${e.number} --json id\`).
-5. Find UNLINKED drafts: decomposition drafts or project items that reference this epic (search issue/PR/project text for "#${e.number}" or the epic title) but are NOT in the sub-issue list — these carry success criteria the sub-issue count misses.
-6. List the MERGED PRs that delivered this epic's work.
+4. Enumerate SUB-ISSUES (number, title, state, and — crucially — whether each CLOSED one was closed by a MERGED PR vs won't-do/dedup/manual), one call at a time:
+   a. \`gh issue view --repo cfg-is/cfgms ${e.number} --json subIssues\` gives each sub-issue's number, title and state.
+   b. For each CLOSED sub-issue: \`gh issue view --repo cfg-is/cfgms <SUB> --json stateReason,closedByPullRequestsReferences\`.
+   c. For each PR number in \`closedByPullRequestsReferences\`: \`gh issue view --repo cfg-is/cfgms <PR> --json state\`. A merged pull request answers \`"state":"MERGED"\` (\`closedByPullRequestsReferences\` itself carries no merge time).
+   A sub-issue is delivered by a merged PR (deliveredByMergedPR=true) ONLY when at least one of its closing PRs has state \`MERGED\`. A CLOSED sub-issue with no closing PR, or whose closing PRs are all not MERGED, is not delivered by a merged PR.
+5. Find UNLINKED drafts: decomposition drafts or project items that reference this epic (search issue text for "#${e.number}" or the epic title, e.g. \`gh issue list --repo cfg-is/cfgms --state all --search "${e.number}" --json number,title,state\`, and read candidates with \`gh issue view --repo cfg-is/cfgms <N> --json body,title,state\`) but are NOT in the sub-issue list — these carry success criteria the sub-issue count misses.
+6. List the MERGED PRs that delivered this epic's work (including the closing PRs from step 4c whose state is MERGED).
 
 Return the structured scope. Be exhaustive on acceptanceCriteria and unlinkedDrafts — those are where false-"done" hides.`
 
@@ -330,8 +344,8 @@ Return {line: <your final TECHLEAD_ line verbatim>, issue: <the issue number on 
 phase('Discover')
 const discovered = await agent(
   targetEpic
-    ? `Run \`git fetch origin develop --quiet\`, then \`gh issue view ${targetEpic} --repo cfg-is/cfgms --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" (put the GraphQL node id in nodeId). If it is closed or not an epic, return {"epics":[]} and say why in your text.`
-    : `Run \`git fetch origin develop --quiet\`, then \`gh issue list --repo cfg-is/cfgms --label epic --state open --json number,title,id --limit 100\`. Return every open epic (map the id field to nodeId).`,
+    ? `Run \`git fetch origin develop\`, then, as a separate call, \`gh issue view --repo cfg-is/cfgms ${targetEpic} --json number,title,id,state,labels\`. Return it as a one-element epics array ONLY if it is state OPEN and labeled "epic" (put the GraphQL node id in nodeId). If it is closed or not an epic, return {"epics":[]} and say why in your text.`
+    : `Run \`git fetch origin develop\`, then, as a separate call, \`gh issue list --repo cfg-is/cfgms --label epic --state open --json number,title,id --limit 100\`. Return every open epic (map the id field to nodeId).`,
   { label: 'discover-epics', phase: 'Discover', schema: EPIC_LIST_SCHEMA, agentType: 'general-purpose' },
 )
 
