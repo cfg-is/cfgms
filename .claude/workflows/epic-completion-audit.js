@@ -38,7 +38,9 @@
 // args:
 //   epic:        number   — audit ONE epic; omit to sweep every open epic
 //   close:       boolean  — default false (dry-run). true => post the closeout
-//                           comment and `gh issue close` epics judged COMPLETE.
+//                           comment with `pipeline-helper.sh comment` and close the
+//                           epic with the covered `gh api -X PATCH` form, for epics
+//                           judged COMPLETE.
 //   remediate:   boolean  — default false. true => fix bodies are written for
 //                           INCOMPLETE epics and techlead files the ones that pass.
 //   founderNotes:object   — { "<epic#>": "architectural decision the author writes TO" }.
@@ -288,14 +290,15 @@ If COMPLETE, write a closeoutComment (markdown) that cites the concrete per-crit
 
 const closePrompt = (epic, verdict) => `Close epic #${epic.number} ("${epic.title}") — it passed the completion audit as COMPLETE.
 
-Post the closeout comment, then close the issue:
-1. Write the following to a temp file and post it: \`gh issue comment ${epic.number} --repo cfg-is/cfgms --body-file <file>\`.
-   Comment body:
----
+Post the closeout comment, then close the issue. Do these steps in this order. Run each command in its own Bash call, exactly as written: no \`cd\` prefix, no \`&&\`, \`;\` or pipe, no extra flag and no other order of arguments. Any other form is not covered by the allow rules and stops on an approval prompt.
+1. With the Write tool (not a shell redirect or heredoc), write the comment body to \`.pipeline-scratch/audit/closeout-${epic.number}.md\` (repo-relative). The body is every line between the BEGIN and END lines below, without those two lines. If the file already exists, Read it first so the Write tool replaces it. If the Write fails, stop and report the error.
+   BEGIN CLOSEOUT COMMENT
 ${verdict.closeoutComment || 'Epic completion audit: COMPLETE. All acceptance criteria verified against origin/develop.'}
----
-2. \`gh issue close ${epic.number} --repo cfg-is/cfgms --reason completed\`
-Report CLOSED:${epic.number} on success.`
+   END CLOSEOUT COMMENT
+2. Post it: \`./.claude/tooling/scripts/pipeline-helper.sh comment ${epic.number} .pipeline-scratch/audit/closeout-${epic.number}.md\`
+   Check that the output contains COMMENTED:${epic.number}. If it does not, or the command exits non-zero, stop: do not close the epic, and report the error instead.
+3. Close the epic: \`gh api -X PATCH repos/cfg-is/cfgms/issues/${epic.number} -f state=closed -f state_reason=completed\`
+4. Report CLOSED:${epic.number} only after the command in step 3 exited 0. On any failure in steps 1 to 3, answer with the error text alone: do not repeat, quote or mention the success token from this step anywhere in your answer.`
 
 const authorPrompt = (epic, bundle, verdict, note) => {
   const { scope } = bundle
