@@ -199,6 +199,13 @@ message Heartbeat {
   // Steward-controlled and untrusted: the receiver bounds and validates both.
   string launcher_version = 12;
   string launcher_sha256 = 13;
+  // State of the most recent launcher change on the steward, read from the
+  // launcher-change markers: "pending", "committed" or "rolled_back", empty when
+  // there is none, when the steward is not launcher-managed and for older
+  // stewards. launcher_change_version is the target version of that change.
+  // Steward-controlled and untrusted: the receiver bounds and validates both.
+  string launcher_change_state = 14;
+  string launcher_change_version = 15;
 }
 
 // HealthReason explains one reason a steward reports a non-healthy status.

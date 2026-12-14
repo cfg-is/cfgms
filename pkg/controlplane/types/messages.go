@@ -388,6 +388,17 @@ type Heartbeat struct {
 	// read, and from older stewards. Steward-controlled, so untrusted at the
 	// controller.
 	LauncherSHA256 string `json:"launcher_sha256,omitempty"`
+
+	// LauncherChangeState is the state of the most recent launcher change on the
+	// steward: "pending", "committed" or "rolled_back". Empty when there is none,
+	// for a steward that is not launcher-managed and from older stewards.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherChangeState string `json:"launcher_change_state,omitempty"`
+
+	// LauncherChangeVersion is the target version of that change. Empty when
+	// LauncherChangeState is empty. Steward-controlled, so untrusted at the
+	// controller.
+	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
 }
 
 // Limits on HealthReason content. Reasons are untrusted input at the controller.

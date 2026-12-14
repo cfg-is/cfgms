@@ -316,6 +316,63 @@ func TestStewardStatusCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("prints launcher change line forms", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, want string
+			absent     bool
+			data       map[string]interface{}
+		}{
+			{"pending", "Launcher change:  pending (v1.4.0)", false, map[string]interface{}{"id": "steward-abc123", "launcher_change_state": "pending", "launcher_change_version": "v1.4.0"}},
+			{"committed", "Launcher change:  committed (v1.4.0)", false, map[string]interface{}{"id": "steward-abc123", "launcher_change_state": "committed", "launcher_change_version": "v1.4.0"}},
+			{"rolled back", "Launcher change:  rolled back (v1.4.0)", false, map[string]interface{}{"id": "steward-abc123", "launcher_change_state": "rolled_back", "launcher_change_version": "v1.4.0"}},
+			{"no version", "Launcher change:  committed\n", false, map[string]interface{}{"id": "steward-abc123", "launcher_change_state": "committed"}},
+			{"none", "Launcher change:", true, map[string]interface{}{"id": "steward-abc123", "launcher_version": "v1.4.0"}},
+		} {
+			data := tc.data
+			innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": data})
+			})
+			server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+			origURL, origInsecure := stewardURL, stewardTLSInsecure
+			t.Cleanup(func() {
+				server.Close()
+				stewardURL, stewardTLSInsecure = origURL, origInsecure
+			})
+			stewardURL = server.URL
+			stewardTLSInsecure = true
+			output := captureStdout(t, func() {
+				require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+			})
+			if tc.absent {
+				assert.NotContains(t, output, tc.want, tc.name)
+			} else {
+				assert.Contains(t, output, tc.want, tc.name)
+			}
+		}
+	})
+
+	t.Run("json includes launcher change fields", func(t *testing.T) {
+		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{
+				"id": "steward-abc123", "launcher_change_state": "rolled_back", "launcher_change_version": "v1.4.0"}})
+		})
+		server := httptest.NewServer(wrapWithResolve(t, "steward-abc123", innerHandler))
+		defer server.Close()
+		origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
+		t.Cleanup(func() {
+			stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = origURL, origInsecure, origJSON
+		})
+		stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = server.URL, true, true
+
+		output := captureStdout(t, func() {
+			require.NoError(t, runStewardStatus(stewardStatusCmd, []string{"steward-abc123"}))
+		})
+		assert.Contains(t, output, `"launcher_change_state": "rolled_back"`)
+		assert.Contains(t, output, `"launcher_change_version": "v1.4.0"`)
+	})
+
 	t.Run("json includes key protection fields", func(t *testing.T) {
 		innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

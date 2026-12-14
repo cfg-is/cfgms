@@ -26,6 +26,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
+	cfgversion "github.com/cfgis/cfgms/pkg/version"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -81,10 +82,13 @@ var launcherIdentityRewriteJitter = func(stewardID string) time.Duration {
 	return time.Duration(h.Sum64()%span)*time.Millisecond - launcherIdentityRewriteJitterMax
 }
 
-// launcherIdentity is a steward's reported launcher version and binary hash.
+// launcherIdentity is a steward's reported launcher version and binary hash,
+// and the state and target version of its most recent launcher change.
 type launcherIdentity struct {
-	version string
-	sha256  string
+	version       string
+	sha256        string
+	changeState   string
+	changeVersion string
 }
 
 // launcherIdentityState is this node's last persistence attempt for one
@@ -245,6 +249,13 @@ type StewardInfo struct {
 	LauncherVersion string
 	LauncherSHA256  string
 
+	// LauncherChangeState and LauncherChangeVersion are the state ("pending",
+	// "committed", "rolled_back") and target version of the most recent launcher
+	// change the steward reported, set alongside the launcher identity. Empty
+	// when none was reported.
+	LauncherChangeState   string
+	LauncherChangeVersion string
+
 	// Tags holds the controller-assigned tags for this steward (Issue #3494).
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
 	// existing callers of the latter see nil.
@@ -381,31 +392,7 @@ func (s *ControllerService) LoadFromStorage(ctx context.Context) error {
 
 		// DNA data is loaded from the flat store. GetLatestByDeviceID is used here
 		// for DNA only, not for tenant resolution (Issue #3324).
-		var dna *common.DNA
-		var storedAt time.Time
-		var status string
-		if s.dnaStorage != nil {
-			record, err := s.dnaStorage.GetLatestByDeviceID(ctx, deviceID)
-			if err != nil {
-				s.logger.Warn("Failed to load DNA for device from storage",
-					"device_id", logging.SanitizeLogValue(deviceID),
-					"error", logging.SanitizeLogValue(err.Error()))
-			}
-
-			if record != nil {
-				dna = record.DNA
-				storedAt = record.StoredAt
-				status = record.Status
-				// Fallback: devices registered before the device_tenant migration may
-				// have no mapping entry yet. The SQL migration seeds device_tenant from
-				// dna_history on first startup, so this path only applies during the
-				// narrow window between a dna_history write and a controller restart
-				// (e.g. SetDeviceTenant failed or the process crashed after Store).
-				if tenantID == "" {
-					tenantID = record.TenantID
-				}
-			}
-		}
+		dna, storedAt, status, tenantID := s.warmLoadDNA(ctx, deviceID, tenantID)
 
 		// Merge StewardStore data for this device. StewardStore is the authoritative
 		// source for lifecycle status (Issue #3403): decommission only writes to
@@ -425,25 +412,36 @@ func (s *ControllerService) LoadFromStorage(ctx context.Context) error {
 			continue
 		}
 
-		if dna == nil {
-			dna = &common.DNA{Id: deviceID}
-		}
-
-		s.stewards[deviceID] = &StewardInfo{
-			ID:              deviceID,
-			TenantID:        tenantID,
-			Version:         facts.version,
-			DNA:             dna,
-			LastHeartbeat:   storedAt,
-			Status:          status,
-			Metrics:         make(map[string]string),
-			LauncherVersion: facts.launcher.version,
-			LauncherSHA256:  facts.launcher.sha256,
-		}
+		facts.tenantID, facts.status, facts.storedAt = tenantID, status, storedAt
+		s.stewards[deviceID] = facts.stewardInfo(deviceID, dna)
 	}
 
 	s.logger.Info("Steward registry warm-load complete", "loaded", len(allDevices))
 	return nil
+}
+
+// warmLoadDNA reads the latest stored DNA for a device during warm-load. The
+// tenant resolved from the device_tenant mapping is returned unchanged unless it
+// is empty and the DNA record names one (devices registered before the
+// device_tenant migration, until the SQL migration seeds it on first startup).
+func (s *ControllerService) warmLoadDNA(ctx context.Context, deviceID, tenantID string) (dna *common.DNA, storedAt time.Time, status, tenant string) {
+	tenant = tenantID
+	if s.dnaStorage == nil {
+		return nil, storedAt, "", tenant
+	}
+	record, err := s.dnaStorage.GetLatestByDeviceID(ctx, deviceID)
+	if err != nil {
+		s.logger.Warn("Failed to load DNA for device from storage",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if record == nil {
+		return nil, storedAt, "", tenant
+	}
+	if tenant == "" {
+		tenant = record.TenantID
+	}
+	return record.DNA, record.StoredAt, record.Status, tenant
 }
 
 // StorageReady is the controller's real-state readiness check: a bounded
@@ -1207,44 +1205,108 @@ func healthReasonsEqual(a, b []business.HealthReasonRecord) bool {
 }
 
 // RecordLauncherIdentity records the launcher identity a steward reported in a
-// heartbeat. Both values are steward-controlled: the version is valid when it
-// is at most maxVersionLen bytes of printable ASCII, the hash when it is 64 hex
-// digits (stored lowercase). The update is all-or-nothing: a heartbeat with a
-// non-empty but invalid value changes nothing. A heartbeat that carries neither
-// (a bare steward, or an older one) also changes nothing, so the last reported
-// identity stays. Otherwise the pair is mirrored onto the registry entry and
-// written to the durable record when it differs from what this node last wrote,
-// or when that write is older than launcherIdentityRewriteInterval (jittered
-// per steward). A failed write, or one that found no durable record, is retried
-// after launcherIdentityRetryBackoff.
-func (s *ControllerService) RecordLauncherIdentity(stewardID, launcherVersion, launcherSHA256 string) {
-	id := launcherIdentity{
-		version: validLauncherVersion(launcherVersion),
-		sha256:  validLauncherSHA256(launcherSHA256),
-	}
-	if (launcherVersion != "" && id.version == "") || (launcherSHA256 != "" && id.sha256 == "") {
-		s.logger.Debug("Dropping heartbeat launcher identity with an invalid value",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return
-	}
-	if id == (launcherIdentity{}) {
+// heartbeat. All values are steward-controlled and validated: a version is valid
+// when it is at most maxVersionLen bytes of printable ASCII, the hash when it is
+// 64 hex digits (stored lowercase).
+//
+// The identity (version and hash) and the launcher change status (state and
+// target version) are independent. The identity follows an all-or-nothing rule:
+// a heartbeat with a non-empty but invalid identity value leaves the stored
+// identity alone, one that carries neither value also leaves it, and one that
+// carries either replaces both. The change status is replaced only by a
+// heartbeat carrying a non-empty valid state (one of the launcher change states
+// with a semantic target version, or none): an empty state keeps the stored
+// status, so an older steward or a transient marker read error cannot wipe it,
+// and an invalid change drops only the change fields. The result is mirrored
+// onto the registry entry and written to the durable record when it differs from
+// what this node last wrote, or when that write is older than
+// launcherIdentityRewriteInterval (jittered per steward). A failed write, or one
+// that found no durable record, is retried after launcherIdentityRetryBackoff.
+func (s *ControllerService) RecordLauncherIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) {
+	parts := s.validHeartbeatIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion)
+	if parts == (launcherIdentity{}) {
 		return
 	}
 
 	s.mu.Lock()
 	if info, ok := s.stewards[stewardID]; ok {
-		info.LauncherVersion, info.LauncherSHA256 = id.version, id.sha256
+		cur := launcherIdentity{info.LauncherVersion, info.LauncherSHA256, info.LauncherChangeState, info.LauncherChangeVersion}.overlay(parts)
+		info.LauncherVersion, info.LauncherSHA256 = cur.version, cur.sha256
+		info.LauncherChangeState, info.LauncherChangeVersion = cur.changeState, cur.changeVersion
 	}
 	s.mu.Unlock()
 
-	s.persistLauncherIdentity(stewardID, id)
+	s.persistLauncherIdentity(stewardID, parts)
+}
+
+// overlay returns id with the parts present in p replacing it: the identity pair
+// when p carries a version or a hash, the change pair when p carries a state.
+func (id launcherIdentity) overlay(p launcherIdentity) launcherIdentity {
+	if p.version != "" || p.sha256 != "" {
+		id.version, id.sha256 = p.version, p.sha256
+	}
+	if p.changeState != "" {
+		id.changeState, id.changeVersion = p.changeState, p.changeVersion
+	}
+	return id
+}
+
+// validHeartbeatIdentity returns the valid parts of a heartbeat's launcher
+// values: the identity pair when both are valid, the change pair when it is
+// valid. A part that is absent or invalid is left empty. Invalid parts are
+// logged with sanitized values.
+func (s *ControllerService) validHeartbeatIdentity(stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) launcherIdentity {
+	var parts launcherIdentity
+	v, h := validLauncherVersion(launcherVersion), validLauncherSHA256(launcherSHA256)
+	if (launcherVersion != "" && v == "") || (launcherSHA256 != "" && h == "") {
+		s.logger.Debug("Dropping heartbeat launcher identity with an invalid value",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+	} else {
+		parts.version, parts.sha256 = v, h
+	}
+	if state, cv, ok := validLauncherChange(changeState, changeVersion); ok {
+		parts.changeState, parts.changeVersion = state, cv
+	} else {
+		s.logger.Debug("Dropping heartbeat launcher change with an invalid value",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"state", logging.SanitizeLogValue(changeState),
+			"version", logging.SanitizeLogValue(changeVersion))
+	}
+	return parts
+}
+
+// validLauncherChange validates a reported launcher change. An empty state with
+// an empty version is valid and means "none reported"; a version without a
+// state, an unknown state, or a version that is not a semantic version within
+// maxVersionLen is invalid.
+func validLauncherChange(state, changeVersion string) (string, string, bool) {
+	if state == "" {
+		return "", "", changeVersion == ""
+	}
+	if validLauncherChangeState(state) == "" {
+		return "", "", false
+	}
+	if changeVersion != "" && (len(changeVersion) > maxVersionLen || !cfgversion.IsSemantic(changeVersion)) {
+		return "", "", false
+	}
+	return state, changeVersion, true
+}
+
+// validLauncherChangeState returns s when it is a launcher change state a
+// steward reports, otherwise "".
+func validLauncherChangeState(s string) string {
+	switch s {
+	case "pending", "committed", "rolled_back":
+		return s
+	}
+	return ""
 }
 
 // persistLauncherIdentity writes the launcher identity to the durable record
 // unless this node wrote the same pair and its rewrite time has not come, or a
 // previous attempt failed and its backoff has not elapsed. It must be called
 // without s.mu held.
-func (s *ControllerService) persistLauncherIdentity(stewardID string, id launcherIdentity) {
+func (s *ControllerService) persistLauncherIdentity(stewardID string, parts launcherIdentity) {
 	if s.stewardStore == nil {
 		return
 	}
@@ -1252,14 +1314,15 @@ func (s *ControllerService) persistLauncherIdentity(stewardID string, id launche
 	s.launcherIdentityMu.Lock()
 	last, seen := s.launcherIdentities[stewardID]
 	s.launcherIdentityMu.Unlock()
-	if seen && now.Before(last.nextAt) && (last.failed || last.identity == id) {
+	if seen && now.Before(last.nextAt) && (last.failed || last.identity == last.identity.overlay(parts)) {
 		return
 	}
+	id, err := s.writeLauncherIdentity(stewardID, parts)
 	next := launcherIdentityState{
 		identity: id,
 		nextAt:   now.Add(launcherIdentityRewriteInterval + launcherIdentityRewriteJitter(stewardID)),
 	}
-	if err := s.stewardStore.SetLauncherIdentity(context.Background(), stewardID, id.version, id.sha256); err != nil {
+	if err != nil {
 		if !errors.Is(err, business.ErrStewardNotFound) {
 			s.logger.Warn("Failed to persist steward launcher identity",
 				"steward_id", logging.SanitizeLogValue(stewardID),
@@ -1274,6 +1337,21 @@ func (s *ControllerService) persistLauncherIdentity(stewardID string, id launche
 	}
 	s.launcherIdentities[stewardID] = next
 	s.launcherIdentityMu.Unlock()
+}
+
+// writeLauncherIdentity writes the parts a heartbeat carried over the durable
+// record's other values and returns the merged set. The durable record is read
+// first, so a part the heartbeat did not carry is kept whatever this node's
+// cache holds.
+func (s *ControllerService) writeLauncherIdentity(stewardID string, parts launcherIdentity) (launcherIdentity, error) {
+	ctx := context.Background()
+	rec, err := s.stewardStore.GetSteward(ctx, stewardID)
+	if err != nil {
+		return parts, err
+	}
+	id := launcherIdentity{rec.LauncherVersion, rec.LauncherSHA256, rec.LauncherChangeState, rec.LauncherChangeVersion}.overlay(parts)
+	err = s.stewardStore.SetLauncherIdentity(ctx, stewardID, id.version, id.sha256, id.changeState, id.changeVersion)
+	return id, err
 }
 
 // forgetLauncherIdentity drops this node's launcher identity write state for
@@ -2049,9 +2127,7 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 		// on a tenant move, so treating it as a tenant source while the
 		// authoritative mapping is unavailable would publish every moved steward
 		// under the tenant it left (Issue #3494 security review).
-		if tenantID == "" && tenantMapReadable {
-			tenantID = dnaRecordTenant
-		}
+		tenantID = fleetTenantFallback(tenantID, dnaRecordTenant, tenantMapReadable)
 
 		if tenantID == "" {
 			s.logger.Warn("ListFleetStewards: skipping device with unresolvable tenant",
@@ -2062,21 +2138,8 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 			continue
 		}
 
-		if dna == nil {
-			dna = &common.DNA{Id: deviceID}
-		}
-
-		entry := &StewardInfo{
-			ID:              deviceID,
-			TenantID:        tenantID,
-			DNA:             dna,
-			LastHeartbeat:   storedAt,
-			Status:          status,
-			Version:         facts.version,
-			Metrics:         make(map[string]string),
-			LauncherVersion: facts.launcher.version,
-			LauncherSHA256:  facts.launcher.sha256,
-		}
+		facts.tenantID, facts.status, facts.storedAt = tenantID, status, storedAt
+		entry := facts.stewardInfo(deviceID, dna)
 		entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
 		result = append(result, entry)
 	}
@@ -2166,6 +2229,36 @@ type registryFacts struct {
 	launcher launcherIdentity
 }
 
+// stewardInfo builds the registry entry for a device from the merged facts and
+// its stored DNA (an empty DNA carrying the device ID when there is none).
+func (f registryFacts) stewardInfo(deviceID string, dna *common.DNA) *StewardInfo {
+	if dna == nil {
+		dna = &common.DNA{Id: deviceID}
+	}
+	return &StewardInfo{
+		ID:                    deviceID,
+		TenantID:              f.tenantID,
+		Version:               f.version,
+		DNA:                   dna,
+		LastHeartbeat:         f.storedAt,
+		Status:                f.status,
+		Metrics:               make(map[string]string),
+		LauncherVersion:       f.launcher.version,
+		LauncherSHA256:        f.launcher.sha256,
+		LauncherChangeState:   f.launcher.changeState,
+		LauncherChangeVersion: f.launcher.changeVersion,
+	}
+}
+
+// fleetTenantFallback returns the tenant recorded on the DNA history record
+// when none was resolved, but only when the device_tenant mapping was readable.
+func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool) string {
+	if tenantID == "" && mappingReadable {
+		return dnaRecordTenant
+	}
+	return tenantID
+}
+
 // mergeStewardRecord applies a durable steward record to facts gathered from
 // DNA storage: the record's tenant and registration time fill gaps only, its
 // lifecycle status replaces a DNA-derived one when set, and the version and
@@ -2184,7 +2277,10 @@ func mergeStewardRecord(f registryFacts, sr *business.StewardRecord) registryFac
 		f.storedAt = sr.RegisteredAt
 	}
 	f.version = sr.Version
-	f.launcher = launcherIdentity{version: sr.LauncherVersion, sha256: sr.LauncherSHA256}
+	f.launcher = launcherIdentity{
+		version: sr.LauncherVersion, sha256: sr.LauncherSHA256,
+		changeState: sr.LauncherChangeState, changeVersion: sr.LauncherChangeVersion,
+	}
 	return f
 }
 
@@ -2198,12 +2294,16 @@ const FleetVersionAttr = "steward.version"
 const (
 	FleetLauncherVersionAttr = "steward.launcher.version"
 	FleetLauncherSHA256Attr  = "steward.launcher.sha256"
+	// The state and target version of the most recent launcher change.
+	FleetLauncherChangeStateAttr   = "steward.launcher.change_state"
+	FleetLauncherChangeVersionAttr = "steward.launcher.change_version"
 )
 
 // FleetDNAAttributes builds the attribute map the fleet index serves for a
 // steward: the flattened DNA fragments, ctrlTags merged into "tags", and
-// "steward.version", "steward.launcher.version" and "steward.launcher.sha256"
-// set from info.Version, info.LauncherVersion and info.LauncherSHA256, each
+// "steward.version", "steward.launcher.version", "steward.launcher.sha256",
+// "steward.launcher.change_state" and "steward.launcher.change_version" set
+// from info.Version and the info.Launcher* fields, each
 // when it is non-empty and no fragment already supplied the key. The steward
 // adds these keys to its local DNA attribute map, which feeds its DNA hash and
 // observe-sweep baseline, but no DNA fragment it publishes carries them; the
@@ -2223,7 +2323,9 @@ func FleetDNAAttributes(info *StewardInfo, ctrlTags []string) map[string]string 
 	}
 	attrs = setAttrUnlessPresent(attrs, FleetVersionAttr, info.Version)
 	attrs = setAttrUnlessPresent(attrs, FleetLauncherVersionAttr, info.LauncherVersion)
-	return setAttrUnlessPresent(attrs, FleetLauncherSHA256Attr, info.LauncherSHA256)
+	attrs = setAttrUnlessPresent(attrs, FleetLauncherSHA256Attr, info.LauncherSHA256)
+	attrs = setAttrUnlessPresent(attrs, FleetLauncherChangeStateAttr, info.LauncherChangeState)
+	return setAttrUnlessPresent(attrs, FleetLauncherChangeVersionAttr, info.LauncherChangeVersion)
 }
 
 // setAttrUnlessPresent sets attrs[key] to value when value is non-empty and
@@ -2236,7 +2338,7 @@ func setAttrUnlessPresent(attrs map[string]string, key, value string) map[string
 		return attrs
 	}
 	if attrs == nil {
-		attrs = make(map[string]string, 3)
+		attrs = make(map[string]string, 5)
 	}
 	attrs[key] = value
 	return attrs

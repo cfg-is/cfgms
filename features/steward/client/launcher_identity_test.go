@@ -17,6 +17,7 @@ import (
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	dna "github.com/cfgis/cfgms/features/steward/dna"
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -170,6 +171,13 @@ func TestPublishDNAUpdate_LauncherAttrsDoNotForcePublish(t *testing.T) {
 // server side received.
 func sendHeartbeatOverMemoryBus(t *testing.T, managed bool, launcherFile string) *cpTypes.Heartbeat {
 	t.Helper()
+	return sendHeartbeatWithLauncherRoot(t, managed, launcherFile, "")
+}
+
+// sendHeartbeatWithLauncherRoot is sendHeartbeatOverMemoryBus with the launcher
+// install root the change markers are read from.
+func sendHeartbeatWithLauncherRoot(t *testing.T, managed bool, launcherFile, root string) *cpTypes.Heartbeat {
+	t.Helper()
 	ctx := context.Background()
 	bus := memory.NewBus()
 
@@ -192,6 +200,7 @@ func sendHeartbeatOverMemoryBus(t *testing.T, managed bool, launcherFile string)
 	c := newMinimalClientWithCP(t, nil, nil, cp, "steward-l", "tenant-1")
 	c.launcherManaged = managed
 	c.launcherPathOverride = launcherFile
+	c.launcherRootOverride = root
 	require.NoError(t, c.SendHeartbeat(ctx, c.heartbeatStatus(), nil))
 
 	select {
@@ -236,4 +245,88 @@ func TestSendHeartbeat_CarriesLauncherIdentity(t *testing.T) {
 		assert.Empty(t, hb.LauncherVersion)
 		assert.Equal(t, wantSum, hb.LauncherSHA256)
 	})
+}
+
+// launcherChangePaths returns the launcher-change paths under a temp root.
+func launcherChangePaths(t *testing.T) (root string, p launcherupdate.Paths) {
+	t.Helper()
+	root = t.TempDir()
+	p = launcherupdate.DefaultPaths()
+	p.Root = root
+	require.NoError(t, os.MkdirAll(p.Dir(), 0o750))
+	return root, p
+}
+
+// TestLauncherChange_ReportsMarkerState verifies a launcher-managed steward
+// reports the state and target version from the change markers, and that the
+// state is read on every call (not cached): pending, then committed, then
+// rolled back are each reported the next time.
+func TestLauncherChange_ReportsMarkerState(t *testing.T) {
+	root, p := launcherChangePaths(t)
+	c := newLauncherIdentityClient(t, true, "")
+	c.launcherRootOverride = root
+
+	state, ver := c.launcherChange()
+	assert.Empty(t, state, "no change yet")
+	assert.Empty(t, ver)
+
+	require.NoError(t, launcherupdate.WritePending(p, launcherupdate.Pending{Version: "v1.4.0"}))
+	state, ver = c.launcherChange()
+	assert.Equal(t, "pending", state)
+	assert.Equal(t, "v1.4.0", ver)
+
+	require.NoError(t, launcherupdate.RemovePending(p))
+	require.NoError(t, launcherupdate.WriteResult(p, launcherupdate.Result{Version: "v1.4.0", State: launcherupdate.StateCommitted}))
+	state, ver = c.launcherChange()
+	assert.Equal(t, "committed", state)
+	assert.Equal(t, "v1.4.0", ver)
+
+	require.NoError(t, launcherupdate.WriteResult(p, launcherupdate.Result{Version: "v1.5.0", State: launcherupdate.StateRolledBack}))
+	state, ver = c.launcherChange()
+	assert.Equal(t, "rolled_back", state)
+	assert.Equal(t, "v1.5.0", ver)
+}
+
+// TestLauncherChange_BareStewardReportsNothing verifies a steward that is not
+// launcher-managed reports no change even when markers exist.
+func TestLauncherChange_BareStewardReportsNothing(t *testing.T) {
+	root, p := launcherChangePaths(t)
+	require.NoError(t, launcherupdate.WriteResult(p, launcherupdate.Result{Version: "v1.4.0", State: launcherupdate.StateCommitted}))
+	c := newLauncherIdentityClient(t, false, "")
+	c.launcherRootOverride = root
+
+	state, ver := c.launcherChange()
+	assert.Empty(t, state)
+	assert.Empty(t, ver)
+}
+
+// TestLauncherChange_ReadErrorReportsEmpty verifies an unreadable marker reports
+// empty and does not fail the heartbeat.
+func TestLauncherChange_ReadErrorReportsEmpty(t *testing.T) {
+	root, p := launcherChangePaths(t)
+	require.NoError(t, os.WriteFile(p.PendingPath(), []byte("{not json"), 0o600))
+	c := newLauncherIdentityClient(t, true, "")
+	c.launcherRootOverride = root
+
+	state, ver := c.launcherChange()
+	assert.Empty(t, state)
+	assert.Empty(t, ver)
+
+	hb := sendHeartbeatWithLauncherRoot(t, true, "", root)
+	assert.Empty(t, hb.LauncherChangeState)
+}
+
+// TestSendHeartbeat_CarriesLauncherChange verifies the heartbeat carries the
+// change state and version through a real in-memory control plane.
+func TestSendHeartbeat_CarriesLauncherChange(t *testing.T) {
+	root, p := launcherChangePaths(t)
+	require.NoError(t, launcherupdate.WriteResult(p, launcherupdate.Result{Version: "v1.4.0", State: launcherupdate.StateRolledBack}))
+
+	hb := sendHeartbeatWithLauncherRoot(t, true, filepath.Join(t.TempDir(), "missing"), root)
+	assert.Equal(t, "rolled_back", hb.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", hb.LauncherChangeVersion)
+
+	bare := sendHeartbeatWithLauncherRoot(t, false, "", root)
+	assert.Empty(t, bare.LauncherChangeState)
+	assert.Empty(t, bare.LauncherChangeVersion)
 }

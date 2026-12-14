@@ -468,6 +468,10 @@ type TransportClient struct {
 	// launcher binary is hashed at most once successfully per process (it cannot
 	// change without a service restart); a failed read is not cached, so a later
 	// DNA enrichment retries it.
+	// launcherRootOverride, when set, replaces the launcher install root the
+	// launcher-change markers are read from. Injectable for testing.
+	launcherRootOverride string
+
 	launcherIdentityMu sync.Mutex
 	launcherSHA256     string
 	launcherSHA256Done bool
@@ -2377,6 +2381,7 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 	}
 
 	launcherVersion, launcherSHA256 := c.launcherIdentity()
+	launcherChangeState, launcherChangeVersion := c.launcherChange()
 
 	heartbeat := &cpTypes.Heartbeat{
 		StewardID:        stewardID,
@@ -2393,6 +2398,9 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 		Reasons:          cpTypes.TruncateHealthReasons(c.HealthReasons()),
 		LauncherVersion:  launcherVersion,
 		LauncherSHA256:   launcherSHA256,
+
+		LauncherChangeState:   launcherChangeState,
+		LauncherChangeVersion: launcherChangeVersion,
 	}
 
 	if err := cp.SendHeartbeat(ctx, heartbeat); err != nil {

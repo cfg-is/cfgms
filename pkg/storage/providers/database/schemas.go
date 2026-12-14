@@ -1557,7 +1557,9 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			health_reasons       TEXT NOT NULL DEFAULT '',
 			capabilities         TEXT NOT NULL DEFAULT '',
 			launcher_version     TEXT NOT NULL DEFAULT '',
-			launcher_sha256      TEXT NOT NULL DEFAULT ''
+			launcher_sha256      TEXT NOT NULL DEFAULT '',
+			launcher_change_state   TEXT NOT NULL DEFAULT '',
+			launcher_change_version TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1574,6 +1576,8 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"capabilities", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS capabilities TEXT NOT NULL DEFAULT '';`},
 		{"launcher_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_version TEXT NOT NULL DEFAULT '';`},
 		{"launcher_sha256", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_sha256 TEXT NOT NULL DEFAULT '';`},
+		{"launcher_change_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_change_state TEXT NOT NULL DEFAULT '';`},
+		{"launcher_change_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_change_version TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {

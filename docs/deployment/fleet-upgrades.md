@@ -368,6 +368,19 @@ steward binary never covers a launcher, and the reverse. Both kinds use the same
 permissions: `installer:publish:steward` to publish and `installer:approve:steward` (with a
 passkey tap) to approve.
 
+### Which launcher a steward runs
+
+Every steward heartbeat carries the launcher that supervises the steward: its version
+(empty for launchers that predate version reporting), the SHA-256 of the launcher binary at
+its fixed path, and the state and target version of the most recent launcher change on that
+steward (`pending`, `committed` or `rolled_back`; empty when no change was ever made or the
+steward is not launcher-managed). The steward re-reads the change state on every heartbeat. The controller keeps the last reported change until the steward reports a new state: a heartbeat with an empty state, from an older steward or after a marker read error, does not clear it.
+The steward API returns them as `launcher_version`, `launcher_sha256`,
+`launcher_change_state` and `launcher_change_version`. `cfg steward status` prints a
+`Launcher:` line and, when a change state is present, a `Launcher change:` line such as
+`Launcher change:  rolled back (v1.4.0)`. In the web UI, the fleet view has optional
+**Launcher** and **Launcher change** columns and the steward drawer shows both values.
+
 ### Sign a launcher
 
 The launcher signature covers `cfgms-launcher-v1|content_hash|version|platform|arch`. The

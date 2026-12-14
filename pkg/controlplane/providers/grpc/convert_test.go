@@ -1050,3 +1050,34 @@ func TestControlMessageWithoutCapabilitiesDecodesAsAbsent(t *testing.T) {
 	assert.True(t, desc.ReservedRanges().Has(10), "Heartbeat field 10 stays reserved")
 	assert.True(t, desc.ReservedNames().Has("signing_payload_versions"), "Heartbeat reserved name stays reserved")
 }
+
+// TestHeartbeatLauncherChangeWire verifies the launcher change status travels in
+// its own Heartbeat fields (14, 15) and that a heartbeat from an older steward
+// decodes with both empty.
+func TestHeartbeatLauncherChangeWire(t *testing.T) {
+	pb := heartbeatToProto(&types.Heartbeat{
+		StewardID: "s1", Status: types.StatusHealthy, Timestamp: time.Now(),
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.4.0",
+	})
+	assert.Empty(t, pb.GetMetrics(), "launcher change status must not use the metrics side channel")
+
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	var decoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+	got := heartbeatFromProto(&decoded)
+	assert.Equal(t, "rolled_back", got.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", got.LauncherChangeVersion)
+
+	desc := decoded.ProtoReflect().Descriptor().Fields()
+	assert.Equal(t, "launcher_change_state", string(desc.ByNumber(14).Name()))
+	assert.Equal(t, "launcher_change_version", string(desc.ByNumber(15).Name()))
+
+	old, err := proto.Marshal(&transportpb.Heartbeat{StewardId: "s1", Version: "1.0.0"})
+	require.NoError(t, err)
+	var oldDecoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(old, &oldDecoded))
+	oldHB := heartbeatFromProto(&oldDecoded)
+	assert.Empty(t, oldHB.LauncherChangeState)
+	assert.Empty(t, oldHB.LauncherChangeVersion)
+}

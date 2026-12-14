@@ -941,7 +941,8 @@ var stewardStatusCmd = &cobra.Command{
 
 Prints labelled fields including id, status, last_seen, version, launcher
 (the supervising launcher version, or its hash when the launcher is too old to
-report a version), hostname, OS,
+report a version), launcher change (pending, committed or rolled back, with the
+target version, when the steward reported one), hostname, OS,
 connection state, health reasons (component, code and message of each), and
 other available metadata. With --json, emits a
 keyed-by-steward JSON array (one entry per matched steward).
@@ -1175,14 +1176,18 @@ type stewardStatusInfo struct {
 	LastSeen time.Time `json:"last_seen"`
 	Version  string    `json:"version"`
 	// LauncherVersion and LauncherSHA256 identify the launcher supervising the steward.
-	LauncherVersion string            `json:"launcher_version,omitempty"`
-	LauncherSHA256  string            `json:"launcher_sha256,omitempty"`
-	ConnectionState string            `json:"connection_state"`
-	ActiveSessions  int               `json:"active_sessions"`
-	TenantID        string            `json:"tenant_id,omitempty"`
-	Group           string            `json:"group,omitempty"`
-	Metrics         map[string]string `json:"metrics,omitempty"`
-	ClockOffsetMs   *int64            `json:"clock_offset_ms,omitempty"`
+	LauncherVersion string `json:"launcher_version,omitempty"`
+	LauncherSHA256  string `json:"launcher_sha256,omitempty"`
+	// LauncherChangeState and LauncherChangeVersion are the state and target
+	// version of the steward's most recent launcher change.
+	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
+	ConnectionState       string            `json:"connection_state"`
+	ActiveSessions        int               `json:"active_sessions"`
+	TenantID              string            `json:"tenant_id,omitempty"`
+	Group                 string            `json:"group,omitempty"`
+	Metrics               map[string]string `json:"metrics,omitempty"`
+	ClockOffsetMs         *int64            `json:"clock_offset_ms,omitempty"`
 	// KeyProtectionLevel and KeyAlgorithm describe the steward's device key
 	// (ADR-034 §7). Empty protection level means the record predates the field.
 	KeyProtectionLevel string `json:"key_protection_level,omitempty"`
@@ -1252,6 +1257,19 @@ func launcherDisplay(launcherVersion, sha string) string {
 	}
 }
 
+// launcherChangeDisplay renders the steward's most recent launcher change for
+// `cfg steward status` ("committed (v1.4.0)"), or "" when none was reported.
+func launcherChangeDisplay(state, changeVersion string) string {
+	if state == "" {
+		return ""
+	}
+	out := sanitizeTerminal(strings.ReplaceAll(state, "_", " "))
+	if changeVersion != "" {
+		out += " (" + sanitizeTerminal(changeVersion) + ")"
+	}
+	return out
+}
+
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("ID:               %s\n", s.ID)
@@ -1264,6 +1282,9 @@ func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("Last Seen:        %s\n", lastSeen)
 	fmt.Printf("Version:          %s\n", s.Version)
 	fmt.Printf("Launcher:         %s\n", launcherDisplay(s.LauncherVersion, s.LauncherSHA256))
+	if change := launcherChangeDisplay(s.LauncherChangeState, s.LauncherChangeVersion); change != "" {
+		fmt.Printf("Launcher change:  %s\n", change)
+	}
 	if s.ClockOffsetMs != nil {
 		fmt.Printf("Clock Offset:     %s\n", formatClockOffset(*s.ClockOffsetMs))
 	}

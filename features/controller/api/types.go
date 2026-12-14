@@ -40,11 +40,16 @@ type StewardInfo struct {
 	// steward, as last reported in its heartbeat and kept on the durable steward
 	// record (also served as the steward.launcher.* fleet attributes).
 	// LauncherVersion is empty under launchers that predate version reporting.
-	LauncherVersion string            `json:"launcher_version,omitempty"`
-	LauncherSHA256  string            `json:"launcher_sha256,omitempty"`
-	ConnectedAt     time.Time         `json:"connected_at"`
-	Metrics         map[string]string `json:"metrics,omitempty"`
-	DNA             *DNAInfo          `json:"dna,omitempty"`
+	LauncherVersion string `json:"launcher_version,omitempty"`
+	LauncherSHA256  string `json:"launcher_sha256,omitempty"`
+	// LauncherChangeState is the state of the steward's most recent launcher
+	// change ("pending", "committed" or "rolled_back") and LauncherChangeVersion
+	// its target version. Both are omitted when no change was reported.
+	LauncherChangeState   string            `json:"launcher_change_state,omitempty"`
+	LauncherChangeVersion string            `json:"launcher_change_version,omitempty"`
+	ConnectedAt           time.Time         `json:"connected_at"`
+	Metrics               map[string]string `json:"metrics,omitempty"`
+	DNA                   *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.

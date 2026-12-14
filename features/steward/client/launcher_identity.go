@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -102,4 +104,30 @@ func hashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// launcherChange returns the state and target version of the most recent
+// launcher change, read from the launcher-change markers. Both are empty for a
+// steward that is not launcher-managed, when no change has happened and when the
+// markers cannot be read: a read error is logged at debug and never fails the
+// heartbeat. Unlike the launcher hash it is read on every call, because the
+// state changes while the steward runs (pending, then committed or rolled back).
+func (c *TransportClient) launcherChange() (state, changeVersion string) {
+	c.mu.RLock()
+	managed := c.launcherManaged
+	c.mu.RUnlock()
+	if !managed {
+		return "", ""
+	}
+	paths := launcherupdate.DefaultPaths()
+	if c.launcherRootOverride != "" {
+		paths.Root = c.launcherRootOverride
+	}
+	status, err := launcherupdate.ReadChangeStatus(paths)
+	if err != nil {
+		c.logger.Debug("Cannot read launcher change status",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return "", ""
+	}
+	return string(status.State), status.Version
 }
