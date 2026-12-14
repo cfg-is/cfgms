@@ -2512,6 +2512,29 @@ func TestPostRunScript_IDStoreCannotNameIsNotFoundWithoutRead(t *testing.T) {
 	}
 }
 
+// TestPostRunScript_VersionStoreCannotNameIsInvalidWithoutRead: a script_version that
+// holds a character a Windows file name cannot hold is not one exact version, so the
+// request decoder refuses it with 400 INVALID_SCRIPT_VERSION before the key-segment
+// check is reached. Over a library whose every read fails, the 400 shows the store was
+// never asked, and nothing is created.
+func TestPostRunScript_VersionStoreCannotNameIsInvalidWithoutRead(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	library, err := scriptmodule.NewTenantScriptRepository(namespaceFailStore{
+		ConfigStore: pkgtesting.SetupTestStorage(t).GetConfigStore(),
+		namespace:   "scripts",
+	})
+	require.NoError(t, err)
+	server.SetScriptRepository(library)
+
+	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
+		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0:0",
+	})
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "INVALID_SCRIPT_VERSION", codeOf(t, rec))
+	assertNoRunCreated(t, manager)
+	assertQueueEmpty(t, queue, "steward-pin")
+}
+
 func TestPostRunScript_ParametersResolveByPinnedVersionSchema(t *testing.T) {
 	server, _, queue := setupRunServer(t, pinStewards())
 	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n", scriptmodule.ScriptParameter{Name: "p", Type: "string", Default: "from-1.0.0"})
