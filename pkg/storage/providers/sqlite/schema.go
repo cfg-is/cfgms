@@ -175,6 +175,16 @@ func backfillTenantCrossings(ctx context.Context, db *sql.DB) error {
 // connection, so the write lock is taken up front (modernc.org/sqlite does not always
 // honour busy_timeout for a lock upgrade inside a deferred transaction).
 func execImmediate(ctx context.Context, db *sql.DB, query string, args ...any) error {
+	return inImmediateTx(ctx, db, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, query, args...)
+		return err
+	})
+}
+
+// inImmediateTx runs fn inside a BEGIN IMMEDIATE transaction on a dedicated connection
+// and commits when fn returns nil; otherwise it rolls back. The write lock is taken
+// before fn reads, so no other writer can commit between fn's read and its write.
+func inImmediateTx(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) error) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -191,7 +201,7 @@ func execImmediate(ctx context.Context, db *sql.DB, query string, args ...any) e
 			_, _ = conn.ExecContext(rollbackCtx, `ROLLBACK`)
 		}
 	}()
-	if _, err := conn.ExecContext(ctx, query, args...); err != nil {
+	if err := fn(conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {

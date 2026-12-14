@@ -388,3 +388,27 @@ func TestDatabaseTriggerStore_UpdateTriggerStateIsConditional(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 }
+
+// TestDatabaseTriggerStore_StoreTriggerUpdatedAtAdvances: a write stores an updated_at
+// later than the stored one, even when the stored value is ahead of this writer's clock,
+// so another node's reconcile and a fire record's conditional write see the change.
+func TestDatabaseTriggerStore_StoreTriggerUpdatedAtAdvances(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("pg-adv", "tenant-a")))
+	read, err := store.GetTrigger(ctx, "pg-adv")
+	require.NoError(t, err)
+	future := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	ok, err := store.UpdateTriggerState(ctx, "pg-adv", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rec := testTriggerRecord("pg-adv", "tenant-a")
+	rec.Name = "renamed"
+	require.NoError(t, store.StoreTrigger(ctx, rec))
+	got, err := store.GetTrigger(ctx, "pg-adv")
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", got.Name)
+	assert.True(t, got.UpdatedAt.After(future), "updated_at %s must be after the stored %s", got.UpdatedAt, future)
+	assert.True(t, rec.UpdatedAt.Equal(got.UpdatedAt), "the record carries the stored updated_at")
+}

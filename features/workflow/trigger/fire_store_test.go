@@ -101,6 +101,31 @@ func TestRecordTriggerFire_LeavesSecretsAndUpdatedAt(t *testing.T) {
 	assert.Equal(t, before.BearerTokenRef, stopped.BearerTokenRef)
 }
 
+// TestRecordTriggerFire_StopAdvancesUpdatedAt: a stop stores an updated_at later than
+// the stored one, even when the stored value is ahead of this node's clock, so other
+// nodes' reconcile sees the stop.
+func TestRecordTriggerFire_StopAdvancesUpdatedAt(t *testing.T) {
+	mgr, ts := sqliteSetupManager(t)
+	mgr.SetSetupAuthorizer(allowAllAuthorizer{})
+	ctx := contextWithTenantAndPrincipal("tenant-w", "alice")
+	require.NoError(t, mgr.CreateTrigger(ctx, scheduleTrigger("s-1")))
+	read, err := ts.GetTrigger(ctx, "s-1")
+	require.NoError(t, err)
+	updater, ok := ts.(business.TriggerStateUpdater)
+	require.True(t, ok, "the SQLite trigger store updates conditionally")
+	future := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	moved, err := updater.UpdateTriggerState(ctx, "s-1", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	require.NoError(t, err)
+	require.True(t, moved)
+
+	stop := &StopRecord{Reason: FireReasonOwnerDisabled, At: time.Now().UTC(), DecidedOwner: "alice"}
+	require.NoError(t, mgr.RecordTriggerFire(context.Background(), "s-1", fireRec(), stop))
+	stopped, err := ts.GetTrigger(ctx, "s-1")
+	require.NoError(t, err)
+	assert.Equal(t, string(TriggerStatusInactive), stopped.Status)
+	assert.True(t, stopped.UpdatedAt.After(future), "updated_at %s must be after the stored %s", stopped.UpdatedAt, future)
+}
+
 // TestNoSetupAuthorizer_TriggerHasNoOwner: a manager without a set-up authorizer stores
 // a create with no owner, no authorization record and no pinned content, whatever the
 // context or body say, and refuses every claim.
