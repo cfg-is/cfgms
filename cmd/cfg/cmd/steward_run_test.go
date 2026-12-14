@@ -1437,8 +1437,8 @@ func TestRunCommand_JSONOutput_KeyedBySteward(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // signingTestEnv isolates the credential store and the user config directory (the
-// default certificate location) in temp directories, with no session and no
-// CFGMS_SIGNING_CERT override.
+// default certificate location) in temp directories, with no session, no authenticator
+// selected and no CFGMS_SIGNING_CERT override.
 type signingTestEnv struct {
 	configDir string
 	sessions  *testSessionStore
@@ -1456,6 +1456,12 @@ func newSigningTestEnv(t *testing.T) *signingTestEnv {
 	origSelector := signingCredentialSelector
 	signingCredentialSelector = ""
 	t.Cleanup(func() { signingCredentialSelector = origSelector })
+
+	// An authenticator takes the place of the session in the resolution order.
+	origAuthenticator := authenticatorSelection
+	authenticatorSelection = ""
+	t.Cleanup(func() { authenticatorSelection = origAuthenticator })
+	t.Setenv(authenticatorEnvVar, "")
 
 	sessions := newTestSessionStore()
 	overrideSessionStore(t, sessions)

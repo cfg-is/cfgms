@@ -136,6 +136,7 @@ const (
 	webLoginCommandPath       = "/api/v1/things"
 	webLoginStewardConfigPath = "/api/v1/stewards/steward-1/config"
 	webLoginTokenListPath     = "/api/v1/registration/tokens"
+	webLoginSigningCredPath   = "/api/v1/signing-credential/request"
 )
 
 func newWebLoginServer(t *testing.T) *webLoginServer {
@@ -313,6 +314,8 @@ func (s *webLoginServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.stewardConfig(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == webLoginTokenListPath:
 		s.tokenList(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == webLoginSigningCredPath:
+		s.signingCredential(w, r)
 	default:
 		http.NotFound(w, r)
 	}

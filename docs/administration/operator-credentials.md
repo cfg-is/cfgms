@@ -26,6 +26,9 @@ cfg credential request-signing-cert \
 
 # store under an explicit name instead of the active connection's default
 cfg credential request-signing-cert --signing-credential ops-laptop
+
+# as an authenticator identity: stored as signing-key.authenticator.agent-1
+cfg --authenticator agent-1 credential request-signing-cert
 ```
 
 The private key is generated on the operator's machine and never transmitted —
@@ -55,7 +58,12 @@ credential with `cfg credential request-signing-cert`.
 
 **Per-connection credentials:** a signing credential (key plus certificate) belongs to
 one controller connection, so an operator who works with more than one connection or
-account keeps a separate credential for each. With a live session the key is stored
+account keeps a separate credential for each. An authenticator identity has its own:
+with `--authenticator <name>` (or `CFGMS_AUTHENTICATOR=<name>`) and no
+`--signing-credential`, the key is stored as `signing-key.authenticator.<name>` and the
+certificate is written to `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem`,
+whether or not a `cfg connect` session is stored. Without an authenticator and with a
+live session the key is stored
 in the credential store as `signing-key.<connection>` (the connection name `cfg
 connect` registered) and the certificate is written to
 `<user config dir>/cfgms/signing-cert.<connection>.pem`. `--signing-credential
@@ -73,18 +81,23 @@ signed steward actions (`cfg steward service`, `cfg steward process`) sign the
 operator envelope with this credential. The credential is resolved in this order:
 
 1. the `--signing-credential <name>` flag, accepted by all of these commands;
-2. `signing-key.<connection>` for the active session's connection;
-3. with no session (for example bundle-only use), the legacy `signing-key`.
+2. `signing-key.authenticator.<name>` when an authenticator is selected
+   (`--authenticator <name>` or `CFGMS_AUTHENTICATOR=<name>`); the stored `cfg connect`
+   session and the legacy `signing-key` are not used then;
+3. `signing-key.<connection>` for the active session's connection;
+4. with no session (for example bundle-only use), the legacy `signing-key`.
 
 Key and certificate are loaded together and the certificate's public key must match
 the private key, otherwise signing is refused — a `CFGMS_SIGNING_CERT` from another
 account cannot be paired with this key. If the selected credential does not exist the
 error names the selector (or the derived name) and `cfg credential
-request-signing-cert`; `cfg` never falls back to a different account's key.
+request-signing-cert` (for an authenticator, `cfg --authenticator <name> credential
+request-signing-cert`); `cfg` never falls back to a different account's key.
 
 **Legacy `signing-key`:** a credential stored before credentials were scoped per
 connection is unchanged on disk (key `signing-key`, certificate `signing-cert.pem`).
-It keeps signing when no session is active, and is selected explicitly with
+It keeps signing when no session is active and no authenticator is selected, and is
+selected explicitly with
 `--signing-credential signing-key` under a session. With a session and no selector it
 is not used silently, because it may belong to a different account; the error says so.
 
@@ -94,7 +107,8 @@ session) is still required to authenticate the API connection itself, but the
 controller never holds the payload-signing private key at any point — the
 zero-custody property this credential exists for is enforced end-to-end only once
 these commands stop accepting an admin-bundle-signed envelope, which this story
-completes. Run `cfg credential request-signing-cert` once per connection
+completes. Run `cfg credential request-signing-cert` once per connection (and
+`cfg --authenticator <name> credential request-signing-cert` once per authenticator)
 before using these commands; a missing credential fails fast with an error naming
 the command to run.
 
@@ -123,7 +137,7 @@ holds and a tenant-scoped account cannot (see
 [Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
-the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name),
+the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator),
 the same store `cfg connect` uses for the admin bundle's private key — not as a
 cleartext PEM file. Mode 0600 alone is access control, not encryption at rest: it
 does not protect the key from another process running as the operator, from a
@@ -140,8 +154,8 @@ naming the exported path.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--cert-out` | `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | Path to write the issued certificate PEM (mode 0600) |
-| `--signing-credential` | `signing-key.<active connection>`; `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
+| `--cert-out` | `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | Path to write the issued certificate PEM (mode 0600) |
+| `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>`; `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
 | `--export-plaintext-key` | false | Also export the private key as a cleartext PEM (development only); required to use `--key-out` |
 | `--key-out` | `<user config dir>/cfgms/<signing credential name>.pem` | Path for the cleartext key export; ignored unless `--export-plaintext-key` is passed, and an error if passed without it |
 | `--url` | — | Controller REST API URL (env: `CFGMS_API_URL`). Use the controller's configured API listener address (`--listen-api-addr`, `CFGMS_HTTP_LISTEN_ADDR` or the config file; default port `9080`). Examples below write it as `https://<controller-api>`. |
@@ -1592,6 +1606,17 @@ key.
   or `--no-bundle`; the command fails before any network call with an error that
   says to provide exactly one credential. `--authenticator` takes the place of the
   active `cfg connect` session and the default admin bundle.
+- **Its own signing credential.** The signing commands (`cfg steward run-command`,
+  `cfg steward exec`, `cfg steward service`, `cfg steward process`) sign with the
+  authenticator identity's credential `signing-key.authenticator.<name>` (certificate
+  `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem`), never with the
+  `cfg connect` session's `signing-key.<connection>` or the legacy `signing-key`; an
+  explicit `--signing-credential` still selects another one.
+  `cfg --authenticator <name> credential request-signing-cert` creates it; the request
+  needs presence, answered as described under
+  [Presence-protected actions](#presence-protected-actions). When the credential is
+  missing, the error names that command. See
+  [Signing Credential Management](#signing-credential-management).
 - **No TLS-skip.** The controller's certificate is always verified, against the CA
   certificate stored in the authenticator record or the system pool. `--tls-insecure`
   and `CFGMS_TLS_INSECURE=true` are refused with `--authenticator`.

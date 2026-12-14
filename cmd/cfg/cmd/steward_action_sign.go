@@ -12,7 +12,7 @@ import (
 // content comes from operatorpayload.ActionContent, the shell is
 // operatorpayload.ActionShell, and the signed targets are exactly stewardID, so the
 // API's one-target rule holds. The signing credential is the one selected by
-// --signing-credential, else the active connection's (see signing_credential.go). The expiry is operatorEnvelopeExpiry, which equals the
+// --signing-credential, else the selected authenticator's, else the active connection's (see signing_credential.go). The expiry is operatorEnvelopeExpiry, which equals the
 // API's operatorpayload.ActionEnvelopeMaxTTL. Every call draws a fresh nonce.
 func buildAndSignActionEnvelope(action operatorpayload.Action, stewardID string) (*commandSignature, operatorpayload.Envelope, error) {
 	content, err := operatorpayload.ActionContent(action)
