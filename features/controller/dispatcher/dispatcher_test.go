@@ -2800,6 +2800,12 @@ type rejectionEnv struct {
 
 func newRejectionEnv(t *testing.T) *rejectionEnv {
 	t.Helper()
+	return newRejectionEnvOnQueue(t, newTestQueue(t, nil))
+}
+
+// newRejectionEnvOnQueue is newRejectionEnv over the given execution queue.
+func newRejectionEnvOnQueue(t *testing.T, q *script.ExecutionQueue) *rejectionEnv {
+	t.Helper()
 	ctx := context.Background()
 
 	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
@@ -2807,7 +2813,6 @@ func newRejectionEnv(t *testing.T) *rejectionEnv {
 	t.Cleanup(func() { _ = db.Close() })
 	store := run.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(ctx))
-	q := newTestQueue(t, nil)
 	mgr := run.NewManager(store, q)
 
 	bus := memory.NewBus()
@@ -3123,4 +3128,149 @@ func TestDispatcher_RejectionThatMustNotEndTheExecution(t *testing.T) {
 		assert.Equal(t, int64(1), env.recorder.RejectionCounts()["unauthenticated"])
 		stillHeld(t, env, stewardA, runID, execID)
 	})
+}
+
+// ackOrderingStore is the real in-memory queue store with one change: on the
+// first AcknowledgeCompletion of a chosen execution it runs a hook, then
+// delegates to the embedded store. Every store operation is the real in-memory
+// store and the wrapper fakes no result; it only fixes the interleaving, so a
+// test can make a steward refusal land after handleCompletionEvent captured the
+// completion metadata and before it acknowledged the completion.
+type ackOrderingStore struct {
+	script.QueueStore
+	mu          sync.Mutex
+	executionID string
+	hook        func()
+}
+
+// beforeFirstAck arms hook to run once, before executionID's first acknowledgement.
+func (s *ackOrderingStore) beforeFirstAck(executionID string, hook func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.executionID, s.hook = executionID, hook
+}
+
+func (s *ackOrderingStore) AcknowledgeCompletion(executionID, deviceID string, state script.QueueState, result *script.ExecutionResult) error {
+	s.mu.Lock()
+	var hook func()
+	if executionID == s.executionID {
+		hook, s.hook = s.hook, nil
+	}
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return s.QueueStore.AcknowledgeCompletion(executionID, deviceID, state, result)
+}
+
+// TestDispatcher_RefusalBeforeAckOfIdempotentFailureIsNotRetried verifies that a
+// failure completion of an idempotent execution is not retried when the
+// steward's refusal of the same execute_script cancelled the queue entry after
+// the completion metadata was captured and before the acknowledgement: no retry
+// copy is queued or sent, and the job stays failed with result code rejected.
+func TestDispatcher_RefusalBeforeAckOfIdempotentFailureIsNotRetried(t *testing.T) {
+	const stewardID, runID, execID = "steward-race", "run-race", "exec-race"
+	ctx := context.Background()
+
+	store := &ackOrderingStore{QueueStore: script.NewInMemoryQueueStore()}
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, store, nil, time.Hour)
+	t.Cleanup(q.Stop)
+	env := newRejectionEnvOnQueue(t, q)
+	_, received := env.connectRecordingSteward(t, stewardID)
+	env.addRunJob(t, runID, stewardID, execID)
+	require.NoError(t, q.QueueExecution(stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
+
+	env.d.OnHeartbeat(stewardID)
+	var cmd receivedCommand
+	select {
+	case cmd = <-received:
+	case <-time.After(10 * time.Second):
+		t.Fatal("steward never received the execute_script")
+	}
+	require.Equal(t, execID, cmd.executionID)
+	require.Eventually(t, func() bool { return env.dLog.sentCount(execID) == 1 },
+		10*time.Second, 20*time.Millisecond, "the dispatch must finish sending")
+
+	var claimed bool
+	store.beforeFirstAck(execID, func() {
+		claimed = env.d.HandleUnrecordedRejection(ctx, stewardID, cmd.commandID, "unauthenticated")
+	})
+
+	// The steward reports the same command as failed, as the provider delivers
+	// it (the steward ID is the authenticated identity).
+	require.NoError(t, env.d.handleCompletionEvent(ctx, &controlplaneTypes.Event{
+		ID: "evt-fail-" + execID, Type: controlplaneTypes.EventCommandFailed,
+		StewardID: stewardID, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": execID, "error": "library script requires a script signature"},
+	}))
+	require.True(t, claimed, "the refusal must run before the acknowledgement and claim the command")
+
+	assert.Empty(t, q.PeekForDevice(stewardID), "no retry copy may be queued or dispatched")
+	require.Never(t, func() bool { return len(received) > 0 },
+		300*time.Millisecond, 20*time.Millisecond, "the steward must not receive the execution again")
+
+	job := env.job(t, runID, execID)
+	assert.Equal(t, run.JobStatusFailed, job.Status)
+	assert.Equal(t, run.ResultCodeRejected, job.ResultCode)
+	assert.Equal(t, 1, env.dLog.sentCount(execID))
+	require.Eventually(t, func() bool { return env.lockFree(stewardID) },
+		10*time.Second, 20*time.Millisecond, "the device slot must be released")
+}
+
+// TestDispatcher_AckFailureOfStillActiveIdempotentEntryIsRetried verifies that a
+// failed acknowledgement keeps the retry decision while the entry is still
+// active: a dispatch-timeout requeue moves the dispatched entry back to queued
+// before the acknowledgement, the acknowledgement fails, and the idempotent
+// failure is still handled as retried, so its job is not recorded and the entry
+// stays active. (The queue refuses the retry copy as a duplicate of the
+// re-queued original, which is sent again instead.)
+func TestDispatcher_AckFailureOfStillActiveIdempotentEntryIsRetried(t *testing.T) {
+	const stewardID, runID, execID = "steward-stale-ack", "run-stale-ack", "exec-stale-ack"
+	ctx := context.Background()
+
+	store := &ackOrderingStore{QueueStore: script.NewInMemoryQueueStore()}
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, store, nil, time.Hour)
+	t.Cleanup(q.Stop)
+	env := newRejectionEnvOnQueue(t, q)
+	_, received := env.connectRecordingSteward(t, stewardID)
+	env.addRunJob(t, runID, stewardID, execID)
+	require.NoError(t, q.QueueExecution(stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
+
+	env.d.OnHeartbeat(stewardID)
+	select {
+	case cmd := <-received:
+		require.Equal(t, execID, cmd.executionID)
+	case <-time.After(10 * time.Second):
+		t.Fatal("steward never received the execute_script")
+	}
+	require.Eventually(t, func() bool { return env.dLog.sentCount(execID) == 1 },
+		10*time.Second, 20*time.Millisecond, "the dispatch must finish sending")
+
+	// RequeueStale(0) requeues an entry only once its dispatch time is strictly
+	// in the past; the Windows clock ticks coarsely, so wait for that first.
+	require.Eventually(t, func() bool {
+		entries, err := store.List(stewardID)
+		return err == nil && len(entries) == 1 && entries[0].DispatchedAt != nil &&
+			time.Since(*entries[0].DispatchedAt) > 0
+	}, 10*time.Second, 5*time.Millisecond, "the dispatch must be in the past")
+
+	var requeued int
+	store.beforeFirstAck(execID, func() {
+		n, err := store.RequeueStale(0)
+		require.NoError(t, err)
+		requeued = n
+	})
+	require.NoError(t, env.d.handleCompletionEvent(ctx, &controlplaneTypes.Event{
+		ID: "evt-fail-" + execID, Type: controlplaneTypes.EventCommandFailed,
+		StewardID: stewardID, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": execID, "error": "executor failed"},
+	}))
+	require.Equal(t, 1, requeued, "the dispatched entry must be moved back to queued before the acknowledgement")
+
+	state, err := q.ActiveEntryState(stewardID, execID)
+	require.NoError(t, err)
+	assert.NotEmpty(t, state, "the re-queued entry must stay active")
+	job := env.job(t, runID, execID)
+	assert.Equal(t, run.JobStatusPending, job.Status, "the job waits on the retry, as before")
+	assert.Empty(t, job.ResultCode)
 }
