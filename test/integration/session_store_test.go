@@ -82,15 +82,9 @@ func (l *sessionCapturingLogger) FatalCtx(_ context.Context, msg string, kv ...i
 	l.record(msg, kv...)
 }
 
-// sessionFreePort returns an available TCP port on localhost.
-func sessionFreePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return port
-}
+// controllerStartTimeout bounds how long startController waits for ctrl.Start to return
+// and for the public API to answer its first health probe.
+const controllerStartTimeout = 30 * time.Second
 
 // sessionCreateResponse mirrors the JSON returned by POST /api/v1/sessions.
 type sessionCreateResponse struct {
@@ -100,15 +94,20 @@ type sessionCreateResponse struct {
 }
 
 // newTestControllerConfig builds a minimal controller config for integration tests.
-// httpPort must be a specific port (not 0) so GetHTTPListenAddr() returns a usable address.
-func newTestControllerConfig(t *testing.T, httpPort int, certPath, storageRoot, sqlitePath string) *controllerConfig.Config {
+//
+// The public API listener is "127.0.0.1:0": the controller binds it once in Start and
+// startController reads the bound address back from ctrl.GetHTTPListenAddr(). The
+// private metrics listener needs a fixed port (config.ValidatePrivateListenerAddress), so
+// MetricsListenAddr is left empty here and startController fills it from a listener it
+// binds itself and hands to the controller.
+func newTestControllerConfig(certPath, storageRoot, sqlitePath string) *controllerConfig.Config {
 	return &controllerConfig.Config{
-		ListenAddr: fmt.Sprintf("127.0.0.1:%d", httpPort),
-		// The proof host: a session proof is accepted only for a host the controller answers to.
-		ExternalURL:       fmt.Sprintf("https://127.0.0.1:%d", httpPort),
-		MetricsListenAddr: fmt.Sprintf("127.0.0.1:%d", sessionFreePort(t)),
-		AdminBundlePath:   filepath.Join(storageRoot, "admin.bundle.yaml"),
-		CertPath:          certPath,
+		ListenAddr: "127.0.0.1:0",
+		// The proof host: a session proof is accepted only for a host the controller
+		// answers to. Only the hostname is compared, so the OS-chosen port is not needed.
+		ExternalURL:     "https://127.0.0.1",
+		AdminBundlePath: filepath.Join(storageRoot, "admin.bundle.yaml"),
+		CertPath:        certPath,
 		// The durable audit signing key store needs a data directory; it is shared by
 		// the controllers of a restart test through storageRoot.
 		DataDir: filepath.Join(storageRoot, "data"),
@@ -191,6 +190,9 @@ func waitForHTTPReady(t *testing.T, httpClient *http.Client, base string, timeou
 }
 
 // startController boots a controller, waits for it to be ready, and registers cleanup.
+// It binds the private metrics listener itself and hands it to the controller, and the
+// controller binds the public API listener on the port the OS picks, so neither port is
+// ever released and bound again.
 // The admin credential is an admin bundle bound to an administrator account, issued the
 // way bootstrap-admin issues one (an admin certificate with no bound account authorizes
 // nothing); a bundle that already exists at bundlePath (a restart) is reused. Returns
@@ -198,16 +200,44 @@ func waitForHTTPReady(t *testing.T, httpClient *http.Client, base string, timeou
 // certificate.
 func startController(t *testing.T, cfg *controllerConfig.Config, logger logging.Logger, bundlePath string) (*server.Server, string, *http.Client) {
 	t.Helper()
+
+	// Bind the private metrics listener here, once: picking a port, closing it and
+	// letting Start bind it again would leave a window in which another process on the
+	// host can take it. Once Start succeeds the controller owns the listener; if Start
+	// fails the test still does. Closing it a second time is harmless.
+	metricsListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err, "bind private metrics listener")
+	t.Cleanup(func() { _ = metricsListener.Close() })
+	cfg.MetricsListenAddr = metricsListener.Addr().String()
+
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "server.New")
 
+	apiServer := ctrl.GetAPIServer()
+	require.NotNil(t, apiServer, "controller API server")
+	apiServer.SetMetricsListener(metricsListener)
+
+	// ctrl.Start binds both listeners synchronously and returns nil once startup is
+	// done, so the bound public address is only readable after it has returned.
 	errCh := make(chan error, 1)
 	go func() { errCh <- ctrl.Start() }()
+	select {
+	case err := <-errCh:
+		require.NoError(t, err, "controller Start")
+	case <-time.After(controllerStartTimeout):
+		t.Fatalf("controller Start did not return within %v", controllerStartTimeout)
+	}
 	t.Cleanup(func() {
 		if err := ctrl.Stop(); err != nil && !strings.Contains(err.Error(), "not running") {
 			t.Logf("controller Stop: %v", err)
 		}
 	})
+
+	publicAddr := ctrl.GetHTTPListenAddr()
+	_, publicPort, err := net.SplitHostPort(publicAddr)
+	require.NoError(t, err, "parse bound public API address %q", publicAddr)
+	require.NotEqual(t, "0", publicPort, "public API listener must report its bound port")
+	base := "https://" + publicAddr
 
 	certMgr := ctrl.GetCertificateManager()
 	require.NotNil(t, certMgr, "controller certificate manager")
@@ -220,8 +250,7 @@ func startController(t *testing.T, cfg *controllerConfig.Config, logger logging.
 	require.NoError(t, err)
 	client := adminHTTPClient(t, certMgr, adminTLSCert)
 
-	base := fmt.Sprintf("https://%s", cfg.ListenAddr)
-	waitForHTTPReady(t, client, base, 30*time.Second)
+	waitForHTTPReady(t, client, base, controllerStartTimeout)
 	return ctrl, base, client
 }
 
@@ -322,8 +351,7 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 	require.NoError(t, os.MkdirAll(certPath, 0755))
 
 	// ── Phase 1: first controller ──────────────────────────────────────────────
-	httpPort1 := sessionFreePort(t)
-	cfg1 := newTestControllerConfig(t, httpPort1, certPath, storageRoot, sqlitePath)
+	cfg1 := newTestControllerConfig(certPath, storageRoot, sqlitePath)
 
 	logger1 := newSessionCapturingLogger()
 	initController(t, cfg1)
@@ -354,8 +382,7 @@ func TestSessionStore_SQLite_PersistenceAcrossRestart(t *testing.T) {
 	// checks "not running" so a second Stop is safe.)
 
 	// ── Phase 2: second controller against the same SQLite ─────────────────────
-	httpPort2 := sessionFreePort(t)
-	cfg2 := newTestControllerConfig(t, httpPort2, certPath, storageRoot, sqlitePath)
+	cfg2 := newTestControllerConfig(certPath, storageRoot, sqlitePath)
 
 	logger2 := newSessionCapturingLogger()
 	ctrl2, base2, _ := startController(t, cfg2, logger2, bundlePath)
