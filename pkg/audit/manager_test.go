@@ -481,6 +481,176 @@ func TestManager_LostEntriesReportedByFlushAndStop(t *testing.T) {
 	assert.Contains(t, secondStopErr.Error(), "1")
 }
 
+// durableEvent is the event the RecordEventDurable tests write for resourceID.
+func durableEvent(resourceID string) *audit.AuditEventBuilder {
+	return audit.NewEventBuilder().
+		Tenant("durable-tenant").
+		Type(business.AuditEventConfiguration).
+		Action("durable_action").
+		User("user1", business.AuditUserTypeHuman).
+		Resource("resource", resourceID, "").
+		Severity(business.AuditSeverityHigh)
+}
+
+// newDurableTestManager returns a running manager over store, stopped at cleanup.
+func newDurableTestManager(t *testing.T, store business.AuditStore) *audit.Manager {
+	t.Helper()
+	manager, err := audit.NewManager(store, "durable-test")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = manager.Stop(ctx)
+	})
+	return manager
+}
+
+// [REQUIRED TEST] A failed write comes back to the RecordEventDurable caller and is
+// not counted as lost; a failed RecordEvent entry beside it still is.
+func TestManager_RecordEventDurable_ReturnsAppendError(t *testing.T) {
+	tmpDir := t.TempDir()
+	storageManager, err := interfaces.CreateOSSStorageManager(tmpDir+"/flatfile", tmpDir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storageManager.Close() })
+
+	injectedErr := errors.New("injected append failure")
+	store := &failingAppendAuditStore{
+		AuditStore: storageManager.GetAuditStore(),
+		failFor:    map[string]error{"durable-doomed": injectedErr, "queued-doomed": injectedErr},
+	}
+	manager := newDurableTestManager(t, store)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = manager.RecordEventDurable(ctx, durableEvent("durable-doomed"))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, injectedErr, "the caller gets this entry's own append error")
+	assert.Equal(t, []string{"durable-doomed", "durable-doomed", "durable-doomed"}, store.attemptedResourceIDs(),
+		"the write is retried like a queued one before the error is returned")
+	assert.NoError(t, manager.Flush(ctx), "an entry whose caller got the error is not counted as lost")
+
+	require.NoError(t, manager.RecordEvent(ctx, durableEvent("queued-doomed")))
+	flushErr := manager.Flush(ctx)
+	require.Error(t, flushErr)
+	assert.Contains(t, flushErr.Error(), "lost 1 entries", "only the queued entry counts as lost")
+}
+
+// [REQUIRED TEST] When RecordEventDurable returns nil the entry is already in the
+// store, with no Flush.
+func TestManager_RecordEventDurable_StoredOnReturn(t *testing.T) {
+	tmpDir := t.TempDir()
+	storageManager, err := interfaces.CreateOSSStorageManager(tmpDir+"/flatfile", tmpDir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storageManager.Close() })
+	store := storageManager.GetAuditStore()
+	manager := newDurableTestManager(t, store)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Entries queued before it are written first: one writer, order kept.
+	require.NoError(t, manager.RecordEvent(ctx, durableEvent("queued-first")))
+	require.NoError(t, manager.RecordEventDurable(ctx, durableEvent("durable-stored")))
+
+	got, err := store.ListAuditEntries(ctx, &business.AuditFilter{ResourceIDs: []string{"durable-stored"}})
+	require.NoError(t, err)
+	require.Len(t, got, 1, "the entry is in the store when RecordEventDurable returns nil")
+	assert.Equal(t, "durable_action", got[0].Action)
+
+	first, err := store.ListAuditEntries(ctx, &business.AuditFilter{ResourceIDs: []string{"queued-first"}})
+	require.NoError(t, err)
+	require.Len(t, first, 1, "an entry queued earlier is written before the durable one")
+	assert.Less(t, first[0].SequenceNumber, got[0].SequenceNumber)
+}
+
+// Concurrent durable callers each get nil only for their own stored entry.
+func TestManager_RecordEventDurable_ConcurrentCallers(t *testing.T) {
+	tmpDir := t.TempDir()
+	storageManager, err := interfaces.CreateOSSStorageManager(tmpDir+"/flatfile", tmpDir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storageManager.Close() })
+	store := storageManager.GetAuditStore()
+	manager := newDurableTestManager(t, store)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const callers = 16
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resourceID := fmt.Sprintf("concurrent-%d", i)
+			if err := manager.RecordEventDurable(ctx, durableEvent(resourceID)); err != nil {
+				errs <- err
+				return
+			}
+			got, err := store.ListAuditEntries(ctx, &business.AuditFilter{ResourceIDs: []string{resourceID}})
+			if err == nil && len(got) != 1 {
+				err = fmt.Errorf("%s: %d entries stored when RecordEventDurable returned", resourceID, len(got))
+			}
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+}
+
+// A caller that stops waiting gets a context error; if the write then fails, nobody
+// was told, so the entry counts as lost.
+func TestManager_RecordEventDurable_DeadlineThenFailureCountsAsLost(t *testing.T) {
+	tmpDir := t.TempDir()
+	storageManager, err := interfaces.CreateOSSStorageManager(tmpDir+"/flatfile", tmpDir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storageManager.Close() })
+
+	store := &failingAppendAuditStore{
+		AuditStore:  storageManager.GetAuditStore(),
+		failFor:     map[string]error{"abandoned": errors.New("injected append failure")},
+		gate:        make(chan struct{}),
+		gateEntered: make(chan struct{}),
+	}
+	manager := newDurableTestManager(t, store)
+
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	go func() {
+		<-store.gateEntered
+		cancelWait()
+	}()
+	err = manager.RecordEventDurable(waitCtx, durableEvent("abandoned"))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	close(store.gate)
+	flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	flushErr := manager.Flush(flushCtx)
+	require.Error(t, flushErr)
+	assert.Contains(t, flushErr.Error(), "lost 1 entries")
+}
+
+func TestManager_RecordEventDurable_StoppedManagerRefuses(t *testing.T) {
+	tmpDir := t.TempDir()
+	storageManager, err := interfaces.CreateOSSStorageManager(tmpDir+"/flatfile", tmpDir+"/cfgms.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storageManager.Close() })
+	store := storageManager.GetAuditStore()
+	manager := newDurableTestManager(t, store)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, manager.Stop(ctx))
+
+	require.Error(t, manager.RecordEventDurable(ctx, durableEvent("after-stop")))
+	got, err := store.ListAuditEntries(ctx, &business.AuditFilter{ResourceIDs: []string{"after-stop"}})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
 // flushOrFail drains the async queue and fails the test if Flush returns an error.
 // Tests that query the store after RecordEvent MUST call flushOrFail first
 // because RecordEvent enqueues asynchronously.

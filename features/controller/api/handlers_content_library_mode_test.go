@@ -215,6 +215,18 @@ func TestLibraryMode_AuditFailureLeavesModeUnchanged(t *testing.T) {
 	assert.Equal(t, ApprovalModeApprove, f.mode(t, LibraryKindScript))
 }
 
+// A running audit manager whose store cannot write must refuse the mode change.
+func TestLibraryMode_AuditStoreWriteFailureLeavesModeUnchanged(t *testing.T) {
+	f := newLibraryModeFixture(t)
+	p := libraryModeAdmin()
+	require.Equal(t, http.StatusOK, f.do(http.MethodPut, "script", `{"mode":"approve"}`, p, true).Code)
+	useAppendFailingAuditManager(t, f.srv)
+	rec := f.do(http.MethodPut, "script", `{"mode":"comment"}`, p, true)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.Equal(t, "AUDIT_UNAVAILABLE", codeOf(t, rec))
+	assert.Equal(t, ApprovalModeApprove, f.mode(t, LibraryKindScript), "no stored audit event, no change")
+}
+
 func TestLibraryMode_GetRequiresReadPermissionAndNoTap(t *testing.T) {
 	f := newLibraryModeFixture(t)
 
