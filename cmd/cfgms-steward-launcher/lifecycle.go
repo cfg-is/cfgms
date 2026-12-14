@@ -581,7 +581,11 @@ func (s *Supervisor) execOnce(ctx context.Context, current, exe string) error {
 	// self-exit on this marker: it only self-exits (so we re-exec the staged
 	// binary) when supervised by a launcher. A bare/standalone steward must not
 	// self-exit. (Issue #2003)
-	cmd.Env = append(os.Environ(), version.EnvStewardLauncherManaged+"=1")
+	// The launcher also reports its own version so the steward can publish
+	// which launcher supervises it.
+	cmd.Env = append(os.Environ(),
+		version.EnvStewardLauncherManaged+"=1",
+		version.EnvLauncherVersion+"="+version.Short())
 	if err := cmd.Start(); err != nil {
 		// exec.Cmd.Start declines to fork when ctx is already done and returns
 		// ctx.Err() unchanged. Tag that case so the supervise loop can tell it

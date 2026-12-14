@@ -31,14 +31,20 @@ type APIError struct {
 
 // StewardInfo represents steward information for API responses
 type StewardInfo struct {
-	ID          string            `json:"id"`
-	TenantID    string            `json:"tenant_id,omitempty"`
-	Status      string            `json:"status"`
-	LastSeen    time.Time         `json:"last_seen"`
-	Version     string            `json:"version"`
-	ConnectedAt time.Time         `json:"connected_at"`
-	Metrics     map[string]string `json:"metrics,omitempty"`
-	DNA         *DNAInfo          `json:"dna,omitempty"`
+	ID       string    `json:"id"`
+	TenantID string    `json:"tenant_id,omitempty"`
+	Status   string    `json:"status"`
+	LastSeen time.Time `json:"last_seen"`
+	Version  string    `json:"version"`
+	// LauncherVersion and LauncherSHA256 identify the launcher supervising the
+	// steward, as last reported in its heartbeat and kept on the durable steward
+	// record (also served as the steward.launcher.* fleet attributes).
+	// LauncherVersion is empty under launchers that predate version reporting.
+	LauncherVersion string            `json:"launcher_version,omitempty"`
+	LauncherSHA256  string            `json:"launcher_sha256,omitempty"`
+	ConnectedAt     time.Time         `json:"connected_at"`
+	Metrics         map[string]string `json:"metrics,omitempty"`
+	DNA             *DNAInfo          `json:"dna,omitempty"`
 	// Hidden is the operator-controlled fleet-view visibility flag (Issue #2918).
 	Hidden bool `json:"hidden,omitempty"`
 	// Tags are the steward's operator-assigned tags (Issue #4595). Omitted when empty.

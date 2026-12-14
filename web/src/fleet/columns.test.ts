@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+import { describe, expect, it } from 'vitest'
+import { COLUMNS, launcherDisplay } from './columns.ts'
+import type { Steward } from './columns.ts'
+
+const launcher = COLUMNS.find((c) => c.key === 'launcher')
+
+function withAttrs(attributes: Record<string, string>, extra: Partial<Steward> = {}): Steward {
+  return { id: 'stw-1', dna: { hostname: 'h', attributes }, ...extra }
+}
+
+describe('launcher column', () => {
+  it('is an optional mono column labelled Launcher', () => {
+    expect(launcher?.label).toBe('Launcher')
+    expect(launcher?.pickerLabel).toBe('Launcher version')
+    expect(launcher?.defaultVisible).toBe(false)
+    expect(launcher?.kind).toBe('mono')
+  })
+
+  it('shows the API launcher_version', () => {
+    expect(launcher?.value({ id: 's', launcher_version: '1.4.2' })).toBe('1.4.2')
+  })
+
+  it('falls back to the DNA attribute', () => {
+    expect(launcher?.value(withAttrs({ 'steward.launcher.version': '1.3.0' }))).toBe('1.3.0')
+  })
+
+  it('shows the sha256 prefix when no version is reported', () => {
+    const sha = 'abcdef0123456789abcdef'
+    expect(launcher?.value(withAttrs({ 'steward.launcher.sha256': sha }))).toBe(
+      'unknown (sha256 abcdef012345)',
+    )
+    expect(launcher?.value({ id: 's', launcher_sha256: sha })).toBe('unknown (sha256 abcdef012345)')
+  })
+
+  it('prefers the API launcher_version over the DNA attribute', () => {
+    const s = withAttrs({ 'steward.launcher.version': '1.3.0' }, { launcher_version: '1.4.2' })
+    expect(launcher?.value(s)).toBe('1.4.2')
+  })
+
+  it('prefers the API launcher_sha256 over the DNA attribute', () => {
+    const s = withAttrs(
+      { 'steward.launcher.sha256': 'bbbbbbbbbbbb1111' },
+      { launcher_sha256: 'aaaaaaaaaaaa0000' },
+    )
+    expect(launcher?.value(s)).toBe('unknown (sha256 aaaaaaaaaaaa)')
+  })
+
+  it('a version from either source outranks a sha256', () => {
+    const s = withAttrs({ 'steward.launcher.version': '1.3.0' }, { launcher_sha256: 'cc'.repeat(32) })
+    expect(launcher?.value(s)).toBe('1.3.0')
+  })
+
+  it('is empty when neither is reported', () => {
+    expect(launcher?.value(withAttrs({}))).toBe('')
+    expect(launcher?.value({ id: 's' })).toBe('')
+  })
+})
+
+describe('launcherDisplay', () => {
+  it('renders the version, else the sha256 prefix, else nothing', () => {
+    expect(launcherDisplay('1.4.2', 'ff'.repeat(32))).toBe('1.4.2')
+    expect(launcherDisplay('', 'abcdef0123456789')).toBe('unknown (sha256 abcdef012345)')
+    expect(launcherDisplay('', '')).toBe('')
+  })
+})

@@ -1555,30 +1555,30 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			last_provenance_json TEXT NOT NULL DEFAULT '',
 			hidden               BOOLEAN NOT NULL DEFAULT FALSE,
 			health_reasons       TEXT NOT NULL DEFAULT '',
-			capabilities         TEXT NOT NULL DEFAULT ''
+			capabilities         TEXT NOT NULL DEFAULT '',
+			launcher_version     TEXT NOT NULL DEFAULT '',
+			launcher_sha256      TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
 	}
-	if _, err := db.ExecContext(ctx,
-		`ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE;`,
-	); err != nil {
-		return fmt.Errorf("failed to add hidden column to steward_records: %w", err)
+	// Columns added after the table first shipped. Each is nullable or defaulted,
+	// so a node of the previous revision, which neither reads nor writes a newer
+	// column, keeps working and its inserts get the default (expand-only,
+	// N / N-1). launcher_version and launcher_sha256 hold the launcher identity
+	// last reported in a heartbeat.
+	addedColumns := []struct{ name, ddl string }{
+		{"hidden", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE;`},
+		{"key_algorithm", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS key_algorithm TEXT NOT NULL DEFAULT '';`},
+		{"health_reasons", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS health_reasons TEXT NOT NULL DEFAULT '';`},
+		{"capabilities", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS capabilities TEXT NOT NULL DEFAULT '';`},
+		{"launcher_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_version TEXT NOT NULL DEFAULT '';`},
+		{"launcher_sha256", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_sha256 TEXT NOT NULL DEFAULT '';`},
 	}
-	if _, err := db.ExecContext(ctx,
-		`ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS key_algorithm TEXT NOT NULL DEFAULT '';`,
-	); err != nil {
-		return fmt.Errorf("failed to add key_algorithm column to steward_records: %w", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		`ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS health_reasons TEXT NOT NULL DEFAULT '';`,
-	); err != nil {
-		return fmt.Errorf("failed to add health_reasons column to steward_records: %w", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		`ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS capabilities TEXT NOT NULL DEFAULT '';`,
-	); err != nil {
-		return fmt.Errorf("failed to add capabilities column to steward_records: %w", err)
+	for _, col := range addedColumns {
+		if _, err := db.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("failed to add %s column to steward_records: %w", col.name, err)
+		}
 	}
 	indexes := []string{
 		"CREATE INDEX IF NOT EXISTS idx_steward_records_tenant_id   ON steward_records(tenant_id);",

@@ -57,6 +57,8 @@ function parseSteward(value: unknown): Steward | null {
   if (typeof record.status === 'string') steward.status = record.status
   if (typeof record.last_seen === 'string') steward.last_seen = record.last_seen
   if (typeof record.version === 'string') steward.version = record.version
+  if (typeof record.launcher_version === 'string') steward.launcher_version = record.launcher_version
+  if (typeof record.launcher_sha256 === 'string') steward.launcher_sha256 = record.launcher_sha256
   if (typeof record.hidden === 'boolean') steward.hidden = record.hidden
   const healthReasons = parseHealthReasons(record.health_reasons)
   if (healthReasons.length > 0) steward.health_reasons = healthReasons

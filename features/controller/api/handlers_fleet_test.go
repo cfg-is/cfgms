@@ -396,6 +396,36 @@ func TestHandleResolveSelector_Fragments_PresentInResponse(t *testing.T) {
 	assert.Equal(t, "cluster:cfg-lab.membership", frag["fragment_id"])
 }
 
+// TestHandleResolveSelector_LauncherIdentity verifies /api/v1/fleet/resolve
+// surfaces the launcher DNA attributes as launcher_version / launcher_sha256,
+// as the steward list and get endpoints do, and omits them for a steward that
+// reports none.
+func TestHandleResolveSelector_LauncherIdentity(t *testing.T) {
+	server := setupTestServer(t)
+	managed := makeSeedSteward("s1", "es-hv01", "linux", "amd64", "prod")
+	managed.DNAAttributes["steward.launcher.version"] = "v1.4.0"
+	managed.DNAAttributes["steward.launcher.sha256"] = "aabbccddeeff00112233"
+	bare := makeSeedSteward("s2", "es-hv02", "linux", "amd64", "prod")
+	server.fleetQuery = seededFleetQuery(managed, bare)
+
+	rec := postResolveSelector(server, `{"selector":"all"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []StewardInfo `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, 2)
+	byID := make(map[string]StewardInfo, len(resp.Data))
+	for _, info := range resp.Data {
+		byID[info.ID] = info
+	}
+	assert.Equal(t, "v1.4.0", byID["s1"].LauncherVersion)
+	assert.Equal(t, "aabbccddeeff00112233", byID["s1"].LauncherSHA256)
+	assert.Empty(t, byID["s2"].LauncherVersion)
+	assert.Empty(t, byID["s2"].LauncherSHA256)
+}
+
 func TestHandleResolveSelector_Combined_NarrowsToOne(t *testing.T) {
 	server := setupTestServer(t)
 	server.fleetQuery = seededFleetQuery(

@@ -939,7 +939,9 @@ var stewardStatusCmd = &cobra.Command{
 	Short:   "Show detailed status for stewards matching a selector",
 	Long: `Display full details for every steward the selector matches.
 
-Prints labelled fields including id, status, last_seen, version, hostname, OS,
+Prints labelled fields including id, status, last_seen, version, launcher
+(the supervising launcher version, or its hash when the launcher is too old to
+report a version), hostname, OS,
 connection state, health reasons (component, code and message of each), and
 other available metadata. With --json, emits a
 keyed-by-steward JSON array (one entry per matched steward).
@@ -1168,10 +1170,13 @@ Examples:
 
 // stewardStatusInfo is a local representation of a steward detail from the API response.
 type stewardStatusInfo struct {
-	ID              string            `json:"id"`
-	Status          string            `json:"status"`
-	LastSeen        time.Time         `json:"last_seen"`
-	Version         string            `json:"version"`
+	ID       string    `json:"id"`
+	Status   string    `json:"status"`
+	LastSeen time.Time `json:"last_seen"`
+	Version  string    `json:"version"`
+	// LauncherVersion and LauncherSHA256 identify the launcher supervising the steward.
+	LauncherVersion string            `json:"launcher_version,omitempty"`
+	LauncherSHA256  string            `json:"launcher_sha256,omitempty"`
 	ConnectionState string            `json:"connection_state"`
 	ActiveSessions  int               `json:"active_sessions"`
 	TenantID        string            `json:"tenant_id,omitempty"`
@@ -1232,6 +1237,21 @@ func printStewardDNA(dna *struct {
 	}
 }
 
+// launcherDisplay renders the supervising launcher for `cfg steward status`.
+func launcherDisplay(launcherVersion, sha string) string {
+	switch {
+	case launcherVersion != "":
+		return sanitizeTerminal(launcherVersion)
+	case sha != "":
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		return "unknown (older launcher, sha256 " + sanitizeTerminal(sha) + ")"
+	default:
+		return "unknown"
+	}
+}
+
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
 	fmt.Printf("ID:               %s\n", s.ID)
@@ -1243,6 +1263,7 @@ func printStewardStatus(s stewardStatusInfo) {
 	}
 	fmt.Printf("Last Seen:        %s\n", lastSeen)
 	fmt.Printf("Version:          %s\n", s.Version)
+	fmt.Printf("Launcher:         %s\n", launcherDisplay(s.LauncherVersion, s.LauncherSHA256))
 	if s.ClockOffsetMs != nil {
 		fmt.Printf("Clock Offset:     %s\n", formatClockOffset(*s.ClockOffsetMs))
 	}

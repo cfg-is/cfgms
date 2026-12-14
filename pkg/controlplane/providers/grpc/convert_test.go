@@ -15,6 +15,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestCommandRoundTrip(t *testing.T) {
@@ -497,6 +498,17 @@ func TestHeartbeatRoundTrip(t *testing.T) {
 				ConnectionState: "connected",
 			},
 		},
+		{
+			name: "with launcher identity",
+			hb: &types.Heartbeat{
+				StewardID:       "steward-4",
+				Status:          types.StatusHealthy,
+				Timestamp:       now,
+				Version:         "3.1.0",
+				LauncherVersion: "v1.4.0",
+				LauncherSHA256:  strings.Repeat("ab", 32),
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -514,6 +526,8 @@ func TestHeartbeatRoundTrip(t *testing.T) {
 			assert.Equal(t, tt.hb.Version, result.Version)
 			assert.Equal(t, tt.hb.ActiveSessions, result.ActiveSessions)
 			assert.Equal(t, tt.hb.ConnectionState, result.ConnectionState)
+			assert.Equal(t, tt.hb.LauncherVersion, result.LauncherVersion)
+			assert.Equal(t, tt.hb.LauncherSHA256, result.LauncherSHA256)
 
 			if tt.hb.Metrics != nil {
 				require.NotNil(t, result.Metrics)
@@ -522,6 +536,40 @@ func TestHeartbeatRoundTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHeartbeatLauncherIdentityWire verifies the launcher identity travels in
+// its own Heartbeat fields over the wire encoding (not the Metrics side
+// channel), and that a heartbeat from an older steward, which sets neither
+// field, decodes with both empty.
+func TestHeartbeatLauncherIdentityWire(t *testing.T) {
+	sum := strings.Repeat("0f", 32)
+	pb := heartbeatToProto(&types.Heartbeat{
+		StewardID: "s1", Status: types.StatusHealthy, Timestamp: time.Now(),
+		Version: "2.0.0", LauncherVersion: "v1.4.0", LauncherSHA256: sum,
+	})
+	assert.Empty(t, pb.GetMetrics(), "launcher identity must not use the metrics side channel")
+
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	var decoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+	got := heartbeatFromProto(&decoded)
+	assert.Equal(t, "v1.4.0", got.LauncherVersion)
+	assert.Equal(t, sum, got.LauncherSHA256)
+	assert.Equal(t, "2.0.0", got.Version)
+
+	desc := decoded.ProtoReflect().Descriptor().Fields()
+	assert.Equal(t, "launcher_version", string(desc.ByNumber(12).Name()))
+	assert.Equal(t, "launcher_sha256", string(desc.ByNumber(13).Name()))
+
+	old, err := proto.Marshal(&transportpb.Heartbeat{StewardId: "s1", Version: "1.0.0"})
+	require.NoError(t, err)
+	var oldDecoded transportpb.Heartbeat
+	require.NoError(t, proto.Unmarshal(old, &oldDecoded))
+	oldHB := heartbeatFromProto(&oldDecoded)
+	assert.Empty(t, oldHB.LauncherVersion)
+	assert.Empty(t, oldHB.LauncherSHA256)
 }
 
 func TestHeartbeatNil(t *testing.T) {

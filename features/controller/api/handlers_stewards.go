@@ -275,6 +275,7 @@ func fleetResultInfo(res fleet.StewardResult) StewardInfo {
 		LastSeen: res.LastHeartbeat,
 		Version:  res.DNAAttributes["steward.version"],
 	}
+	applyLauncherIdentity(&info, res.DNAAttributes)
 	if len(res.DNAAttributes) > 0 {
 		attrs := filteredDNAAttrs(res.DNAAttributes)
 		if res.TenantID != "" {
@@ -358,12 +359,14 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 			continue
 		}
 		stewardList = append(stewardList, StewardInfo{
-			ID:       rec.ID,
-			TenantID: rec.TenantID,
-			Version:  rec.Version,
-			Status:   string(rec.Status),
-			LastSeen: rec.LastSeen,
-			Hidden:   rec.Hidden,
+			ID:              rec.ID,
+			TenantID:        rec.TenantID,
+			Version:         rec.Version,
+			Status:          string(rec.Status),
+			LastSeen:        rec.LastSeen,
+			Hidden:          rec.Hidden,
+			LauncherVersion: rec.LauncherVersion,
+			LauncherSHA256:  rec.LauncherSHA256,
 		})
 	}
 	return stewardList
@@ -410,14 +413,16 @@ func listedStewardStatus(localStatus string, rec *business.StewardRecord) string
 // live liveness, clock offset, metrics and DNA, listed with status.
 func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	info := StewardInfo{
-		ID:          steward.ID,
-		TenantID:    steward.TenantID,
-		Version:     steward.Version,
-		Status:      status,
-		LastSeen:    steward.LastHeartbeat,
-		ConnectedAt: steward.LastHeartbeat,
-		Metrics:     steward.Metrics,
-		Hidden:      steward.Hidden,
+		ID:              steward.ID,
+		TenantID:        steward.TenantID,
+		Version:         steward.Version,
+		Status:          status,
+		LastSeen:        steward.LastHeartbeat,
+		ConnectedAt:     steward.LastHeartbeat,
+		Metrics:         steward.Metrics,
+		Hidden:          steward.Hidden,
+		LauncherVersion: steward.LauncherVersion,
+		LauncherSHA256:  steward.LauncherSHA256,
 	}
 	if steward.ClockOffsetKnown {
 		ms := steward.ClockOffset.Milliseconds()
@@ -427,6 +432,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		return info
 	}
 	attrs := filteredDNAAttrs(service.FlattenDNAFragments(steward.DNA.Fragments))
+	applyLauncherIdentity(&info, attrs)
 	if steward.TenantID != "" {
 		merged := make(map[string]string, len(attrs)+1)
 		for k, v := range attrs {
@@ -444,9 +450,23 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 	return info
 }
 
+// applyLauncherIdentity copies the launcher identity attributes onto the API
+// view. The fleet index carries them (service.FleetDNAAttributes, fed by the
+// heartbeat); a value an attribute map does not carry leaves the view's
+// value, taken from the registry entry or the durable record, in place.
+func applyLauncherIdentity(info *StewardInfo, attrs map[string]string) {
+	if v := attrs[service.FleetLauncherVersionAttr]; v != "" {
+		info.LauncherVersion = v
+	}
+	if h := attrs[service.FleetLauncherSHA256Attr]; h != "" {
+		info.LauncherSHA256 = h
+	}
+}
+
 // applyDurableRecord copies the facts only the durable record carries (key
-// protection and health reasons) onto the API view. A nil record leaves it
-// unchanged.
+// protection and health reasons) onto the API view, and its launcher identity
+// when the view has none (a registry entry that has had no heartbeat with one
+// on this node). A nil record leaves it unchanged.
 func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	if rec == nil {
 		return
@@ -454,6 +474,9 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	info.KeyProtectionLevel = rec.KeyProtectionLevel
 	info.KeyAlgorithm = effectiveKeyAlgorithm(rec.KeyAlgorithm)
 	info.HealthReasons = healthReasonsFromRecord(rec)
+	if info.LauncherVersion == "" && info.LauncherSHA256 == "" {
+		info.LauncherVersion, info.LauncherSHA256 = rec.LauncherVersion, rec.LauncherSHA256
+	}
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
@@ -585,6 +608,8 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 		Metrics:         stewardInfo.Metrics,
 		ActiveSessions:  activeSessions,
 		ConnectionState: connectionState,
+		LauncherVersion: stewardInfo.LauncherVersion,
+		LauncherSHA256:  stewardInfo.LauncherSHA256,
 	}
 	if stewardInfo.ClockOffsetKnown {
 		ms := stewardInfo.ClockOffset.Milliseconds()
@@ -603,6 +628,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 		apiStewardInfo.DNA = DNAFromProto(stewardInfo.DNA)
 		if apiStewardInfo.DNA != nil {
 			attrs := filteredDNAAttrs(apiStewardInfo.DNA.Attributes)
+			applyLauncherIdentity(&apiStewardInfo, attrs)
 			if stewardInfo.TenantID != "" {
 				attrs["tenant"] = stewardInfo.TenantID
 			}

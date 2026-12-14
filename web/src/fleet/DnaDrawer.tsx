@@ -20,6 +20,7 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router'
 import { apiFetch } from '../api/client.ts'
+import { launcherDisplay } from './columns.ts'
 
 export interface StewardDNAInfo {
   hostname: string
@@ -79,6 +80,12 @@ const attr =
     return ''
   }
 
+/* Launcher row value. The drawer has only the DNA attributes (no API
+ * launcher_version / launcher_sha256 fields), so it reads the attributes and
+ * renders them with the same launcherDisplay the fleet column uses. */
+const launcherVersion = (dna: StewardDNAInfo): string =>
+  launcherDisplay(attr('steward.launcher.version')(dna), attr('steward.launcher.sha256')(dna))
+
 /*
  * The fixed grouping allowlist (mockup drawer groups). Attribute keys named
  * here render under their designed group; everything else overflows into
@@ -126,6 +133,7 @@ const DNA_GROUPS: readonly GroupSpec[] = [
       { label: 'Last logged-in user', value: attr('current_user') },
       { label: 'Logged-in users', value: attr('logged_in_users') },
       { label: 'Agent version', value: attr('steward.version') },
+      { label: 'Launcher version', value: launcherVersion },
       { label: 'Config hash', value: (dna) => dna.configHash },
       { label: 'Collected', value: (dna) => dna.collectedAt },
     ],
@@ -174,6 +182,8 @@ const GROUPED_ATTR_KEYS = new Set<string>([
   'current_user',
   'logged_in_users',
   'steward.version',
+  'steward.launcher.version',
+  'steward.launcher.sha256',
 ])
 
 interface FetchOutcome {

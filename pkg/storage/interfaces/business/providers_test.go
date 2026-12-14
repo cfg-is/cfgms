@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -341,6 +342,117 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 	})
 	t.Run("database", func(t *testing.T) {
 		assertHealthReasonsRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t))
+	})
+}
+
+// assertLauncherIdentityRoundTrip is the launcher identity contract:
+// SetLauncherIdentity is read back by GetSteward and by every list path, it
+// replaces the pair (an empty member clears that member), it leaves the
+// heartbeat timestamps, the version and other records alone, RegisterSteward
+// persists a pair given at registration, and an unknown steward reports
+// ErrStewardNotFound.
+func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-li-" + suffix
+	id := "steward-li-" + suffix
+	other := "steward-li-other-" + suffix
+	sum := strings.Repeat("ab", 32)
+
+	rec := contractStewardRec(id, tenant, "dev-li-"+suffix)
+	rec.Version = "v2.0.0"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(other, tenant, "dev-li2-"+suffix)))
+
+	// A record with no launcher reported reads back empty.
+	got, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Empty(t, got.LauncherVersion)
+	assert.Empty(t, got.LauncherSHA256)
+	before := got.LastHeartbeatAt
+
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum))
+
+	find := func(list []*business.StewardRecord) *business.StewardRecord {
+		for _, r := range list {
+			if r.ID == id {
+				return r
+			}
+		}
+		return nil
+	}
+	check := func(r *business.StewardRecord, wantVersion, wantSum string) {
+		t.Helper()
+		require.NotNil(t, r)
+		assert.Equal(t, wantVersion, r.LauncherVersion)
+		assert.Equal(t, wantSum, r.LauncherSHA256)
+	}
+
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check(got, "v1.4.0", sum)
+	assert.Equal(t, "v2.0.0", got.Version, "the steward version is untouched")
+	assert.Equal(t, before, got.LastHeartbeatAt, "the heartbeat timestamp is untouched")
+
+	all, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	check(find(all), "v1.4.0", sum)
+
+	reg, err := store.ListStewardsByStatus(ctx, business.StewardStatusRegistered)
+	require.NoError(t, err)
+	check(find(reg), "v1.4.0", sum)
+
+	seen, err := store.GetStewardsSeen(ctx, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+	check(find(seen), "v1.4.0", sum)
+
+	byDev, err := store.GetStewardByDeviceIDForTenant(ctx, "dev-li-"+suffix, tenant)
+	require.NoError(t, err)
+	check(byDev, "v1.4.0", sum)
+
+	byDevAny, err := store.GetStewardByDeviceID(ctx, "dev-li-"+suffix)
+	require.NoError(t, err)
+	check(byDevAny, "v1.4.0", sum)
+
+	// A heartbeat keeps the launcher identity.
+	require.NoError(t, store.UpdateHeartbeat(ctx, id, "v2.0.1"))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check(got, "v1.4.0", sum)
+
+	// The other steward is untouched.
+	o, err := store.GetSteward(ctx, other)
+	require.NoError(t, err)
+	check(o, "", "")
+
+	// The pair is replaced as a unit: a launcher too old to report a version.
+	other64 := strings.Repeat("cd", 32)
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check(got, "", other64)
+
+	// A pair given at registration is persisted.
+	withPair := contractStewardRec("steward-li-reg-"+suffix, tenant, "dev-li3-"+suffix)
+	withPair.LauncherVersion, withPair.LauncherSHA256 = "v1.5.0", sum
+	require.NoError(t, store.RegisterSteward(ctx, withPair))
+	got, err = store.GetSteward(ctx, withPair.ID)
+	require.NoError(t, err)
+	check(got, "v1.5.0", sum)
+
+	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum), business.ErrStewardNotFound)
+}
+
+func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		assertLauncherIdentityRoundTrip(t, newContractFlatFileStewardStore(t))
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		assertLauncherIdentityRoundTrip(t, newContractSQLiteStewardStore(t))
+	})
+	t.Run("database", func(t *testing.T) {
+		assertLauncherIdentityRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t))
 	})
 }
 
