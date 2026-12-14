@@ -2392,7 +2392,8 @@ func readCommandContent(arg string) ([]byte, error) {
 // generates locally and never transmits, distinct from the admin bundle used for mTLS
 // transport authentication. The controller never holds this private key at any point:
 // it signed only the public half at issuance (features/controller/api/handlers_signing_credential.go).
-// The credential is chosen by --signing-credential or the active connection (signing_credential.go).
+// The credential is chosen by --signing-credential, the selected authenticator or the active
+// connection (signing_credential.go).
 func signCommandContent(content []byte) (*commandSignature, error) {
 	privKey, certPEM, err := loadSigningCredential()
 	if err != nil {

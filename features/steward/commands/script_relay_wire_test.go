@@ -267,3 +267,45 @@ func TestScriptRelay_StartFailureIsReported(t *testing.T) {
 	// A fixed text: the local cause (a temp path, a UID) stays in the steward log.
 	require.Equal(t, "relay start failed", failed.Details["error"], fx.describeEvents())
 }
+
+// TestScriptRelay_LoggedInUserUnresolvedFailsBeforeRelay proves a logged_in_user
+// library script whose session user cannot be resolved is reported failed by
+// the handler, which resolves the user once for both the relay and the
+// executor, before any relay is opened or script run.
+func TestScriptRelay_LoggedInUserUnresolvedFailsBeforeRelay(t *testing.T) {
+	if _, err := script.ResolveExecutionUser(script.ExecutionContextLoggedInUser); err == nil {
+		t.Skip("a console user is logged in on this host; the unresolved-user path cannot be exercised")
+	}
+	fx := newRelayWireFx(t, nil)
+	content := echoScriptBody("must-not-run")
+	cmd := &cpTypes.Command{
+		ID:        "cmd-relay-no-user",
+		Type:      cpTypes.CommandExecuteScript,
+		StewardID: "steward-test",
+		Timestamp: time.Now(),
+		Params: map[string]interface{}{
+			"execution_id":         "exec-relay-no-user",
+			"execution_context":    "logged_in_user",
+			"script_content":       base64.StdEncoding.EncodeToString([]byte(content)),
+			"shell":                platformShell(),
+			"script_id":            "relay-library-script",
+			"required_api_scope":   []string{"read:inventory"},
+			"signature_algorithm":  "rsa-sha256",
+			"signature_value":      sigTestSignRSASHA256(t, fx.key, []byte(content)),
+			"signature_public_key": sigTestPubKeyPEM(fx.key),
+		},
+	}
+	sc, err := fx.wire(cmd)
+	require.NoError(t, err)
+	require.NoError(t, fx.h.HandleCommand(context.Background(), sc))
+	fx.h.Wait()
+
+	events := fx.snapshotEvents()
+	require.Nil(t, firstEventOfType(events, cpTypes.EventScriptCompleted), fx.describeEvents())
+	failed := firstEventOfType(events, cpTypes.EventCommandFailed)
+	require.NotNil(t, failed, fx.describeEvents())
+	errText, _ := failed.Details["error"].(string)
+	require.True(t, strings.HasPrefix(errText, "failed to apply execution context: "), fx.describeEvents())
+	_, registered := fx.h.relays.Load("exec-relay-no-user")
+	require.False(t, registered, "no relay is opened for a run that cannot start")
+}

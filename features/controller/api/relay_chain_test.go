@@ -80,7 +80,7 @@ func newRelayChain(t *testing.T, execID string, terms RelayTermSource) *relayCha
 	require.NoError(t, handler.Start(ctx))
 
 	c := &relayChain{env: env, device: env.stewards[chainTenant], execID: execID}
-	relay, err := scriptrelay.NewRelay(execID, c.device, os.Getuid(), func(ctx context.Context, e *cpTypes.Event) {
+	relay, err := scriptrelay.NewRelay(execID, c.device, nil, func(ctx context.Context, e *cpTypes.Event) {
 		var wire cpTypes.Event
 		jsonRoundTrip(t, e, &wire)
 		_ = client.PublishEvent(ctx, &wire)
@@ -99,6 +99,9 @@ func newRelayChain(t *testing.T, execID string, terms RelayTermSource) *relayCha
 		relay.DeliverRelayResponse(&wire)
 		return nil
 	}))
+	// The relay serves one process tree; the chain's scripts are started by the
+	// test process (chainScriptRoot).
+	relay.ScriptStarted(chainScriptRoot(t))
 	relay.Start(ctx)
 	t.Cleanup(relay.Stop)
 	return c

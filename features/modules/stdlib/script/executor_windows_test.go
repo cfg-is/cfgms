@@ -88,7 +88,7 @@ func TestApplyExecutionContext_Windows_SystemPassesThrough(t *testing.T) {
 	}
 
 	original := exec.CommandContext(ctx, "powershell.exe", "-Command", "echo hello")
-	cmd, user, cleanup, err := applyExecutionContext(ctx, config, original)
+	cmd, user, cleanup, err := applyExecutionContext(ctx, config, original, nil)
 	require.NoError(t, err)
 	cleanup()
 
@@ -114,7 +114,7 @@ func TestApplyExecutionContext_Windows_LoggedInUser_NoUser(t *testing.T) {
 	}
 
 	original := exec.CommandContext(ctx, "powershell.exe", "-Command", "echo hello")
-	_, _, cleanup, err := applyExecutionContext(ctx, config, original)
+	_, _, cleanup, err := applyExecutionContext(ctx, config, original, nil)
 	cleanup()
 
 	require.Error(t, err)
@@ -142,7 +142,7 @@ func TestApplyExecutionContext_Windows_LoggedInUser_WithUser(t *testing.T) {
 	}
 
 	original := exec.CommandContext(ctx, "powershell.exe", "-Command", "echo hello")
-	cmd, actualUser, cleanup, err := applyExecutionContext(ctx, config, original)
+	cmd, actualUser, cleanup, err := applyExecutionContext(ctx, config, original, nil)
 	if err != nil && strings.Contains(err.Error(), "WTSQueryUserToken failed") {
 		// WTSQueryUserToken requires SE_TCB_NAME privilege, which is typically
 		// unavailable in CI runners (e.g., GitHub Actions runneradmin).
@@ -157,7 +157,7 @@ func TestApplyExecutionContext_Windows_LoggedInUser_WithUser(t *testing.T) {
 			ExecutionContext: ExecutionContextSystem,
 		}
 		sysOriginal := exec.CommandContext(ctx, "powershell.exe", "-Command", "echo hello")
-		sysCmd, sysUser, sysCleanup, sysErr := applyExecutionContext(ctx, sysConfig, sysOriginal)
+		sysCmd, sysUser, sysCleanup, sysErr := applyExecutionContext(ctx, sysConfig, sysOriginal, nil)
 		defer sysCleanup()
 
 		require.NoError(t, sysErr, "system-context fallback must not error")
@@ -457,14 +457,55 @@ func isProcessAlive(pid int) bool {
 	return strings.Contains(string(out), fmt.Sprintf("\"%d\"", pid))
 }
 
-// TestResolveExecutionUID_Windows verifies that ResolveExecutionUID returns -1
-// on Windows for every execution context: process identity is SID-based and the
-// relay named pipe uses an explicit DACL, so no POSIX-UID chown applies.
-func TestResolveExecutionUID_Windows(t *testing.T) {
-	for _, ec := range []ExecutionContext{ExecutionContextSystem, ExecutionContextLoggedInUser} {
-		uid, err := ResolveExecutionUID(ec)
+// TestResolveExecutionUser_Windows verifies that the system context resolves to
+// no account, and that logged_in_user resolves to the session user with a SID
+// (or reports why it cannot: no session, or no SE_TCB_NAME privilege outside
+// SYSTEM).
+func TestResolveExecutionUser_Windows(t *testing.T) {
+	runAs, err := ResolveExecutionUser(ExecutionContextSystem)
+	require.NoError(t, err)
+	assert.Nil(t, runAs, "the system context runs as the steward's own account")
+
+	runAs, err = ResolveExecutionUser(ExecutionContextLoggedInUser)
+	if err != nil {
+		t.Logf("logged_in_user not resolvable on this host (no session or no SE_TCB_NAME): %v", err)
+		assert.Nil(t, runAs)
+		return
+	}
+	require.NotNil(t, runAs)
+	assert.NotEmpty(t, runAs.Name)
+	assert.True(t, strings.HasPrefix(runAs.SID, "S-1-"), "the session user's SID, got %q", runAs.SID)
+}
+
+// TestBuildWindowsCommand_PythonIsolated verifies python.exe and python3.exe run
+// the staged script in isolated mode (-I): no user site directory or PYTHON*
+// variable adds code to the approved script.
+func TestBuildWindowsCommand_PythonIsolated(t *testing.T) {
+	base := stagingBaseOwnedBy(t, "O:BA")
+	for shell, exe := range map[ShellType]string{ShellPython: "python.exe", ShellPython3: "python3.exe"} {
+		e := &Executor{config: &ScriptConfig{Content: "print(1)", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
+		cmd, cleanup, err := e.buildWindowsCommand(context.Background())
 		require.NoError(t, err)
-		assert.Equal(t, -1, uid, "Windows ResolveExecutionUID must return -1 (no UID chown)")
+		require.Len(t, cmd.Args, 3, "%v", cmd.Args)
+		assert.Equal(t, []string{exe, "-I"}, cmd.Args[:2])
+		cleanup()
+	}
+}
+
+// TestBuildWindowsCommand_PowerShellNoProfile verifies powershell.exe and
+// pwsh.exe run the staged script with -NoProfile -NonInteractive -File and no
+// other flag: profile code is not part of the approved script.
+func TestBuildWindowsCommand_PowerShellNoProfile(t *testing.T) {
+	base := stagingBaseOwnedBy(t, "O:BA")
+	for _, shell := range []ShellType{ShellPowerShell, ShellPwsh} {
+		t.Run(string(shell), func(t *testing.T) {
+			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			require.NoError(t, err)
+			defer cleanup()
+			require.Len(t, cmd.Args, 5, "%v", cmd.Args)
+			assert.Equal(t, []string{"-NoProfile", "-NonInteractive", "-File"}, cmd.Args[1:4])
+		})
 	}
 }
 

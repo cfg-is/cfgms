@@ -292,7 +292,7 @@ func releaseReconnected(t *testing.T, tc *client.TransportClient) {
 
 func reconnectStored(t *testing.T, f *storedIdentityFixture) (*client.TransportClient, error) {
 	t.Helper()
-	return tryReconnectWithStoredIdentity(context.Background(), f.certStoreDir, "one-time-token",
+	return tryReconnectWithStoredIdentity(context.Background(), f.certStoreDir, "one-time-token", "",
 		trustSourceInstallPinned, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 }
 
@@ -398,4 +398,20 @@ func TestStoredIdentityReconnect_NoRegistrationOnFallback(t *testing.T) {
 
 	assert.Equal(t, f.stewardID, tc.GetStewardID())
 	assert.Zero(t, hits.Load(), "the previous-address fallback must not register or re-admit")
+}
+
+func TestStoredIdentityReconnect_FetchesRevocationManifestFromControllerURL(t *testing.T) {
+	unsetHTTPSEnv(t)
+	f := newStoredIdentityFixture(t, "placeholder")
+	liveAddr, _ := f.startAcceptingController(t)
+	f.setTransportAddress(t, liveAddr)
+	url, gets := manifestServer(t, f.controller)
+
+	tc, err := tryReconnectWithStoredIdentity(context.Background(), f.certStoreDir, "one-time-token", url,
+		trustSourceInstallPinned, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	require.NoError(t, err)
+	require.NotNil(t, tc)
+	releaseReconnected(t, tc)
+
+	requireManifestFetched(t, gets)
 }

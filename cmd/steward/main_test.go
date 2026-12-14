@@ -301,7 +301,7 @@ func TestTryReconnectWithStoredIdentity_NoStoredIdentity_FallsThrough(t *testing
 	// No identity file on disk — first run. The function returns (nil, nil) so
 	// the caller falls through to HTTP registration without logging an error.
 	dir := t.TempDir()
-	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", "", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	assert.Nil(t, tc)
 	assert.NoError(t, err)
 }
@@ -319,7 +319,7 @@ func TestTryReconnectWithStoredIdentity_MissingServerCert_RejectsAndFallsBack(t 
 		CACertPEM:        "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----",
 	}))
 
-	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", "", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	assert.Nil(t, tc)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing controller server/signing certificate")
@@ -332,7 +332,7 @@ func TestTryReconnectWithStoredIdentity_CorruptIdentity_FallsThrough(t *testing.
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, identityFileName), []byte("{not json"), 0600))
 
-	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", "", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	assert.Nil(t, tc)
 	assert.NoError(t, err)
 }
@@ -352,7 +352,7 @@ func TestTryReconnectWithStoredIdentity_TrustDowngrade_ReturnsError(t *testing.T
 		ServerCertPEM:    "-----BEGIN CERTIFICATE-----\nserver\n-----END CERTIFICATE-----",
 	}))
 
-	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", trustSourceTOFU, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+	tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", "", trustSourceTOFU, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	assert.Nil(t, tc)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "trust downgrade rejected")
@@ -1317,7 +1317,7 @@ func TestConnectWithApprovedRegistration_TOFUPinFails_ReturnsError(t *testing.T)
 		CACert:           "not-a-valid-pem", // invalid PEM → computeCAPEMFingerprint fails → pinTOFUCA returns error
 	}
 
-	_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", trustSourceTOFU, "", "", stewardconfig.StewardConfig{}, false, logger)
+	_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", "", trustSourceTOFU, "", "", stewardconfig.StewardConfig{}, false, logger)
 	require.Error(t, err, "must return a hard error when TOFU CA pin fails")
 
 	// Identity MUST NOT be saved when pinTOFUCA fails.
@@ -1346,7 +1346,7 @@ func TestConnectWithApprovedRegistration_EmptyClientKey_ReturnsLoudError(t *test
 		// ClientKey intentionally left empty.
 	}
 
-	_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", trustSourceCompileBaked, "", "", stewardconfig.StewardConfig{}, false, logger)
+	_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", "", trustSourceCompileBaked, "", "", stewardconfig.StewardConfig{}, false, logger)
 	require.Error(t, err, "must return a hard error when the approved registration carries no private key")
 	assert.Contains(t, err.Error(), "no usable steward private key")
 
@@ -1790,7 +1790,7 @@ func TestPersistedCAValidatedOnRead(t *testing.T) {
 			CACertPEM:        caPEM,
 			CAPinFingerprint: pin,
 		}))
-		tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+		tc, err := tryReconnectWithStoredIdentity(context.Background(), dir, "token", "", trustSourceCompileBaked, stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 		assert.Nil(t, tc)
 		return err
 	}
@@ -1968,7 +1968,7 @@ func TestFirstRegistration_BakedListCANotInList_RefusesAndPersistsNothing(t *tes
 			ClientKey:        "fake-key-pem",
 			CACert:           otherPEM,
 		}
-		_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", src, "", "", stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
+		_, err := connectWithApprovedRegistration(context.Background(), reg, dir, "tok", "", src, "", "", stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), otherFP)
 		assert.Contains(t, err.Error(), "not in the baked controller root list")

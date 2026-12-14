@@ -225,7 +225,7 @@ func TestScriptExecutorNoBannedPatterns(t *testing.T) {
 				stagingBase: newTestStagingBase(t),
 			}
 
-			cmd, cleanup, err := e.buildCommand(context.Background())
+			cmd, cleanup, err := e.buildCommand(context.Background(), nil)
 			if err != nil {
 				t.Fatalf("buildCommand() error = %v", err)
 			}

@@ -194,6 +194,12 @@ converging to a `desired_version` that is not staged requests the same route its
 GET /api/v1/public/steward-binaries-authenticated/{version}/{platform}/{arch}?tenant=<namespace>
 ```
 
+A self-fetch sends this request to the controller HTTPS base the steward derives from the
+controller URL it is configured to register with (the install `--controller-url`, else the
+compiled `ControllerURL`, as `scheme://host[:port]` when it is an `https` URL), unless
+`CFGMS_CONTROLLER_HTTPS_URL` overrides it; an override that is not a valid `https` URL
+disables the self-fetch.
+
 The `public` path prefix only reflects where the route is registered; the route is not
 anonymous. The steward authenticates with its own mTLS certificate, and the controller
 answers 403 unless all four conditions hold:

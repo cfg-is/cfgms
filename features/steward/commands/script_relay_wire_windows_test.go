@@ -6,12 +6,16 @@ package commands
 
 import (
 	"encoding/base64"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	winio "github.com/Microsoft/go-winio"
 	"github.com/stretchr/testify/require"
 
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -166,4 +170,69 @@ func TestExecuteScriptHandler_LibraryParameters_PowerShellEnvVar(t *testing.T) {
 	require.NotNil(t, done, "events: %+v", events)
 	require.Equal(t, "V[a b'c]", paramProbeLine(t, done))
 	require.Equal(t, 0, done.Details["exit_code"], "stderr: %q", done.Details["stderr"])
+}
+
+// relayPeerPowerShellScript writes the relay pipe name where the test can read
+// it, waits for the test's gate file, then calls Invoke-CfgApi.
+const relayPeerPowerShellScript = `$ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllText($env:CFGMS_TEST_SOCKET_OUT, $env:CFGMS_API_SOCKET)
+$i = 0
+while (-not (Test-Path -LiteralPath $env:CFGMS_TEST_GATE) -and $i -lt 1200) { Start-Sleep -Milliseconds 50; $i++ }
+$r = Invoke-CfgApi -Method 'GET' -Path '/api/v1/x'
+Write-Output ('BODY=' + $r)
+`
+
+// TestScriptRelayWire_PeerCheck_WindowsJobOnly runs a library script under
+// Windows PowerShell 5.1 through the real handler, executor and relay. While it
+// runs, the test process dials the relay pipe with go-winio: it is not in the
+// run's Job Object, so the connection is closed unanswered and its request never
+// reaches the test controller. The script's own Invoke-CfgApi call is served.
+func TestScriptRelayWire_PeerCheck_WindowsJobOnly(t *testing.T) {
+	if _, err := exec.LookPath("powershell.exe"); err != nil {
+		t.Skip("Windows PowerShell 5.1 (powershell.exe) is not installed on this host")
+	}
+	dir := t.TempDir()
+	socketOut, gate := filepath.Join(dir, "socket"), filepath.Join(dir, "gate")
+	t.Setenv("CFGMS_TEST_SOCKET_OUT", socketOut)
+	t.Setenv("CFGMS_TEST_GATE", gate)
+
+	fx := newRelayWireFx(t, map[string]relayAnswer{"/api/v1/x": {status: 200, body: `{"items":[1]}`}})
+	// Registered after the fixture, so it runs before the fixture's cleanup
+	// waits for the run.
+	openGate := func() { _ = os.WriteFile(gate, nil, 0o600) }
+	t.Cleanup(openGate)
+	done := make(chan *cpTypes.Event, 1)
+	go func() { done <- fx.run(t, "powershell", relayPeerPowerShellScript, "exec-relay-peer-ps51") }()
+
+	var pipe string
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(socketOut) // #nosec G304 -- the test's own temp file
+		pipe = strings.TrimSpace(string(b))
+		return err == nil && strings.HasPrefix(pipe, `\\.\pipe\`)
+	}, 120*time.Second, 50*time.Millisecond, "the script must report its relay pipe")
+
+	timeout := 5 * time.Second
+	conn, err := winio.DialPipe(pipe, &timeout)
+	require.NoError(t, err)
+	_, _ = fmt.Fprintf(conn, "GET /api/v1/from-test HTTP/1.1\r\nHost: cfgms\r\nConnection: close\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	reply, _ := io.ReadAll(conn)
+	_ = conn.Close()
+	require.Empty(t, reply, "a process outside the run's job gets no answer")
+
+	openGate()
+	completed := <-done
+	out := fx.scriptOutput(completed)
+	require.Equal(t, 0, completed.Details["exit_code"], out)
+	stdout, _ := completed.Details["stdout"].(string)
+	body := ""
+	for _, line := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		if v, ok := strings.CutPrefix(line, "BODY="); ok {
+			body = v
+		}
+	}
+	require.Equal(t, `{"items":[1]}`, body, out)
+	reqs := fx.seenRequests()
+	require.Len(t, reqs, 1, "only the script's own request reaches the controller\n%s", out)
+	require.Equal(t, "/api/v1/x", reqs[0].path, out)
 }

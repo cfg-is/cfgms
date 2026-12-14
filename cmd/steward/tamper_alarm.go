@@ -384,7 +384,9 @@ func reconstructPinnedCA(id *StewardIdentity, logger logging.Logger) string {
 
 // tamperAlarm runs the report-only link while the latch holds.
 type tamperAlarm struct {
-	latch *tamperLatch
+	// controllerURL is the install controller URL; empty means the compiled one.
+	controllerURL string
+	latch         *tamperLatch
 	// rescan re-runs the local checks and returns the fault still present, or nil.
 	rescan func() *tamperFault
 	// resetDerived rebuilds derived local state on release.
@@ -759,7 +761,7 @@ func (a *tamperAlarm) openLink(ctx context.Context) (*client.TransportClient, er
 	if id != nil {
 		src = trustSourceFromMode(id.TrustMode)
 	}
-	opts := reportOnlyLinkOptions{prepare: a.watchController}
+	opts := reportOnlyLinkOptions{prepare: a.watchController, controllerURL: a.linkControllerURL()}
 	tc, err := connectReportOnlyLink(ctx, dir, src, opts, a.logger)
 	if err == nil || !errors.Is(err, errReportOnlyAnchor) || id == nil {
 		return tc, err
@@ -771,6 +773,15 @@ func (a *tamperAlarm) openLink(ctx context.Context) (*client.TransportClient, er
 		return nil, fmt.Errorf("%w: %w", errTamperBrokenTrust, err)
 	}
 	return connectReportOnlyLink(ctx, dir, src, opts, a.logger)
+}
+
+// linkControllerURL is the controller URL the steward registers with: the
+// install URL when there is one, else the compiled one (as resolveTrustSource).
+func (a *tamperAlarm) linkControllerURL() string {
+	if a.controllerURL != "" {
+		return a.controllerURL
+	}
+	return ControllerURL
 }
 
 // watchController feeds the controller's TamperState into the latch. It is
@@ -851,7 +862,8 @@ func resetDerivedState(logger logging.Logger) {
 // a registration token and a trusted anchor exist (broken_trust.go).
 func newTamperAlarm(latch *tamperLatch, logger logging.Logger, controllerURL string) *tamperAlarm {
 	alarm := &tamperAlarm{
-		latch: latch,
+		latch:         latch,
+		controllerURL: controllerURL,
 		rescan: func() *tamperFault {
 			if err := dataDirCheck(logger); err != nil {
 				return &tamperFault{code: cpTypes.ReasonCodeTamperDataDir}
