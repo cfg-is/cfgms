@@ -6,6 +6,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -89,7 +92,42 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 	require.NoError(t, server.Start(context.Background()))
 	t.Cleanup(server.ForceStop)
 
-	deviceID := h.ks.DeviceID()
+	bundle := lifecycleBundle(t, controller, h.ks, server.ListenAddr(), string(serverCert.CertificatePEM), initialAge, initialLifetime)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	// The data plane provider is process-global; release it for the next test,
+	// also when the connect below fails after starting it.
+	t.Cleanup(func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
+	})
+	// The bound cancels the harness context, which also governs the established
+	// session, so it is armed only for the connect.
+	tc, err := connectLifecycle(ctx, cancel, lifecycleConnectBound, bundle, h.dir)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		_ = tc.Disconnect(dctx)
+	})
+	h.tc = tc
+	h.idBefore = readIdentityBytes(t, h.dir)
+	require.Eventually(t, tc.ControlStreamConnected, 10*time.Second, 50*time.Millisecond)
+	return h
+}
+
+// lifecycleConnectBound leaves room for one slow dial attempt under -race on a
+// loaded runner and stays well under the package test timeout.
+const lifecycleConnectBound = 60 * time.Second
+
+// lifecycleBundle is the approved registration the harness connects with: a
+// client certificate for the device key's identity, issued initialAge ago by
+// the controller's CA, pointing at transportAddress.
+func lifecycleBundle(t *testing.T, controller *readmitTestController, ks identity.KeyStore, transportAddress, serverCertPEM string,
+	initialAge, initialLifetime time.Duration) approvedRegistration {
+	t.Helper()
+	deviceID := ks.DeviceID()
 	initial, err := controller.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
 		CommonName: deviceID, ClientID: deviceID, ValidityDays: 30,
 		TemplateModifier: func(tpl *x509.Certificate) {
@@ -98,33 +136,128 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 		},
 	})
 	require.NoError(t, err)
-
 	bundle := approvedRegistration{
 		StewardID:        "steward-lifecycle",
 		TenantID:         "tenant-lifecycle",
-		TransportAddress: server.ListenAddr(),
+		TransportAddress: transportAddress,
 		ClientCert:       string(initial.CertificatePEM),
 		ClientKey:        string(initial.PrivateKeyPEM),
 		CACert:           controller.caPEM,
-		ServerCert:       string(serverCert.CertificatePEM),
+		ServerCert:       serverCertPEM,
 	}
-	enrichApprovedWithDeviceIdentity(&bundle, h.ks)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	tc, err := connectWithApprovedRegistration(ctx, bundle, h.dir, "tok", trustSourceCompileBaked, "", "",
-		stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-	require.NoError(t, err)
-	t.Cleanup(func() {
+	enrichApprovedWithDeviceIdentity(&bundle, ks)
+	return bundle
+}
+
+// errConnectBoundExceeded marks a connect that connectWithin had to cancel.
+var errConnectBoundExceeded = errors.New("connect did not finish within its bound")
+
+// diagnosticHandshakeBound limits the one diagnostic dial made after a connect
+// exceeded its bound.
+const diagnosticHandshakeBound = 10 * time.Second
+
+// connectWithin runs connect and calls cancel when it has not returned within
+// bound. cancel must end the context connect dials under; the initial dial
+// then gives up and returns the error of the attempt it was in, which is
+// wrapped here. A client that arrives after the bound is disconnected and refused.
+func connectWithin(bound time.Duration, cancel context.CancelFunc, connect func() (*client.TransportClient, error)) (*client.TransportClient, error) {
+	timer := time.AfterFunc(bound, cancel)
+	tc, err := connect()
+	if timer.Stop() {
+		return tc, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s): %w", errConnectBoundExceeded, bound, err)
+	}
+	if tc != nil {
 		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dcancel()
 		_ = tc.Disconnect(dctx)
-		// The data plane provider is process-global; release it for the next test.
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
+	}
+	return nil, fmt.Errorf("%w (%s): the connect returned a client after its context was cancelled", errConnectBoundExceeded, bound)
+}
+
+// connectLifecycle connects a steward with bundle under ctx, bounded by bound.
+// A cancel that lands inside a dial attempt reports only the cancellation, so
+// when the bound fires the error also carries the result of one separate
+// handshake with the bundle's certificates to the bundle's address.
+func connectLifecycle(ctx context.Context, cancel context.CancelFunc, bound time.Duration, bundle approvedRegistration, dir string) (*client.TransportClient, error) {
+	tc, err := connectWithin(bound, cancel, func() (*client.TransportClient, error) {
+		return connectWithApprovedRegistration(ctx, bundle, dir, "tok", trustSourceCompileBaked, "", "",
+			stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
 	})
-	h.tc = tc
-	h.idBefore = readIdentityBytes(t, h.dir)
-	require.Eventually(t, tc.ControlStreamConnected, 10*time.Second, 50*time.Millisecond)
-	return h
+	if !errors.Is(err, errConnectBoundExceeded) {
+		return tc, err
+	}
+	diag := "succeeded"
+	if hsErr := diagnosticHandshake(bundle); hsErr != nil {
+		diag = "failed: " + hsErr.Error()
+	}
+	return nil, fmt.Errorf("%w; diagnostic handshake (one separate dial, not a client attempt) %s", err, diag)
+}
+
+// diagnosticHandshake makes one QUIC handshake with the bundle's client
+// certificate and CA to the bundle's transport address.
+func diagnosticHandshake(bundle approvedRegistration) error {
+	tlsCfg, err := cert.CreateClientTLSConfig([]byte(bundle.ClientCert), []byte(bundle.ClientKey), []byte(bundle.CACert), "", tls.VersionTLS13)
+	if err != nil {
+		return err
+	}
+	tlsCfg.NextProtos = []string{quictransport.ALPNProtocol}
+	ctx, cancel := context.WithTimeout(context.Background(), diagnosticHandshakeBound)
+	defer cancel()
+	conn, err := quictransport.Dial(ctx, bundle.TransportAddress, tlsCfg, nil)
+	if err != nil {
+		return fmt.Errorf("QUIC handshake to %s within %s: %w", bundle.TransportAddress, diagnosticHandshakeBound, err)
+	}
+	return conn.Close()
+}
+
+// TestLifecycleHarness_UnreachableControllerFailsWithinBound: the harness
+// connect against an address with nothing listening ends at its bound with the
+// connect error instead of retrying until the package timeout.
+func TestLifecycleHarness_UnreachableControllerFailsWithinBound(t *testing.T) {
+	controller := newReadmitTestController(t, "issue")
+	ks := newReadmitKeyStore(t)
+	serverCert, err := controller.certMgr.GenerateServerCertificate(&cert.ServerCertConfig{
+		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
+	})
+	require.NoError(t, err)
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadAddr := pc.LocalAddr().String()
+	require.NoError(t, pc.Close())
+
+	bundle := lifecycleBundle(t, controller, ks, deadAddr, string(serverCert.CertificatePEM), time.Second, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	dir := t.TempDir()
+
+	type result struct {
+		tc  *client.TransportClient
+		err error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		tc, err := connectLifecycle(ctx, cancel, 3*time.Second, bundle, dir)
+		done <- result{tc, err}
+	}()
+
+	select {
+	case r := <-done:
+		elapsed := time.Since(start)
+		t.Logf("bounded connect returned after %s: %v", elapsed, r.err)
+		require.Error(t, r.err)
+		assert.GreaterOrEqual(t, elapsed, 3*time.Second, "the bound, not an early dial error, ended the connect")
+		assert.ErrorIs(t, ctx.Err(), context.Canceled, "the bound cancels the connect's context")
+		assert.ErrorIs(t, r.err, errConnectBoundExceeded)
+		assert.Contains(t, r.err.Error(), "failed to connect to controller")
+		assert.Contains(t, r.err.Error(), "diagnostic handshake (one separate dial, not a client attempt) failed: QUIC handshake to "+deadAddr)
+		assert.Nil(t, r.tc, "no client is returned")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the bounded connect did not return within 30s")
+	}
 }
 
 func readIdentityBytes(t *testing.T, dir string) []byte {
