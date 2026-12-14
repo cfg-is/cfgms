@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	controllerapi "github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1542,4 +1543,107 @@ func TestAPIClientErrorParsing_RawC1ByteNeverReachesTheError(t *testing.T) {
 	assert.NotContains(t, msg, "\x9b")
 	assert.NotContains(t, msg, "\x7f")
 	assert.Equal(t, "API error (status 500): plain�31mbody"+`\x7f`, msg)
+}
+
+// genericAPIErrorFor answers one request with status and the bytes write puts on the
+// wire, and returns the error text of the generic API error path (GetToken → parseError).
+func genericAPIErrorFor(t *testing.T, status int, write func(http.ResponseWriter)) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		write(w)
+	}))
+	defer server.Close()
+
+	client, err := NewAPIClient(&APIClientConfig{BaseURL: server.URL, TLSInsecure: true})
+	require.NoError(t, err)
+
+	_, err = client.GetToken(context.Background(), "test")
+	require.Error(t, err)
+	return err.Error()
+}
+
+func writeBody(body string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) { _, _ = w.Write([]byte(body)) }
+}
+
+func TestAPIClientErrorParsing_NestedEnvelope(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{
+			"message and code", http.StatusForbidden,
+			`{"error":{"code":"CROSS_TENANT","message":"Target tenant is outside the caller's authorized subtree"},"timestamp":"2026-12-13T08:35:18Z"}` + "\n",
+			"API error (status 403): Target tenant is outside the caller's authorized subtree (CROSS_TENANT)",
+		},
+		{
+			"empty code", http.StatusConflict,
+			`{"error":{"code":"","message":"Steward is busy"},"timestamp":"2026-12-13T08:35:18Z"}` + "\n",
+			"API error (status 409): Steward is busy",
+		},
+		{
+			"no code field", http.StatusNotFound,
+			`{"error":{"message":"Not here"}}`,
+			"API error (status 404): Not here",
+		},
+		{
+			// An envelope with no message has nothing better to show than the body.
+			"empty message keeps the raw body", http.StatusInternalServerError,
+			`{"error":{"code":"INTERNAL","message":""}}` + "\n",
+			`API error (status 500): {"error":{"code":"INTERNAL","message":""}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := genericAPIErrorFor(t, tc.status, writeBody(tc.body))
+			assert.Equal(t, tc.want, msg)
+			assert.NotContains(t, msg, "timestamp")
+			assert.NotContains(t, msg, `\x0a`)
+		})
+	}
+}
+
+// The controller writes its errors as a JSON-encoded controllerapi.ErrorResponse; the
+// CLI text is asserted against that type itself so the two shapes cannot drift apart.
+func TestAPIClientErrorParsing_ControllerErrorResponse(t *testing.T) {
+	msg := genericAPIErrorFor(t, http.StatusForbidden, func(w http.ResponseWriter) {
+		_ = json.NewEncoder(w).Encode(controllerapi.ErrorResponse{
+			Error:     &controllerapi.APIError{Code: "TPM_ATTESTATION_REQUIRED", Message: "This account requires a TPM-attested authenticator"},
+			Timestamp: time.Date(2026, 12, 13, 8, 35, 18, 134724739, time.UTC),
+		})
+	})
+	assert.Equal(t, "API error (status 403): This account requires a TPM-attested authenticator (TPM_ATTESTATION_REQUIRED)", msg)
+}
+
+func TestAPIClientErrorParsing_RawBodyTrailingWhitespace(t *testing.T) {
+	t.Run("non-JSON body ending in a newline", func(t *testing.T) {
+		msg := genericAPIErrorFor(t, http.StatusBadGateway, writeBody("upstream unavailable\r\n"))
+		assert.Equal(t, "API error (status 502): upstream unavailable", msg)
+		assert.NotContains(t, msg, `\x0a`)
+		assert.NotContains(t, msg, `\x0d`)
+	})
+	t.Run("empty body", func(t *testing.T) {
+		msg := genericAPIErrorFor(t, http.StatusServiceUnavailable, writeBody(""))
+		assert.Equal(t, "API error (status 503): ", msg)
+	})
+	t.Run("only whitespace is trimmed, a trailing DEL stays escaped", func(t *testing.T) {
+		msg := genericAPIErrorFor(t, http.StatusBadGateway, writeBody("body\x7f \t\n"))
+		assert.Equal(t, `API error (status 502): body\x7f`, msg)
+	})
+	t.Run("inner newline is still escaped", func(t *testing.T) {
+		msg := genericAPIErrorFor(t, http.StatusBadGateway, writeBody("line one\nline two\n"))
+		assert.Equal(t, `API error (status 502): line one\x0aline two`, msg)
+	})
+}
+
+func TestAPIClientErrorParsing_NestedEnvelopeEscapesControlCharacters(t *testing.T) {
+	msg := genericAPIErrorFor(t, http.StatusForbidden, writeBody(
+		`{"error":{"code":"DENIED\u001b[2J","message":"no\u001b]0;title\u0007access"},"timestamp":"2026-12-13T08:35:18Z"}`+"\n"))
+	assert.NotContains(t, msg, "\x1b")
+	assert.NotContains(t, msg, "\x07")
+	assert.Equal(t, `API error (status 403): no\x1b]0;title\x07access (DENIED\x1b[2J)`, msg)
 }

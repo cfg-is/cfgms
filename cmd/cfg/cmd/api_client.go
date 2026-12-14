@@ -1750,8 +1750,8 @@ func (c *APIClient) parseError(resp *http.Response) error {
 
 // apiErrorText is the generic error of an API error response whose body is already read.
 func apiErrorText(resp *http.Response, body []byte) error {
-
-	// Try to parse as JSON error
+	// The flat shapes {"error":"..."} and {"message":"..."}. The controller's nested
+	// envelope fails this decode (its "error" is an object) and is read below.
 	var errResp struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
@@ -1765,8 +1765,35 @@ func apiErrorText(resp *http.Response, body []byte) error {
 		}
 	}
 
-	// Return raw body as error message
-	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, escapeControl(string(body)))
+	if text := envelopeErrorText(body); text != "" {
+		return fmt.Errorf("API error (status %d): %s", resp.StatusCode, text)
+	}
+
+	// Not JSON, or an envelope with no message: the raw body. Trailing whitespace is
+	// cut so the newline that ends an encoded body does not show as an escaped \x0a.
+	return fmt.Errorf("API error (status %d): %s", resp.StatusCode, escapeControl(strings.TrimRight(string(body), " \t\r\n")))
+}
+
+// envelopeErrorText is "<message> (<code>)" of the controller's error envelope
+// {"error":{"code":"...","message":"..."},"timestamp":"..."}, each part escaped, with
+// " (<code>)" left out when the code is empty. It is "" when the body is not that
+// envelope or its message is empty. The code stays in the text on purpose:
+// explainTPMRefusal matches TPM_ATTESTATION_REQUIRED in the error string.
+func envelopeErrorText(body []byte) string {
+	var envelope struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || envelope.Error.Message == "" {
+		return ""
+	}
+	text := escapeControl(envelope.Error.Message)
+	if envelope.Error.Code != "" {
+		text += " (" + escapeControl(envelope.Error.Code) + ")"
+	}
+	return text
 }
 
 // holdsBearerSession reports whether the client was built with the token of a stored
