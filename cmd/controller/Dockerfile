@@ -9,7 +9,12 @@
 FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 
 # Install build dependencies
-RUN apk add --no-cache git ca-certificates
+# Retry: one transient error from the public Alpine mirror must not fail the build.
+RUN for i in 1 2 3 4 5; do \
+      apk add --no-cache git ca-certificates && break; \
+      if [ "$i" = 5 ]; then exit 1; fi; \
+      echo "apk add failed (try $i of 5), retrying in 5s" >&2; sleep 5; \
+    done
 
 # Set working directory
 WORKDIR /src
@@ -57,11 +62,18 @@ FROM ghcr.io/cfg-is/ci-mirror/alpine:3.24@sha256:f59abe656b692d901e184be3445e084
 # not.
 #
 # This does not trade away reproducibility that the pin was otherwise providing:
-# the `apk add` on the next line already resolves whatever package versions the
-# alpine 3.24 repository serves at build time, so the runtime layer was never
-# byte-reproducible from the digest alone. The digest pin still does its real
-# job — a mutable tag cannot swap the base image out from under a release build.
-RUN apk --no-cache upgrade && apk add --no-cache ca-certificates wget
+# the `apk add` in the retry loop below already resolves whatever package
+# versions the alpine 3.24 repository serves at build time, so the runtime layer
+# was never byte-reproducible from the digest alone. The digest pin still does
+# its real job — a mutable tag cannot swap the base image out from under a
+# release build.
+#
+# Retry: one transient error from the public Alpine mirror must not fail the build.
+RUN for i in 1 2 3 4 5; do \
+      apk --no-cache upgrade && apk add --no-cache ca-certificates wget && break; \
+      if [ "$i" = 5 ]; then exit 1; fi; \
+      echo "apk upgrade/add failed (try $i of 5), retrying in 5s" >&2; sleep 5; \
+    done
 
 # Create non-root user
 RUN addgroup -g 1001 cfgms && \
