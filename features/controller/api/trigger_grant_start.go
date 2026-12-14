@@ -64,12 +64,30 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	}
 	// The binding is ended when the run ends, which is after this fire has returned: the
 	// context keeps the fire's values and drops its cancellation.
-	endCtx := context.WithoutCancel(ctx)
-	go func() {
-		<-exec.Done
-		g.endRun(endCtx, store, run)
-	}()
+	g.endRunWhenDone(context.WithoutCancel(ctx), store, run, exec)
 	return exec, nil
+}
+
+// endRunWhenDone ends the run binding on store when exec reaches a terminal state. The
+// goroutine that waits is tracked in grantRunEndWG, which Close waits on, and a run
+// still going when shutdown begins is not ended: the goroutine returns without
+// writing, so nothing touches the run store after Close. Such a binding expires after
+// MaxAutomationRunLifetime, as when the process stops. Once shutdown has begun, no
+// goroutine starts.
+func (g *grantFireStarter) endRunWhenDone(ctx context.Context, store *AutomationRunStore, run *RunBinding, exec *workflow.WorkflowExecution) {
+	shutdown := g.s.shutdownContext()
+	if shutdown.Err() != nil {
+		return
+	}
+	g.s.grantRunEndWG.Add(1)
+	go func() {
+		defer g.s.grantRunEndWG.Done()
+		select {
+		case <-exec.Done:
+			g.endRun(ctx, store, run)
+		case <-shutdown.Done():
+		}
+	}()
 }
 
 // endRun ends the run binding on store, the run store that opened it with Begin: the

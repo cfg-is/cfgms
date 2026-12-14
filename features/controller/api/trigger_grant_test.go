@@ -251,6 +251,46 @@ func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond, "the binding is ended on the store that opened it")
 }
 
+// TestTriggerGrantFire_ServerCloseStopsRunEnd: a grant-bound trigger run still in
+// progress when the server closes leaves no run-end goroutine behind. Close returns
+// while the execution runs, and when the execution finishes afterwards nothing writes
+// to the run store: the binding stays open (it expires after MaxAutomationRunLifetime,
+// as when the process stops).
+func TestTriggerGrantFire_ServerCloseStopsRunEnd(t *testing.T) {
+	slow := approvedVersion("1.0.0")
+	// Longer than any plausible Close on a loaded runner, inside waitDoneIn's bound.
+	slow.Steps[0].Delay.Duration = 5 * time.Second
+	f, alice, grantID := newGrantFireFixture(t, slow)
+
+	reason, got := f.fireScoped(t, alice, "g", nil)
+	require.Empty(t, reason)
+	require.Len(t, got.LastFire.Runs, 1)
+	require.Empty(t, got.LastFire.Runs[0].ErrorReason)
+	execID := got.LastFire.Runs[0].ExecutionID
+	rs := f.server.automationRunStore()
+	require.NotNil(t, rs)
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, f.server.Close(closeCtx))
+	running, err := f.engine.GetExecution(context.Background(), scClient1, execID)
+	require.NoError(t, err)
+	require.False(t, running.GetStatus().IsTerminal(), "the run is still in progress when Close returns")
+
+	waitDoneIn(t, f.engine, scClient1, execID)
+	// The condition runs off the test goroutine: it only reports, and the read is
+	// checked on the test goroutine below.
+	assert.Never(t, func() bool {
+		runs, err := rs.listForGrant(context.Background(), tsMSPA, grantID)
+		return err == nil && len(runs) == 1 && runs[0].Ended
+	}, 500*time.Millisecond, 20*time.Millisecond,
+		"no run-end goroutine outlives Close: the binding is not ended after the run finishes")
+	runs, err := rs.listForGrant(context.Background(), tsMSPA, grantID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.False(t, runs[0].Ended, "the binding of the fire stays open after Close")
+}
+
 // grantFireFixture is a fire fixture with a grant-bound trigger over client-1.
 func newGrantFireFixture(t *testing.T, version *workflow.VersionedWorkflow) (*triggerFireFixture, *Principal, string) {
 	t.Helper()
