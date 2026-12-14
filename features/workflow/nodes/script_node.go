@@ -14,7 +14,6 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/secrets/interfaces"
 )
 
 var scriptNodeLogger = logging.NewLogger("warn")
@@ -99,9 +98,6 @@ type ScriptNode struct {
 	config           *ScriptStepConfig
 	repository       script.ScriptRepository
 	monitor          *script.ExecutionMonitor
-	dnaProvider      script.DNAProvider
-	configProvider   script.ConfigProvider
-	secretStore      interfaces.SecretStore
 	fleetQuery       fleet.FleetQuery
 	tenantID         string
 	executionQueue   *script.ExecutionQueue
@@ -130,7 +126,16 @@ type ScriptNode struct {
 	publishedScripts []workflow.ScriptBinding
 	// resultWait bounds how long a restricted step waits for the queued results.
 	resultWait time.Duration
+	// paramBindings reads the admin DNA bindings of a library script's parameters in
+	// a tenant. Nil means no bindings.
+	paramBindings ParamBindingLookup
 }
+
+// ParamBindingLookup returns the admin-configured DNA key paths bound to a library
+// script's parameters (parameter name to DNA path) in tenantID. A nil map means no
+// bindings; an error refuses the step, since resolving against a partial binding
+// set could hand a device the wrong value.
+type ParamBindingLookup func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
 
 // NewScriptNode creates a new script execution node
 func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.ScriptRepository, monitor *script.ExecutionMonitor) *ScriptNode {
@@ -241,23 +246,6 @@ func (n *ScriptNode) SetTenantID(tenantID string) {
 	n.tenantID = tenantID
 }
 
-// resolveInlineContent resolves the content of the inline execution path: the
-// step's inline script, or the library script it names. On failure errMsg is the
-// step's error text.
-func (n *ScriptNode) resolveInlineContent() (content string, meta *script.ScriptMetadata, errMsg string, err error) {
-	if n.config.InlineScript != "" {
-		return n.config.InlineScript, nil, "", nil
-	}
-	if n.config.ScriptID == "" {
-		return "", nil, "either script_id or inline_script must be specified", fmt.Errorf("no script specified")
-	}
-	s, getErr := n.repository.Get(n.config.ScriptID, n.config.ScriptVersion)
-	if getErr != nil {
-		return "", nil, fmt.Sprintf("failed to get script: %v", getErr), getErr
-	}
-	return s.Content, s.Metadata, "", nil
-}
-
 // Execute implements workflow.Node interface
 func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
 	if n.restricted != nil {
@@ -267,15 +255,13 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 		return n.executePublished(ctx, input)
 	}
 
-	// Resolve device IDs — re-evaluated on each Execute for recurring workflows.
-	deviceIDs, err := n.resolveDeviceIDs(ctx)
+	// Resolve devices — re-evaluated on each Execute for recurring workflows.
+	devices, err := n.searchDevices(ctx)
 	if err != nil {
-		return workflow.NodeOutput{
-			Success: false,
-			Error:   fmt.Sprintf("failed to resolve device IDs: %v", err),
-		}, err
+		err = fmt.Errorf("failed to resolve device IDs: %w", err)
+		return workflow.NodeOutput{Success: false, Error: err.Error()}, err
 	}
-	if len(deviceIDs) == 0 {
+	if len(devices) == 0 {
 		// Zero-match from fleet filter: success with warning, no dispatch.
 		scriptNodeLogger.Warn("fleet filter matched no devices; skipping script dispatch",
 			"node", n.Name)
@@ -287,152 +273,19 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 		}, nil
 	}
 
-	// Queue path: enqueue each device; content resolution deferred to dispatch time.
-	if n.executionQueue != nil {
-		return n.executeQueued(ctx, input, deviceIDs)
+	// A script step runs only through the execution queue: the controller never
+	// executes a script itself.
+	if n.executionQueue == nil || n.monitor == nil {
+		return refuseStep(fmt.Errorf("no execution queue is configured; a script step runs only through the execution queue"))
 	}
-
-	// Inline execution path (no queue configured): resolve content and execute immediately.
-	scriptContent, scriptMeta, errMsg, err := n.resolveInlineContent()
-	if err != nil {
-		return workflow.NodeOutput{Success: false, Error: errMsg}, err
-	}
-
-	// Inject parameters
-	if n.dnaProvider != nil || n.configProvider != nil {
-		injector := script.NewParameterInjector(n.dnaProvider, n.configProvider)
-		injectedContent, err := injector.InjectParameters(scriptContent, n.config.Parameters)
-		if err != nil {
-			return workflow.NodeOutput{
-				Success: false,
-				Error:   fmt.Sprintf("failed to inject parameters: %v", err),
-			}, err
-		}
-		scriptContent = injectedContent
-	}
-
-	scriptName := n.Name
-	if scriptMeta != nil {
-		scriptName = scriptMeta.Name
-	}
-
-	execution, err := n.monitor.StartExecution(ctx, n.config.ScriptID, scriptName, "", deviceIDs)
-	if err != nil {
-		return workflow.NodeOutput{
-			Success: false,
-			Error:   fmt.Sprintf("failed to start execution monitoring: %v", err),
-		}, err
-	}
-
-	// Execute script on each device
-	results := make(map[string]*script.ExecutionResult)
-	for _, deviceID := range deviceIDs {
-		// Create script config
-		scriptConfig := &script.ScriptConfig{
-			Content:          scriptContent,
-			Shell:            n.config.Shell,
-			Timeout:          n.config.Timeout,
-			ExecutionContext: n.config.ExecutionContext,
-			Environment:      make(map[string]string),
-		}
-
-		// Execute script — use secret-aware executor when bindings are configured.
-		var executor *script.Executor
-		if n.secretStore != nil && len(n.config.SecretBindings) > 0 {
-			executor = script.NewExecutorWithSecrets(scriptConfig, n.secretStore, n.config.SecretBindings)
-		} else {
-			executor = script.NewExecutor(scriptConfig)
-		}
-		result, execErr := executor.Execute(ctx)
-
-		// Update execution monitor. The error is intentionally ignored: a monitor
-		// tracking failure must not prevent the script result from being recorded
-		// in the results map or returned to the caller.
-		status := script.StatusCompleted
-		if execErr != nil {
-			status = script.StatusFailed
-		}
-		if monErr := n.monitor.UpdateDeviceStatus(execution.ID, deviceID, status, result, execErr); monErr != nil {
-			scriptNodeLogger.Warn("failed to update device execution status", "device_id", deviceID, "error", monErr)
-		}
-
-		// Write durable tracking record on terminal state — best-effort.
-		if n.executionTracker != nil {
-			rec := buildInlineTrackingRecord(execution.ID, deviceID, n.config.ScriptID, n.config.Shell, status, result, input)
-			if trackErr := n.executionTracker.Record(ctx, rec); trackErr != nil {
-				scriptNodeLogger.Warn("failed to write execution tracking record", "device_id", deviceID, "error", trackErr)
-			}
-		}
-
-		results[deviceID] = result
-	}
-
-	// Wait for completion if requested
-	if n.config.WaitForCompletion {
-		// Poll execution status until complete
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-
-		timeout := time.After(n.config.Timeout)
-		for {
-			select {
-			case <-ctx.Done():
-				return workflow.NodeOutput{
-					Success: false,
-					Error:   "execution cancelled",
-				}, ctx.Err()
-			case <-timeout:
-				return workflow.NodeOutput{
-					Success: false,
-					Error:   "execution timeout",
-				}, fmt.Errorf("timeout waiting for script completion")
-			case <-ticker.C:
-				exec, err := n.monitor.GetExecution(execution.ID)
-				if err != nil {
-					continue
-				}
-				if exec.Status == script.StatusCompleted || exec.Status == script.StatusFailed {
-					goto ExecutionComplete
-				}
-			}
-		}
-	}
-
-ExecutionComplete:
-	// Get final execution status
-	finalExecution, err := n.monitor.GetExecution(execution.ID)
-	if err != nil {
-		return workflow.NodeOutput{
-			Success: false,
-			Error:   fmt.Sprintf("failed to get execution status: %v", err),
-		}, err
-	}
-
-	// Build output
-	outputData := map[string]interface{}{
-		"execution_id": execution.ID,
-		"summary":      finalExecution.Summary,
-		"results":      results,
-	}
-
-	success := finalExecution.Status == script.StatusCompleted
-	errorMsg := ""
-	if !success {
-		errorMsg = fmt.Sprintf("script execution failed: %d devices failed", finalExecution.Summary.Failed)
-	}
-
-	return workflow.NodeOutput{
-		Data:    outputData,
-		Success: success,
-		Error:   errorMsg,
-	}, nil
+	return n.executeQueued(ctx, input, devices)
 }
 
 // executeQueued enqueues each device. A step naming a library script reads it once
 // and pins every entry to that version; a step without one queues unpinned.
 // StartExecution is called per device so each queue entry has a unique ExecutionID
 // (the queue store uses ExecutionID as the map key).
-func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput, deviceIDs []string) (workflow.NodeOutput, error) {
+func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput, devices []fleet.StewardResult) (workflow.NodeOutput, error) {
 	queueMeta, err := n.queueMetadata(input)
 	if err != nil {
 		return workflow.NodeOutput{Success: false, Error: err.Error()}, err
@@ -441,9 +294,16 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 	if err != nil {
 		return refuseStep(err)
 	}
+	// Every device's parameters resolve before anything starts or queues, so a
+	// required parameter with no value refuses the step with nothing queued.
+	params, err := n.resolveDeviceParams(ctx, vs, devices)
+	if err != nil {
+		return refuseStep(err)
+	}
 
 	var firstExecutionID string
-	for _, deviceID := range deviceIDs {
+	for _, device := range devices {
+		deviceID := device.ID
 		// Per-device execution so each queue entry gets a unique ExecutionID.
 		execution, err := n.monitor.StartExecution(ctx, n.config.ScriptID, n.Name, "", []string{deviceID})
 		if err != nil {
@@ -461,7 +321,7 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			ScriptRef:        n.config.ScriptID,
 			ScriptVersion:    n.config.ScriptVersion,
 			Shell:            n.config.Shell,
-			Parameters:       n.config.Parameters,
+			Parameters:       params[deviceID],
 			Timeout:          n.config.Timeout,
 			ExecutionContext: n.config.ExecutionContext,
 			Metadata:         queueMeta,
@@ -487,9 +347,42 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 		Success: true,
 		Data: recordLibraryPin(map[string]interface{}{
 			"execution_id": firstExecutionID,
-			"queued":       len(deviceIDs),
+			"queued":       len(devices),
 		}, n.stepPinRecord(vs)),
 	}, nil
+}
+
+// resolveDeviceParams resolves the declared parameters of the library script vs
+// for each device, the way a direct run does: the step's literals win, then the
+// admin binding, then the parameter's own dna_path (both read from the device's
+// DNA attributes), then its default. A step naming no library script carries its
+// literals unchanged. A parameter that is required and has no value from any
+// source, or a failed binding lookup, is an error: the caller queues nothing.
+// Values are never logged.
+func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult) (map[string]map[string]string, error) {
+	var meta *script.ScriptMetadata
+	var bindings map[string]string
+	if vs != nil {
+		meta = vs.Metadata
+		if meta != nil && n.paramBindings != nil {
+			var err error
+			bindings, err = n.paramBindings(ctx, n.tenantID, n.config.ScriptID)
+			if err != nil {
+				scriptNodeLogger.Warn("script parameter bindings could not be read",
+					"script_id", logging.SanitizeLogValue(n.config.ScriptID), "error", logging.SanitizeLogValue(err.Error()))
+				return nil, fmt.Errorf("the parameter bindings of script %q could not be read; nothing was queued", n.config.ScriptID)
+			}
+		}
+	}
+	out := make(map[string]map[string]string, len(devices))
+	for _, d := range devices {
+		resolved, err := script.ResolveParams(meta, bindings, n.config.Parameters, d.DNAAttributes)
+		if err != nil {
+			return nil, fmt.Errorf("device %q: %w; nothing was queued", d.ID, err)
+		}
+		out[d.ID] = resolved
+	}
+	return out, nil
 }
 
 // pinRecord is what a step's output says about the library object its queued
@@ -570,20 +463,11 @@ func (n *ScriptNode) queueMetadata(input workflow.NodeInput) (map[string]interfa
 	return queueMeta, nil
 }
 
-// SetDNAProvider sets the DNA provider for parameter injection
-func (n *ScriptNode) SetDNAProvider(provider script.DNAProvider) {
-	n.dnaProvider = provider
-}
-
-// SetConfigProvider sets the config provider for parameter injection
-func (n *ScriptNode) SetConfigProvider(provider script.ConfigProvider) {
-	n.configProvider = provider
-}
-
-// SetSecretStore sets the secret store used to resolve secret bindings at
-// execution time. Required when ScriptStepConfig.SecretBindings is non-empty.
-func (n *ScriptNode) SetSecretStore(store interfaces.SecretStore) {
-	n.secretStore = store
+// SetParamBindingLookup sets how the node reads the admin DNA bindings of a
+// library script's parameters. Without one a step resolves parameters with no
+// admin bindings.
+func (n *ScriptNode) SetParamBindingLookup(l ParamBindingLookup) {
+	n.paramBindings = l
 }
 
 // SetFleetQuery sets the fleet query implementation used to resolve and
@@ -593,8 +477,8 @@ func (n *ScriptNode) SetFleetQuery(q fleet.FleetQuery) {
 	n.fleetQuery = q
 }
 
-// SetExecutionQueue sets the durable execution queue. When set, Execute routes
-// each per-device dispatch through the queue instead of executing inline.
+// SetExecutionQueue sets the durable execution queue every script step runs
+// through; a node without one refuses to run.
 func (n *ScriptNode) SetExecutionQueue(q *script.ExecutionQueue) {
 	n.executionQueue = q
 	// Wire tracker into queue if already set so queue-path completions are tracked.
@@ -704,18 +588,18 @@ func (n *ScriptNode) executeRestricted(ctx context.Context, input workflow.NodeI
 	if err := n.checkRestrictedScript(vs); err != nil {
 		return refuseStep(err)
 	}
-	deviceIDs, err := n.resolveRestrictedDevices(ctx)
+	devices, err := n.resolveRestrictedDevices(ctx)
 	if err != nil {
 		return refuseStep(fmt.Errorf("failed to resolve device IDs: %w", err))
 	}
-	if len(deviceIDs) == 0 {
+	if len(devices) == 0 {
 		scriptNodeLogger.Warn("fleet filter matched no devices; skipping script dispatch", "node", n.Name)
 		return workflow.NodeOutput{
 			Success: true,
 			Data:    map[string]interface{}{"warning": "fleet filter matched no devices"},
 		}, nil
 	}
-	runs, deduped, err := n.queueRestricted(ctx, input, vs, decision, deviceIDs)
+	runs, deduped, err := n.queueRestricted(ctx, input, vs, decision, devices)
 	if err != nil {
 		return refuseStep(err)
 	}
@@ -854,20 +738,11 @@ func (n *ScriptNode) checkRestrictedScript(vs *script.VersionedScript) error {
 		if !isLiteralParamValue(value) {
 			return fmt.Errorf("parameter %q must be a literal value", name)
 		}
-		if len(p.AllowedValues) > 0 && !containsString(p.AllowedValues, value) {
+		if !p.AllowsValue(value) {
 			return fmt.Errorf("the value of parameter %q is not one of its allowed values", name)
 		}
 	}
 	return nil
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // deviceInRunTenant reports whether a device's own tenant is exactly the run
@@ -882,7 +757,7 @@ func deviceInRunTenant(runTenant, deviceTenantID string) bool {
 // and verifies every returned device against the run tenant. A device outside it,
 // a filter that names a tenant subtree, or an explicit device the fleet does not
 // return for the run tenant refuses the whole step; nothing is silently dropped.
-func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]string, error) {
+func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.StewardResult, error) {
 	if f := n.config.DeviceFilter; f != nil && (f.TenantSubtree != "" || len(f.TenantSubtreeIDs) > 0) {
 		return nil, fmt.Errorf("device_filter selects a tenant subtree; a restricted script step runs only in the run tenant")
 	}
@@ -890,7 +765,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(results))
+	devices := make([]fleet.StewardResult, 0, len(results))
 	found := make(map[string]bool, len(results))
 	for _, r := range results {
 		if !deviceInRunTenant(n.tenantID, r.TenantID) {
@@ -898,7 +773,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]string, er
 		}
 		if !found[r.ID] {
 			found[r.ID] = true
-			ids = append(ids, r.ID)
+			devices = append(devices, r)
 		}
 	}
 	for _, requested := range n.config.Devices {
@@ -906,7 +781,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]string, er
 			return nil, fmt.Errorf("device %q is not in the run tenant; refusing the whole step", requested)
 		}
 	}
-	return ids, nil
+	return devices, nil
 }
 
 // restrictedTimeout is the step's timeout, never above the approved script's own.
@@ -922,13 +797,13 @@ func (n *ScriptNode) restrictedTimeout(vs *script.VersionedScript) time.Duration
 // approver's decision: the pin is the decision's owner tenant, resolved version
 // and approval hash, and the guard is the run's id and grant id. The shell comes
 // from the approved script, never from the step.
-func (n *ScriptNode) restrictedQueuedExecution(executionID string, vs *script.VersionedScript, d workflow.ScriptApprovalDecision, meta map[string]interface{}) *script.QueuedExecution {
+func (n *ScriptNode) restrictedQueuedExecution(executionID string, vs *script.VersionedScript, d workflow.ScriptApprovalDecision, meta map[string]interface{}, params map[string]string) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
 		ScriptRef:        n.config.ScriptID,
 		ScriptVersion:    d.Version,
 		Shell:            vs.Metadata.Shell,
-		Parameters:       n.config.Parameters,
+		Parameters:       params,
 		Timeout:          n.restrictedTimeout(vs),
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
@@ -939,9 +814,13 @@ func (n *ScriptNode) restrictedQueuedExecution(executionID string, vs *script.Ve
 // queueRestricted queues one pinned, guarded command per device. A failure
 // cancels what this step already queued, so a refused step leaves nothing behind.
 // A device whose identical command is already queued is returned in deduped.
-func (n *ScriptNode) queueRestricted(ctx context.Context, input workflow.NodeInput, vs *script.VersionedScript, d workflow.ScriptApprovalDecision, deviceIDs []string) (runs []restrictedRun, deduped []string, err error) {
-	return n.queueCommands(ctx, input, deviceIDs, func(executionID string, meta map[string]interface{}) *script.QueuedExecution {
-		return n.restrictedQueuedExecution(executionID, vs, d, meta)
+func (n *ScriptNode) queueRestricted(ctx context.Context, input workflow.NodeInput, vs *script.VersionedScript, d workflow.ScriptApprovalDecision, devices []fleet.StewardResult) (runs []restrictedRun, deduped []string, err error) {
+	params, err := n.resolveDeviceParams(ctx, vs, devices)
+	if err != nil {
+		return nil, nil, err
+	}
+	return n.queueCommands(ctx, input, devices, func(deviceID, executionID string, meta map[string]interface{}) *script.QueuedExecution {
+		return n.restrictedQueuedExecution(executionID, vs, d, meta, params[deviceID])
 	})
 }
 
@@ -949,7 +828,7 @@ func (n *ScriptNode) queueRestricted(ctx context.Context, input workflow.NodeInp
 // execution id and the metadata shared by the step. A failure cancels what this
 // step already queued, so a refused step leaves nothing behind. A device whose
 // identical command is already queued is returned in deduped.
-func (n *ScriptNode) queueCommands(ctx context.Context, input workflow.NodeInput, deviceIDs []string, build func(executionID string, meta map[string]interface{}) *script.QueuedExecution) (runs []restrictedRun, deduped []string, err error) {
+func (n *ScriptNode) queueCommands(ctx context.Context, input workflow.NodeInput, devices []fleet.StewardResult, build func(deviceID, executionID string, meta map[string]interface{}) *script.QueuedExecution) (runs []restrictedRun, deduped []string, err error) {
 	// The library is resolved from the run's tenant, never from workflow input.
 	meta := map[string]interface{}{"tenant_id": n.tenantID}
 	if runID, ok := input.Context["workflow_run_id"]; ok {
@@ -958,13 +837,14 @@ func (n *ScriptNode) queueCommands(ctx context.Context, input workflow.NodeInput
 	if wfName, ok := input.Context["workflow_name"]; ok {
 		meta["workflow_name"] = wfName
 	}
-	for _, deviceID := range deviceIDs {
+	for _, device := range devices {
+		deviceID := device.ID
 		execution, startErr := n.monitor.StartExecution(ctx, n.config.ScriptID, n.Name, n.tenantID, []string{deviceID})
 		if startErr != nil {
 			n.cancelRestricted(runs)
 			return nil, nil, fmt.Errorf("failed to start execution monitoring: %w", startErr)
 		}
-		queueErr := n.executionQueue.QueueExecution(deviceID, build(execution.ID, meta))
+		queueErr := n.executionQueue.QueueExecution(deviceID, build(deviceID, execution.ID, meta))
 		if queueErr == script.ErrDuplicateExecution {
 			// Identical script+device+params already queued: drop the orphaned
 			// monitor entry and do not wait on a run this step does not own.
@@ -1102,19 +982,23 @@ func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeIn
 	if err := n.checkPublishedBinding(vs); err != nil {
 		return refuseStep(err)
 	}
-	deviceIDs, err := n.resolveRestrictedDevices(ctx)
+	devices, err := n.resolveRestrictedDevices(ctx)
 	if err != nil {
 		return refuseStep(fmt.Errorf("failed to resolve device IDs: %w", err))
 	}
-	if len(deviceIDs) == 0 {
+	if len(devices) == 0 {
 		scriptNodeLogger.Warn("fleet filter matched no devices; skipping script dispatch", "node", n.Name)
 		return workflow.NodeOutput{
 			Success: true,
 			Data:    map[string]interface{}{"warning": "fleet filter matched no devices"},
 		}, nil
 	}
-	runs, deduped, err := n.queueCommands(ctx, input, deviceIDs, func(executionID string, meta map[string]interface{}) *script.QueuedExecution {
-		return n.publishedQueuedExecution(executionID, vs, meta)
+	params, err := n.resolveDeviceParams(ctx, vs, devices)
+	if err != nil {
+		return refuseStep(err)
+	}
+	runs, deduped, err := n.queueCommands(ctx, input, devices, func(deviceID, executionID string, meta map[string]interface{}) *script.QueuedExecution {
+		return n.publishedQueuedExecution(executionID, vs, meta, params[deviceID])
 	})
 	if err != nil {
 		return refuseStep(err)
@@ -1204,13 +1088,13 @@ func (n *ScriptNode) checkPublishedBinding(vs *script.VersionedScript) error {
 // step. The pin carries no guard: the Publication, not a grant, covers this run.
 // It refuses API access: the queue does not run a script that requires an API
 // scope.
-func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.VersionedScript, meta map[string]interface{}) *script.QueuedExecution {
+func (n *ScriptNode) publishedQueuedExecution(executionID string, vs *script.VersionedScript, meta map[string]interface{}, params map[string]string) *script.QueuedExecution {
 	qe := &script.QueuedExecution{
 		ExecutionID:      executionID,
 		ScriptRef:        n.config.ScriptID,
 		ScriptVersion:    n.config.ScriptVersion,
 		Shell:            vs.Metadata.Shell,
-		Parameters:       n.config.Parameters,
+		Parameters:       params,
 		Timeout:          n.restrictedTimeout(vs),
 		ExecutionContext: n.config.ExecutionContext,
 		Metadata:         meta,
@@ -1266,11 +1150,9 @@ func (n *ScriptNode) SetResultWaitTimeout(d time.Duration) {
 
 // ScriptStepExecutor executes script workflow steps
 type ScriptStepExecutor struct {
+	paramBindings    ParamBindingLookup
 	repository       script.ScriptRepository
 	monitor          *script.ExecutionMonitor
-	dnaProvider      script.DNAProvider
-	configProvider   script.ConfigProvider
-	secretStore      interfaces.SecretStore
 	fleetQuery       fleet.FleetQuery
 	executionQueue   *script.ExecutionQueue
 	executionTracker script.ExecutionTracker
@@ -1332,9 +1214,7 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 
 	// Create script node
 	node := NewScriptNode(step.Name, step.Name, config, e.repository, e.monitor)
-	node.SetDNAProvider(e.dnaProvider)
-	node.SetConfigProvider(e.configProvider)
-	node.SetSecretStore(e.secretStore)
+	node.SetParamBindingLookup(e.paramBindings)
 	node.SetFleetQuery(e.fleetQuery)
 	node.SetTenantID(tenantID)
 	node.SetExecutionQueue(e.executionQueue)
@@ -1378,19 +1258,10 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 	}, err
 }
 
-// SetDNAProvider sets the DNA provider
-func (e *ScriptStepExecutor) SetDNAProvider(provider script.DNAProvider) {
-	e.dnaProvider = provider
-}
-
-// SetConfigProvider sets the config provider
-func (e *ScriptStepExecutor) SetConfigProvider(provider script.ConfigProvider) {
-	e.configProvider = provider
-}
-
-// SetSecretStore sets the secret store for resolving secret bindings in steps.
-func (e *ScriptStepExecutor) SetSecretStore(store interfaces.SecretStore) {
-	e.secretStore = store
+// SetParamBindingLookup sets the admin parameter-binding lookup propagated to
+// created script nodes.
+func (e *ScriptStepExecutor) SetParamBindingLookup(l ParamBindingLookup) {
+	e.paramBindings = l
 }
 
 // SetFleetQuery sets the fleet query implementation propagated to created script nodes.
@@ -1461,45 +1332,9 @@ func (e *ScriptStepExecutor) SetResultWaitTimeout(d time.Duration) {
 }
 
 // SetExecutionTracker sets the durable execution tracker propagated to created
-// script nodes so inline and queue-path completions are both recorded.
+// script nodes so queue-path completions are recorded.
 func (e *ScriptStepExecutor) SetExecutionTracker(t script.ExecutionTracker) {
 	e.executionTracker = t
-}
-
-// buildInlineTrackingRecord constructs an ExecutionRecord for the inline
-// (non-queue) execution path. WorkflowRunID and WorkflowName are extracted
-// from input.Context if present.
-func buildInlineTrackingRecord(
-	executionID, deviceID, scriptRef string,
-	shell script.ShellType,
-	status script.ExecutionStatus,
-	result *script.ExecutionResult,
-	input workflow.NodeInput,
-) *script.ExecutionRecord {
-	rec := &script.ExecutionRecord{
-		ExecutionID: executionID,
-		DeviceID:    deviceID,
-		ScriptRef:   scriptRef,
-		Shell:       string(shell),
-		State:       string(status),
-		CompletedAt: time.Now(),
-	}
-
-	if v, ok := input.Context["workflow_run_id"]; ok {
-		rec.WorkflowRunID, _ = v.(string)
-	}
-	if v, ok := input.Context["workflow_name"]; ok {
-		rec.WorkflowName, _ = v.(string)
-	}
-
-	if result != nil {
-		rec.ExitCode = result.ExitCode
-		rec.Stdout = result.Stdout
-		rec.Stderr = result.Stderr
-		rec.DurationMs = result.Duration.Milliseconds()
-	}
-
-	return rec
 }
 
 // parseScriptStepConfig converts a map[string]interface{} to ScriptStepConfig

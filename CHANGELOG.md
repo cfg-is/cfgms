@@ -113,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A library script's declared parameters now reach the script as environment variables
+  `CFGMS_PARAM_<NAME>`: the controller resolves them per device (run literal, admin DNA binding,
+  `dna_path`, default; a value outside the parameter's allowed values refuses the run) for direct
+  runs and for every workflow script step, the dispatcher sends them with `execute_script`, and the
+  steward sets them for library scripts only. Before, resolved values never reached the steward.
+  The controller never rewrites script text: the `$DNA.` text injection and the script step's
+  controller-local execution path are removed; a script step without an execution queue refuses.
 - A person's library script run names the exact version it runs. `POST /api/v1/runs/script`
   refuses a request with an empty or missing `script_version` (`400` `MISSING_SCRIPT_VERSION`)
   and one that is not a single exact version, such as `latest`, a leading `v` or build metadata
@@ -215,6 +222,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, securing the admin-only script staging directory no longer fails a script run when
+  another process removes its own staged file between the directory listing and the check of that
+  entry. A removed entry is skipped; every entry still present is checked as before.
 - `POST /api/v1/workflows` and `PUT /api/v1/workflows/{id}` now accept and store
   `preapproved_for_automation`. It was dropped on save, so no workflow could opt in to automation
   grants and every grant start answered `409 APPROVAL_PENDING`. `cfg workflow run` sends the flag from

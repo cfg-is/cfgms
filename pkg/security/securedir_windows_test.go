@@ -223,6 +223,33 @@ func TestEnsureAdminOnlyDir_RefusesChildWithExplicitNonAdminACE(t *testing.T) {
 	require.ErrorIs(t, err, ErrUntrustedDirEntry)
 }
 
+// An entry removed after its directory was listed (another process staging
+// and removing its own file in a shared tree) is skipped, not refused, while a
+// present untrusted entry beside it is still refused.
+func TestCheckEntries_SkipsEntryRemovedAfterListing(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, EnsureAdminOnlyDir(dir))
+	kept := filepath.Join(dir, "kept.ps1")
+	require.NoError(t, os.WriteFile(kept, []byte("x"), 0600))
+	require.NoError(t, EnsureAdminOnlyDir(dir))
+
+	require.NoError(t, checkEntries(dir, []string{"gone.ps1", "kept.ps1", "gone-dir"}, true))
+
+	planted := filepath.Join(dir, "planted")
+	require.NoError(t, os.Symlink(t.TempDir(), planted))
+	err := checkEntries(dir, []string{"gone.ps1", "planted"}, true)
+	require.ErrorIs(t, err, ErrUntrustedDirEntry)
+}
+
+func TestEntryVanished_OnlyNotFound(t *testing.T) {
+	_, err := os.Open(filepath.Join(t.TempDir(), "missing"))
+	assert.True(t, entryVanished(err))
+	assert.True(t, entryVanished(windows.ERROR_PATH_NOT_FOUND))
+	assert.False(t, entryVanished(windows.ERROR_ACCESS_DENIED))
+	assert.False(t, entryVanished(ErrUntrustedDirEntry))
+	assert.False(t, entryVanished(nil))
+}
+
 func TestDACLIsAdminOnly(t *testing.T) {
 	tests := []struct {
 		name string

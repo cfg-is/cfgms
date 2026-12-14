@@ -96,6 +96,12 @@ Resolved parameter values are injected as environment variables. The variable na
 | PowerShell / CMD | `CFGMS_SECRET_<PARAM_UPPER>` | `CFGMS_PARAM_<PARAM_UPPER>` |
 | Bash / Zsh / Sh / Python | `<PARAM_UPPER>` | `CFGMS_PARAM_<PARAM_UPPER>` |
 
+### Library script parameters
+
+A library script declares its parameters with a name, an optional default, a `required` flag and an optional `dna_path`. The controller resolves each declared parameter for each target device when the run is queued, in this order: a value supplied with the run or workflow step, the admin-configured DNA path for the parameter, the parameter's own `dna_path`, then its default. DNA paths are read from the target device's DNA. A required parameter with no value from any source refuses the run before anything is queued.
+
+The resolved values reach the script as the environment variables `CFGMS_PARAM_<NAME_UPPER>` (see `script.ParamEnvVarName`), for every shell. The controller never changes the script text: there is no placeholder substitution in the script body, and the signed content that runs is the content that was approved. Parameter values are never logged.
+
 ## Basic Usage
 
 ### Module Configuration

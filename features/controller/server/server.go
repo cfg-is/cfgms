@@ -2716,6 +2716,7 @@ func (w *apiWiring) wireWorkflow() error {
 		RunAudit:          s.auditManager,
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
+		ParamBindings:     s.httpServer.ScriptParamBindings,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3250,6 +3251,10 @@ type workflowScriptDeps struct {
 	FireAuthorizer workflowtrigger.FireAuthorizer
 	// FireAuditor records trigger.fire for every fire (api.Server.AuditTriggerFire).
 	FireAuditor workflowtrigger.FireAuditor
+	// ParamBindings reads the admin DNA bindings of a library script's parameters
+	// (api.Server.ScriptParamBindings), the same record a direct run reads. When nil
+	// a script step resolves parameters with no admin bindings.
+	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
 }
 
 // restrictedRunEngineOptions are the engine options that serve restricted
@@ -3269,6 +3274,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 	if deps.ScriptApprover != nil {
 		executor.SetApprover(deps.ScriptApprover)
 	}
+	executor.SetParamBindingLookup(deps.ParamBindings)
 	return executor
 }
 

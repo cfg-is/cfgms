@@ -187,6 +187,22 @@ type ScriptParameter struct {
 	DNAPath       string      `json:"dna_path,omitempty" yaml:"dna_path,omitempty"`             // Auto-inject from DNA (e.g., "OS.Version")
 }
 
+// AllowsValue reports whether value is permitted for the parameter: a parameter
+// that declares AllowedValues accepts exactly one of them (exact, case-sensitive
+// match); a parameter that declares none accepts any value. It is the single
+// allowed-values comparison every caller uses.
+func (p ScriptParameter) AllowsValue(value string) bool {
+	if len(p.AllowedValues) == 0 {
+		return true
+	}
+	for _, allowed := range p.AllowedValues {
+		if value == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 // VersionedScript represents a complete versioned script
 type VersionedScript struct {
 	Metadata  *ScriptMetadata  `json:"metadata" yaml:"metadata"`                       // Script metadata
