@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,14 @@ const (
 	onlineTestSameLockID       = 71934905
 	onlineTestSkipLockID       = 71934906
 	onlineTestSkipOnline       = 71934907
+	onlineTestRealisticLockID  = 71934908
+	onlineTestRealisticOnline  = 71934909
+	onlineTestQueuedLockID     = 71934910
+	onlineTestQueuedOnline     = 71934911
+	onlineTestPollLockID       = 71934912
+	onlineTestCancelCreateLock = 71934914
+	onlineTestCancelOnlineLock = 71934915
+	onlineTestCancelOnlineOnl  = 71934916
 )
 
 const (
@@ -155,10 +164,13 @@ func TestCreateSchemaThenOnline_ConcurrentStartOnFreshSchema(t *testing.T) {
 }
 
 // TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls proves that the
-// time limit of the test above catches the hazard it guards against: a
-// CREATE INDEX CONCURRENTLY issued while the create lock is held, with a second
-// node waiting on that lock, does not return. The build is given 5 seconds and
-// must end with a cancellation, not succeed.
+// time limit of the concurrent-start test catches the hazard it guards against: a
+// CREATE INDEX CONCURRENTLY issued while the schema lock is held, with a session
+// blocked in SELECT pg_advisory_lock on that lock (the blocking wait the inline-lock
+// stores still use, and which holds a snapshot), does not return. The build is
+// given 5 seconds and must end with a cancellation, not succeed. The blocked
+// waiter is a raw session: the helper's own waiters poll and so cannot reproduce
+// the hazard.
 func TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls(t *testing.T) {
 	db := getTestDB(t)
 	t.Cleanup(func() { _ = db.Close() })
@@ -166,15 +178,18 @@ func TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls(t *testing.T) {
 	const appName = "cfgms_online_phase_stall"
 	pools := openOnlinePools(t, db, 2, appName)
 
-	secondDone := make(chan error, 1)
+	rawConn, err := pools[1].Conn(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawConn.Close() })
+	rawDone := make(chan error, 1)
 	var buildErr, buildCtxErr error
 	create := func(ctx context.Context, e schemaExecutor) error {
 		if err := onlineScratchCreate(ctx, e); err != nil {
 			return err
 		}
 		go func() {
-			secondDone <- createSchemaUnderAdvisoryLockThenOnline(context.Background(), pools[1],
-				onlineTestStallLockID, onlineTestStallOnline, "online scratch second", onlineScratchCreate, nil)
+			_, err := rawConn.ExecContext(context.Background(), "SELECT pg_advisory_lock($1)", onlineTestStallLockID)
+			rawDone <- err
 		}()
 		if err := waitForAdvisoryLockWaiter(ctx, db, appName, onlineTestStallLockID, 10*time.Second); err != nil {
 			return err
@@ -188,16 +203,18 @@ func TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls(t *testing.T) {
 	require.NoError(t, createSchemaUnderAdvisoryLockThenOnline(context.Background(), pools[0],
 		onlineTestStallLockID, onlineTestStallOnline, "online scratch first", create, nil))
 
-	require.Error(t, buildErr, "a concurrent build under a lock another node waits on must not finish")
+	require.Error(t, buildErr, "a concurrent build under a lock a session is blocked on must not finish")
 	require.ErrorIs(t, buildCtxErr, context.DeadlineExceeded, "the build must have run into its 5s limit")
 	assert.True(t, isCancellation(buildErr), "the build must end with a cancellation, got: %v", buildErr)
 
 	select {
-	case err := <-secondDone:
-		require.NoError(t, err, "the waiting node must finish once the lock is released")
+	case err := <-rawDone:
+		require.NoError(t, err, "the blocked session must get the lock once it is released")
 	case <-time.After(10 * time.Second):
-		t.Fatal("the waiting node did not finish within 10s of the lock being released")
+		t.Fatal("the blocked session did not get the lock within 10s of its release")
 	}
+	_, _ = rawConn.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", onlineTestStallLockID)
+	require.NoError(t, rawConn.Close())
 }
 
 // isCancellation reports whether err is a context error or PostgreSQL's
@@ -212,9 +229,10 @@ func isCancellation(err error) bool {
 }
 
 // TestCreateSchemaThenOnline_RefusesSameLockID requires a distinct online lock:
-// with the create lock as the online lock, a node blocked on the create lock
-// would wait on a lock held during the build. No database is needed, as the
-// call is refused before the online phase could start.
+// the try-lock on onlineLockID picks the one node that runs the online phase,
+// and with the schema lock as that key a node would skip the phase whenever
+// another node is just in its create phase. No database is needed, as the call is
+// refused before any phase could start.
 func TestCreateSchemaThenOnline_RefusesSameLockID(t *testing.T) {
 	db, err := sql.Open("postgres", batchTestDSN("application_name=cfgms_online_phase_same_lock"))
 	require.NoError(t, err)
@@ -283,4 +301,389 @@ func TestCreateSchemaThenOnline_SkipsWhenOnlineLockHeld(t *testing.T) {
 	var tableExists bool
 	require.NoError(t, db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, onlineScratchTable).Scan(&tableExists))
 	assert.True(t, tableExists, "the create phase must have created the table")
+}
+
+const onlineScratchPolicy = "cfgms_online_phase_scratch_p"
+
+// onlineScratchRealisticCreate is a create phase shaped like a store's: it runs
+// the table, row level security and policy DDL unconditionally, so every call
+// issues statements that conflict with a CREATE INDEX CONCURRENTLY on the table.
+func onlineScratchRealisticCreate(ctx context.Context, e schemaExecutor) error {
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS ` + onlineScratchTable + ` (id INT PRIMARY KEY, a INT)`,
+		`ALTER TABLE ` + onlineScratchTable + ` ENABLE ROW LEVEL SECURITY`,
+		`DROP POLICY IF EXISTS ` + onlineScratchPolicy + ` ON ` + onlineScratchTable,
+		`CREATE POLICY ` + onlineScratchPolicy + ` ON ` + onlineScratchTable + ` USING (true)`,
+	} {
+		if _, err := e.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func onlineScratchIndexOnline(ctx context.Context, e schemaExecutor) error {
+	_, err := e.ExecContext(ctx, onlineScratchIndexSQL)
+	return err
+}
+
+// waitForPollingSession polls until a session carrying appName last ran
+// pg_try_advisory_lock (the last query stays visible while the session is idle),
+// or until limit passes.
+func waitForPollingSession(ctx context.Context, db *sql.DB, appName string, limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE application_name = $1 AND query LIKE '%pg_try_advisory_lock%'`, appName).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return fmt.Errorf("no session of %s was seen polling within %s", appName, limit)
+}
+
+// advisoryLockCount counts the advisory lock entries, granted or awaited as
+// granted says, of sessions carrying appName.
+func advisoryLockCount(t *testing.T, db *sql.DB, appName string, granted bool) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM pg_locks l
+		JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.locktype = 'advisory' AND l.granted = $1 AND a.application_name = $2`,
+		granted, appName).Scan(&n))
+	return n
+}
+
+// holdAdvisoryLock takes the session lock lockID on its own connection of db and
+// returns a release function that is also run at cleanup.
+func holdAdvisoryLock(t *testing.T, db *sql.DB, lockID int64) (release func()) {
+	t.Helper()
+	conn, err := db.Conn(context.Background())
+	require.NoError(t, err)
+	_, err = conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, lockID)
+	require.NoError(t, err)
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID)
+			_ = conn.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func awaitCalls(t *testing.T, db *sql.DB, appNames []string, done chan error, n int) {
+	t.Helper()
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for finished := 0; finished < n; finished++ {
+		select {
+		case err := <-done:
+			require.NoError(t, err) // includes any "deadlock detected" error
+		case <-timer.C:
+			for _, a := range appNames {
+				terminateOnlineSessions(db, a)
+			}
+			t.Fatalf("only %d of %d calls finished within 30s: start-up stalled", finished, n)
+		}
+	}
+}
+
+// TestCreateSchemaThenOnline_ConcurrentStartRealisticCreatePhase starts eight
+// nodes at once whose create phase issues RLS and policy DDL every time, and whose
+// online phase builds the index concurrently. All must finish within 30 seconds
+// and the index must be valid.
+func TestCreateSchemaThenOnline_ConcurrentStartRealisticCreatePhase(t *testing.T) {
+	db := getTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	freshOnlineScratch(t, db)
+	const nodes = 8
+	const appName = "cfgms_online_phase_realistic"
+	pools := openOnlinePools(t, db, nodes, appName)
+
+	start := make(chan struct{})
+	done := make(chan error, nodes)
+	for _, pool := range pools {
+		go func(pool *sql.DB) {
+			<-start
+			done <- createSchemaUnderAdvisoryLockThenOnline(context.Background(), pool,
+				onlineTestRealisticLockID, onlineTestRealisticOnline, "online scratch",
+				onlineScratchRealisticCreate, onlineScratchIndexOnline)
+		}(pool)
+	}
+	close(start)
+	awaitCalls(t, db, []string{appName}, done, nodes)
+
+	exists, valid := indexValidity(t, db, onlineScratchIndex)
+	require.True(t, exists, "the online phase must have created the index")
+	require.True(t, valid, "the index built by the online phase must be valid")
+}
+
+// TestCreateSchemaThenOnline_QueuedNodesDuringBuild queues four nodes' create
+// phases while a build is running (held in "waiting for writers before build" by
+// a test transaction). The queued nodes must wait by polling, run no create phase
+// and be blocked on no advisory lock, and the build must hold the schema lock.
+// Once the build can proceed, all five calls return nil.
+func TestCreateSchemaThenOnline_QueuedNodesDuringBuild(t *testing.T) {
+	db := getTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	freshOnlineScratch(t, db)
+	_, err := db.Exec(`CREATE TABLE ` + onlineScratchTable + ` (id INT PRIMARY KEY, a INT)`)
+	require.NoError(t, err)
+	const appName = "cfgms_online_phase_queued"
+	const nodes = 5
+	names := make([]string, nodes)
+	pools := make([]*sql.DB, nodes)
+	for i := range names {
+		names[i] = fmt.Sprintf("%s_n%d", appName, i)
+		pools[i] = openOnlinePools(t, db, 1, names[i])[0]
+	}
+
+	ctx := context.Background()
+	holder, err := db.Conn(ctx)
+	require.NoError(t, err)
+	// holderOpen is set by node A's create phase, on that node's goroutine.
+	var holderOpen atomic.Bool
+	commit := func() {
+		if holderOpen.CompareAndSwap(true, false) {
+			_, _ = holder.ExecContext(ctx, `COMMIT`)
+		}
+	}
+	t.Cleanup(func() { commit(); _ = holder.Close() })
+
+	var creates atomic.Int32
+	var nodeACreate = func(ctx context.Context, e schemaExecutor) error {
+		creates.Add(1)
+		if err := onlineScratchRealisticCreate(ctx, e); err != nil {
+			return err
+		}
+		// The DDL is done; from here on the scratch table is held in
+		// ROW EXCLUSIVE, which holds the build in "waiting for writers".
+		if _, err := holder.ExecContext(ctx, `BEGIN`); err != nil {
+			return err
+		}
+		holderOpen.Store(true)
+		_, err := holder.ExecContext(ctx, `LOCK TABLE `+onlineScratchTable+` IN ROW EXCLUSIVE MODE`)
+		return err
+	}
+	otherCreate := func(ctx context.Context, e schemaExecutor) error {
+		creates.Add(1)
+		return onlineScratchRealisticCreate(ctx, e)
+	}
+	done := make(chan error, nodes)
+	run := func(i int, create func(context.Context, schemaExecutor) error) {
+		go func() {
+			done <- createSchemaUnderAdvisoryLockThenOnline(ctx, pools[i],
+				onlineTestQueuedLockID, onlineTestQueuedOnline, "online scratch", create, onlineScratchIndexOnline)
+		}()
+	}
+	fail := func(format string, args ...any) {
+		commit()
+		for _, n := range names {
+			terminateOnlineSessions(db, n)
+		}
+		t.Fatalf(format, args...)
+	}
+
+	run(0, nodeACreate)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		require.NoError(t, db.QueryRow(`SELECT count(*) FROM pg_stat_progress_create_index
+			WHERE relid = $1::regclass AND phase = 'waiting for writers before build'`, onlineScratchTable).Scan(&n))
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			fail("the build never reached 'waiting for writers before build'")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	for i := 1; i < nodes; i++ {
+		run(i, otherCreate)
+	}
+	for i := 1; i < nodes; i++ {
+		if err := waitForPollingSession(ctx, db, names[i], 10*time.Second); err != nil {
+			fail("%v", err)
+		}
+	}
+	assert.EqualValues(t, 1, creates.Load(), "only node A's create phase may have run while the build holds the schema lock")
+	blocked := 0
+	for _, n := range names {
+		blocked += advisoryLockCount(t, db, n, false)
+	}
+	assert.Zero(t, blocked, "no node may be blocked waiting on an advisory lock")
+
+	probe, err := db.Conn(ctx)
+	require.NoError(t, err)
+	var probed bool
+	require.NoError(t, probe.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, onlineTestQueuedLockID).Scan(&probed))
+	if probed {
+		_, _ = probe.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, onlineTestQueuedLockID)
+	}
+	_ = probe.Close()
+	assert.False(t, probed, "the build must hold the schema lock for its whole duration")
+
+	commit()
+	awaitCalls(t, db, names, done, nodes)
+	assert.EqualValues(t, nodes, creates.Load(), "every node's create phase must run once the build ends")
+	exists, valid := indexValidity(t, db, onlineScratchIndex)
+	require.True(t, exists)
+	require.True(t, valid, "the index must be valid")
+}
+
+// TestCreateSchemaThenOnline_PollsForSchemaLock: a call whose schema lock is held
+// by another session polls for it, without blocking on it, runs no create phase
+// meanwhile, and runs it once the lock is released.
+func TestCreateSchemaThenOnline_PollsForSchemaLock(t *testing.T) {
+	db := getTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	const appName = "cfgms_online_phase_polls"
+	pools := openOnlinePools(t, db, 1, appName)
+	release := holdAdvisoryLock(t, db, onlineTestPollLockID)
+
+	var createRan atomic.Bool
+	create := func(context.Context, schemaExecutor) error {
+		createRan.Store(true)
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- createSchemaUnderAdvisoryLockThenOnline(context.Background(), pools[0],
+			onlineTestPollLockID, 0, "online scratch", create, nil)
+	}()
+	require.NoError(t, waitForPollingSession(context.Background(), db, appName, 5*time.Second))
+	assert.False(t, createRan.Load(), "create must not run while the schema lock is held")
+	assert.Zero(t, advisoryLockCount(t, db, appName, false), "the call must poll, not block on the advisory lock")
+
+	release()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		terminateOnlineSessions(db, appName)
+		t.Fatal("the call did not return within 5s of the schema lock being released")
+	}
+	assert.True(t, createRan.Load(), "create must run once the lock is released")
+}
+
+// TestCreateSchemaThenOnline_PollHonoursCancellation: cancelling the context ends
+// the wait for the schema lock, in either phase, without leaking a lock.
+func TestCreateSchemaThenOnline_PollHonoursCancellation(t *testing.T) {
+	waitDone := func(t *testing.T, db *sql.DB, appName string, done chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(2 * time.Second):
+			terminateOnlineSessions(db, appName)
+			t.Fatal("the call did not return within 2s of the cancellation")
+			return nil
+		}
+	}
+
+	t.Run("create phase", func(t *testing.T) {
+		db := getTestDB(t)
+		t.Cleanup(func() { _ = db.Close() })
+		const appName = "cfgms_online_phase_cancel_create"
+		pools := openOnlinePools(t, db, 1, appName)
+		holdAdvisoryLock(t, db, onlineTestCancelCreateLock)
+
+		var createRan atomic.Bool
+		create := func(context.Context, schemaExecutor) error {
+			createRan.Store(true)
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- createSchemaUnderAdvisoryLockThenOnline(ctx, pools[0],
+				onlineTestCancelCreateLock, 0, "online scratch", create, nil)
+		}()
+		require.NoError(t, waitForPollingSession(context.Background(), db, appName, 5*time.Second))
+		cancel()
+		err := waitDone(t, db, appName, done)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.Canceled) || isCancellation(err), "got: %v", err)
+		assert.False(t, createRan.Load(), "create must not run")
+	})
+
+	t.Run("online phase", func(t *testing.T) {
+		db := getTestDB(t)
+		t.Cleanup(func() { _ = db.Close() })
+		const appName = "cfgms_online_phase_cancel_online"
+		const rawApp = appName + "_raw"
+		pools := openOnlinePools(t, db, 1, appName)
+		rawPool := openOnlinePools(t, db, 1, rawApp)[0]
+		rawConn, err := rawPool.Conn(context.Background())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rawConn.Close() })
+		rawGranted := make(chan error, 1)
+
+		// create runs while the call holds the schema lock. A raw session queues
+		// on that lock inside create, so the lock manager hands it the lock the
+		// moment the create phase releases it, before the online phase's try-lock
+		// can take it. The online phase then polls for a lock the raw session holds.
+		create := func(ctx context.Context, _ schemaExecutor) error {
+			go func() {
+				_, err := rawConn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, onlineTestCancelOnlineLock)
+				rawGranted <- err
+			}()
+			return waitForAdvisoryLockWaiter(ctx, db, rawApp, onlineTestCancelOnlineLock, 10*time.Second)
+		}
+		var onlineRan atomic.Bool
+		online := func(context.Context, schemaExecutor) error {
+			onlineRan.Store(true)
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- createSchemaUnderAdvisoryLockThenOnline(ctx, pools[0],
+				onlineTestCancelOnlineLock, onlineTestCancelOnlineOnl, "online scratch", create, online)
+		}()
+		select {
+		case err := <-rawGranted:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			terminateOnlineSessions(db, appName)
+			t.Fatal("the raw session was not granted the schema lock when the create phase released it")
+		}
+		// The call's online phase now holds the online lock and polls the schema lock.
+		deadline := time.Now().Add(5 * time.Second)
+		for advisoryLockCount(t, db, appName, true) == 0 {
+			if time.Now().After(deadline) {
+				terminateOnlineSessions(db, appName)
+				t.Fatal("the call never took the online lock")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(200 * time.Millisecond) // let the poll loop run a few tries
+		assert.Zero(t, advisoryLockCount(t, db, appName, false), "the call must poll, not block")
+		cancel()
+		err = waitDone(t, db, appName, done)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.Canceled) || isCancellation(err), "got: %v", err)
+		assert.False(t, onlineRan.Load(), "online must not run")
+
+		_, _ = rawConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, onlineTestCancelOnlineLock)
+		probe, err := db.Conn(context.Background())
+		require.NoError(t, err)
+		defer func() { _ = probe.Close() }()
+		var got bool
+		require.NoError(t, probe.QueryRowContext(context.Background(), `SELECT pg_try_advisory_lock($1)`, onlineTestCancelOnlineOnl).Scan(&got))
+		assert.True(t, got, "the cancelled call must not leak the online lock")
+		if got {
+			_, _ = probe.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, onlineTestCancelOnlineOnl)
+		}
+		assert.Zero(t, advisoryLockCount(t, db, appName, true), "no session of the call may still hold an advisory lock")
+	})
 }

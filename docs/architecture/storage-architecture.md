@@ -456,8 +456,10 @@ renames or narrows it. The contract has four rules:
      statement and never inside a transaction, because Postgres refuses
      `CREATE INDEX CONCURRENTLY` inside a transaction block. A store constructor issues
      it only in the online phase of `createSchemaUnderAdvisoryLockThenOnline`
-     (`schema_advisory_lock.go`), never in a create phase: no `CONCURRENTLY` statement
-     runs while a schema advisory lock is held or awaited (see
+     (`schema_advisory_lock.go`), never in a create phase. The build runs after the
+     store's create phase and holds the store's schema advisory lock, which the helper
+     takes by polling, so no session waits for that lock inside a statement while the
+     build runs and no create phase of the store runs during it (see
      [Online index builds at start-up](#online-index-builds-at-start-up));
    - a new foreign key or check constraint is added `NOT VALID` and validated in a later
      statement; a unique or primary key constraint uses `USING INDEX` on an index built
@@ -473,35 +475,51 @@ rebuilt as its own contract-class change; start-up does not repair it.
 
 ### Online index builds at start-up
 
-A store constructor creates its schema under a session advisory lock taken with a
-blocking `pg_advisory_lock`, so nodes that start together create a store's tables one
-at a time. A concurrent index build cannot run there. It waits for every session that
-holds an older snapshot, a session blocked in `pg_advisory_lock` holds one, and the
-node running the build releases the lock only after the build returns. Postgres sees no
-cycle and nothing times out, so every starting node stalls.
+A store constructor creates its schema under the store's session advisory lock, so
+nodes that start together create a store's tables one at a time. A concurrent index
+build waits for every session that holds an older snapshot, and a session blocked in
+`SELECT pg_advisory_lock` holds one. A build run under a lock that another node waits
+for in that way never returns: the waiter waits for the lock, the build waits for the
+waiter, and Postgres sees no cycle, so nothing times out and every starting node stalls.
 
-`createSchemaUnderAdvisoryLockThenOnline` therefore runs a store's schema in two
-phases:
+`createSchemaUnderAdvisoryLock` and `createSchemaUnderAdvisoryLockThenOnline` therefore
+take the store's schema lock by polling `pg_try_advisory_lock` with a short sleep
+between tries, never with a blocking `pg_advisory_lock`. The poll has no time limit
+and ends when the constructor's context is cancelled. Between tries a waiting session
+is idle and holds no snapshot, so it never holds back a build.
+`createSchemaUnderAdvisoryLockThenOnline` runs a store's schema in two phases:
 
-1. The create phase runs under the store's schema lock, as
-   `createSchemaUnderAdvisoryLock` does, and releases the lock.
-2. The online phase then runs the store's `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT
-   EXISTS` statements, each as its own statement, under `pg_try_advisory_lock` on a
-   second key that must differ from the schema lock. The try-lock never waits. A node
-   that does not obtain it skips the phase and starts while another node builds the
-   index, so an index added this way is one the store does not depend on for
-   correctness. Statements go through `lockSafe`, so a valid existing index issues
+1. The create phase runs while the node holds the store's schema lock, then releases
+   it.
+2. The online phase runs the store's `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`
+   statements, each as its own statement. A node first tries `pg_try_advisory_lock` on
+   a second key, the online lock, which must differ from the schema lock. A node that
+   does not obtain it skips the phase and starts without waiting for the index, which
+   the node holding the online lock builds, so an index added this way is one the store
+   does not depend on for correctness. The
+   node that obtains it takes the schema lock again, by polling, and holds both locks
+   for the build. Statements go through `lockSafe`, so a valid existing index issues
    nothing.
 
-No `CONCURRENTLY` statement runs while a schema advisory lock is held or awaited by the
-node that issues it, and nothing ever waits on the online lock. A build can still wait
-briefly for another node that is blocked on a different store's schema lock; the holder
-of that lock never waits on the build, so the wait ends when that store's create phase
-does. A store that takes its schema lock inline moves to this helper in the change that gives
-it an online index. `TestCreateSchemaThenOnline_ConcurrentStartOnFreshSchema` starts
-four nodes at once on a fresh schema with a time limit, and
-`TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls` shows that a build inside
-the lock runs into that limit.
+The build therefore runs after the store's create phase and holds the store's schema
+lock. No session waits for that lock inside a statement while the build runs, and no
+create phase of the store, with its table, policy or constraint DDL, runs during the
+build: a node that starts during a build waits until it ends. The wait has no deadline,
+as the build has none.
+
+Stores that still take their schema lock inline, with a blocking `pg_advisory_lock`,
+hold a snapshot while they wait, and a build waits for older snapshots of every session
+in the database. A build can therefore wait briefly for a node blocked on another
+store's schema lock; the holder of that lock never waits on the build, so the wait ends
+when that store's create phase does. A store that takes its schema lock inline moves to
+this helper in the change that gives it an online index.
+
+`TestCreateSchemaThenOnline_ConcurrentStartOnFreshSchema` and
+`TestCreateSchemaThenOnline_ConcurrentStartRealisticCreatePhase` start several nodes at
+once on a fresh schema with a time limit,
+`TestCreateSchemaThenOnline_QueuedNodesDuringBuild` queues create phases behind a
+running build, and `TestCreateSchemaThenOnline_ConcurrentBuildInsideLockStalls` shows
+that a build under a lock with a blocked waiter runs into the time limit.
 
 ### Contract steps and the floor
 
@@ -551,9 +569,10 @@ A marker is refused once `SchemaVersion` rises above its `since`. The change tha
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
 is not a way around that, because it may only shrink. In a store constructor the online
 form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
-`createSchemaUnderAdvisoryLockThenOnline`, which runs after the store's schema advisory
-lock is released; no `CONCURRENTLY` statement runs while a schema advisory lock is held
-or awaited.
+`createSchemaUnderAdvisoryLockThenOnline`. The build runs after the store's create
+phase and holds the store's schema advisory lock, which the helper takes by polling, so
+no session waits for that lock inside a statement while the build runs and no create
+phase of the store runs during it.
 
 ### Grandfathering
 
