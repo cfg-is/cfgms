@@ -189,7 +189,7 @@ the parts that only it can do.
 ```
 Agent tool:
   subagent_type: general-purpose
-  prompt: "You run one orchestrator cycle for CFGMS. Read .claude/commands/orc.md. Obey its section 'Rules'. Run its section 'Cycle steps', step 1 to step 9, in order. Do not run the sections 'Part 2', 'Red and green PRs', 'Epic audit', 'Failed runs', 'Watch', 'Status' or 'Start one owner'. Do not start other agents. Return the summary that step 9 defines and nothing else."
+  prompt: "You run one orchestrator cycle for CFGMS. Read .claude/commands/orc.md. Obey its section 'Rules'. Run its section 'Cycle steps', step 1 to step 9, in order. Do not run the sections 'Part 2', 'Red and green PRs', 'Epic audit', 'Protected-path judge', 'Failed runs', 'Watch', 'Status' or 'Start one owner'. Do not start other agents. Return the summary that step 9 defines and nothing else."
 ```
 
 For a watcher event, the main session takes the step numbers from the
@@ -210,6 +210,8 @@ After the subagent returns:
    ([Red and green PRs](#red-and-green-prs)).
 4. Run the calls under `Override candidates` in the summary, after a room
    check (the interim override, [Capacity, leases, hosts](#capacity-leases-hosts)).
+4a. Run the [protected-path judge](#protected-path-judge) for each issue
+   under `Protected judge` in the summary.
 5. On a full cycle: run the [Draft drain](#draft-drain).
 6. On a full cycle: run the [weekly pin refresh](#weekly-pin-refresh) check.
 7. Give the founder the summary in a few lines. Lead with `Needs a person`.
@@ -626,10 +628,17 @@ environment shows in no list here.
 whose body has `<!-- owner-flow -->`. Its `number` is null; use its
 `item_id`.
 
-- `action: start` → run
-  `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
-  with the entry's `number` and `item_id`. The entry's `command` field has
-  no path; do not run it as written.
+- `action: start` → first run
+  `./.claude/tooling/scripts/pipeline-helper.sh protected-status <number>`.
+  - `PROTECTED_STATUS:#<n>:no_section` or `approved` → run
+    `./.claude/tooling/scripts/po-act.sh dispatch --epic <number> --item-id <item_id>`
+    with the entry's `number` and `item_id`. The entry's `command` field has
+    no path; do not run it as written.
+  - `not_approved` or `changed` → start nothing. List `#<number>` under
+    `Protected judge`. The main session runs the judge; the next cycle
+    starts the owner when the judge approves.
+  - `invalid` → start nothing. `Needs a person`, with the
+    `PROTECTED_STATUS` and `PROTECTED_REFUSED` lines.
 - `action: diagnose` (reason `failed_needs_diagnosis`) → start nothing. The
   item is at `Blocked` and its last owner run ended in `FAILED`. The entry
   has `last_run_id`, `failed_runs` (newest first), `retry_history`,
@@ -896,6 +905,7 @@ Orc cycle <UTC time>
 Needs a person: <each item, one line: what, where, the helper's own line>
 Owners started: <epic numbers + run ids>
 Owners held: <epic number: reason>
+Protected judge: <issue numbers whose protected-status was not_approved or changed, from step 6>
 Failed runs: <one line for each action: diagnose entry, as step 6 says>
 Flakes: <the main session adds this in Part 2: one line for each flake retry: epic, run id, diagnosis, the note path>
 Runs: <one line for each run that is not ended: run id, status, state>
@@ -1239,7 +1249,7 @@ starts a subagent.
 | `container_exited name=<c> run=<id> state=<STATE>` | 3, 6, 7, 8. `<STATE>` is `REPORT`, `NO_OP`, `REFUSED`, `FAILED`, `ABANDONED` or `gone`. For `run=epic-<N>-…` with `state=REPORT`: the main session also runs the [epic audit](#epic-audit) for `<N>`. |
 | `container_stalled name=<c> age_min=<m> run=<id> reason=heartbeat` | 4, 6. A crashed run is resumed when the preflight says so; a hung run goes under `Needs a person`. |
 | `container_stalled name=<c> age_min=<m>` | 3 |
-| `protected_paths_unapproved name=<c> run=<id>` | Start no subagent. The run's issue has a `## Protected Paths` section with no matching host approval record, so the section unlocks nothing. `Needs a person`: "the founder runs `pipeline-helper.sh protected-status <N>`, checks the paths, then `pipeline-helper.sh approve-protected <N> <sha256>` on the host". Never run `approve-protected` yourself. |
+| `protected_paths_unapproved name=<c> run=<id>` | Start no subagent. The run's issue has a `## Protected Paths` section with no matching host approval record, so the section unlocks nothing for this run. The main session runs the [protected-path judge](#protected-path-judge) for the issue. An approval takes effect at the next owner start of the issue, not in the live run. Never run `approve-protected` yourself. |
 | `board_up status=Fix\|Failed count=<n> prev=<n>` | Start no subagent and record nothing. These are states of the story flow. |
 | `stop reason=drained cycles=<n>` | Start no subagent. Tell the founder that the watcher stopped and that `/orc` starts it again. Do **not** arm the watcher again by yourself. |
 
@@ -1339,6 +1349,34 @@ a new run for an epic at `Blocked`.
    confirms the start.
 5. Run `./.claude/tooling/scripts/po-act.sh cycle-end`.
 6. Report the output line (table in step 6).
+
+## Protected-path judge
+
+An issue's `## Protected Paths` section unlocks protected paths for its
+owner run only with an approval record on this host. An independent judge
+writes that record; the founder is not an approval step.
+
+Run in the main session, in the background (it can take up to 15 minutes):
+
+```bash
+./.claude/tooling/scripts/pipeline-helper.sh protected-judge <N>
+```
+
+- `PROTECTED_JUDGED:#<N>:approved:<sha256>` → nothing more. The next cycle's
+  step 6 sees `approved` and starts the owner. Put one line in the summary
+  for the founder: `#<N> protected paths approved by the judge` (the founder
+  reads the verdict log `~/.local/state/cfgms/protected-judge.log` and may
+  revert).
+- `PROTECTED_JUDGED:#<N>:rejected:<reason>` → `Needs a person`, with the
+  reason. A path on the judge's deny list (its own gate files and
+  `.github/workflows/`) is always rejected; only a person approves those,
+  with `approve-protected`.
+- `PROTECTED_JUDGE_REFUSED:#<N>:already judged ...` → the judge already
+  ruled on this exact section. Do not run it again. `Needs a person`: the
+  section must change (a new hash gets a new judge) or a person approves it.
+- Any other output or exit → `Needs a person`, with the output.
+
+Never run `approve-protected` yourself: it is a person's manual override.
 
 ## Failed runs
 
