@@ -70,6 +70,10 @@ var exemptCases = []exemptCase{
 	// script:admin per-version permission list (Issue #6900): the write takes a tap, the read does not.
 	{http.MethodPut, "/api/v1/scripts/{id}/versions/{version}/permissions", "/api/v1/scripts/s1/versions/1.0.0/permissions", "script:admin", "script", "admin", true},
 	{http.MethodGet, "/api/v1/scripts/{id}/versions/{version}/permissions", "/api/v1/scripts/s1/versions/1.0.0/permissions", "script:admin", "script", "admin", false},
+	// workflow version permission list (Epic #6900): the write takes workflow:write and a tap,
+	// the read takes workflow:read, which carries no tap.
+	{http.MethodPut, "/api/v1/workflows/{id}/versions/{version}/permissions", "/api/v1/workflows/w1/versions/1.0.0/permissions", "workflow:write", "workflow", "write", true},
+	{http.MethodGet, "/api/v1/workflows/{id}/versions/{version}/permissions", "/api/v1/workflows/w1/versions/1.0.0/permissions", "workflow:read", "workflow", "read", false},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {

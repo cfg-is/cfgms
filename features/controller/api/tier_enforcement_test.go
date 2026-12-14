@@ -250,6 +250,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// Workflow version publish (registerWorkflowPublishRoutes): both legs share workflow:publish.
 	{"POST", "/api/v1/workflows/test-workflow/versions/1/publish/begin", "workflow:publish"},
 	{"POST", "/api/v1/workflows/test-workflow/versions/1/publish/finish", "workflow:publish"},
+	// Workflow version permission list (Epic #6900): the write takes workflow:write and a tap.
+	{"PUT", "/api/v1/workflows/test-workflow/versions/1.0.0/permissions", "workflow:write"},
 }
 
 // knownFuturePermissions lists permissionAssurance entries with Min > Machine

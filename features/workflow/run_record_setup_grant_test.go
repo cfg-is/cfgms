@@ -64,7 +64,7 @@ func TestRunRecord_SetupGrantPersistedOnTheFiredRunOnly(t *testing.T) {
 func TestRunRecord_SetupGrantNotSetByVariables(t *testing.T) {
 	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")))
 	wf := Workflow{Name: "plain", Steps: []Step{delayStep("s", time.Millisecond)}}
-	exec, err := e.ExecuteWorkflow(execStoreCtx("client-1"), wf, map[string]interface{}{
+	exec, err := runEdited(e, execStoreCtx("client-1"), wf, map[string]interface{}{
 		"setup_grant_permissions": []interface{}{"config:push"},
 		"SetupGrantPermissions":   []interface{}{"config:push"},
 	})

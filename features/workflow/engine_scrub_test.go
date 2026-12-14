@@ -78,12 +78,12 @@ func readBoth(t *testing.T, e *Engine, exec *WorkflowExecution, where string) *W
 // a live read must not serve with stack frames or the child's variables.
 func TestEngineReads_ComponentResultVariableCarriesNoStackTrace(t *testing.T) {
 	e := scrubEngine(t)
-	e.RegisterWorkflow(Workflow{
+	resolveEdited(e, Workflow{
 		Name:      "child",
 		Variables: map[string]interface{}{"childsecret": "child-run-variable-value"},
 		Steps:     []Step{{Name: "boom", Type: StepTypeTask, Module: "no-such-module"}},
 	})
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), Workflow{
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name: "parent",
 		Steps: []Step{{Name: "compose", Type: StepTypeComposite, Composite: &CompositeConfig{
 			Strategy:      CompositionStrategySequential,
@@ -112,7 +112,7 @@ func TestEngineReads_ErrorsCarriedThroughMappingsCarryNoStackTrace(t *testing.T)
 		Variables: map[string]interface{}{"raw": raw},
 		Steps:     []Step{{Name: "ok", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}},
 	})
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), Workflow{
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "parent",
 		Variables: map[string]interface{}{"seed": raw},
 		Steps: []Step{
@@ -295,7 +295,7 @@ func TestScrubVariableValue_TypedNilErrorDoesNotPanic(t *testing.T) {
 // A read while the run is still writing variables is race free.
 func TestEngineReads_ReadDuringRunIsRaceFree(t *testing.T) {
 	e := scrubEngine(t)
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), Workflow{
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "busy",
 		Variables: map[string]interface{}{"items": []interface{}{"a", "b", "c"}, "raw": rawWorkflowError("r")},
 		Steps: []Step{{Name: "fo", Type: StepTypeFanOut, FanOut: &FanOutConfig{

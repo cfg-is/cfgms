@@ -72,7 +72,7 @@ func TestComposition_FilesystemReferenceRefused(t *testing.T) {
 	for name, step := range cases {
 		t.Run(name, func(t *testing.T) {
 			engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-			execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), Workflow{Name: "outer", Steps: []Step{step}}, nil)
+			execution, err := runEdited(engine, tenantContext("acme-corp"), Workflow{Name: "outer", Steps: []Step{step}}, nil)
 			require.NoError(t, err)
 			final := waitForTerminal(t, engine, execution.ID)
 			assert.Equal(t, StatusFailed, final.Status)
@@ -109,13 +109,13 @@ func TestComposition_ResolverScopesNameToExecutionTenant(t *testing.T) {
 
 	stored := map[string]Workflow{"acme-corp/child": {Name: "child", Description: "acme copy"}}
 	var asked []string
-	engine.SetWorkflowResolver(func(_ context.Context, tenantID, name string) (Workflow, error) {
+	engine.SetWorkflowResolver(func(_ context.Context, tenantID, name string) (*VersionedWorkflow, error) {
 		asked = append(asked, tenantID+"/"+name)
 		w, ok := stored[tenantID+"/"+name]
 		if !ok {
-			return Workflow{}, fmt.Errorf("workflow %q not found", name)
+			return nil, fmt.Errorf("workflow %q not found", name)
 		}
-		return w, nil
+		return &VersionedWorkflow{Workflow: w}, nil
 	})
 
 	got, _, err := engine.loadWorkflowByName(context.Background(), &WorkflowExecution{TenantID: "acme-corp"}, "child")
@@ -136,20 +136,20 @@ func TestComposition_ResolverScopesNameToExecutionTenant(t *testing.T) {
 // the definition the resolver returns for the execution's tenant.
 func TestComposition_NestedWorkflowRunsFromTenantStore(t *testing.T) {
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-	engine.SetWorkflowResolver(func(_ context.Context, tenantID, name string) (Workflow, error) {
+	engine.SetWorkflowResolver(func(_ context.Context, tenantID, name string) (*VersionedWorkflow, error) {
 		if tenantID != "acme-corp" || name != "child" {
-			return Workflow{}, fmt.Errorf("workflow %q not found", name)
+			return nil, fmt.Errorf("workflow %q not found", name)
 		}
-		return Workflow{Name: "child", Steps: []Step{{Name: "pause", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}}}, nil
+		return &VersionedWorkflow{Workflow: Workflow{Name: "child", Steps: []Step{{Name: "pause", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}}}}, nil
 	})
 
 	outer := Workflow{Name: "outer", Steps: []Step{{Name: "call-child", Type: StepTypeWorkflow, WorkflowCall: &WorkflowCallConfig{WorkflowName: "child"}}}}
 
-	execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), outer, nil)
+	execution, err := runEdited(engine, tenantContext("acme-corp"), outer, nil)
 	require.NoError(t, err)
 	assert.Equal(t, StatusCompleted, waitForTerminal(t, engine, execution.ID).Status)
 
-	execution, err = engine.ExecuteWorkflow(tenantContext("vendor-a"), outer, nil)
+	execution, err = runEdited(engine, tenantContext("vendor-a"), outer, nil)
 	require.NoError(t, err)
 	assert.Equal(t, StatusFailed, waitForTerminal(t, engine, execution.ID).Status,
 		"another tenant cannot run acme-corp's child workflow by name")
@@ -187,12 +187,12 @@ func TestContainsFilesystemWorkflowReference(t *testing.T) {
 
 // mapResolver resolves names from a fixed per-tenant set of workflows.
 func mapResolver(workflows map[string]Workflow) WorkflowResolver {
-	return func(_ context.Context, tenantID, name string) (Workflow, error) {
+	return func(_ context.Context, tenantID, name string) (*VersionedWorkflow, error) {
 		w, ok := workflows[name]
 		if !ok || tenantID != "acme-corp" {
-			return Workflow{}, fmt.Errorf("workflow %q not found", name)
+			return nil, fmt.Errorf("workflow %q not found", name)
 		}
-		return w, nil
+		return &VersionedWorkflow{Workflow: w}, nil
 	}
 }
 
@@ -235,7 +235,7 @@ func TestComposition_RecursionBounded(t *testing.T) {
 			engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 			engine.SetWorkflowResolver(mapResolver(tc.workflows))
 
-			execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), tc.workflows[tc.start], nil)
+			execution, err := runEdited(engine, tenantContext("acme-corp"), tc.workflows[tc.start], nil)
 			require.NoError(t, err)
 			final := waitForTerminal(t, engine, execution.ID)
 			assert.Equal(t, StatusFailed, final.Status)
@@ -261,7 +261,7 @@ func TestComposition_DepthWithinLimit(t *testing.T) {
 
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	engine.SetWorkflowResolver(mapResolver(workflows))
-	execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), workflows["level-0"], nil)
+	execution, err := runEdited(engine, tenantContext("acme-corp"), workflows["level-0"], nil)
 	require.NoError(t, err)
 	final := waitForTerminal(t, engine, execution.ID)
 	assert.Equal(t, StatusCompleted, final.Status, "error: %v", final.Error)
@@ -295,7 +295,7 @@ func TestComposition_BreadthBudget(t *testing.T) {
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	engine.SetWorkflowResolver(mapResolver(workflows))
 
-	execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), workflows["w1"], nil)
+	execution, err := runEdited(engine, tenantContext("acme-corp"), workflows["w1"], nil)
 	require.NoError(t, err)
 	final := waitForTerminal(t, engine, execution.ID)
 	assert.Equal(t, StatusFailed, final.Status)
@@ -317,7 +317,7 @@ func TestComposition_BudgetIsPerExecution(t *testing.T) {
 	engine.SetWorkflowResolver(mapResolver(workflows))
 
 	for run := 0; run < 2; run++ {
-		execution, err := engine.ExecuteWorkflow(tenantContext("acme-corp"), workflows["parent"], nil)
+		execution, err := runEdited(engine, tenantContext("acme-corp"), workflows["parent"], nil)
 		require.NoError(t, err)
 		final := waitForTerminal(t, engine, execution.ID)
 		assert.Equal(t, StatusCompleted, final.Status, "run %d: %v", run, final.Error)

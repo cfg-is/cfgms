@@ -297,10 +297,14 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 			return Workflow{}, ctx, fmt.Errorf("workflow '%s' cannot be resolved: execution has no authenticated tenant", name)
 		}
 		resolved, err := resolver(ctx, execution.DefinitionTenant(), name)
+		if err == nil && resolved == nil {
+			err = fmt.Errorf("workflow '%s' not found", name)
+		}
 		if err != nil {
 			return Workflow{}, ctx, err
 		}
-		return resolved, nestedCtx, nil
+		// The composed workflow runs under its own version's permission list.
+		return resolved.Workflow, WithPermissionListOf(nestedCtx, resolved, execution.DefinitionTenant()), nil
 	}
 	if !ok {
 		return Workflow{}, ctx, fmt.Errorf("workflow '%s' not found in registry", name)

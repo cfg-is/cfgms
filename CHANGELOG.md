@@ -110,6 +110,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web console has a **Notify channels** screen (`/automation/notify-channels`, in the
   navigation after Automation grants) to list, register and remove a tenant's notify channels. The
   address is sent once and is not shown again (Issue #6490).
+- Each workflow version carries a permission list of existing permission ids, read with
+  `GET /api/v1/workflows/{id}/versions/{version}/permissions` (`workflow:read`) and set with `PUT`
+  on the same path (`workflow:write`, a person only, a presence tap), bound to the version's content.
+  A run never does more than its version's list: before any step runs the engine checks every step,
+  and refuses the run with `403` `STEP_NOT_PERMITTED` naming the step and the permission.
+  `set_ha_role` and `move_resource_to_cluster` need `steward:write-config`; `workflow`, `composite`
+  and `error_workflow` need `workflow:execute` (the child runs under its own list);
+  `query_ring_health` needs `steward:list`; `task`, `http`, `api`, `webhook`, `notify` and
+  `approval` run only in a version a person set a list on. Control flow and `script` steps always
+  run. `cfg workflow permissions show` and `set`, and a **Permissions** tab in the workflow drawer,
+  read and edit the list; `cfg workflow promote-hv-role` puts `steward:write-config` on the list of
+  the version it saves.
 - Each script version carries a permission list of existing permission ids, read with
   `GET /api/v1/scripts/{id}/versions/{version}/permissions` and set with `PUT` on the same path
   (`script:admin`, strong assurance, a person only, a presence tap on `PUT`). A direct run
@@ -120,6 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
+  import, never edited, or content changed after its list was set) runs only script steps and
+  control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,
+  `set_ha_role`, `move_resource_to_cluster` and `query_ring_health` steps are refused before any
+  step runs, on manual runs, triggers, automation grant runs (`403` `STEP_NOT_PERMITTED`), the
+  registration approval hook and approval resumes. Set the list once per version with
+  `cfg workflow permissions set` or the drawer's Permissions tab. A run suspended at an approval gate
+  before this change resumes under the received rule.
 - **Breaking:** `PUT /api/v1/scripts/{id}/privilege` takes only `param_platform_bindings` and refuses
   `required_api_scope` with `400` `INVALID_REQUEST`; `cfg script set-privilege` has no `--scope`.
 - A library script's declared parameters now reach the script as environment variables

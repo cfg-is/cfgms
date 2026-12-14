@@ -206,6 +206,7 @@ func (we *WorkflowExecution) derivedExecution(id, name string, ctx context.Conte
 		WorkflowName: name,
 		TenantID:     we.TenantID,
 		Record:       copyRunRecord(we.Record),
+		stepPerms:    we.stepPerms,
 		Status:       StatusPending,
 		StartTime:    time.Now(),
 		StepResults:  make(map[string]StepResult),

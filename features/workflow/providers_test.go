@@ -298,7 +298,7 @@ func TestEngine_ExecuteAPIStep_WithProviderRegistry(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete

@@ -70,7 +70,7 @@ func TestTrySuccess(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -96,7 +96,7 @@ func TestTryCatchHandled(t *testing.T) {
 					Try: []Step{
 						{
 							Name: "failing-step",
-							Type: "invalid-step-type", // This will fail immediately
+							Type: StepTypeDelay, // no delay configuration: fails immediately
 						},
 					},
 					Catch: []CatchBlock{
@@ -135,7 +135,7 @@ func TestTryCatchHandled(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -200,7 +200,7 @@ func TestTryCatchNotHandled(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -265,7 +265,7 @@ func TestTryCatchByErrorType(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -316,7 +316,7 @@ func TestTryFinallyWithoutCatch(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -381,7 +381,7 @@ func TestCatchAllErrors(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -411,7 +411,7 @@ func TestTryMissingConfiguration(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 

@@ -100,7 +100,7 @@ func TestWorkflow_ScriptAPIKey_UpdateRefused(t *testing.T) {
 			stored, err := workflow.NewWorkflowStore(configStore, tenant).GetLatestWorkflow(context.Background(), "upd")
 			require.NoError(t, err)
 			require.Len(t, stored.Steps, 1)
-			assert.Equal(t, workflow.StepTypeTask, stored.Steps[0].Type, "the stored definition is unchanged")
+			assert.Equal(t, workflow.StepTypeDelay, stored.Steps[0].Type, "the stored definition is unchanged")
 		})
 	}
 }

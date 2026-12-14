@@ -386,3 +386,34 @@ func ValidateVersionUpgrade(from, to SemanticVersion) error {
 
 	return errors.New("invalid version upgrade sequence")
 }
+
+// SavedVersion is the version the controller saves for a create or update request
+// that describes wf: only the fields such a request carries, the version defaulted to
+// 1.0.0 when wf names none. The controller builds the stored version with it, and a
+// client computes the content hash of what it saved from it (CanonicalWorkflowHash),
+// so it can tell that a stored version holds exactly what it posted.
+func SavedVersion(wf Workflow, preapprovedForAutomation bool) (*VersionedWorkflow, error) {
+	version := wf.Version
+	if version == "" {
+		version = "1.0.0"
+	}
+	semver, err := ParseSemanticVersion(version)
+	if err != nil {
+		return nil, err
+	}
+	return &VersionedWorkflow{
+		Workflow: Workflow{
+			Name:           wf.Name,
+			Description:    wf.Description,
+			Version:        version,
+			Steps:          wf.Steps,
+			Variables:      wf.Variables,
+			Inputs:         wf.Inputs,
+			Timeout:        wf.Timeout,
+			OnFailure:      wf.OnFailure,
+			ErrorWorkflows: wf.ErrorWorkflows,
+		},
+		SemanticVersion:          *semver,
+		PreapprovedForAutomation: preapprovedForAutomation,
+	}, nil
+}

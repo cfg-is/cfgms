@@ -81,7 +81,7 @@ func TestExecuteComponentsDependency_LinearChain(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -151,7 +151,7 @@ func TestExecuteComponentsDependency_ParallelFanOut(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -209,7 +209,7 @@ func TestExecuteComponentsDependency_CycleDetected(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -253,7 +253,7 @@ func TestExecuteComponentsDependency_UnknownDependency(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -322,7 +322,7 @@ func TestExecuteComponentsPipeline_OutputThreaded(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -399,7 +399,7 @@ func TestExecuteComponentsPipeline_MissingDataFlowVariable(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -437,7 +437,7 @@ func TestExecuteComponentsPipeline_ComponentFailure(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 

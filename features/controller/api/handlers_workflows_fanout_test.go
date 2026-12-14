@@ -191,6 +191,9 @@ func (f *manualRunFixture) pendingApproval(t *testing.T, p *Principal, tenantID,
 func TestFanout_MSPRunsOneWorkflowAcrossTwoClients(t *testing.T) {
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0", gatedSteps()...)
+	// The approval gate runs only in a version the owner (the MSP) set a list on; that
+	// list governs the runs in every client.
+	setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "patch", "1.0.0"))
 	starter := mrOperator("msp-starter", mrMSP)
 	approver := mrOperator("msp-approver", mrMSP)
 	approver.Permissions = append(approver.Permissions, "workflow:approve")
@@ -810,6 +813,9 @@ func TestFanout_ApprovalRoutesTargetOneTenant(t *testing.T) {
 	f := newFanoutFixture(t)
 	want := f.unknownTenantBody(t)
 	f.store(t, mrMSP, "patch", "1.0.0", gatedSteps()...)
+	// The approval gate runs only in a version the owner (the MSP) set a list on; that
+	// list governs the runs in every client.
+	setWorkflowPerms(t, f.cs, mrMSP, storedWorkflow(t, f.cs, mrMSP, "patch", "1.0.0"))
 	starter := mrOperator("msp-starter", mrMSP)
 	got := fanoutAccepted(t, f.doAs(t, http.MethodPost, "/workflows/patch/fanout", starter, fanoutBody(t, mrClient2)))
 	approver := mrOperator("msp-approver", mrMSP)

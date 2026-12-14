@@ -187,7 +187,7 @@ func newWorkflowRunFixture(t *testing.T) *workflowRunFixture {
 	executor.SetResultWaitTimeout(300 * time.Millisecond)
 
 	f.engine = workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithScriptStepExecutor(executor))
+		workflow.WithScriptStepExecutor(executor), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)))
 	t.Cleanup(f.engine.Shutdown)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger()))
 	return f

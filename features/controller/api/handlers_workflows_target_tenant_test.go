@@ -94,6 +94,8 @@ func newManualRunFixtureWithSecrets(t *testing.T, secrets secretsif.SecretStore)
 
 	sm := pkgtesting.SetupTestStorage(t)
 	f := &manualRunFixture{srv: srv, cs: sm.GetConfigStore(), execStore: sm.GetWorkflowExecutionStore(), approvals: sm.GetApprovalStore(), secrets: secrets}
+	// Workflow version permission lists live in the same config store, as in production.
+	srv.SetPrivilegeStore(f.cs)
 	require.NotNil(t, f.execStore, "the test storage provides a durable execution store")
 	f.engine = f.newEngine(t)
 	f.handler = NewWorkflowHandler(f.engine, f.cs, nil, logging.NewNoopLogger())
@@ -109,7 +111,8 @@ func (f *manualRunFixture) newEngine(t *testing.T) *workflow.Engine {
 	t.Helper()
 	e := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), f.secrets, nil, nil, nil, nil,
 		workflow.WithExecutionStore(f.execStore), workflow.WithApprovalStore(f.approvals),
-		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.srv.auditManager, logging.NewNoopLogger())))
+		workflow.WithRunFinishedHook(RunFinishedAuditHook(f.srv.auditManager, logging.NewNoopLogger())),
+		workflow.WithContentPermissionLookup(f.srv.WorkflowStepPermissions))
 	e.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(f.cs))
 	t.Cleanup(e.Shutdown)
 	return e

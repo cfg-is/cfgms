@@ -423,6 +423,11 @@ type WorkflowExecution struct {
 	// from the verified version, never from Variables or a step's Config.
 	PublishedScripts []ScriptBinding `json:"-"`
 
+	// stepPerms is the permission list of the version the run is, resolved by the
+	// engine at start and again at resume (step_permissions.go). It is never
+	// persisted; nil follows the received rule.
+	stepPerms *stepGrant
+
 	// Record says who started this execution, on what authority, which version ran and
 	// which tenant owns that version when it is not TenantID. The engine sets it at
 	// start from the caller's WithRunRecord and never from Variables or a step's

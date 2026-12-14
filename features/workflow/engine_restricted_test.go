@@ -69,7 +69,8 @@ func restrictedCtx() context.Context {
 }
 
 func runRestricted(engine *Engine, wf Workflow, vars map[string]interface{}) (*WorkflowExecution, error) {
-	return engine.ExecuteRestrictedWorkflow(restrictedCtx(), wf, vars,
+	permitEveryStep(engine)
+	return engine.ExecuteRestrictedWorkflow(asEdited(restrictedCtx(), wf), wf, vars,
 		RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant})
 }
 
@@ -307,7 +308,8 @@ func TestRestricted_NotifyDestination(t *testing.T) {
 func TestRestricted_NotifyIsPerTenant(t *testing.T) {
 	engine, _ := newRestrictedEngine(t)
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-b")
-	_, err := engine.ExecuteRestrictedWorkflow(ctx, Workflow{Name: "wf", Steps: []Step{notifyStep("n", configuredChannelURL)}}, nil,
+	wf := Workflow{Name: "wf", Steps: []Step{notifyStep("n", configuredChannelURL)}}
+	_, err := permitEveryStep(engine).ExecuteRestrictedWorkflow(asEdited(ctx, wf), wf, nil,
 		RestrictedRun{RunID: "r", GrantID: "g", Ceiling: "tenant-b"})
 	var refused *RestrictedWorkflowError
 	require.ErrorAs(t, err, &refused, "tenant-a's channel must not be usable by tenant-b")
@@ -412,7 +414,7 @@ func TestRestricted_UnrestrictedExecutionOfDeniedTypesIsUnchanged(t *testing.T) 
 	// unrestricted path.
 	engine, _ := newRestrictedEngine(t)
 	for _, stepType := range []StepType{StepTypeTask, StepTypeHTTP, StepTypeAPI, StepTypeWebhook, StepTypeWorkflow, StepTypeComposite} {
-		exec, err := engine.ExecuteWorkflow(restrictedCtx(), Workflow{Name: "wf", Steps: []Step{deniedStep(stepType)}}, nil)
+		exec, err := runEdited(engine, restrictedCtx(), Workflow{Name: "wf", Steps: []Step{deniedStep(stepType)}}, nil)
 		require.NoError(t, err, string(stepType))
 		waitForWorkflowCompletion(t, exec, 5*time.Second)
 	}

@@ -68,7 +68,7 @@ func TestGetExecution_EndTimeImpliesTerminalStatus(t *testing.T) {
 		},
 		{
 			name:  "failed",
-			steps: []Step{{Name: "bad", Type: StepType("no-such-step-type")}},
+			steps: []Step{{Name: "bad", Type: StepTypeDelay}}, // no delay configuration: fails
 			want:  StatusFailed,
 		},
 		{
@@ -84,7 +84,7 @@ func TestGetExecution_EndTimeImpliesTerminalStatus(t *testing.T) {
 			// Each iteration is a fresh run so the terminal write races a live reader.
 			for i := 0; i < 200; i++ {
 				engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-				execution, err := engine.ExecuteWorkflow(context.Background(), Workflow{Name: "terminal-" + tc.name, Steps: tc.steps}, nil)
+				execution, err := runEdited(engine, context.Background(), Workflow{Name: "terminal-" + tc.name, Steps: tc.steps}, nil)
 				require.NoError(t, err)
 
 				reader := startTerminalReader(engine, execution)

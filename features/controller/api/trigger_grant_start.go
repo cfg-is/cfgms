@@ -48,7 +48,9 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 	if g.trig.TenantID != target {
 		owner = g.trig.TenantID
 	}
-	exec, err := g.s.startGrantRun(ctx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
+	// The run is held to the permission list of the trigger tenant's version (Epic #6900).
+	listCtx := workflow.WithPermissionListOf(ctx, g.version, owner)
+	exec, err := g.s.startGrantRun(listCtx, g.engine, store, run, trigger.RunWorkflow(g.trig, g.version), workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorTrigger, ID: g.trig.ID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     g.version.SemanticVersion.String(),

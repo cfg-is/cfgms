@@ -346,7 +346,9 @@ func inputFieldNames(e *workflow.InputsError) string {
 func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, runs *AutomationRunStore, res *workflowResolved, decision Decision, inputs map[string]interface{}, ev *workflowRunEvidence) {
 	// The run record names the grant, the pinned version and the owner tenant of an
 	// inherited version; the engine drops the owner when it is the run tenant.
-	exec, err := s.startGrantRun(r.Context(), env.handler.engine, runs, run, res.vw.Workflow, workflow.RunRecord{
+	// The run is held to the permission list of the owner's version (Epic #6900).
+	listCtx := workflow.WithPermissionListOf(r.Context(), res.vw, res.owner)
+	exec, err := s.startGrantRun(listCtx, env.handler.engine, runs, run, res.vw.Workflow, workflow.RunRecord{
 		StartedBy:   workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: run.GrantID},
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     res.vw.SemanticVersion.String(),
@@ -410,6 +412,17 @@ func (s *Server) refuseWorkflowStart(w http.ResponseWriter, r *http.Request, run
 	if errors.As(err, &violations) {
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusUnprocessableEntity,
 			"This workflow is not permitted in restricted automation", "WORKFLOW_NOT_RESTRICTED_SAFE", "restricted_validation_failed")
+		return
+	}
+	if errors.Is(err, workflow.ErrStepNotPermitted) {
+		// The version's permission list does not allow a step (Epic #6900).
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusForbidden,
+			"The workflow version's permission list does not allow one of its steps", "STEP_NOT_PERMITTED", "step_not_permitted")
+		return
+	}
+	if errors.Is(err, workflow.ErrStepPermissionsUnavailable) {
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable,
+			"The workflow version's permission list cannot be read", "SERVICE_UNAVAILABLE", "step_permissions_unavailable")
 		return
 	}
 	if inputErr, ok := workflow.AsInputsError(err); ok {

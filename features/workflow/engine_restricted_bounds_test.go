@@ -17,7 +17,7 @@ import (
 // runBounded starts a restricted run with opts and waits for it to end.
 func runBounded(t *testing.T, engine *Engine, wf Workflow, vars map[string]interface{}, opts RestrictedOptions) *WorkflowExecution {
 	t.Helper()
-	exec, err := engine.ExecuteRestrictedWorkflowWithOptions(restrictedCtx(), wf, vars,
+	exec, err := permitEveryStep(engine).ExecuteRestrictedWorkflowWithOptions(asEdited(restrictedCtx(), wf), wf, vars,
 		RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: restrictedTestTenant}, opts)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 10*time.Second)

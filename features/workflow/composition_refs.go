@@ -16,15 +16,11 @@ import (
 // latest version stored in the execution tenant's workflow store — the same
 // store the workflow API reads and writes for that tenant.
 func NewStoreWorkflowResolver(configStore cfgconfig.ConfigStore) WorkflowResolver {
-	return func(ctx context.Context, tenantID, name string) (Workflow, error) {
+	return func(ctx context.Context, tenantID, name string) (*VersionedWorkflow, error) {
 		if tenantID == "" {
-			return Workflow{}, fmt.Errorf("workflow '%s' cannot be resolved without a tenant", name)
+			return nil, fmt.Errorf("workflow '%s' cannot be resolved without a tenant", name)
 		}
-		vw, err := NewWorkflowStore(configStore, tenantID).GetLatestWorkflow(ctx, name)
-		if err != nil {
-			return Workflow{}, err
-		}
-		return vw.Workflow, nil
+		return NewWorkflowStore(configStore, tenantID).GetLatestWorkflow(ctx, name)
 	}
 }
 

@@ -53,7 +53,7 @@ func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
 	e := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))
 	t.Cleanup(e.Shutdown)
 
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), Workflow{
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "scrub-wf",
 		Variables: map[string]interface{}{"marker": "run-variable-value"},
 		Steps:     []Step{{Name: "boom", Type: StepTypeTask, Module: "no-such-module"}},
@@ -125,7 +125,7 @@ func TestEngineReads_FanOutErrorVariableCarriesNoStackTrace(t *testing.T) {
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))
 	t.Cleanup(e.Shutdown)
-	exec, err := e.ExecuteWorkflow(execStoreCtx(executionTestTenant), Workflow{
+	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "fan",
 		Variables: map[string]interface{}{"items": []interface{}{"a"}, "secretish": "run-variable-value"},
 		Steps: []Step{{Name: "fo", Type: StepTypeFanOut, FanOut: &FanOutConfig{

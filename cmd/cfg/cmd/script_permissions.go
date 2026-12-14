@@ -14,10 +14,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// scriptVersionPermissions is the data of GET and PUT
-// /api/v1/scripts/{id}/versions/{version}/permissions.
-type scriptVersionPermissions struct {
-	ScriptID     string   `json:"script_id"`
+// versionPermissions is the list state of one script or workflow version, as the
+// permission list routes answer it.
+type versionPermissions struct {
 	Version      string   `json:"version"`
 	State        string   `json:"state"`
 	Items        []string `json:"items"`
@@ -27,6 +26,15 @@ type scriptVersionPermissions struct {
 	SetAt        string   `json:"set_at,omitempty"`
 	Revision     int64    `json:"revision"`
 	ApprovalHash string   `json:"approval_hash"`
+}
+
+// scriptVersionPermissions is the data of GET and PUT
+// /api/v1/scripts/{id}/versions/{version}/permissions.
+//
+//duplication:justified cmd/cfg/cmd/workflow_permissions.go -- the cobra declarations of the script kind's permissions commands parallel the workflow kind's with their own help, flags and paths; the request and print logic is shared (versionPermissionsCall, printVersionPermissions)
+type scriptVersionPermissions struct {
+	ScriptID string `json:"script_id"`
+	versionPermissions
 }
 
 var (
@@ -105,15 +113,24 @@ func scriptPermissionsPath(id string) (string, error) {
 
 // scriptPermissionsCall sends one request and decodes the list it answers.
 func scriptPermissionsCall(client *APIClient, method, path string, body any) (*scriptVersionPermissions, error) {
-	data, err := automationCall(client, method, path, body)
-	if err != nil {
+	var v scriptVersionPermissions
+	if err := versionPermissionsCall(client, method, path, body, &v); err != nil {
 		return nil, err
 	}
-	var v scriptVersionPermissions
-	if err := json.Unmarshal(data, &v); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
 	return &v, nil
+}
+
+// versionPermissionsCall sends one request to a permission list route and decodes
+// the list it answers into out.
+func versionPermissionsCall(client *APIClient, method, path string, body, out any) error {
+	data, err := automationCall(client, method, path, body)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
 }
 
 func runScriptPermissionsShow(cmd *cobra.Command, args []string) error {
@@ -172,7 +189,13 @@ func permissionListText(items []string) string {
 }
 
 func printScriptPermissions(w io.Writer, v *scriptVersionPermissions) {
-	_, _ = fmt.Fprintf(w, "Script:        %s\n", escapeControl(v.ScriptID))
+	printVersionPermissions(w, "Script:", v.ScriptID, &v.versionPermissions)
+}
+
+// printVersionPermissions prints the list state of the version id names; label names
+// its kind ("Script:", "Workflow:").
+func printVersionPermissions(w io.Writer, label, id string, v *versionPermissions) {
+	_, _ = fmt.Fprintf(w, "%-15s%s\n", label, escapeControl(id))
 	_, _ = fmt.Fprintf(w, "Version:       %s\n", escapeControl(v.Version))
 	_, _ = fmt.Fprintf(w, "State:         %s\n", escapeControl(v.State))
 	_, _ = fmt.Fprintf(w, "Items:         %s\n", permissionListText(v.Items))

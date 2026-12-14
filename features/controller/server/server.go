@@ -2717,6 +2717,8 @@ func (w *apiWiring) wireWorkflow() error {
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
+
+		ContentPermissions: s.httpServer.WorkflowStepPermissions,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3255,6 +3257,11 @@ type workflowScriptDeps struct {
 	// (api.Server.ScriptParamBindings), the same record a direct run reads. When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// ContentPermissions reads the permission list a person set on a workflow version
+	// (api.Server.WorkflowStepPermissions). The engine resolves it at each start and
+	// resume and runs a step only when its permission is on the list. When nil every
+	// run follows the received rule: script steps and control flow only.
+	ContentPermissions workflow.ContentPermissionLookup
 }
 
 // restrictedRunEngineOptions are the engine options that serve restricted
@@ -3339,6 +3346,8 @@ func initializeWorkflowHandler(
 	scriptExecutor := newWorkflowScriptExecutor(scriptDeps)
 	engineOpts = append(engineOpts, workflow.WithScriptStepExecutor(scriptExecutor))
 	engineOpts = append(engineOpts, restrictedRunEngineOptions(scriptDeps)...)
+	// Every run is held to its version's permission list (Epic #6900).
+	engineOpts = append(engineOpts, workflow.WithContentPermissionLookup(scriptDeps.ContentPermissions))
 	// A script step runs outside an automation grant only from a version a human
 	// published with a tap: the engine verifies the Publication at each start through
 	// the controller's account and permission lookups, in the tenant that owns the

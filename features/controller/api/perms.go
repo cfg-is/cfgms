@@ -16,6 +16,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -32,8 +33,13 @@ import (
 // which returns a copy.
 var ScriptBasicSet = []string{}
 
-// contentPermsKindScript is the Kind of a script version's permission list.
-const contentPermsKindScript = "script"
+// Kinds of a version's permission list. A workflow has no basic set of its own: a
+// received workflow version runs script steps (each under the script basic set) and
+// control flow only (features/workflow/step_permissions.go).
+const (
+	contentPermsKindScript   = "script"
+	contentPermsKindWorkflow = "workflow"
+)
 
 // Answers of the permission list routes.
 const (
@@ -86,10 +92,9 @@ type contentPerms struct {
 	approvalHash string
 }
 
-// ScriptVersionPermissions is the body of GET and PUT
-// /api/v1/scripts/{id}/versions/{version}/permissions.
-type ScriptVersionPermissions struct {
-	ScriptID     string   `json:"script_id"`
+// VersionPermissions is the list state of one version, as the permission list
+// routes answer it.
+type VersionPermissions struct {
 	Version      string   `json:"version"`
 	State        string   `json:"state"`
 	Items        []string `json:"items"`
@@ -101,8 +106,27 @@ type ScriptVersionPermissions struct {
 	ApprovalHash string   `json:"approval_hash"`
 }
 
-// SetScriptVersionPermissionsRequest is the body of the PUT route. ApprovalHash
-// and Revision are the values of the caller's last read.
+// ScriptVersionPermissions is the body of GET and PUT
+// /api/v1/scripts/{id}/versions/{version}/permissions.
+type ScriptVersionPermissions struct {
+	ScriptID string `json:"script_id"`
+	VersionPermissions
+}
+
+// WorkflowVersionPermissions is the body of GET and PUT
+// /api/v1/workflows/{id}/versions/{version}/permissions. ContentHash is the
+// version's canonical content hash: the body the list is bound to.
+type WorkflowVersionPermissions struct {
+	WorkflowID string `json:"workflow_id"`
+	VersionPermissions
+	ContentHash string `json:"content_hash"`
+	// Editable is true when the caller may set this list: the version is in the
+	// caller's own library and the caller holds workflow:write.
+	Editable bool `json:"editable"`
+}
+
+// SetScriptVersionPermissionsRequest is the body of the PUT routes (scripts and
+// workflows). ApprovalHash and Revision are the values of the caller's last read.
 type SetScriptVersionPermissionsRequest struct {
 	Items        []string `json:"items"`
 	ApprovalHash string   `json:"approval_hash"`
@@ -223,8 +247,8 @@ func (st contentPerms) beyondBasic() []string {
 }
 
 // view renders the state; showSetBy is false for a list an ancestor owns.
-func (st contentPerms) view(id, version string, showSetBy bool) ScriptVersionPermissions {
-	v := ScriptVersionPermissions{ScriptID: id, Version: version, State: permsStateReceived,
+func (st contentPerms) view(version string, showSetBy bool) VersionPermissions {
+	v := VersionPermissions{Version: version, State: permsStateReceived,
 		Items: st.items, BasicSet: st.basic, Effective: st.effective, Revision: st.revision, ApprovalHash: st.approvalHash}
 	if st.edited {
 		v.State = permsStateEdited
@@ -374,7 +398,36 @@ func (s *Server) handleGetScriptVersionPermissions(w http.ResponseWriter, r *htt
 		s.writeErrorResponse(w, refusal.status, refusal.message, refusal.code)
 		return
 	}
-	st, err := scriptVersionPerms(r.Context(), s.PrivilegeStore(), owner, vs)
+	s.writePermsState(w, r, scriptPermsTarget(owner, vs), owner == own)
+}
+
+// permsTarget is the version a permission list route addresses: its kind, the owner
+// tenant whose library holds it, its id and version, and the hashes it is bound by.
+type permsTarget struct {
+	kind, owner, id, version, approvalHash, contentHash string
+	// editable is the answer's Editable of a workflow version.
+	editable bool
+}
+
+// scriptPermsTarget is the target of script version vs held in owner's library.
+func scriptPermsTarget(owner string, vs *script.VersionedScript) permsTarget {
+	return permsTarget{kind: contentPermsKindScript, owner: owner, id: vs.Metadata.ID,
+		version: vs.Metadata.Version.String(), approvalHash: script.ScriptApprovalHash(owner, vs), contentHash: vs.Hash}
+}
+
+// body renders st as the answer of the target's kind.
+func (tg permsTarget) body(st contentPerms, showSetBy bool) any {
+	v := st.view(tg.version, showSetBy)
+	if tg.kind == contentPermsKindWorkflow {
+		return WorkflowVersionPermissions{WorkflowID: tg.id, VersionPermissions: v, ContentHash: tg.contentHash, Editable: tg.editable}
+	}
+	return ScriptVersionPermissions{ScriptID: tg.id, VersionPermissions: v}
+}
+
+// writePermsState reads the list of tg and answers it. A damaged record is a 500 and
+// a store failure a 503: the read fails closed.
+func (s *Server) writePermsState(w http.ResponseWriter, r *http.Request, tg permsTarget, showSetBy bool) {
+	st, err := readContentPerms(r.Context(), s.PrivilegeStore(), tg.kind, tg.owner, tg.id, tg.version, tg.approvalHash)
 	if err != nil {
 		s.logger.Error("Permission list could not be read", "error", logging.SanitizeLogValue(err.Error()))
 		if errors.Is(err, errPermsRecordDamaged) {
@@ -384,16 +437,17 @@ func (s *Server) handleGetScriptVersionPermissions(w http.ResponseWriter, r *htt
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Permission list not available", "SERVICE_UNAVAILABLE")
 		return
 	}
-	s.writeSuccessResponse(w, st.view(vs.Metadata.ID, vs.Metadata.Version.String(), owner == own))
+	s.writeSuccessResponse(w, tg.body(st, showSetBy))
 }
 
-// permsEdit is one PUT attempt, as audited. revision is the revision the request
-// expected (-1 before the body was read).
+// permsEdit is one PUT attempt, as audited: the version it names (owner, id and
+// version are the request's until the version resolves). revision is the revision
+// the request expected (-1 before the body was read).
 type permsEdit struct {
-	owner, id, version, approvalHash string
-	actor                            *Principal
-	items                            []string
-	revision                         int64
+	permsTarget
+	actor    *Principal
+	items    []string
+	revision int64
 }
 
 // auditPermsItems renders at most maxPermsAuditItems items for an audit detail.
@@ -424,13 +478,14 @@ func (s *Server) recordPermsEditAudit(ctx context.Context, e permsEdit, code, it
 		Type(business.AuditEventConfiguration).
 		Action(auditActionContentPermsSet).
 		User(e.actor.ID, business.AuditUserTypeHuman).
-		Resource("script_permissions", logging.SanitizeLogValue(e.id), "").
+		Resource(e.kind+"_permissions", logging.SanitizeLogValue(e.id), "").
 		Result(result).
 		Severity(business.AuditSeverityHigh).
-		Detail("kind", contentPermsKindScript).
+		Detail("kind", e.kind).
 		Detail("id", logging.SanitizeLogValue(e.id)).
 		Detail("version", logging.SanitizeLogValue(e.version)).
 		Detail("approval_hash", logging.SanitizeLogValue(e.approvalHash)).
+		Detail("content_hash", logging.SanitizeLogValue(e.contentHash)).
 		Detail("items", logging.SanitizeLogValue(auditPermsItems(e.items))).
 		Detail("item_count", len(e.items)).
 		Detail("revision", e.revision).
@@ -471,13 +526,30 @@ func decodePermsRequest(w http.ResponseWriter, r *http.Request) (SetScriptVersio
 }
 
 // handlePutScriptVersionPermissions handles
-// PUT /api/v1/scripts/{id}/versions/{version}/permissions. A person sets the list
-// of a version in the caller's own library. Every item added relative to the list
-// approved on that version must be held by the editor; approved items may stay.
-// Every refused edit of an authenticated caller with a tenant is audited before
-// the answer; an accepted one is audited before the change, and a write that
-// fails after that event gets a failure event.
+// PUT /api/v1/scripts/{id}/versions/{version}/permissions: handlePutVersionPermissions
+// for a version in the caller's own script library.
 func (s *Server) handlePutScriptVersionPermissions(w http.ResponseWriter, r *http.Request) {
+	s.handlePutVersionPermissions(w, r, contentPermsKindScript, func(r *http.Request, own string) (permsTarget, *permsRefusal) {
+		vs, owner, refusal := s.scriptPermsVersion(r, own, false)
+		if refusal != nil {
+			return permsTarget{}, refusal
+		}
+		return scriptPermsTarget(owner, vs), nil
+	})
+}
+
+// permsResolver resolves the version a PUT names in the caller's own library (own is
+// the caller's tenant, never a tenant the request names). It returns the target, or
+// the refusal to audit.
+type permsResolver func(r *http.Request, own string) (permsTarget, *permsRefusal)
+
+// handlePutVersionPermissions is the PUT of a version's permission list. A person sets
+// the list of a version in the caller's own library. Every item added relative to the
+// list approved on that version must be held by the editor; approved items may stay.
+// Every refused edit of an authenticated caller with a tenant is audited before the
+// answer; an accepted one is audited before the change, and a write that fails after
+// that event gets a failure event.
+func (s *Server) handlePutVersionPermissions(w http.ResponseWriter, r *http.Request, kind string, resolve permsResolver) {
 	p, ok := s.requireActingPrincipal(w, r)
 	if !ok {
 		return
@@ -487,7 +559,8 @@ func (s *Server) handlePutScriptVersionPermissions(w http.ResponseWriter, r *htt
 		s.writeErrorResponse(w, http.StatusForbidden, "No tenant scope", "NO_TENANT_SCOPE")
 		return
 	}
-	e := permsEdit{owner: own, id: mux.Vars(r)["id"], version: mux.Vars(r)["version"], actor: p, items: []string{}, revision: -1}
+	e := permsEdit{permsTarget: permsTarget{kind: kind, owner: own, id: mux.Vars(r)["id"], version: mux.Vars(r)["version"]},
+		actor: p, items: []string{}, revision: -1}
 	refuse := func(rf *permsRefusal) { s.refusePermsEdit(w, r, e, rf.status, rf.message, rf.code, "") }
 	if !isHumanChannel(p.Channel) {
 		refuse(&permsRefusal{http.StatusForbidden, "Insufficient permissions", "INSUFFICIENT_PERMISSIONS"})
@@ -498,12 +571,18 @@ func (s *Server) handlePutScriptVersionPermissions(w http.ResponseWriter, r *htt
 		refuse(&permsRefusal{http.StatusServiceUnavailable, "Permission list not available", "SERVICE_UNAVAILABLE"})
 		return
 	}
-	vs, owner, refusal := s.scriptPermsVersion(r, own, false)
+	tg, refusal := resolve(r, own)
 	if refusal != nil {
 		refuse(refusal)
 		return
 	}
-	e.owner, e.id, e.version, e.approvalHash = owner, vs.Metadata.ID, vs.Metadata.Version.String(), script.ScriptApprovalHash(owner, vs)
+	e.permsTarget = tg
+	s.decideAndStorePermsEdit(w, r, store, e)
+}
+
+// decideAndStorePermsEdit decodes the PUT body of e and stores it when it may be.
+func (s *Server) decideAndStorePermsEdit(w http.ResponseWriter, r *http.Request, store cfgconfig.ConfigStore, e permsEdit) {
+	refuse := func(rf *permsRefusal) { s.refusePermsEdit(w, r, e, rf.status, rf.message, rf.code, "") }
 	req, refusal := decodePermsRequest(w, r)
 	if refusal != nil {
 		refuse(refusal)
@@ -522,7 +601,7 @@ func (s *Server) handlePutScriptVersionPermissions(w http.ResponseWriter, r *htt
 // a known permission. It returns the refusal, or nil.
 func permsEditRefusal(e permsEdit, req SetScriptVersionPermissionsRequest) *permsRefusal {
 	if e.approvalHash == "" || req.ApprovalHash != e.approvalHash {
-		return &permsRefusal{http.StatusConflict, "The script version changed; read it again", "VERSION_CHANGED"}
+		return &permsRefusal{http.StatusConflict, "The " + e.kind + " version changed; read it again", "VERSION_CHANGED"}
 	}
 	for _, it := range e.items {
 		if !isKnownPermission(it) {
@@ -537,7 +616,7 @@ func permsEditRefusal(e permsEdit, req SetScriptVersionPermissionsRequest) *perm
 // store it again. Any failure after it is followed by a refused or failed event, so
 // the trail shows a success only next to a stored write.
 func (s *Server) storePermsEdit(w http.ResponseWriter, r *http.Request, store cfgconfig.ConfigStore, e permsEdit) {
-	next := ContentPermissionList{Kind: contentPermsKindScript, ContentID: e.id, Version: e.version,
+	next := ContentPermissionList{Kind: e.kind, ContentID: e.id, Version: e.version,
 		ApprovalHash: e.approvalHash, Items: e.items, SetBy: e.actor.ID, SetAt: time.Now().UTC()}
 	accepted := false
 	stored, err := casContentPerms(r.Context(), store, e.owner, next, e.revision, func(kept []string) error {
@@ -572,6 +651,178 @@ func (s *Server) storePermsEdit(w http.ResponseWriter, r *http.Request, store cf
 		s.refusePermsEdit(w, r, e, http.StatusInternalServerError, "Failed to store permission list", permsAuditStoreFailed, "")
 		return
 	}
-	st := permsState(&stored, contentPermsKindScript, e.id, e.version, e.approvalHash)
-	s.writeSuccessResponse(w, st.view(e.id, e.version, true))
+	st := permsState(&stored, e.kind, e.id, e.version, e.approvalHash)
+	s.writeSuccessResponse(w, e.body(st, true))
+}
+
+// Workflow version permission lists (GET and PUT
+// /api/v1/workflows/{id}/versions/{version}/permissions). The list of a workflow
+// version decides which steps a run of it may run (features/workflow/step_permissions.go).
+
+var (
+	refusePermsWorkflowsUnavailable = &permsRefusal{http.StatusServiceUnavailable, "Workflow library not available", "SERVICE_UNAVAILABLE"}
+	refusePermsWorkflowNotFound     = &permsRefusal{http.StatusNotFound, "Workflow version not found", "NOT_FOUND"}
+	refusePermsWorkflowAmbiguous    = &permsRefusal{http.StatusConflict,
+		"The workflow name is held by more than one tenant; name the holder with ?origin=", "AMBIGUOUS_WORKFLOW"}
+	refusePermsWorkflowNoHash = &permsRefusal{http.StatusUnprocessableEntity,
+		"The workflow version has no canonical content hash a list can be bound to", "PERMISSIONS_NOT_SETTABLE"}
+)
+
+// workflowPermsTarget is the target of workflow version vw held in owner's library: the
+// list is bound to its approval hash, which covers its canonical content hash.
+func workflowPermsTarget(owner string, vw *workflow.VersionedWorkflow) (permsTarget, *permsRefusal) {
+	hash, err := workflow.CanonicalWorkflowHash(vw)
+	if err != nil {
+		return permsTarget{}, refusePermsWorkflowNoHash
+	}
+	version := vw.SemanticVersion.String()
+	return permsTarget{kind: contentPermsKindWorkflow, owner: owner, id: vw.Name, version: version,
+		approvalHash: WorkflowApprovalHash(owner, vw.Name, version, hash), contentHash: hash}, nil
+}
+
+// WorkflowStepPermissions is the engine's workflow.ContentPermissionLookup: the list a
+// person set on workflow version id@version held in owner's library, counted only
+// while it is bound to the approval hash of exactly the content contentHash names. A
+// store failure or a damaged record is an error, and the engine refuses the run.
+func (s *Server) WorkflowStepPermissions(ctx context.Context, owner, id, version, contentHash string) (bool, []string, error) {
+	return workflowStepPermissionsIn(s.PrivilegeStore())(ctx, owner, id, version, contentHash)
+}
+
+// workflowStepPermissionsIn is the workflow.ContentPermissionLookup over store.
+func workflowStepPermissionsIn(store cfgconfig.ConfigStore) workflow.ContentPermissionLookup {
+	return func(ctx context.Context, owner, id, version, contentHash string) (bool, []string, error) {
+		st, err := readContentPerms(ctx, store, contentPermsKindWorkflow, owner, id, version,
+			WorkflowApprovalHash(owner, id, version, contentHash))
+		if err != nil {
+			return false, nil, err
+		}
+		return st.edited, st.items, nil
+	}
+}
+
+// workflowPermsHandler returns the wired workflow handler, or the refusal when the
+// controller has no workflow library.
+func (s *Server) workflowPermsHandler() (*WorkflowHandler, *permsRefusal) {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	if h == nil || h.configStore == nil {
+		return nil, refusePermsWorkflowsUnavailable
+	}
+	return h, nil
+}
+
+// workflowPermsRoute reads the workflow id and version of the route. A version that
+// is not a semantic version names no stored version.
+func workflowPermsRoute(r *http.Request) (string, workflow.SemanticVersion, *permsRefusal) {
+	id := mux.Vars(r)["id"]
+	sv, err := workflow.ParseSemanticVersion(mux.Vars(r)["version"])
+	if id == "" || err != nil {
+		return "", workflow.SemanticVersion{}, refusePermsWorkflowNotFound
+	}
+	return id, *sv, nil
+}
+
+// workflowPermsVersionIn loads exactly id@sv from tenantID's own workflow library.
+func (s *Server) workflowPermsVersionIn(ctx context.Context, h *WorkflowHandler, tenantID, id string, sv workflow.SemanticVersion) (*workflow.VersionedWorkflow, *permsRefusal) {
+	vw, err := workflow.NewWorkflowStore(h.configStore, tenantID).GetWorkflow(ctx, id, sv)
+	switch {
+	case err == nil && vw != nil:
+		return vw, nil
+	case err == nil || configMissing(err):
+		return nil, refusePermsWorkflowNotFound
+	}
+	s.logger.Error("Permission list: workflow lookup failed", "error", logging.SanitizeLogValue(err.Error()))
+	return nil, refusePermsWorkflowsUnavailable
+}
+
+// handlePutWorkflowVersionPermissions handles
+// PUT /api/v1/workflows/{id}/versions/{version}/permissions: handlePutVersionPermissions
+// for a version in the caller's own tenant's workflow library, as the script PUT. A
+// ?tenant= is never read: the editor's permissions are held in its own tenant, so it
+// sets lists there only. A version an ancestor shares down, or one in a descendant
+// tenant, is not in that library and is not found.
+func (s *Server) handlePutWorkflowVersionPermissions(w http.ResponseWriter, r *http.Request) {
+	s.handlePutVersionPermissions(w, r, contentPermsKindWorkflow, func(r *http.Request, own string) (permsTarget, *permsRefusal) {
+		h, refusal := s.workflowPermsHandler()
+		if refusal != nil {
+			return permsTarget{}, refusal
+		}
+		id, sv, refusal := workflowPermsRoute(r)
+		if refusal != nil {
+			return permsTarget{}, refusal
+		}
+		vw, refusal := s.workflowPermsVersionIn(r.Context(), h, own, id, sv)
+		if refusal != nil {
+			return permsTarget{}, refusal
+		}
+		tg, refusal := workflowPermsTarget(own, vw)
+		tg.editable = true
+		return tg, refusal
+	})
+}
+
+// handleGetWorkflowVersionPermissions handles
+// GET /api/v1/workflows/{id}/versions/{version}/permissions: the list of a version the
+// caller sees, resolved as GET /api/v1/workflows/{id} resolves the name (the caller's
+// tenant or ?tenant=, ?origin=, and the versions ancestors share down). A version held
+// through a share is the pinned version only, and who set its list is not shown.
+func (s *Server) handleGetWorkflowVersionPermissions(w http.ResponseWriter, r *http.Request) {
+	tg, shared, refusal, written := s.workflowPermsReadTarget(w, r)
+	switch {
+	case written:
+	case refusal != nil:
+		s.writeErrorResponse(w, refusal.status, refusal.message, refusal.code)
+	default:
+		// The caller may set the list of a version in its own library with workflow:write.
+		own, _ := callerOwnTenant(r.Context())
+		tg.editable = !shared && tg.owner == own && s.requestHoldsPermission(r, "workflow:write")
+		s.writePermsState(w, r, tg, !shared)
+	}
+}
+
+// workflowPermsReadTarget resolves the version a GET names and reports whether it is
+// held through an ancestor's share, or the refusal, or written when the tenant
+// resolution already answered.
+func (s *Server) workflowPermsReadTarget(w http.ResponseWriter, r *http.Request) (tg permsTarget, shared bool, refusal *permsRefusal, written bool) {
+	h, refusal := s.workflowPermsHandler()
+	if refusal != nil {
+		return permsTarget{}, false, refusal, false
+	}
+	id, sv, refusal := workflowPermsRoute(r)
+	if refusal != nil {
+		return permsTarget{}, false, refusal, false
+	}
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
+	if !ok {
+		return permsTarget{}, false, nil, true
+	}
+	found, err := h.resolveWorkflow(r.Context(), rs, id)
+	if err != nil {
+		return permsTarget{}, false, workflowPermsResolveRefusal(s, err), false
+	}
+	vw := found.Workflow
+	if vw.SemanticVersion.String() != sv.String() {
+		if found.Share != nil {
+			return permsTarget{}, false, refusePermsWorkflowNotFound, false
+		}
+		if vw, refusal = s.workflowPermsVersionIn(r.Context(), h, found.OwnerTenant, id, sv); refusal != nil {
+			return permsTarget{}, false, refusal, false
+		}
+	}
+	tg, refusal = workflowPermsTarget(found.OwnerTenant, vw)
+	return tg, found.Share != nil, refusal, false
+}
+
+// workflowPermsResolveRefusal answers a name that did not resolve: ambiguous (409),
+// held by nobody the caller sees (404), or not readable now (503).
+func workflowPermsResolveRefusal(s *Server, err error) *permsRefusal {
+	switch {
+	case errors.Is(err, workflow.ErrWorkflowNameAmbiguous):
+		return refusePermsWorkflowAmbiguous
+	case errors.Is(err, workflow.ErrWorkflowNotFound) || configMissing(err):
+		return refusePermsWorkflowNotFound
+	}
+	s.logger.Error("Permission list: workflow lookup failed", "error", logging.SanitizeLogValue(err.Error()))
+	return refusePermsWorkflowsUnavailable
 }

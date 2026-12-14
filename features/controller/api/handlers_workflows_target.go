@@ -455,6 +455,14 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 		})
 		return
 	}
+	if status, refused, ok := stepPermissionRefusal(err); ok {
+		// The version's permission list does not allow a step: the start is refused
+		// before any step, naming the step and the permission it needs.
+		h.logger.Warn("Workflow start refused by the version's permission list", "name", logging.SanitizeLogValue(name),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendJSON(w, status, refused)
+		return
+	}
 	if errors.Is(err, workflow.ErrExecutingVersionOwnerMismatch) {
 		// Fail closed without naming either tenant: the version's owner and the run
 		// record's owner differ, so the start was refused before any step.
@@ -464,6 +472,27 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 	}
 	h.logger.Error("Failed to execute workflow", "name", logging.SanitizeLogValue(name), "error", logging.SanitizeLogValue(err.Error()))
 	h.sendError(w, http.StatusInternalServerError, "failed to start workflow execution")
+}
+
+// stepPermissionRefusal is the answer to a start the version's permission list
+// refused (403 STEP_NOT_PERMITTED), or whose list could not be read (503
+// STEP_PERMISSIONS_UNAVAILABLE, without the store's error), and whether err is one.
+func stepPermissionRefusal(err error) (int, map[string]interface{}, bool) {
+	var refusal *workflow.StepPermissionError
+	switch {
+	case errors.As(err, &refusal):
+		body := map[string]interface{}{"error": refusal.Error(), "code": "STEP_NOT_PERMITTED",
+			"step": refusal.Path, "step_type": string(refusal.Type)}
+		if refusal.Permission != "" {
+			body["permission"] = refusal.Permission
+		}
+		return http.StatusForbidden, body, true
+	case errors.Is(err, workflow.ErrStepPermissionsUnavailable):
+		return http.StatusServiceUnavailable, map[string]interface{}{
+			"error": "workflow start refused: the version's permission list could not be read",
+			"code":  "STEP_PERMISSIONS_UNAVAILABLE"}, true
+	}
+	return 0, nil, false
 }
 
 // auditManualRun records one workflow.run event under the run tenant: who started it,

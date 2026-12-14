@@ -37,7 +37,9 @@ func newTestWorkflowHandler(t *testing.T) (*WorkflowHandler, cfgconfig.ConfigSto
 	configStore := storageManager.GetConfigStore()
 
 	logger := logging.NewNoopLogger()
-	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil)
+	// Runs are held to the version's permission list in the same store, as in production.
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
 
 	handler := NewWorkflowHandler(engine, configStore, nil, logger)
 	return handler, configStore
@@ -89,12 +91,14 @@ func newWorkflowRouter(h *WorkflowHandler) *mux.Router {
 	return router
 }
 
-// minimalWorkflowBody returns a valid JSON create-workflow request body.
+// minimalWorkflowBody returns a valid JSON create-workflow request body. Its only
+// step is control flow, so a run of the saved version starts without a permission
+// list (Epic #6900).
 func minimalWorkflowBody(name string) []byte {
 	return mustMarshal(CreateWorkflowRequest{
 		Name: name,
 		Steps: []workflow.Step{
-			{Name: "step1", Type: workflow.StepTypeTask},
+			{Name: "step1", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond}},
 		},
 	})
 }
@@ -653,7 +657,8 @@ func newTestWorkflowHandlerAndEngine(t *testing.T) (*WorkflowHandler, cfgconfig.
 	storageManager := pkgtesting.SetupTestStorage(t)
 	configStore := storageManager.GetConfigStore()
 	logger := logging.NewNoopLogger()
-	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil)
+	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
+		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
 	handler := NewWorkflowHandler(engine, configStore, nil, logger)
 	return handler, configStore, engine
 }

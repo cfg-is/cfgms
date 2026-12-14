@@ -47,7 +47,7 @@ func TestNestedWorkflowByName(t *testing.T) {
 	engine.RegisterWorkflow(testNestedWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -89,7 +89,7 @@ steps:
 	}
 
 	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
-	execution, err := engine.ExecuteWorkflow(context.Background(), workflow, nil)
+	execution, err := runEdited(engine, context.Background(), workflow, nil)
 	require.NoError(t, err)
 
 	final := waitForTerminal(t, engine, execution.ID)
@@ -132,7 +132,7 @@ func TestNestedWorkflowParameterMapping(t *testing.T) {
 	engine.RegisterWorkflow(testNestedWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -167,7 +167,7 @@ func TestNestedWorkflowTimeout(t *testing.T) {
 	engine.RegisterWorkflow(testNestedWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -212,7 +212,7 @@ func TestNestedWorkflowAsync(t *testing.T) {
 	engine.RegisterWorkflow(testNestedWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -242,7 +242,7 @@ func TestNestedWorkflowMissingConfiguration(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -277,7 +277,7 @@ func TestNestedWorkflowMissingWorkflowSpec(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -309,7 +309,7 @@ func TestNestedWorkflowNotFound(t *testing.T) {
 	engine := NewEngine(moduleFactory, logger, nil, nil, nil, nil, nil)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 
@@ -358,7 +358,7 @@ func TestNestedWorkflowComplexParameterMapping(t *testing.T) {
 	engine.RegisterWorkflow(testNestedWorkflow)
 	ctx := context.Background()
 
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 	require.NotNil(t, execution)
 

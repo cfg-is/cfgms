@@ -42,10 +42,11 @@ import { useTenantList } from '../tenants/useTenants.ts'
 import WorkflowExecutionView from './WorkflowExecutionView.tsx'
 import TriggerPanel from './TriggerPanel.tsx'
 import WorkflowGraph from './WorkflowGraph.tsx'
+import WorkflowPermissionsPanel from './WorkflowPermissionsPanel.tsx'
 import { unsaveableFields } from './builderModel.ts'
 import { useTenantScope } from '../shell/TenantScopeContext.tsx'
 
-type DrawerTab = 'run' | 'schedule' | 'preview' | 'steps'
+type DrawerTab = 'run' | 'schedule' | 'preview' | 'steps' | 'permissions'
 
 interface WorkflowDrawerProps {
   workflow: VersionedWorkflow
@@ -674,6 +675,18 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
         >
           What it does
         </button>
+        {workflow.version && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'permissions'}
+            className={activeTab === 'permissions' ? 'on' : ''}
+            onClick={() => setActiveTab('permissions')}
+            data-testid="drawer-tab-permissions"
+          >
+            Permissions
+          </button>
+        )}
         {!readOnly && (
           <button
             type="button"
@@ -737,6 +750,16 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
                 execution={activeExecution ?? undefined}
               />
             )}
+          </div>
+        )}
+        {activeTab === 'permissions' && workflow.version && (
+          <div data-testid="drawer-pane-permissions">
+            <WorkflowPermissionsPanel
+              workflowName={workflow.name}
+              version={workflow.version}
+              target={entryTarget(workflow)}
+              readOnly={readOnly}
+            />
           </div>
         )}
         {!readOnly && activeTab === 'steps' && (

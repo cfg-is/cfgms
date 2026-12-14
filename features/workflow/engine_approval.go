@@ -96,6 +96,10 @@ type approvalCheckpoint struct {
 	// RunRecord is the record of the suspended run, restored on resume. A checkpoint
 	// written before the field existed resumes with no record.
 	RunRecord *RunRecord `json:"run_record,omitempty"`
+	// PermissionSource names the version whose permission list governs the run, so
+	// the resume reads the list again; the list itself is never kept. A checkpoint
+	// without it resumes under the received rule.
+	PermissionSource *stepPermsSource `json:"permission_source,omitempty"`
 }
 
 func approvalID(executionID, stepID string) string {
@@ -177,7 +181,8 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
 		// A resumed run does not keep the trigger's set-up grant: no API access after a pause.
-		RunRecord: withoutSetupGrant(execution.Record),
+		RunRecord:        withoutSetupGrant(execution.Record),
+		PermissionSource: stepPermsSourceOf(execution),
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint could not be encoded: %w", err)
@@ -303,6 +308,9 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 
 	var failure error
 	execution.StepResults[cp.GateStepID], failure = decideGateResult(execution.StepResults[cp.GateStepID], rec, gate)
+	if failure == nil {
+		failure = e.resumeStepPermissions(ctx, execution, cp.PermissionSource, workflow, tail)
+	}
 
 	e.mutex.Lock()
 	e.executions[execution.ID] = execution

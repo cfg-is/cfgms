@@ -135,7 +135,7 @@ func TestEngine_ExecuteHTTPStep(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
@@ -203,7 +203,7 @@ func TestEngine_ExecuteAPIStep(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
@@ -267,7 +267,7 @@ func TestEngine_ExecuteWebhookStep(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
@@ -309,7 +309,7 @@ func TestEngine_ExecuteDelayStep(t *testing.T) {
 
 	ctx := context.Background()
 	startTime := time.Now()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
@@ -419,7 +419,7 @@ func TestEngine_ComplexAPIWorkflow(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	execution, err := engine.ExecuteWorkflow(ctx, workflow, nil)
+	execution, err := runEdited(engine, ctx, workflow, nil)
 	require.NoError(t, err)
 
 	// Wait for execution to complete
