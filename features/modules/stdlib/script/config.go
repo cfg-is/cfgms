@@ -33,6 +33,12 @@ type ScriptConfig struct {
 	// ParamBindings declares how script parameters receive their values at execution time.
 	// Resolved on both the "execute" and "stage" paths via the module's secret store.
 	ParamBindings []ParamBinding `yaml:"param_bindings,omitempty" json:"param_bindings,omitempty"`
+	// RunAs is the account a logged_in_user script runs as, resolved once by the
+	// caller (ResolveExecutionUser) so everything prepared for the run (the API
+	// relay, the staged script, the process credentials) names the same
+	// account. When it is nil for a logged_in_user script the executor
+	// resolves the account itself. Never read from or written to YAML or JSON.
+	RunAs *ExecutionUser `yaml:"-" json:"-"`
 	// rawTimeout preserves the original string form (e.g. "5m") from operator YAML
 	// so AsMap() can echo it back without Go Duration.String() normalisation
 	// (which would turn "5m" into "5m0s", causing a false comparator mismatch).

@@ -228,9 +228,10 @@ type Config struct {
 
 	// ScriptHelperDir is the steward-owned directory the per-execution script API
 	// relay helper directories are created in on Linux and macOS. Empty means the
-	// platform default (/var/lib/cfgms/steward/script-helpers on Linux, the
-	// steward's Library/Application Support/cfgms/steward/script-helpers on
-	// macOS). It is created with mode 0700 and refused when it is a symlink or
+	// platform default (/var/lib/cfgms-script-helpers on Linux,
+	// /Library/Application Support/cfgms-script-helpers on macOS). It is
+	// created if missing (never its parent), kept at mode 0711 and refused
+	// when it is a symlink or
 	// not owned by the steward user. Not used on Windows, where the helper
 	// directory is always created in the admin-only script staging base. Tests
 	// set it to a temporary directory.

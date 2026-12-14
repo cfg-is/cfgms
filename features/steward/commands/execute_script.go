@@ -109,6 +109,15 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 		return nil
 	}
 	h.warnInlineScope(cmd, executionID, isLibraryScript, requiredAPIScope)
+
+	// The session user of a logged_in_user script is resolved once, here, and
+	// handed to both the relay (what it shares) and the executor (whom it runs
+	// the script as, cfg.RunAs), so the two can never name different accounts.
+	if !h.resolveScriptRunAs(ctx, cmd, cfg, executionID) {
+		return nil
+	}
+
+	var relay *scriptrelay.Relay
 	if isLibraryScript && len(requiredAPIScope) > 0 {
 		r, err := h.startScriptRelay(ctx, executionID, cfg)
 		if err != nil {
@@ -128,6 +137,7 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 			r.Stop()
 			h.unregisterRelay(executionID)
 		}()
+		relay = r
 	}
 
 	// Log only non-sensitive correlation data: SHA-256 prefix + byte length, never content.
@@ -146,6 +156,11 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	defer cancel()
 
 	executor := script.NewExecutor(cfg)
+	if relay != nil {
+		// The relay serves only this run's process tree: the executor reports
+		// the script process to it as soon as the process has started.
+		executor.SetOnStart(relay.ScriptStarted)
+	}
 	result, execErr := executor.Execute(timeoutCtx)
 
 	if execErr != nil {
@@ -202,6 +217,31 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	return nil
 }
 
+// resolveScriptRunAs sets cfg.RunAs to the session user when cfg runs in the
+// logged_in_user context, and leaves cfg unchanged for the system context. It
+// returns false when the user cannot be resolved, after logging it and sending
+// the script-failed status for cmd.
+func (h *Handler) resolveScriptRunAs(ctx context.Context, cmd *cpTypes.Command, cfg *script.ScriptConfig, executionID string) bool {
+	execCtx := cfg.ExecutionContext
+	if execCtx != script.ExecutionContextLoggedInUser {
+		return true
+	}
+	runAs, err := script.ResolveExecutionUser(execCtx)
+	if err != nil {
+		h.logger.Error("execute_script: cannot resolve the logged-in user",
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"execution_id", logging.SanitizeLogValue(executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
+			"execution_id": executionID,
+			"error":        "failed to apply execution context: " + err.Error(),
+		})
+		return false
+	}
+	cfg.RunAs = runAs
+	return true
+}
+
 // sendScriptFailed reports an execute_script run that did not complete as
 // EventCommandFailed with the given details.
 func (h *Handler) sendScriptFailed(ctx context.Context, cmd *cpTypes.Command, details map[string]interface{}) {
@@ -224,11 +264,11 @@ func (h *Handler) sendScriptFailed(ctx context.Context, cmd *cpTypes.Command, de
 // relay removes the helper directory. On error nothing is left running,
 // registered or on disk.
 func (h *Handler) startScriptRelay(ctx context.Context, executionID string, cfg *script.ScriptConfig) (*scriptrelay.Relay, error) {
-	// The socket is chowned to the UID the script runs as: a logged_in_user
-	// script (launched via sudo -u) could not otherwise connect to the 0700/0600
-	// socket owned by the steward process.
-	relayUID := resolveRelayUID(cfg.ExecutionContext, h.logger)
-	r, err := scriptrelay.NewRelay(executionID, h.stewardID, relayUID, h.sendStatus, h.logger)
+	// A logged_in_user script runs as the session user (cfg.RunAs, resolved
+	// once by the caller), who must be able to reach the socket (Linux, macOS:
+	// it owns the socket; Windows: a pipe ACE for its SID) and read the helper
+	// directory.
+	r, err := scriptrelay.NewRelay(executionID, h.stewardID, cfg.RunAs, h.sendStatus, h.logger)
 	if err != nil {
 		return nil, err
 	}
@@ -287,23 +327,6 @@ func (h *Handler) emitScriptOutput(cmdID, scriptID, executionID string, exitCode
 		Timestamp: timestamppb.Now(),
 		Fields:    pbFields,
 	})
-}
-
-// resolveRelayUID returns the UID the per-execution relay socket should be
-// owned by so the script process can connect to it. It mirrors the executor's
-// execution-context UID resolution. On resolution failure (e.g. no user is
-// logged in for a logged_in_user script) it falls back to the steward process
-// UID; the executor independently fails the run with the same underlying error,
-// so the fallback never produces an inconsistent outcome.
-func resolveRelayUID(execCtx script.ExecutionContext, logger logging.Logger) int {
-	uid, err := script.ResolveExecutionUID(execCtx)
-	if err != nil {
-		logger.Debug("execute_script: relay UID resolution fell back to process UID",
-			"execution_context", logging.SanitizeLogValue(string(execCtx)),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return os.Getuid()
-	}
-	return uid
 }
 
 // applyOutputCap enforces a combined hard cap on stdout+stderr.

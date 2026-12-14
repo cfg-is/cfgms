@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // buildCmdExeCommand is a Windows-only helper; this stub satisfies the compiler
@@ -107,66 +108,171 @@ func detectLinuxUserViaWho() (string, error) {
 // errors without calling the real OS utilities (loginctl/who/stat).
 var unixDetectLoggedInUser = detectLoggedInUser
 
-// ResolveExecutionUID returns the numeric UID the script will run as under the
-// given execution context. ExecutionContextSystem resolves to the steward
-// process UID (the script runs in-process under the steward's identity).
-// ExecutionContextLoggedInUser detects the logged-in console user and resolves
-// its UID; ErrNoUserLoggedIn is propagated when no interactive user is present.
+// ResolveExecutionUser returns the account a script runs as under execCtx:
+// nil for ExecutionContextSystem (the script runs as the steward process user),
+// and for ExecutionContextLoggedInUser the detected console user with its UID,
+// primary GID, supplementary groups and home directory. ErrNoUserLoggedIn is
+// propagated when no interactive user is present.
 //
-// Callers use this to chown the per-execution relay socket so a script running
-// under a different UID (logged_in_user context, launched via `sudo -u`) can
-// still connect to it.
-func ResolveExecutionUID(execCtx ExecutionContext) (int, error) {
+// The executor resolves it to run the script with the user's credentials; the
+// relay resolves it to make its socket and helper directory usable by the user.
+func ResolveExecutionUser(execCtx ExecutionContext) (*ExecutionUser, error) {
 	if execCtx != ExecutionContextLoggedInUser {
-		return os.Getuid(), nil
+		return nil, nil
 	}
 	username, err := unixDetectLoggedInUser()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	u, err := user.Lookup(username)
-	if err != nil {
-		return 0, fmt.Errorf("lookup logged-in user %q: %w", username, err)
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return 0, fmt.Errorf("parse uid %q for user %q: %w", u.Uid, username, err)
-	}
-	return uid, nil
+	return lookupExecutionUser(username)
 }
 
-// applyExecutionContext returns a (potentially modified) command configured to run
-// under the execution context specified in config, the actual OS user the script will
-// run as (empty for system context), a cleanup function (no-op on Unix), and any error.
+// lookupExecutionUser resolves username to an ExecutionUser.
+func lookupExecutionUser(username string) (*ExecutionUser, error) {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return nil, fmt.Errorf("lookup logged-in user %q: %w", username, err)
+	}
+	uid, err := parseAccountID(u.Uid)
+	if err != nil {
+		return nil, fmt.Errorf("parse uid %q for user %q: %w", u.Uid, username, err)
+	}
+	if uid == 0 {
+		// A console account with UID 0 would run the script as root.
+		return nil, fmt.Errorf("logged-in user %q has UID 0; a logged_in_user script never runs as root", username)
+	}
+	gid, err := parseAccountID(u.Gid)
+	if err != nil {
+		return nil, fmt.Errorf("parse gid %q for user %q: %w", u.Gid, username, err)
+	}
+	ids, err := u.GroupIds()
+	if err != nil {
+		return nil, fmt.Errorf("list groups of user %q: %w", username, err)
+	}
+	groups := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		g, err := strconv.ParseUint(id, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("parse group id %q for user %q: %w", id, username, err)
+		}
+		groups = append(groups, uint32(g))
+	}
+	return &ExecutionUser{Name: u.Username, UID: uid, GID: gid, Groups: groups, HomeDir: u.HomeDir, Shell: loginShell(passwdFile, u.Username)}, nil
+}
+
+// parseAccountID parses a numeric user or group ID. It accepts only values
+// that fit in 31 bits, so the ID is non-negative as an int on every platform
+// and converts to the kernel's uint32 credential type without loss.
+func parseAccountID(s string) (int, error) {
+	v, err := strconv.ParseUint(s, 10, 31)
+	if err != nil {
+		return 0, err
+	}
+	return int(v), nil
+}
+
+// passwdFile is the account database loginShell reads.
+const passwdFile = "/etc/passwd"
+
+// loginShell returns the login shell of username from the passwd-format file
+// path, or "" when the account is not listed there (for example a directory
+// service account on macOS); SHELL is then not set for the script.
+func loginShell(path, username string) string {
+	b, err := os.ReadFile(path) // #nosec G304 -- a fixed system account file
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) >= 7 && fields[0] == username {
+			return strings.TrimSpace(fields[6])
+		}
+	}
+	return ""
+}
+
+// resolveRunAs returns the account the executor runs config's script as: nil
+// for the system context, config.RunAs when the caller resolved it (so the
+// relay and the executor name the same account), else ResolveExecutionUser.
+func resolveRunAs(config *ScriptConfig) (*ExecutionUser, error) {
+	if config.ExecutionContext != ExecutionContextLoggedInUser {
+		return nil, nil
+	}
+	if config.RunAs != nil {
+		if config.RunAs.UID <= 0 {
+			return nil, fmt.Errorf("logged-in user %q: a logged_in_user script never runs as root", config.RunAs.Name)
+		}
+		return config.RunAs, nil
+	}
+	return ResolveExecutionUser(config.ExecutionContext)
+}
+
+// userEnvAllowed reports whether the steward's own environment entry key is
+// passed to a logged_in_user script: the search path, locale, time zone and
+// terminal type. Nothing else of the steward's (service) environment reaches a
+// process of another account.
+func userEnvAllowed(key string) bool {
+	switch key {
+	case "PATH", "LANG", "TZ", "TERM":
+		return true
+	}
+	return strings.HasPrefix(key, "LC_")
+}
+
+// userEnvironment returns the base environment of a logged_in_user script: the
+// allowed entries of steward (userEnvAllowed), then HOME, USER, LOGNAME and,
+// when known, SHELL for runAs. The executor appends the script's own entries
+// (parameters, the relay socket, the helper search path) after it.
+func userEnvironment(steward []string, runAs *ExecutionUser) []string {
+	env := make([]string, 0, 16)
+	for _, kv := range steward {
+		if k, _, ok := strings.Cut(kv, "="); ok && userEnvAllowed(k) {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "HOME="+runAs.HomeDir, "USER="+runAs.Name, "LOGNAME="+runAs.Name)
+	if runAs.Shell != "" {
+		env = append(env, "SHELL="+runAs.Shell)
+	}
+	return env
+}
+
+// applyExecutionContext returns the command configured to run under the
+// execution context specified in config, the actual OS user the script will run
+// as (empty for system context), a cleanup function (no-op on Unix), and any
+// error.
 //
-// For logged_in_user context, the original command is wrapped with
-// `sudo -u <user> -- <program> <args...>`. ErrNoUserLoggedIn is returned when no
-// interactive user is detected; the caller should queue for retry.
-func applyExecutionContext(ctx context.Context, config *ScriptConfig, cmd *exec.Cmd) (*exec.Cmd, string, func(), error) {
+// For logged_in_user context the command itself runs with runAs's credentials
+// (UID, primary GID and supplementary groups, SysProcAttr.Credential), not
+// through a wrapper. Its environment is not the steward's: it is the allowlisted
+// base of userEnvironment (PATH, LANG, LC_*, TZ, TERM, and HOME, USER, LOGNAME,
+// SHELL for runAs), to which the executor appends the script's own entries
+// (parameters, the relay socket, the helper search path). Starting the process needs the privilege to change
+// credentials (the steward runs as root). runAs must be non-nil for that
+// context; resolveRunAs reports ErrNoUserLoggedIn before this is reached.
+func applyExecutionContext(_ context.Context, config *ScriptConfig, cmd *exec.Cmd, runAs *ExecutionUser) (*exec.Cmd, string, func(), error) {
 	noCleanup := func() {}
 
 	if config.ExecutionContext != ExecutionContextLoggedInUser {
 		return cmd, "", noCleanup, nil
 	}
-
-	user, err := unixDetectLoggedInUser()
-	if err != nil {
-		return nil, "", noCleanup, err
+	if runAs == nil {
+		return nil, "", noCleanup, ErrNoUserLoggedIn
+	}
+	if runAs.UID <= 0 || runAs.GID < 0 {
+		return nil, "", noCleanup, fmt.Errorf("invalid credentials for user %q (a logged_in_user script never runs as root)", runAs.Name)
 	}
 
-	// Wrap the original command with `sudo -u <user> -- <original program and args>`
-	// cmd.Args[0] is always the program name (equal to cmd.Path).
-	sudoArgs := make([]string, 0, len(cmd.Args)+3)
-	sudoArgs = append(sudoArgs, "-u", user, "--")
-	sudoArgs = append(sudoArgs, cmd.Args...)
-
-	// #nosec G204 - user is detected via system utilities (loginctl/who/stat); it is not
-	// derived from user-controlled input. sudo is a fixed executable path.
-	newCmd := exec.CommandContext(ctx, "sudo", sudoArgs...)
-	// Dir and Env are deliberately NOT copied here: the caller sets them on the returned
-	// command after applyExecutionContext returns, so they land on the sudo wrapper.
-
-	return newCmd, user, noCleanup, nil
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Credential = &syscall.Credential{
+		Uid:    uint32(runAs.UID), // #nosec G115 -- checked non-negative above; a UID fits in 32 bits
+		Gid:    uint32(runAs.GID), // #nosec G115 -- checked non-negative above; a GID fits in 32 bits
+		Groups: append([]uint32(nil), runAs.Groups...),
+	}
+	cmd.Env = userEnvironment(os.Environ(), runAs)
+	return cmd, runAs.Name, noCleanup, nil
 }
 
 // platformScriptStagingBase returns the system temporary directory: Unix

@@ -145,6 +145,14 @@ Controls the user account under which the script runs:
 
 - `system` (default): runs as SYSTEM on Windows or as the steward process user (typically root) on Linux/macOS. No credential switching.
 - `logged_in_user`: runs as the currently logged-in console user. If no interactive user is logged in, execution returns `ErrNoUserLoggedIn` so the caller can queue the request for retry rather than failing permanently.
+  - Linux and macOS: the interpreter runs directly with the user's UID, primary GID and supplementary groups; the steward must run as root, and a console account with UID 0 is refused. The environment is not the steward's: `PATH`, `LANG`, `LC_*`, `TZ` and `TERM` are passed, `HOME`, `USER`, `LOGNAME` and `SHELL` are set for the user, and the script's own entries (the `environment` entries, parameters, the API relay variables) are added, so secrets and parameters bound to the script are visible to that user's processes. The script is staged in a new steward-owned directory (0755) as a file given to the user, read-only (0500 for bash, sh and zsh, 0400 for other interpreters): no other account can read it and the user cannot replace it.
+  - Windows: the script runs with the session user's token (`WTSQueryUserToken`, SYSTEM only). Windows `logged_in_user` scripts still cannot read their staged files: the script is staged in the admin-only staging base, which the session user cannot read, and a library script with an API scope run by powershell or pwsh is refused at relay start. Staging that the session user can read is a later change.
+
+PowerShell scripts run as `powershell.exe` / `pwsh` with `-NoProfile -NonInteractive -File <staged script>`, zsh with `-f`, and python with `-I`: profile, startup-file and user-site code is not part of the approved script.
+
+#### API relay
+
+A library script that declares an API scope gets a per-run relay (`CFGMS_API_SOCKET`). The relay serves only the run's own process tree, in every execution context: the script process and its descendants on Linux and macOS, the members of the run's Job Object on Windows. A connection from any other process is closed before its request is read. A connecting process must also run as the run's account (Linux, macOS). For `logged_in_user` the socket (Linux, macOS: given to the user, 0600, in a steward-owned directory; Windows: a pipe ACE for the user's SID) and the helper directory (Linux and macOS only, inside the 0711 helper base) are made usable by the session user; the run fails at relay start when the user cannot reach them. The peer rule does not protect a run from the session user's own processes. See [Script API Relay](../architecture/steward-operating-model.md#script-api-relay).
 
 ### Security Configuration
 

@@ -120,7 +120,7 @@ func TestExecutorHandlesEveryControllerAllowedShell(t *testing.T) {
 				require.NoError(t, err, "Windows executor must handle controller-allowed shell %q", sh)
 			}
 			if unixShells[sh] {
-				cmd, cleanup, err := e.buildUnixCommand(context.Background())
+				cmd, cleanup, err := e.buildUnixCommand(context.Background(), nil)
 				if cleanup != nil {
 					cleanup()
 				}
