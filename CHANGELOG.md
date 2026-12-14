@@ -123,14 +123,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The steward no longer prepends the API relay helper to a library script: the shell runs exactly
   the bytes the command carried, so a signed or constrained-language script is not changed. For
   each relay the steward writes the helper into a private directory and removes it when the relay
-  stops: on Linux and macOS in the steward-owned 0700 base `/var/lib/cfgms/steward/script-helpers`
-  (macOS: under the steward's `Library/Application Support`), never in the temporary directory; on
-  Windows in the admin-only script staging base. bash, sh and zsh get `cfgms_api`, first on
+  stops: on Linux and macOS in the steward-owned base `/var/lib/cfgms-script-helpers` (0711; macOS:
+  `/Library/Application Support/cfgms-script-helpers`), outside the steward's data directory and
+  never in the temporary directory; on Windows in the admin-only script staging base. bash, sh and
+  zsh get `cfgms_api`, first on
   `PATH`; powershell and pwsh get the `CfgmsApi` module exporting `Invoke-CfgApi`, first on
   `PSModulePath`, so scripts call them without an import line. The module files are not signed,
   so where policy requires signed PowerShell code (execution policy `AllSigned`, or
   ConstrainedLanguage mode) `Invoke-CfgApi` is not usable. `cfgms_api` now runs in its own
   process and reports through its exit code only: `CFGMS_API_STATUS` is removed.
+- A script run's API relay serves only that run's process tree, in every execution context: the
+  executor reports the script's root process to the relay as soon as it starts, and before a
+  request is read the relay identifies the connecting process from the socket (`SO_PEERCRED` on
+  Linux, `LOCAL_PEERPID` and `LOCAL_PEERCRED` on macOS, `GetNamedPipeClientProcessId` on
+  Windows). On Linux and macOS it must run as the run's account and be the script process or a
+  descendant, with start times checked at every step of the parent walk so a reused process id
+  is refused; on Windows it must be a member of the run's Job Object and created before the
+  connection was accepted. A connection that arrives before the script process is reported is
+  held for up to 30 seconds and then judged; any other connection is closed unread. The first
+  refusal of a run is logged at warning level with the execution ID, later ones at debug level.
+  The rule does not protect a `logged_in_user` run from the session user's own processes.
+- `logged_in_user` scripts on Linux and macOS run the interpreter directly with the user's UID,
+  primary GID and supplementary groups instead of through `sudo -u`, and a console account with
+  UID 0 is refused. The script's environment is an allowlisted base (`PATH`, `LANG`, `LC_*`, `TZ`,
+  `TERM`, and `HOME`, `USER`, `LOGNAME`, `SHELL` for the user) plus its own entries (parameters,
+  `CFGMS_API_SOCKET`, the helper search path), not the steward's environment. The staged script,
+  the relay helper files and the relay socket are created by the steward and then given to the
+  user's UID, read-only (0500 shell scripts and `cfgms_api`, 0400 other files, 0600 socket),
+  inside directories that stay the steward's (0755; socket directory 0711), so no other account
+  can read them and the user cannot replace them; before, the script and the helper were
+  unreadable by the user. The helper base is 0711 in every context; a run whose staging base,
+  helper base or socket directory the user cannot reach (possible only with a `ScriptHelperDir`
+  override) fails before the script starts. The session user is resolved once per run and the
+  same account is used for the relay and the script.
+- Windows `logged_in_user` scripts still cannot read their staged script or the relay helper,
+  which stay in the admin-only staging base: a powershell or pwsh library script with an API
+  scope fails at relay start in that context. The relay pipe grants the session user's SID read
+  and write (not `FILE_CREATE_PIPE_INSTANCE`). Staging that the session user can read on Windows
+  is a later change.
+- No interpreter reads code from the user's home before the approved script: PowerShell runs with
+  `-NoProfile` (`powershell.exe`, `pwsh.exe`, and `pwsh` on Linux and macOS), zsh with `-f`,
+  python and python3 with `-I` (also `python.exe` and `python3.exe` on Windows), and `cfgms_api`
+  calls `curl -q`, so no `~/.curlrc` is read.
 - A person's library script run names the exact version it runs. `POST /api/v1/runs/script`
   refuses a request with an empty or missing `script_version` (`400` `MISSING_SCRIPT_VERSION`)
   and one that is not a single exact version, such as `latest`, a leading `v` or build metadata

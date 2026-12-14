@@ -27,7 +27,6 @@ import (
 	"github.com/cfgis/cfgms/features/steward/operatorroster"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
-	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/testutil/webauthntest"
 )
 
@@ -323,33 +322,6 @@ func TestExecuteScriptHandler_UnsupportedShell_SurfacesClearError(t *testing.T) 
 	assert.NotEmpty(t, errMsg, "the failure error must not be silently empty")
 	assert.Contains(t, errMsg, "unsupported shell",
 		"the failure must name the taxonomy problem explicitly, not fail opaquely")
-}
-
-// TestResolveRelayUID_SystemContext verifies that a system-context script
-// resolves to the steward process UID, making the relay socket chown a no-op.
-func TestResolveRelayUID_SystemContext(t *testing.T) {
-	uid := resolveRelayUID(script.ExecutionContextSystem, logging.NewNoopLogger())
-	assert.Equal(t, os.Getuid(), uid, "system context must resolve to the process UID")
-}
-
-// TestResolveRelayUID_LoggedInUser_FallsBackOnError verifies that when the
-// logged-in user cannot be resolved (e.g. no interactive session), resolveRelayUID
-// falls back to the steward process UID rather than returning a bogus value.
-// The executor independently fails the run with the same underlying error.
-func TestResolveRelayUID_LoggedInUser_FallsBackOnError(t *testing.T) {
-	uid := resolveRelayUID(script.ExecutionContextLoggedInUser, logging.NewNoopLogger())
-	if runtime.GOOS == "windows" {
-		// On Windows, ResolveExecutionUID always returns -1 with no error:
-		// process identity is SID-based and the relay pipe is DACL-controlled,
-		// so -1 is the intentional "skip UID ownership" sentinel, not a failure.
-		assert.Equal(t, -1, uid, "resolveRelayUID must return the Windows -1 sentinel")
-		return
-	}
-	// On Unix, regardless of whether a user is logged in, the result must be a
-	// valid UID: either the resolved logged-in user's UID, or the process-UID
-	// fallback. It must never be a negative/zero sentinel from a partial
-	// resolution.
-	assert.GreaterOrEqual(t, uid, 0, "resolveRelayUID must always return a usable UID")
 }
 
 // ---------------------------------------------------------------------------

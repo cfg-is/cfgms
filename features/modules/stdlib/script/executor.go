@@ -39,6 +39,20 @@ type Executor struct {
 	// temporary directory on Unix, %ProgramData%\cfgms\script-staging on
 	// Windows. Tests set it.
 	stagingBase string
+
+	// onStart, when set, is called once the script's root process has started
+	// (and on Windows has been assigned to its Job Object), before Execute
+	// waits for it. See SetOnStart.
+	onStart func(StartedProcess)
+}
+
+// SetOnStart sets fn to be called with the script's root process right after
+// it has started and, on Windows, has been assigned to the Job Object that
+// holds every process of the run. fn runs on the goroutine that called
+// Execute, before Execute waits for the script; it must return promptly. The
+// per-run API relay uses it to learn which process tree it serves.
+func (e *Executor) SetOnStart(fn func(StartedProcess)) {
+	e.onStart = fn
 }
 
 // NewExecutor creates a new script executor with the given configuration
@@ -85,40 +99,36 @@ func (e *Executor) Execute(ctx context.Context) (*ExecutionResult, error) {
 	//                   Event 4688 cmdline logging), <PARAM> on Unix (12-factor)
 	//   literal       → ParamEnvVarName(): CFGMS_PARAM_<PARAM> on all platforms —
 	//                   namespaced to prevent shadowing standard env vars (e.g. PATH)
-	var secretEnvEntries []string
-	if len(e.secretBindings) > 0 {
-		resolved, err := ResolveSecretBindings(ctx, e.secretStore, e.secretBindings)
-		if err != nil {
-			return nil, fmt.Errorf("secret injection blocked: %w", err)
-		}
-		secretEnvEntries = make([]string, 0, len(resolved))
-		for _, param := range resolved {
-			var envKey string
-			if param.IsSecret {
-				envKey = SecretEnvVarName(e.config.Shell, param.Name)
-			} else {
-				envKey = ParamEnvVarName(e.config.Shell, param.Name)
-			}
-			secretEnvEntries = append(secretEnvEntries, fmt.Sprintf("%s=%s", envKey, param.Value))
-		}
+	secretEnvEntries, err := e.resolveParamEnv(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create timeout context
 	timeoutCtx, cancel := context.WithTimeout(ctx, e.config.Timeout)
 	defer cancel()
 
+	// The account a logged_in_user script runs as, resolved once (Linux and
+	// macOS; nil on Windows, where applyExecutionContext takes the session token,
+	// and for the system context). The staged script is made readable by it.
+	runAs, err := resolveRunAs(e.config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to apply execution context: %w", err)
+	}
+
 	// Build command based on shell type and platform. cleanup removes the temp
 	// script file after execution completes.
-	cmd, cleanup, err := e.buildCommand(timeoutCtx)
+	cmd, cleanup, err := e.buildCommand(timeoutCtx, runAs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build command: %w", err)
 	}
 	defer cleanup()
 
-	// Apply execution context: may replace cmd with a sudo wrapper (Unix) or attach a
-	// user token (Windows). This must happen before Dir/Env are set so those values
-	// land on the final command regardless of which platform path is taken.
-	cmd, actualUser, cleanupToken, err := applyExecutionContext(timeoutCtx, e.config, cmd)
+	// Apply execution context: sets the user's credentials and identity
+	// environment (Linux, macOS) or attaches the session user's token (Windows).
+	// This must happen before Dir/Env are set so those values land on the final
+	// command regardless of which platform path is taken.
+	cmd, actualUser, cleanupToken, err := applyExecutionContext(timeoutCtx, e.config, cmd, runAs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to apply execution context: %w", err)
 	}
@@ -128,17 +138,12 @@ func (e *Executor) Execute(ctx context.Context) (*ExecutionResult, error) {
 		cmd.Dir = e.config.WorkingDir
 	}
 
-	// Build child process environment from the parent snapshot plus any
-	// configured env vars and resolved secrets. Always set cmd.Env explicitly
-	// when there is anything to add so secrets are isolated to the child.
-	if len(e.config.Environment) > 0 || len(secretEnvEntries) > 0 {
-		env := os.Environ()
-		for key, value := range e.config.Environment {
-			env = append(env, fmt.Sprintf("%s=%s", key, value))
-		}
-		env = append(env, secretEnvEntries...)
-		cmd.Env = env
-	}
+	// Build child process environment from the parent snapshot (or the one
+	// applyExecutionContext set, which carries the logged-in user's HOME, USER
+	// and LOGNAME) plus any configured env vars and resolved secrets. Always set
+	// cmd.Env explicitly when there is anything to add so secrets are isolated
+	// to the child.
+	e.applyChildEnv(cmd, secretEnvEntries)
 
 	// Execute the command
 	result := &ExecutionResult{
@@ -178,6 +183,9 @@ func (e *Executor) Execute(ctx context.Context) (*ExecutionResult, error) {
 	cleanupToken()
 
 	result.PID = cmd.Process.Pid
+	if e.onStart != nil {
+		e.onStart(StartedProcess{PID: cmd.Process.Pid, Job: tree.jobHandle()})
+	}
 
 	// Wait for command completion or timeout.
 	done := make(chan error, 1)
@@ -234,6 +242,49 @@ func (e *Executor) Execute(ctx context.Context) (*ExecutionResult, error) {
 	}
 }
 
+// resolveParamEnv resolves the executor's param bindings into the
+// KEY=value entries Execute adds to the child process environment (nil when
+// there are no bindings). Secret-store params are named by SecretEnvVarName,
+// literal params by ParamEnvVarName.
+func (e *Executor) resolveParamEnv(ctx context.Context) ([]string, error) {
+	if len(e.secretBindings) == 0 {
+		return nil, nil
+	}
+	resolved, err := ResolveSecretBindings(ctx, e.secretStore, e.secretBindings)
+	if err != nil {
+		return nil, fmt.Errorf("secret injection blocked: %w", err)
+	}
+	secretEnvEntries := make([]string, 0, len(resolved))
+	for _, param := range resolved {
+		var envKey string
+		if param.IsSecret {
+			envKey = SecretEnvVarName(e.config.Shell, param.Name)
+		} else {
+			envKey = ParamEnvVarName(e.config.Shell, param.Name)
+		}
+		secretEnvEntries = append(secretEnvEntries, fmt.Sprintf("%s=%s", envKey, param.Value))
+	}
+	return secretEnvEntries, nil
+}
+
+// applyChildEnv sets cmd.Env to its current environment (the parent snapshot
+// when cmd.Env is nil) plus the configured env vars and secretEnvEntries. It
+// leaves cmd.Env unchanged when there is nothing to add.
+func (e *Executor) applyChildEnv(cmd *exec.Cmd, secretEnvEntries []string) {
+	if len(e.config.Environment) == 0 && len(secretEnvEntries) == 0 {
+		return
+	}
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	for key, value := range e.config.Environment {
+		env = append(env, fmt.Sprintf("%s=%s", key, value))
+	}
+	env = append(env, secretEnvEntries...)
+	cmd.Env = env
+}
+
 // hashScriptContent creates a secure hash of script content for audit logging
 func hashScriptContent(content string) string {
 	hash := sha256.Sum256([]byte(content))
@@ -243,12 +294,16 @@ func hashScriptContent(content string) string {
 // buildCommand creates the appropriate command for the shell type and platform.
 // The returned cleanup function removes any temporary script file created; callers
 // must call it after the command has finished executing.
-func (e *Executor) buildCommand(ctx context.Context) (*exec.Cmd, func(), error) {
+//
+// runAs is the account a logged_in_user script runs as on Linux and macOS (nil
+// otherwise): the script is then staged in a directory shared with it
+// (buildUnixCommand).
+func (e *Executor) buildCommand(ctx context.Context, runAs *ExecutionUser) (*exec.Cmd, func(), error) {
 	switch runtime.GOOS {
 	case "windows":
 		return e.buildWindowsCommand(ctx)
 	case "linux", "darwin":
-		return e.buildUnixCommand(ctx)
+		return e.buildUnixCommand(ctx, runAs)
 	default:
 		return nil, func() {}, fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}
@@ -281,7 +336,7 @@ func (e *Executor) stageWindowsScript(pattern string) (string, func(), error) {
 	if err := security.EnsureAdminOnlyDir(base); err != nil {
 		return "", noop, fmt.Errorf("secure script staging directory: %w", err)
 	}
-	path, remove, err := writeTempScript(base, pattern, e.config.Content)
+	path, remove, err := writeTempScript(base, pattern, e.config.Content, 0)
 	if err != nil {
 		return "", noop, err
 	}
@@ -294,15 +349,24 @@ func (e *Executor) stageWindowsScript(pattern string) (string, func(), error) {
 }
 
 // writeTempScript writes content to a new file in base, created exclusively
-// from the name pattern, and returns the path and a cleanup function that
-// removes the file.
-func writeTempScript(base, pattern, content string) (string, func(), error) {
+// from the name pattern (mode 0600), and returns the path and a cleanup function
+// that removes the file. Before any content is written the file's mode is set
+// to mode when mode is not 0.
+func writeTempScript(base, pattern, content string, mode os.FileMode) (string, func(), error) {
 	noop := func() {}
 	f, err := os.CreateTemp(base, pattern)
 	if err != nil {
 		return "", noop, fmt.Errorf("create temp script: %w", err)
 	}
 	tmpPath := f.Name()
+	if mode != 0 {
+		// #nosec G302 -- 0700 for a shell script: only the steward process user may use it.
+		if err := f.Chmod(mode); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return "", noop, fmt.Errorf("chmod temp script: %w", err)
+		}
+	}
 	if _, err := f.WriteString(content); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -321,133 +385,133 @@ func writeTempScript(base, pattern, content string) (string, func(), error) {
 // by file path — no inline content is passed to the interpreter, eliminating -ExecutionPolicy Bypass, -Command <string>,
 // and python -c <string> injection vectors.
 func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), error) {
-	noop := func() {}
 	switch e.config.Shell {
 	case ShellPowerShell:
-		tmpPath, cleanup, err := e.stageWindowsScript("cfgms-script-*.ps1")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "powershell.exe", "-NonInteractive", "-File", tmpPath), cleanup, nil
+		return e.stagedWindowsCommand("cfgms-script-*.ps1", func(tmpPath string) *exec.Cmd {
+			// -NoProfile: profile code is not part of the approved script.
+			// #nosec G204 - tmpPath is a temp file created by this process; not user input
+			return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-File", tmpPath)
+		})
 
 	case ShellPwsh:
-		tmpPath, cleanup, err := e.stageWindowsScript("cfgms-script-*.ps1")
-		if err != nil {
-			return nil, noop, err
-		}
-		// PowerShell Core (pwsh.exe). Same temp-script / -File pattern as Windows
-		// PowerShell — no -Command string, no inline composition (CLAUDE.md banned patterns).
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "pwsh.exe", "-NonInteractive", "-File", tmpPath), cleanup, nil
+		return e.stagedWindowsCommand("cfgms-script-*.ps1", func(tmpPath string) *exec.Cmd {
+			// PowerShell Core (pwsh.exe). Same temp-script / -File pattern as Windows
+			// PowerShell — no -Command string, no inline composition (CLAUDE.md banned patterns).
+			// #nosec G204 - tmpPath is a temp file created by this process; not user input
+			return exec.CommandContext(ctx, "pwsh.exe", "-NoProfile", "-NonInteractive", "-File", tmpPath)
+		})
 
 	case ShellCmd:
-		tmpPath, cleanup, err := e.stageWindowsScript("cfgms-script-*.cmd")
-		if err != nil {
-			return nil, noop, err
-		}
-		// buildCmdExeCommand (executor_windows.go) sets SysProcAttr.CmdLine so that
-		// the path is quoted before cmd.exe /c sees it. This is required when %TEMP%
-		// contains a space (e.g. a user-profile directory under logged_in_user context).
-		return buildCmdExeCommand(ctx, tmpPath), cleanup, nil
+		return e.stagedWindowsCommand("cfgms-script-*.cmd", func(tmpPath string) *exec.Cmd {
+			// buildCmdExeCommand (executor_windows.go) sets SysProcAttr.CmdLine so that
+			// the path is quoted before cmd.exe /c sees it. This is required when %TEMP%
+			// contains a space (e.g. a user-profile directory under logged_in_user context).
+			return buildCmdExeCommand(ctx, tmpPath)
+		})
 
 	case ShellPython:
-		tmpPath, cleanup, err := e.stageWindowsScript("cfgms-script-*.py")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "python.exe", tmpPath), cleanup, nil
+		return e.stagedWindowsCommand("cfgms-script-*.py", func(tmpPath string) *exec.Cmd {
+			// #nosec G204 - tmpPath is a temp file created by this process; not user input
+			// -I: isolated mode, so no user site directory or PYTHON* variable
+			// adds code to the approved script.
+			return exec.CommandContext(ctx, "python.exe", "-I", tmpPath)
+		})
 
 	case ShellPython3:
-		tmpPath, cleanup, err := e.stageWindowsScript("cfgms-script-*.py")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "python3.exe", tmpPath), cleanup, nil
+		return e.stagedWindowsCommand("cfgms-script-*.py", func(tmpPath string) *exec.Cmd {
+			// #nosec G204 - tmpPath is a temp file created by this process; not user input
+			return exec.CommandContext(ctx, "python3.exe", "-I", tmpPath)
+		})
 
 	default:
-		return nil, noop, fmt.Errorf("unsupported shell on Windows: %s", e.config.Shell)
+		return nil, func() {}, fmt.Errorf("unsupported shell on Windows: %s", e.config.Shell)
 	}
+}
+
+// stagedWindowsCommand stages the script from pattern (stageWindowsScript) and
+// returns the command build makes for the staged path, with the cleanup that
+// removes it. If staging fails no command is built.
+func (e *Executor) stagedWindowsCommand(pattern string, build func(tmpPath string) *exec.Cmd) (*exec.Cmd, func(), error) {
+	tmpPath, cleanup, err := e.stageWindowsScript(pattern)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return build(tmpPath), cleanup, nil
 }
 
 // buildUnixCommand creates commands for Unix-like platforms (Linux/macOS).
 // Scripts are staged to a temp file and executed by file path — no inline content
 // is passed via -c flags, eliminating the bash -c <string> injection vector.
-func (e *Executor) buildUnixCommand(ctx context.Context) (*exec.Cmd, func(), error) {
+//
+// For the system context the file is staged directly in the staging base,
+// private to the steward process user (0700 shell scripts, 0600 otherwise). For
+// a logged_in_user script (runAs set) it is staged in a new directory of the
+// staging base that is then shared with runAs (NewStagingDir, ShareWithUser):
+// the directory stays the steward's (0755) and the file becomes runAs's,
+// read-only (0400, 0500 for a shell script), so no other account can read it
+// and no entry can be replaced. The base must be reachable by runAs.
+//
+// No interpreter reads code from the user's home before the script: zsh runs
+// with -f (no startup files), python with -I (isolated mode), pwsh with
+// -NoProfile.
+func (e *Executor) buildUnixCommand(ctx context.Context, runAs *ExecutionUser) (*exec.Cmd, func(), error) {
 	noop := func() {}
 
-	writeExec := func(pattern string) (string, func(), error) {
-		tmpPath, cleanup, err := writeTempScript(e.scriptStagingBase(), pattern, e.config.Content)
-		if err != nil {
-			return "", noop, err
-		}
-		// #nosec G302 -- the temporary script must be executable; 0700 grants
-		// access only to its owning steward process.
-		if err := os.Chmod(tmpPath, 0700); err != nil {
-			cleanup()
-			return "", noop, fmt.Errorf("chmod temp script: %w", err)
-		}
-		return tmpPath, cleanup, nil
-	}
-
+	var (
+		program string
+		args    []string
+		name    = "cfgms-script-*"
+		execBit bool
+	)
 	switch e.config.Shell {
 	case ShellBash:
-		tmpPath, cleanup, err := writeExec("cfgms-script-*")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "/bin/bash", tmpPath), cleanup, nil
-
+		program, execBit = "/bin/bash", true
 	case ShellZsh:
-		tmpPath, cleanup, err := writeExec("cfgms-script-*")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "/bin/zsh", tmpPath), cleanup, nil
-
+		program, args, execBit = "/bin/zsh", []string{"-f"}, true
 	case ShellSh:
-		tmpPath, cleanup, err := writeExec("cfgms-script-*")
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "/bin/sh", tmpPath), cleanup, nil
-
+		program, execBit = "/bin/sh", true
 	case ShellPwsh:
 		// PowerShell Core (pwsh) is cross-platform. Same safe temp-script / -File
 		// pattern as on Windows — no -Command string, no inline composition
 		// (CLAUDE.md banned patterns). Resolved via PATH since the install location
-		// varies across distributions.
-		tmpPath, cleanup, err := writeTempScript(e.scriptStagingBase(), "cfgms-script-*.ps1", e.config.Content)
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "pwsh", "-NonInteractive", "-File", tmpPath), cleanup, nil
-
+		// varies across distributions. -NoProfile: profile code is not part of the
+		// approved script.
+		program, args, name = "pwsh", []string{"-NoProfile", "-NonInteractive", "-File"}, "cfgms-script-*.ps1"
 	case ShellPython:
-		tmpPath, cleanup, err := writeTempScript(e.scriptStagingBase(), "cfgms-script-*", e.config.Content)
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "/usr/bin/python", tmpPath), cleanup, nil
-
+		program, args = "/usr/bin/python", []string{"-I"}
 	case ShellPython3:
-		tmpPath, cleanup, err := writeTempScript(e.scriptStagingBase(), "cfgms-script-*", e.config.Content)
-		if err != nil {
-			return nil, noop, err
-		}
-		// #nosec G204 - tmpPath is a temp file created by this process; not user input
-		return exec.CommandContext(ctx, "/usr/bin/python3", tmpPath), cleanup, nil
-
+		program, args = "/usr/bin/python3", []string{"-I"}
 	default:
 		return nil, noop, fmt.Errorf("unsupported shell on Unix: %s", e.config.Shell)
 	}
+
+	var (
+		tmpPath string
+		cleanup func()
+		err     error
+	)
+	if runAs == nil {
+		mode := os.FileMode(0)
+		if execBit {
+			mode = 0o700
+		}
+		tmpPath, cleanup, err = writeTempScript(e.scriptStagingBase(), name, e.config.Content, mode)
+	} else {
+		_, cleanup, err = newStagingDir(e.scriptStagingBase(), "cfgms-run-*", runAs, func(dir string) error {
+			mode := os.FileMode(0)
+			if execBit {
+				mode = 0o700
+			}
+			p, _, werr := writeTempScript(dir, name, e.config.Content, mode)
+			tmpPath = p
+			return werr
+		})
+	}
+	if err != nil {
+		return nil, noop, err
+	}
+	// #nosec G204 - program is a fixed interpreter and tmpPath a temp file created by this process; not user input
+	return exec.CommandContext(ctx, program, append(args, tmpPath)...), cleanup, nil
 }
 
 // ValidateShellAvailability checks if the required shell is available on the system

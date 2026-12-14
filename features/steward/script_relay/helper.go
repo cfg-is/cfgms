@@ -17,7 +17,7 @@ import (
 // never changes the script text, so a signed or constrained-language script runs
 // exactly as it was approved. Per relay the steward writes the helper for the
 // script's shell into a new private directory (newHelperDir: in a steward-owned
-// 0700 base on Linux and macOS, in the admin-only script staging base on
+// 0711 base on Linux and macOS, in the admin-only script staging base on
 // Windows) and points a search-path variable at it:
 //
 //   - bash, sh and zsh: an executable /bin/sh file cfgms_api, its directory first
@@ -27,7 +27,10 @@ import (
 //     auto-loading finds Invoke-CfgApi without an import line.
 //
 // cmd and python get no helper. The directory lives as long as the relay: Stop
-// removes it.
+// removes it. For a logged_in_user script on Linux and macOS the directories
+// stay the steward's (0755) and the files become the user's, read-only (0500
+// cfgms_api, 0400 module files); on Windows a helper for a logged_in_user
+// script is refused.
 
 // posixHelper is the cfgms_api command. It runs under /bin/sh in its own
 // process, so it keeps to constructs dash accepts and reports through its exit
@@ -38,7 +41,8 @@ const posixHelper = `#!/bin/sh
 # Prints the response body on stdout. Exits 0 when the HTTP status is below 400,
 # 22 when it is 400 or above (the body is still printed), 2 when METHOD or PATH is
 # missing, empty or contains a space, CR or LF, and with curl's own exit code when
-# no HTTP answer arrived. The relay socket is read from CFGMS_API_SOCKET. The extra
+# no HTTP answer arrived. curl runs with -q, so no ~/.curlrc is read. The relay
+# socket is read from CFGMS_API_SOCKET. The extra
 # curl arguments must not change curl's output: do not pass -w, -o, -i or -f.
 if [ "$#" -lt 2 ]; then
   echo "usage: cfgms_api METHOD PATH [curl args...]" >&2
@@ -61,7 +65,7 @@ case "$_cfgms_method$_cfgms_path" in
     ;;
 esac
 _cfgms_rc=0
-_cfgms_out=$(curl --silent --show-error --unix-socket "$CFGMS_API_SOCKET" \
+_cfgms_out=$(curl -q --silent --show-error --unix-socket "$CFGMS_API_SOCKET" \
   -X "$_cfgms_method" \
   -H "Content-Type: application/json" \
   -w '\n%{http_code}' \
@@ -225,9 +229,11 @@ func helperKindFor(shell script.ShellType) helperKind {
 // reach this relay: CFGMS_API_SOCKET, and for a shell with a helper the helper's
 // search-path entry. For such a shell it writes the helper into a new private
 // directory first (newHelperDir). On Linux and macOS that directory is created
-// in base, a steward-owned 0700 directory (the platform default when base is
-// empty); on Windows base is not used and the directory is created in the
-// admin-only script staging base. environ is
+// in base, a steward-owned 0711 directory (the platform default when base is
+// empty); for a logged_in_user script (the relay's runAs) the directory is then
+// shared with that user (script.ShareWithUser). On
+// Windows base is not used and the directory is created in the admin-only script
+// staging base; a directory for a logged_in_user script is refused there. environ is
 // the environment the script inherits (os.Environ() in the executor): the
 // search-path entry is the helper directory followed by the inherited value,
 // under the inherited spelling of the name on Windows, so it replaces the
@@ -249,7 +255,7 @@ func (r *Relay) InstallHelper(shell script.ShellType, base string, environ []str
 	if r.removeHelper != nil {
 		return nil, errors.New("relay: install helper: helper already installed")
 	}
-	dir, remove, err := newHelperDir(base, "cfgms-api-"+execIDLabel(r.executionID)+"-*", func(dir string) error {
+	dir, remove, err := newHelperDir(base, "cfgms-api-"+execIDLabel(r.executionID)+"-*", r.runAs, func(dir string) error {
 		return writeHelperFiles(dir, kind)
 	})
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -39,16 +40,20 @@ func uniqueExecID(base string) string {
 }
 
 // newTestRelay creates a Relay for testing. It captures published events and
-// returns a thread-safe accessor function for reading them. The relay is
-// created with the current process UID so the socket chown is a no-op.
+// returns a thread-safe accessor function for reading them. The relay serves a
+// script that runs as the steward's own account, and the test process is
+// reported as the script's root process, so the test's own connections are
+// those of the script.
 func newTestRelay(t *testing.T, executionID string) (*Relay, func() []cpTypes.Event) {
 	t.Helper()
-	return newTestRelayWithUID(t, executionID, os.Getuid())
+	r, events := newUnstartedTestRelay(t, executionID, nil)
+	r.ScriptStarted(script.StartedProcess{PID: os.Getpid()})
+	return r, events
 }
 
-// newTestRelayWithUID is newTestRelay with an explicit execution UID, used to
-// exercise the socket-ownership chown path.
-func newTestRelayWithUID(t *testing.T, executionID string, uid int) (*Relay, func() []cpTypes.Event) {
+// newUnstartedTestRelay is newTestRelay for a script that runs as runAs, with
+// no script process reported yet.
+func newUnstartedTestRelay(t *testing.T, executionID string, runAs *script.ExecutionUser) (*Relay, func() []cpTypes.Event) {
 	t.Helper()
 	var mu sync.Mutex
 	var events []cpTypes.Event
@@ -59,7 +64,7 @@ func newTestRelayWithUID(t *testing.T, executionID string, uid int) (*Relay, fun
 		mu.Unlock()
 	}
 
-	r, err := NewRelay(executionID, "steward-1", uid, publish, logging.NewNoopLogger())
+	r, err := NewRelay(executionID, "steward-1", runAs, publish, logging.NewNoopLogger())
 	require.NoError(t, err)
 	getEvents := func() []cpTypes.Event {
 		mu.Lock()
@@ -82,7 +87,7 @@ func statUID(t *testing.T, path string) uint32 {
 }
 
 // TestRelay_SocketCreation verifies that Start creates a 0700 directory and
-// 0600 socket owned by the execution UID, and that Stop removes them
+// 0600 socket owned by the steward process user, and that Stop removes them
 // (AC1 — socket lifecycle and ownership).
 func TestRelay_SocketCreation(t *testing.T) {
 	execID := uniqueExecID("test-exec-socket")
@@ -105,11 +110,10 @@ func TestRelay_SocketCreation(t *testing.T) {
 	require.NoError(t, err, "socket file must exist")
 	assert.Equal(t, os.FileMode(0600), sockInfo.Mode().Perm(), "socket file must be 0600")
 
-	// Directory and socket must be owned by the execution UID. newTestRelay
-	// uses the current process UID, so ownership equals os.Getuid().
-	wantUID := uint32(os.Getuid())
-	assert.Equal(t, wantUID, statUID(t, sockDir), "socket directory must be owned by the execution UID")
-	assert.Equal(t, wantUID, statUID(t, sockPath), "socket file must be owned by the execution UID")
+	// Directory and socket must be owned by the steward process user.
+	wantUID := uint32(os.Geteuid())
+	assert.Equal(t, wantUID, statUID(t, sockDir), "socket directory must be owned by the steward process user")
+	assert.Equal(t, wantUID, statUID(t, sockPath), "socket file must be owned by the steward process user")
 
 	// Stop must remove both the socket and the directory.
 	r.Stop()
@@ -117,60 +121,71 @@ func TestRelay_SocketCreation(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "socket directory must be removed after Stop")
 }
 
-// TestRelay_SocketCreation_ChownsToExecutionUID verifies that the per-execution
-// socket directory and socket file are chowned to the script's execution UID
-// when it differs from the steward process UID (logged_in_user context). The
-// chown requires CAP_CHOWN, so the test only runs as root.
-func TestRelay_SocketCreation_ChownsToExecutionUID(t *testing.T) {
-	if os.Getuid() != 0 {
-		t.Skip("chown to a different UID requires root (CAP_CHOWN)")
+// shareUser returns an account the test process may give its files to: as
+// root an unprivileged UID (65534), else the test user itself.
+func shareUser(t *testing.T) *script.ExecutionUser {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return &script.ExecutionUser{Name: "nobody", UID: 65534, GID: 65534}
 	}
+	return &script.ExecutionUser{Name: "cfgms-test", UID: os.Geteuid(), GID: os.Getegid()}
+}
 
-	// UID 1 (daemon/bin) exists on every POSIX system and is never root.
-	const execUID = 1
-	r, _ := newTestRelayWithUID(t, uniqueExecID("test-exec-chown"), execUID)
+// TestRelay_SocketCreation_SharedWithUser verifies that for a logged_in_user
+// script the socket is the user's (mode 0600) inside a directory that stays the
+// steward's with mode 0711: the user reaches the socket by its path but can
+// neither list the directory nor replace the socket, and no other account can
+// connect.
+func TestRelay_SocketCreation_SharedWithUser(t *testing.T) {
+	runAs := shareUser(t)
+	r, _ := newUnstartedTestRelay(t, uniqueExecID("test-exec-user"), runAs)
 	defer r.Stop()
 
 	sockPath := r.SocketPath()
 	sockDir := filepath.Dir(sockPath)
-
-	assert.Equal(t, uint32(execUID), statUID(t, sockDir),
-		"socket directory must be chowned to the execution UID")
-	assert.Equal(t, uint32(execUID), statUID(t, sockPath),
-		"socket file must be chowned to the execution UID")
-
-	// Mode must remain restrictive after the chown.
-	dirInfo, err := os.Stat(sockDir)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0700), dirInfo.Mode().Perm())
-	sockInfo, err := os.Stat(sockPath)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0600), sockInfo.Mode().Perm())
+	for path, want := range map[string]struct {
+		owner uint32
+		mode  os.FileMode
+	}{
+		sockDir:  {uint32(os.Geteuid()), 0o711},
+		sockPath: {uint32(runAs.UID), 0o600},
+	} {
+		info, err := os.Lstat(path)
+		require.NoError(t, err)
+		assert.Equal(t, want.mode, info.Mode().Perm(), "mode of %s", path)
+		assert.Equal(t, want.owner, statUID(t, path), "owner of %s", path)
+	}
 }
 
-// TestNewRelay_InvalidUIDChownFails verifies NewRelay returns an error (rather
-// than silently producing an unconnectable socket) when the requested
-// execution UID cannot be applied. Running as non-root, chowning to root (UID 0)
-// is denied by the kernel.
-func TestNewRelay_InvalidUIDChownFails(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("running as root: chown to any UID succeeds, cannot exercise the failure path")
+// TestNewRelay_ForeignUserFails verifies NewRelay returns an error (rather
+// than silently producing a socket the script cannot reach) when the socket
+// cannot be given to the script user, and leaves no directory behind. As
+// non-root, giving a file to another account is denied by the kernel.
+func TestNewRelay_ForeignUserFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a file can be given to any account, cannot exercise the failure path")
 	}
 
+	// The relay puts its socket directory in os.TempDir(). The reachability check
+	// refuses a temporary directory the script user cannot search before the
+	// ownership change is tried, and a CI or container TMPDIR is often private
+	// (for example under a 0700 home). Point TMPDIR at a fresh directory that
+	// any account can search, so this test reaches the ownership change it is
+	// about on every host.
+	useSearchableTempDir(t)
+
 	publish := func(_ context.Context, _ *cpTypes.Event) {}
-	execID := uniqueExecID("test-exec-badchown")
+	execID := uniqueExecID("test-exec-baduser")
 	before, beforeErr := filepath.Glob(filepath.Join(os.TempDir(), "cfgms-"+execIDLabel(execID)+"-*"))
 	require.NoError(t, beforeErr)
-	_, err := NewRelay(execID, "steward-1", 0, publish, logging.NewNoopLogger())
-	require.Error(t, err, "NewRelay must fail when the socket cannot be chowned to the execution UID")
-	assert.Contains(t, err.Error(), "chown")
+	_, err := NewRelay(execID, "steward-1", &script.ExecutionUser{Name: "x", UID: 65533, GID: 65533}, publish, logging.NewNoopLogger())
+	require.Error(t, err, "NewRelay must fail when the socket cannot be given to the script user")
+	assert.Contains(t, err.Error(), "give socket")
 
-	// The failed socket directory must not be left behind: no new directory
-	// carrying this execution's label may exist after the failure.
 	pattern := filepath.Join(os.TempDir(), "cfgms-"+execIDLabel(execID)+"-*")
 	matches, globErr := filepath.Glob(pattern)
 	require.NoError(t, globErr)
-	assert.Equal(t, before, matches, "socket directory must be removed after a failed chown")
+	assert.Equal(t, before, matches, "socket directory must be removed after a failed ownership change")
 }
 
 // TestRelay_RequestResponseCycle tests the full steward-side relay lifecycle:
@@ -406,4 +421,20 @@ func TestSocketDir_TraversalExecID(t *testing.T) {
 	r, _ := newTestRelay(t, "../"+uniqueExecID("trav"))
 	defer r.Stop()
 	assert.Equal(t, filepath.Clean(os.TempDir()), filepath.Dir(filepath.Dir(r.SocketPath())))
+}
+
+// useSearchableTempDir sets TMPDIR for the test to a new 0755 directory in /tmp,
+// removed at cleanup. It skips the test when /tmp itself is not searchable by
+// other accounts, since no such directory can then be made.
+func useSearchableTempDir(t *testing.T) {
+	t.Helper()
+	info, err := os.Stat("/tmp")
+	if err != nil || info.Mode().Perm()&0o001 == 0 {
+		t.Skip("/tmp is not searchable by other accounts on this host")
+	}
+	dir, err := os.MkdirTemp("/tmp", "cfgms-relay-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	require.NoError(t, os.Chmod(dir, 0o755))
+	t.Setenv("TMPDIR", dir)
 }

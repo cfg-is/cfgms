@@ -21,7 +21,7 @@ func TestNewStagingDir_CreatesPopulatesAndRemoves(t *testing.T) {
 	base := newTestStagingBase(t)
 
 	var populated string
-	dir, remove, err := newStagingDir(base, "cfgms-test-*", func(d string) error {
+	dir, remove, err := newStagingDir(base, "cfgms-test-*", nil, func(d string) error {
 		populated = d
 		return os.WriteFile(filepath.Join(d, "f"), []byte("x"), 0o600)
 	})
@@ -51,7 +51,7 @@ func TestNewStagingDir_PopulateErrorRemovesDir(t *testing.T) {
 	base := newTestStagingBase(t)
 	boom := errors.New("boom")
 
-	dir, remove, err := newStagingDir(base, "cfgms-test-*", func(d string) error {
+	dir, remove, err := newStagingDir(base, "cfgms-test-*", nil, func(d string) error {
 		require.NoError(t, os.WriteFile(filepath.Join(d, "partial"), []byte("x"), 0o600))
 		return boom
 	})
@@ -72,7 +72,7 @@ func TestNewStagingDir_MissingBase(t *testing.T) {
 	}
 	base := filepath.Join(t.TempDir(), "missing")
 	called := false
-	dir, remove, err := newStagingDir(base, "cfgms-test-*", func(string) error { called = true; return nil })
+	dir, remove, err := newStagingDir(base, "cfgms-test-*", nil, func(string) error { called = true; return nil })
 	require.Error(t, err)
 	assert.Empty(t, dir)
 	assert.False(t, called, "populate must not run when no directory was created")

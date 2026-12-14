@@ -108,7 +108,10 @@ func querySessionUsername(sessionID uint32) (string, error) {
 // applyExecutionContext returns a (potentially modified) command configured to run
 // under the execution context specified in config, the actual OS user the script will
 // run as (empty for system context), a cleanup function to call after cmd.Start() to
-// release the WTS user token handle, and any error.
+// release the WTS user token handle, and any error. The session is read here,
+// together with its token; when the caller resolved the account beforehand
+// (runAs, from ScriptConfig.RunAs) the token's user must be that account, so the
+// relay and the script never name different users.
 //
 // For logged_in_user context on Windows, the active console session token is obtained
 // via WTSQueryUserToken and attached to cmd.SysProcAttr.Token. This causes Go's runtime
@@ -117,7 +120,7 @@ func querySessionUsername(sessionID uint32) (string, error) {
 //
 // Requires SE_TCB_NAME privilege (held by the SYSTEM account). Returns ErrNoUserLoggedIn
 // when no interactive session exists; the caller should queue for retry.
-func applyExecutionContext(ctx context.Context, config *ScriptConfig, cmd *exec.Cmd) (*exec.Cmd, string, func(), error) {
+func applyExecutionContext(_ context.Context, config *ScriptConfig, cmd *exec.Cmd, runAs *ExecutionUser) (*exec.Cmd, string, func(), error) {
 	noCleanup := func() {}
 
 	if config.ExecutionContext != ExecutionContextLoggedInUser {
@@ -134,17 +137,21 @@ func applyExecutionContext(ctx context.Context, config *ScriptConfig, cmd *exec.
 		return nil, "", noCleanup, err
 	}
 
-	// Obtain the primary user token for the active session.
-	var hToken windows.Token
-	//nolint:gosec // unsafe.Pointer is required for the WTS API output parameter
-	r1, _, wErr := procWTSQueryUserToken.Call(
-		uintptr(sessionID),
-		uintptr(unsafe.Pointer(&hToken)), //nolint:gosec // WTS API output parameter
-	)
-	if r1 == 0 {
-		return nil, "", noCleanup, fmt.Errorf(
-			"WTSQueryUserToken failed (requires SE_TCB_NAME privilege): %w", wErr,
-		)
+	hToken, err := querySessionUserToken(sessionID)
+	if err != nil {
+		return nil, "", noCleanup, err
+	}
+
+	if runAs != nil {
+		tu, err := hToken.GetTokenUser()
+		if err != nil {
+			_ = hToken.Close()
+			return nil, "", noCleanup, fmt.Errorf("read the session user's SID: %w", err)
+		}
+		if tu.User.Sid.String() != runAs.SID {
+			_ = hToken.Close()
+			return nil, "", noCleanup, fmt.Errorf("the session user changed since the run was prepared")
+		}
 	}
 
 	cleanup := func() {
@@ -158,6 +165,61 @@ func applyExecutionContext(ctx context.Context, config *ScriptConfig, cmd *exec.
 	cmd.SysProcAttr.Token = syscall.Token(hToken) //nolint:gosec // intentional token assignment
 
 	return cmd, username, cleanup, nil
+}
+
+// querySessionUserToken returns the primary user token of the WTS session; the
+// caller closes it. Requires SE_TCB_NAME privilege (held by the SYSTEM account).
+func querySessionUserToken(sessionID uint32) (windows.Token, error) {
+	var hToken windows.Token
+	//nolint:gosec // unsafe.Pointer is required for the WTS API output parameter
+	r1, _, wErr := procWTSQueryUserToken.Call(
+		uintptr(sessionID),
+		uintptr(unsafe.Pointer(&hToken)), //nolint:gosec // WTS API output parameter
+	)
+	if r1 == 0 {
+		return 0, fmt.Errorf("WTSQueryUserToken failed (requires SE_TCB_NAME privilege): %w", wErr)
+	}
+	return hToken, nil
+}
+
+// ResolveExecutionUser returns the account a script runs as under execCtx: nil
+// for ExecutionContextSystem, and for ExecutionContextLoggedInUser the user of
+// the active console session with its SID, read from the session's token
+// (SE_TCB_NAME privilege, held by SYSTEM). ErrNoUserLoggedIn is returned when no
+// interactive session exists. The relay grants this SID access to its named
+// pipe.
+func ResolveExecutionUser(execCtx ExecutionContext) (*ExecutionUser, error) {
+	if execCtx != ExecutionContextLoggedInUser {
+		return nil, nil
+	}
+	sessionID, err := windowsGetSessionID()
+	if err != nil {
+		return nil, err
+	}
+	username, err := querySessionUsername(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	token, err := querySessionUserToken(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = token.Close() }()
+	tu, err := token.GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("read the session user's SID: %w", err)
+	}
+	return &ExecutionUser{Name: username, UID: -1, GID: -1, SID: tu.User.Sid.String()}, nil
+}
+
+// resolveRunAs returns the account the caller resolved (config.RunAs) for a
+// logged_in_user script, nil otherwise. applyExecutionContext reads the session
+// token itself and refuses when its user is not that account.
+func resolveRunAs(config *ScriptConfig) (*ExecutionUser, error) {
+	if config.ExecutionContext != ExecutionContextLoggedInUser {
+		return nil, nil
+	}
+	return config.RunAs, nil
 }
 
 // buildCmdExeCommand constructs a cmd.exe /c <path> command using
@@ -185,14 +247,6 @@ func buildCmdExeCommand(ctx context.Context, tmpPath string) *exec.Cmd {
 		CmdLine: fmt.Sprintf("cmd.exe /c %s", syscall.EscapeArg(tmpPath)),
 	}
 	return cmd
-}
-
-// ResolveExecutionUID is not applicable on Windows: process identity is
-// SID-based, not POSIX UID-based, and the relay named pipe is access-controlled
-// via an explicit DACL rather than file ownership. It always returns -1, which
-// signals the relay layer to skip UID-based ownership changes.
-func ResolveExecutionUID(_ ExecutionContext) (int, error) {
-	return -1, nil
 }
 
 // platformScriptStagingBase returns %ProgramData%\cfgms\script-staging,

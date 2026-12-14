@@ -826,11 +826,15 @@ bytes the command carried, so a signed or constrained-language script still veri
 The helper reaches the script through its environment only. For the one execution the
 steward writes it into a new private directory and removes the directory when the relay
 stops. On Linux and macOS that directory is created in a steward-owned base,
-`/var/lib/cfgms/steward/script-helpers` (macOS: the steward's `Library/Application
-Support/cfgms/steward/script-helpers`), never in the temporary directory, which is often
-mounted `noexec`. The base is created with mode 0700 and refused when it is a symlink or
-not owned by the steward user; the helper directory is 0700 and its files 0700/0600. On
-Windows it is created in the admin-only `%ProgramData%\cfgms\script-staging`:
+`/var/lib/cfgms-script-helpers` (macOS: `/Library/Application Support/cfgms-script-helpers`),
+never in the temporary directory, which is often mounted `noexec`, and outside the
+steward's 0700 data directory, so a `logged_in_user` script can reach it through
+standard system directories. The steward creates the base when it is missing (never its
+parent), keeps it at mode 0711 (anyone may pass through it, only the steward user may
+list or change it) and refuses it when it is a symlink, not a directory or not owned by
+the steward user; the helper directory has an unpredictable name, mode 0700 and files
+0700/0600 (a `logged_in_user` run shares it with the user, see below). On Windows it is
+created in the admin-only `%ProgramData%\cfgms\script-staging`:
 - bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
   with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
   22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
@@ -850,6 +854,80 @@ term-stamped `relay_response` command, and the relay writes it to the script. A 
 the controller does not answer within 30 seconds returns 504. The controller serves
 the call only while the run's grant lasts, only in the run's tenant and only for the
 permissions the grant holds; see [Script API relay](controller-operating-model.md#script-api-relay).
+
+**Only the run's process tree is served.** The executor reports the script's root
+process to the relay the moment it has started (`script.Executor.SetOnStart`, called
+after the process is assigned to its Job Object on Windows). Before a request on a
+connection is read, the relay identifies the connecting process from the socket itself,
+never from the request:
+- Linux (`SO_PEERCRED`) and macOS (`LOCAL_PEERPID`, `LOCAL_PEERCRED`): the process must
+  run as the run's account (the steward user for a system run, the session user for
+  `logged_in_user`) and must be the root or a descendant of it, found by walking parent
+  process ids (`/proc/<pid>/stat`; `kern.proc.pid`). Process ids are reused, so start
+  times are compared at every step: the connecting process must have started no later
+  than the connection was accepted, each parent no later than its child, and the process
+  holding the root's id must have the root's recorded start time. Start times have the
+  platform's clock resolution (10 ms ticks on Linux), so "no later" includes the same
+  tick. A descendant whose parent exited (reparented to init) is not served.
+- Windows (`GetNamedPipeClientProcessId`): the process must be a member of the run's Job
+  Object (`IsProcessInJob` on the relay's own duplicate of the job handle) and must have
+  been created no later than the connection was accepted. A run with no job is not
+  served.
+
+A connection that arrives before the root is reported is held, for at most the 30-second
+request read deadline, and then judged. Any other connection is closed unread: no
+request reaches the controller. The first refusal of a run is logged as a warning
+carrying only the execution ID, later ones at debug level, and the number of refusals
+is logged when the relay stops.
+
+**The peer rule is not a boundary against the logged-in user's own processes.** It keeps
+other accounts and the user's unrelated processes from using a run's grant, but a
+process of the same account can make itself look like part of the tree or act through
+it: on Windows a process can create a child with a spoofed parent and the user's own
+processes can open the script's processes; on Linux with `kernel.yama.ptrace_scope=0`
+(and on any platform a debugger the user may run) the user can attach to the script
+process and act through it. For a `logged_in_user` run the session user is therefore
+trusted with the run's grant for as long as the run lasts, and it owns its read-only
+script and helper files (below), which it could make writable. Choose `logged_in_user`
+only for scripts whose API scope the session user may hold.
+
+**logged_in_user.** The session user is resolved once, by the handler, and the same
+account is handed to the relay and to the executor (`ScriptConfig.RunAs`); a run whose
+user cannot be resolved fails before a relay is opened. On Windows the executor also
+refuses when the session token's user is no longer that account.
+- Linux and macOS: the interpreter runs directly with the user's UID, primary GID and
+  supplementary groups (no `sudo` wrapper). A console account with UID 0 is refused. Its
+  environment is not the steward's: it is `PATH`, `LANG`, `LC_*`, `TZ` and `TERM` from the
+  steward, `HOME`, `USER`, `LOGNAME` and (when known) `SHELL` for the user, and the
+  script's own entries (parameters, `CFGMS_API_SOCKET`, the helper search path).
+- The rule for files shared with the user: every directory stays owned by the steward
+  user, so the user can never add, rename or replace an entry, and every file is created
+  and written by the steward and only then given to the user's UID, read-only. The
+  staged script is in a new directory of the staging base (0755) as a 0500 (shell) or
+  0400 file; the helper directory and its `CfgmsApi` folder are 0755 (PowerShell lists
+  `PSModulePath` entries to find a module), `cfgms_api` is 0500 and the module files
+  0400; the socket is the user's 0600 in a steward-owned 0711 directory. No other
+  account can read a file or connect to the socket, and the group of a file carries no
+  permission bits. The helper base stays 0711 in every context (the same mode for every
+  run, so concurrent runs never change it under each other): the user passes through it
+  to the per-run directory named in its `PATH` or `PSModulePath` but cannot list it.
+  Before anything is shared the steward checks that the user may search every directory
+  above the staging base, the helper base and the socket directory; when it may not (for
+  example a `ScriptHelperDir` override below a 0700 directory), the run fails before the
+  script starts.
+- Windows: the pipe DACL adds an ACE for the session user's SID granting read and write,
+  not `FILE_CREATE_PIPE_INSTANCE`. Windows `logged_in_user` scripts still cannot read
+  their staged files: the staged script and the helper directory stay in the admin-only
+  staging base, because an entry there that grants the user access would fail the
+  admin-only check every other staging call makes on the base. A powershell or pwsh
+  library script with an API scope is refused at relay start in this context ("relay
+  start failed"; the steward log carries the reason), and any other `logged_in_user`
+  script cannot read its staged file. Staging that the session user can read is a later
+  change.
+
+No interpreter reads code from the user's home before the script, in any context: zsh
+runs with `-f`, python and python3 with `-I` (also on Windows), PowerShell with
+`-NoProfile`, and `cfgms_api` calls `curl -q`, so no `~/.curlrc` is read.
 
 #### Operator Payload Signature Verification (Issues #3694/#3696/#3697)
 

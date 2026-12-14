@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 )
 
 // checkPrivateDir refuses a directory another local user could have prepared:
@@ -18,6 +20,12 @@ import (
 // symlink is never followed. It guards the socket directory and the helper
 // directories (newHelperDir).
 func checkPrivateDir(dir string) error {
+	return checkOwnedDir(dir, 0o700)
+}
+
+// checkOwnedDir is checkPrivateDir for a directory whose mode must be exactly
+// perm (the helper base is 0711).
+func checkOwnedDir(dir string, perm os.FileMode) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("stat private dir: %w", err)
@@ -35,8 +43,8 @@ func checkPrivateDir(dir string) error {
 	if int(st.Uid) != os.Geteuid() {
 		return fmt.Errorf("private dir %q is not owned by the current user", dir)
 	}
-	if info.Mode().Perm() != 0700 {
-		return fmt.Errorf("private dir %q has mode %o, want 0700", dir, info.Mode().Perm())
+	if info.Mode().Perm() != perm {
+		return fmt.Errorf("private dir %q has mode %o, want %o", dir, info.Mode().Perm(), perm)
 	}
 	return nil
 }
@@ -48,6 +56,13 @@ func checkPrivateDir(dir string) error {
 // world-writable temp tree is never reused. It is verified before binding,
 // and is created first so no window exists between bind and chmod where the
 // socket is world-accessible.
+//
+// For a logged_in_user script (r.runAs set) the user must reach the temporary
+// directory (script.CheckUserCanReach); the socket is then given to the user's
+// UID (group unchanged, mode 0600) and the directory, still the steward's, gets
+// 0711: the user can reach the socket by its path (CFGMS_API_SOCKET) but can
+// neither list the directory nor replace the socket. No other account can
+// connect. Who is served is decided by the peer check (admit).
 func initSocket(r *Relay) error {
 	sockDir, err := os.MkdirTemp("", "cfgms-"+execIDLabel(r.executionID)+"-")
 	if err != nil {
@@ -65,33 +80,33 @@ func initSocket(r *Relay) error {
 		_ = os.RemoveAll(sockDir)
 		return fmt.Errorf("listen unix socket: %w", err)
 	}
+	fail := func(err error) error {
+		_ = ln.Close()
+		_ = os.RemoveAll(sockDir)
+		return err
+	}
 
 	// Enforce 0600 on the socket file; the 0700 directory prevents access
 	// during the brief window before chmod.
 	if err := os.Chmod(sockPath, 0600); err != nil {
-		_ = ln.Close()
-		_ = os.RemoveAll(sockDir)
-		return fmt.Errorf("chmod socket: %w", err)
+		return fail(fmt.Errorf("chmod socket: %w", err))
 	}
 
-	// Chown the directory and socket to the script's execution UID. With mode
-	// 0700/0600, connecting requires write access to the socket inode, so a
-	// script running under a different user (logged_in_user context, launched
-	// via `sudo -u`) can only connect when it owns these files. When the
-	// execution UID equals the steward process UID (system context) or is
-	// unset (< 0), the chown is skipped as a no-op.
-	if r.uid >= 0 && r.uid != os.Getuid() {
-		if err := os.Chown(sockDir, r.uid, -1); err != nil {
-			_ = ln.Close()
-			_ = os.RemoveAll(sockDir)
-			return fmt.Errorf("chown socket dir to uid %d: %w", r.uid, err)
+	if r.runAs != nil {
+		if r.runAs.UID <= 0 {
+			return fail(fmt.Errorf("invalid script user %q", r.runAs.Name))
 		}
-		// Lchown the socket itself: it is never a symlink, but Lchown avoids
-		// following one if the path were ever swapped, matching the dir chown.
-		if err := os.Lchown(sockPath, r.uid, -1); err != nil {
-			_ = ln.Close()
-			_ = os.RemoveAll(sockDir)
-			return fmt.Errorf("chown socket to uid %d: %w", r.uid, err)
+		if err := script.CheckUserCanReach(filepath.Dir(sockDir), r.runAs); err != nil {
+			return fail(err)
+		}
+		// Lchown: the socket is never a symlink, but nothing is followed if
+		// the path were ever swapped. The socket stays 0600.
+		if err := os.Lchown(sockPath, r.runAs.UID, -1); err != nil {
+			return fail(fmt.Errorf("give socket to the script user: %w", err))
+		}
+		// #nosec G302 -- 0711 on the steward-owned socket directory: the script user may pass through to the socket it owns, never list or change the directory.
+		if err := os.Chmod(sockDir, 0o711); err != nil {
+			return fail(fmt.Errorf("chmod socket dir: %w", err))
 		}
 	}
 

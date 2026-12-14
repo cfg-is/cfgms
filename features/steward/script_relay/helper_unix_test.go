@@ -54,15 +54,31 @@ func TestInstallHelper_UnixModes(t *testing.T) {
 	requirePrivate(t, filepath.Join(dir, "CfgmsApi", "CfgmsApi.psd1"), 0o600)
 }
 
-// TestInstallHelper_CreatesMissingBase proves a missing base (and missing
-// parents) is created with mode 0700, owned by the steward process user.
+// TestInstallHelper_CreatesMissingBase proves a missing base is created with
+// mode 0711, owned by the steward process user, and that its parent is left as
+// it was.
 func TestInstallHelper_CreatesMissingBase(t *testing.T) {
-	base := filepath.Join(t.TempDir(), "steward", "script-helpers")
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o755)) // #nosec G302 -- the test checks the parent mode is not changed
+	base := filepath.Join(parent, "script-helpers")
 	r := newHelperTestRelay(t)
 	env, err := r.InstallHelper(script.ShellSh, base, []string{"PATH=/bin"})
 	require.NoError(t, err)
-	requirePrivate(t, base, 0o700)
+	requirePrivate(t, base, 0o711)
+	requirePrivate(t, parent, 0o755)
 	assert.Equal(t, base, filepath.Dir(firstListEntry(env["PATH"])))
+}
+
+// TestInstallHelper_MissingParentRefused proves a base whose parent does not
+// exist is refused and no parent is created.
+func TestInstallHelper_MissingParentRefused(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "missing")
+	r := newHelperTestRelay(t)
+	env, err := r.InstallHelper(script.ShellSh, filepath.Join(parent, "script-helpers"), []string{"PATH=/bin"})
+	require.Error(t, err)
+	assert.Nil(t, env)
+	_, err = os.Lstat(parent)
+	assert.True(t, os.IsNotExist(err), "the parent of the helper base is never created")
 }
 
 // TestInstallHelper_RefusesUnsafeBase proves a base that is a symlink, not a
@@ -96,28 +112,31 @@ func TestInstallHelper_RefusesUnsafeBase(t *testing.T) {
 	assert.Empty(t, entries, "nothing may be written through a refused symlink base")
 }
 
-// TestInstallHelper_TightensOwnedBase proves a base the steward user owns with a
-// looser mode is set to 0700 before a helper directory is created in it.
-func TestInstallHelper_TightensOwnedBase(t *testing.T) {
-	base := t.TempDir()
-	require.NoError(t, os.Chmod(base, 0o755)) // #nosec G302 -- the test prepares a loose base the relay must tighten
-	r := newHelperTestRelay(t)
-	_, err := r.InstallHelper(script.ShellBash, base, []string{"PATH=/bin"})
-	require.NoError(t, err)
-	requirePrivate(t, base, 0o700)
+// TestInstallHelper_SetsOwnedBaseMode proves a base the steward user owns with
+// another mode (looser or tighter) is set to 0711 before a helper directory is
+// created in it.
+func TestInstallHelper_SetsOwnedBaseMode(t *testing.T) {
+	for _, mode := range []os.FileMode{0o755, 0o700} {
+		base := t.TempDir()
+		require.NoError(t, os.Chmod(base, mode)) // #nosec G302 -- the test prepares a base whose mode the relay must set
+		r := newHelperTestRelay(t)
+		_, err := r.InstallHelper(script.ShellBash, base, []string{"PATH=/bin"})
+		require.NoError(t, err)
+		requirePrivate(t, base, 0o711)
+	}
 }
 
-// TestDefaultHelperBase pins the platform default: a steward-owned directory,
-// never the system temporary directory.
+// TestDefaultHelperBase pins the platform default: a fixed directory in a
+// standard system directory, outside the steward's data directory and never in
+// the temporary directory.
 func TestDefaultHelperBase(t *testing.T) {
 	got := defaultHelperBase()
 	if runtime.GOOS == "darwin" {
-		home, err := os.UserHomeDir()
-		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(home, "Library", "Application Support", "cfgms", "steward", "script-helpers"), got)
+		assert.Equal(t, "/Library/Application Support/cfgms-script-helpers", got)
 	} else {
-		assert.Equal(t, "/var/lib/cfgms/steward/script-helpers", got)
+		assert.Equal(t, "/var/lib/cfgms-script-helpers", got)
 	}
+	assert.False(t, strings.HasPrefix(got, "/var/lib/cfgms/"), "the helper base must be outside the steward's 0700 data directory")
 	assert.False(t, strings.HasPrefix(got, filepath.Clean(os.TempDir())+string(filepath.Separator)), "the helper base must not be in the temporary directory")
 }
 
@@ -178,4 +197,88 @@ func TestPOSIXHelper_ArgumentChecksAndUnreachableRelay(t *testing.T) {
 			assert.Equal(t, 7, code, "an unreachable relay returns curl's own code: %s", out)
 		})
 	}
+}
+
+// reachableHelperBase returns a helper base every account may pass through: a
+// 0711 directory created directly in the system temporary directory.
+func reachableHelperBase(t *testing.T) string {
+	t.Helper()
+	parent, err := os.MkdirTemp("", "cfgms-helper-parent-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	require.NoError(t, os.Chmod(parent, 0o711)) // #nosec G302 -- test parent the user must pass through
+	return filepath.Join(parent, "script-helpers")
+}
+
+// TestInstallHelper_SharedWithUser proves that for a logged_in_user script the
+// helper directories stay the steward's with mode 0755 (the user can enter and
+// list them, PowerShell lists PSModulePath entries, but cannot replace an
+// entry) and the files become the user's and read-only: cfgms_api 0500, the
+// module files 0400. No other account can read them.
+func TestInstallHelper_SharedWithUser(t *testing.T) {
+	runAs := shareUser(t)
+	req := require.New(t)
+	requireAccess := func(path string, owner uint32, perm os.FileMode) {
+		t.Helper()
+		info, err := os.Lstat(path)
+		req.NoError(err)
+		assert.Zero(t, info.Mode()&os.ModeSymlink, "%s must not be a symlink", path)
+		assert.Equal(t, perm, info.Mode().Perm(), "mode of %s", path)
+		assert.Equal(t, owner, statUID(t, path), "owner of %s", path)
+	}
+	steward, user := uint32(os.Geteuid()), uint32(runAs.UID)
+
+	base := reachableHelperBase(t)
+	r, _ := newUnstartedTestRelay(t, uniqueExecID("exec-helper-shared"), runAs)
+	t.Cleanup(r.Stop)
+	env, err := r.InstallHelper(script.ShellBash, base, []string{"PATH=/usr/bin:/bin"})
+	req.NoError(err)
+	dir := firstListEntry(env["PATH"])
+	requireAccess(base, steward, 0o711)
+	requireAccess(dir, steward, 0o755)
+	requireAccess(filepath.Join(dir, "cfgms_api"), user, 0o500)
+
+	ps, _ := newUnstartedTestRelay(t, uniqueExecID("exec-helper-shared-ps"), runAs)
+	t.Cleanup(ps.Stop)
+	env, err = ps.InstallHelper(script.ShellPwsh, base, []string{"PSModulePath=/m"})
+	req.NoError(err)
+	dir = firstListEntry(env["PSModulePath"])
+	requireAccess(dir, steward, 0o755)
+	requireAccess(filepath.Join(dir, "CfgmsApi"), steward, 0o755)
+	requireAccess(filepath.Join(dir, "CfgmsApi", "CfgmsApi.psm1"), user, 0o400)
+	requireAccess(filepath.Join(dir, "CfgmsApi", "CfgmsApi.psd1"), user, 0o400)
+}
+
+// TestPOSIXHelper_CurlIgnoresCurlrc proves the helper's curl call starts with
+// -q, so no ~/.curlrc of the script's user adds options to the request.
+func TestPOSIXHelper_CurlIgnoresCurlrc(t *testing.T) {
+	calls := 0
+	for _, line := range strings.Split(posixHelper, "\n") {
+		if !strings.Contains(line, "$(curl ") {
+			continue
+		}
+		calls++
+		assert.Contains(t, line, "$(curl -q --silent", "-q must be curl's first argument: %q", line)
+	}
+	assert.Equal(t, 1, calls, "the helper runs curl once")
+}
+
+// TestInstallHelper_UnreachableBaseRefused proves a helper for a logged_in_user
+// script is refused before anything is written when the user cannot pass
+// through to the base (here a 0700 parent owned by another account), so the run
+// fails at relay start instead of inside the script.
+func TestInstallHelper_UnreachableBaseRefused(t *testing.T) {
+	parent := t.TempDir() // 0700, owned by the test user
+	base := filepath.Join(parent, "script-helpers")
+	stranger := &script.ExecutionUser{Name: "stranger", UID: 65533, GID: 65533}
+	r, _ := newUnstartedTestRelay(t, uniqueExecID("exec-helper-unreachable"), nil)
+	r.runAs = stranger
+	t.Cleanup(r.Stop)
+	env, err := r.InstallHelper(script.ShellBash, base, []string{"PATH=/bin"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot reach")
+	assert.Nil(t, env)
+	entries, err := os.ReadDir(base)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "no helper directory is created for a user that cannot reach it")
 }

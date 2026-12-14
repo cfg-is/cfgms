@@ -27,17 +27,22 @@ func relayPipeName(executionID string) (string, error) {
 }
 
 // initSocket creates a Windows named pipe for the execution with a DACL that
-// grants access only to the owner (OW). The default named-pipe DACL is too
-// broad; the explicit descriptor prevents other local users from connecting.
+// grants access to the owner (OW) and, for a logged_in_user script, read and
+// write without FILE_CREATE_PIPE_INSTANCE to the session user's SID
+// (relayPipeSDDL). The default named-pipe DACL is too broad; the explicit
+// descriptor prevents other local users from connecting.
 func initSocket(r *Relay) error {
 	pipeName, err := relayPipeName(r.executionID)
 	if err != nil {
 		return err
 	}
+	sddl, err := relayPipeSDDL(r.runAs)
+	if err != nil {
+		return err
+	}
 
-	// DACL: protected, allow generic-all to object owner only.
 	ln, err := winio.ListenPipe(pipeName, &winio.PipeConfig{
-		SecurityDescriptor: "D:P(A;;GA;;;OW)",
+		SecurityDescriptor: sddl,
 		InputBufferSize:    65536,
 		OutputBufferSize:   65536,
 	})

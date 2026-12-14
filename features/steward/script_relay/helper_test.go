@@ -28,7 +28,7 @@ var helperTestCounter int64
 func newHelperTestRelay(t *testing.T) *Relay {
 	t.Helper()
 	id := fmt.Sprintf("exec-helper-%d-%d", os.Getpid(), atomic.AddInt64(&helperTestCounter, 1))
-	r, err := NewRelay(id, "steward-1", os.Getuid(), func(context.Context, *cpTypes.Event) {}, logging.NewNoopLogger())
+	r, err := NewRelay(id, "steward-1", nil, func(context.Context, *cpTypes.Event) {}, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(r.Stop)
 	return r
