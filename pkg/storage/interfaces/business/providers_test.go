@@ -372,7 +372,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	assert.Empty(t, got.LauncherSHA256)
 	before := got.LastHeartbeatAt
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "", ""))
 
 	find := func(list []*business.StewardRecord) *business.StewardRecord {
 		for _, r := range list {
@@ -428,7 +428,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 
 	// The pair is replaced as a unit: a launcher too old to report a version.
 	other64 := strings.Repeat("cd", 32)
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64, "", ""))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "", other64)
@@ -441,7 +441,50 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	check(got, "v1.5.0", sum)
 
-	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum), business.ErrStewardNotFound)
+	// The launcher change status travels with the pair, reads back through every
+	// read path, and is replaced as part of the set. A record that never had one
+	// reads back empty (checked above for the other steward).
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "pending", "v1.5.0"))
+	checkChange := func(r *business.StewardRecord, wantState, wantVersion string) {
+		t.Helper()
+		require.NotNil(t, r)
+		assert.Equal(t, wantState, r.LauncherChangeState)
+		assert.Equal(t, wantVersion, r.LauncherChangeVersion)
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check(got, "v1.4.0", sum)
+	checkChange(got, "pending", "v1.5.0")
+	all, err = store.ListStewards(ctx)
+	require.NoError(t, err)
+	checkChange(find(all), "pending", "v1.5.0")
+	byDev, err = store.GetStewardByDeviceID(ctx, "dev-li-"+suffix)
+	require.NoError(t, err)
+	checkChange(byDev, "pending", "v1.5.0")
+	o, err = store.GetSteward(ctx, other)
+	require.NoError(t, err)
+	checkChange(o, "", "")
+
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "rolled_back", "v1.5.0"))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	check(got, "v1.5.0", sum)
+	checkChange(got, "rolled_back", "v1.5.0")
+
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "", ""))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkChange(got, "", "")
+
+	// A change status given at registration is persisted.
+	withChange := contractStewardRec("steward-li-chg-"+suffix, tenant, "dev-li4-"+suffix)
+	withChange.LauncherChangeState, withChange.LauncherChangeVersion = "committed", "v1.6.0"
+	require.NoError(t, store.RegisterSteward(ctx, withChange))
+	got, err = store.GetSteward(ctx, withChange.ID)
+	require.NoError(t, err)
+	checkChange(got, "committed", "v1.6.0")
+
+	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum, "", ""), business.ErrStewardNotFound)
 }
 
 func TestStewardStoreContract_LauncherIdentity(t *testing.T) {

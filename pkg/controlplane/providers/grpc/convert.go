@@ -339,6 +339,9 @@ func heartbeatToProto(hb *types.Heartbeat) *transportpb.Heartbeat {
 		ConnectionState: hb.ConnectionState,
 		LauncherVersion: hb.LauncherVersion,
 		LauncherSha256:  hb.LauncherSHA256,
+
+		LauncherChangeState:   hb.LauncherChangeState,
+		LauncherChangeVersion: hb.LauncherChangeVersion,
 	}
 	for _, r := range types.TruncateHealthReasons(hb.Reasons) {
 		pb.Reasons = append(pb.Reasons, &transportpb.HealthReason{
@@ -389,6 +392,9 @@ func heartbeatFromProto(pb *transportpb.Heartbeat) *types.Heartbeat {
 		ConnectionState: pb.GetConnectionState(),
 		LauncherVersion: pb.GetLauncherVersion(),
 		LauncherSHA256:  pb.GetLauncherSha256(),
+
+		LauncherChangeState:   pb.GetLauncherChangeState(),
+		LauncherChangeVersion: pb.GetLauncherChangeVersion(),
 	}
 	if raw := pb.GetReasons(); len(raw) > 0 {
 		// Re-truncate: the steward is untrusted. Bound the slice before copying.

@@ -32,11 +32,24 @@ type launcherCountingStewardStore struct {
 	calls int
 }
 
-func (c *launcherCountingStewardStore) SetLauncherIdentity(ctx context.Context, id, v, h string) error {
+func (c *launcherCountingStewardStore) SetLauncherIdentity(ctx context.Context, id, v, h, cs, cv string) error {
 	c.mu.Lock()
 	c.calls++
 	c.mu.Unlock()
-	return c.StewardStore.SetLauncherIdentity(ctx, id, v, h)
+	return c.StewardStore.SetLauncherIdentity(ctx, id, v, h, cs, cv)
+}
+
+// GetSteward counts a failed read: the controller reads the durable record
+// before it writes the launcher identity, so a read that fails (no record, a
+// failing store) is the attempt a heartbeat caused and no write follows it.
+func (c *launcherCountingStewardStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	rec, err := c.StewardStore.GetSteward(ctx, id)
+	if err != nil {
+		c.mu.Lock()
+		c.calls++
+		c.mu.Unlock()
+	}
+	return rec, err
 }
 
 func (c *launcherCountingStewardStore) count() int {
@@ -71,7 +84,7 @@ func TestRecordLauncherIdentity_WritesOnlyOnChange(t *testing.T) {
 	sum2 := strings.Repeat("cd", 32)
 
 	for i := 0; i < 10; i++ {
-		svc.RecordLauncherIdentity("dev-l", "v1.4.0", sum1)
+		svc.RecordLauncherIdentity("dev-l", "v1.4.0", sum1, "", "")
 	}
 	assert.Equal(t, 1, st.count(), "ten identical heartbeats must cause one write")
 	rec, err := st.GetSteward(ctx, "dev-l")
@@ -83,11 +96,11 @@ func TestRecordLauncherIdentity_WritesOnlyOnChange(t *testing.T) {
 	assert.Equal(t, "v1.4.0", info.LauncherVersion)
 	assert.Equal(t, sum1, info.LauncherSHA256)
 
-	svc.RecordLauncherIdentity("dev-l", "v1.5.0", sum2)
-	svc.RecordLauncherIdentity("dev-l", "v1.5.0", sum2)
+	svc.RecordLauncherIdentity("dev-l", "v1.5.0", sum2, "", "")
+	svc.RecordLauncherIdentity("dev-l", "v1.5.0", sum2, "", "")
 	assert.Equal(t, 2, st.count(), "a changed launcher causes exactly one more write")
 
-	svc.RecordLauncherIdentity("dev-l", "", "")
+	svc.RecordLauncherIdentity("dev-l", "", "", "", "")
 	assert.Equal(t, 2, st.count(), "a heartbeat without launcher fields writes nothing")
 	rec, err = st.GetSteward(ctx, "dev-l")
 	require.NoError(t, err)
@@ -97,7 +110,7 @@ func TestRecordLauncherIdentity_WritesOnlyOnChange(t *testing.T) {
 	assert.Equal(t, "v1.5.0", info.LauncherVersion, "the last reported identity stays")
 
 	// A launcher too old to report a version: the pair is replaced as a unit.
-	svc.RecordLauncherIdentity("dev-l", "", sum1)
+	svc.RecordLauncherIdentity("dev-l", "", sum1, "", "")
 	rec, err = st.GetSteward(ctx, "dev-l")
 	require.NoError(t, err)
 	assert.Empty(t, rec.LauncherVersion)
@@ -125,16 +138,16 @@ func TestRecordLauncherIdentity_RewritesAfterInterval(t *testing.T) {
 	svc, st := newLauncherIdentityService(t, "dev-r")
 	sum := strings.Repeat("ab", 32)
 
-	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum)
+	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum, "", "")
 	// Another node records a different launcher for the same steward.
-	require.NoError(t, st.StewardStore.SetLauncherIdentity(ctx, "dev-r", "v9.9.9", strings.Repeat("ef", 32)))
+	require.NoError(t, st.StewardStore.SetLauncherIdentity(ctx, "dev-r", "v9.9.9", strings.Repeat("ef", 32), "", ""))
 
-	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum)
+	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum, "", "")
 	assert.Equal(t, 1, st.count(), "within the interval the cached write stands")
 
 	expireLauncherIdentityState(t, svc, "dev-r")
 
-	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum)
+	svc.RecordLauncherIdentity("dev-r", "v1.4.0", sum, "", "")
 	assert.Equal(t, 2, st.count())
 	rec, err := st.GetSteward(ctx, "dev-r")
 	require.NoError(t, err)
@@ -172,7 +185,7 @@ func TestRecordLauncherIdentity_ValidatesStewardInput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc, st := newLauncherIdentityService(t, "dev-v")
-			svc.RecordLauncherIdentity("dev-v", tt.version, tt.sha)
+			svc.RecordLauncherIdentity("dev-v", tt.version, tt.sha, "", "")
 			assert.Equal(t, tt.wantWrite, st.count() == 1)
 			rec, err := st.GetSteward(ctx, "dev-v")
 			require.NoError(t, err)
@@ -194,10 +207,10 @@ func TestRecordLauncherIdentity_UnknownStewardAndNoStore(t *testing.T) {
 	ctx := context.Background()
 	svc, st := newLauncherIdentityService(t)
 	before := time.Now()
-	svc.RecordLauncherIdentity("ghost", "v1", strings.Repeat("ab", 32))
+	svc.RecordLauncherIdentity("ghost", "v1", strings.Repeat("ab", 32), "", "")
 	assert.Equal(t, 1, st.count())
-	svc.RecordLauncherIdentity("ghost", "v1", strings.Repeat("ab", 32))
-	svc.RecordLauncherIdentity("ghost", "v2", strings.Repeat("cd", 32))
+	svc.RecordLauncherIdentity("ghost", "v1", strings.Repeat("ab", 32), "", "")
+	svc.RecordLauncherIdentity("ghost", "v2", strings.Repeat("cd", 32), "", "")
 	assert.Equal(t, 1, st.count(), "an unknown steward is not retried within the backoff, even with a changed pair")
 
 	svc.launcherIdentityMu.Lock()
@@ -213,7 +226,7 @@ func TestRecordLauncherIdentity_UnknownStewardAndNoStore(t *testing.T) {
 		ID: "ghost", TenantID: "tenant-a", Status: business.StewardStatusActive,
 	}))
 	expireLauncherIdentityState(t, svc, "ghost")
-	svc.RecordLauncherIdentity("ghost", "v2", strings.Repeat("cd", 32))
+	svc.RecordLauncherIdentity("ghost", "v2", strings.Repeat("cd", 32), "", "")
 	assert.Equal(t, 2, st.count())
 	rec, err := st.GetSteward(ctx, "ghost")
 	require.NoError(t, err)
@@ -224,7 +237,7 @@ func TestRecordLauncherIdentity_UnknownStewardAndNoStore(t *testing.T) {
 
 	bare := NewControllerService(logging.NewNoopLogger())
 	require.NoError(t, bare.RegisterSteward("dev-n", "tenant-a", "addr", "active"))
-	bare.RecordLauncherIdentity("dev-n", "v1", strings.Repeat("ab", 32))
+	bare.RecordLauncherIdentity("dev-n", "v1", strings.Repeat("ab", 32), "", "")
 	info, ok := bare.GetStewardInfo("dev-n")
 	require.True(t, ok)
 	assert.Equal(t, "v1", info.LauncherVersion)
@@ -266,7 +279,7 @@ func TestLauncherIdentity_FromDurableRecord(t *testing.T) {
 	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
 		ID: "dev-d", TenantID: "tenant-a", Status: business.StewardStatusActive, Version: "v2.0.1",
 	}))
-	require.NoError(t, st.SetLauncherIdentity(ctx, "dev-d", "v1.4.0", sum))
+	require.NoError(t, st.SetLauncherIdentity(ctx, "dev-d", "v1.4.0", sum, "", ""))
 
 	listed := NewControllerService(logging.NewNoopLogger())
 	listed.SetStewardStore(st)
@@ -301,13 +314,13 @@ func TestRecordLauncherIdentity_InvalidValueKeepsStoredPair(t *testing.T) {
 	sum := strings.Repeat("ab", 32)
 	other := strings.Repeat("cd", 32)
 
-	svc.RecordLauncherIdentity("dev-i", "v1.4.0", sum)
+	svc.RecordLauncherIdentity("dev-i", "v1.4.0", sum, "", "")
 	require.Equal(t, 1, st.count())
 	// Let the next heartbeat write, so only the validation can stop it.
 	expireLauncherIdentityState(t, svc, "dev-i")
 
-	svc.RecordLauncherIdentity("dev-i", "v1 bad", other)
-	svc.RecordLauncherIdentity("dev-i", "v1.5.0", "not-a-hash")
+	svc.RecordLauncherIdentity("dev-i", "v1 bad", other, "", "")
+	svc.RecordLauncherIdentity("dev-i", "v1.5.0", "not-a-hash", "", "")
 	assert.Equal(t, 1, st.count(), "an invalid heartbeat must not write")
 
 	rec, err := st.GetSteward(ctx, "dev-i")
@@ -329,17 +342,17 @@ func TestRecordLauncherIdentity_StoreFailureBacksOff(t *testing.T) {
 	// other than ErrStewardNotFound, so every write for it fails.
 	const badID = "../../dev-f"
 	sum := strings.Repeat("ab", 32)
-	err := st.StewardStore.SetLauncherIdentity(context.Background(), badID, "v1", sum)
+	err := st.StewardStore.SetLauncherIdentity(context.Background(), badID, "v1", sum, "", "")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, business.ErrStewardNotFound)
 
 	for i := 0; i < 5; i++ {
-		svc.RecordLauncherIdentity(badID, "v1", sum)
+		svc.RecordLauncherIdentity(badID, "v1", sum, "", "")
 	}
 	assert.Equal(t, 1, st.count(), "a failing store is tried once per backoff, not per heartbeat")
 
 	expireLauncherIdentityState(t, svc, badID)
-	svc.RecordLauncherIdentity(badID, "v1", sum)
+	svc.RecordLauncherIdentity(badID, "v1", sum, "", "")
 	assert.Equal(t, 2, st.count(), "the write is retried after the backoff")
 	svc.launcherIdentityMu.Lock()
 	assert.True(t, svc.launcherIdentities[badID].failed)
@@ -352,7 +365,7 @@ func TestRecordLauncherIdentity_StoreFailureBacksOff(t *testing.T) {
 func TestRecordLauncherIdentity_RewriteIntervalJittered(t *testing.T) {
 	svc, _ := newLauncherIdentityService(t, "dev-j")
 	before := time.Now()
-	svc.RecordLauncherIdentity("dev-j", "v1", strings.Repeat("ab", 32))
+	svc.RecordLauncherIdentity("dev-j", "v1", strings.Repeat("ab", 32), "", "")
 	after := time.Now()
 
 	want := launcherIdentityRewriteInterval + launcherIdentityRewriteJitter("dev-j")
@@ -394,7 +407,7 @@ func TestLauncherIdentity_EvictedOnDisconnectAndDeregister(t *testing.T) {
 	newer := &registry.StewardConnection{StewardID: "dev-e", ConnectionID: "c2"}
 	require.NoError(t, svc.ResetCapabilities(ctx, older))
 	require.NoError(t, svc.ResetCapabilities(ctx, newer))
-	svc.RecordLauncherIdentity("dev-e", "v1", sum)
+	svc.RecordLauncherIdentity("dev-e", "v1", sum, "", "")
 	require.True(t, cached("dev-e"))
 
 	svc.CapabilityConnectionClosed(older)
@@ -402,10 +415,102 @@ func TestLauncherIdentity_EvictedOnDisconnectAndDeregister(t *testing.T) {
 	svc.CapabilityConnectionClosed(newer)
 	assert.False(t, cached("dev-e"), "closing the live connection evicts the entry")
 
-	svc.RecordLauncherIdentity("dev-d", "v1", sum)
+	svc.RecordLauncherIdentity("dev-d", "v1", sum, "", "")
 	require.True(t, cached("dev-d"))
 	require.NoError(t, svc.UpdateStewardStatus("dev-d", string(business.StewardStatusActive)))
 	assert.True(t, cached("dev-d"), "a non-deregistering status change keeps the entry")
 	require.NoError(t, svc.UpdateStewardStatus("dev-d", string(business.StewardStatusDeregistered)))
 	assert.False(t, cached("dev-d"), "deregistering the steward evicts the entry")
+}
+
+// TestRecordLauncherIdentity_ChangeStatus verifies the launcher change status
+// is independent of the version and hash: it is replaced only by a heartbeat
+// carrying a non-empty state, kept when the state is empty (older steward,
+// transient marker read error), bounded as untrusted input, and an invalid
+// change drops only the change fields.
+func TestRecordLauncherIdentity_ChangeStatus(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newLauncherIdentityService(t, "dev-c")
+	sum := strings.Repeat("ab", 32)
+	get := func() *business.StewardRecord {
+		rec, err := st.GetSteward(ctx, "dev-c")
+		require.NoError(t, err)
+		return rec
+	}
+
+	for i := 0; i < 5; i++ {
+		svc.RecordLauncherIdentity("dev-c", "v1.3.0", sum, "pending", "v1.4.0")
+	}
+	assert.Equal(t, 1, st.count(), "identical heartbeats cause one write")
+	rec := get()
+	assert.Equal(t, "pending", rec.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", rec.LauncherChangeVersion)
+	info, ok := svc.GetStewardInfo("dev-c")
+	require.True(t, ok)
+	assert.Equal(t, "pending", info.LauncherChangeState)
+
+	svc.RecordLauncherIdentity("dev-c", "v1.4.0", sum, "committed", "v1.4.0")
+	assert.Equal(t, 2, st.count(), "a state change causes exactly one more write")
+	assert.Equal(t, "committed", get().LauncherChangeState)
+
+	// An empty state keeps the stored change (identity still updates).
+	svc.RecordLauncherIdentity("dev-c", "v1.5.0", sum, "", "")
+	rec = get()
+	assert.Equal(t, "v1.5.0", rec.LauncherVersion)
+	assert.Equal(t, "committed", rec.LauncherChangeState)
+	assert.Equal(t, "v1.4.0", rec.LauncherChangeVersion)
+	info, _ = svc.GetStewardInfo("dev-c")
+	assert.Equal(t, "committed", info.LauncherChangeState)
+	assert.Equal(t, "v1.5.0", info.LauncherVersion)
+
+	// A heartbeat with nothing at all writes nothing.
+	n := st.count()
+	svc.RecordLauncherIdentity("dev-c", "", "", "", "")
+	assert.Equal(t, n, st.count())
+
+	// An invalid change drops only the change fields: the identity still lands.
+	for _, bad := range [][2]string{
+		{"applied", "v1.4.0"},   // unknown state
+		{"committed", "v1 4"},   // not a semantic version
+		{"committed", "latest"}, // printable but not semantic
+		{"committed", "v1." + strings.Repeat("1", maxVersionLen)}, // over-long
+		{"", "v1.4.0"}, // a version without a state
+	} {
+		svc.RecordLauncherIdentity("dev-c", "v1.6.0", sum, bad[0], bad[1])
+		rec = get()
+		assert.Equal(t, "v1.6.0", rec.LauncherVersion, "%v", bad)
+		assert.Equal(t, "committed", rec.LauncherChangeState, "%v", bad)
+		assert.Equal(t, "v1.4.0", rec.LauncherChangeVersion, "%v", bad)
+		svc.RecordLauncherIdentity("dev-c", "v1.5.0", sum, "", "")
+	}
+
+	// A change-only heartbeat leaves the identity alone.
+	svc.RecordLauncherIdentity("dev-c", "", "", "rolled_back", "v1.7.0")
+	rec = get()
+	assert.Equal(t, "v1.5.0", rec.LauncherVersion)
+	assert.Equal(t, sum, rec.LauncherSHA256)
+	assert.Equal(t, "rolled_back", rec.LauncherChangeState)
+	assert.Equal(t, "v1.7.0", rec.LauncherChangeVersion)
+
+	attrs := FleetDNAAttributes(func() *StewardInfo { i, _ := svc.GetStewardInfo("dev-c"); return i }(), nil)
+	assert.Equal(t, "rolled_back", attrs[FleetLauncherChangeStateAttr])
+	assert.Equal(t, "v1.7.0", attrs[FleetLauncherChangeVersionAttr])
+
+	restarted := NewControllerService(logging.NewNoopLogger())
+	restarted.SetStewardStore(st)
+	require.NoError(t, restarted.LoadFromStorage(ctx))
+	got, ok := restarted.GetStewardInfo("dev-c")
+	require.True(t, ok)
+	assert.Equal(t, "rolled_back", got.LauncherChangeState)
+	assert.Equal(t, "v1.7.0", got.LauncherChangeVersion)
+
+	// A node with no cache for the steward (restart, peer) must not wipe the
+	// durable change when the heartbeat carries only the identity.
+	peer := NewControllerService(logging.NewNoopLogger())
+	peer.SetStewardStore(st)
+	peer.RecordLauncherIdentity("dev-c", "v1.8.0", sum, "", "")
+	rec = get()
+	assert.Equal(t, "v1.8.0", rec.LauncherVersion)
+	assert.Equal(t, "rolled_back", rec.LauncherChangeState)
+	assert.Equal(t, "v1.7.0", rec.LauncherChangeVersion)
 }

@@ -129,6 +129,9 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		HealthReasons:      healthReasonsFromRecord(rec),
 		LauncherVersion:    rec.LauncherVersion,
 		LauncherSHA256:     rec.LauncherSHA256,
+
+		LauncherChangeState:   rec.LauncherChangeState,
+		LauncherChangeVersion: rec.LauncherChangeVersion,
 	}
 	s.attachTamperCodesTo(r.Context(), &info)
 	s.writeSuccessResponse(w, info)

@@ -193,3 +193,31 @@ func TestSQLiteStewardStore_Capabilities_ConcurrentDeclareAndReset(t *testing.T)
 	assert.Equal(t, "conn-B", got.Capabilities.ConnectionID)
 	assert.Equal(t, business.StewardCapabilityPending, got.Capabilities.State)
 }
+
+// TestSQLiteStewardStore_LauncherChange_LegacyRowReadsEmpty covers a stewards
+// table created before the launcher change columns existed: the columns are
+// added with an empty default, the existing row reads back with no change
+// status and the restored columns are writable.
+func TestSQLiteStewardStore_LauncherChange_LegacyRowReadsEmpty(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.RegisterSteward(ctx, testStewardRec("s-legacy-lc")))
+
+	// test-only schema surgery: recreate the pre-change-status shape.
+	for _, col := range []string{"launcher_change_state", "launcher_change_version"} {
+		_, err := store.db.ExecContext(ctx, `ALTER TABLE stewards DROP COLUMN `+col)
+		require.NoError(t, err)
+	}
+	require.NoError(t, backfillStewardColumns(ctx, store.db))
+
+	got, err := store.GetSteward(ctx, "s-legacy-lc")
+	require.NoError(t, err)
+	assert.Empty(t, got.LauncherChangeState)
+	assert.Empty(t, got.LauncherChangeVersion)
+
+	require.NoError(t, store.SetLauncherIdentity(ctx, "s-legacy-lc", "v1", "", "committed", "v2"))
+	got, err = store.GetSteward(ctx, "s-legacy-lc")
+	require.NoError(t, err)
+	assert.Equal(t, "committed", got.LauncherChangeState)
+	assert.Equal(t, "v2", got.LauncherChangeVersion)
+}
