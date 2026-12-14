@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -34,7 +35,10 @@ const (
 	linuxInstallPath = "/usr/local/bin/cfgms-steward"
 	linuxSystemdUnit = "/etc/systemd/system/cfgms-steward.service"
 	linuxServiceName = "cfgms-steward"
-	linuxCACertPath  = "/etc/cfgms/controller-ca.crt"
+	// linuxLauncherGuardUnit is the transient unit the launcher guard runs as
+	// (guardServiceUnit in features/steward/launcherupdate/mechanism_linux.go).
+	linuxLauncherGuardUnit = "cfgms-launcher-guard.service"
+	linuxCACertPath        = "/etc/cfgms/controller-ca.crt"
 	// linuxLogDir is the platform-conventional log directory for the CFGMS steward.
 	// CFGMS_INSTALL_PREFIX is respected for test isolation (see platformLogDir).
 	linuxLogDir = "/var/log/cfgms"
@@ -123,29 +127,16 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 	}
 	// Verify fingerprint before any privileged operations so the caller gets a
 	// clear error without needing to undo partial changes.
-	if caCertPEM != "" && expectedFingerprint != "" {
-		if err := verifyCACertFingerprint(caCertPEM, expectedFingerprint); err != nil {
-			return err
-		}
+	if err := verifyPinnedCACert(caCertPEM, expectedFingerprint); err != nil {
+		return err
 	}
 	if !m.IsElevated() {
 		return fmt.Errorf("install requires root privileges: re-run with sudo")
 	}
 
-	// Stop existing service if running (idempotent: ignore failure if not running).
-	_ = exec.Command("systemctl", "stop", linuxServiceName).Run()
-
-	// A launcher-managed install (steward supervised by cfgms-launcher, staged
-	// under /opt/cfgms/versions/) is what makes the steward upgradeable via the
-	// control plane: the push-upgrade handler execs "cfgms-launcher swap" and
-	// requires the launcher at linuxLauncherPath. A bare direct-service steward
-	// cannot be push-upgraded. The launcher binary ships alongside the steward
-	// binary in the install bundle.
-	launcherSrc := filepath.Join(filepath.Dir(m.binaryPath), linuxLauncherBinaryName)
-	if _, err := os.Stat(launcherSrc); err != nil {
-		return fmt.Errorf("launcher binary %q not found next to the steward binary: %w\n"+
-			"  a launcher-managed install requires %s in the install bundle",
-			launcherSrc, err, linuxLauncherBinaryName)
+	launcherSrc, err := m.prepareInstall()
+	if err != nil {
+		return err
 	}
 
 	ver := version.Short()
@@ -180,11 +171,8 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 	}
 
 	// Write CA cert before registering the service so the service finds it on first start.
-	if caCertPEM != "" {
-		fmt.Printf("Writing CA cert to %s...\n", platformCACertPath())
-		if err := writeCACert(caCertPEM, platformCACertPath()); err != nil {
-			return fmt.Errorf("failed to write CA cert: %w", err)
-		}
+	if err := writeCACertIfSet(caCertPEM, platformCACertPath()); err != nil {
+		return err
 	}
 
 	tokenPath, err := installRegistrationToken(token)
@@ -214,11 +202,60 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 	return nil
 }
 
+// prepareInstall finds the launcher in the install bundle, cancels an
+// in-flight launcher change and stops the running service, before the
+// installer writes anything.
+//
+// A launcher-managed install (steward supervised by cfgms-launcher, staged
+// under /opt/cfgms/versions/) is what makes the steward upgradeable via the
+// control plane: the push-upgrade handler execs "cfgms-launcher swap" and
+// requires the launcher at linuxLauncherPath. A bare direct-service steward
+// cannot be push-upgraded. The launcher binary ships alongside the steward
+// binary in the install bundle.
+func (m *linuxManager) prepareInstall() (string, error) {
+	launcherSrc := filepath.Join(filepath.Dir(m.binaryPath), linuxLauncherBinaryName)
+	if _, err := os.Stat(launcherSrc); err != nil {
+		return "", fmt.Errorf("launcher binary %q not found next to the steward binary: %w\n"+
+			"  a launcher-managed install requires %s in the install bundle",
+			launcherSrc, err, linuxLauncherBinaryName)
+	}
+	if err := cancelLauncherChange(linuxLauncherChangePaths(), stopLinuxLauncherGuard); err != nil {
+		return "", err
+	}
+	// Stop existing service if running (idempotent: ignore failure if not running).
+	_ = exec.Command("systemctl", "stop", linuxServiceName).Run()
+	return launcherSrc, nil
+}
+
+// linuxLauncherChangePaths are the launcher change files of this install
+// (features/steward/launcherupdate, rooted at linuxLauncherRoot).
+func linuxLauncherChangePaths() launcherupdate.Paths {
+	return launcherupdate.Paths{Root: linuxLauncherRoot, LauncherPath: linuxLauncherPath}
+}
+
+// stopLinuxLauncherGuard stops the launcher guard's transient unit; a unit
+// that is not loaded is already stopped.
+func stopLinuxLauncherGuard() error {
+	out, err := exec.Command("systemctl", "stop", linuxLauncherGuardUnit).CombinedOutput()
+	return guardStopResult(out, err)
+}
+
+func guardStopResult(out []byte, err error) error {
+	if err == nil || strings.Contains(string(out), "not loaded") {
+		return nil
+	}
+	return fmt.Errorf("systemctl stop %s: %w: %s", linuxLauncherGuardUnit, err, strings.TrimSpace(string(out)))
+}
+
 // Uninstall stops and removes the systemd service. If purge is true the
 // installed binary is also removed.
 func (m *linuxManager) Uninstall(purge bool) error {
 	if !m.IsElevated() {
 		return fmt.Errorf("uninstall requires root privileges: re-run with sudo")
+	}
+
+	if err := cancelLauncherChange(linuxLauncherChangePaths(), stopLinuxLauncherGuard); err != nil {
+		return err
 	}
 
 	fmt.Println("Stopping service...")
@@ -229,11 +266,8 @@ func (m *linuxManager) Uninstall(purge bool) error {
 	// Ignore disable error — service may not be enabled.
 	_ = exec.Command("systemctl", "disable", linuxServiceName).Run()
 
-	if _, err := os.Stat(linuxSystemdUnit); err == nil {
-		fmt.Printf("Removing %s...\n", linuxSystemdUnit)
-		if err := os.Remove(linuxSystemdUnit); err != nil {
-			return fmt.Errorf("failed to remove systemd unit: %w", err)
-		}
+	if err := removeSystemdUnitFile(linuxSystemdUnit); err != nil {
+		return err
 	}
 
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -254,30 +288,21 @@ func (m *linuxManager) Uninstall(purge bool) error {
 	return nil
 }
 
-// purgeInstalledBinaries removes the launcher binary, its versioned staging
-// layout and the legacy bare-steward binary. Uninstall calls it on purge.
-func (m *linuxManager) purgeInstalledBinaries() error {
-	// Launcher binary + layout (versions/, state.json) for launcher-managed installs.
-	if _, err := os.Stat(linuxLauncherPath); err == nil {
-		fmt.Printf("Removing %s...\n", linuxLauncherPath)
-		if err := os.Remove(linuxLauncherPath); err != nil {
-			return fmt.Errorf("failed to remove launcher: %w", err)
-		}
-	}
-	if _, err := os.Stat(linuxLauncherRoot); err == nil {
-		fmt.Printf("Removing %s...\n", linuxLauncherRoot)
-		if err := os.RemoveAll(linuxLauncherRoot); err != nil {
-			return fmt.Errorf("failed to remove launcher root: %w", err)
-		}
-	}
-	// Legacy bare-steward binary (pre-launcher direct-service installs).
-	if _, err := os.Stat(linuxInstallPath); err == nil {
-		fmt.Printf("Removing %s...\n", linuxInstallPath)
-		if err := os.Remove(linuxInstallPath); err != nil {
-			return fmt.Errorf("failed to remove binary: %w", err)
+// removeSystemdUnitFile removes the unit file at path when it exists.
+func removeSystemdUnitFile(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		fmt.Printf("Removing %s...\n", path)
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("failed to remove systemd unit: %w", err)
 		}
 	}
 	return nil
+}
+
+// purgeInstalledBinaries removes the launcher binary, its versioned staging
+// layout and the legacy bare-steward binary. Uninstall calls it on purge.
+func (m *linuxManager) purgeInstalledBinaries() error {
+	return purgeLauncherInstall(linuxLauncherPath, linuxLauncherRoot, linuxInstallPath)
 }
 
 // Stop stops the systemd service without disabling it. systemctl stop is

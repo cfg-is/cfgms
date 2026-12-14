@@ -139,3 +139,26 @@ func TestWriteCACertWritesReencodedCertificate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, certPEM, string(got))
 }
+
+// TestVerifyPinnedCACert: the fingerprint is checked only when both the CA
+// and the expected fingerprint are given.
+func TestVerifyPinnedCACert(t *testing.T) {
+	certPEM, fingerprint := generateTestCACert(t)
+	require.NoError(t, verifyPinnedCACert(certPEM, fingerprint))
+	require.Error(t, verifyPinnedCACert(certPEM, strings.Repeat("0", 64)))
+	require.NoError(t, verifyPinnedCACert("", fingerprint), "no CA: nothing to pin")
+	require.NoError(t, verifyPinnedCACert(certPEM, ""), "no fingerprint: nothing to pin")
+}
+
+// TestWriteCACertIfSet writes a given CA and writes nothing for an empty one.
+func TestWriteCACertIfSet(t *testing.T) {
+	certPEM, _ := generateTestCACert(t)
+	dest := filepath.Join(t.TempDir(), "etc", "controller-ca.crt")
+	require.NoError(t, writeCACertIfSet("", dest))
+	_, err := os.Stat(dest)
+	require.True(t, os.IsNotExist(err), "an empty CA writes no file")
+	require.NoError(t, writeCACertIfSet(certPEM, dest))
+	_, err = os.Stat(dest)
+	require.NoError(t, err)
+	require.Error(t, writeCACertIfSet("not a certificate", filepath.Join(t.TempDir(), "ca.crt")))
+}

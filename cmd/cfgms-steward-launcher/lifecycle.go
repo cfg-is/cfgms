@@ -83,6 +83,16 @@ type Supervisor struct {
 	// Zero value means no pruning occurs.
 	RetentionPolicy RetentionPolicy
 
+	// executable returns the launcher's own executable path; nil uses
+	// os.Executable. Tests point it at a file they control.
+	executable func() (string, error)
+
+	// launcherHash is the SHA-256 of the launcher's own executable, taken
+	// once when Supervise starts (cacheLauncherHash); launcherHashErr is why
+	// it could not be taken. The launcher commit marker carries it.
+	launcherHash    string
+	launcherHashErr error
+
 	// ServiceRepairInterval is the cadence of the dedicated SCM
 	// service-registration self-repair ticker (#2465), independent of the
 	// supervised child's exit/restart cadence. Zero uses
@@ -213,25 +223,12 @@ func (s *Supervisor) Supervise(ctx context.Context) error {
 	if err := s.normalize(); err != nil {
 		return err
 	}
+	s.cacheLauncherHash()
 
-	// Start the SCM service-registration self-repair ticker (#2465) BEFORE the
-	// supervise loop. It runs in its own goroutine on its own ticker, fully
-	// decoupled from execOnce's blocking child lifecycle, so a registration
-	// deleted out from under a long-running healthy steward is detected and
-	// re-created within one interval rather than not until the next child exit.
-	// repairCtx is cancelled when Supervise returns (any path), stopping the
-	// goroutine. maybeRepairServiceRegistration is a no-op on non-Windows builds.
-	repairInterval := s.ServiceRepairInterval
-	if repairInterval <= 0 {
-		repairInterval = defaultServiceRepairInterval
-	}
-	repairCtx, cancelRepair := context.WithCancel(ctx)
-	defer cancelRepair()
-	go s.runServiceRegistrationRepair(repairCtx, repairInterval, maybeRepairServiceRegistration)
+	// The repair goroutine stops when Supervise returns (any path).
+	stopRepair := s.startServiceRegistrationRepair(ctx)
+	defer stopRepair()
 
-	if s.sleep == nil {
-		s.sleep = sleepWithJitter
-	}
 	l := &superviseLoop{s: s, ctx: ctx, backoff: initialRestartBackoff, rollbacksRemaining: s.MaxRollbackCycles}
 	for {
 		// Never begin (or re-begin) a child launch once shutdown has been
@@ -268,6 +265,23 @@ func (s *Supervisor) Supervise(ctx context.Context) error {
 	}
 }
 
+// startServiceRegistrationRepair starts the SCM service-registration
+// self-repair ticker (#2465) BEFORE the supervise loop. It runs in its own
+// goroutine on its own ticker, fully decoupled from execOnce's blocking child
+// lifecycle, so a registration deleted out from under a long-running healthy
+// steward is detected and re-created within one interval rather than not until
+// the next child exit. The returned function stops the goroutine.
+// maybeRepairServiceRegistration is a no-op on non-Windows builds.
+func (s *Supervisor) startServiceRegistrationRepair(ctx context.Context) context.CancelFunc {
+	repairInterval := s.ServiceRepairInterval
+	if repairInterval <= 0 {
+		repairInterval = defaultServiceRepairInterval
+	}
+	repairCtx, cancelRepair := context.WithCancel(ctx)
+	go s.runServiceRegistrationRepair(repairCtx, repairInterval, maybeRepairServiceRegistration)
+	return cancelRepair
+}
+
 // normalize validates ExtraArgs and fills in the Supervisor defaults.
 func (s *Supervisor) normalize() error {
 	if err := rejectRegtokenValue(s.ExtraArgs); err != nil {
@@ -275,6 +289,9 @@ func (s *Supervisor) normalize() error {
 	}
 	if s.clock == nil {
 		s.clock = realClock{}
+	}
+	if s.sleep == nil {
+		s.sleep = sleepWithJitter
 	}
 	if s.StartupWindow <= 0 {
 		s.StartupWindow = 30 * time.Second
@@ -437,19 +454,26 @@ func (l *superviseLoop) handleHealthy(run childRun) {
 	l.backoff = initialRestartBackoff
 }
 
-// commitVersion marks version as proven: it resets the failure counter, sets
-// the known-good marker to exe's hash and prunes old versions under the state
-// lock, then writes the upgrade-committed flag last so its presence signals a
-// finished commit. It commits nothing when current has moved to another
-// version since the child started.
+// commitVersion runs once the child has stayed up past the startup window. It
+// marks version as proven: it resets the failure counter, sets the known-good
+// marker to exe's hash and prunes old versions under the state lock, then
+// writes the upgrade-committed flag last so its presence signals a finished
+// commit. It commits no steward version when current has moved to another
+// version since the child started. Either way it writes the launcher commit
+// marker when a launcher change is pending.
 func (s *Supervisor) commitVersion(version, exe string) {
 	hash, hashErr := computeBinaryHash(exe)
 	committed := false
-	if err := s.Layout.withStateLock(func() error {
+	lockErr := s.Layout.withStateLock(func() error {
 		committed = s.commitLocked(version, hash, hashErr)
 		return nil
-	}); err != nil {
-		_, _ = fmt.Fprintf(s.Stderr, "launcher: commit version %q: %v\n", version, err)
+	})
+	// The launcher itself stayed up past the startup window whatever became of
+	// the steward version commit (a concurrent swap may have moved current), so
+	// its own commit marker does not depend on it.
+	s.writeLauncherCommit()
+	if lockErr != nil {
+		_, _ = fmt.Fprintf(s.Stderr, "launcher: commit version %q: %v\n", version, lockErr)
 		return
 	}
 	if !committed {

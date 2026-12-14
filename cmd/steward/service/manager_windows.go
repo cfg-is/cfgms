@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/security"
 	"github.com/cfgis/cfgms/pkg/version"
 )
@@ -377,9 +378,8 @@ func runInstallSequence(s installSteps) error {
 // via stageDataFiles. It runs while the existing service is stopped but still
 // defined.
 func (m *windowsManager) stageInstall(launcherSrc, caCertPEM, token string) error {
-	// Create install directory.
-	if err := os.MkdirAll(windowsInstallDir, 0755); err != nil {
-		return fmt.Errorf("failed to create install directory %s: %w", windowsInstallDir, err)
+	if err := prepareInstallDir(); err != nil {
+		return err
 	}
 
 	ver := version.Short()
@@ -404,6 +404,23 @@ func (m *windowsManager) stageInstall(launcherSrc, caCertPEM, token string) erro
 	}
 
 	return stageDataFiles(caCertPEM, token)
+}
+
+// prepareInstallDir creates the install directory and cancels an in-flight
+// launcher change before the installer writes the launcher. The Windows guard
+// mechanism is built in another slice of epic #6896; removing pending.json
+// already makes a running guard leave the fixed path alone.
+func prepareInstallDir() error {
+	if err := os.MkdirAll(windowsInstallDir, 0755); err != nil {
+		return fmt.Errorf("failed to create install directory %s: %w", windowsInstallDir, err)
+	}
+	return cancelLauncherChange(windowsLauncherChangePaths(), nil)
+}
+
+// windowsLauncherChangePaths are the launcher change files of this install
+// (features/steward/launcherupdate, rooted at windowsInstallDir).
+func windowsLauncherChangePaths() launcherupdate.Paths {
+	return launcherupdate.Paths{Root: windowsInstallDir, LauncherPath: windowsLauncherPath}
 }
 
 // stageDataFiles writes the pinned CA cert (when caCertPEM is non-empty) and
@@ -545,28 +562,18 @@ func (m *windowsManager) Uninstall(purge bool) error {
 		return fmt.Errorf("uninstall requires Administrator privileges: right-click the binary and select 'Run as administrator'")
 	}
 
+	if err := cancelLauncherChange(windowsLauncherChangePaths(), nil); err != nil {
+		return err
+	}
+
 	scm, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("failed to connect to Windows Service Control Manager: %w", err)
 	}
 	defer func() { _ = scm.Disconnect() }()
 
-	existing, err := scm.OpenService(windowsServiceName)
-	if err != nil {
-		fmt.Println("Service not registered — nothing to remove.")
-	} else {
-		fmt.Println("Stopping service...")
-		_, _ = existing.Control(svc.Stop)
-		if err := waitForStop(existing, 30*time.Second); err != nil {
-			fmt.Printf("Warning: %v — proceeding anyway\n", err)
-		}
-
-		fmt.Println("Removing service definition...")
-		if err := existing.Delete(); err != nil {
-			_ = existing.Close()
-			return fmt.Errorf("failed to delete service: %w", err)
-		}
-		_ = existing.Close()
+	if err := stopAndDeleteService(scm); err != nil {
+		return err
 	}
 
 	if err := purgeRegistrationToken(purge); err != nil {
@@ -580,6 +587,28 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	}
 
 	fmt.Println("CFGMS Steward uninstalled.")
+	return nil
+}
+
+// stopAndDeleteService stops the steward service and deletes its definition,
+// when it is registered.
+func stopAndDeleteService(scm *mgr.Mgr) error {
+	existing, err := scm.OpenService(windowsServiceName)
+	if err != nil {
+		fmt.Println("Service not registered — nothing to remove.")
+		return nil
+	}
+	defer func() { _ = existing.Close() }()
+	fmt.Println("Stopping service...")
+	_, _ = existing.Control(svc.Stop)
+	if err := waitForStop(existing, 30*time.Second); err != nil {
+		fmt.Printf("Warning: %v — proceeding anyway\n", err)
+	}
+
+	fmt.Println("Removing service definition...")
+	if err := existing.Delete(); err != nil {
+		return fmt.Errorf("failed to delete service: %w", err)
+	}
 	return nil
 }
 
@@ -619,7 +648,10 @@ func (m *windowsManager) purgeInstalledBinaries() error {
 // launcherStateFiles are the files the launcher keeps directly under its root.
 var launcherStateFiles = []string{"state.json", "state.lock", "current.txt", "previous.txt"}
 
-// removeLauncherStateFiles removes the launcher's state files from root and leaves every other file there.
+// removeLauncherStateFiles removes the launcher's state files from root, the
+// launcher change directory root\launchers and the change's incoming temp file
+// next to the launcher (features/steward/launcherupdate; the launcher's fixed
+// path is root\cfgms-steward-launcher.exe), and leaves every other file there.
 func removeLauncherStateFiles(root string) error {
 	for _, stateFile := range launcherStateFiles {
 		p := filepath.Join(root, stateFile)
@@ -630,7 +662,10 @@ func removeLauncherStateFiles(root string) error {
 			}
 		}
 	}
-	return nil
+	return removeLauncherChangeFiles(launcherupdate.Paths{
+		Root:         root,
+		LauncherPath: filepath.Join(root, filepath.Base(windowsLauncherPath)),
+	})
 }
 
 // Stop stops the Windows service and waits for it to reach the Stopped state.

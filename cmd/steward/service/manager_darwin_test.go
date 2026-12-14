@@ -254,3 +254,9 @@ func TestDarwinInstallFilesRejectsInvalidToken(t *testing.T) {
 	_, err := os.Stat(plistPath)
 	assert.True(t, os.IsNotExist(err), "plist must not be written when the token is invalid")
 }
+
+func TestDarwinLauncherChangePaths(t *testing.T) {
+	p := darwinLauncherChangePaths()
+	assert.Equal(t, "/opt/cfgms/launchers/pending.json", p.PendingPath())
+	assert.Equal(t, "/usr/local/bin/.cfgms-launcher.incoming", p.IncomingPath())
+}
