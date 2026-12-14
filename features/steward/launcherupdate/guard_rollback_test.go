@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-// These tests put the previous launcher back at the fixed path, which needs
-// installAtFixedPath. On Windows it is a stub (ErrUnsupported) until the
-// Windows slice of epic #6896 builds it; that slice enables these tests there.
+// These tests put the previous launcher back at the fixed path. They check
+// POSIX modes (the execute bit, chmod, symlinks), so they build off Windows.
+// On Windows the restore through installAtFixedPath is covered by
+// install_windows_test.go and by the cross-platform Place tests that put
+// launchers\previous back.
 
 //go:build !windows
 
