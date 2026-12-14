@@ -224,6 +224,8 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 		{"hidden", `ALTER TABLE stewards ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`},
 		{"health_reasons", `ALTER TABLE stewards ADD COLUMN health_reasons TEXT NOT NULL DEFAULT ''`},
 		{"capabilities", `ALTER TABLE stewards ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''`},
+		{"launcher_version", `ALTER TABLE stewards ADD COLUMN launcher_version TEXT NOT NULL DEFAULT ''`},
+		{"launcher_sha256", `ALTER TABLE stewards ADD COLUMN launcher_sha256 TEXT NOT NULL DEFAULT ''`},
 	})
 }
 
@@ -925,7 +927,9 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			tenant_id            TEXT NOT NULL DEFAULT '',
 			hidden               INTEGER NOT NULL DEFAULT 0,
 			health_reasons       TEXT NOT NULL DEFAULT '',
-			capabilities         TEXT NOT NULL DEFAULT ''
+			capabilities         TEXT NOT NULL DEFAULT '',
+			launcher_version     TEXT NOT NULL DEFAULT '',
+			launcher_sha256      TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_status    ON stewards(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_last_seen ON stewards(last_seen)`,

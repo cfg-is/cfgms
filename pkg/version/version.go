@@ -24,6 +24,13 @@ import (
 // steward client can reference one constant without an import cycle. (Issue #2003)
 const EnvStewardLauncherManaged = "CFGMS_STEWARD_LAUNCHER_MANAGED"
 
+// EnvLauncherVersion is the environment variable the steward launcher sets on
+// its steward child to report the launcher's own build version (version.Short()
+// of the launcher binary). The steward publishes it as the DNA attribute
+// steward.launcher.version so an administrator can see which launcher supervises
+// each steward. Absent under launchers that predate it and under a bare steward.
+const EnvLauncherVersion = "CFGMS_LAUNCHER_VERSION"
+
 // Version information set at build time via ldflags.
 // Default values are used when not overridden during build.
 var (

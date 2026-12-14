@@ -5,9 +5,11 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +54,48 @@ type heartbeatPersistState struct {
 // cannot leave a stale set behind.
 const healthReasonsRecheckInterval = 5 * time.Minute
 
+// launcherIdentityRewriteInterval bounds how long a node trusts that the
+// launcher identity it last wrote is still the durable one. After it elapses
+// the next heartbeat rewrites it, so a steward that changed launcher while
+// attached to another node and changed back cannot leave a stale pair behind.
+const launcherIdentityRewriteInterval = 5 * time.Minute
+
+// launcherIdentityRewriteJitterMax bounds the per-steward offset added to
+// launcherIdentityRewriteInterval, so stewards attached together do not all
+// rewrite their launcher identity in the same second.
+const launcherIdentityRewriteJitterMax = 30 * time.Second
+
+// launcherIdentityRetryBackoff is how long a node waits before retrying a
+// launcher identity write that failed or found no durable record, so a steward
+// with no record or a failing store is not retried on every heartbeat.
+const launcherIdentityRetryBackoff = time.Minute
+
+// launcherIdentityRewriteJitter returns the steward's offset, within
+// ±launcherIdentityRewriteJitterMax, from launcherIdentityRewriteInterval. It
+// is derived from the steward ID (FNV-1a), so it is stable per steward and
+// spread across stewards without a random source.
+var launcherIdentityRewriteJitter = func(stewardID string) time.Duration {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(stewardID)) // hash.Hash.Write never returns an error
+	span := uint64(2*launcherIdentityRewriteJitterMax/time.Millisecond) + 1
+	return time.Duration(h.Sum64()%span)*time.Millisecond - launcherIdentityRewriteJitterMax
+}
+
+// launcherIdentity is a steward's reported launcher version and binary hash.
+type launcherIdentity struct {
+	version string
+	sha256  string
+}
+
+// launcherIdentityState is this node's last persistence attempt for one
+// steward's launcher identity: the pair, whether the write failed (or found no
+// durable record), and when the next write may be attempted.
+type launcherIdentityState struct {
+	identity launcherIdentity
+	failed   bool
+	nextAt   time.Time
+}
+
 // healthReasonsState is the last health reason set this node saw persisted for
 // one steward and when it was last confirmed against the durable record.
 type healthReasonsState struct {
@@ -81,6 +125,12 @@ type ControllerService struct {
 	// heartbeat causes no store write. Own mutex: never held across storage I/O.
 	healthReasonsMu sync.Mutex
 	healthReasons   map[string]healthReasonsState
+
+	// launcherIdentities caches the launcher identity this node last persisted
+	// per steward so a steady heartbeat causes no store write. Own mutex: never
+	// held across storage I/O.
+	launcherIdentityMu sync.Mutex
+	launcherIdentities map[string]launcherIdentityState
 
 	// capConns holds the live connection this node owns for each steward, with
 	// its in-memory capability state (Issue #6310). Own mutex: never held across
@@ -188,6 +238,12 @@ type StewardInfo struct {
 	// HealthReasons mirrors the steward's current health reason set for the
 	// node-local view. The durable record is authoritative; the API reads that.
 	HealthReasons []business.HealthReasonRecord
+
+	// LauncherVersion and LauncherSHA256 are the launcher identity the steward
+	// last reported in a heartbeat (RecordLauncherIdentity), or the durable
+	// record's for an entry built from storage. Empty when none was reported.
+	LauncherVersion string
+	LauncherSHA256  string
 
 	// Tags holds the controller-assigned tags for this steward (Issue #3494).
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
@@ -356,18 +412,10 @@ func (s *ControllerService) LoadFromStorage(ctx context.Context) error {
 		// StewardStore, not to DNA, so a DNA-derived status such as "active" can be
 		// stale after a deregister or revoke. Always prefer the StewardStore status
 		// when it is set. For enrolled-but-never-connected stewards it is the only
-		// source.
-		if sr, ok := stewardStoreByID[deviceID]; ok {
-			if tenantID == "" {
-				tenantID = sr.TenantID
-			}
-			if sr.Status != "" {
-				status = string(sr.Status)
-			}
-			if storedAt.IsZero() {
-				storedAt = sr.RegisteredAt
-			}
-		}
+		// source. The record also carries the last reported version and launcher
+		// identity, so an offline steward shows them after a restart.
+		facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, stewardStoreByID[deviceID])
+		tenantID, status, storedAt = facts.tenantID, facts.status, facts.storedAt
 
 		// Skip devices with no resolvable tenant: inserting a fabricated entry with
 		// empty tenantID violates the no-fabrication contract (Issue #2008).
@@ -382,12 +430,15 @@ func (s *ControllerService) LoadFromStorage(ctx context.Context) error {
 		}
 
 		s.stewards[deviceID] = &StewardInfo{
-			ID:            deviceID,
-			TenantID:      tenantID,
-			DNA:           dna,
-			LastHeartbeat: storedAt,
-			Status:        status,
-			Metrics:       make(map[string]string),
+			ID:              deviceID,
+			TenantID:        tenantID,
+			Version:         facts.version,
+			DNA:             dna,
+			LastHeartbeat:   storedAt,
+			Status:          status,
+			Metrics:         make(map[string]string),
+			LauncherVersion: facts.launcher.version,
+			LauncherSHA256:  facts.launcher.sha256,
 		}
 	}
 
@@ -1155,6 +1206,112 @@ func healthReasonsEqual(a, b []business.HealthReasonRecord) bool {
 	return true
 }
 
+// RecordLauncherIdentity records the launcher identity a steward reported in a
+// heartbeat. Both values are steward-controlled: the version is valid when it
+// is at most maxVersionLen bytes of printable ASCII, the hash when it is 64 hex
+// digits (stored lowercase). The update is all-or-nothing: a heartbeat with a
+// non-empty but invalid value changes nothing. A heartbeat that carries neither
+// (a bare steward, or an older one) also changes nothing, so the last reported
+// identity stays. Otherwise the pair is mirrored onto the registry entry and
+// written to the durable record when it differs from what this node last wrote,
+// or when that write is older than launcherIdentityRewriteInterval (jittered
+// per steward). A failed write, or one that found no durable record, is retried
+// after launcherIdentityRetryBackoff.
+func (s *ControllerService) RecordLauncherIdentity(stewardID, launcherVersion, launcherSHA256 string) {
+	id := launcherIdentity{
+		version: validLauncherVersion(launcherVersion),
+		sha256:  validLauncherSHA256(launcherSHA256),
+	}
+	if (launcherVersion != "" && id.version == "") || (launcherSHA256 != "" && id.sha256 == "") {
+		s.logger.Debug("Dropping heartbeat launcher identity with an invalid value",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+		return
+	}
+	if id == (launcherIdentity{}) {
+		return
+	}
+
+	s.mu.Lock()
+	if info, ok := s.stewards[stewardID]; ok {
+		info.LauncherVersion, info.LauncherSHA256 = id.version, id.sha256
+	}
+	s.mu.Unlock()
+
+	s.persistLauncherIdentity(stewardID, id)
+}
+
+// persistLauncherIdentity writes the launcher identity to the durable record
+// unless this node wrote the same pair and its rewrite time has not come, or a
+// previous attempt failed and its backoff has not elapsed. It must be called
+// without s.mu held.
+func (s *ControllerService) persistLauncherIdentity(stewardID string, id launcherIdentity) {
+	if s.stewardStore == nil {
+		return
+	}
+	now := time.Now()
+	s.launcherIdentityMu.Lock()
+	last, seen := s.launcherIdentities[stewardID]
+	s.launcherIdentityMu.Unlock()
+	if seen && now.Before(last.nextAt) && (last.failed || last.identity == id) {
+		return
+	}
+	next := launcherIdentityState{
+		identity: id,
+		nextAt:   now.Add(launcherIdentityRewriteInterval + launcherIdentityRewriteJitter(stewardID)),
+	}
+	if err := s.stewardStore.SetLauncherIdentity(context.Background(), stewardID, id.version, id.sha256); err != nil {
+		if !errors.Is(err, business.ErrStewardNotFound) {
+			s.logger.Warn("Failed to persist steward launcher identity",
+				"steward_id", logging.SanitizeLogValue(stewardID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		next.failed = true
+		next.nextAt = now.Add(launcherIdentityRetryBackoff)
+	}
+	s.launcherIdentityMu.Lock()
+	if s.launcherIdentities == nil {
+		s.launcherIdentities = make(map[string]launcherIdentityState)
+	}
+	s.launcherIdentities[stewardID] = next
+	s.launcherIdentityMu.Unlock()
+}
+
+// forgetLauncherIdentity drops this node's launcher identity write state for
+// the steward, so the cache does not outlive the steward's connection or
+// registration and the next heartbeat after a reconnect writes through.
+func (s *ControllerService) forgetLauncherIdentity(stewardID string) {
+	s.launcherIdentityMu.Lock()
+	delete(s.launcherIdentities, stewardID)
+	s.launcherIdentityMu.Unlock()
+}
+
+// validLauncherVersion returns v when it is a plausible launcher version
+// (non-empty, at most maxVersionLen bytes, printable ASCII without spaces),
+// otherwise "".
+func validLauncherVersion(v string) string {
+	if len(v) > maxVersionLen {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] <= ' ' || v[i] > '~' {
+			return ""
+		}
+	}
+	return v
+}
+
+// validLauncherSHA256 returns h in lowercase when it is a hex SHA-256 digest
+// (64 hex digits), otherwise "".
+func validLauncherSHA256(h string) string {
+	if len(h) != hex.EncodedLen(sha256.Size) {
+		return ""
+	}
+	if _, err := hex.DecodeString(h); err != nil {
+		return ""
+	}
+	return strings.ToLower(h)
+}
+
 // persistHeartbeat writes last-seen and version to the shared steward store so
 // every controller node reports the same values (Issue #4525). It writes at most
 // once per heartbeatPersistInterval per steward unless the version changed. It
@@ -1543,6 +1700,9 @@ func (s *ControllerService) SetStewardDNA(stewardID string, dna *common.DNA) boo
 // in-memory registry only.
 // Returns an error if the steward is not found.
 func (s *ControllerService) UpdateStewardStatus(stewardID, status string) error {
+	if status == string(business.StewardStatusDeregistered) {
+		s.forgetLauncherIdentity(stewardID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	steward, exists := s.stewards[stewardID]
@@ -1870,28 +2030,17 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 			tenantID = tenantMap[deviceID]
 		}
 
-		var version string
-
 		dna, storedAt, status, dnaRecordTenant := s.latestDNAForFleet(ctx, deviceID)
 
 		// Merge StewardStore data: lifecycle status and tenant are authoritative
 		// sources for enrolled stewards (Issue #3403). The fleet registry is
 		// rewritten on a tenant move (StewardStore.UpdateStewardTenant), so it
-		// ranks ahead of dna_history for tenant resolution.
-		if sr, ok := stewardByID[deviceID]; ok {
-			if tenantID == "" {
-				tenantID = sr.TenantID
-			}
-			if sr.Status != "" {
-				status = string(sr.Status)
-			}
-			// The durable record carries the version persistHeartbeat wrote; a
-			// steward attached to a peer node has no live entry on this node.
-			version = sr.Version
-			if storedAt.IsZero() {
-				storedAt = sr.RegisteredAt
-			}
-		}
+		// ranks ahead of dna_history for tenant resolution. The durable record
+		// carries the version persistHeartbeat and the launcher identity
+		// RecordLauncherIdentity wrote; a steward attached to a peer node has no
+		// live entry on this node.
+		facts := mergeStewardRecord(registryFacts{tenantID: tenantID, status: status, storedAt: storedAt}, stewardByID[deviceID])
+		tenantID, status, storedAt = facts.tenantID, facts.status, facts.storedAt
 
 		// Last resort: the tenant recorded on the DNA history record. This covers
 		// devices that predate the device_tenant migration and have no fleet
@@ -1918,13 +2067,15 @@ func (s *ControllerService) ListFleetStewards(ctx context.Context) []*StewardInf
 		}
 
 		entry := &StewardInfo{
-			ID:            deviceID,
-			TenantID:      tenantID,
-			DNA:           dna,
-			LastHeartbeat: storedAt,
-			Status:        status,
-			Version:       version,
-			Metrics:       make(map[string]string),
+			ID:              deviceID,
+			TenantID:        tenantID,
+			DNA:             dna,
+			LastHeartbeat:   storedAt,
+			Status:          status,
+			Version:         facts.version,
+			Metrics:         make(map[string]string),
+			LauncherVersion: facts.launcher.version,
+			LauncherSHA256:  facts.launcher.sha256,
 		}
 		entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
 		result = append(result, entry)
@@ -2005,17 +2156,60 @@ func (s *ControllerService) fleetTagsCopy(deviceID string, current []string) []s
 	return tagsCopy
 }
 
+// registryFacts are the facts a registry entry built from storage takes from
+// DNA storage and the durable steward record.
+type registryFacts struct {
+	tenantID string
+	status   string
+	storedAt time.Time
+	version  string
+	launcher launcherIdentity
+}
+
+// mergeStewardRecord applies a durable steward record to facts gathered from
+// DNA storage: the record's tenant and registration time fill gaps only, its
+// lifecycle status replaces a DNA-derived one when set, and the version and
+// launcher identity are the record's. A nil record leaves f unchanged.
+func mergeStewardRecord(f registryFacts, sr *business.StewardRecord) registryFacts {
+	if sr == nil {
+		return f
+	}
+	if f.tenantID == "" {
+		f.tenantID = sr.TenantID
+	}
+	if sr.Status != "" {
+		f.status = string(sr.Status)
+	}
+	if f.storedAt.IsZero() {
+		f.storedAt = sr.RegisteredAt
+	}
+	f.version = sr.Version
+	f.launcher = launcherIdentity{version: sr.LauncherVersion, sha256: sr.LauncherSHA256}
+	return f
+}
+
 // FleetVersionAttr is the fleet-index attribute that carries a steward's
 // running version.
 const FleetVersionAttr = "steward.version"
 
+// Fleet-index attributes that carry the identity of the launcher supervising a
+// steward (the steward's features/steward/client.DNAAttrLauncherVersion and
+// DNAAttrLauncherSHA256).
+const (
+	FleetLauncherVersionAttr = "steward.launcher.version"
+	FleetLauncherSHA256Attr  = "steward.launcher.sha256"
+)
+
 // FleetDNAAttributes builds the attribute map the fleet index serves for a
 // steward: the flattened DNA fragments, ctrlTags merged into "tags", and
-// "steward.version" set from info.Version when that is non-empty and no
-// fragment already supplied the key. The steward never publishes its version
-// in a fragment, so StewardInfo.Version (heartbeat, or the durable record) is
-// the single source for the fleet view's running version. The returned map is
-// fresh on every call (nil only when there is nothing to report).
+// "steward.version", "steward.launcher.version" and "steward.launcher.sha256"
+// set from info.Version, info.LauncherVersion and info.LauncherSHA256, each
+// when it is non-empty and no fragment already supplied the key. The steward
+// adds these keys to its local DNA attribute map, which feeds its DNA hash and
+// observe-sweep baseline, but no DNA fragment it publishes carries them; the
+// controller stores only fragments. The heartbeat (or the durable record it was
+// persisted to) is therefore their source. The returned map is fresh on every
+// call (nil only when there is nothing to report).
 func FleetDNAAttributes(info *StewardInfo, ctrlTags []string) map[string]string {
 	if info == nil {
 		return nil
@@ -2027,14 +2221,24 @@ func FleetDNAAttributes(info *StewardInfo, ctrlTags []string) map[string]string 
 	if len(ctrlTags) > 0 {
 		attrs = MergeControllerTags(attrs, ctrlTags)
 	}
-	if info.Version != "" {
-		if _, ok := attrs[FleetVersionAttr]; !ok {
-			if attrs == nil {
-				attrs = make(map[string]string, 1)
-			}
-			attrs[FleetVersionAttr] = info.Version
-		}
+	attrs = setAttrUnlessPresent(attrs, FleetVersionAttr, info.Version)
+	attrs = setAttrUnlessPresent(attrs, FleetLauncherVersionAttr, info.LauncherVersion)
+	return setAttrUnlessPresent(attrs, FleetLauncherSHA256Attr, info.LauncherSHA256)
+}
+
+// setAttrUnlessPresent sets attrs[key] to value when value is non-empty and
+// the key is absent, allocating attrs if needed, and returns attrs.
+func setAttrUnlessPresent(attrs map[string]string, key, value string) map[string]string {
+	if value == "" {
+		return attrs
 	}
+	if _, ok := attrs[key]; ok {
+		return attrs
+	}
+	if attrs == nil {
+		attrs = make(map[string]string, 3)
+	}
+	attrs[key] = value
 	return attrs
 }
 
@@ -2102,9 +2306,13 @@ func (s *ControllerService) DeclareCapabilities(ctx context.Context, conn *regis
 // connection for the same steward is left alone.
 func (s *ControllerService) CapabilityConnectionClosed(conn *registry.StewardConnection) {
 	s.capMu.Lock()
-	defer s.capMu.Unlock()
-	if s.capConns[conn.StewardID] == conn {
+	current := s.capConns[conn.StewardID] == conn
+	if current {
 		delete(s.capConns, conn.StewardID)
+	}
+	s.capMu.Unlock()
+	if current {
+		s.forgetLauncherIdentity(conn.StewardID)
 	}
 }
 

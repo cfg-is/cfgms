@@ -376,6 +376,18 @@ type Heartbeat struct {
 	// Empty when healthy. Steward-controlled, so untrusted at the controller:
 	// bounded by TruncateHealthReasons on send and on receive.
 	Reasons []HealthReason `json:"reasons,omitempty"`
+
+	// LauncherVersion is the build version of the launcher supervising the
+	// steward. Empty for a steward that is not launcher-managed, under a
+	// launcher that predates reporting it, and from older stewards.
+	// Steward-controlled, so untrusted at the controller.
+	LauncherVersion string `json:"launcher_version,omitempty"`
+
+	// LauncherSHA256 is the lowercase hex SHA-256 of the launcher binary. Empty
+	// for a steward that is not launcher-managed, when the binary could not be
+	// read, and from older stewards. Steward-controlled, so untrusted at the
+	// controller.
+	LauncherSHA256 string `json:"launcher_sha256,omitempty"`
 }
 
 // Limits on HealthReason content. Reasons are untrusted input at the controller.

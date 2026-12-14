@@ -240,6 +240,7 @@ func (s *Server) handleResolveSelector(w http.ResponseWriter, r *http.Request) {
 			Status:   res.Status,
 			LastSeen: res.LastHeartbeat,
 		}
+		applyLauncherIdentity(&info, res.DNAAttributes)
 		if len(res.DNAAttributes) > 0 {
 			info.DNA = &DNAInfo{
 				Hostname:     res.Hostname,
