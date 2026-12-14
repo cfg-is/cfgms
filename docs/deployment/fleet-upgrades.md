@@ -431,6 +431,48 @@ with the same four mTLS conditions as the steward binary route, and shares its d
 budgets (one download in flight per steward across both kinds, `steward_binary_download.max_concurrent`
 per node). An unapproved launcher returns 404. There is no anonymous launcher route.
 
+### How a steward replaces its launcher
+
+A steward places a new launcher itself; nothing is asked of the running launcher. The files
+live under the launcher root (`/opt/cfgms` on Linux and macOS, `C:\Program Files\CFGMS` on
+Windows):
+
+| Path | Content |
+|------|---------|
+| `launchers/<version>/` | the verified launcher being placed |
+| `launchers/previous/` | a copy of the launcher that ran before the change |
+| `launchers/pending.json` | the change in progress (target version, SHA-256 of both launchers) |
+| `launchers/commit.json` | written by the new launcher once the steward under it stayed up past the startup window |
+| `launchers/result.json` | how the last change ended: `committed` or `rolled_back` |
+
+On Linux and macOS the steward refuses to place a launcher when the launcher root,
+`launchers/` or `launchers/previous/` is not a directory owned by root, or is writable by group
+or other; the guard makes the same check before it acts.
+
+The steward writes `launchers/pending.json` first. Then it moves the new launcher to the fixed
+path (`/usr/local/bin/cfgms-launcher`, or `C:\Program Files\CFGMS\cfgms-steward-launcher.exe`)
+by a rename on the same volume, after a last SHA-256 check. If the steward stops between the
+two, the change stays pending, and the guard the steward starts at its next start finishes it.
+A guard then finishes the change from outside the steward service, so it survives the service
+restart: the steward binary from its versioned path, run as
+`cfgms-steward launcher-guard` with no other argument. The guard restarts the service and
+waits up to 3 minutes for a commit marker that carries the new launcher's SHA-256. When the
+marker comes, the change is committed. When it does not, the guard puts
+`launchers/previous/` back at the fixed path and restarts the service again, so the steward
+returns under the launcher that worked before.
+
+Only one guard runs per change. A steward that starts while a change is pending starts a
+guard again; that guard does not restart the service and waits a full window of its own.
+
+On Linux the guard runs as the transient systemd unit `cfgms-launcher-guard`
+(`systemd-run --collect`), which ends with the guard. A Linux steward without
+`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher. The Windows
+and macOS mechanisms are not built yet: on those systems a steward refuses to place a
+launcher before it downloads or writes anything.
+
+`cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
+launcher root.
+
 ## Upgrade state machine
 
 Each steward tracks upgrade state independently:

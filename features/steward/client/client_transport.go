@@ -50,6 +50,7 @@ import (
 	"github.com/cfgis/cfgms/features/steward/driftdiff"
 	"github.com/cfgis/cfgms/features/steward/execution"
 	"github.com/cfgis/cfgms/features/steward/factory"
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 	"github.com/cfgis/cfgms/features/steward/operatorroster"
 	stewardtesting "github.com/cfgis/cfgms/features/steward/testing"
@@ -463,6 +464,17 @@ type TransportClient struct {
 	// launcherPathOverride, when non-empty, overrides the compile-time constant
 	// launcher path returned by launcherPath(). Injectable for testing. (Issue #1943)
 	launcherPathOverride string
+
+	// launcherUpdatePathsOverride and launcherGuardSpawnerOverride, when set,
+	// replace launcherupdate.DefaultPaths() and launcherupdate.NewGuardSpawner()
+	// for PlaceLauncher. Injectable for testing (temp dirs, a recording spawner
+	// in place of the OS one-shot facility). Protected by mu.
+	launcherUpdatePathsOverride  *launcherupdate.Paths
+	launcherGuardSpawnerOverride launcherupdate.GuardSpawner
+
+	// launcherPlaceMu serializes PlaceLauncher calls: one launcher placement
+	// at a time per steward process.
+	launcherPlaceMu sync.Mutex
 
 	// launcherIdentityMu guards launcherSHA256 and launcherSHA256Done. The
 	// launcher binary is hashed at most once successfully per process (it cannot
