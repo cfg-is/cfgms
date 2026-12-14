@@ -138,9 +138,10 @@ func stampOperatorPrincipal(metadata map[string]interface{}, createdBy string) {
 // paramPlatformBindings (optional) drive per-device parameter resolution via
 // ResolveParams; when scriptMeta is nil the runtime params are used as-is.
 //
-// requiredAPIScope is the script's stored RequiredAPIScope from ScriptPrivilegeMetadata.
-// When non-empty it is threaded into QueuedExecution.Metadata so the dispatcher can
-// create a JIT relay grant at dispatch time (Issue #1675).
+// requiredAPIScope is the effective permission list of the exact version pin names,
+// read by the caller from that version's stored list (Issue #6900). When non-empty
+// it is threaded into QueuedExecution.Metadata["required_api_scope"] so the
+// dispatcher can create a JIT relay grant at dispatch time (Issue #1675).
 func SynthesizeScriptRun(
 	ctx context.Context,
 	manager *Manager,

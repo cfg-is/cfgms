@@ -15,7 +15,7 @@ Every script runs as SYSTEM on the endpoint. The question this design answers is
 | Revocation | Strong assurance, no tap. Takes effect on the next call, because every call re-reads the grant. Ends the grant's open runs. |
 | Reach | Only the closed route table: begin and end a run, five reads, list and start library scripts, start and read pinned workflow versions. Any other route is refused with `403`. |
 | Tenant | Each run is locked to one tenant, which must be the grant tenant or a descendant. Devices must be in exactly the run tenant. |
-| Content | Only content that passes the evaluator for the exact version: the header declaration or `preapproved_for_automation` must be present in every mode, and the owner tenant's library mode decides the rest. Scripts that require API scopes are never run by a grant. |
+| Content | Only content that passes the evaluator for the exact version: the header declaration or `preapproved_for_automation` must be present in every mode, and the owner tenant's library mode decides the rest. A script version whose effective permission list holds a permission beyond the basic set (one that needs API permissions) is never run by a grant. |
 | Endpoint | The steward verifies the library script signature against its own trusted keys. |
 
 ## Publishing a script version
@@ -89,7 +89,7 @@ At set-up the controller refuses, for every tenant the trigger targets and every
 
 At each fire the one fire-time check asks the same rule for every target tenant. A target tenant in which the owner lost a permission is dropped (`setup_grant_permission_lost`), and so is one in which the rule now refuses it (`setup_grant_not_allowed`). Each drop is recorded and audited like the other target drops and the remaining targets fire. With no target left the fire is refused, with that reason when every tenant was dropped for it and with `no_target` otherwise; a read error refuses the whole fire (`authorization_unavailable`). An allowed fire records the checked list on the run record of the run it starts (`setup_grant_permissions`). Nothing in workflow inputs, variables or an event payload sets it, and a nested run and a run resumed after an approval pause do not carry it.
 
-Not built yet: script runs do not receive API access from a set-up grant. A schedule or trigger, with or without a set-up grant, gives its script runs no API access, and an automation run still refuses a script that requires an API scope.
+Not built yet: script runs do not receive API access from a set-up grant. A schedule or trigger, with or without a set-up grant, gives its script runs no API access, and an automation run still refuses a script version that needs API permissions.
 
 ## Threat model
 

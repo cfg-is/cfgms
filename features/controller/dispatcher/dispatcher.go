@@ -1285,7 +1285,8 @@ func (d *Dispatcher) checkAdhocSigned(signed *controlplaneTypes.SignedCommand) e
 func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecution) (bool, error) {
 	// Issue #1675: create JIT relay grant when the script requires API access.
 	// The scope comes from QueuedExecution.Metadata["required_api_scope"] which is set
-	// by SynthesizeScriptRun from the stored ScriptPrivilegeMetadata — never from runtime input.
+	// by SynthesizeScriptRun from the stored permission list of the pinned script
+	// version — never from runtime input.
 	scope := extractMetaStringSlice(exec.Metadata, "required_api_scope")
 	if len(scope) == 0 || d.grantManager == nil {
 		return false, nil

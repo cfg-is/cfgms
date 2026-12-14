@@ -215,7 +215,7 @@ func TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded(t *testing.T)
 	pin := e.publish(t, "echo v1\n")
 	var broken atomic.Bool
 	broken.Store(true)
-	e.q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
+	e.q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 		if broken.Load() {
 			return nil, errors.New("store unavailable")
 		}

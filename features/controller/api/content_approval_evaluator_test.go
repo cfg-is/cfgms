@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -403,11 +402,11 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, ContentDecisionDenied, d.State)
 	})
-	t.Run("privilege metadata read failure", func(t *testing.T) {
+	t.Run("permission list read failure", func(t *testing.T) {
 		env := newEvalEnv(t)
 		env.setMode(evalMSP, ApprovalModeComment)
 		vs := env.publish(evalMSP, "s1", requestedBody, nil)
-		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys, namespaceFailStore{env.cs, privilegeNamespace})
+		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys, namespaceFailStore{env.cs, "content-permissions-script"})
 		require.NoError(t, err)
 		d, err := ev.Evaluate(ctx, evalMSP, vs, evalMSP)
 		require.Error(t, err)
@@ -499,32 +498,28 @@ func TestContentApprovalEvaluator_SignedNeedsOwnerAndRunTenantKeys(t *testing.T)
 	}
 }
 
-func TestContentApprovalEvaluator_RequiredAPIScopeIsDeniedForAutomation(t *testing.T) {
+// A version whose effective permission list holds an API permission is denied in
+// every mode; a received version (no list set by a person) is evaluated as usual.
+func TestContentApprovalEvaluator_VersionPermissionListDeniesAutomation(t *testing.T) {
 	for _, mode := range []ApprovalMode{ApprovalModeSigned, ApprovalModeApprove, ApprovalModeComment} {
 		env := newEvalEnv(t)
 		env.setMode(evalMSP, mode)
 		vs := env.publish(evalMSP, "s1", requestedBody, nil)
 		env.approve(evalMSP, vs)
+		require.Equal(t, ContentDecisionApproved, env.eval(evalMSP, vs, evalMSP).State, "mode %s: a received version is approved", mode)
 
-		meta, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: "s1", RequiredAPIScope: []string{"steward:read-scripts"}})
-		require.NoError(t, err)
-		require.NoError(t, env.cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
-			Key:  &cfgconfig.ConfigKey{TenantID: evalMSP, Namespace: privilegeNamespace, Name: "s1"},
-			Data: meta, Format: cfgconfig.ConfigFormatJSON, Checksum: "x",
-		}))
-		assert.Equal(t, ContentDecisionDenied, env.eval(evalMSP, vs, evalMSP).State, "mode %s", mode)
+		setScriptPerms(t, env.cs.ConfigStore, evalMSP, vs, "steward:read-scripts")
+		d := env.eval(evalMSP, vs, evalMSP)
+		assert.Equal(t, ContentDecisionDenied, d.State, "mode %s", mode)
+		assert.Contains(t, d.Reason, "not available to automation")
 	}
 
-	// An empty scope list is no scope; another tenant's metadata is not read.
+	// An empty list is the basic set; another tenant's list is not read.
 	env := newEvalEnv(t)
 	env.setMode(evalMSP, ApprovalModeComment)
 	vs := env.publish(evalMSP, "s1", requestedBody, nil)
-	meta, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: "s1", RequiredAPIScope: []string{"x"}})
-	require.NoError(t, err)
-	require.NoError(t, env.cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
-		Key:  &cfgconfig.ConfigKey{TenantID: evalOther, Namespace: privilegeNamespace, Name: "s1"},
-		Data: meta, Format: cfgconfig.ConfigFormatJSON, Checksum: "x",
-	}))
+	setScriptPerms(t, env.cs.ConfigStore, evalMSP, vs)
+	setScriptPerms(t, env.cs.ConfigStore, evalOther, vs, "steward:read-scripts")
 	assert.Equal(t, ContentDecisionApproved, env.eval(evalMSP, vs, evalMSP).State)
 }
 

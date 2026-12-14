@@ -20,11 +20,12 @@ import (
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
-// ScriptPrivilegeMetadata holds controller-side privilege configuration for a library script.
+// ScriptPrivilegeMetadata holds controller-side parameter bindings for a library script.
 // It is stored per-tenant and never included in VersionedScript (steward-visible).
+// What a script version may do through the API is its permission list
+// (perms.go), not this record.
 type ScriptPrivilegeMetadata struct {
 	ScriptID              string            `json:"script_id"`
-	RequiredAPIScope      []string          `json:"required_api_scope,omitempty"`
 	ParamPlatformBindings map[string]string `json:"param_platform_bindings,omitempty"`
 	SetByUserID           string            `json:"set_by_user_id"`
 	SetAt                 time.Time         `json:"set_at"`
@@ -32,7 +33,6 @@ type ScriptPrivilegeMetadata struct {
 
 // SetPrivilegeRequest is the body of PUT /api/v1/scripts/{id}/privilege.
 type SetPrivilegeRequest struct {
-	RequiredAPIScope      []string          `json:"required_api_scope,omitempty"`
 	ParamPlatformBindings map[string]string `json:"param_platform_bindings,omitempty"`
 }
 
@@ -51,7 +51,7 @@ func (s *Server) storePrivilegeMetadata(ctx context.Context, tenantID, scriptID 
 	entry := &cfgconfig.ConfigEntry{
 		Key: &cfgconfig.ConfigKey{
 			TenantID:  tenantID,
-			Namespace: "script-privilege",
+			Namespace: privilegeNamespace,
 			Name:      scriptID,
 		},
 		Data:      data,
@@ -146,8 +146,8 @@ func (s *Server) handleGetScriptLibraryItem(w http.ResponseWriter, r *http.Reque
 
 // handlePutScriptPrivilege handles PUT /api/v1/scripts/{id}/privilege.
 // The PermissionScriptAdmin gate is enforced by requirePermission middleware.
-// Additionally, the caller must hold every scope listed in RequiredAPIScope,
-// and must have steward:read-dna for any ParamPlatformBindings entry.
+// Additionally, the caller must have steward:read-dna for any
+// ParamPlatformBindings entry.
 func (s *Server) handlePutScriptPrivilege(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	id := vars["id"]
@@ -174,23 +174,11 @@ func (s *Server) handlePutScriptPrivilege(w http.ResponseWriter, r *http.Request
 	}
 
 	var req SetPrivilegeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields() // a removed field (required_api_scope) is refused, not ignored
+	if err := dec.Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
 		return
-	}
-
-	// Held-scope ceiling: caller must personally hold every scope they are granting.
-	for _, scope := range req.RequiredAPIScope {
-		if !s.hasPermission(principal, scope) {
-			s.logger.Warn("Scope ceiling violation: caller lacks scope being granted",
-				"caller", logging.SanitizeLogValue(principal.ID),
-				"scope", logging.SanitizeLogValue(scope),
-			)
-			s.writeErrorResponse(w, http.StatusForbidden,
-				fmt.Sprintf("cannot grant scope %q: caller does not hold it", scope),
-				"INSUFFICIENT_PERMISSIONS")
-			return
-		}
 	}
 
 	// DNA path check: any param-platform binding requires steward:read-dna.
@@ -208,7 +196,6 @@ func (s *Server) handlePutScriptPrivilege(w http.ResponseWriter, r *http.Request
 
 	meta := &ScriptPrivilegeMetadata{
 		ScriptID:              id,
-		RequiredAPIScope:      req.RequiredAPIScope,
 		ParamPlatformBindings: req.ParamPlatformBindings,
 		SetByUserID:           principal.ID,
 		SetAt:                 time.Now().UTC(),

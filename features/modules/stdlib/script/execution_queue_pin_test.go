@@ -186,7 +186,9 @@ func TestQueuePin_ChangedPrivilegeScopeRefuses(t *testing.T) {
 	q := f.queue(t)
 	var scope atomic.Value
 	scope.Store([]string{})
-	q.SetPrivilegeScopeLookup(func(_ context.Context, _, _ string) ([]string, error) {
+	var asked atomic.Value
+	q.SetPrivilegeScopeLookup(func(_ context.Context, owner string, pinnedVS *script.VersionedScript) ([]string, error) {
+		asked.Store(owner + "/" + pinnedVS.Metadata.ID + "@" + pinnedVS.Metadata.Version.String())
 		return scope.Load().([]string), nil
 	})
 	q.SetGuardResolver(func(context.Context, string, string) error { return nil })
@@ -200,6 +202,7 @@ func TestQueuePin_ChangedPrivilegeScopeRefuses(t *testing.T) {
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", got[0])
 	require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
 	assert.Nil(t, prep)
+	assert.Equal(t, "msp/clean@1.0.0", asked.Load(), "the lookup reads the pinned owner's exact version")
 }
 
 func TestQueueGuard_FailureAtDequeueAndBeforeDispatchCancel(t *testing.T) {
@@ -363,7 +366,7 @@ func TestQueuePin_UnguardedPinWithAPIScopePrepares(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
+	q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 		return []string{"steward:read-scripts"}, nil
 	})
 	qe := pinned("e1", "msp", vs)
@@ -494,7 +497,7 @@ func pinnedNoAPIAccess(execID, owner string, vs *script.VersionedScript) *script
 }
 
 func TestQueuePin_NoAPIAccessPinRefusesAPIScope(t *testing.T) {
-	noLookup := func(context.Context, string, string) ([]string, error) { return nil, nil }
+	noLookup := func(context.Context, string, *script.VersionedScript) ([]string, error) { return nil, nil }
 	cases := map[string]struct {
 		metadata map[string]interface{}
 		lookup   script.PrivilegeScopeLookup
@@ -504,12 +507,12 @@ func TestQueuePin_NoAPIAccessPinRefusesAPIScope(t *testing.T) {
 			lookup:   noLookup,
 		},
 		"script requires a scope now": {
-			lookup: func(context.Context, string, string) ([]string, error) {
+			lookup: func(context.Context, string, *script.VersionedScript) ([]string, error) {
 				return []string{"steward:read-scripts"}, nil
 			},
 		},
 		"scope lookup fails": {
-			lookup: func(context.Context, string, string) ([]string, error) {
+			lookup: func(context.Context, string, *script.VersionedScript) ([]string, error) {
 				return nil, errors.New("privilege store unavailable")
 			},
 		},
@@ -535,7 +538,7 @@ func TestQueuePin_NoAPIAccessPinWithoutScopeDeliversPinnedVersion(t *testing.T) 
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) { return nil, nil })
+	q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) { return nil, nil })
 	require.NoError(t, q.QueueExecution(pinDevice, pinnedNoAPIAccess("e1", "msp", vs)))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
@@ -634,7 +637,7 @@ func TestQueuePin_StoredPinWithoutAPIAccessRefusesScope(t *testing.T) {
 			f := newPinFixture(t)
 			f.storedPinnedEntry(t, f.put(t, "msp", "clean", "echo ok\n"), extra)
 			q := f.queue(t)
-			q.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
+			q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 				return []string{"steward:read-scripts"}, nil
 			})
 
@@ -672,7 +675,7 @@ func TestQueuePin_DeletedPinnedVersionFailsPrepareWithPinMismatch(t *testing.T) 
 
 func TestPrepareFailure_ClassifiesFinalAndRetryable(t *testing.T) {
 	secret := errors.New("store unavailable: dial db-internal-7: connection refused")
-	lookup := func(context.Context, string, string) ([]string, error) { return nil, secret }
+	lookup := func(context.Context, string, *script.VersionedScript) ([]string, error) { return nil, secret }
 
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "dmg", "echo ok\n")

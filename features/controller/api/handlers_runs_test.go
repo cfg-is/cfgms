@@ -2526,30 +2526,55 @@ func TestPostRunScript_ParametersResolveByPinnedVersionSchema(t *testing.T) {
 	assert.Equal(t, map[string]string{"p": "from-1.0.0"}, queued[0].Parameters)
 }
 
-func TestPostRunScript_RequiredAPIScopeOperatorRunStillPrepares(t *testing.T) {
+// The relay scope of a direct run is the effective permission list of the exact
+// version it pins: a list set on 1.0.0 reaches a run of 1.0.0 and does not leak to a
+// run of 2.0.0, a received version (no list) gets no relay scope, and the operator
+// run of a version with a list still prepares under the automation queue guards.
+func TestPostRunScript_RelayScopeIsThePinnedVersionList(t *testing.T) {
 	server, _, queue := setupRunServer(t, pinStewards())
 	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
 	server.SetPrivilegeStore(cs)
 	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: pinTenant, ParentID: testRootTenantID})
 	require.NoError(t, err)
-	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-	raw, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: "deploy", RequiredAPIScope: []string{"steward:read-scripts"}})
-	require.NoError(t, err)
-	require.NoError(t, cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
-		Key:  &cfgconfig.ConfigKey{TenantID: pinTenant, Namespace: privilegeNamespace, Name: "deploy"},
-		Data: raw, Format: cfgconfig.ConfigFormatJSON,
-	}))
+	v1 := storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
+	storeRunScript(t, server, pinTenant, "deploy", "2.0.0", "echo two\n")
+	setScriptPerms(t, cs, pinTenant, v1, "steward:read-scripts")
 	server.registerAutomationQueueGuards()
 
 	runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"}))
-
 	queued := queue.PeekForDevice("steward-pin")
 	require.Len(t, queued, 1)
+	first := queued[0].ExecutionID
 	assert.Equal(t, []string{"steward:read-scripts"}, queued[0].Metadata["required_api_scope"])
 	assert.Equal(t, "pin-caller", queued[0].Metadata[scriptmodule.MetaOperatorPrincipal])
-
 	prepared := deliverRunScript(t, queue, "steward-pin")
 	assert.Equal(t, "echo one\n", prepared.ScriptContent)
+
+	runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "2.0.0"}))
+	var second *scriptmodule.QueuedExecution
+	for _, qe := range queue.PeekForDevice("steward-pin") {
+		if qe.ExecutionID != first {
+			second = qe
+		}
+	}
+	require.NotNil(t, second)
+	_, hasScope := second.Metadata["required_api_scope"]
+	assert.False(t, hasScope, "a received version's run carries no relay scope; 1.0.0's list does not leak")
+}
+
+// A permission list that cannot be read refuses the run; nothing is queued.
+func TestPostRunScript_PermissionListReadFailureRefused(t *testing.T) {
+	server, manager, queue := setupRunServer(t, pinStewards())
+	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	server.SetPrivilegeStore(namespaceFailStore{ConfigStore: cs, namespace: "content-permissions-script"})
+	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: pinTenant, ParentID: testRootTenantID})
+	require.NoError(t, err)
+	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
+
+	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"})
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assertNoRunCreated(t, manager)
+	assert.Zero(t, queue.GetTotalQueueDepth())
 }
 
 // damageStoredRunScript rewrites one stored library object through the real config
@@ -2893,21 +2918,16 @@ func TestPostRunCommand_ParentTenantTargetsChildTenantSteward(t *testing.T) {
 }
 
 // storeAPIScopedRunScript stores script namedRunScript 1.0.0 in tenantID's library and,
-// when scope is not empty, its privilege metadata declaring that required API scope.
+// when scope is not empty, sets that permission list on the version.
 func storeAPIScopedRunScript(t *testing.T, server *Server, tenantID string, scope []string) {
 	t.Helper()
-	storeRunScript(t, server, tenantID, namedRunScript, "1.0.0", "echo check\n")
+	vs := storeRunScript(t, server, tenantID, namedRunScript, "1.0.0", "echo check\n")
 	if len(scope) == 0 {
 		return
 	}
 	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
 	server.SetPrivilegeStore(cs)
-	raw, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: namedRunScript, RequiredAPIScope: scope})
-	require.NoError(t, err)
-	require.NoError(t, cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
-		Key:  &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: privilegeNamespace, Name: namedRunScript},
-		Data: raw, Format: cfgconfig.ConfigFormatJSON,
-	}))
+	setScriptPerms(t, cs, tenantID, vs, scope...)
 }
 
 // TestPostRunScript_TenantCallerTargetsChildTenantSteward: a library script run by a

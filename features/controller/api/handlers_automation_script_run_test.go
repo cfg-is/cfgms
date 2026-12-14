@@ -596,18 +596,15 @@ func TestValidateGrantParams(t *testing.T) {
 	assert.False(t, paramMatchesType("bool", "yes please"))
 }
 
-// [REQUIRED TEST] A script with a non-empty RequiredAPIScope is refused under a grant,
-// both when the run is requested and, if the privilege metadata changes after the
-// evaluation, when the queue prepares the command.
-func TestAutomationScriptRun_RequiredAPIScopeRefused(t *testing.T) {
+// [REQUIRED TEST] A version whose effective permission list holds an API permission
+// is refused under a grant, both when the run is requested and, if the list is set
+// after the evaluation, when the queue prepares the command. A received version runs.
+func TestAutomationScriptRun_VersionPermissionListRefused(t *testing.T) {
 	storeScope := func(t *testing.T, f *scriptRunFixture, owner, id string) {
 		t.Helper()
-		raw, err := json.Marshal(ScriptPrivilegeMetadata{ScriptID: id, RequiredAPIScope: []string{"read:devices"}})
+		vs, err := f.repo.GetForTenant(owner, id, "")
 		require.NoError(t, err)
-		require.NoError(t, f.cs.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
-			Key:  &cfgconfig.ConfigKey{TenantID: owner, Namespace: privilegeNamespace, Name: id},
-			Data: raw, Format: cfgconfig.ConfigFormatJSON,
-		}))
+		setScriptPerms(t, f.cs, owner, vs, "steward:read-scripts")
 	}
 
 	t.Run("at the route", func(t *testing.T) {

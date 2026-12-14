@@ -514,19 +514,18 @@ func TestHandleGetScriptLibraryItem_NotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
-// TestHandlePutScriptPrivilege_ScopeNotHeldByCallerReturns403 is a REQUIRED acceptance test.
-// Even when the caller has PermissionScriptAdmin, granting a scope they don't hold must return 403.
-func TestHandlePutScriptPrivilege_ScopeNotHeldByCallerReturns403(t *testing.T) {
+// The per-script API scope is gone (Issue #6900): what a version may do is its
+// permission list. A body that still names required_api_scope is refused, never
+// silently ignored, and nothing is stored.
+func TestHandlePutScriptPrivilege_RemovedScopeFieldRefused(t *testing.T) {
 	server, repo := setupScriptLibraryServer(t)
-	// Caller has script:admin but NOT config:push.
-	principal := runPrincipal("admin-caller", []string{"script:admin"}, "test-tenant")
-
+	principal := runPrincipal("admin-caller", []string{"script:admin", "steward:read-scripts"}, "test-tenant")
 	seedLibraryScript(t, repo, "priv-test", "Priv Test")
 
-	body := `{"required_api_scope": ["config:push"]}`
-	rec := putScriptPrivilege(t, server, principal, "priv-test", body)
-
-	assert.Equal(t, http.StatusForbidden, rec.Code, "must return 403 when granting scope caller does not hold")
+	rec := putScriptPrivilege(t, server, principal, "priv-test", `{"required_api_scope": ["steward:read-scripts"]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	_, err := server.loadPrivilegeMetadata(context.Background(), "test-tenant", "priv-test")
+	assert.True(t, configMissing(err), "nothing is stored: %v", err)
 }
 
 // TestHandlePutScriptPrivilege_DNAPathWithoutReadDNAReturns403 is a REQUIRED acceptance test.
@@ -544,16 +543,14 @@ func TestHandlePutScriptPrivilege_DNAPathWithoutReadDNAReturns403(t *testing.T) 
 	assert.Equal(t, http.StatusForbidden, rec.Code, "must return 403 when binding DNA paths without steward:read-dna")
 }
 
-// TestHandlePutScriptPrivilege_AllowedWhenCallerHoldsScopes verifies successful privilege update.
-func TestHandlePutScriptPrivilege_AllowedWhenCallerHoldsScopes(t *testing.T) {
+// TestHandlePutScriptPrivilege_AllowedWithEmptyBody verifies a successful privilege update.
+func TestHandlePutScriptPrivilege_AllowedWithEmptyBody(t *testing.T) {
 	server, repo := setupScriptLibraryServer(t)
-	// Caller has script:admin AND steward:read-scripts.
-	principal := runPrincipal("admin-caller", []string{"script:admin", "steward:read-scripts"}, "test-tenant")
+	principal := runPrincipal("admin-caller", []string{"script:admin"}, "test-tenant")
 
 	seedLibraryScript(t, repo, "ok-priv", "OK Priv")
 
-	body := `{"required_api_scope": ["steward:read-scripts"]}`
-	rec := putScriptPrivilege(t, server, principal, "ok-priv", body)
+	rec := putScriptPrivilege(t, server, principal, "ok-priv", `{}`)
 
 	require.Equal(t, http.StatusOK, rec.Code)
 
@@ -591,7 +588,7 @@ func TestHandlePutScriptPrivilege_TenantIsolation(t *testing.T) {
 	require.Equal(t, http.StatusOK, recA.Code)
 
 	// Tenant B sets privilege with different data.
-	recB := putScriptPrivilege(t, server, principalB, "shared-id", `{"required_api_scope": []}`)
+	recB := putScriptPrivilege(t, server, principalB, "shared-id", `{"param_platform_bindings": {}}`)
 	require.Equal(t, http.StatusOK, recB.Code)
 }
 
@@ -766,9 +763,9 @@ func TestScriptLibrary_EmptyTenantRefused(t *testing.T) {
 func TestScriptLibrary_PrivilegePersists(t *testing.T) {
 	server, repo, store := setupTenantScriptLibraryServer(t)
 	seedTenantLibraryScript(t, repo, "tenant-a", "priv-script", "Priv")
-	principal := runPrincipal("admin-a", []string{"script:admin", "steward:read-scripts"}, "tenant-a")
+	principal := runPrincipal("admin-a", []string{"script:admin", "steward:read-dna"}, "tenant-a")
 
-	rec := putScriptPrivilege(t, server, principal, "priv-script", `{"required_api_scope": ["steward:read-scripts"]}`)
+	rec := putScriptPrivilege(t, server, principal, "priv-script", `{"param_platform_bindings": {"os_version": "OS.Version"}}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	entry, err := store.GetConfig(context.Background(), &cfgconfig.ConfigKey{
@@ -777,6 +774,6 @@ func TestScriptLibrary_PrivilegePersists(t *testing.T) {
 	require.NoError(t, err, "privilege metadata must persist under the caller's tenant")
 	var meta ScriptPrivilegeMetadata
 	require.NoError(t, json.Unmarshal(entry.Data, &meta))
-	assert.Equal(t, []string{"steward:read-scripts"}, meta.RequiredAPIScope)
+	assert.Equal(t, map[string]string{"os_version": "OS.Version"}, meta.ParamPlatformBindings)
 	assert.Equal(t, "priv-script", meta.ScriptID)
 }

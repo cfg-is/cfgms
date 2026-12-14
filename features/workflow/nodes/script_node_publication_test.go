@@ -489,7 +489,7 @@ func (f *publishedFixture) dequeuePublished(t *testing.T, step workflow.Step) *s
 
 func TestPublished_StepOfScriptRequiringAPIScopeIsRefusedAtPrepare(t *testing.T) {
 	f := newPublishedFixture(t)
-	f.queue.SetPrivilegeScopeLookup(func(context.Context, string, string) ([]string, error) {
+	f.queue.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 		return []string{"steward:read-scripts"}, nil
 	})
 	entry := f.dequeuePublished(t, publishedStep("collect", "inventory"))

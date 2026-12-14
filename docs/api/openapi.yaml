@@ -1025,6 +1025,172 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /scripts/{id}/versions/{version}/permissions:
+    get:
+      summary: Read the permission list of one script version
+      description: >-
+        Requires script:admin at strong assurance; no presence tap. The version is
+        resolved from the caller's tenant library, then its ancestors; the nearest
+        library holding the id wins. set_by and set_at are present only for state
+        edited and only when the version is in the caller's own library. revision is
+        0 when no record is stored. The effective list is the most a run can get;
+        the controller relay still applies its own refusal lists on every call.
+      operationId: getScriptVersionPermissions
+      tags:
+        - Scripts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Script id
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+        - name: version
+          in: path
+          required: true
+          description: Exact script version
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The version's permission list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptVersionPermissionsEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: >-
+            INSUFFICIENT_PERMISSIONS (missing script:admin) or NO_TENANT_SCOPE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            NOT_FOUND: unknown script or version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: >-
+            INTERNAL_ERROR: the stored list of the version is damaged
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: the library or the list cannot be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      summary: Replace the permission list of one script version
+      description: >-
+        Requires script:admin at strong assurance and a presence tap. A person only
+        (web session, cfg bearer or mTLS admin certificate); an API key, relay or
+        grant principal is refused with 403 INSUFFICIENT_PERMISSIONS. Only a version
+        in the caller's own tenant library; a version shared down from an ancestor is
+        404. Checks run in order: approval_hash must be the version's current one
+        (409 VERSION_CHANGED); every id must be a known permission (422
+        PERMISSIONS_NOT_SETTABLE); then under a compare-and-set of the stored record
+        revision must match (409 PERMISSIONS_CHANGED) and the editor must hold every
+        item added relative to the items currently approved on that version (403
+        INSUFFICIENT_PERMISSIONS naming the item). Items are stored sorted and
+        de-duplicated; an empty list is allowed. Every edit by an authenticated
+        caller with a tenant is audited as content_permissions.set: success for an
+        accepted edit (stored once, before the change) and denied with its code for
+        every refusal. A write that fails after the success event is followed by a
+        denied PERMISSIONS_CHANGED or an error STORE_FAILED event. Each event is
+        stored before the answer; when it cannot be stored the answer is 500
+        AUDIT_UNAVAILABLE and nothing changes.
+      operationId: setScriptVersionPermissions
+      tags:
+        - Scripts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Script id
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+        - name: version
+          in: path
+          required: true
+          description: Exact script version
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScriptVersionPermissionsRequest'
+      responses:
+        '200':
+          description: The stored list, state edited, revision incremented
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptVersionPermissionsEnvelope'
+        '400':
+          description: >-
+            INVALID_REQUEST (invalid JSON or an unknown field) or MISSING_FIELDS (approval_hash missing)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: >-
+            INSUFFICIENT_PERMISSIONS (missing script:admin, a caller that is not a person, or an added item the editor does not hold) or NO_TENANT_SCOPE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: >-
+            NOT_FOUND: unknown version, or a version owned by an ancestor tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            VERSION_CHANGED (approval_hash is not the current one) or PERMISSIONS_CHANGED (revision does not match the stored record)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: >-
+            PERMISSIONS_NOT_SETTABLE: an id is not a known permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: >-
+            AUDIT_UNAVAILABLE (the audit event could not be stored) or STORE_FAILED (the list could not be stored, or the stored list is damaged); nothing changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            SERVICE_UNAVAILABLE: the library or the list cannot be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /runs/script:
     post:
       summary: Run a library script on matched stewards
@@ -5089,6 +5255,52 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/ScriptPublishResponse'
+        timestamp:
+          type: string
+          format: date-time
+
+    ScriptVersionPermissionsRequest:
+      type: object
+      required: [items, approval_hash]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: {type: string}
+          description: Permission ids; an empty list is allowed
+        approval_hash:
+          type: string
+          description: The version's current approval hash, as read
+        revision:
+          type: integer
+          description: Revision of the stored record as read; 0 when there is none
+    ScriptVersionPermissions:
+      type: object
+      properties:
+        script_id: {type: string}
+        version: {type: string}
+        state:
+          type: string
+          enum: [edited, received]
+        items:
+          type: array
+          items: {type: string}
+        basic_set:
+          type: array
+          items: {type: string}
+        effective:
+          type: array
+          items: {type: string}
+          description: Person-set items (when bound to the current approval hash) together with the basic set
+        set_by: {type: string, description: Only for state edited in the caller's own library}
+        set_at: {type: string, format: date-time, description: Only for state edited in the caller's own library}
+        revision: {type: integer}
+        approval_hash: {type: string}
+    ScriptVersionPermissionsEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ScriptVersionPermissions'
         timestamp:
           type: string
           format: date-time

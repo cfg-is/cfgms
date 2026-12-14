@@ -165,11 +165,13 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"DELETE", "/api/v1/runs/test-run-id", "steward:execute-scripts"},
 	{"POST", "/api/v1/stewards/test-steward-id/scripts/executions/test-execution-id/retry", "steward:execute-scripts"},
 	// Strong-credential floor for script library administration (Issue #3687) -
-	// all three routes share script:admin, so all three must appear here for the
+	// every route under script:admin must appear here for the
 	// parity check to verify the full set (mirrors registration:approve above).
 	{"GET", "/api/v1/scripts", "script:admin"},
 	{"GET", "/api/v1/scripts/test-script-id", "script:admin"},
 	{"PUT", "/api/v1/scripts/test-script-id/privilege", "script:admin"},
+	{"GET", "/api/v1/scripts/test-script-id/versions/1.0.0/permissions", "script:admin"},
+	{"PUT", "/api/v1/scripts/test-script-id/versions/1.0.0/permissions", "script:admin"},
 	// Publishing a script version into the tenant library (Epic #6537): strong, tapped.
 	{"POST", "/api/v1/scripts", "script:publish"},
 	{"POST", "/api/v1/scripts/test-script-id/versions", "script:publish"},
