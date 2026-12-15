@@ -84,3 +84,27 @@ func TestNewStagingDir_SharedWithUser_ForeignUserFails(t *testing.T) {
 		})
 	}
 }
+
+// sharedStagingFixture returns a staging base and a logged_in_user account
+// for the cross-platform shared-directory contract test.
+func sharedStagingFixture(t *testing.T) (string, *ExecutionUser) {
+	t.Helper()
+	return reachableBase(t), shareTestUser(t)
+}
+
+// assertUserReadOnly asserts that runAs can read path but not change it: a
+// directory stays the steward's with mode 0755, a file (written without an
+// execute bit) is runAs's with mode 0400.
+func assertUserReadOnly(t *testing.T, path string, runAs *ExecutionUser) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	owner, mode := statOwner(t, path)
+	if info.IsDir() {
+		assert.Equal(t, uint32(os.Geteuid()), owner, "owner of %s", path)
+		assert.Equal(t, os.FileMode(0o755), mode, "mode of %s", path)
+		return
+	}
+	assert.Equal(t, uint32(runAs.UID), owner, "owner of %s", path)
+	assert.Equal(t, os.FileMode(0o400), mode, "mode of %s", path)
+}

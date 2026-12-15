@@ -138,6 +138,7 @@ func rowWith(t *testing.T, out, needle string) string {
 }
 
 func TestWorkflowTriggerList_PrintsStatusAndNextRun(t *testing.T) {
+	ciReportOnFailure(t)
 	next := time.Date(2030, 5, 6, 7, 8, 9, 0, time.FixedZone("x", 3600))
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{
 		"triggers": []any{
@@ -169,6 +170,7 @@ func TestWorkflowTriggerList_PrintsStatusAndNextRun(t *testing.T) {
 }
 
 func TestWorkflowTriggerList_SortedByNameThenID(t *testing.T) {
+	ciReportOnFailure(t)
 	mk := func(id, name string) map[string]any {
 		return map[string]any{"id": id, "name": name, "type": "webhook", "status": "active", "workflow_name": "w"}
 	}
@@ -186,6 +188,7 @@ func TestWorkflowTriggerList_SortedByNameThenID(t *testing.T) {
 }
 
 func TestWorkflowTriggerDisable_PostsDisableAndPrintsStatus(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Run("status from response", func(t *testing.T) {
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK,
 			map[string]string{"message": "Trigger disabled successfully", "trigger_id": "trg-1", "status": "inactive"}))
@@ -210,6 +213,7 @@ func TestWorkflowTriggerDisable_PostsDisableAndPrintsStatus(t *testing.T) {
 }
 
 func TestWorkflowTriggerEnable_PostsEnableAndPrintsStatus(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Run("status from response", func(t *testing.T) {
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK,
 			map[string]string{"message": "Trigger enabled successfully", "trigger_id": "trg-1", "status": "active"}))
@@ -238,6 +242,7 @@ func executionsBody(execs ...any) map[string]any {
 }
 
 func TestWorkflowTriggerExecutions_PrintsWorkflowExecutionID(t *testing.T) {
+	ciReportOnFailure(t)
 	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	end := start.Add(time.Minute)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, executionsBody(
@@ -264,6 +269,7 @@ func TestWorkflowTriggerExecutions_PrintsWorkflowExecutionID(t *testing.T) {
 }
 
 func TestWorkflowTriggerExecutions_LimitHandling(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Run("default is 50", func(t *testing.T) {
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, executionsBody()))
 		_, err := runTriggerCmd(t, "workflow", "trigger", "executions", "trg-1", "--url", ts.URL)
@@ -282,6 +288,7 @@ func TestWorkflowTriggerExecutions_LimitHandling(t *testing.T) {
 }
 
 func TestWorkflowTriggerShow_PrintsFields(t *testing.T) {
+	ciReportOnFailure(t)
 	next := time.Date(2030, 5, 6, 7, 8, 9, 0, time.UTC)
 	last := next.Add(-24 * time.Hour)
 
@@ -326,6 +333,7 @@ func TestWorkflowTriggerShow_PrintsFields(t *testing.T) {
 }
 
 func TestWorkflowTriggerCmd_HelpListsVerbs(t *testing.T) {
+	ciReportOnFailure(t)
 	out, err := runTriggerCmd(t, "workflow", "trigger", "--help")
 	require.NoError(t, err)
 	_, after, found := strings.Cut(out, "Available Commands:\n")
@@ -350,6 +358,7 @@ func TestWorkflowTriggerCmd_HelpListsVerbs(t *testing.T) {
 }
 
 func TestWorkflowTrigger_NotFoundNamesID(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, verb := range []string{"show", "executions"} {
 		t.Run(verb, func(t *testing.T) {
 			ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusNotFound, triggerNotFoundBody()))
@@ -361,6 +370,7 @@ func TestWorkflowTrigger_NotFoundNamesID(t *testing.T) {
 }
 
 func TestWorkflowTrigger_ErrorStatuses(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := []struct {
 		status int
 		body   map[string]any
@@ -400,6 +410,7 @@ func triggerVerbArgs(verb, url string) []string {
 }
 
 func TestWorkflowTrigger_ReasonPhraseIsFiltered(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		conn, buf, err := w.(http.Hijacker).Hijack()
 		if !assert.NoError(t, err) {
@@ -417,6 +428,7 @@ func TestWorkflowTrigger_ReasonPhraseIsFiltered(t *testing.T) {
 }
 
 func TestWorkflowTrigger_EmptyCollections(t *testing.T) {
+	ciReportOnFailure(t)
 	bodies := map[string]string{"null": `{"count":0,"TOKEN":null}`, "missing key": `{"count":0}`}
 	for name, body := range bodies {
 		for _, c := range []struct{ verb, key, want string }{
@@ -442,6 +454,7 @@ func TestWorkflowTrigger_EmptyCollections(t *testing.T) {
 }
 
 func TestWorkflowTrigger_SizeCaps(t *testing.T) {
+	ciReportOnFailure(t)
 	const limit = 16
 	t.Run("a body of exactly the cap decodes", func(t *testing.T) {
 		var out map[string]string
@@ -468,6 +481,7 @@ func TestWorkflowTrigger_SizeCaps(t *testing.T) {
 }
 
 func TestWorkflowTriggerShow_RefusesAnotherObject(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK,
 		map[string]string{"status": "healthy", "timestamp": "2030-01-02T03:04:05Z", "service": "workflow-trigger-api"}))
 	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "health", "--url", ts.URL)
@@ -477,6 +491,7 @@ func TestWorkflowTriggerShow_RefusesAnotherObject(t *testing.T) {
 }
 
 func TestWorkflowTrigger_BidiAndInvisibleCharactersAreReplaced(t *testing.T) {
+	ciReportOnFailure(t)
 	const bad = "\u202e"
 	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	assertClean := func(t *testing.T, out string) {
@@ -511,6 +526,7 @@ func TestWorkflowTrigger_BidiAndInvisibleCharactersAreReplaced(t *testing.T) {
 }
 
 func TestWorkflowTrigger_MalformedJSON(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write([]byte(`{"triggers": [`))
 		assert.NoError(t, err)
@@ -521,6 +537,7 @@ func TestWorkflowTrigger_MalformedJSON(t *testing.T) {
 }
 
 func TestWorkflowTrigger_ControlCharactersNeverReachTheTerminal(t *testing.T) {
+	ciReportOnFailure(t)
 	esc := "\x1b[31mred"
 	start := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 
@@ -575,6 +592,7 @@ func triggerAnswer(t *testing.T) http.HandlerFunc {
 }
 
 func TestWorkflowTrigger_IDEscapedInPath(t *testing.T) {
+	ciReportOnFailure(t)
 	verbs := []struct{ verb, suffix string }{{"show", ""}, {"executions", "/executions"}, {"disable", "/disable"}, {"enable", "/enable"}}
 
 	for _, v := range verbs {
@@ -608,6 +626,7 @@ func TestWorkflowTrigger_IDEscapedInPath(t *testing.T) {
 }
 
 func TestWorkflowTriggerList_RejectsArguments(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, triggerAnswer(t))
 	_, err := runTriggerCmd(t, "workflow", "trigger", "list", "extra", "--url", ts.URL)
 	require.Error(t, err)
@@ -615,6 +634,7 @@ func TestWorkflowTriggerList_RejectsArguments(t *testing.T) {
 }
 
 func TestWorkflowTriggerEnable_AnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, tc := range []struct{ id, path string }{
 		{"trg-1", "/api/v1/triggers/trg-1/enable"},
 		{"my trigger", "/api/v1/triggers/my%20trigger/enable"},
@@ -637,6 +657,7 @@ func testWorkflowTriggerEnableAnswersPresenceChallenge(t *testing.T, id, path st
 }
 
 func TestTriggerTime_NilAndZeroPrintDash(t *testing.T) {
+	ciReportOnFailure(t)
 	var zero time.Time
 	assert.Equal(t, "-", triggerTime(nil))
 	assert.Equal(t, "-", triggerTime(&zero))

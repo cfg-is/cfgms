@@ -25,6 +25,7 @@ func makeJunction(t *testing.T, link, target string) {
 }
 
 func TestTakeOverForRepair_TakesTreeOwnedByNonAdmin(t *testing.T) {
+	ciReportOnFailure(t)
 	root := filepath.Join(t.TempDir(), "data")
 	sub := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(sub, 0755))
@@ -52,13 +53,14 @@ func TestTakeOverForRepair_TakesTreeOwnedByNonAdmin(t *testing.T) {
 		assert.True(t, protected, p)
 		assert.ElementsMatch(t, []string{sidSystem, sidAdministrators}, sids, p)
 	}
-	require.NoError(t, checkTree(root, true))
+	require.NoError(t, checkTree(root, daclIsAdminOnly))
 	got, err := os.ReadFile(file)
 	require.NoError(t, err)
 	assert.Equal(t, "pem-bytes", string(got))
 }
 
 func TestTakeOverForRepair_LinksToOutsideAreNotFollowed(t *testing.T) {
+	ciReportOnFailure(t)
 	outside := t.TempDir()
 	targetFile := filepath.Join(outside, "target.txt")
 	require.NoError(t, os.WriteFile(targetFile, []byte("outside"), 0644))
@@ -101,6 +103,7 @@ func TestTakeOverForRepair_LinksToOutsideAreNotFollowed(t *testing.T) {
 }
 
 func TestTakeOverForRepair_NeverTouchesPathsOutsideRoots(t *testing.T) {
+	ciReportOnFailure(t)
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
 	sibling := filepath.Join(base, "sibling")
@@ -126,6 +129,7 @@ func TestTakeOverForRepair_NeverTouchesPathsOutsideRoots(t *testing.T) {
 }
 
 func TestTakeOverForRepair_RejectsBadRoots(t *testing.T) {
+	ciReportOnFailure(t)
 	_, err := TakeOverForRepair(nil)
 	assert.Error(t, err)
 	_, err = TakeOverForRepair([]string{""})

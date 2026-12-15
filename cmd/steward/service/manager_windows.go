@@ -76,12 +76,13 @@ func platformCACertPath() string {
 // CA cert, %ProgramData%\cfgms, respecting CFGMS_INSTALL_PREFIX) exists and is
 // restricted to SYSTEM and Administrators. Entries owned by a member of
 // Administrators, such as the installing administrator's own account, are
-// handed to Administrators (security.AdoptAdminOnlyDir), the same takeover the
-// SYSTEM steward performs at start. It refuses a directory owned by any other
-// principal, so the CA cert is never written into a tree a local user controls.
+// handed to Administrators (security.AdoptStewardDataDir), the same takeover
+// and check the SYSTEM steward performs at start, including its user-readable
+// script staging subtree. It refuses a directory owned by any other principal,
+// so the CA cert is never written into a tree a local user controls.
 func prepareDataDir() error {
 	dir := filepath.Dir(platformCACertPath())
-	if _, err := security.AdoptAdminOnlyDir(dir); err != nil {
+	if _, err := security.AdoptStewardDataDir(dir); err != nil {
 		return fmt.Errorf("cannot secure steward data directory %s: %w", dir, err)
 	}
 	return nil

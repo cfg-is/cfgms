@@ -51,6 +51,7 @@ func ownedTrigger(id string) map[string]any {
 }
 
 func TestTriggerCodeSentence_EveryCodeHasASentence(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, code := range append(append([]string{}, triggerSetupCodes...), triggerFireCodes...) {
 		t.Run(code, func(t *testing.T) {
 			s, ok := triggerCodeSentences[code]
@@ -75,6 +76,7 @@ func TestTriggerCodeSentence_EveryCodeHasASentence(t *testing.T) {
 }
 
 func TestWorkflowTriggerList_OwnershipColumnsAndAttention(t *testing.T) {
+	ciReportOnFailure(t)
 	plain := scheduleTrigger("trg-own", "own-one", nil)
 	plain["owner"], plain["workflow_version"] = "carol", "2.0.0"
 	plain["scope"] = map[string]any{"mode": "clients"}
@@ -112,6 +114,7 @@ func TestWorkflowTriggerList_OwnershipColumnsAndAttention(t *testing.T) {
 }
 
 func TestWorkflowTriggerShow_EveryOwnershipField(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
 	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
 	require.NoError(t, err)
@@ -130,6 +133,7 @@ func TestWorkflowTriggerShow_EveryOwnershipField(t *testing.T) {
 }
 
 func TestWorkflowTriggerClaim_Bodies(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := []struct {
 		name string
 		args []string
@@ -159,6 +163,7 @@ func TestWorkflowTriggerClaim_Bodies(t *testing.T) {
 }
 
 func TestWorkflowTriggerClaim_AnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
 	const path = "/api/v1/triggers/trg-1/claim"
 	pc := newPresenceController(t)
 	g := guardPresenceRoute(t, pc, path, "workflow:trigger", http.StatusOK, ownedTrigger("trg-1"))
@@ -170,6 +175,7 @@ func TestWorkflowTriggerClaim_AnswersPresenceChallenge(t *testing.T) {
 }
 
 func TestWorkflowTriggerClaim_EachRefusalPrintsItsSentence(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, code := range append(append([]string{}, triggerSetupCodes...), triggerFireCodes...) {
 		t.Run(code, func(t *testing.T) {
 			status := http.StatusConflict
@@ -199,6 +205,7 @@ func TestWorkflowTriggerClaim_EachRefusalPrintsItsSentence(t *testing.T) {
 }
 
 func TestWorkflowTriggerClaim_LocalValidation(t *testing.T) {
+	ciReportOnFailure(t)
 	many := make([]string, 201)
 	for i := range many {
 		many[i] = "t" + strconv.Itoa(i)
@@ -243,6 +250,7 @@ func TestWorkflowTriggerClaim_LocalValidation(t *testing.T) {
 }
 
 func TestWorkflowTrigger_MalformedTenantAndGrantValuesRefusedLocally(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := []struct {
 		flag, value, bad string
 	}{
@@ -269,6 +277,7 @@ func TestWorkflowTrigger_MalformedTenantAndGrantValuesRefusedLocally(t *testing.
 }
 
 func TestWorkflowTriggerClaim_NotFoundWithKnownCodePrintsItsSentence(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, code := range []string{"version_not_found", "version_not_published", "scope_tenant_unavailable", "grant_unavailable"} {
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusNotFound, map[string]any{"error": "x", "code": code}))
 		_, err := runTriggerCmd(t, "workflow", "trigger", "claim", "trg-1", "--version", "1.2.0", "--url", ts.URL)
@@ -279,6 +288,7 @@ func TestWorkflowTriggerClaim_NotFoundWithKnownCodePrintsItsSentence(t *testing.
 }
 
 func TestWorkflowTriggerClaim_AnswerWithoutIDIsAnError(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"owner": "alice"}))
 	_, err := runTriggerCmd(t, "workflow", "trigger", "claim", "trg-1", "--version", "1.2.0", "--url", ts.URL)
 	require.Error(t, err)
@@ -305,6 +315,7 @@ func setServer(t *testing.T) *bodyServer {
 }
 
 func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := []struct {
 		name    string
 		args    []string
@@ -342,6 +353,7 @@ func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
 }
 
 func TestWorkflowTriggerSet_NotOwnerAndMissingTrigger(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Run("not_owner", func(t *testing.T) {
 		bs := newBodyServer(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet {
@@ -375,6 +387,7 @@ func TestWorkflowTriggerSet_NotOwnerAndMissingTrigger(t *testing.T) {
 }
 
 func TestWorkflowTriggerRun_FiresAndPrintsRefusal(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"id": "texec-9", "trigger_id": "trg-1", "workflow_execution_id": "exec-1", "status": "running"}))
 	out, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", ts.URL)
 	require.NoError(t, err)
@@ -424,6 +437,7 @@ func compactJSON(t *testing.T, s string) string {
 }
 
 func TestWorkflowTriggerSet_ReplacesScopeAndAuthorityWhole(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := []struct {
 		name             string
 		args             []string
@@ -446,6 +460,7 @@ func TestWorkflowTriggerSet_ReplacesScopeAndAuthorityWhole(t *testing.T) {
 }
 
 func TestWorkflowTriggerSet_PreservesValuesOfAPrettyPrintedTrigger(t *testing.T) {
+	ciReportOnFailure(t)
 	bs := boundServer(t)
 	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--version", "1.3.0", "--url", bs.URL)
 	require.NoError(t, err)
@@ -472,6 +487,7 @@ func TestWorkflowTriggerSet_PreservesValuesOfAPrettyPrintedTrigger(t *testing.T)
 }
 
 func TestWorkflowTriggerSet_AnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
 	const path = "/api/v1/triggers/trg-1"
 	pc := newPresenceController(t)
 	putReply := ownedTrigger("trg-1")
@@ -498,6 +514,7 @@ func TestWorkflowTriggerSet_AnswersPresenceChallenge(t *testing.T) {
 }
 
 func TestWorkflowTriggerRun_AnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
 	const path = "/api/v1/triggers/trg-1/execute"
 	pc := newPresenceController(t)
 	g := guardPresenceRoute(t, pc, path, "trigger:manage", http.StatusOK, map[string]any{"execution_id": "exec-1"})
@@ -509,6 +526,7 @@ func TestWorkflowTriggerRun_AnswersPresenceChallenge(t *testing.T) {
 }
 
 func TestWorkflowTrigger_EveryVerbSendsTenantQuery(t *testing.T) {
+	ciReportOnFailure(t)
 	verbs := []struct {
 		args   []string
 		method string
@@ -556,6 +574,7 @@ func TestWorkflowTrigger_EveryVerbSendsTenantQuery(t *testing.T) {
 }
 
 func TestWorkflowTrigger_MalformedTenantRefusedLocally(t *testing.T) {
+	ciReportOnFailure(t)
 	verbs := [][]string{{"list"}, {"show", "trg-1"}, {"executions", "trg-1"}, {"enable", "trg-1"}, {"disable", "trg-1"},
 		{"claim", "trg-1", "--version", "1.2.0"}, {"set", "trg-1", "--version", "1.2.0"}, {"run", "trg-1"}}
 	for _, v := range verbs {
@@ -573,6 +592,7 @@ func TestWorkflowTrigger_MalformedTenantRefusedLocally(t *testing.T) {
 }
 
 func TestWorkflowTrigger_NextRunOnlyWhenActive(t *testing.T) {
+	ciReportOnFailure(t)
 	next := "2030-05-06T07:08:09Z"
 	for _, status := range []string{"active", "inactive", "paused", "error"} {
 		t.Run(status, func(t *testing.T) {
@@ -599,6 +619,7 @@ func TestWorkflowTrigger_NextRunOnlyWhenActive(t *testing.T) {
 // version where; what a run may do comes from the version's permission list. claim and set have no
 // set-up grant flags, list has no SETUP GRANT column, and an old flag is refused before any request.
 func TestWorkflowTrigger_SetupGrantFlagsRemoved(t *testing.T) {
+	ciReportOnFailure(t)
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd} {
 		assert.Nil(t, c.Flags().Lookup("grant-permission"), c.Name())
 		assert.Nil(t, c.Flags().Lookup("clear-grant"), c.Name())
@@ -625,6 +646,7 @@ func TestWorkflowTrigger_SetupGrantFlagsRemoved(t *testing.T) {
 // TestWorkflowTriggerSet_SendsNoSetupGrant: set writes back the fetched trigger with only the named
 // changes and never sends a setup_grant field, even one an earlier controller returned.
 func TestWorkflowTriggerSet_SendsNoSetupGrant(t *testing.T) {
+	ciReportOnFailure(t)
 	var bs *bodyServer
 	bs = newBodyServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -648,6 +670,7 @@ func TestWorkflowTriggerSet_SendsNoSetupGrant(t *testing.T) {
 // TestWorkflowTriggerRun_NotPermittedRefusalShown: a run now by a person who is not the trigger's
 // owner and may not run its workflow in a tenant it runs in is answered in words.
 func TestWorkflowTriggerRun_NotPermittedRefusalShown(t *testing.T) {
+	ciReportOnFailure(t)
 	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusForbidden, map[string]any{"error": "raw controller text", "code": "run_now_not_permitted"}))
 	_, err := runTriggerCmd(t, "workflow", "trigger", "run", "trg-1", "--url", ts.URL)
 	require.Error(t, err)

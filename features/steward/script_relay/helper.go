@@ -29,8 +29,8 @@ import (
 // cmd and python get no helper. The directory lives as long as the relay: Stop
 // removes it. For a logged_in_user script on Linux and macOS the directories
 // stay the steward's (0755) and the files become the user's, read-only (0500
-// cfgms_api, 0400 module files); on Windows a helper for a logged_in_user
-// script is refused.
+// cfgms_api, 0400 module files); on Windows the directory, in the user
+// staging base, grants the user's SID read and execute only.
 
 // posixHelper is the cfgms_api command. It runs under /bin/sh in its own
 // process, so it keeps to constructs dash accepts and reports through its exit
@@ -232,8 +232,9 @@ func helperKindFor(shell script.ShellType) helperKind {
 // in base, a steward-owned 0711 directory (the platform default when base is
 // empty); for a logged_in_user script (the relay's runAs) the directory is then
 // shared with that user (script.ShareWithUser). On
-// Windows base is not used and the directory is created in the admin-only script
-// staging base; a directory for a logged_in_user script is refused there. environ is
+// Windows base is not used: the directory is created in the admin-only script
+// staging base, or for a logged_in_user script in the user staging base and
+// then shared with that user's SID, read and execute only (newHelperDir). environ is
 // the environment the script inherits (os.Environ() in the executor): the
 // search-path entry is the helper directory followed by the inherited value,
 // under the inherited spelling of the name on Windows, so it replaces the
