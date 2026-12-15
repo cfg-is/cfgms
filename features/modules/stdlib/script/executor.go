@@ -108,9 +108,9 @@ func (e *Executor) Execute(ctx context.Context) (*ExecutionResult, error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, e.config.Timeout)
 	defer cancel()
 
-	// The account a logged_in_user script runs as, resolved once (Linux and
-	// macOS; nil on Windows, where applyExecutionContext takes the session token,
-	// and for the system context). The staged script is made readable by it.
+	// The account a logged_in_user script runs as, resolved once (nil for the
+	// system context). The staged script is made readable by it, and on
+	// Windows applyExecutionContext refuses a session token of another user.
 	runAs, err := resolveRunAs(e.config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to apply execution context: %w", err)
@@ -295,13 +295,12 @@ func hashScriptContent(content string) string {
 // The returned cleanup function removes any temporary script file created; callers
 // must call it after the command has finished executing.
 //
-// runAs is the account a logged_in_user script runs as on Linux and macOS (nil
-// otherwise): the script is then staged in a directory shared with it
-// (buildUnixCommand).
+// runAs is the account a logged_in_user script runs as (nil otherwise): the
+// script is then staged in a directory shared with it (stageSharedScript).
 func (e *Executor) buildCommand(ctx context.Context, runAs *ExecutionUser) (*exec.Cmd, func(), error) {
 	switch runtime.GOOS {
 	case "windows":
-		return e.buildWindowsCommand(ctx)
+		return e.buildWindowsCommand(ctx, runAs)
 	case "linux", "darwin":
 		return e.buildUnixCommand(ctx, runAs)
 	default:
@@ -309,25 +308,56 @@ func (e *Executor) buildCommand(ctx context.Context, runAs *ExecutionUser) (*exe
 	}
 }
 
-// windowsStagingMu serializes securing the Windows staging base and creating a
-// script or a staging directory (NewStagingDir) in it, and removing either:
-// EnsureAdminOnlyDir walks the whole tree below the base, and a concurrent
-// removal would race that walk.
+// windowsStagingMu serializes securing a Windows staging base and creating a
+// script or a staging directory (NewStagingDir) in it, and removing an
+// admin-only one: EnsureAdminOnlyDir walks the whole tree below the base, and a
+// concurrent removal would race that walk. A directory shared with the
+// logged-in user is removed without it (sharedDirRemover).
 var windowsStagingMu sync.Mutex
 
-// scriptStagingBase returns the directory this executor stages scripts in.
+// scriptStagingBase returns the directory this executor stages system-context
+// scripts in.
 func (e *Executor) scriptStagingBase() string {
+	return e.scriptStagingBaseFor(nil)
+}
+
+// scriptStagingBaseFor returns the base this executor stages a script run as
+// runAs in: the test override when set, else stagingBaseFor(runAs).
+func (e *Executor) scriptStagingBaseFor(runAs *ExecutionUser) string {
 	if e.stagingBase != "" {
 		return e.stagingBase
 	}
-	return platformScriptStagingBase()
+	return stagingBaseFor(runAs)
 }
 
-// stageWindowsScript secures the staging base with security.EnsureAdminOnlyDir,
-// so only SYSTEM and Administrators can write it, and then stages the script
-// content in it. If the base cannot be secured nothing is staged and an error
-// is returned.
-func (e *Executor) stageWindowsScript(pattern string) (string, func(), error) {
+// stageSharedScript stages the script content in a new directory of the
+// staging base for runAs that is shared with runAs (newStagingDir,
+// ShareWithUser), as a file named from pattern with mode when mode is not 0. It
+// returns the script's path and the cleanup that removes the directory. If
+// staging fails nothing is left behind.
+func (e *Executor) stageSharedScript(pattern string, runAs *ExecutionUser, mode os.FileMode) (string, func(), error) {
+	var path string
+	_, cleanup, err := newStagingDir(e.scriptStagingBaseFor(runAs), "cfgms-run-*", runAs, func(dir string) error {
+		p, _, werr := writeTempScript(dir, pattern, e.config.Content, mode)
+		path = p
+		return werr
+	})
+	if err != nil {
+		return "", cleanup, err
+	}
+	return path, cleanup, nil
+}
+
+// stageWindowsScript stages the script content. For the system context it
+// secures the staging base with security.EnsureAdminOnlyDir, so only SYSTEM and
+// Administrators can write it, and then stages the content in it; if the base
+// cannot be secured nothing is staged and an error is returned. For a
+// logged_in_user script (runAs set) the content is staged in its own directory
+// of the user staging base, readable by runAs only (stageSharedScript).
+func (e *Executor) stageWindowsScript(pattern string, runAs *ExecutionUser) (string, func(), error) {
+	if runAs != nil {
+		return e.stageSharedScript(pattern, runAs, 0)
+	}
 	noop := func() {}
 	base := e.scriptStagingBase()
 
@@ -383,18 +413,19 @@ func writeTempScript(base, pattern, content string, mode os.FileMode) (string, f
 // buildWindowsCommand creates commands for Windows platforms.
 // Scripts are staged in the secured staging base (stageWindowsScript) and executed
 // by file path — no inline content is passed to the interpreter, eliminating -ExecutionPolicy Bypass, -Command <string>,
-// and python -c <string> injection vectors.
-func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), error) {
+// and python -c <string> injection vectors. runAs is the account a
+// logged_in_user script runs as (nil for the system context).
+func (e *Executor) buildWindowsCommand(ctx context.Context, runAs *ExecutionUser) (*exec.Cmd, func(), error) {
 	switch e.config.Shell {
 	case ShellPowerShell:
-		return e.stagedWindowsCommand("cfgms-script-*.ps1", func(tmpPath string) *exec.Cmd {
+		return e.stagedWindowsCommand("cfgms-script-*.ps1", runAs, func(tmpPath string) *exec.Cmd {
 			// -NoProfile: profile code is not part of the approved script.
 			// #nosec G204 - tmpPath is a temp file created by this process; not user input
 			return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-File", tmpPath)
 		})
 
 	case ShellPwsh:
-		return e.stagedWindowsCommand("cfgms-script-*.ps1", func(tmpPath string) *exec.Cmd {
+		return e.stagedWindowsCommand("cfgms-script-*.ps1", runAs, func(tmpPath string) *exec.Cmd {
 			// PowerShell Core (pwsh.exe). Same temp-script / -File pattern as Windows
 			// PowerShell — no -Command string, no inline composition (CLAUDE.md banned patterns).
 			// #nosec G204 - tmpPath is a temp file created by this process; not user input
@@ -402,7 +433,7 @@ func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), 
 		})
 
 	case ShellCmd:
-		return e.stagedWindowsCommand("cfgms-script-*.cmd", func(tmpPath string) *exec.Cmd {
+		return e.stagedWindowsCommand("cfgms-script-*.cmd", runAs, func(tmpPath string) *exec.Cmd {
 			// buildCmdExeCommand (executor_windows.go) sets SysProcAttr.CmdLine so that
 			// the path is quoted before cmd.exe /c sees it. This is required when %TEMP%
 			// contains a space (e.g. a user-profile directory under logged_in_user context).
@@ -410,7 +441,7 @@ func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), 
 		})
 
 	case ShellPython:
-		return e.stagedWindowsCommand("cfgms-script-*.py", func(tmpPath string) *exec.Cmd {
+		return e.stagedWindowsCommand("cfgms-script-*.py", runAs, func(tmpPath string) *exec.Cmd {
 			// #nosec G204 - tmpPath is a temp file created by this process; not user input
 			// -I: isolated mode, so no user site directory or PYTHON* variable
 			// adds code to the approved script.
@@ -418,7 +449,7 @@ func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), 
 		})
 
 	case ShellPython3:
-		return e.stagedWindowsCommand("cfgms-script-*.py", func(tmpPath string) *exec.Cmd {
+		return e.stagedWindowsCommand("cfgms-script-*.py", runAs, func(tmpPath string) *exec.Cmd {
 			// #nosec G204 - tmpPath is a temp file created by this process; not user input
 			return exec.CommandContext(ctx, "python3.exe", "-I", tmpPath)
 		})
@@ -428,11 +459,11 @@ func (e *Executor) buildWindowsCommand(ctx context.Context) (*exec.Cmd, func(), 
 	}
 }
 
-// stagedWindowsCommand stages the script from pattern (stageWindowsScript) and
-// returns the command build makes for the staged path, with the cleanup that
-// removes it. If staging fails no command is built.
-func (e *Executor) stagedWindowsCommand(pattern string, build func(tmpPath string) *exec.Cmd) (*exec.Cmd, func(), error) {
-	tmpPath, cleanup, err := e.stageWindowsScript(pattern)
+// stagedWindowsCommand stages the script from pattern for runAs
+// (stageWindowsScript) and returns the command build makes for the staged path,
+// with the cleanup that removes it. If staging fails no command is built.
+func (e *Executor) stagedWindowsCommand(pattern string, runAs *ExecutionUser, build func(tmpPath string) *exec.Cmd) (*exec.Cmd, func(), error) {
+	tmpPath, cleanup, err := e.stageWindowsScript(pattern, runAs)
 	if err != nil {
 		return nil, func() {}, err
 	}
@@ -446,7 +477,7 @@ func (e *Executor) stagedWindowsCommand(pattern string, build func(tmpPath strin
 // For the system context the file is staged directly in the staging base,
 // private to the steward process user (0700 shell scripts, 0600 otherwise). For
 // a logged_in_user script (runAs set) it is staged in a new directory of the
-// staging base that is then shared with runAs (NewStagingDir, ShareWithUser):
+// staging base that is then shared with runAs (stageSharedScript):
 // the directory stays the steward's (0755) and the file becomes runAs's,
 // read-only (0400, 0500 for a shell script), so no other account can read it
 // and no entry can be replaced. The base must be reachable by runAs.
@@ -485,27 +516,19 @@ func (e *Executor) buildUnixCommand(ctx context.Context, runAs *ExecutionUser) (
 		return nil, noop, fmt.Errorf("unsupported shell on Unix: %s", e.config.Shell)
 	}
 
+	mode := os.FileMode(0)
+	if execBit {
+		mode = 0o700
+	}
 	var (
 		tmpPath string
 		cleanup func()
 		err     error
 	)
 	if runAs == nil {
-		mode := os.FileMode(0)
-		if execBit {
-			mode = 0o700
-		}
 		tmpPath, cleanup, err = writeTempScript(e.scriptStagingBase(), name, e.config.Content, mode)
 	} else {
-		_, cleanup, err = newStagingDir(e.scriptStagingBase(), "cfgms-run-*", runAs, func(dir string) error {
-			mode := os.FileMode(0)
-			if execBit {
-				mode = 0o700
-			}
-			p, _, werr := writeTempScript(dir, name, e.config.Content, mode)
-			tmpPath = p
-			return werr
-		})
+		tmpPath, cleanup, err = e.stageSharedScript(name, runAs, mode)
 	}
 	if err != nil {
 		return nil, noop, err

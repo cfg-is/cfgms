@@ -33,6 +33,17 @@ const takeoverShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
 // untouched: it shares its security descriptor with a path outside the root,
 // so changing it would change that path too. A root that is itself a reparse
 // point is refused. Paths outside roots are never opened.
+//
+// A root's direct child named exactly UserStagingDirName (the user script
+// staging base in the steward data directory) is reset on the terms the start
+// check judges it by (AdoptStewardDataDir) instead: the base, the process
+// subdirectories in it and the run directories in those get the owner and DACL
+// above, each as an object alone, and nothing inside a run directory is
+// opened, so a file the session user holds open or locked, or one with more
+// than one link, can neither stall nor fail the repair and is never followed.
+// A link at those levels is removed as a link, a file is refused, and an
+// entry being deleted (a run directory the user still holds) is skipped. Run
+// directories are left for the staging sweep to remove.
 func TakeOverForRepair(roots []string) (TakeoverReport, error) {
 	var rep TakeoverReport
 	if len(roots) == 0 {
@@ -116,7 +127,53 @@ func (t *takeover) dir(h windows.Handle, path string, isRoot bool) {
 		return
 	}
 	for _, e := range entries {
+		if isRoot && e.Name() == UserStagingDirName {
+			t.userStagingEntry(filepath.Join(path, e.Name()), 2)
+			continue
+		}
 		t.entry(filepath.Join(path, e.Name()))
+	}
+}
+
+// userStagingEntry resets one directory of the user script staging subtree
+// and, while below is above 0, the entries below it (see TakeOverForRepair).
+func (t *takeover) userStagingEntry(path string, below int) {
+	h, err := openTakeover(path, windows.READ_CONTROL|windows.WRITE_OWNER|windows.WRITE_DAC)
+	if entryGone(path, err) {
+		return
+	}
+	if err != nil {
+		t.refuse(path, fmt.Sprintf("open: %v", err))
+		return
+	}
+	info, err := infoOf(h)
+	switch {
+	case err != nil:
+		_ = windows.CloseHandle(h)
+		t.refuse(path, fmt.Sprintf("stat: %v", err))
+	case info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+		_ = windows.CloseHandle(h)
+		t.quarantine(path)
+	case info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0:
+		_ = windows.CloseHandle(h)
+		t.refuse(path, "a file in the user script staging subtree")
+	default:
+		defer func() { _ = windows.CloseHandle(h) }()
+		if t.secure(h, path) && below > 0 {
+			t.userStagingChildren(path, below-1)
+		}
+	}
+}
+
+// userStagingChildren resets the entries of dir with userStagingEntry.
+func (t *takeover) userStagingChildren(dir string, below int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.refuse(dir, fmt.Sprintf("list directory: %v", err))
+		return
+	}
+	for _, e := range entries {
+		t.userStagingEntry(filepath.Join(dir, e.Name()), below)
 	}
 }
 

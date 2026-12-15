@@ -199,11 +199,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helper base or socket directory the user cannot reach (possible only with a `ScriptHelperDir`
   override) fails before the script starts. The session user is resolved once per run and the
   same account is used for the relay and the script.
-- Windows `logged_in_user` scripts still cannot read their staged script or the relay helper,
-  which stay in the admin-only staging base: a powershell or pwsh library script with an API
-  scope fails at relay start in that context. The relay pipe grants the session user's SID read
-  and write (not `FILE_CREATE_PIPE_INSTANCE`). Staging that the session user can read on Windows
-  is a later change.
+- Windows `logged_in_user` scripts can read their staged script and the relay's PowerShell
+  helper. Before, the script was staged in the admin-only `%ProgramData%\cfgms\script-staging`,
+  which the session user cannot read, so the interpreter failed to open it, and a powershell or
+  pwsh library script with an API scope failed at relay start. Each run's script and helper are
+  now written by the steward into their own directory of a base in the steward data directory,
+  `%ProgramData%\cfgms\script-user-staging`, and only then shared with the session user's SID,
+  read and execute only: the user cannot create, change, rename or delete anything there or change
+  its owner or DACL, and other non-administrator accounts get no access. The steward creates the
+  base admin-only at start and every stage checks it: it holds admin-only process subdirectories,
+  and those hold run directories with at most one read and execute ACE for a user account, all
+  owned by SYSTEM or the Administrators group; a file or reparse point at any level is refused. A
+  repair resets this subtree without opening files in run directories. The steward's data-directory check at install, start and repair
+  (`security.AdoptStewardDataDir`) judges exactly this subtree by that user-readable rule, without
+  opening files in run directories and skipping a run directory still being deleted, and keeps the
+  admin-only rule everywhere else. Each staging process (the steward, the script module binary)
+  works in its own subdirectory and removes only its own entries and those of processes that no
+  longer run. A run directory is removed after the run without holding the staging lock, by at
+  most 4 background workers with a 5-second wait; a removal the user delays by holding a file is
+  logged and retried by later runs. The user's SID must be a user account. The session user is
+  resolved before staging also for scripts run by the script module. The relay pipe grants the session user's SID read and
+  write (not `FILE_CREATE_PIPE_INSTANCE`).
 - No interpreter reads code from the user's home before the approved script: PowerShell runs with
   `-NoProfile` (`powershell.exe`, `pwsh.exe`, and `pwsh` on Linux and macOS), zsh with `-f`,
   python and python3 with `-I` (also `python.exe` and `python3.exe` on Windows), and `cfgms_api`

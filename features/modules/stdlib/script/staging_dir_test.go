@@ -78,3 +78,32 @@ func TestNewStagingDir_MissingBase(t *testing.T) {
 	assert.False(t, called, "populate must not run when no directory was created")
 	remove()
 }
+
+// TestNewStagingDir_SharedContract proves, on every platform, the contract of
+// a staging directory shared with a logged_in_user account: it is a new
+// directory inside the base (directly in it on Unix, in this process's
+// subdirectory on Windows), populate runs on it before it is returned, the account can read
+// everything in it and change nothing (assertUserReadOnly), and remove deletes
+// it.
+func TestNewStagingDir_SharedContract(t *testing.T) {
+	base, runAs := sharedStagingFixture(t)
+
+	dir, remove, err := newStagingDir(base, "cfgms-test-*", runAs, func(d string) error {
+		if err := os.Mkdir(filepath.Join(d, "Module"), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(d, "Module", "m.psm1"), []byte("x"), 0o600)
+	})
+	require.NoError(t, err)
+	rel, err := filepath.Rel(filepath.Clean(base), dir)
+	require.NoError(t, err)
+	assert.False(t, rel == "." || strings.HasPrefix(rel, ".."), "%q must be a new directory inside the staging base %q", dir, base)
+	for _, p := range []string{dir, filepath.Join(dir, "Module"), filepath.Join(dir, "Module", "m.psm1")} {
+		assertUserReadOnly(t, p, runAs)
+	}
+
+	remove()
+	_, err = os.Lstat(dir)
+	assert.True(t, os.IsNotExist(err), "remove must delete %q and its contents", dir)
+	remove() // a second call is harmless
+}

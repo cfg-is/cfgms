@@ -46,7 +46,7 @@ func TestBuildWindowsCommand_ShellTaxonomy(t *testing.T) {
 				Timeout: 5 * time.Second,
 			}, stagingBase: newTestStagingBase(t)}
 
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			if cleanup != nil {
 				defer cleanup()
 			}
@@ -113,7 +113,7 @@ func TestExecutorHandlesEveryControllerAllowedShell(t *testing.T) {
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: sh, Timeout: 5 * time.Second}, stagingBase: newTestStagingBase(t)}
 
 			if windowsShells[sh] {
-				_, cleanup, err := e.buildWindowsCommand(context.Background())
+				_, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 				if cleanup != nil {
 					cleanup()
 				}
