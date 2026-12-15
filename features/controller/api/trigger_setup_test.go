@@ -89,6 +89,16 @@ func newTriggerSetupFixture(t *testing.T) *triggerSetupFixture {
 	grants, err := NewAutomationGrantStore(sm.GetConfigStore(), server.secretStore)
 	require.NoError(t, err)
 	server.SetAutomationGrantStore(grants)
+	// The server's own Close cleanup was registered before this storage, so it would run
+	// after the storage's temp dir is removed. Close it here first (cleanups run last in,
+	// first out); Close is once-guarded, so the later cleanup is a no-op.
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Close(closeCtx); err != nil {
+			t.Errorf("server.Close: %v", err)
+		}
+	})
 
 	ts := pkgtesting.SetupTestStorage(t).GetTriggerStore()
 	require.NotNil(t, ts)

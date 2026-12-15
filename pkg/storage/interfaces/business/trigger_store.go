@@ -12,6 +12,24 @@ import (
 // ErrTriggerNotFound is returned when a requested trigger ID does not exist.
 var ErrTriggerNotFound = errors.New("trigger not found")
 
+// TriggerUpdatedAtStep is the least amount a trigger write advances updated_at by.
+// It is a microsecond because the PostgreSQL store keeps that precision.
+const TriggerUpdatedAtStep = time.Microsecond
+
+// NextTriggerUpdatedAt returns the updated_at for a write that replaces a record whose
+// stored updated_at is stored: the later of now and stored + TriggerUpdatedAtStep. A zero
+// stored (no record yet) gives now. So two writes in the same tick of a coarse wall
+// clock, or a writer whose clock lags the stored value, still store a later updated_at.
+func NextTriggerUpdatedAt(stored, now time.Time) time.Time {
+	if stored.IsZero() {
+		return now
+	}
+	if floor := stored.Add(TriggerUpdatedAtStep); now.Before(floor) {
+		return floor
+	}
+	return now
+}
+
 // TriggerRecord is the durable storage representation of a workflow trigger.
 //
 // All credential material is stored by reference only — the *Ref fields hold
@@ -63,7 +81,12 @@ type TriggerStoreFilter struct {
 // field and trigger.TriggerStatus.
 type TriggerStore interface {
 	// StoreTrigger creates or updates a trigger record. The record must have
-	// non-empty ID and TenantID fields.
+	// non-empty ID and TenantID fields. A write stores an updated_at later than
+	// the one it replaces (NextTriggerUpdatedAt, applied atomically with the
+	// write), even when the stored value is ahead of the writer's clock or was
+	// written in the same clock tick, and sets record.UpdatedAt to the stored
+	// value. Other nodes compare updated_at for equality, so this is what lets
+	// them see every change.
 	StoreTrigger(ctx context.Context, record *TriggerRecord) error
 
 	// GetTrigger retrieves a trigger by ID. Returns ErrTriggerNotFound when

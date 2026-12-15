@@ -35,7 +35,17 @@ func stagingParent(base string, runAs *ExecutionUser) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.prepare(base)
+	parent, err := s.prepare(base)
+	if err != nil {
+		return "", err
+	}
+	// Refuse a user with no SID before anything is created for it: the share
+	// would fail after the directory exists, and its removal runs in the
+	// background.
+	if runAs.SID == "" {
+		return "", errors.New("share staging directory: the user has no SID")
+	}
+	return parent, nil
 }
 
 // PrepareUserStagingBase creates the user staging base

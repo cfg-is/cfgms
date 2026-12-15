@@ -12,6 +12,7 @@
       "Bash(./.claude/tooling/scripts/po-act.sh escalate *)",
       "Bash(./.claude/tooling/scripts/po-act.sh retry-wait *)",
       "Bash(./.claude/tooling/scripts/po-act.sh flake-note *)",
+      "Bash(./.claude/tooling/scripts/po-act.sh wake *)",
       "Bash(./.claude/tooling/scripts/po-act.sh dispatch-fix *)",
       "Bash(./.claude/tooling/scripts/po-act.sh enqueue *)",
       "Bash(./.claude/tooling/scripts/po-act.sh dequeue *)",
