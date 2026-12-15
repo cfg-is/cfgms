@@ -87,7 +87,7 @@ func TestWorkflowHandler_ExecutionReads_CarryNoStackTrace(t *testing.T) {
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
 		workflow.WithExecutionStore(execStore), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(storage.GetConfigStore())))
 	t.Cleanup(engine.Shutdown)
-	h := NewWorkflowHandler(engine, storage.GetConfigStore(), nil, logging.NewNoopLogger())
+	h := withStartCheck(NewWorkflowHandler(engine, storage.GetConfigStore(), nil, logging.NewNoopLogger()))
 	router := newWorkflowRouter(h)
 
 	wf := failingStepWorkflow("fails")

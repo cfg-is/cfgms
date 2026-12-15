@@ -141,9 +141,9 @@ func (c *stepScopeChain) run(t *testing.T, vw *workflow.VersionedWorkflow) strin
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant)
 	exec, err := c.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		return exec.GetStatus() != workflow.StatusRunning && exec.GetStatus() != workflow.StatusPending
-	},
+	// Wait for a terminal status: an execution can be observed before its status
+	// is first set, which is neither running nor pending.
+	require.Eventually(t, func() bool { return exec.GetStatus().IsTerminal() },
 		10*time.Second, 10*time.Millisecond)
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
 	queued := c.queue.PeekForDevice(c.device)

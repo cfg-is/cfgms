@@ -3277,6 +3277,8 @@ input and the rule it broke; the supplied value is never echoed.
 }
 ```
 
+**Response:** before the engine sees it, the start passes the one start check ([Automation Grants](../security/automation-grants.md#one-start-check)): `403 Forbidden` `START_NOT_PERMITTED` when the caller does not hold `workflow:execute`, `409` `SHARED_VERSION_NOT_VERIFIED` for a shared version (above), `503` `START_CHECK_UNAVAILABLE` when the check could not be made. Each is audited as a denied `workflow.run` and nothing ran.
+
 **Response:** `403 Forbidden` `START_REFUSED` when the engine refuses a start whose version owner and run-record owner differ; nothing ran.
 
 **Response:** `403 Forbidden` `STEP_NOT_PERMITTED` when the version's [permission list](#workflow-version-permissions) does not allow one of its steps. The engine checks every step, nested ones included, before any step runs, so nothing ran. The body names the step, its type and, when the step needs one, the permission:
@@ -3678,24 +3680,14 @@ owner can change a trigger with `PUT`; anyone else gets `409` (`not_owner`) and 
 first. Set-up refuses an owner the fire-time check would refuse at once (`403`
 `permission_missing`). Each fire runs on the owner's authority.
 
-**Set-up grant:** create, update and claim accept `setup_grant: {"permissions": ["steward:list"]}`,
-the API permissions the trigger's script runs get; a trigger without one gives its script
-runs no API access. Only `permissions` is read: `set_by` (the caller's account id) and
-`set_at` are set by the server, are returned by `GET /api/v1/triggers/{id}`, and are set
-again whenever any set-up field changes. `PUT` without `setup_grant` removes it, and a
-claim keeps none unless it names one. Refusals carry a `code`: `400`
-`setup_grant_too_many` (more than 32), `setup_grant_permission_invalid` (empty, malformed
-or repeated), `setup_grant_with_grant_authority` and `setup_grant_unknown_permission`;
-`403` `setup_grant_never_list`, `setup_grant_needs_presence`, `setup_grant_permission_held`
-(a permission no script run may hold), `setup_grant_permission_missing` (the caller does not
-hold it in a target tenant) and, for `POST /api/v1/triggers/{id}/execute` by anyone but the
-owner, `setup_grant_owner_only`; `503` `setup_grant_unavailable`. At a fire, a target
-tenant in which the owner lost a permission or the rule no longer allows it is dropped
-(`setup_grant_permission_lost`, `setup_grant_not_allowed`, recorded in the fire's
-`dropped` list) and the other targets fire; with no target left the fire is refused
-with that reason (the `409` reason of run now), or `no_target` when the tenants were
-dropped for different reasons. See
-[Automation Grants](../security/automation-grants.md).
+**What a trigger decides:** a trigger decides who may start which workflow version, and
+where. What a run may do comes from the permission list of the version it runs
+([Workflow Version Permissions](#workflow-version-permissions)), never from the trigger.
+A create, update or claim body that still sends the removed `setup_grant` field is refused
+with `400` and code `removed_field`; a trigger stored with one by an earlier release loads
+with the field ignored and never returns it. See
+[Automation Grants](../security/automation-grants.md#one-start-check) for the one start
+check every run passes.
 
 **Trigger fields set by the server:**
 
@@ -3742,6 +3734,14 @@ reads the trigger fresh from the trigger store (a node's own copy is never used,
 change made through another controller node counts at once) and reads the owner's
 account fresh from the account store (never from a node's cache). It fails closed and
 refuses with the first reason that applies, in this order:
+
+Before any of these, `POST /api/v1/triggers/{id}/execute` by a person who is not the
+trigger's owner checks that person: they must hold `workflow:execute` in every tenant the
+trigger's scope names, under the same rules as an owner. Otherwise the run now answers
+`403` with code `run_now_not_permitted` before anything about the trigger, its owner or
+its grant is read; it is audited as a denied `trigger.fire` but is not the trigger's fire
+(`last_fire` is not written) and never stops it. Every run now's `trigger.fire` event names
+the caller (`run_now_by`), and the run's origin stays the trigger.
 
 1. `trigger_not_active` — the trigger's status is not `active`, or it no longer exists
    (then nothing is written).

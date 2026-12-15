@@ -57,15 +57,31 @@ func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	store("gone-owner", `,"owner":"no-such-account","workflow_version":"1.0.0","workflow_hash":"pinned-content-hash"`)
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenant)
 
-	_, err := srv.triggerManager.ExecuteTrigger(ctx, "ownerless", map[string]interface{}{"tenant_id": "elsewhere"})
-	assert.Equal(t, workflowtrigger.FireReasonOwnerUnknown, workflowtrigger.FireRefusalReason(err))
+	// A run now with no authenticated person is refused for its caller before the
+	// trigger is checked: nothing is recorded on the trigger.
+	_, err := srv.triggerManager.ExecuteTrigger(ctx, "ownerless", nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, workflowtrigger.ErrSetupForbidden)
 	got, err := srv.triggerManager.GetTrigger(ctx, "ownerless")
+	require.NoError(t, err)
+	assert.Nil(t, got.LastFire)
+
+	// A schedule, webhook or SIEM fire reaches the same seam with no caller.
+	fire := func(id string, data map[string]interface{}) error {
+		trig, err := srv.triggerManager.GetTrigger(ctx, id)
+		require.NoError(t, err)
+		_, err = srv.triggerManager.WorkflowTrigger().TriggerWorkflow(ctx, trig, data)
+		return err
+	}
+	err = fire("ownerless", map[string]interface{}{"tenant_id": "elsewhere"})
+	assert.Equal(t, workflowtrigger.FireReasonOwnerUnknown, workflowtrigger.FireRefusalReason(err))
+	got, err = srv.triggerManager.GetTrigger(ctx, "ownerless")
 	require.NoError(t, err)
 	require.NotNil(t, got.LastFire)
 	assert.Equal(t, workflowtrigger.FireReasonOwnerUnknown, got.LastFire.Reason)
 	assert.Nil(t, got.Stopped)
 
-	_, err = srv.triggerManager.ExecuteTrigger(ctx, "gone-owner", nil)
+	err = fire("gone-owner", nil)
 	assert.Equal(t, workflowtrigger.FireReasonOwnerDeleted, workflowtrigger.FireRefusalReason(err))
 	got, err = srv.triggerManager.GetTrigger(ctx, "gone-owner")
 	require.NoError(t, err)
@@ -76,12 +92,13 @@ func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
 	require.NoError(t, srv.auditManager.Flush(context.Background()))
 	entries, err := srv.auditManager.QueryEntries(context.Background(), &business.AuditFilter{TenantID: tenant})
 	require.NoError(t, err)
-	reasons := map[string]interface{}{}
+	reasons := map[string][]interface{}{}
 	for _, e := range entries {
 		if e.Action == "trigger.fire" {
 			assert.Equal(t, business.AuditResultDenied, e.Result)
-			reasons[e.ResourceID] = e.Details["reason"]
+			reasons[e.ResourceID] = append(reasons[e.ResourceID], e.Details["reason"])
 		}
 	}
-	assert.Equal(t, map[string]interface{}{"ownerless": "owner_unknown", "gone-owner": "owner_deleted"}, reasons)
+	assert.ElementsMatch(t, []interface{}{"run_now_not_permitted", "owner_unknown"}, reasons["ownerless"])
+	assert.Equal(t, []interface{}{"owner_deleted"}, reasons["gone-owner"])
 }

@@ -30,15 +30,12 @@ import TriggerScopeFields, {
   scopeAuthorityProblem,
   scopeAuthoritySummary,
   type ScopeAuthority,
-  SetupGrantField,
-  setupGrantToSend,
 } from './TriggerScopeFields.tsx'
 import type { RunTenantOption } from './runTenants.ts'
-import { parseTriggerItem, parseTriggerSetupGrant, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope, type TriggerSetupGrant } from './useWorkflows.ts'
+import { parseTriggerItem, useTriggerList, type TriggerAuthority, type TriggerItem, type TriggerScope } from './useWorkflows.ts'
 import {
   TriggerRequestError,
   addScopeAndAuthority,
-  addSetupGrant,
   claimTrigger,
   isPinnableVersion,
   latestPublishedVersion,
@@ -219,13 +216,6 @@ export default function TriggerPanel({
   }
   const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
   const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
-  // Set-up grant: the permission list the form (or claim) will send, the permission being
-  // typed (a save adds it or refuses), and the stored grant being edited.
-  const [formGrant, setFormGrant] = useState<string[]>([])
-  const [formGrantEntry, setFormGrantEntry] = useState('')
-  const [formStoredGrant, setFormStoredGrant] = useState<TriggerSetupGrant | undefined>(undefined)
-  const [claimGrant, setClaimGrant] = useState<string[]>([])
-  const [claimGrantEntry, setClaimGrantEntry] = useState('')
 
   const [attentionOnly, setAttentionOnly] = useState(false)
   const {
@@ -354,18 +344,12 @@ export default function TriggerPanel({
     const version = form.workflowVersion.trim()
     // Required on create; an edit may leave it empty (the controller keeps the pin).
     const sa = effectiveScopeAuthority(formSA, chooser)
-    const grant = setupGrantToSend(formGrant, formGrantEntry, sa.authority.kind === 'grant')
     const problem =
-      (!isEdit || version !== '' ? versionProblem(version) : null) ?? scopeAuthorityProblem(formSA, chooser) ?? grant.problem
-    if (problem !== null || grant.permissions === null) {
+      (!isEdit || version !== '' ? versionProblem(version) : null) ?? scopeAuthorityProblem(formSA, chooser)
+    if (problem !== null) {
       setFormError(problem)
       setFormErrorCode('')
       return
-    }
-    if (formGrantEntry.trim() !== '') {
-      // The typed permission is part of the list from now on.
-      setFormGrant(grant.permissions)
-      setFormGrantEntry('')
     }
 
     submittingRef.current = true
@@ -381,9 +365,6 @@ export default function TriggerPanel({
       }
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
-      // An update without setup_grant removes it: the list (the stored one unless changed) always
-      // goes back. Under a grant authority it is empty: setupGrantToSend refuses anything else.
-      addSetupGrant(body, grant.permissions)
 
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         body.schedule = { cron_expression: form.scheduleExpression.trim() }
@@ -414,8 +395,6 @@ export default function TriggerPanel({
     setClaimPinned(preset !== '' && preset === trigger.workflow_version ? preset : '')
     // A claim sets its own scope and authority: never the previous owner's.
     setClaimSA(DEFAULT_SCOPE_AUTHORITY)
-    setClaimGrant([])
-    setClaimGrantEntry('')
     if (preset === '' && trigger.workflow_name) {
       prefillVersion(trigger.workflow_name, (v) => {
         if (v !== null) setClaimVersion((prev) => (prev === '' ? v : prev))
@@ -428,28 +407,17 @@ export default function TriggerPanel({
   async function handleConfirmClaim() {
     if (claimingRef.current || claiming === null) return
     const sa = effectiveScopeAuthority(claimSA, chooser)
-    const grant = setupGrantToSend(claimGrant, claimGrantEntry, sa.authority.kind === 'grant')
-    const problem = versionProblem(claimVersion) ?? scopeAuthorityProblem(claimSA, chooser) ?? grant.problem
-    if (problem !== null || grant.permissions === null) {
+    const problem = versionProblem(claimVersion) ?? scopeAuthorityProblem(claimSA, chooser)
+    if (problem !== null) {
       setClaimError(problem)
       return
-    }
-    if (claimGrantEntry.trim() !== '') {
-      setClaimGrant(grant.permissions)
-      setClaimGrantEntry('')
     }
     const trigger = claiming
     claimingRef.current = true
     setClaimBusy(true)
     setClaimError(null)
     try {
-      const answered = await claimTrigger(
-        trigger.id,
-        claimVersion.trim(),
-        sa.scope,
-        sa.authority,
-        grant.permissions,
-      )
+      const answered = await claimTrigger(trigger.id, claimVersion.trim(), sa.scope, sa.authority)
       if (answered !== null && answered.id === trigger.id) replace(answered)
       // The "Needs attention" view reloads so a claimed trigger leaves it.
       if (answered === null || answered.id !== trigger.id || attentionOnly) retry()
@@ -499,12 +467,6 @@ export default function TriggerPanel({
         throw new Error(`Failed to load trigger — ${response.status}`)
       }
       const trigger = (await response.json()) as Record<string, unknown>
-      // An update without setup_grant removes the stored one: a grant that cannot be read
-      // in full is never edited as none.
-      const storedGrant = parseTriggerSetupGrant(trigger.setup_grant)
-      if (storedGrant === null) {
-        throw new Error("This trigger's set-up grant could not be read, so it cannot be edited here.")
-      }
       const sched = trigger.schedule as Record<string, unknown> | null | undefined
       const wh = trigger.webhook as Record<string, unknown> | null | undefined
       setForm({
@@ -518,9 +480,6 @@ export default function TriggerPanel({
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
       })
       setFormSA(scopeAuthorityOf(trigger))
-      setFormStoredGrant(storedGrant)
-      setFormGrant(storedGrant?.permissions ?? [])
-      setFormGrantEntry('')
       setFormErrorCode('')
       setEditingTriggerId(id)
       setFormMode('edit')
@@ -612,9 +571,6 @@ export default function TriggerPanel({
               setEditingTriggerId(null)
               setForm(defaultForm(workflowName))
               setFormSA(DEFAULT_SCOPE_AUTHORITY)
-              setFormGrant([])
-              setFormGrantEntry('')
-              setFormStoredGrant(undefined)
               setFormError(null)
               setFormErrorCode('')
               prefilled.current = ''
@@ -688,15 +644,6 @@ export default function TriggerPanel({
               onChange={setFormSA}
               chooser={chooser}
               rootOnly={rootOnly}
-              testPrefix="trigger"
-            />
-            <SetupGrantField
-              permissions={formGrant}
-              onChange={setFormGrant}
-              entry={formGrantEntry}
-              onEntryChange={setFormGrantEntry}
-              stored={formStoredGrant}
-              blocked={formSA.authority.kind === 'grant'}
               testPrefix="trigger"
             />
             <div className="wf-form-field">
@@ -1071,14 +1018,6 @@ export default function TriggerPanel({
               rootOnly={rootOnly}
               testPrefix="claim"
             />
-            <SetupGrantField
-              permissions={claimGrant}
-              onChange={setClaimGrant}
-              entry={claimGrantEntry}
-              onEntryChange={setClaimGrantEntry}
-              blocked={claimSA.authority.kind === 'grant'}
-              testPrefix="claim"
-            />
             {claimError !== null && (
               <p className="wf-form-error" role="alert" data-testid="claim-error">
                 {claimError}
@@ -1260,12 +1199,6 @@ function TriggerRow({
         <span className="mono2" data-testid="trigger-runs-as">
           {authorityWords(trigger.authority)}
         </span>
-        {trigger.setup_grant !== undefined && trigger.setup_grant.permissions.length > 0 && (
-          <span className="mut" data-testid="trigger-setup-grant-marker">
-            {' '}
-            set-up grant: {trigger.setup_grant.permissions.length}
-          </span>
-        )}
       </td>
       <td>
         <div className="wf-trigger-attention">

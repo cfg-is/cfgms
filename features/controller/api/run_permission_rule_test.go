@@ -28,8 +28,13 @@ func TestRunGrantablePermissions_KeepsEveryKnownPermission(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, all, perms)
 
-	for _, id := range append(append([]string{}, reviewedNeverList...), reviewedHeldForDecision...) {
-		assert.Contains(t, perms, id, "a never- or held-list permission on a list is served")
+	// Permissions an earlier rule refused to every run (config push, service control,
+	// terminal, creating keys, grants or triggers, minting credentials, approvals):
+	// there is no never list, so on a list each is served.
+	for _, id := range []string{"config:push", "steward:service-control", "terminal:create", "api-key:create",
+		"automation-grant:create", "trigger:create", "tenant:crossing-grant", "session:create",
+		"certificate:provision", "registration:approve", "workflow:approve", "steward:tag:write", "tenant:manage"} {
+		assert.Contains(t, perms, id, "a formerly refused permission on a list is served")
 	}
 	assert.Contains(t, perms, "rbac:create-role", "a presence-gated permission on a list is served")
 }

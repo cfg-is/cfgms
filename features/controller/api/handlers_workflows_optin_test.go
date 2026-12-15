@@ -47,7 +47,7 @@ func serveWorkflowJSON(t *testing.T, h *WorkflowHandler, method, path, tenant st
 		rdr = bytes.NewReader(nil)
 	}
 	req := withTenantContext(httptest.NewRequest(method, path, rdr), tenant)
-	req = req.WithContext(context.WithValue(req.Context(), principalContextKey, &Principal{ID: "test-operator", TenantID: tenant}))
+	req = req.WithContext(context.WithValue(req.Context(), principalContextKey, &Principal{ID: "test-operator", TenantID: tenant, Permissions: []string{"workflow:execute"}}))
 	rec := httptest.NewRecorder()
 	newWorkflowRouter(h).ServeHTTP(rec, req)
 	return rec
