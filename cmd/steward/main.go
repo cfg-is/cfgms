@@ -39,6 +39,7 @@ import (
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/cmd/steward/service"
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/steward"
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
@@ -3289,12 +3290,24 @@ func runAccountProbeDirs() []string {
 
 // dataDirCheck is the data-directory check runStewardInternal runs before it
 // reads any identity; tests substitute it to observe the order.
-var dataDirCheck = secureStewardDataDir
+var dataDirCheck = checkStartDirs
+
+// checkStartDirs runs secureStewardDataDir and, when the data directory is
+// accepted, prepares the user script staging base (prepareUserScriptStaging).
+func checkStartDirs(logger logging.Logger) error {
+	if err := secureStewardDataDir(logger); err != nil {
+		return err
+	}
+	prepareUserScriptStaging(logger)
+	return nil
+}
 
 // secureStewardDataDir restricts the Windows steward data directory
-// (%ProgramData%\cfgms) to SYSTEM and Administrators. Entries owned by a member
-// of Administrators (for example files an administrator or an older installer
-// wrote) are taken over and each takeover is logged. If any entry is owned by
+// (%ProgramData%\cfgms) to SYSTEM and Administrators, except the user script
+// staging subtree, which security.AdoptStewardDataDir judges by the
+// user-readable rule. Entries owned by a member of Administrators (for example
+// files an administrator or an older installer wrote) are taken over and each
+// takeover is logged. If any entry is owned by
 // another principal the reason is logged and an error is returned so no trust
 // or identity material is loaded from it. No-op on other platforms.
 func secureStewardDataDir(logger logging.Logger) error {
@@ -3318,7 +3331,7 @@ func secureStewardDataDir(logger logging.Logger) error {
 			"path", logging.SanitizeLogValue(dir))
 		return nil
 	}
-	adopted, err := security.AdoptAdminOnlyDir(dir)
+	adopted, err := security.AdoptStewardDataDir(dir)
 	for _, p := range adopted {
 		logger.Info("Took over steward data entry owned by a member of Administrators",
 			"path", logging.SanitizeLogValue(p))
@@ -3335,6 +3348,18 @@ func secureStewardDataDir(logger logging.Logger) error {
 		return fmt.Errorf("steward data directory %s is not secure: %w", dir, err)
 	}
 	return nil
+}
+
+// prepareUserScriptStaging creates and checks the Windows user script staging
+// base (%ProgramData%\cfgms\script-user-staging) at start and starts removing
+// the staging subdirectories of processes that no longer run. A failure is
+// logged; every logged_in_user run tries again and fails closed. No-op
+// elsewhere.
+func prepareUserScriptStaging(logger logging.Logger) {
+	if err := script.PrepareUserStagingBase(); err != nil {
+		logger.Warn("Could not prepare the user script staging base; logged_in_user scripts retry it before each run",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // defaultCertStoreDir returns the platform-specific stable directory for the

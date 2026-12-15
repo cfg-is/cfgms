@@ -29,6 +29,7 @@ import (
 // This test always runs regardless of whether a console session is active, providing
 // CI-safe regression coverage for the DLL fix.
 func TestWTSGetActiveConsoleSessionId_FindsInKernel32(t *testing.T) {
+	ciReportOnFailure(t)
 	err := procWTSGetActiveConsoleSessionId.Find()
 	require.NoError(t, err, "WTSGetActiveConsoleSessionId must be found in kernel32.dll")
 }
@@ -36,6 +37,7 @@ func TestWTSGetActiveConsoleSessionId_FindsInKernel32(t *testing.T) {
 // TestParseActiveSessionID_SentinelReturnsNoUser verifies that the sentinel value
 // 0xFFFFFFFF maps to ErrNoUserLoggedIn. Pure function; no WTS API call needed.
 func TestParseActiveSessionID_SentinelReturnsNoUser(t *testing.T) {
+	ciReportOnFailure(t)
 	id, err := parseActiveSessionID(uintptr(activeConsoleSessionNone))
 	require.ErrorIs(t, err, ErrNoUserLoggedIn)
 	assert.Zero(t, id)
@@ -44,6 +46,7 @@ func TestParseActiveSessionID_SentinelReturnsNoUser(t *testing.T) {
 // TestParseActiveSessionID_ValidIDPassesThrough verifies that a non-sentinel session ID
 // is returned unchanged. Pure function; no WTS API call needed.
 func TestParseActiveSessionID_ValidIDPassesThrough(t *testing.T) {
+	ciReportOnFailure(t)
 	const testSessionID uint32 = 1
 	id, err := parseActiveSessionID(uintptr(testSessionID))
 	require.NoError(t, err)
@@ -54,6 +57,7 @@ func TestParseActiveSessionID_ValidIDPassesThrough(t *testing.T) {
 // returns a non-empty username or ErrNoUserLoggedIn. Both are valid depending on
 // whether an interactive console session is active.
 func TestDetectLoggedInUser_Windows_Behavior(t *testing.T) {
+	ciReportOnFailure(t)
 	user, err := detectLoggedInUser()
 	if err != nil {
 		assert.ErrorIs(t, err, ErrNoUserLoggedIn,
@@ -67,6 +71,7 @@ func TestDetectLoggedInUser_Windows_Behavior(t *testing.T) {
 // TestGetActiveConsoleSessionID_Behavior verifies getActiveConsoleSessionID returns
 // either a valid session ID or ErrNoUserLoggedIn.
 func TestGetActiveConsoleSessionID_Behavior(t *testing.T) {
+	ciReportOnFailure(t)
 	sessionID, err := getActiveConsoleSessionID()
 	if err != nil {
 		assert.ErrorIs(t, err, ErrNoUserLoggedIn)
@@ -79,6 +84,7 @@ func TestGetActiveConsoleSessionID_Behavior(t *testing.T) {
 // TestApplyExecutionContext_Windows_SystemPassesThrough verifies that the system
 // execution context returns the original cmd pointer unchanged.
 func TestApplyExecutionContext_Windows_SystemPassesThrough(t *testing.T) {
+	ciReportOnFailure(t)
 	ctx := context.Background()
 	config := &ScriptConfig{
 		Content:          "echo hello",
@@ -100,6 +106,7 @@ func TestApplyExecutionContext_Windows_SystemPassesThrough(t *testing.T) {
 // is returned when no interactive console session is present. Uses test hook injection so
 // this test is environment-independent and always runs in CI.
 func TestApplyExecutionContext_Windows_LoggedInUser_NoUser(t *testing.T) {
+	ciReportOnFailure(t)
 	// Inject a no-session error without calling the real WTS API.
 	old := windowsGetSessionID
 	windowsGetSessionID = func() (uint32, error) { return 0, ErrNoUserLoggedIn }
@@ -128,6 +135,7 @@ func TestApplyExecutionContext_Windows_LoggedInUser_NoUser(t *testing.T) {
 // When SE_TCB_NAME privilege is unavailable, falls back to validating system-context
 // so the test always exercises a real code path.
 func TestApplyExecutionContext_Windows_LoggedInUser_WithUser(t *testing.T) {
+	ciReportOnFailure(t)
 	user, err := detectLoggedInUser()
 	if err != nil {
 		t.Skip("no interactive console session; skipping token-acquisition test")
@@ -213,6 +221,7 @@ func TestApplyExecutionContext_Windows_LoggedInUser_WithUser(t *testing.T) {
 //     — so the write is observed as soon as it happens, well before the
 //     timeout (and the kill it triggers) can land.
 func TestExecute_Windows_TimeoutKillsProcessTree(t *testing.T) {
+	ciReportOnFailure(t)
 	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		t.Skip("powershell.exe not available; cannot spawn the grandchild for this test")
 	}
@@ -369,6 +378,7 @@ func measurePowerShellColdStart(t *testing.T) time.Duration {
 // takes, which is what actually removes any PowerShell-cold-start risk on a
 // loaded runner — no further change needed.
 func TestExecute_Windows_SuccessLeavesDetachedGrandchildRunning(t *testing.T) {
+	ciReportOnFailure(t)
 	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		t.Skip("powershell.exe not available; cannot spawn the detached grandchild for this test")
 	}
@@ -462,6 +472,7 @@ func isProcessAlive(pid int) bool {
 // (or reports why it cannot: no session, or no SE_TCB_NAME privilege outside
 // SYSTEM).
 func TestResolveExecutionUser_Windows(t *testing.T) {
+	ciReportOnFailure(t)
 	runAs, err := ResolveExecutionUser(ExecutionContextSystem)
 	require.NoError(t, err)
 	assert.Nil(t, runAs, "the system context runs as the steward's own account")
@@ -481,10 +492,11 @@ func TestResolveExecutionUser_Windows(t *testing.T) {
 // the staged script in isolated mode (-I): no user site directory or PYTHON*
 // variable adds code to the approved script.
 func TestBuildWindowsCommand_PythonIsolated(t *testing.T) {
+	ciReportOnFailure(t)
 	base := stagingBaseOwnedBy(t, "O:BA")
 	for shell, exe := range map[ShellType]string{ShellPython: "python.exe", ShellPython3: "python3.exe"} {
 		e := &Executor{config: &ScriptConfig{Content: "print(1)", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-		cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+		cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 		require.NoError(t, err)
 		require.Len(t, cmd.Args, 3, "%v", cmd.Args)
 		assert.Equal(t, []string{exe, "-I"}, cmd.Args[:2])
@@ -496,11 +508,13 @@ func TestBuildWindowsCommand_PythonIsolated(t *testing.T) {
 // pwsh.exe run the staged script with -NoProfile -NonInteractive -File and no
 // other flag: profile code is not part of the approved script.
 func TestBuildWindowsCommand_PowerShellNoProfile(t *testing.T) {
+	ciReportOnFailure(t)
 	base := stagingBaseOwnedBy(t, "O:BA")
 	for _, shell := range []ShellType{ShellPowerShell, ShellPwsh} {
 		t.Run(string(shell), func(t *testing.T) {
+			ciReportOnFailure(t)
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			defer cleanup()
 			require.Len(t, cmd.Args, 5, "%v", cmd.Args)
@@ -516,6 +530,7 @@ func TestBuildWindowsCommand_PowerShellNoProfile(t *testing.T) {
 // Without the CmdLine override, cmd.exe /c strips the outer quotes and cannot locate
 // the batch file.
 func TestCmdScriptPathWithSpaces(t *testing.T) {
+	ciReportOnFailure(t)
 	// Synthetic path with a space in the directory component — mirrors a real
 	// user-profile %TEMP% path. No file is created: we verify CmdLine construction only.
 	spacedPath := `C:\Users\John Smith\AppData\Local\Temp\cfgms-script-abc123.cmd`
@@ -535,6 +550,7 @@ func TestCmdScriptPathWithSpaces(t *testing.T) {
 // TestCmdScriptPathWithoutSpaces verifies that buildCmdExeCommand also works correctly
 // for paths without spaces (the SYSTEM-context case where %TEMP% is C:\Windows\Temp\).
 func TestCmdScriptPathWithoutSpaces(t *testing.T) {
+	ciReportOnFailure(t)
 	noSpacePath := `C:\Windows\Temp\cfgms-script-abc123.cmd`
 
 	cmd := buildCmdExeCommand(context.Background(), noSpacePath)
@@ -551,6 +567,7 @@ func TestCmdScriptPathWithoutSpaces(t *testing.T) {
 // contains a file path, never inline script content — the file-path-only constraint
 // that distinguishes it from the banned pattern cmd.exe /c <inline-content>.
 func TestBuildCmdExeCommand_ContentNotInline(t *testing.T) {
+	ciReportOnFailure(t)
 	tmpPath := `C:\Windows\Temp\cfgms-script-abc123.cmd`
 	inlineContent := "@echo hello from cfgms"
 
@@ -633,6 +650,7 @@ var windowsStagedShells = []ShellType{ShellPowerShell, ShellPwsh, ShellCmd, Shel
 // Windows shell the staged script's parent is the configured base and the
 // script is not under os.TempDir().
 func TestBuildWindowsCommand_StagesInSecuredBase(t *testing.T) {
+	ciReportOnFailure(t)
 	base := stagingBaseOwnedBy(t, "O:BA")
 	// Move the system temporary directory elsewhere so a regression to
 	// os.CreateTemp("", ...) would stage there and fail the assertions.
@@ -644,8 +662,9 @@ func TestBuildWindowsCommand_StagesInSecuredBase(t *testing.T) {
 
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
+			ciReportOnFailure(t)
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			defer cleanup()
 
@@ -665,12 +684,14 @@ func TestBuildWindowsCommand_StagesInSecuredBase(t *testing.T) {
 // staging base owned by BUILTIN\Users, buildWindowsCommand returns an error,
 // no command, and leaves nothing in the base.
 func TestBuildWindowsCommand_RefusesBaseOwnedByUsers(t *testing.T) {
+	ciReportOnFailure(t)
 	base := stagingBaseOwnedBy(t, "O:BU")
 
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
+			ciReportOnFailure(t)
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			if cleanup != nil {
 				cleanup()
 			}
@@ -687,12 +708,14 @@ func TestBuildWindowsCommand_RefusesBaseOwnedByUsers(t *testing.T) {
 // TestBuildWindowsCommand_CleanupRemovesStagedScript (REQUIRED, #5633): the
 // returned cleanup removes the staged file.
 func TestBuildWindowsCommand_CleanupRemovesStagedScript(t *testing.T) {
+	ciReportOnFailure(t)
 	base := stagingBaseOwnedBy(t, "O:BA")
 
 	for _, shell := range windowsStagedShells {
 		t.Run(string(shell), func(t *testing.T) {
+			ciReportOnFailure(t)
 			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
-			cmd, cleanup, err := e.buildWindowsCommand(context.Background())
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), nil)
 			require.NoError(t, err)
 			path := stagedScriptPath(t, shell, cmd)
 			require.FileExists(t, path)
@@ -707,7 +730,68 @@ func TestBuildWindowsCommand_CleanupRemovesStagedScript(t *testing.T) {
 	assert.Empty(t, entries, "the staging base must be empty after cleanup")
 }
 
+// TestBuildWindowsCommand_LoggedInUserStagesSharedScript: for a
+// logged_in_user script (runAs set) each Windows shell's staged script is in
+// its own new directory of the user staging base, that directory and the
+// script grant the session user read and execute only, the base stays
+// admin-only, and cleanup removes the directory.
+func TestBuildWindowsCommand_LoggedInUserStagesSharedScript(t *testing.T) {
+	ciReportOnFailure(t)
+	base := newUserStagingBase(t)
+	runAs := windowsTestUser(t)
+
+	for _, shell := range windowsStagedShells {
+		t.Run(string(shell), func(t *testing.T) {
+			ciReportOnFailure(t)
+			e := &Executor{config: &ScriptConfig{Content: "echo hi", Shell: shell, Timeout: 5 * time.Second}, stagingBase: base}
+			cmd, cleanup, err := e.buildWindowsCommand(context.Background(), runAs)
+			require.NoError(t, err)
+
+			path := stagedScriptPath(t, shell, cmd)
+			runDir := filepath.Dir(path)
+			assert.True(t, strings.EqualFold(filepath.Dir(runDir), ownStagingDir(t, base)),
+				"staged script %q must be in a run directory in this process's subdirectory of %q", path, base)
+			assert.True(t, strings.HasPrefix(filepath.Base(runDir), "cfgms-run-"), runDir)
+			content, err := os.ReadFile(path) // #nosec G304 - test reads the script it staged
+			require.NoError(t, err)
+			assert.Equal(t, "echo hi", string(content))
+			assertUserReadOnly(t, runDir, runAs)
+			assertUserReadOnly(t, path, runAs)
+
+			cleanup()
+			_, err = os.Stat(runDir)
+			assert.True(t, os.IsNotExist(err), "cleanup must remove the run directory %q", runDir)
+		})
+	}
+	assert.Equal(t, map[string]uint32{testSIDSystem: testFileAllAccess, testSIDAdministrators: testFileAllAccess},
+		aceMasks(t, base), "the user staging base must stay admin-only")
+}
+
+// TestResolveRunAs_Windows: the system context runs as no account, a
+// logged_in_user script runs as the account the caller resolved, and
+// otherwise as the session user resolved here, so the staged files are shared
+// with the account whose token runs the script.
+func TestResolveRunAs_Windows(t *testing.T) {
+	ciReportOnFailure(t)
+	runAs, err := resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextSystem})
+	require.NoError(t, err)
+	assert.Nil(t, runAs)
+
+	given := windowsTestUser(t)
+	runAs, err = resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextLoggedInUser, RunAs: given})
+	require.NoError(t, err)
+	assert.Same(t, given, runAs)
+
+	old := windowsGetSessionID
+	windowsGetSessionID = func() (uint32, error) { return 0, ErrNoUserLoggedIn }
+	defer func() { windowsGetSessionID = old }()
+	runAs, err = resolveRunAs(&ScriptConfig{ExecutionContext: ExecutionContextLoggedInUser})
+	assert.ErrorIs(t, err, ErrNoUserLoggedIn, "an unresolved session user must be resolved here, not staged admin-only")
+	assert.Nil(t, runAs)
+}
+
 func TestPlatformScriptStagingBase(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Setenv("ProgramData", `D:\PD`)
 	assert.Equal(t, `D:\PD\cfgms\script-staging`, platformScriptStagingBase())
 	t.Setenv("ProgramData", "")

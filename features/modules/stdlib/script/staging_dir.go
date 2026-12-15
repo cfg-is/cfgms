@@ -6,35 +6,49 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
-
-	"github.com/cfgis/cfgms/pkg/security"
 )
 
-// NewStagingDir creates a new directory in the script staging base, the same
-// base scripts are staged in (platformScriptStagingBase), named from pattern
-// as os.MkdirTemp names it, and runs populate on it before returning it. It is
-// for files a staged script uses while it runs.
+// NewStagingDir creates a new directory in a script staging base, named from
+// pattern as os.MkdirTemp names it, and runs populate on it before returning
+// it. It is for files a staged script uses while it runs.
 //
-// On Unix the directory has mode 0700 and belongs to the steward process user.
-// With runAs set (a logged_in_user script) the user must be able to reach the
-// base (CheckUserCanReach), and once populate has written the directory it is
-// shared with runAs by ShareWithUser.
+// For the system context (runAs nil) the base is the one scripts are staged in
+// (platformScriptStagingBase). On Unix the directory has mode 0700 and belongs
+// to the steward process user. On Windows the base is first secured with
+// security.EnsureAdminOnlyDir, as for a staged script, so the directory and
+// everything populate writes inherit the admin-only DACL; if the base cannot be
+// secured nothing is created.
 //
-// On Windows the base is first secured with security.EnsureAdminOnlyDir, as for
-// a staged script, so the directory and everything populate writes inherit the
-// admin-only DACL; if the base cannot be secured nothing is created. Creating,
-// populating and removing hold the lock a staged Windows script holds, so
-// EnsureAdminOnlyDir's walk of the base never races them. A directory shared
-// with runAs is refused on Windows (errStagingShareUnsupported): an entry of the
-// base granting the session user access would fail the admin-only check every
-// other staging call makes on the whole base.
+// With runAs set (a logged_in_user script) the directory is shared with runAs
+// once populate has written it (ShareWithUser): the account can read and
+// execute everything in it and can create, change, rename or delete nothing.
+// The base is platformUserStagingBase. On Unix that is the same base, which
+// runAs must be able to reach (CheckUserCanReach). On Windows it is a separate
+// base, %ProgramData%\cfgms\script-user-staging, checked with
+// security.EnsureUserReadableBase, and the directory is created in this
+// process's own subdirectory of it (stagingParent). The admin-only staging base
+// keeps refusing any entry that grants a non-administrator access, and the
+// steward's start check of %ProgramData%\cfgms judges only this base by the
+// user-readable rule (security.AdoptStewardDataDir).
 //
-// remove deletes the directory and its contents; it is safe to call more than
-// once. On error nothing is left behind and remove is a no-op.
+// Securing the base, creating and populating hold the staging lock
+// (windowsStagingMu), so EnsureAdminOnlyDir's walk of the admin-only base never
+// races them. remove deletes the directory and its contents; it is safe to call
+// more than once. On error nothing is left behind and remove is a no-op. On
+// Windows remove of a shared directory does not take the lock and waits a
+// bounded time (sharedDirRemover): the session user can hold a file in it open.
 func NewStagingDir(pattern string, runAs *ExecutionUser, populate func(dir string) error) (dir string, remove func(), err error) {
-	return newStagingDir(platformScriptStagingBase(), pattern, runAs, populate)
+	return newStagingDir(stagingBaseFor(runAs), pattern, runAs, populate)
+}
+
+// stagingBaseFor returns the platform staging base for a directory a script
+// run as runAs uses: platformUserStagingBase for a logged_in_user script,
+// platformScriptStagingBase otherwise.
+func stagingBaseFor(runAs *ExecutionUser) string {
+	if runAs != nil {
+		return platformUserStagingBase()
+	}
+	return platformScriptStagingBase()
 }
 
 func newStagingDir(base, pattern string, runAs *ExecutionUser, populate func(dir string) error) (string, func(), error) {
@@ -42,19 +56,11 @@ func newStagingDir(base, pattern string, runAs *ExecutionUser, populate func(dir
 
 	windowsStagingMu.Lock()
 	defer windowsStagingMu.Unlock()
-	if runAs != nil && runtime.GOOS == "windows" {
-		return "", noop, errStagingShareUnsupported
+	parent, err := stagingParent(base, runAs)
+	if err != nil {
+		return "", noop, err
 	}
-	// A no-op off Windows, where the 0700 mode of the new directory protects it.
-	if err := security.EnsureAdminOnlyDir(base); err != nil {
-		return "", noop, fmt.Errorf("secure script staging directory: %w", err)
-	}
-	if runAs != nil {
-		if err := CheckUserCanReach(base, runAs); err != nil {
-			return "", noop, err
-		}
-	}
-	dir, err := os.MkdirTemp(base, pattern)
+	dir, err := os.MkdirTemp(parent, pattern)
 	if err != nil {
 		return "", noop, fmt.Errorf("create staging directory: %w", err)
 	}
@@ -62,101 +68,46 @@ func newStagingDir(base, pattern string, runAs *ExecutionUser, populate func(dir
 		_ = os.RemoveAll(dir)
 		return "", noop, err
 	}
-	if runAs != nil {
-		if err := ShareWithUser(dir, runAs); err != nil {
-			_ = os.RemoveAll(dir)
-			return "", noop, err
-		}
+	if runAs == nil {
+		return dir, lockedRemover(dir), nil
 	}
-	remove := func() {
+	if err := ShareWithUser(dir, runAs); err != nil {
+		discardShared(dir)
+		return "", noop, err
+	}
+	return dir, sharedDirRemover(dir), nil
+}
+
+// lockedRemover returns a function that removes dir and its contents under the
+// staging lock.
+func lockedRemover(dir string) func() {
+	return func() {
 		windowsStagingMu.Lock()
 		defer windowsStagingMu.Unlock()
 		_ = os.RemoveAll(dir)
 	}
-	return dir, remove, nil
 }
 
-// ShareWithUser makes dir, a new 0700 directory of the steward process user
-// that only the steward has written, usable by the logged_in_user account
-// runAs without letting it change what the run executes:
+// ShareWithUser makes dir, a new directory in the staging base for runAs that
+// only the steward has written, usable by the logged_in_user account runAs
+// without letting it change what the run executes: runAs can read, list and
+// execute everything below dir, and cannot add, change, rename or remove any
+// entry or change who may. No other account gets access.
 //
-//   - every directory stays owned by the steward user (root) and gets mode
-//     0755: runAs can enter and list it (PowerShell lists PSModulePath entries
-//     to find a module) but cannot add, rename or remove an entry, so no file
-//     can be replaced;
-//   - every regular file is given to runAs's UID (group unchanged, no group or
-//     other permission bits) with mode 0400, or 0500 when it has an owner
-//     execute bit: only runAs (and root) can read it.
+// On Linux and macOS every directory stays owned by the steward user (root)
+// with mode 0755, and every regular file is given to runAs's UID with mode
+// 0400, or 0500 when it has an owner execute bit (shareStagingTree). runAs owns
+// its files, so it could chmod one writable and change it; that is the same
+// account the script runs as. Anything other than plain directories and regular
+// files is refused.
 //
-// runAs owns its files, so it could chmod one writable and change it; that is
-// the same account the script runs as, which the relay's peer rule does not
-// fence either. No other account can read or change anything. Files are done
-// before their directory and the top directory last, so nothing is reachable
-// before it is final. Anything other than plain directories and regular files
-// is refused. It is refused on Windows (errStagingShareUnsupported).
+// On Windows dir gets a protected DACL granting SYSTEM and Administrators full
+// control and runAs's SID read and execute only, inherited by everything below
+// it (security.GrantUserReadExecute); the owner stays SYSTEM or Administrators.
+// A reparse point below dir is refused.
 func ShareWithUser(dir string, runAs *ExecutionUser) error {
-	if runAs == nil || runAs.UID < 0 {
+	if runAs == nil {
 		return errors.New("share staging directory: no user")
 	}
-	if runtime.GOOS == "windows" {
-		return errStagingShareUnsupported
-	}
-	return shareStagingTree(dir, runAs.UID)
-}
-
-// errStagingShareUnsupported is returned by NewStagingDir and ShareWithUser for
-// a directory shared with a logged_in_user account on Windows. Staging that the
-// session user can read is a later change; until then such a run fails here.
-var errStagingShareUnsupported = errors.New("files readable by the logged-in user cannot be staged on Windows yet")
-
-// shareStagingTree applies the ShareWithUser rule to dir and everything below
-// it, giving files to uid.
-func shareStagingTree(dir string, uid int) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("share staging directory: %w", err)
-	}
-	for _, e := range entries {
-		p := filepath.Join(dir, e.Name())
-		switch {
-		case e.Type().IsDir():
-			if err := shareStagingTree(p, uid); err != nil {
-				return err
-			}
-		case e.Type().IsRegular():
-			if err := shareStagingFile(p, e, uid); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("share staging directory: %s is not a regular file or directory", p)
-		}
-	}
-	// #nosec G302 -- 0755 on a steward-owned directory: the user may enter and list it, never change it.
-	if err := os.Chmod(dir, 0o755); err != nil {
-		return fmt.Errorf("chmod staging directory: %w", err)
-	}
-	return nil
-}
-
-// shareStagingFile applies the ShareWithUser rule to the regular file p (the
-// directory entry e): mode 0400, or 0500 when it has an owner execute bit, and
-// then owner uid.
-func shareStagingFile(p string, e os.DirEntry, uid int) error {
-	info, err := e.Info()
-	if err != nil {
-		return fmt.Errorf("share staging file: %w", err)
-	}
-	mode := os.FileMode(0o400)
-	if info.Mode()&0o100 != 0 {
-		mode = 0o500
-	}
-	// Mode first, owner second: the file is never the user's while
-	// it is still writable.
-	if err := os.Chmod(p, mode); err != nil {
-		return fmt.Errorf("chmod staging file: %w", err)
-	}
-	if err := os.Lchown(p, uid, -1); err != nil {
-		return fmt.Errorf("give staging file to the user: %w", err)
-	}
-	return nil
+	return shareStagingDir(dir, runAs)
 }

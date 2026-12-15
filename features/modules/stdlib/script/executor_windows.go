@@ -15,6 +15,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/cfgis/cfgms/pkg/security"
 )
 
 var (
@@ -212,14 +214,19 @@ func ResolveExecutionUser(execCtx ExecutionContext) (*ExecutionUser, error) {
 	return &ExecutionUser{Name: username, UID: -1, GID: -1, SID: tu.User.Sid.String()}, nil
 }
 
-// resolveRunAs returns the account the caller resolved (config.RunAs) for a
-// logged_in_user script, nil otherwise. applyExecutionContext reads the session
-// token itself and refuses when its user is not that account.
+// resolveRunAs returns the account a logged_in_user script runs as, nil for
+// the system context: config.RunAs when the caller resolved it (so the relay
+// and the executor name the same account), else ResolveExecutionUser. The
+// staged script is shared with this account's SID, and applyExecutionContext
+// reads the session token itself and refuses when its user is not that account.
 func resolveRunAs(config *ScriptConfig) (*ExecutionUser, error) {
 	if config.ExecutionContext != ExecutionContextLoggedInUser {
 		return nil, nil
 	}
-	return config.RunAs, nil
+	if config.RunAs != nil {
+		return config.RunAs, nil
+	}
+	return ResolveExecutionUser(config.ExecutionContext)
 }
 
 // buildCmdExeCommand constructs a cmd.exe /c <path> command using
@@ -256,9 +263,25 @@ func buildCmdExeCommand(ctx context.Context, tmpPath string) *exec.Cmd {
 // system temporary directory. It is a sibling of cert_trust's staging
 // directory, not inside it, so the two packages' tree walks never share a tree.
 func platformScriptStagingBase() string {
-	programData := os.Getenv("ProgramData")
-	if programData == "" {
-		programData = `C:\ProgramData`
+	return filepath.Join(programDataDir(), "cfgms", "script-staging")
+}
+
+// platformUserStagingBase returns %ProgramData%\cfgms\script-user-staging
+// (security.UserStagingDirName in the steward data directory), the base for
+// directories shared with a logged_in_user script's account. Only SYSTEM and
+// Administrators can create anything in the data directory, so no other user
+// can plant an object at this path. The steward's start check of the data
+// directory (security.AdoptStewardDataDir) judges this one subtree by the
+// user-readable rule: run directories in it grant the session user read and
+// execute.
+func platformUserStagingBase() string {
+	return filepath.Join(programDataDir(), "cfgms", security.UserStagingDirName)
+}
+
+// programDataDir returns %ProgramData%, or C:\ProgramData when it is unset.
+func programDataDir() string {
+	if programData := os.Getenv("ProgramData"); programData != "" {
+		return programData
 	}
-	return filepath.Join(programData, "cfgms", "script-staging")
+	return `C:\ProgramData`
 }

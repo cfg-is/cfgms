@@ -58,6 +58,7 @@ func setOwnerAdministrators(t *testing.T, path string) {
 }
 
 func TestEnsureAdminOnlyDir_FreshDirectory(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := filepath.Join(t.TempDir(), "cfgms")
 	require.NoError(t, EnsureAdminOnlyDir(dir))
 
@@ -76,6 +77,7 @@ func TestEnsureAdminOnlyDir_FreshDirectory(t *testing.T) {
 }
 
 func TestEnsureAdminOnlyDir_CorrectsExistingTreeInPlace(t *testing.T) {
+	ciReportOnFailure(t)
 	// Give the root an inheritable Users ACE before the child and file are
 	// created, so the file starts with a non-admin ACE whatever the temp
 	// directory hands down (under SYSTEM, C:\Windows\Temp passes down only
@@ -103,12 +105,14 @@ func TestEnsureAdminOnlyDir_CorrectsExistingTreeInPlace(t *testing.T) {
 }
 
 func TestEnsureAdminOnlyDir_RefusesFile(t *testing.T) {
+	ciReportOnFailure(t)
 	file := filepath.Join(t.TempDir(), "f")
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
 	assert.Error(t, EnsureAdminOnlyDir(file))
 }
 
 func TestOwnerIsTrusted(t *testing.T) {
+	ciReportOnFailure(t)
 	tests := []struct {
 		name    string
 		sddl    string
@@ -121,6 +125,7 @@ func TestOwnerIsTrusted(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			ciReportOnFailure(t)
 			sd, err := windows.SecurityDescriptorFromString(tc.sddl)
 			require.NoError(t, err)
 			got, err := ownerIsTrusted(sd)
@@ -142,6 +147,7 @@ func ownerSID(t *testing.T, path string) string {
 }
 
 func TestEnsureAdminOnlyDir_CreatesWithTrustedOwner(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := filepath.Join(t.TempDir(), "a", "cfgms")
 	require.NoError(t, EnsureAdminOnlyDir(dir))
 
@@ -153,6 +159,7 @@ func TestEnsureAdminOnlyDir_CreatesWithTrustedOwner(t *testing.T) {
 }
 
 func TestCreateAdminOnlyDir_ExistingDirectoryIsNotCreated(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := filepath.Join(t.TempDir(), "cfgms")
 	require.NoError(t, os.Mkdir(dir, 0755)) // e.g. planted between checks
 
@@ -162,6 +169,7 @@ func TestCreateAdminOnlyDir_ExistingDirectoryIsNotCreated(t *testing.T) {
 }
 
 func TestCreateAdminOnlyDir_NewDirectoryHasAdminOnlyDACLFromBirth(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := filepath.Join(t.TempDir(), "cfgms")
 
 	created, err := createAdminOnlyDir(dir)
@@ -174,6 +182,7 @@ func TestCreateAdminOnlyDir_NewDirectoryHasAdminOnlyDACLFromBirth(t *testing.T) 
 }
 
 func TestEnsureAdminOnlyDir_RefusesRootSymlink(t *testing.T) {
+	ciReportOnFailure(t)
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
 	require.NoError(t, os.Mkdir(target, 0755))
@@ -195,6 +204,7 @@ func TestEnsureAdminOnlyDir_RefusesRootSymlink(t *testing.T) {
 }
 
 func TestEnsureAdminOnlyDir_RefusesChildReparsePoint(t *testing.T) {
+	ciReportOnFailure(t)
 	base := t.TempDir()
 	outside := filepath.Join(base, "outside")
 	require.NoError(t, os.Mkdir(outside, 0755))
@@ -209,6 +219,7 @@ func TestEnsureAdminOnlyDir_RefusesChildReparsePoint(t *testing.T) {
 }
 
 func TestEnsureAdminOnlyDir_RefusesChildWithExplicitNonAdminACE(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := t.TempDir()
 	child := filepath.Join(dir, "steward", "certs")
 	require.NoError(t, os.MkdirAll(child, 0755))
@@ -227,21 +238,23 @@ func TestEnsureAdminOnlyDir_RefusesChildWithExplicitNonAdminACE(t *testing.T) {
 // and removing its own file in a shared tree) is skipped, not refused, while a
 // present untrusted entry beside it is still refused.
 func TestCheckEntries_SkipsEntryRemovedAfterListing(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := t.TempDir()
 	require.NoError(t, EnsureAdminOnlyDir(dir))
 	kept := filepath.Join(dir, "kept.ps1")
 	require.NoError(t, os.WriteFile(kept, []byte("x"), 0600))
 	require.NoError(t, EnsureAdminOnlyDir(dir))
 
-	require.NoError(t, checkEntries(dir, []string{"gone.ps1", "kept.ps1", "gone-dir"}, true))
+	require.NoError(t, checkEntries(dir, []string{"gone.ps1", "kept.ps1", "gone-dir"}, daclIsAdminOnly, allLevels))
 
 	planted := filepath.Join(dir, "planted")
 	require.NoError(t, os.Symlink(t.TempDir(), planted))
-	err := checkEntries(dir, []string{"gone.ps1", "planted"}, true)
+	err := checkEntries(dir, []string{"gone.ps1", "planted"}, daclIsAdminOnly, allLevels)
 	require.ErrorIs(t, err, ErrUntrustedDirEntry)
 }
 
 func TestEntryVanished_OnlyNotFound(t *testing.T) {
+	ciReportOnFailure(t)
 	_, err := os.Open(filepath.Join(t.TempDir(), "missing"))
 	assert.True(t, entryVanished(err))
 	assert.True(t, entryVanished(windows.ERROR_PATH_NOT_FOUND))
@@ -251,6 +264,7 @@ func TestEntryVanished_OnlyNotFound(t *testing.T) {
 }
 
 func TestDACLIsAdminOnly(t *testing.T) {
+	ciReportOnFailure(t)
 	tests := []struct {
 		name string
 		sddl string
@@ -266,6 +280,7 @@ func TestDACLIsAdminOnly(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			ciReportOnFailure(t)
 			sd, err := windows.SecurityDescriptorFromString(tc.sddl)
 			require.NoError(t, err)
 			got, err := daclIsAdminOnly(sd)
@@ -301,6 +316,7 @@ func setOwnerWithRestorePrivilege(t *testing.T, path, sidString string) {
 }
 
 func TestAdoptAdminOnlyDir_AdoptsCallerOwnedTree(t *testing.T) {
+	ciReportOnFailure(t)
 	// Everything under t.TempDir() is owned by the (elevated) test user, as an
 	// installer's files are; the SYSTEM steward's check would refuse them.
 	dir := t.TempDir()
@@ -321,6 +337,7 @@ func TestAdoptAdminOnlyDir_AdoptsCallerOwnedTree(t *testing.T) {
 }
 
 func TestAdoptAdminOnlyDir_RefusesEntryOwnedByAnotherPrincipal(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := t.TempDir()
 	planted := filepath.Join(dir, "planted.crt")
 	require.NoError(t, os.WriteFile(planted, []byte("x"), 0600))
@@ -332,6 +349,7 @@ func TestAdoptAdminOnlyDir_RefusesEntryOwnedByAnotherPrincipal(t *testing.T) {
 }
 
 func TestAdoptAdminOnlyDir_RefusesRootOwnedByAnotherPrincipal(t *testing.T) {
+	ciReportOnFailure(t)
 	dir := filepath.Join(t.TempDir(), "cfgms")
 	require.NoError(t, os.Mkdir(dir, 0755))
 	setOwnerWithRestorePrivilege(t, dir, sidUsers)
@@ -342,6 +360,7 @@ func TestAdoptAdminOnlyDir_RefusesRootOwnedByAnotherPrincipal(t *testing.T) {
 }
 
 func TestIsAdministratorsMember(t *testing.T) {
+	ciReportOnFailure(t)
 	admin := winacct.LocalAccountSID(t, windows.WinAccountAdministratorSid)
 	member, err := isAdministratorsMember(admin)
 	require.NoError(t, err)
@@ -358,6 +377,7 @@ func TestIsAdministratorsMember(t *testing.T) {
 }
 
 func TestAdoptAdminOnlyDir_AdoptsTreeOwnedByAnotherAdministratorsMember(t *testing.T) {
+	ciReportOnFailure(t)
 	// An upgraded host: files an administrator (not the account running the
 	// steward) wrote under the data directory.
 	adminMember := winacct.OtherAdministratorsMember(t).String()
@@ -386,6 +406,7 @@ func TestAdoptAdminOnlyDir_AdoptsTreeOwnedByAnotherAdministratorsMember(t *testi
 }
 
 func TestAdoptAdminOnlyDir_RefusesEntryOwnedByStandardUser(t *testing.T) {
+	ciReportOnFailure(t)
 	user := winacct.StandardUser(t).String()
 	dir := filepath.Join(t.TempDir(), "cfgms")
 	require.NoError(t, os.Mkdir(dir, 0755))
@@ -401,6 +422,7 @@ func TestAdoptAdminOnlyDir_RefusesEntryOwnedByStandardUser(t *testing.T) {
 }
 
 func TestAdoptAdminOnlyDir_RefusesRootOwnedByStandardUser(t *testing.T) {
+	ciReportOnFailure(t)
 	user := winacct.StandardUser(t).String()
 	dir := filepath.Join(t.TempDir(), "cfgms")
 	require.NoError(t, os.Mkdir(dir, 0755))
@@ -460,6 +482,7 @@ func assertVerify(t *testing.T, check func(string) error, path string, want erro
 }
 
 func TestVerifyAdminOnlyPath_FileInLockedTreeVerifies(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	assertVerify(t, VerifyAdminOnlyPath, file, nil)
 	assertVerify(t, VerifyAdminOnlyWritablePath, file, nil)
@@ -467,6 +490,7 @@ func TestVerifyAdminOnlyPath_FileInLockedTreeVerifies(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_RefusesUsersACE(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setProtectedDACL(t, file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)")
 
@@ -474,6 +498,7 @@ func TestVerifyAdminOnlyPath_RefusesUsersACE(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_RefusesStandardUserOwner(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setOwnerWithRestorePrivilege(t, file, winacct.StandardUser(t).String())
 
@@ -482,6 +507,7 @@ func TestVerifyAdminOnlyPath_RefusesStandardUserOwner(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_AcceptsAdministratorsMemberOwner(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setOwnerWithRestorePrivilege(t, file, winacct.OtherAdministratorsMember(t).String())
 
@@ -490,6 +516,7 @@ func TestVerifyAdminOnlyPath_AcceptsAdministratorsMemberOwner(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_RefusesReparsePoint(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	link := filepath.Join(filepath.Dir(file), "link.cfg")
 	if err := os.Symlink(file, link); err != nil {
@@ -501,6 +528,7 @@ func TestVerifyAdminOnlyPath_RefusesReparsePoint(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_MissingPathIsError(t *testing.T) {
+	ciReportOnFailure(t)
 	missing := filepath.Join(t.TempDir(), "missing.cfg")
 
 	assert.Error(t, VerifyAdminOnlyPath(missing))
@@ -508,6 +536,7 @@ func TestVerifyAdminOnlyPath_MissingPathIsError(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_AllowsUsersReadExecute(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setProtectedDACL(t, file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)")
 
@@ -516,6 +545,7 @@ func TestVerifyAdminOnlyWritablePath_AllowsUsersReadExecute(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_RefusesUsersModify(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setProtectedDACL(t, file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;BU)")
 
@@ -523,6 +553,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesUsersModify(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_RefusesParentGrantingUsersAddFile(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	// The Users ACE is not inheritable, so the file itself stays admin-only;
 	// the directory still lets Users add files beside it.
@@ -533,6 +564,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesParentGrantingUsersAddFile(t *testin
 }
 
 func TestVerifyAdminOnlyWritablePath_IgnoresInheritOnlyACEs(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	// An inherit-only Users ACE that applies only to new subdirectories does
 	// not grant anything on the directory itself.
@@ -542,6 +574,7 @@ func TestVerifyAdminOnlyWritablePath_IgnoresInheritOnlyACEs(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_RefusesEachModifyRight(t *testing.T) {
+	ciReportOnFailure(t)
 	for name, mask := range map[string]string{
 		"write data":    "0x120002",
 		"append":        "0x120004",
@@ -552,6 +585,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesEachModifyRight(t *testing.T) {
 		"generic write": "GW",
 	} {
 		t.Run(name, func(t *testing.T) {
+			ciReportOnFailure(t)
 			file := fileInLockedTree(t)
 			setProtectedDACL(t, file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;"+mask+";;;BU)")
 
@@ -561,6 +595,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesEachModifyRight(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_RefusesEachParentModifyRight(t *testing.T) {
+	ciReportOnFailure(t)
 	for name, mask := range map[string]string{
 		"add file":         "0x120002",
 		"add subdirectory": "0x120004",
@@ -568,6 +603,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesEachParentModifyRight(t *testing.T) 
 		"write dac":        "0x160000",
 	} {
 		t.Run(name, func(t *testing.T) {
+			ciReportOnFailure(t)
 			file := fileInLockedTree(t)
 			setProtectedDACL(t, filepath.Dir(file), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;"+mask+";;;BU)")
 
@@ -577,6 +613,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesEachParentModifyRight(t *testing.T) 
 }
 
 func TestVerifyAdminOnlyPath_RefusesNullDACL(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	// A NULL DACL grants everyone full access.
 	require.NoError(t, windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
@@ -587,6 +624,7 @@ func TestVerifyAdminOnlyPath_RefusesNullDACL(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyPath_AcceptsDenyACE(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	// A deny ACE only removes access.
 	setProtectedDACL(t, file, "D:P(D;;FA;;;BU)(A;;FA;;;SY)(A;;FA;;;BA)")
@@ -596,6 +634,7 @@ func TestVerifyAdminOnlyPath_AcceptsDenyACE(t *testing.T) {
 }
 
 func TestVerifyAdminOnlyWritablePath_RefusesParentOwnedByStandardUser(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setOwnerWithRestorePrivilege(t, filepath.Dir(file), winacct.StandardUser(t).String())
 
@@ -603,6 +642,7 @@ func TestVerifyAdminOnlyWritablePath_RefusesParentOwnedByStandardUser(t *testing
 }
 
 func TestVerifyAdminOnlyPath_RefusesGrandparentThatLetsUsersRenameParent(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	grandparent := filepath.Dir(filepath.Dir(file))
 	// Delete-child on the grandparent lets Users rename the parent and put
@@ -614,6 +654,7 @@ func TestVerifyAdminOnlyPath_RefusesGrandparentThatLetsUsersRenameParent(t *test
 }
 
 func TestVerifyAdminOnlyPath_AcceptsGrandparentGrantingUsersAddFile(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	grandparent := filepath.Dir(filepath.Dir(file))
 	// Creating new entries in the grandparent cannot replace the parent.
@@ -624,6 +665,7 @@ func TestVerifyAdminOnlyPath_AcceptsGrandparentGrantingUsersAddFile(t *testing.T
 }
 
 func TestVerifyAdminOnlyPath_RefusesParentGrantingUsersDeleteChild(t *testing.T) {
+	ciReportOnFailure(t)
 	file := fileInLockedTree(t)
 	setProtectedDACL(t, filepath.Dir(file), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x120040;;;BU)")
 
@@ -631,6 +673,7 @@ func TestVerifyAdminOnlyPath_RefusesParentGrantingUsersDeleteChild(t *testing.T)
 }
 
 func TestVerifyAdminOnlyPath_RefusesRelativePath(t *testing.T) {
+	ciReportOnFailure(t)
 	assert.Error(t, VerifyAdminOnlyPath(`cfgms\controller.cfg`))
 	assert.Error(t, VerifyAdminOnlyWritablePath(`cfgms-steward.exe`))
 }
