@@ -313,7 +313,7 @@ func assertSpecificStoreError(t *testing.T, err error, c storeBlobCase) {
 	assert.ErrorIs(t, err, c.sentinel)
 	assert.Contains(t, err.Error(), c.message)
 	assert.NotContains(t, err.Error(), "credential is locked")
-	assert.NotContains(t, err.Error(), "cfg credential enroll", "the generic hint must not be appended")
+	assert.NotContains(t, err.Error(), "cfg credential enrol", "the generic hint must not be appended")
 	for _, raw := range []string{"decryption failed", "message authentication", "CryptUnprotectData"} {
 		assert.NotContains(t, err.Error(), raw)
 	}
@@ -337,7 +337,8 @@ func TestCredentialStore_LoadReportsEachStoreFailureDistinctly(t *testing.T) {
 	}
 }
 
-// TestCredentialStore_LoadMissingKeepsGenericHint keeps the missing-file path as it was.
+// TestCredentialStore_LoadMissingKeepsGenericHint keeps the missing-file path's
+// generic hint, which names the real command (cfg credential enrol).
 func TestCredentialStore_LoadMissingKeepsGenericHint(t *testing.T) {
 	credDir := t.TempDir()
 	ownByCurrentUser(t, credDir)
@@ -347,8 +348,11 @@ func TestCredentialStore_LoadMissingKeepsGenericHint(t *testing.T) {
 
 	_, err = store.Load(context.Background(), "nonexistent")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "cfg connect")
-	assert.Contains(t, err.Error(), "cfg credential enroll")
+	assert.Contains(t, err.Error(), "'cfg connect' or 'cfg credential enrol'",
+		"the hint must name the real command, quoted as printed")
+	// No "enroll" at all also rules out the old hint, which named a command
+	// that does not exist.
+	assert.NotContains(t, err.Error(), "enroll", "the hint must not name a command that does not exist")
 }
 
 // TestSignCommandContent_SurfacesStoreFailure runs the command path that loads the
