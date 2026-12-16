@@ -86,6 +86,13 @@ type account struct {
 	RootScope   bool // true when TenantID == "" by explicit grant (Issue #2919)
 	Permissions []string
 	Disabled    bool // Issue #3126: login gate — does not remove credentials or roles
+	// LastDisabledAt is the last time the account was stored disabled (Epic #6900): a
+	// run the account started before it stays revoked when the account is enabled
+	// again. Zero when it never was; an account stored before the field reads zero.
+	LastDisabledAt time.Time
+	// storedDisabled is whether the account was disabled in the store when this copy
+	// was read or last written: a write that enables it stamps LastDisabledAt too.
+	storedDisabled bool
 	// AllowSoftwareAuthenticator is the account half of the software-authenticator
 	// policy (Issue #6140, ADR-021 Amendment 10): necessary, never sufficient — the
 	// account's tenant must also be listed in controller.cfg.
@@ -448,6 +455,10 @@ func (s *Server) loadAccountFromStore(ctx context.Context, username, tenantHint 
 	}
 	// Issue #3126: restore the disabled flag. Absent key means not disabled.
 	acct.Disabled = m.Metadata["disabled"] == "true"
+	acct.storedDisabled = acct.Disabled
+	if at, err := time.Parse(time.RFC3339Nano, m.Metadata["last_disabled_at"]); err == nil {
+		acct.LastDisabledAt = at
+	}
 	acct.AllowSoftwareAuthenticator = m.Metadata["allow_software_authenticator"] == "true" // Issue #6140
 	// Issue #2782: deserialize stored WebAuthn credentials (public keys; non-secret).
 	decodeMetadataJSON(m.Metadata, "credentials", &acct.Credentials)
@@ -498,6 +509,37 @@ func decodeMetadataJSON[T any](metadata map[string]string, key string, dst *T) {
 	}
 }
 
+// retainOnReset keeps, on a reset (upsert) of existing, its identity (ID, creation
+// time), the time it was last disabled (Epic #6900: a reset never revives a run a
+// disable ended) and the fields the request omits: the scope when the reset sets
+// neither field (Issue #2919: an empty TenantID alone must not silently grant root
+// scope) and the permissions.
+func retainOnReset(acct, existing *account, req AccountRequest) {
+	acct.ID = existing.ID
+	acct.CreatedAt = existing.CreatedAt
+	acct.LastDisabledAt = existing.LastDisabledAt
+	if !req.RootScope && req.TenantID == "" {
+		acct.TenantID = existing.TenantID
+		acct.RootScope = existing.RootScope
+	}
+	if acct.Permissions == nil {
+		acct.Permissions = existing.Permissions
+	}
+}
+
+// lastDisabledAt is the last-disabled time an account is stored with: now for a
+// disabled account and for one being enabled again (no run starts while it is
+// disabled, so a run started before the re-enable stays revoked whatever the node
+// clocks), else the time it was last disabled. It is recorded on acct too, so the
+// copy this node caches agrees with the store.
+func lastDisabledAt(acct *account) time.Time {
+	if acct.Disabled || acct.storedDisabled {
+		acct.LastDisabledAt = time.Now().UTC()
+	}
+	acct.storedDisabled = acct.Disabled
+	return acct.LastDisabledAt
+}
+
 // setMetadataJSON stores v JSON-encoded under key; a value that cannot be
 // marshalled is omitted, as before.
 func setMetadataJSON(meta map[string]string, key string, v any) {
@@ -523,6 +565,12 @@ func buildAccountSecretRequest(acct *account, createdBy string) *secretsif.Secre
 	// metadata sparse for non-disabled accounts (omitted key == not disabled).
 	if acct.Disabled {
 		meta["disabled"] = "true"
+	}
+	// Epic #6900: every write of a disabled account moves when it was last disabled
+	// to now, so a run it started before is never live again, even once re-enabled.
+	// An enabled account keeps the time it was last disabled.
+	if disabledAt := lastDisabledAt(acct); !disabledAt.IsZero() {
+		meta["last_disabled_at"] = disabledAt.UTC().Format(time.RFC3339Nano)
 	}
 	// Issue #6140: persist the software-authenticator flag; sparse like disabled.
 	if acct.AllowSoftwareAuthenticator {
@@ -899,17 +947,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusCreated
 	if existing != nil {
 		// Reset (upsert): keep the principal identity stable; retain omitted fields.
-		acct.ID = existing.ID
-		acct.CreatedAt = existing.CreatedAt
-		// Retain existing scope when the reset doesn't explicitly set either field
-		// (Issue #2919: an empty TenantID alone must not silently grant root scope).
-		if !req.RootScope && req.TenantID == "" {
-			acct.TenantID = existing.TenantID
-			acct.RootScope = existing.RootScope
-		}
-		if acct.Permissions == nil {
-			acct.Permissions = existing.Permissions
-		}
+		retainOnReset(acct, existing, req)
 		// Issue #3126: a reset must never re-enable a disabled account. Disable is a
 		// containment control (an admin account suspected of takeover); persistAccount
 		// rebuilds the metadata from the record it is handed, so dropping this carry-forward

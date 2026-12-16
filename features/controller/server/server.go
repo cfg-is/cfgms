@@ -2603,6 +2603,11 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 	if s.executionQueue != nil {
 		s.executionQueue.SetAPIScopeLookup(httpServer.ContentAPIScope)
 	}
+	// Epic #6900: before each send the dispatcher checks that the origin of the run an
+	// entry belongs to is still live, through the liveness part of the one start check.
+	if s.jobDispatcher != nil {
+		s.jobDispatcher.SetRunOriginChecker(httpServer)
+	}
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.

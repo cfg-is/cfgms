@@ -769,7 +769,7 @@ A failure after this request stored the version (moving `latest` or reading the 
 
 ### Script Version Permissions
 
-Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a script run outside a workflow gets the version's effective list; a workflow script step gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items. There is no never list for a run: the person who set a list held every item on it, with a presence tap, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An unknown id is dropped and anything not listed is `403`.
+Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a script run outside a workflow gets the version's effective list; a workflow script step gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items. There is no never list for a run: the person who set a list held every item on it, with a presence tap, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An unknown id is dropped and anything not listed is `403`. The relay serves a run only while its origin is live (the person, key, trigger or automation grant that started it; see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)): every call after a revocation is `403`, and a call whose origin cannot be checked is `503`.
 
 The effective list of a version is the person-set items, when a record exists and is bound to the version's current approval hash, together with the script basic set. Otherwise it is the basic set alone and the state is `received`: the version came from git sync, share-down or import, was never edited, or changed after its list was set. The basic set holds no API permission today, because running a script on the endpoint needs none. The record is stored per version in the owner tenant's config store; only the `PUT` route writes it. Library sync, share-down and import never do, and a git sync binding may not name the `content-permissions-` namespaces. A stored entry the route did not write (another source, or a key that is not exactly the version's) is not a person-set list: the version reads as `received` and the controller logs a warning. A record the route wrote that cannot be decoded fails closed: `GET` answers `500` `INTERNAL_ERROR`, a person's run of that version is refused, and a queued run of it ends `not_delivered` when it is dispatched.
 
@@ -1344,6 +1344,15 @@ damaged, or a permission list its relay scope is read from is damaged) ends `fai
 `not_delivered`, which only the controller assigns and a steward cannot report; nothing was sent to
 the device. `stderr` carries the reason as text for people to read. The retry of an idempotent run
 that cannot be delivered ends `failed` without that code, because an earlier attempt ran.
+
+A job whose run's origin was revoked while its command waited in the queue (the person or API key
+that started the run is disabled, deleted or no longer holds `steward:execute-scripts` in the run
+tenant; for a run started by an automation grant, the grant is revoked or expired) also ends `failed`
+with `result_code` `not_delivered`; nothing was sent to the device, and `stderr` reads
+`not delivered: the run's origin was revoked` (the specific reason is logged, not shown). The
+revocation is permanent for the run: enabling the account again does not revive it. A job already
+sent keeps running on the device, but the run's relay calls are refused with `403` from the next
+call on (Epic #6900).
 
 Audit: each request (accepted or refused) writes `steward_action.request` with the verb,
 target, justification and signing credential id (`signer_id`); the steward's result, or the

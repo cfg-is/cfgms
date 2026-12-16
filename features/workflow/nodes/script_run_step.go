@@ -211,7 +211,7 @@ func (n *ScriptNode) runStepSpec(vs *script.VersionedScript, devices []fleet.Ste
 		ScriptRef: n.config.ScriptID, Shell: vs.Metadata.Shell,
 		Params: params, ScriptMeta: vs.Metadata, ParamBindings: bindings,
 		Pin: controllerrun.ScriptRunPin{OwnerTenant: owner, Version: version, ApprovalHash: approvalHash,
-			ContentHash: vs.Hash, RequestedVersion: n.config.ScriptVersion},
+			ContentHash: vs.Hash, RequestedVersion: n.config.ScriptVersion, Origin: n.runOrigin},
 		Workflow: &controllerrun.WorkflowOrigin{ExecutionID: n.origin.executionID, Name: n.origin.workflowName,
 			ListVersion: n.listVersion},
 	}

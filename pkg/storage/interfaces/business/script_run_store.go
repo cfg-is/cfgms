@@ -4,6 +4,7 @@ package business
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -97,6 +98,90 @@ func NarrowGrantScope(held, decided []string) []string {
 	return out
 }
 
+// Run origin kinds (Epic #6900): what started a run.
+const (
+	// RunOriginPerson is a person's account: a manual run (a run now) or a direct
+	// script run.
+	RunOriginPerson = "person"
+	// RunOriginAPIKey is an API key that started a manual run or a direct script run.
+	RunOriginAPIKey = "api_key"
+	// RunOriginTrigger is a schedule or event trigger a person set up, fired or run now.
+	RunOriginTrigger = "trigger"
+	// RunOriginGrant is an automation grant.
+	RunOriginGrant = "grant"
+)
+
+// RunOrigin is what started a run. It is recorded when the run starts and travels
+// with the run's workflow execution, its queue entries and its relay grants, so that
+// each relay call, each dispatch and each workflow step can decide whether the origin
+// is still live (Epic #6900). It never comes from workflow input or a request body.
+type RunOrigin struct {
+	// Kind is one of the RunOrigin* kinds.
+	Kind string `json:"kind"`
+	// ID is the account ID, API key ID, trigger ID or grant ID.
+	ID string `json:"id"`
+	// Tenant is the tenant that holds the grant (grant origin) or the trigger
+	// (trigger origin). Empty for a person or an API key.
+	Tenant string `json:"tenant,omitempty"`
+	// Owner is the trigger's owner when it fired (trigger origin). A trigger claimed
+	// by someone else since is a new set-up: its earlier runs are no longer live.
+	Owner string `json:"owner,omitempty"`
+	// Permission is the permission a person's or an API key's start needed in the
+	// run tenant. Empty means workflow:execute.
+	Permission string `json:"permission,omitempty"`
+	// StartedAt is when the run started. A revocation is permanent for a run that
+	// started before it: an account, an API key, a trigger or a trigger's owner
+	// disabled at or after StartedAt stays revoked for this run when re-enabled.
+	StartedAt time.Time `json:"started_at,omitempty"`
+	// AuthorizedAt is the trigger's set-up time when it fired (trigger origin),
+	// compared exactly: a trigger set up again since (claimed, updated, or deleted and
+	// created again under the same id) is a new set-up, whose runs are not this one.
+	AuthorizedAt time.Time `json:"authorized_at,omitempty"`
+	// By is the person (or API key) who ran a trigger now when that is not its
+	// owner (trigger origin): the run stays live only while both are.
+	By *RunOrigin `json:"by,omitempty"`
+}
+
+// Known reports whether o is a complete origin of a known kind. An origin that is not
+// known (a record written before origins were recorded, or none at all) is never live.
+func (o RunOrigin) Known() bool {
+	if o.ID == "" {
+		return false
+	}
+	switch o.Kind {
+	case RunOriginPerson, RunOriginAPIKey:
+		return true
+	case RunOriginTrigger:
+		return o.Tenant != "" && o.Owner != ""
+	case RunOriginGrant:
+		return o.Tenant != ""
+	}
+	return false
+}
+
+// EncodeRunOrigin returns the stored form of o: its JSON, or "" for an origin that
+// is not known.
+func EncodeRunOrigin(o RunOrigin) string {
+	if !o.Known() {
+		return ""
+	}
+	b, err := json.Marshal(o)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// DecodeRunOrigin reads a stored origin. An empty, unreadable or incomplete value is
+// the zero origin, which is not known.
+func DecodeRunOrigin(stored string) RunOrigin {
+	var o RunOrigin
+	if stored == "" || json.Unmarshal([]byte(stored), &o) != nil || !o.Known() {
+		return RunOrigin{}
+	}
+	return o
+}
+
 // ExecutionGrant is a per-execution API access grant created at dispatch time.
 type ExecutionGrant struct {
 	DeviceID    string
@@ -106,6 +191,10 @@ type ExecutionGrant struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	Consumed    bool
+	// Origin is the origin of the run the execution belongs to, recorded when the
+	// grant is first created and never changed by a re-create. A grant stored before
+	// origins were recorded reads the zero origin, and the relay refuses it.
+	Origin RunOrigin
 	// MaxLifetime bounds a grant revived after a failed send (see
 	// ScriptRunStore.CreateExecutionGrant): its expiry never passes the first
 	// CreatedAt + MaxLifetime. Zero bounds it by its own lifetime,
@@ -166,7 +255,8 @@ type ScriptRunStore interface {
 	// decided again at its dispatch, so a narrowed permission list reaches it.
 	// A live grant of the same device (a re-send while the first send's grant
 	// still holds) keeps everything but its scope, which is narrowed to
-	// NarrowGrantScope(its scope, grant.Scope): never widened.
+	// NarrowGrantScope(its scope, grant.Scope): never widened. The grant's Origin is
+	// stored when it is first created and kept by every re-create.
 	CreateExecutionGrant(ctx context.Context, grant *ExecutionGrant) error
 	// LookupGrant returns ErrExecutionGrantNotFound when no grant exists or it
 	// has expired, and ErrExecutionGrantConsumed when it has been ended.

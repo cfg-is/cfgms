@@ -344,10 +344,11 @@ func (s *DatabaseScriptRunStore) insertExecutionGrant(ctx context.Context, g *bu
 		return false, fmt.Errorf("database: marshal grant scope: %w", err)
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_execution_grants
-		(execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed)
-		VALUES ($1, $2, $3, $4, $5, $6, false)
+		(execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed, origin)
+		VALUES ($1, $2, $3, $4, $5, $6, false, $7)
 		ON CONFLICT (execution_id) DO NOTHING`,
-		g.ExecutionID, g.DeviceID, g.TenantID, string(scope), g.CreatedAt.UTC(), g.ExpiresAt.UTC())
+		g.ExecutionID, g.DeviceID, g.TenantID, string(scope), g.CreatedAt.UTC(), g.ExpiresAt.UTC(),
+		business.EncodeRunOrigin(g.Origin))
 	if err != nil {
 		return false, fmt.Errorf("database: create execution grant: %w", err)
 	}
@@ -435,11 +436,11 @@ func revivedGrantExpiry(g *business.ExecutionGrant, firstCreated time.Time) time
 // LookupGrant implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) LookupGrant(ctx context.Context, deviceID, executionID string) (*business.ExecutionGrant, error) {
 	g := &business.ExecutionGrant{}
-	var scope string
+	var scope, origin string
 	err := s.db.QueryRowContext(ctx, `SELECT device_id, tenant_id, execution_id, scope_json,
-		created_at, expires_at, consumed FROM cfgms_execution_grants
+		created_at, expires_at, consumed, origin FROM cfgms_execution_grants
 		WHERE execution_id = $1 AND device_id = $2`, executionID, deviceID).
-		Scan(&g.DeviceID, &g.TenantID, &g.ExecutionID, &scope, &g.CreatedAt, &g.ExpiresAt, &g.Consumed)
+		Scan(&g.DeviceID, &g.TenantID, &g.ExecutionID, &scope, &g.CreatedAt, &g.ExpiresAt, &g.Consumed, &origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, business.ErrExecutionGrantNotFound
 	}
@@ -455,6 +456,7 @@ func (s *DatabaseScriptRunStore) LookupGrant(ctx context.Context, deviceID, exec
 	if err := json.Unmarshal([]byte(scope), &g.Scope); err != nil {
 		return nil, fmt.Errorf("database: unmarshal grant scope: %w", err)
 	}
+	g.Origin = business.DecodeRunOrigin(origin)
 	return g, nil
 }
 

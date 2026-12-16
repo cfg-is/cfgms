@@ -1883,8 +1883,12 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	h.SetPermissionCheck(s.requestHoldsPermission)
 	h.SetWorkflowSharing(s.workflowAncestors, s.VerifyWorkflowPublication)
 	h.SetFanoutTargetResolution(s.selectFanoutTargets, s.fanoutTargetStillAllowed)
-	// Epic #6900: every manual run start passes the one start check.
+	// Epic #6900: every manual run start passes the one start check, and every step of
+	// a running run checks that its origin is still live (the check's liveness part).
 	h.SetRunStartCheck(s.authorizeRunStart)
+	if h.engine != nil {
+		h.engine.SetRunOriginCheck(s.RunOriginLive)
+	}
 	h.SetScriptRunContentCheck(s.checkScriptRunContent)
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)

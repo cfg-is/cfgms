@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // RunInitiatorKind names what started an execution.
@@ -70,6 +72,17 @@ type RunRecord struct {
 	// GrantID names the automation grant a trigger-started grant run acts under (the
 	// grant authority of a trigger bound to a grant). Empty for any other start.
 	GrantID string `json:"grant_id,omitempty"`
+	// Origin is what started the run, re-checked before every step (Epic #6900): the
+	// person's account or the API key of a manual run, the trigger (its tenant and the
+	// owner it fired for) of a trigger's run, the automation grant (its tenant) of a
+	// grant's run. Nil when the start has no origin that can be re-checked (a
+	// credential with no account, the registration hook) and on a record stored
+	// before origins were recorded: such a run is not checked, and the script steps
+	// it queues carry no origin, so the relay serves them nothing. It is never part of
+	// an execution read (it can name a trigger's owner and the tenant holding a trigger
+	// or grant): the engine stores it beside the record (storedOrigin) in the execution
+	// payload and the approval checkpoint.
+	Origin *business.RunOrigin `json:"-"`
 }
 
 // runRecordKey keys the record a caller names for the execution it starts.

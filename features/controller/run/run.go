@@ -187,6 +187,10 @@ type ExecutionGrant struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	Consumed    bool
+	// Origin is the origin of the run the execution belongs to (Epic #6900), stored
+	// when the grant is first created. A grant stored before origins were recorded
+	// reads the zero origin, which the relay refuses.
+	Origin business.RunOrigin
 }
 
 // RunStore is the durable storage interface for run and job records.
@@ -233,8 +237,9 @@ type RunStore interface {
 	// A grant already recorded for the execution id is never stretched, moved or
 	// revived, except one of the same device ended by EndGrantAfterFailedSend: it
 	// is made valid again with the given scope and tenant, expiring no later than
-	// its first creation + script.MaxScriptTimeout.
-	CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error
+	// its first creation + script.MaxScriptTimeout. origin is stored when the grant
+	// is first created; a re-create never changes it.
+	CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, origin business.RunOrigin) error
 
 	// LookupGrant returns the grant for (deviceID, executionID).
 	// Returns ErrGrantNotFound when no grant exists or it is expired.
@@ -329,7 +334,8 @@ CREATE TABLE IF NOT EXISTS execution_grants (
     scope_json   TEXT NOT NULL,
     created_at   DATETIME NOT NULL,
     expires_at   DATETIME NOT NULL,
-    consumed     INTEGER NOT NULL DEFAULT 0
+    consumed     INTEGER NOT NULL DEFAULT 0,
+    origin       TEXT NOT NULL DEFAULT ''
 );`
 	const createGrantsIndex = `
 CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, execution_id);`
@@ -350,6 +356,9 @@ CREATE INDEX IF NOT EXISTS idx_eg_device ON execution_grants(device_id, executio
 	}
 	if err := s.migrateRunColumns(); err != nil {
 		return fmt.Errorf("run store init: migrate runs columns: %w", err)
+	}
+	if err := s.migrateGrantColumns(); err != nil {
+		return fmt.Errorf("run store init: migrate grants columns: %w", err)
 	}
 	return nil
 }
@@ -386,6 +395,15 @@ func (s *RunStoreSQL) migrateRunColumns() error {
 	})
 }
 
+// migrateGrantColumns adds the origin column (Epic #6900) to execution_grants when it
+// is missing. A grant stored before it reads an empty origin (not known), which the relay
+// refuses; N-1 code never selects the column, so it reads grants written here as before.
+func (s *RunStoreSQL) migrateGrantColumns() error {
+	return s.addMissingColumns("execution_grants", []columnDDL{
+		{"origin", "ALTER TABLE execution_grants ADD COLUMN origin TEXT NOT NULL DEFAULT ''"},
+	})
+}
+
 type columnDDL struct {
 	name string
 	ddl  string
@@ -417,7 +435,7 @@ func (s *RunStoreSQL) jobColumns() (map[string]bool, error) {
 // tableColumns returns the set of column names currently defined on table. The
 // table name is a package constant, never caller input.
 func (s *RunStoreSQL) tableColumns(table string) (map[string]bool, error) {
-	if table != "script_runs" && table != "script_run_jobs" {
+	if table != "script_runs" && table != "script_run_jobs" && table != "execution_grants" {
 		return nil, fmt.Errorf("inspect schema: unexpected table %q", table)
 	}
 	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
@@ -836,8 +854,8 @@ const (
 // CreateExecutionGrant stores a JIT relay grant for executionID that lives ttl.
 // An existing grant for the execution id is never stretched or moved: see
 // createExecutionGrantAt.
-func (s *RunStoreSQL) CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error {
-	return s.createExecutionGrantAt(time.Now().UTC(), deviceID, tenantID, executionID, scope, ttl, scriptmodule.MaxScriptTimeout)
+func (s *RunStoreSQL) CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, origin business.RunOrigin) error {
+	return s.createExecutionGrantAt(time.Now().UTC(), deviceID, tenantID, executionID, scope, ttl, scriptmodule.MaxScriptTimeout, origin)
 }
 
 // createExecutionGrantAt stores a grant created at now that expires at now+ttl.
@@ -849,16 +867,17 @@ func (s *RunStoreSQL) CreateExecutionGrant(deviceID, tenantID, executionID strin
 // and tenant: the re-send's scope is decided again at its dispatch. The revival is a
 // compare-and-set on the failed-send mark, so an EndGrant that lands between
 // the read and the update keeps the grant ended.
-func (s *RunStoreSQL) createExecutionGrantAt(now time.Time, deviceID, tenantID, executionID string, scope []string, ttl, maxLifetime time.Duration) error {
+func (s *RunStoreSQL) createExecutionGrantAt(now time.Time, deviceID, tenantID, executionID string, scope []string, ttl, maxLifetime time.Duration, origin business.RunOrigin) error {
 	scopeJSON, err := json.Marshal(scope)
 	if err != nil {
 		return fmt.Errorf("run store create grant: marshal scope: %w", err)
 	}
 	const insert = `
-INSERT INTO execution_grants (execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO execution_grants (execution_id, device_id, tenant_id, scope_json, created_at, expires_at, consumed, origin)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(execution_id) DO NOTHING`
-	res, err := s.db.Exec(insert, executionID, deviceID, tenantID, string(scopeJSON), now, now.Add(ttl), grantLive)
+	res, err := s.db.Exec(insert, executionID, deviceID, tenantID, string(scopeJSON), now, now.Add(ttl), grantLive,
+		business.EncodeRunOrigin(origin))
 	if err != nil {
 		return fmt.Errorf("run store create grant: %w", err)
 	}
@@ -933,15 +952,15 @@ func revivedGrantExpiry(requested, firstCreated time.Time, maxLifetime time.Dura
 // Returns ErrGrantConsumed when the grant has been consumed.
 func (s *RunStoreSQL) LookupGrant(deviceID, executionID string) (*ExecutionGrant, error) {
 	const q = `
-SELECT device_id, tenant_id, execution_id, scope_json, created_at, expires_at, consumed
+SELECT device_id, tenant_id, execution_id, scope_json, created_at, expires_at, consumed, origin
 FROM execution_grants
 WHERE execution_id = ? AND device_id = ?`
 
 	row := s.db.QueryRow(q, executionID, deviceID)
 	g := &ExecutionGrant{}
-	var scopeJSON string
+	var scopeJSON, origin string
 	var consumed int
-	err := row.Scan(&g.DeviceID, &g.TenantID, &g.ExecutionID, &scopeJSON, &g.CreatedAt, &g.ExpiresAt, &consumed)
+	err := row.Scan(&g.DeviceID, &g.TenantID, &g.ExecutionID, &scopeJSON, &g.CreatedAt, &g.ExpiresAt, &consumed, &origin)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrGrantNotFound
@@ -958,6 +977,7 @@ WHERE execution_id = ? AND device_id = ?`
 		return nil, fmt.Errorf("run store lookup grant: unmarshal scope: %w", err)
 	}
 	g.Consumed = consumed != 0
+	g.Origin = business.DecodeRunOrigin(origin)
 	return g, nil
 }
 
@@ -1472,8 +1492,8 @@ func (m *Manager) expiredActionRecord(job *JobRecord, code string, now time.Time
 }
 
 // CreateGrant creates a JIT relay grant. Called by the dispatcher at dispatch time.
-func (m *Manager) CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error {
-	return m.store.CreateExecutionGrant(deviceID, tenantID, executionID, scope, ttl)
+func (m *Manager) CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, origin business.RunOrigin) error {
+	return m.store.CreateExecutionGrant(deviceID, tenantID, executionID, scope, ttl, origin)
 }
 
 // LookupGrant validates and returns the grant for (deviceID, executionID).

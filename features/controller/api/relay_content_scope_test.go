@@ -23,6 +23,7 @@ import (
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
@@ -64,6 +65,9 @@ type stepScopeChain struct {
 	steps  *workflownodes.ScriptStepExecutor
 	d      *dispatcher.Dispatcher
 	relay  *relayScopeEnv
+	// origin is the origin of the chain's runs: a person of publishTenant who may
+	// run workflows there (Epic #6900).
+	origin business.RunOrigin
 }
 
 func newStepScopeChain(t *testing.T) *stepScopeChain {
@@ -94,6 +98,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	c.d, err = dispatcher.New(&dispatcher.Config{Queue: c.queue, ControlPlane: c.cp, PollInterval: 24 * time.Hour, Logger: logging.NewNoopLogger()})
 	require.NoError(t, err)
 	c.d.SetGrantManager(c.runs)
+	c.d.SetRunOriginChecker(srv)
 	require.NoError(t, c.d.Start(ctx))
 	t.Cleanup(c.d.Stop)
 
@@ -110,10 +115,17 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 		}),
 		workflow.WithContentPermissionLookup(srv.WorkflowStepPermissions))
 	t.Cleanup(c.engine.Shutdown)
+	c.engine.SetRunOriginCheck(srv.RunOriginLive)
 
 	relayCP := &recordingControlPlane{}
 	handler := NewRelayHandler(relayCP, c.runs, srv.GetRouter(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(srv)
+	handler.SetRunOriginChecker(srv)
+	rec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{
+		Username: "chain-runner", TenantID: publishTenant, Permissions: []string{"workflow:execute"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	c.origin = business.RunOrigin{Kind: business.RunOriginPerson, ID: testAccountID(t, srv, "chain-runner")}
 	c.relay = &relayScopeEnv{srv: srv, cp: relayCP, runs: c.runs, handler: handler}
 
 	return c
@@ -141,6 +153,10 @@ func (c *stepScopeChain) publishStep(t *testing.T) (*script.VersionedScript, *wo
 func (c *stepScopeChain) run(t *testing.T, vw *workflow.VersionedWorkflow) string {
 	t.Helper()
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant)
+	ctx = workflow.WithRunRecord(ctx, workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: c.origin.ID},
+		Authority: workflow.RunAuthorityCaller, Version: vw.SemanticVersion.String(), Origin: &c.origin,
+	})
 	exec, err := c.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
 	require.NoError(t, err)
 	// Wait for a terminal status: an execution can be observed before its status
@@ -151,6 +167,9 @@ func (c *stepScopeChain) run(t *testing.T, vw *workflow.VersionedWorkflow) strin
 	queued := c.queue.PeekForDevice(c.device)
 	require.Len(t, queued, 1)
 	assert.Equal(t, "step", queued[0].Metadata[script.MetaPinAPIScope], "the published step pins its scope to its content")
+	origin, recorded := queued[0].RunOrigin()
+	assert.True(t, recorded, "the step's entry records the run's origin")
+	assert.Equal(t, c.origin, origin)
 	return queued[0].ExecutionID
 }
 
