@@ -152,6 +152,12 @@ func workflowPublishPath(name, version, step string) string {
 // publishWorkflowVersion runs the begin and finish steps over client's web session.
 // The assertion is made over the begin options exactly as issued.
 func publishWorkflowVersion(ctx context.Context, client *APIClient, auth *softauthn.Authenticator, name, version string) (*workflowPublishResult, error) {
+	return publishWorkflowVersionExpecting(ctx, client, auth, name, version, "")
+}
+
+// publishWorkflowVersionExpecting is publishWorkflowVersion that, when wantHash is set,
+// refuses to sign unless begin reports exactly that content hash.
+func publishWorkflowVersionExpecting(ctx context.Context, client *APIClient, auth *softauthn.Authenticator, name, version, wantHash string) (*workflowPublishResult, error) {
 	begin, err := workflowPublishBegin(ctx, client, name, version)
 	if err != nil {
 		return nil, err
@@ -163,6 +169,10 @@ func publishWorkflowVersion(ctx context.Context, client *APIClient, auth *softau
 	}
 	if begin.ContentHash == "" {
 		return nil, errors.New("publish refused: the controller did not report the content hash of the version")
+	}
+	if wantHash != "" && begin.ContentHash != wantHash {
+		return nil, fmt.Errorf("publish refused: the controller began a ceremony for content %s, not the content %s that was read; nothing was signed",
+			logging.SanitizeLogValue(begin.ContentHash), logging.SanitizeLogValue(wantHash))
 	}
 	assertion, err := auth.Assert(begin.Assertion)
 	if err != nil {

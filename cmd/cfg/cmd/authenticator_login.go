@@ -179,7 +179,7 @@ func loadRegisteredAuthenticator(ctx context.Context, name string) (*authenticat
 		return nil, err
 	}
 	if !rec.Registered {
-		return nil, fmt.Errorf("authenticator %q is not registered with its controller: run 'cfg authenticator enroll %s' first", name, name)
+		return nil, fmt.Errorf("authenticator %q is not registered with its controller: run 'cfg authenticator request %s --account <username>', have an administrator approve the request, then run 'cfg authenticator enroll %s'", name, name, name)
 	}
 	return rec, nil
 }

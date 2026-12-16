@@ -5,11 +5,13 @@
  * RunPanel test suite (Issue #2988, AC: confirm-before-run gate).
  *
  * Key invariants tested:
- * 1. POST /api/v1/runs/script is never called without an explicit confirm step.
- * 2. The confirm dialog shows the resolved target count before committing [REQUIRED].
- * 3. Cancelling the confirm dialog prevents the POST.
- * 4. Confirming fires the POST with the correct body.
- * 5. Param inputs are rendered for scripts with parameters.
+ * 1. The panel shows the one-step workflow state of the script version; only a
+ *    published one can be run, and Publish (save, passkey ceremony, list) is its own act.
+ * 2. Nothing is executed without an explicit confirm step that shows the resolved
+ *    target count and the workflow version [REQUIRED].
+ * 3. Run now executes the exact workflow version with the targets and parameters as
+ *    run inputs, waits for the run the execution names, and shows it in RunDetail.
+ * 4. POST /api/v1/runs/script is never used.
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -62,34 +64,6 @@ function makeFleetResponse(total: number) {
   )
 }
 
-function makeRunScriptResponse(runId: string) {
-  return new Response(
-    JSON.stringify({ data: { run_id: runId }, timestamp: new Date().toISOString() }),
-    { status: 200, headers: { 'Content-Type': 'application/json' } },
-  )
-}
-
-function makeRunStatusResponse(runId: string, status: string) {
-  return new Response(
-    JSON.stringify({
-      data: {
-        run_id: runId,
-        tenant_id: 'root',
-        created_by: 'admin',
-        created_at: new Date().toISOString(),
-        status,
-        script_ref: 'script-1',
-        shell: 'bash',
-        job_count: 1,
-        completed_jobs: status === 'completed' ? 1 : 0,
-        failed_jobs: 0,
-      },
-      timestamp: new Date().toISOString(),
-    }),
-    { status: 200, headers: { 'Content-Type': 'application/json' } },
-  )
-}
-
 function renderRunPanel(script = makeScript(), onClose = vi.fn()) {
   return render(
     <MemoryRouter>
@@ -99,355 +73,6 @@ function renderRunPanel(script = makeScript(), onClose = vi.fn()) {
     </MemoryRouter>,
   )
 }
-
-// ── Resolve and confirm-before-run gate [REQUIRED] ────────────────────────────
-
-describe('RunPanel — confirm-before-run gate [REQUIRED]', () => {
-  it('shows the resolve button and disables Run script until count is resolved', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}))
-    renderRunPanel()
-    expect(screen.getByTestId('resolve-btn')).toBeInTheDocument()
-    expect(screen.getByTestId('run-btn')).toBeDisabled()
-  })
-
-  it('shows the resolved target count after resolving', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(7))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'name:web*' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('run-target-count')).toHaveTextContent('7 stewards match'),
-    )
-  })
-
-  it('enables Run script only after resolve completes', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(3))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'os:linux' },
-    })
-    expect(screen.getByTestId('run-btn')).toBeDisabled()
-
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    expect(screen.getByTestId('run-btn')).not.toBeDisabled()
-  })
-
-  it('shows confirm dialog with resolved count when Run script is clicked [REQUIRED]', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(5))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:prod' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-
-    // Confirm dialog must be visible
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-    // The dialog must show the resolved target count
-    expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('5 stewards')
-    // POST must NOT have been called yet at this point
-    expect(fetchMock).toHaveBeenCalledTimes(1) // only the resolve fleet call
-  })
-
-  it('does NOT fire POST when the confirm dialog is cancelled', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(4))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'name:api*' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-
-    // Cancel the dialog — scope to the dialog to avoid matching the panel Cancel button
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /cancel/i }))
-
-    // Dialog dismissed
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    // POST never called
-    expect(fetchMock).toHaveBeenCalledTimes(1) // only the resolve call
-  })
-
-  it('fires POST to /api/v1/runs/script only after confirm click', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(2))
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-abc'))
-    // Run status and jobs polls after POST
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-abc', 'completed'))
-
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'id:steward-1' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-    expect(fetchMock).toHaveBeenCalledTimes(1) // only resolve, no POST yet
-
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-
-    // Verify the POST call
-    const postCall = fetchMock.mock.calls[1]!
-    expect(postCall[0]).toBe('/api/v1/runs/script')
-    const init = postCall[1]!
-    expect(init.method).toBe('POST')
-    const body = JSON.parse(init.body as string) as Record<string, unknown>
-    expect(body.script_id).toBe('script-1')
-    expect(body.target).toBe('id:steward-1')
-    expect(body.script_version).toBe('1.0.0')
-  })
-
-  it('posts correct params in request body', async () => {
-    const scriptWithParams = makeScript({
-      parameters: [
-        { name: 'timeout', description: 'Timeout', type: 'int', required: true },
-        { name: 'env', description: 'Environment', type: 'string', required: false },
-      ],
-    })
-
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(1))
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-xyz'))
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-xyz', 'completed'))
-
-    renderRunPanel(scriptWithParams)
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'name:api*' },
-    })
-    fireEvent.change(screen.getByRole('textbox', { name: /^timeout$/i }), {
-      target: { value: '30' },
-    })
-    fireEvent.change(screen.getByRole('textbox', { name: /^env$/i }), {
-      target: { value: 'production' },
-    })
-
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-
-    const postCall = fetchMock.mock.calls[1]!
-    const body = JSON.parse((postCall[1] as RequestInit).body as string) as Record<string, unknown>
-    expect(body.params).toEqual({ timeout: '30', env: 'production' })
-  })
-
-  it('clears resolved count when selector changes', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(5))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:prod' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    // Change the selector
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:staging' },
-    })
-
-    // Count should be cleared; Run script should be disabled again
-    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
-    expect(screen.getByTestId('run-btn')).toBeDisabled()
-  })
-
-  it('shows singular "steward" when count is 1', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(1))
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'id:single-steward' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('1 steward will')
-  })
-})
-
-// ── Structure ─────────────────────────────────────────────────────────────────
-
-describe('RunPanel — structure', () => {
-  it('renders the panel container', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}))
-    renderRunPanel()
-    expect(screen.getByTestId('run-panel')).toBeInTheDocument()
-  })
-
-  it('calls onClose when Cancel is clicked', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}))
-    const onClose = vi.fn()
-    renderRunPanel(makeScript(), onClose)
-    fireEvent.click(screen.getByRole('button', { name: /cancel/i }))
-    expect(onClose).toHaveBeenCalledTimes(1)
-  })
-
-  it('renders param inputs for scripts with parameters', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}))
-    const scriptWithParams = makeScript({
-      parameters: [
-        { name: 'timeout', description: 'Timeout seconds', type: 'int', required: true },
-        { name: 'env', description: 'Environment', type: 'string', required: false },
-      ],
-    })
-    renderRunPanel(scriptWithParams)
-    expect(screen.getByTestId('param-input-timeout')).toBeInTheDocument()
-    expect(screen.getByTestId('param-input-env')).toBeInTheDocument()
-  })
-
-  it('does not render param inputs for scripts without parameters', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}))
-    renderRunPanel(makeScript({ parameters: [] }))
-    expect(screen.queryByTestId(/param-input-/)).not.toBeInTheDocument()
-  })
-
-  it('shows resolve error when fleet query fails', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({}), { status: 500 }),
-    )
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'name:web*' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('run-resolve-error')).toBeInTheDocument(),
-    )
-    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
-  })
-
-  it('shows run error when POST fails', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(3))
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'service unavailable' }), {
-        status: 503,
-      }),
-    )
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'name:web*' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('run-error')).toBeInTheDocument(),
-    )
-  })
-
-  it('shows run status after successful POST', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(2))
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-live'))
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-live', 'running'))
-
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:prod' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() =>
-      expect(screen.getByTestId('run-status')).toBeInTheDocument(),
-    )
-    expect(screen.getByTestId('run-status')).toHaveTextContent('run-live')
-  })
-
-  it('renders the run through RunDetail with a Cancel run control while running', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(2))
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-live'))
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-live', 'running'))
-
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:prod' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    const detail = await screen.findByTestId('run-detail')
-    expect(await within(detail).findByTestId('run-cancel-btn')).toBeInTheDocument()
-    expect(within(detail).queryByTestId('run-detail-close-btn')).not.toBeInTheDocument()
-  })
-
-  it('shows run jobs table when jobs are returned', async () => {
-    fetchMock.mockResolvedValueOnce(makeFleetResponse(1))
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-jobs'))
-    // Run status response
-    fetchMock.mockResolvedValueOnce(makeRunStatusResponse('run-jobs', 'running'))
-    // Run jobs response
-    fetchMock.mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          data: [
-            {
-              job_id: 'job-1',
-              run_id: 'run-jobs',
-              device_id: 'steward-1',
-              execution_id: 'exec-1',
-              status: 'completed',
-              created_at: '2026-01-01T00:00:00Z',
-              exit_code: 0,
-            },
-          ],
-          timestamp: new Date().toISOString(),
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    )
-
-    renderRunPanel()
-
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'tag:prod' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() =>
-      expect(screen.queryByTestId('run-jobs-table')).toBeInTheDocument(),
-    )
-    expect(screen.getByTestId('run-job-row')).toBeInTheDocument()
-  })
-})
 
 // ── Run command mode: passkey-signed operator envelope ────────────────────────
 
@@ -594,270 +219,386 @@ describe('RunPanel — Run command mode', () => {
   })
 })
 
-describe('RunPanel — pinned script version', () => {
-  function mockRun(runRecord: Record<string, unknown>, jobs: Record<string, unknown>[]) {
-    fetchMock.mockImplementation((input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url.includes('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(2))
-      if (url.includes('/api/v1/runs/script')) return Promise.resolve(makeRunScriptResponse('run-v'))
-      if (url.includes('/api/v1/runs/run-v/jobs')) return Promise.resolve(jsonResponse(jobs))
+// ── Run now through the one-step workflow (Epic #6900) ────────────────────────
+
+const WF_ID = 'script-run.script-1'
+const EXEC_ID = 'exec_1'
+
+function runWorkflow(state: string, mayPublish = true, version = '1.0.0') {
+  return { state, workflow_id: WF_ID, workflow_version: version, content_hash: 'hash-1', may_publish: mayPublish }
+}
+
+interface ScriptRoutes {
+  /** The run-workflow states GET answers, in order; the last repeats. */
+  states?: Record<string, unknown>[]
+  /** What POST run-workflow (save) answers. */
+  saved?: Record<string, unknown>
+  fleetTotal?: number
+  /** The execute answer; default 202 with EXEC_ID. */
+  execute?: (init: RequestInit | undefined) => Response
+  /** The execution reads, in order; the last repeats. */
+  executions?: Record<string, unknown>[]
+  run?: Record<string, unknown>
+  jobs?: Record<string, unknown>[]
+  scriptPerms?: Record<string, unknown>
+  workflowPerms?: Record<string, unknown>
+}
+
+function plainJson(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  })
+}
+
+function installScriptRoutes(r: ScriptRoutes = {}) {
+  const states = r.states ?? [runWorkflow('published')]
+  const executions = r.executions ?? [{ id: EXEC_ID, status: 'completed', variables: { run_id: 'run-wf' } }]
+  let stateReads = 0
+  let execReads = 0
+  fetchMock.mockImplementation((input, init) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url.endsWith('/run-workflow')) {
+      if (method === 'POST') return Promise.resolve(jsonResponse(r.saved ?? runWorkflow('saved')))
+      return Promise.resolve(jsonResponse(states[Math.min(stateReads++, states.length - 1)]))
+    }
+    if (url.startsWith('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(r.fleetTotal ?? 2))
+    if (url.endsWith('/execute')) {
+      if (r.execute) return Promise.resolve(r.execute(init))
+      return Promise.resolve(plainJson({ execution_id: EXEC_ID, workflow_name: WF_ID, status: 'running' }, 202))
+    }
+    if (url.includes(`/executions/${EXEC_ID}`)) {
+      return Promise.resolve(plainJson(executions[Math.min(execReads++, executions.length - 1)]))
+    }
+    if (url.includes('/scripts/script-1/versions/1.0.0/permissions')) {
+      return Promise.resolve(jsonResponse(r.scriptPerms ?? { script_id: 'script-1', version: '1.0.0', state: 'received', items: [], basic_set: [], effective: [], revision: 0, approval_hash: 'sa' }))
+    }
+    if (url.includes(`/workflows/${WF_ID}/versions/1.0.0/permissions`)) {
+      if (method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        return Promise.resolve(jsonResponse({ ...r.workflowPerms, state: 'edited', items: body.items, revision: 1 }))
+      }
+      return Promise.resolve(jsonResponse(r.workflowPerms))
+    }
+    if (url.includes('/runs/run-wf/jobs')) return Promise.resolve(jsonResponse(r.jobs ?? []))
+    if (url.includes('/runs/run-wf')) {
       return Promise.resolve(
         jsonResponse({
-          run_id: 'run-v',
-          tenant_id: 'root',
-          created_by: 'admin',
-          created_at: '2026-01-01T00:00:00Z',
-          status: 'completed',
-          script_ref: 'script-1',
-          shell: 'bash',
-          job_count: jobs.length,
-          completed_jobs: jobs.length,
+          run_id: 'run-wf',
+          status: 'running',
+          job_count: 2,
+          completed_jobs: 0,
           failed_jobs: 0,
-          ...runRecord,
+          workflow_execution_id: EXEC_ID,
+          workflow_name: WF_ID,
+          ...r.run,
         }),
       )
+    }
+    if (url === '/api/v1/runs/script') return Promise.resolve(plainJson({ error: 'not used' }, 410))
+    return Promise.resolve(jsonResponse({}))
+  })
+}
+
+async function resolveAndConfirm(selector = 'tag:prod') {
+  fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+    target: { value: selector },
+  })
+  fireEvent.click(screen.getByTestId('resolve-btn'))
+  await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+  await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+  fireEvent.click(screen.getByTestId('run-btn'))
+}
+
+function executeCalls() {
+  return fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/execute'))
+}
+
+describe('RunPanel — the run workflow state', () => {
+  it('reads the state of the picked script version and shows it', async () => {
+    installScriptRoutes()
+    renderRunPanel()
+    await waitFor(() =>
+      expect(screen.getByTestId('run-workflow-state')).toHaveTextContent(
+        `Runs through workflow ${WF_ID} version 1.0.0: published — ready to run`,
+      ),
+    )
+    expect(callsTo('/api/v1/scripts/script-1/versions/1.0.0/run-workflow')).toHaveLength(1)
+    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
+  })
+
+  for (const state of ['missing', 'saved', 'stale']) {
+    it(`a ${state} workflow cannot be run and offers Publish to a person who may publish`, async () => {
+      installScriptRoutes({ states: [runWorkflow(state)] })
+      renderRunPanel()
+      await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
+      fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+        target: { value: 'tag:prod' },
+      })
+      fireEvent.click(screen.getByTestId('resolve-btn'))
+      await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+      expect(screen.getByTestId('run-btn')).toBeDisabled()
     })
   }
 
-  async function startRun() {
+  it('a person who may not publish is told who must', async () => {
+    installScriptRoutes({ states: [runWorkflow('saved', false)] })
     renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-no-publish')).toBeInTheDocument())
+    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
+  })
+
+  it('a foreign name offers nothing', async () => {
+    installScriptRoutes({ states: [runWorkflow('foreign')] })
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('ancestor tenant'))
+    expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-workflow-no-publish')).not.toBeInTheDocument()
+  })
+
+  it('refuses an answer about another workflow version', async () => {
+    installScriptRoutes({ states: [runWorkflow('published', true, '9.9.9')] })
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-error')).toHaveTextContent('another workflow version'))
+    expect(screen.queryByTestId('run-workflow-state')).not.toBeInTheDocument()
+  })
+})
+
+describe('RunPanel — Publish (each step its own tap)', () => {
+  const PUBLISH_BEGIN = {
+    assertion: { publicKey: { challenge: 'Y2hhbGxlbmdl', rpId: 'localhost', userVerification: 'required' } },
+    name: WF_ID,
+    version: '1.0.0',
+    content_hash: 'hash-1',
+  }
+  const PUBLISH_FINISH = {
+    name: WF_ID,
+    version: '1.0.0',
+    content_hash: 'hash-1',
+    signer_account_id: 'acct-1',
+    signed_at: '2026-12-01T00:00:00Z',
+  }
+
+  function withPublish(begin: Record<string, unknown> = PUBLISH_BEGIN) {
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.endsWith('/publish/begin')) return Promise.resolve(jsonResponse(begin))
+      if (url.endsWith('/publish/finish')) return Promise.resolve(jsonResponse(PUBLISH_FINISH))
+      return inner(input, init)
+    })
+  }
+
+  it('saves a missing workflow, publishes it with a passkey and sets the list the script needs', async () => {
+    const get = vi.fn().mockResolvedValue(makeAssertion())
+    vi.stubGlobal('navigator', { credentials: { get } })
+    installScriptRoutes({
+      states: [runWorkflow('missing'), runWorkflow('missing'), runWorkflow('published')],
+      scriptPerms: { script_id: 'script-1', version: '1.0.0', state: 'edited', items: ['steward:read-dna'], basic_set: [], effective: ['steward:read-dna'], revision: 2, approval_hash: 'sa' },
+      workflowPerms: { workflow_id: WF_ID, version: '1.0.0', state: 'received', items: [], basic_set: [], effective: [], revision: 0, approval_hash: 'wa', content_hash: 'hash-1' },
+    })
+    withPublish()
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('published — ready to run'),
+    )
+    const order = fetchMock.mock.calls.map((c) => `${c[1]?.method ?? 'GET'} ${String(c[0])}`)
+    const save = order.indexOf('POST /api/v1/scripts/script-1/versions/1.0.0/run-workflow')
+    const begin = order.indexOf(`POST /api/v1/workflows/${WF_ID}/versions/1.0.0/publish/begin`)
+    const finish = order.indexOf(`POST /api/v1/workflows/${WF_ID}/versions/1.0.0/publish/finish`)
+    const put = order.indexOf(`PUT /api/v1/workflows/${WF_ID}/versions/1.0.0/permissions`)
+    expect(save).toBeGreaterThan(0)
+    expect(begin).toBeGreaterThan(save)
+    expect(finish).toBeGreaterThan(begin)
+    expect(put).toBeGreaterThan(finish)
+    expect(get).toHaveBeenCalledTimes(1)
+    const putCall = callsTo(`/workflows/${WF_ID}/versions/1.0.0/permissions`).find((c) => c[1]?.method === 'PUT')
+    expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({
+      items: ['steward:read-dna'],
+      approval_hash: 'wa',
+      revision: 0,
+    })
+    expect(executeCalls()).toHaveLength(0)
+  })
+
+  it('a script within the basic set needs no list', async () => {
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(makeAssertion()) } })
+    installScriptRoutes({ states: [runWorkflow('saved'), runWorkflow('saved'), runWorkflow('published')] })
+    withPublish()
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('ready to run'))
+    expect(callsTo(`/workflows/${WF_ID}/versions/1.0.0/permissions`)).toHaveLength(0)
+    expect(callsTo('/run-workflow').filter((c) => c[1]?.method === 'POST')).toHaveLength(0)
+  })
+
+  it('never prompts for other content than the state named', async () => {
+    const get = vi.fn().mockResolvedValue(makeAssertion())
+    vi.stubGlobal('navigator', { credentials: { get } })
+    installScriptRoutes({ states: [runWorkflow('saved')] })
+    withPublish({ ...PUBLISH_BEGIN, content_hash: 'other' })
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('run-workflow-publish-error')).toHaveTextContent('nothing was published'),
+    )
+    expect(get).not.toHaveBeenCalled()
+    expect(callsTo('/publish/finish')).toHaveLength(0)
+  })
+
+  it('a dismissed passkey prompt publishes nothing', async () => {
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockRejectedValue(new DOMException('x', 'NotAllowedError')) } })
+    installScriptRoutes({ states: [runWorkflow('saved')] })
+    withPublish()
+    renderRunPanel()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-publish-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('run-workflow-publish-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('run-workflow-publish-error')).toHaveTextContent('Passkey prompt cancelled'),
+    )
+    expect(callsTo('/publish/finish')).toHaveLength(0)
+  })
+})
+
+describe('RunPanel — Run now [REQUIRED]', () => {
+  it('shows the resolved count and the workflow in the confirm step before anything runs', async () => {
+    installScriptRoutes({ fleetTotal: 5 })
+    renderRunPanel()
+    await resolveAndConfirm()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByTestId('run-confirm-count')).toHaveTextContent('5 stewards')
+    expect(screen.getByTestId('run-confirm-workflow')).toHaveTextContent(`${WF_ID} version 1.0.0`)
+    expect(executeCalls()).toHaveLength(0)
+  })
+
+  it('cancelling the confirm step runs nothing', async () => {
+    installScriptRoutes()
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /cancel/i }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(executeCalls()).toHaveLength(0)
+  })
+
+  it('executes the exact version with the targets and parameters as run inputs, then shows the run', async () => {
+    installScriptRoutes({
+      jobs: [{ job_id: 'job-1', run_id: 'run-wf', device_id: 'steward-1', status: 'completed', exit_code: 0 }],
+    })
+    renderRunPanel(
+      makeScript({
+        parameters: [
+          { name: 'timeout', description: 'Timeout', type: 'int', required: true },
+          { name: 'env', description: 'Environment', type: 'string', required: false },
+          { name: 'unset', description: 'Left empty', type: 'string', required: false },
+        ],
+      }),
+    )
+    fireEvent.change(screen.getByRole('textbox', { name: /^timeout$/i }), { target: { value: '30' } })
+    fireEvent.change(screen.getByRole('textbox', { name: /^env$/i }), { target: { value: ' production ' } })
+    await resolveAndConfirm('id:steward-1')
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+
+    const detail = await screen.findByTestId('run-detail')
+    expect(await within(detail).findByTestId('run-status')).toHaveTextContent('run-wf')
+    expect(within(detail).getByTestId('run-workflow-execution')).toHaveTextContent(`Workflow: ${WF_ID} · execution ${EXEC_ID}`)
+    expect(await within(detail).findByTestId('run-cancel-btn')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('run-job-row')).toBeInTheDocument())
+
+    const calls = executeCalls()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]![0]).toBe(`/api/v1/workflows/${WF_ID}/execute`)
+    expect(JSON.parse(String(calls[0]![1]!.body))).toEqual({
+      variables: {},
+      version: '1.0.0',
+      inputs: { targets: 'id:steward-1', param_timeout: '30', param_env: 'production' },
+    })
+    expect(callsTo('/api/v1/runs/script')).toHaveLength(0)
+  })
+
+  it('waits for the execution to name its run', async () => {
+    installScriptRoutes({
+      executions: [
+        { id: EXEC_ID, status: 'running', variables: {} },
+        { id: EXEC_ID, status: 'completed', variables: { run_id: 'run-wf' } },
+      ],
+    })
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-waiting')).toHaveTextContent(EXEC_ID))
+    await waitFor(() => expect(screen.getByTestId('run-detail')).toBeInTheDocument(), { timeout: 3000 })
+    expect(callsTo(`/executions/${EXEC_ID}`).length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('an execution that ends without a run shows why', async () => {
+    installScriptRoutes({
+      executions: [{ id: EXEC_ID, status: 'failed', error: 'the targets matched no device in the run tenant', variables: {} }],
+    })
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('run-error')).toHaveTextContent('The run did not start: the targets matched no device'),
+    )
+    expect(screen.queryByTestId('run-detail')).not.toBeInTheDocument()
+  })
+
+  it('shows the refusal of the execute with its field errors', async () => {
+    installScriptRoutes({
+      execute: () => plainJson({ error: 'invalid inputs', fields: [{ field: 'param_env', message: 'not declared' }] }, 400),
+    })
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-error')).toHaveTextContent('param_env: not declared'))
+  })
+
+  it('runs the script and version that were shown even if the script changes under the dialog', async () => {
+    installScriptRoutes()
+    const { rerender } = renderRunPanel(
+      makeScript({ version: { major: 1, minor: 0, patch: 0, prerelease: '', build_meta: 'b7' } }),
+    )
+    await resolveAndConfirm()
+    expect(screen.getByTestId('run-confirm-version')).toHaveTextContent(/^1\.0\.0$/)
+    rerender(
+      <MemoryRouter>
+        <AuthProvider>
+          <RunPanel
+            script={makeScript({ id: 'script-2', name: 'Other', version: { major: 2, minor: 0, patch: 0, prerelease: '', build_meta: '' } })}
+            onClose={vi.fn()}
+          />
+        </AuthProvider>
+      </MemoryRouter>,
+    )
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText('Test Script')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await waitFor(() => expect(executeCalls()).toHaveLength(1))
+    expect(executeCalls()[0]![0]).toBe(`/api/v1/workflows/${WF_ID}/execute`)
+    expect(JSON.parse(String(executeCalls()[0]![1]!.body)).version).toBe('1.0.0')
+  })
+
+  it('a script with no version cannot be run as a script and reads no state', async () => {
+    installScriptRoutes()
+    renderRunPanel(makeScript({ version: null }))
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'tag:prod' },
     })
     fireEvent.click(screen.getByTestId('resolve-btn'))
     await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-jobs-table')).toBeInTheDocument())
-  }
-
-  it('shows the script version and content hash of the run and each job', async () => {
-    mockRun(
-      { script_version: '1.2.0', script_hash: '9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f', script_version_requested: '' },
-      [
-        { job_id: 'job-1', run_id: 'run-v', device_id: 'steward-1', status: 'completed', exit_code: 0, script_version: '1.2.0', script_hash: '1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d' },
-        { job_id: 'job-2', run_id: 'run-v', device_id: 'steward-2', status: 'completed', exit_code: 0, script_version: '1.2.0', script_hash: '2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a' },
-      ],
-    )
-    await startRun()
-
-    expect(screen.getByTestId('run-script-version')).toBeVisible()
-    expect(screen.getByTestId('run-script-version')).toHaveTextContent('1.2.0')
-    expect(screen.getByTestId('run-script-hash')).toBeVisible()
-    expect(screen.getByTestId('run-script-hash')).toHaveTextContent('9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f')
-    expect(screen.getByTestId('run-script-hash')).toHaveStyle({ wordBreak: 'break-all', whiteSpace: 'normal' })
-    const table = screen.getByTestId('run-jobs-table')
-    expect(within(table).getByRole('columnheader', { name: 'Version' })).toBeInTheDocument()
-    expect(within(table).getByRole('columnheader', { name: 'Hash' })).toBeInTheDocument()
-    expect(screen.getAllByTestId('run-job-version').map((e) => e.textContent)).toEqual(['1.2.0', '1.2.0'])
-    expect(screen.getAllByTestId('run-job-hash').map((e) => e.textContent)).toEqual([
-      '1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d',
-      '2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a',
-    ])
-    for (const cell of [...screen.getAllByTestId('run-job-version'), ...screen.getAllByTestId('run-job-hash')]) {
-      expect(cell).toBeVisible()
-    }
-    for (const cell of screen.getAllByTestId('run-job-hash')) {
-      expect(cell).toHaveStyle({ wordBreak: 'break-all', whiteSpace: 'normal' })
-    }
-  })
-
-  it('renders no version or hash elements when the run and jobs carry none', async () => {
-    mockRun({}, [
-      { job_id: 'job-1', run_id: 'run-v', device_id: 'steward-1', status: 'completed', exit_code: 0 },
-    ])
-    await startRun()
-
-    expect(screen.getByTestId('run-status')).toBeInTheDocument()
-    expect(screen.queryByTestId('run-script-version')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('run-script-hash')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('run-job-version')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('run-job-hash')).not.toBeInTheDocument()
-    const table = screen.getByTestId('run-jobs-table')
-    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
-      'Steward',
-      'Status',
-      'Exit code',
-      'Output',
-      'Stderr',
-    ])
-  })
-})
-
-// ── Per-action passkey tap (Issue #5416) [REQUIRED] ──────────────────────────
-
-describe('RunPanel — presence step-up on POST /api/v1/runs/script [REQUIRED]', () => {
-  it('opens the step-up modal on a presence="required" challenge and retries with the minted token', async () => {
-    const credential = {
-      id: 'cred-id',
-      type: 'public-key',
-      rawId: new TextEncoder().encode('cred-id').buffer,
-      response: {
-        clientDataJSON: new TextEncoder().encode('{"type":"webauthn.get"}').buffer,
-        authenticatorData: new TextEncoder().encode('authenticator-data').buffer,
-        signature: new TextEncoder().encode('signature').buffer,
-        userHandle: null,
-      },
-      getClientExtensionResults: () => ({}),
-      authenticatorAttachment: null,
-      toJSON: () => ({}),
-    }
-    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
-
-    const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'Content-Type': 'application/json', ...headers },
-      })
-    const envelope = (data: unknown) => ({ data, timestamp: new Date().toISOString() })
-
-    let runPosts = 0
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input)
-      if (url.includes('/api/v1/fleet') || url.includes('stewards')) {
-        return Promise.resolve(makeFleetResponse(2))
-      }
-      if (url.includes('presence/begin')) {
-        return Promise.resolve(
-          json(
-            200,
-            envelope({
-              publicKey: {
-                challenge: 'Y2hhbGxlbmdl',
-                timeout: 60000,
-                rpId: 'localhost',
-                allowCredentials: [{ type: 'public-key', id: 'Y3JlZA', transports: ['internal'] }],
-                userVerification: 'required',
-              },
-            }),
-          ),
-        )
-      }
-      if (url.includes('presence/finish')) {
-        return Promise.resolve(json(200, envelope({ presence_token: 'tap-token-1', expires_in: 30 })))
-      }
-      if (url === '/api/v1/runs/script') {
-        runPosts++
-        const minted = ['tap-token-1'].includes(new Headers(init?.headers).get('X-Presence-Token') ?? '')
-        if (minted) return Promise.resolve(makeRunScriptResponse('run-tap'))
-        return Promise.resolve(
-          json(
-            401,
-            { error: 'step_up_required', required_assurance: 'strong', presence_required: true },
-            {
-              'WWW-Authenticate':
-                'CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="steward:execute-scripts"',
-            },
-          ),
-        )
-      }
-      return Promise.resolve(makeRunStatusResponse('run-tap', 'completed'))
-    })
-
-    renderRunPanel()
-    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-      target: { value: 'id:steward-1' },
-    })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
-    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-    fireEvent.click(screen.getByTestId('run-btn'))
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-
-    await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
-    expect(runPosts).toBe(1)
-
-    await waitFor(() => screen.getByTestId('step-up-verify-btn'))
-    fireEvent.click(screen.getByTestId('step-up-verify-btn'))
-
-    await waitFor(() => expect(runPosts).toBe(2))
-    await waitFor(() => expect(screen.queryByTestId('step-up-overlay')).not.toBeInTheDocument())
-  })
-})
-
-// ── Script version (confirm step shows it, request names it) ──────────────────
-
-async function resolveTargets(total: number) {
-  fetchMock.mockResolvedValueOnce(makeFleetResponse(total))
-  fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
-    target: { value: 'id:steward-1' },
-  })
-  fireEvent.click(screen.getByTestId('resolve-btn'))
-  await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
-}
-
-describe('RunPanel — script version', () => {
-  const versioned = () =>
-    makeScript({
-      version: { major: 1, minor: 2, patch: 3, prerelease: 'rc.1', build_meta: 'b7' },
-    })
-
-  it('confirm step shows the version without build metadata', async () => {
-    renderRunPanel(versioned())
-    await resolveTargets(2)
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByTestId('run-confirm-version')).toHaveTextContent(/^1\.2\.3-rc\.1$/)
-  })
-
-  it('request body script_version equals the version shown in the dialog', async () => {
-    renderRunPanel(versioned())
-    await resolveTargets(2)
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-v'))
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-v', 'completed'))
-    fireEvent.click(screen.getByTestId('run-btn'))
-    const shown = screen.getByTestId('run-confirm-version').textContent
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2))
-
-    const init = fetchMock.mock.calls[1]![1]!
-    const body = JSON.parse(init.body as string) as Record<string, unknown>
-    expect(body.script_version).toBe('1.2.3-rc.1')
-    expect(body.script_version).toBe(shown)
-  })
-
-  it('sends the script and version that were shown even if the script changes under the dialog', async () => {
-    const { rerender } = renderRunPanel(versioned())
-    await resolveTargets(2)
-    fetchMock.mockResolvedValueOnce(makeRunScriptResponse('run-v'))
-    fetchMock.mockResolvedValue(makeRunStatusResponse('run-v', 'completed'))
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.getByTestId('run-confirm-version')).toHaveTextContent('1.2.3-rc.1')
-
-    const newer = makeScript({
-      id: 'script-2',
-      name: 'Other Script',
-      version: { major: 2, minor: 0, patch: 0, prerelease: '', build_meta: '' },
-    })
-    rerender(
-      <MemoryRouter>
-        <AuthProvider>
-          <RunPanel script={newer} onClose={vi.fn()} />
-        </AuthProvider>
-      </MemoryRouter>,
-    )
-    const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByTestId('run-confirm-version')).toHaveTextContent('1.2.3-rc.1')
-    expect(within(dialog).getByText('Test Script')).toBeInTheDocument()
-
-    fireEvent.click(screen.getByTestId('run-confirm-btn'))
-    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2))
-    const post = fetchMock.mock.calls.find((c) => c[0] === '/api/v1/runs/script')!
-    const body = JSON.parse(post[1]!.body as string) as Record<string, unknown>
-    expect(body.script_id).toBe('script-1')
-    expect(body.script_version).toBe('1.2.3-rc.1')
-  })
-
-  it('a script with no version cannot be run as a script', async () => {
-    renderRunPanel(makeScript({ version: null }))
-    await resolveTargets(2)
     expect(screen.getByTestId('run-no-version')).toBeInTheDocument()
     expect(screen.getByTestId('run-btn')).toBeDisabled()
-    fireEvent.click(screen.getByTestId('run-btn'))
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    const posts = fetchMock.mock.calls.filter((c) => c[0] === '/api/v1/runs/script')
-    expect(posts).toHaveLength(0)
+    expect(callsTo('/run-workflow')).toHaveLength(0)
   })
 
   it('Run command mode still works for a script with no version', () => {
+    fetchMock.mockReturnValue(new Promise(() => {}))
     renderRunPanel(makeScript({ version: null }))
     fireEvent.click(screen.getByTestId('mode-command-btn'))
     expect(screen.queryByTestId('run-no-version')).not.toBeInTheDocument()
@@ -866,5 +607,119 @@ describe('RunPanel — script version', () => {
     })
     fireEvent.change(screen.getByTestId('command-content'), { target: { value: 'uptime' } })
     expect(screen.getByTestId('run-command-btn')).toBeEnabled()
+  })
+})
+
+describe('RunPanel — presence step-up on the execute [REQUIRED]', () => {
+  it('opens the step-up modal on a presence="required" challenge and retries with the minted token', async () => {
+    vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(makeAssertion()) } })
+    let posts = 0
+    installScriptRoutes({
+      execute: (init) => {
+        posts++
+        if (new Headers(init?.headers).get('X-Presence-Token') === 'tap-token-1') {
+          return plainJson({ execution_id: EXEC_ID, workflow_name: WF_ID, status: 'running' }, 202)
+        }
+        return plainJson({ error: 'step_up_required' }, 401, {
+          'WWW-Authenticate':
+            'CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="workflow:execute"',
+        })
+      },
+    })
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.includes('presence/begin')) {
+        return Promise.resolve(
+          jsonResponse({
+            publicKey: {
+              challenge: 'Y2hhbGxlbmdl',
+              timeout: 60000,
+              rpId: 'localhost',
+              allowCredentials: [{ type: 'public-key', id: 'Y3JlZA', transports: ['internal'] }],
+              userVerification: 'required',
+            },
+          }),
+        )
+      }
+      if (url.includes('presence/finish')) return Promise.resolve(jsonResponse({ presence_token: 'tap-token-1', expires_in: 30 }))
+      return inner(input, init)
+    })
+
+    renderRunPanel()
+    await resolveAndConfirm()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+
+    await waitFor(() => expect(screen.getByTestId('step-up-overlay')).toBeInTheDocument())
+    expect(posts).toBe(1)
+    await waitFor(() => screen.getByTestId('step-up-verify-btn'))
+    fireEvent.click(screen.getByTestId('step-up-verify-btn'))
+
+    await waitFor(() => expect(posts).toBe(2))
+    await waitFor(() => expect(screen.getByTestId('run-detail')).toBeInTheDocument())
+  })
+})
+
+// ── Structure ─────────────────────────────────────────────────────────────────
+
+describe('RunPanel — structure', () => {
+  it('renders the panel container', () => {
+    fetchMock.mockReturnValue(new Promise(() => {}))
+    renderRunPanel()
+    expect(screen.getByTestId('run-panel')).toBeInTheDocument()
+  })
+
+  it('calls onClose when Cancel is clicked', () => {
+    fetchMock.mockReturnValue(new Promise(() => {}))
+    const onClose = vi.fn()
+    renderRunPanel(makeScript(), onClose)
+    fireEvent.click(screen.getByRole('button', { name: /cancel/i }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders param inputs for scripts with parameters', () => {
+    fetchMock.mockReturnValue(new Promise(() => {}))
+    renderRunPanel(
+      makeScript({
+        parameters: [
+          { name: 'timeout', description: 'Timeout seconds', type: 'int', required: true },
+          { name: 'env', description: 'Environment', type: 'string', required: false },
+        ],
+      }),
+    )
+    expect(screen.getByTestId('param-input-timeout')).toBeInTheDocument()
+    expect(screen.getByTestId('param-input-env')).toBeInTheDocument()
+  })
+
+  it('shows resolve error when fleet query fails', async () => {
+    installScriptRoutes()
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).startsWith('/api/v1/stewards')
+        ? Promise.resolve(new Response('{}', { status: 500 }))
+        : inner(input, init),
+    )
+    renderRunPanel()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'name:web*' },
+    })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-resolve-error')).toBeInTheDocument())
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+  })
+
+  it('clears resolved count when selector changes', async () => {
+    installScriptRoutes()
+    renderRunPanel()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'tag:prod' },
+    })
+    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
+      target: { value: 'tag:staging' },
+    })
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
   })
 })

@@ -618,3 +618,119 @@ func TestRegisterWithAttesterRefusals(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterSelfAttestIsPackedAndVerifies(t *testing.T) {
+	wa := newRP(t)
+	key := newKey(t)
+	a := newAuth(t, key, func(c *Config) { c.SelfAttest = true })
+
+	user := &testUser{}
+	opts, session := beginRegistration(t, wa, user)
+	resp, err := a.Register(opts)
+	require.NoError(t, err)
+
+	parsed, err := protocol.ParseCredentialCreationResponseBytes(resp)
+	require.NoError(t, err)
+	obj := parsed.Response.AttestationObject
+	assert.Equal(t, "packed", obj.Format)
+	assert.EqualValues(t, -7, obj.AttStatement["alg"])
+	assert.NotContains(t, obj.AttStatement, "x5c", "self attestation carries no certificate")
+	assert.Len(t, obj.AttStatement, 2, "attStmt is exactly {alg, sig}")
+	sig, ok := obj.AttStatement["sig"].([]byte)
+	require.True(t, ok)
+
+	// sig is the credential key's ES256 signature over authData || SHA-256(clientDataJSON).
+	cdHash := sha256.Sum256(parsed.Raw.AttestationResponse.ClientDataJSON)
+	signed := append(append([]byte(nil), parsed.Raw.AttestationResponse.AuthenticatorData...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	assert.True(t, ecdsa.VerifyASN1(&key.PublicKey, digest[:], sig))
+
+	cred, err := wa.FinishRegistration(user, *session, jsonRequest(resp))
+	require.NoError(t, err, "go-webauthn verifies packed self attestation")
+	assert.Equal(t, "packed", cred.AttestationFormat)
+	assert.Equal(t, AAGUID[:], cred.Authenticator.AAGUID)
+	assert.Zero(t, cred.Authenticator.SignCount)
+	assert.False(t, cred.Flags.BackupEligible)
+	assert.False(t, cred.Flags.BackupState)
+}
+
+// mismatchedSigner reports one public key and signs with another key: it models a
+// client that holds only the public key it claims.
+type mismatchedSigner struct {
+	public *ecdsa.PublicKey
+	signer *ecdsa.PrivateKey
+}
+
+func (m mismatchedSigner) Public() crypto.PublicKey { return m.public }
+func (m mismatchedSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return m.signer.Sign(r, digest, opts)
+}
+
+func TestRegisterSelfAttestWrongSignatureIsRefused(t *testing.T) {
+	wa := newRP(t)
+	claimed := newKey(t)
+
+	t.Run("signed by another key", func(t *testing.T) {
+		forger := newAuth(t, mismatchedSigner{public: &claimed.PublicKey, signer: newKey(t)},
+			func(c *Config) { c.SelfAttest = true })
+		user := &testUser{}
+		opts, session := beginRegistration(t, wa, user)
+		resp, err := forger.Register(opts)
+		require.NoError(t, err)
+		_, err = wa.FinishRegistration(user, *session, jsonRequest(resp))
+		require.Error(t, err, "a self attestation the claimed key did not sign is refused")
+	})
+
+	t.Run("signature altered", func(t *testing.T) {
+		a := newAuth(t, claimed, func(c *Config) { c.SelfAttest = true })
+		user := &testUser{}
+		opts, session := beginRegistration(t, wa, user)
+		resp, err := a.Register(opts)
+		require.NoError(t, err)
+		var out protocol.CredentialCreationResponse
+		require.NoError(t, json.Unmarshal(resp, &out))
+		parsed, err := protocol.ParseCredentialCreationResponseBytes(resp)
+		require.NoError(t, err)
+		sig := append([]byte(nil), parsed.Response.AttestationObject.AttStatement["sig"].([]byte)...)
+		withSig := func(sig []byte) []byte {
+			out.AttestationResponse.AttestationObject = encodeAttestationPacked(out.AttestationResponse.AuthenticatorData, sig)
+			return mustJSON(t, out)
+		}
+		_, err = wa.FinishRegistration(user, *session, jsonRequest(withSig(sig)))
+		require.NoError(t, err, "re-encoding with the original signature still verifies")
+		sig[len(sig)-1] ^= 0x01
+		_, err = wa.FinishRegistration(user, *session, jsonRequest(withSig(sig)))
+		require.Error(t, err, "an altered signature is refused")
+	})
+}
+
+func TestRegisterSelfAttestSignerErrorNotPassedThrough(t *testing.T) {
+	key := newKey(t)
+	a := newAuth(t, failingSigner{Signer: key}, func(c *Config) { c.SelfAttest = true })
+	opts, _ := beginRegistration(t, newRP(t), &testUser{})
+	resp, err := a.Register(opts)
+	require.Error(t, err)
+	assert.Nil(t, resp, "no fallback to format none")
+	assert.NotContains(t, err.Error(), "SECRET-DETAIL")
+}
+
+// An Attester takes precedence over SelfAttest; without either the output is "none".
+func TestRegisterAttestationPrecedence(t *testing.T) {
+	att := &recordingAttester{stmt: cannedStatement()}
+	both := registerRaw(t, newAuth(t, newKey(t), func(c *Config) { c.Attester = att; c.SelfAttest = true }))
+	obj, err := protocol.ParseCredentialCreationResponseBytes(mustJSON(t, both))
+	require.NoError(t, err)
+	assert.Equal(t, "tpm", obj.Response.AttestationObject.Format)
+
+	neither := registerRaw(t, newAuth(t, newKey(t)))
+	obj, err = protocol.ParseCredentialCreationResponseBytes(mustJSON(t, neither))
+	require.NoError(t, err)
+	assert.Equal(t, "none", obj.Response.AttestationObject.Format)
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return b
+}

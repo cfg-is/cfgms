@@ -96,6 +96,12 @@ describe('publishWorkflow', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('refuses to prompt when begin reports other content than the caller read', async () => {
+    await expect(publishWorkflow('deploy wf', '1.2.0', 'h-read')).rejects.toBeInstanceOf(ContentMismatchError)
+    expect(credentialsGet).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
   it('maps NO_CREDENTIALS from begin to NoPasskeyError without prompting', async () => {
     beginResponse = () => jsonResp(409, { error: { code: 'NO_CREDENTIALS' } })
     await expect(publishWorkflow('deploy wf', '1.2.0')).rejects.toBeInstanceOf(NoPasskeyError)

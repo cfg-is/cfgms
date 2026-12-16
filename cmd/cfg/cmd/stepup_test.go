@@ -812,7 +812,12 @@ type presenceCeremony struct {
 
 func newPresenceController(t *testing.T) *presenceController {
 	t.Helper()
-	f := newWebLoginFixture(t, nil)
+	return newPresenceControllerOn(newWebLoginFixture(t, nil))
+}
+
+// newPresenceControllerOn adds the presence ceremony routes to fixture f in front of
+// the handler f serves now.
+func newPresenceControllerOn(f *webLoginFixture) *presenceController {
 	pc := &presenceController{
 		f:          f,
 		ceremonies: map[string]presenceCeremony{},

@@ -222,7 +222,7 @@ payload, publish a workflow or appear in the steward roster, a session that rest
 ends at the next request, and it does not count as an authenticator. This includes a
 credential registered before the requirement and one a modified client added. The stored
 credential is not deleted: it is still listed (`tpm_attested: false`) and can be revoked.
-Because it still counts as enrolled, the enrollment link reports `ALREADY_ENROLLED`
+Because it still counts as enrolled, registration reports `ALREADY_ENROLLED`
 until a human root caller revokes it; then the agent registers a new authenticator with
 `cfg authenticator create --key-provider tpm`. A registration is verified once; the
 recorded result is the evidence at later uses, and the controller does not re-verify it
@@ -251,7 +251,7 @@ self-asserted and a different authenticator can be enrolled on the ordinary pass
 path. A root agent account is the exception: its key must be TPM-attested, above. On Linux and macOS the key is encrypted at rest
 but is not non-exportable: code running as the agent's user can recover it. The
 signature counter is always 0, so a cloned key cannot be detected by counter regression.
-The enrollment link is a bearer secret and is handled by file or standard input only.
+An agent's enrollment request holds no secret: the administrator approves its public key on the account, and the agent registers in a live ceremony that only the holder of that key can complete.
 A tenant-scoped account cannot give presence, so presence-gated actions such as module
 approval stay with the root agent account above. The tenant list is the control an
 operator keeps: it has no API writer, is read at controller startup, and removing a

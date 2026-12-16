@@ -40,6 +40,10 @@ import {
   cancelRun,
   RUN_POLL_INTERVAL,
   RUN_TERMINAL,
+  awaitScriptRunId,
+  getScriptRunWorkflow,
+  parseScriptRunWorkflow,
+  startScriptRun,
 } from './useScripts.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
@@ -243,6 +247,13 @@ describe('parseRunRecord', () => {
 
   it('returns null when run_id is missing', () => {
     expect(parseRunRecord({ status: 'running' })).toBeNull()
+  })
+
+  it('reads the workflow execution that started the run, and empty strings on other runs', () => {
+    const r = parseRunRecord({ run_id: 'r-1', workflow_execution_id: 'exec_1', workflow_name: 'script-run.s' })
+    expect(r!.workflow_execution_id).toBe('exec_1')
+    expect(r!.workflow_name).toBe('script-run.s')
+    expect(parseRunRecord({ run_id: 'r-2' })!.workflow_execution_id).toBe('')
   })
 
   it('coerces non-number fields to zero', () => {
@@ -1567,5 +1578,74 @@ describe('formatScriptVersion', () => {
     expect(
       formatScriptVersion({ major: 1, minor: 0, patch: 0, prerelease: '', build_meta: 'x' }),
     ).toBe('1.0.0')
+  })
+})
+
+// ── Run now through the one-step workflow (Epic #6900) ────────────────────────
+
+const RW = { state: 'published', workflow_id: 'script-run.s 1', workflow_version: '1.0.0', content_hash: 'h', may_publish: false }
+
+describe('parseScriptRunWorkflow', () => {
+  it('parses each state', () => {
+    for (const state of ['missing', 'saved', 'published', 'stale', 'foreign']) {
+      expect(parseScriptRunWorkflow({ ...RW, state })?.state).toBe(state)
+    }
+  })
+
+  it('refuses an unknown state or a malformed field', () => {
+    expect(parseScriptRunWorkflow({ ...RW, state: 'ready' })).toBeNull()
+    expect(parseScriptRunWorkflow({ ...RW, may_publish: 'yes' })).toBeNull()
+    expect(parseScriptRunWorkflow({ ...RW, content_hash: 1 })).toBeNull()
+    expect(parseScriptRunWorkflow(null)).toBeNull()
+  })
+})
+
+describe('getScriptRunWorkflow', () => {
+  it('reads the escaped path and checks the answer names the workflow version asked for', async () => {
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse(RW))
+    await expect(getScriptRunWorkflow('s 1', '1.0.0')).resolves.toEqual(RW)
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/scripts/s%201/versions/1.0.0/run-workflow')
+
+    fetchMock.mockResolvedValueOnce(makeSuccessResponse({ ...RW, workflow_id: 'script-run.other' }))
+    await expect(getScriptRunWorkflow('s 1', '1.0.0')).rejects.toThrow('another workflow version')
+  })
+})
+
+describe('startScriptRun', () => {
+  it('posts the exact version with the targets and param_<name> inputs and returns the execution', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ execution_id: 'exec_9' }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
+    )
+    const id = await startScriptRun({ ...RW, state: 'published' } as never, 'tag:prod', { env: 'prod' })
+    expect(id).toBe('exec_9')
+    const [path, init] = fetchMock.mock.calls[0]!
+    expect(path).toBe('/api/v1/workflows/script-run.s%201/execute')
+    expect(JSON.parse(String(init!.body))).toEqual({
+      variables: {},
+      version: '1.0.0',
+      inputs: { param_env: 'prod', targets: 'tag:prod' },
+    })
+  })
+})
+
+describe('awaitScriptRunId', () => {
+  const exec = (body: Record<string, unknown>) =>
+    new Response(JSON.stringify({ id: 'exec_9', ...body }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+
+  it('returns the run the execution names', async () => {
+    fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: {} }))
+    fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: { run_id: 'run-9' } }))
+    await expect(awaitScriptRunId('script-run.s', 'exec_9', 1, 1000)).resolves.toBe('run-9')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('an execution that ends without a run is an error naming why', async () => {
+    fetchMock.mockResolvedValueOnce(exec({ status: 'failed', error: 'stale script', variables: {} }))
+    await expect(awaitScriptRunId('script-run.s', 'exec_9', 1, 1000)).rejects.toThrow('The run did not start: stale script')
+  })
+
+  it('is bounded', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(exec({ status: 'running', variables: {} })))
+    await expect(awaitScriptRunId('script-run.s', 'exec_9', 1, 5)).rejects.toThrow('has not started its run')
   })
 })

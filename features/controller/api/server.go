@@ -213,6 +213,10 @@ type Server struct {
 	passkeyLoginSessions            sync.Map                                 // Issue #2993: pending passkey login ceremonies; key=ceremonyID, value=*passkeyLoginSession
 	passkeyLoginThrottle            sync.Map                                 // Issue #2993: per-account/per-IP failed login throttle; key="account:<username>"|"ip:<ip>", value=*elevateThrottleRecord
 	passkeyEnrollSessions           sync.Map                                 // Issue #2966: first-passkey enrollment ceremonies; key=tokenHash, value=*webAuthnPendingSession
+	passkeyEnrollKeySessions        sync.Map                                 // Epic #6825: approved-key enrollment ceremonies; key=enrollKeyCeremonyID(username, credID, nonce), value=*webAuthnPendingSession
+	passkeyEnrollKeyPending         atomic.Int64                             // Epic #6825: count of pending passkeyEnrollKeySessions entries; enforces the begin cap
+	passkeyEnrollKeySessionCap      int                                      // Epic #6825: pending enroll-key cap; 0 means maxPendingEnrollKeySessions (tests shrink it)
+	passkeyEnrollKeyPendingByAcct   sync.Map                                 // Epic #6825: per-account pending enroll-key count; key=account ID, value=*atomic.Int64
 	passkeyLoginPending             atomic.Int64                             // Issue #4572: count of pending passkeyLoginSessions entries; enforces the begin cap
 	passkeyLoginSessionCap          int                                      // Issue #4572: pending passkey login cap; 0 means maxPendingPasskeyLoginSessions (tests shrink it)
 	passkeyLoginPendingByClient     sync.Map                                 // Issue #4572: per-client pending passkey login count; key=clientIPKey, value=*atomic.Int64
@@ -1057,6 +1061,11 @@ func (s *Server) setupRouter() {
 	// never to a caller-supplied {username}. Token is passed via X-Enrollment-Token header.
 	s.router.HandleFunc("/api/v1/web/passkey/enroll/begin", s.handlePasskeyEnrollBegin).Methods("POST")
 	s.router.HandleFunc("/api/v1/web/passkey/enroll/finish", s.handlePasskeyEnrollFinish).Methods("POST")
+
+	// Approved-key enrollment (Epic #6825, ADR-021 Amendment 14): the administrator's
+	// approval of the agent's public key authorizes the registration; no token.
+	s.router.HandleFunc("/api/v1/web/passkey/enroll-key/begin", s.handleEnrollKeyBegin).Methods("POST")
+	s.router.HandleFunc("/api/v1/web/passkey/enroll-key/finish", s.handleEnrollKeyFinish).Methods("POST")
 
 	// Installer package download — public, no auth required (Issue #1704).
 	// Assembles a per-platform tar.gz on the fly. The download URL is the distribution mechanism.

@@ -5,7 +5,8 @@
  * Run detail: one script run with its per-device results and a cancel control.
  * Reads GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs (polled
  * until the run is terminal) and cancels with DELETE /api/v1/runs/{run_id}
- * after a confirm dialog.
+ * after a confirm dialog. A run the script step of a workflow execution started
+ * (run now of a library script) also names that workflow and execution.
  *
  * Security A9.1: run IDs, device IDs, statuses, result_detail, output, stderr,
  * and server error messages are untrusted-origin data — rendered as JSX text
@@ -133,6 +134,11 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
                 Hash: {run.script_hash}
               </span>
             </>
+          )}
+          {run.workflow_execution_id !== '' && (
+            <span className="mono2" data-testid="run-workflow-execution">
+              Workflow: {run.workflow_name} · execution {run.workflow_execution_id}
+            </span>
           )}
           {!isTerminal && !cancelRequested && (
             <button

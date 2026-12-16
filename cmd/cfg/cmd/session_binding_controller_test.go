@@ -37,6 +37,9 @@ import (
 type realController struct {
 	ts  *httptest.Server
 	mgr session.Manager
+	// srv is the controller API server behind ts, for tests that serve its router
+	// another way (TLS) or configure it further.
+	srv *controllerapi.Server
 }
 
 func newRealController(t *testing.T, externalURL string) *realController {
@@ -86,7 +89,7 @@ func newRealController(t *testing.T, externalURL string) *realController {
 	srv.SetSessionManager(mgr)
 	ts := httptest.NewServer(srv.GetRouter())
 	t.Cleanup(ts.Close)
-	return &realController{ts: ts, mgr: mgr}
+	return &realController{ts: ts, mgr: mgr, srv: srv}
 }
 
 // issue opens a root-scoped session bound to key and returns its token.

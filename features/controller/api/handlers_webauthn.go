@@ -62,6 +62,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -105,6 +106,11 @@ type webAuthnPendingSession struct {
 	// single-use session; finish refuses a ceremony that carries none for such an
 	// account.
 	tpmActivation *tpmActivationState
+
+	// accountSlot is the per-account pending counter an approved-key enrollment begin
+	// reserved on (Epic #6825), released with the ceremony. Node-local only; nil for
+	// every other ceremony and in ClusterMode.
+	accountSlot *atomic.Int64
 }
 
 // presenceActionBinding names the one guarded request a presence token may satisfy.
@@ -1239,7 +1245,13 @@ func (s *Server) finishRegistration(w http.ResponseWriter, r *http.Request, wa *
 // persistRegisteredAccount writes the account with its new credential by
 // compare-and-swap, adopts the new version and refreshes the cache. On a store error it
 // answers 500 (logging failMsg) and on a lost race 409 (conflictMsg), returning false.
+//
+// Every registration route adds its credential through here, so here the account's
+// approved enrollment key is withdrawn (Epic #6825): an approval authorizes only a
+// first passkey, and one left beside a credential would come back to life when that
+// credential is revoked.
 func (s *Server) persistRegisteredAccount(w http.ResponseWriter, r *http.Request, updated *account, actingPrincipalID, failMsg, conflictMsg string) bool {
+	updated.ApprovedKey = nil
 	newVersion, swapped, err := s.persistAccountCAS(r.Context(), updated, actingPrincipalID)
 	if err != nil {
 		s.logger.Error(failMsg,
@@ -1481,14 +1493,35 @@ func registrationAuditDetails(details map[string]interface{}, cred *WebAuthnCred
 	return details
 }
 
-// emitEnrollmentAudit records a first-passkey enrollment audit event.
+// Delivery channels recorded on a first-passkey enrollment audit event.
+const (
+	enrollmentChannelMagicLink   = "magic_link"
+	enrollmentChannelApprovedKey = "approved_key"
+)
+
+// emitEnrollmentAudit records a first-passkey enrollment audit event for the
+// enrollment-link route.
 func (s *Server) emitEnrollmentAudit(ctx context.Context, acct *account, credentialID string, cred *WebAuthnCredential) {
+	s.emitEnrollmentChannelAudit(ctx, acct, credentialID, cred, enrollmentChannelMagicLink, "")
+}
+
+// emitEnrollmentChannelAudit records a first-passkey enrollment audit event for the
+// delivery channel that authorized it. keyFingerprint is the approved key's fingerprint
+// on the approved-key channel and empty otherwise.
+func (s *Server) emitEnrollmentChannelAudit(ctx context.Context, acct *account, credentialID string, cred *WebAuthnCredential, channel, keyFingerprint string) {
 	if s.auditManager == nil {
 		return
 	}
 	tenantID := acct.TenantID
 	if tenantID == "" {
 		tenantID = audit.SystemTenantID
+	}
+	details := map[string]interface{}{
+		"credential_id":    logging.SanitizeLogValue(credentialID),
+		"delivery_channel": channel,
+	}
+	if keyFingerprint != "" {
+		details["key_fingerprint"] = logging.SanitizeLogValue(keyFingerprint)
 	}
 	b := audit.NewEventBuilder().
 		Tenant(tenantID).
@@ -1498,10 +1531,7 @@ func (s *Server) emitEnrollmentAudit(ctx context.Context, acct *account, credent
 		Resource("account", logging.SanitizeLogValue(acct.Username), "").
 		Result(business.AuditResultSuccess).
 		Severity(business.AuditSeverityHigh).
-		Details(registrationAuditDetails(map[string]interface{}{
-			"credential_id":    logging.SanitizeLogValue(credentialID),
-			"delivery_channel": "magic_link",
-		}, cred))
+		Details(registrationAuditDetails(details, cred))
 	if err := s.auditManager.RecordEvent(ctx, b); err != nil {
 		s.logger.Warn("Failed to emit enrollment audit event",
 			"account_id", logging.SanitizeLogValue(acct.ID),

@@ -179,7 +179,25 @@ var runWaitPollInterval = 5 * time.Second
 var stewardRunScriptCmd = &cobra.Command{
 	Use:   "run-script",
 	Short: "Run a library script against matching stewards",
-	Long: `Submit a library script to matching stewards and return a run ID.
+	Long: `Run one exact version of a library script now on the stewards --target
+matches, and print the run ID.
+
+The run goes through the script version's published one-step workflow
+(script-run.<script id>, numbered as the script version): cfg reads its state,
+executes it at that exact version with --target and each --param as run inputs
+(a presence check), and waits, at most a minute, for the execution to name the
+run it started. Read the run with 'cfg steward run-status', 'run-result' and
+'run-cancel' as any other run.
+
+When the workflow is not published (missing, saved but not published, or stale
+after the script version changed), nothing is run and cfg names the command
+that publishes it: 'cfg script run-workflow publish <id> --version <version>'.
+Publishing and running are separate acts, each with its own tap.
+
+--target selects stewards inside the run tenant: your own, or the one --tenant
+names. It never names a tenant itself. A --param value is used as given; a
+parameter you do not give is filled per device from its DNA binding, then its
+dna_path, then its default.
 
 Exits immediately (async) by default. Use --wait to block until completion.
 
@@ -190,11 +208,11 @@ Examples:
   # Hostname glob — all hosts starting with 'web-' (must quote)
   cfg steward run-script --target 'web-*' --script my-script --version 1.2.0 --yes
 
-  # Child-tenant scope (forward slash, no quotes needed for exact name)
-  cfg steward run-script --target acme-corp/web-01 --script my-script --version 1.2.0
+  # A device of a child tenant: name the tenant with --tenant
+  cfg steward run-script --tenant acme-corp --target web-01 --script my-script --version 1.2.0
 
-  # Attribute filter
-  cfg steward run-script --target os:linux --script my-script --version 1.2.0
+  # Attribute filter with a parameter
+  cfg steward run-script --target os:linux --script my-script --version 1.2.0 --param env=prod
 
   # Wait for completion with a custom timeout
   cfg steward run-script --target 'os:linux tag:prod' --script my-script --version 1.2.0 --wait --wait-timeout 10m`,
@@ -777,12 +795,13 @@ func init() {
 	stewardDNACmd.Flags().BoolVar(&stewardDNAJSONOutput, "json", false, "Emit JSON output instead of human-readable text")
 
 	// run-script flags
-	stewardRunScriptCmd.Flags().StringVar(&stewardRunTarget, "target", "", "Fleet selector (e.g. os:linux, group:prod)")
+	stewardRunScriptCmd.Flags().StringVar(&stewardRunTarget, "target", "", "Fleet selector inside the run tenant (required; e.g. os:linux, tag:prod)")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunScript, "script", "", "Script ID from the controller library")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunVersion, "version", "", "Exact script version to run (required)")
 	stewardRunScriptCmd.Flags().StringArrayVar(&stewardRunParams, "param", nil, "Parameter key=value (repeatable)")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunWait, "wait", false, "Block until all jobs reach terminal state")
-	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Skip offline stewards instead of queuing for them")
+	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Not available for a library script (refused)")
+	_ = stewardRunScriptCmd.Flags().MarkHidden("skip-offline")
 	stewardRunScriptCmd.Flags().DurationVar(&stewardRunWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait when --wait is set")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in (root-scoped callers)")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
@@ -1681,6 +1700,11 @@ type runRecord struct {
 
 	ScriptVersion string `json:"script_version"`
 	ScriptHash    string `json:"script_hash"`
+
+	// WorkflowExecutionID and WorkflowName name the workflow execution whose script
+	// step started the run; both are empty on every other run.
+	WorkflowExecutionID string `json:"workflow_execution_id"`
+	WorkflowName        string `json:"workflow_name"`
 }
 
 // runJobRecord mirrors the fields returned by GET /api/v1/runs/{run_id}/jobs.
@@ -1706,22 +1730,10 @@ type runJobRecord struct {
 // run-script
 // ---------------------------------------------------------------------------
 
-// runScriptPath is the run-script endpoint, naming the tenant to run in only when one is set.
-func runScriptPath(tenant string) string {
-	if tenant == "" {
-		return "/api/v1/runs/script"
-	}
-	return "/api/v1/runs/script?tenant=" + url.QueryEscape(tenant)
-}
-
-// resolveRunScriptTargets resolves the --target selector to the stewards it matches
-// and asks for confirmation when it matches more than one. With no target it returns
-// no matches.
+// resolveRunScriptTargets resolves the --target selector inside the run tenant to the
+// stewards it matches and asks for confirmation when it matches more than one.
 func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
-	if stewardRunTarget == "" {
-		return nil, nil
-	}
-	matches, err := resolveOrFailFast(context.Background(), client, stewardRunTarget)
+	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
 	if err != nil {
 		return nil, err
 	}
@@ -1732,53 +1744,30 @@ func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
 }
 
 // runScriptInputs validates the flags that must hold before any request is made:
-// the exact script version is required, then the --param values are parsed.
+// the exact script version and the targets are required, --skip-offline is refused,
+// then the --param values are parsed.
 func runScriptInputs() (map[string]string, error) {
 	if strings.TrimSpace(stewardRunVersion) == "" {
 		return nil, fmt.Errorf("--version is required: name the exact script version to run")
 	}
+	if strings.TrimSpace(stewardRunScript) == "" {
+		return nil, fmt.Errorf("--script is required: name the library script to run")
+	}
+	if stewardRunSkipOffline {
+		return nil, fmt.Errorf("--skip-offline is not available for a library script: the run queues a job for every matched steward, offline ones included; narrow --target instead")
+	}
+	if err := checkRunScriptTargets(stewardRunTarget); err != nil {
+		return nil, err
+	}
 	return parseRunParams(stewardRunParams)
 }
 
-// submitRunScript posts the run-script request, naming the exact script version,
-// and returns the run ID the controller answers with.
-func submitRunScript(client *APIClient, params map[string]string) (string, error) {
-	reqBody := map[string]interface{}{
-		"target":         stewardRunTarget,
-		"script_id":      stewardRunScript,
-		"script_version": stewardRunVersion,
-		"params":         params,
-		"skip_offline":   stewardRunSkipOffline,
-	}
-
-	bodyJSON, err := json.Marshal(reqBody)
-	if err != nil {
-		return "", fmt.Errorf("failed to encode request: %w", err)
-	}
-
-	resp, err := client.doRequest(context.Background(), http.MethodPost, runScriptPath(stewardRunTenant), bytes.NewReader(bodyJSON))
-	if err != nil {
-		return "", fmt.Errorf("failed to submit run: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
-	}
-
-	var apiResp struct {
-		Data struct {
-			RunID string `json:"run_id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return "", fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	return apiResp.Data.RunID, nil
-}
-
+// runRunScript runs a library script version now through its published one-step
+// workflow: it reads the workflow's state (and says what to do when it is not
+// published), confirms the targets, executes the workflow at the exact version with
+// the targets and parameters as run inputs, and waits, bounded, for the execution to
+// name its run. The run is then read like any other run (run-status, run-result,
+// run-cancel).
 func runRunScript(_ *cobra.Command, _ []string) error {
 	params, err := runScriptInputs()
 	if err != nil {
@@ -1790,23 +1779,37 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	st, err := callScriptRunWorkflow(client, http.MethodGet, stewardRunScript, stewardRunVersion, stewardRunTenant)
+	if err != nil {
+		return err
+	}
+	if st.State != runWorkflowStatePublished {
+		return runWorkflowNotRunnable(st, stewardRunScript, stewardRunVersion, stewardRunTenant)
+	}
+
 	matches, err := resolveRunScriptTargets(client)
 	if err != nil {
 		return err
 	}
 
-	runID, err := submitRunScript(client, params)
+	ctx := context.Background()
+	execID, err := startScriptRunWorkflow(ctx, client, st, stewardRunTenant, stewardRunTarget, params)
+	if err != nil {
+		return err
+	}
+	runID, err := awaitScriptRunID(ctx, client, st.WorkflowID, execID, stewardRunTenant)
 	if err != nil {
 		return err
 	}
 
-	if stewardRunScriptJSONOutput && len(matches) > 0 {
-		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID})
+	if stewardRunScriptJSONOutput {
+		return emitKeyedDispatchOutput(matches, map[string]interface{}{"run_id": runID, "execution_id": execID})
 	}
 
 	if stewardRunWait {
 		fmt.Printf("Run ID: %s\n", runID)
-		return waitForRun(context.Background(), client, runID, stewardRunWaitTimeout, os.Stdout)
+		fmt.Printf("Execution ID: %s\n", execID)
+		return waitForRun(ctx, client, runID, stewardRunWaitTimeout, os.Stdout)
 	}
 
 	fmt.Println(runID)
@@ -2167,6 +2170,9 @@ func runRunStatus(_ *cobra.Command, args []string) error {
 	if run.ScriptVersion != "" {
 		fmt.Printf("Version:   %s\n", run.ScriptVersion)
 		fmt.Printf("Hash:      %s\n", run.ScriptHash)
+	}
+	if run.WorkflowExecutionID != "" {
+		fmt.Printf("Workflow:  %s (execution %s)\n", escapeControl(run.WorkflowName), escapeControl(run.WorkflowExecutionID))
 	}
 	return nil
 }
