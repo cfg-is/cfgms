@@ -273,7 +273,17 @@ rest.
 ### How your turns end
 
 A message with no tool call ends your turn, and the work stops there until
-the supervisor wakes you. Nobody is reading along. So do not end a turn:
+the supervisor wakes you. The next turn continues this same session.
+
+A helper that still runs when your turn ends is stopped about 30 seconds
+later, and its work that is not committed is lost. A background command is
+stopped a few seconds after your turn ends. So let every helper finish
+before you end a turn; when a helper must stop early, have it commit its work
+in `/workspace` first. Never end a turn to wait for a helper or a
+notification. A helper that finishes before it is stopped may still resume
+you, but do not rely on it.
+
+Nobody is reading along. So do not end a turn:
 
 - with a summary that announces the next step instead of taking it;
 - with an offer to continue, or a question nobody is there to answer;
