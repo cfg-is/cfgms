@@ -267,7 +267,7 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	root := filepath.Join(longTempDir(t), "CFGMS")
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
-	trustDirs(t, Paths{Root: root})
+	trustDirs(t, guardPaths(root))
 	trustGuardExe(t, root, exe)
 	dir := filepath.Dir(exe)
 	ran := filepath.Join(dir, guardRanFile)
@@ -322,7 +322,7 @@ func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 	root := filepath.Join(longTempDir(t), "Program Files Test", "CFGMS")
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
-	trustDirs(t, Paths{Root: root})
+	trustDirs(t, guardPaths(root))
 	trustGuardExe(t, root, exe)
 	release := filepath.Join(filepath.Dir(exe), guardReleaseFile)
 	sp := windowsGuardSpawner{taskName: throwawayTask(t, release, exe), root: root}
@@ -349,7 +349,7 @@ func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
 	root := filepath.Join(longTempDir(t), "CFGMS")
-	trustDirs(t, Paths{Root: root})
+	trustDirs(t, guardPaths(root))
 	exe := trustedGuardExe(t, root, filepath.Join("1.0.0", guardHelperExeName))
 	sp := windowsGuardSpawner{
 		taskName:  throwawayTask(t, filepath.Join(t.TempDir(), guardReleaseFile), ""),
@@ -379,7 +379,7 @@ func TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing(t *testing.T
 	ciReportOnFailure(t)
 	requireElevated(t)
 	root := filepath.Join(longTempDir(t), "CFGMS")
-	p := Paths{Root: root}
+	p := guardPaths(root)
 	trustDirs(t, p)
 	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
 	mustNoError(t, checkGuardRegistrationTrusted(p, exe), "the trusted guard executable passes")

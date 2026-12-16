@@ -28,7 +28,7 @@ func TestSchtasksArgs_ExactArgv(t *testing.T) {
 	assert.Equal(t, []string{"/Delete", "/TN", testTask, "/F"}, schtasksDeleteArgs(testTask))
 	assert.Equal(t, []string{"/Create", "/XML", xmlPath, "/TN", testTask, "/F"}, schtasksCreateArgs(testTask, xmlPath))
 	assert.Equal(t, []string{"/Query", "/TN", testTask, "/XML"}, schtasksQueryXMLArgs(testTask))
-	assert.Equal(t, []string{"/Run", "/I", "/TN", testTask}, schtasksRunArgs(testTask))
+	assert.Equal(t, []string{"/Run", "/TN", testTask}, schtasksRunArgs(testTask), "no /I, so the IgnoreNew instance policy holds")
 	assert.Equal(t, []string{"/End", "/TN", testTask}, schtasksEndArgs(testTask))
 }
 

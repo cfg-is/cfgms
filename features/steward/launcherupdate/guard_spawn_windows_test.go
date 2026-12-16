@@ -159,7 +159,7 @@ func TestRealWindowsGuardSpawner_NeverReplacesARunningTask(t *testing.T) {
 	// guard.lock (runGuardHelper).
 	other := filepath.Join(sp.root, "versions", "other", testStewardFile)
 	copySelf(t, other)
-	trustDirs(t, Paths{Root: sp.root})
+	trustDirs(t, guardPaths(sp.root))
 	trustGuardExe(t, sp.root, other)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

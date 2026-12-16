@@ -280,11 +280,14 @@ func (g windowsGuardSpawner) Spawn(ctx context.Context, stewardExe string) error
 	return waitGuardStarted(ctx, p, restarted, g.startTimeout(), guardStartPoll)
 }
 
-// runTask runs the task (/Run). The task's IgnoreNew policy makes that a
-// no-op while Task Scheduler runs the task already (one it started at boot,
-// say); that guard then takes guard.lock, which Spawn waits for. A /Run that
-// fails while the task runs is therefore not an error either.
+// runTask runs the task (/Run) unless Task Scheduler runs it already (one it
+// started at boot, say); that guard then takes guard.lock, which Spawn waits
+// for. The task's IgnoreNew policy also makes a /Run that races such a start
+// a no-op, and a /Run that fails while the task runs is not an error either.
 func (g windowsGuardSpawner) runTask(ctx context.Context, exe string) error {
+	if running, stateErr := guardTaskRunning(ctx, g.taskName); stateErr == nil && running {
+		return nil
+	}
 	err := runSchtasks(ctx, exe, schtasksRunArgs(g.taskName))
 	if err == nil {
 		return nil

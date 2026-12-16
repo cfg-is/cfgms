@@ -708,9 +708,10 @@ On Windows the guard runs as the scheduled task `\CFGMS\LauncherGuard` as SYSTEM
 steward writes the task definition to `launchers\guard-task.xml`, registers it with
 `schtasks.exe` from the Windows system directory (`/Create /XML`), reads the registration back
 to check that it runs the guard as SYSTEM, and starts it with `/Run`. A registration that
-already reads back as the guard of the same steward executable is kept and only run again:
-its instance policy makes that run a no-op while Task Scheduler runs the guard already, for
-example one it started at boot that has not taken `launchers\guard.lock` yet. Any other
+already reads back as the guard of the same steward executable is kept and only run again,
+and not even that while Task Scheduler runs the guard already, for example one it started at
+boot that has not taken `launchers\guard.lock` yet. `/Run` is used without `/I`, so the task's
+instance policy also keeps a run that races such a start from starting a second guard. Any other
 registration is deleted and created again, but never while Task Scheduler runs it: the steward
 then waits up to 15 seconds for that guard to take `guard.lock` and leaves it running, as a
 guard that is already running. Starting a guard never ends a running guard task. The task has

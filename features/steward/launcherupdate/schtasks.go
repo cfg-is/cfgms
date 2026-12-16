@@ -383,9 +383,13 @@ func schtasksQueryXMLArgs(taskName string) []string {
 	return []string{"/Query", "/TN", taskName, "/XML"}
 }
 
-// schtasksRunArgs starts the task now; /I ignores any task condition.
+// schtasksRunArgs starts the task now. It has no /I: /I runs the task
+// ignoring its constraints, and with it Task Scheduler starts a second guard
+// beside one it already runs instead of keeping to the task's IgnoreNew
+// instance policy. The task has no condition that /I would be needed for (it
+// runs on battery and allows a start on demand).
 func schtasksRunArgs(taskName string) []string {
-	return []string{"/Run", "/I", "/TN", taskName}
+	return []string{"/Run", "/TN", taskName}
 }
 
 // schtasksEndArgs ends a running instance of the task.

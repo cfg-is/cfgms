@@ -99,7 +99,7 @@ var permissionAssurance = map[string]Requirement{
 	"account:create":                 {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /accounts (Issue #3574)
 	"account:update":                 {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /accounts/{username} (Issue #3126: can reset password or disable; Issue #3574)
 	"account:delete":                 {Min: session.AssuranceStrong},                            // DELETE /accounts/{username} (Issue #3574)
-	"account:revoke-enrollment-link": {Min: session.AssuranceStrong},                            // POST /accounts/{username}/enrollment-link/revoke (Issue #3574)
+	"account:revoke-enrollment-link": {Min: session.AssuranceStrong},                            // POST /accounts/{username}/enrollment-link/revoke, enrollment-key/revoke (Issue #3574)
 
 	// Cluster node lifecycle permissions — new in Issue #2780.
 	"cluster:drain-node":        {Min: session.AssuranceStrong}, // POST /cluster/nodes/{id}/drain
