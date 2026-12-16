@@ -14,6 +14,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -421,11 +422,49 @@ func (h *WorkflowHandler) startManualRun(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-// launchManualRun starts run's version in the run tenant with the caller's record and
-// audits the start under the run tenant. ctx is the request context. It returns the
-// execution, which for a start the engine refused is the failed execution it recorded
-// (or nil), and the engine's error.
+// SetRunStartCheck wires the one start check of a run (Server.authorizeRunStart).
+func (h *WorkflowHandler) SetRunStartCheck(check func(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal)) {
+	h.runStartFn = check
+}
+
+// runStartRefusedError is a manual start the one start check refused; reason is its
+// refusal reason.
+type runStartRefusedError struct{ reason string }
+
+func (e *runStartRefusedError) Error() string { return "workflow start refused: " + e.reason }
+
+// checkManualStart asks the one start check whether principal may start run: the person
+// is the origin, the run tenant is the one the request's tenant targeting admitted, and a
+// version run through its owner's share is pinned to the shared content. Without a wired
+// check the start is refused.
+func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Principal, run manualRun) *runStartRefusedError {
+	if h.runStartFn == nil {
+		return &runStartRefusedError{reason: trigger.FireReasonAuthorizationUnavailable}
+	}
+	content := runContent{vw: run.vw, owner: run.owner}
+	if content.owner == "" {
+		content.owner = run.scope.tenant
+	}
+	if run.share != nil {
+		content.pinnedHash = run.share.ContentHash
+	}
+	_, refusal := h.runStartFn(ctx, runStart{origin: runOriginPerson, person: principal, tenant: run.scope.tenant, content: content})
+	if refusal != nil {
+		return &runStartRefusedError{reason: refusal.Reason}
+	}
+	return nil
+}
+
+// launchManualRun passes the one start check (checkManualStart), then starts run's
+// version in the run tenant with the caller's record, and audits the start under the run
+// tenant. ctx is the request context. It returns the execution, which for a start the
+// engine refused is the failed execution it recorded (or nil), and the error: a
+// *runStartRefusedError for a start the check refused, which never reaches the engine.
 func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	if refused := h.checkManualStart(ctx, principal, run); refused != nil {
+		h.auditManualRun(ctx, principal, run, nil, refused)
+		return nil, refused
+	}
 	// The engine takes the execution's authenticated tenant from ctxkeys.TenantID,
 	// and tenant-scoped steps act on exactly that tenant (Issue #4338): the run
 	// tenant, never the tenant that owns the version. ExecuteWorkflow is
@@ -445,9 +484,18 @@ func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Princi
 	return execution, err
 }
 
-// refuseManualRunStart answers a start the engine refused: invalid inputs are a 400
-// naming the fields, anything else a 500.
+// refuseManualRunStart answers a refused start: one the start check refused
+// (manualStartRefusal), invalid inputs as a 400 naming the fields, a version permission
+// list refusal, anything else a 500.
 func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name string, err error) {
+	var refused *runStartRefusedError
+	if errors.As(err, &refused) {
+		h.logger.Warn("Workflow start refused by the start check", "name", logging.SanitizeLogValue(name),
+			"reason", logging.SanitizeLogValue(refused.reason))
+		status, body := manualStartRefusal(refused.reason)
+		h.sendJSON(w, status, body)
+		return
+	}
 	if inputErr, ok := workflow.AsInputsError(err); ok {
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"error":  "invalid workflow inputs",
@@ -472,6 +520,21 @@ func (h *WorkflowHandler) refuseManualRunStart(w http.ResponseWriter, name strin
 	}
 	h.logger.Error("Failed to execute workflow", "name", logging.SanitizeLogValue(name), "error", logging.SanitizeLogValue(err.Error()))
 	h.sendError(w, http.StatusInternalServerError, "failed to start workflow execution")
+}
+
+// manualStartRefusal is the answer to a manual start the start check refused: 403
+// START_NOT_PERMITTED for a person who may not trigger the workflow in the run tenant, 409
+// SHARED_VERSION_NOT_VERIFIED for a shared version whose content no longer verifies (or
+// is not the content shared), 503 for a check that could not be made.
+func manualStartRefusal(reason string) (int, map[string]interface{}) {
+	switch reason {
+	case runStartReasonNotPermitted:
+		return http.StatusForbidden, map[string]interface{}{"error": "you may not start this workflow in this tenant", "code": "START_NOT_PERMITTED"}
+	case trigger.FireReasonVersionNotVerified:
+		return http.StatusConflict, map[string]interface{}{"error": "the shared workflow version is no longer published by its owner tenant",
+			"code": errCodeSharedVersionNotVerified}
+	}
+	return http.StatusServiceUnavailable, map[string]interface{}{"error": "the workflow start could not be checked", "code": "START_CHECK_UNAVAILABLE"}
 }
 
 // stepPermissionRefusal is the answer to a start the version's permission list
@@ -517,7 +580,16 @@ func (h *WorkflowHandler) auditManualRun(ctx context.Context, principal *Princip
 		details["execution_id"] = execution.ID
 	}
 	result := business.AuditResultSuccess
-	if startErr != nil {
+	var refused *runStartRefusedError
+	switch {
+	case errors.As(startErr, &refused):
+		result = business.AuditResultDenied
+		details["reason"] = refused.reason
+		if run.share != nil && refused.reason == trigger.FireReasonVersionNotVerified {
+			// Under the run tenant: never why the owner's version failed.
+			details["reason"], details["detail"] = errCodeSharedVersionNotVerified, sharedRunNotVerifiedDetail
+		}
+	case startErr != nil:
 		result = business.AuditResultFailure
 		details["reason"] = "start_refused"
 	}

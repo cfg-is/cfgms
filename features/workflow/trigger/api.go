@@ -83,8 +83,7 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 	logger.InfoCtx(ctx, "Creating trigger via API")
 
 	var trigger Trigger
-	if err := json.NewDecoder(r.Body).Decode(&trigger); err != nil {
-		api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", err)
+	if !api.decodeTriggerBody(w, r.Body, &trigger, false) {
 		return
 	}
 
@@ -177,8 +176,7 @@ func (api *APIHandler) handleUpdateTrigger(w http.ResponseWriter, r *http.Reques
 	}
 
 	var trigger Trigger
-	if err := json.NewDecoder(r.Body).Decode(&trigger); err != nil {
-		api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", err)
+	if !api.decodeTriggerBody(w, r.Body, &trigger, false) {
 		return
 	}
 
@@ -223,13 +221,8 @@ func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req ClaimRequest
-	if r.Body != nil {
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, claimBodyMaxBytes))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", nil)
-			return
-		}
+	if r.Body != nil && !api.decodeTriggerBody(w, http.MaxBytesReader(w, r.Body, claimBodyMaxBytes), &req, true) {
+		return
 	}
 	claimed, err := claimer.ClaimTrigger(ctx, triggerID, &req)
 	if err != nil {
@@ -248,6 +241,53 @@ func (api *APIHandler) handleClaimTrigger(w http.ResponseWriter, r *http.Request
 	api.sendJSONResponse(w, http.StatusOK, claimed)
 }
 
+// removedTriggerFields are request fields a release removed, with the message a body
+// that still sends one is refused with: refused rather than ignored, so a client is never
+// misled into believing the field was applied.
+var removedTriggerFields = map[string]string{
+	"setup_grant": "setup_grant was removed: a trigger decides who may start which workflow version where, " +
+		"and what a run may do comes from that version's permission list",
+}
+
+// CodeRemovedField is the error code of a request body that sends a removed field.
+const CodeRemovedField = "removed_field"
+
+// decodeTriggerBody decodes the JSON object of a create, update or claim body into v and
+// reports whether it may go on. A malformed body is a 400 Invalid JSON payload, as is an
+// unknown field when strict; an empty body is accepted only when strict (a claim's body
+// is optional). A body naming a removedTriggerFields field is a 400 with
+// CodeRemovedField and that field's message.
+func (api *APIHandler) decodeTriggerBody(w http.ResponseWriter, body io.Reader, v interface{}, strict bool) bool {
+	var raw json.RawMessage
+	err := json.NewDecoder(body).Decode(&raw)
+	if strict && errors.Is(err, io.EOF) {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	if err == nil {
+		err = json.Unmarshal(raw, &fields)
+	}
+	if err != nil {
+		api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", nil)
+		return false
+	}
+	for name, message := range removedTriggerFields {
+		if _, sent := fields[name]; sent {
+			api.sendCodedErrorResponse(w, http.StatusBadRequest, message, CodeRemovedField)
+			return false
+		}
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(v); err != nil {
+		api.sendErrorResponse(w, http.StatusBadRequest, "Invalid JSON payload", nil)
+		return false
+	}
+	return true
+}
+
 // sendSetupError answers a refused set-up (setup.go) and reports whether err was one.
 // Only the set-up sentinels are mapped; every other error keeps its existing status.
 func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
@@ -261,7 +301,7 @@ func (api *APIHandler) sendSetupError(w http.ResponseWriter, err error) bool {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrNotTriggerOwner):
 		status = http.StatusConflict
-	case errors.Is(err, ErrSetupAuditUnavailable), errors.Is(err, ErrSetupGrantUnavailable):
+	case errors.Is(err, ErrSetupAuditUnavailable):
 		status = http.StatusServiceUnavailable
 	default:
 		return false

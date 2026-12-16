@@ -71,10 +71,7 @@ func (a *triggerSetupAuthorizer) authorizeSetup(ctx context.Context, action trig
 	if err := a.checkVersion(ctx, proposed); err != nil {
 		return err
 	}
-	if err := a.checkOwner(ctx, acct, proposed); err != nil {
-		return err
-	}
-	return a.checkSetupGrant(ctx, acct, proposed)
+	return a.checkOwner(ctx, acct, proposed)
 }
 
 // checkSetupOwnerRule requires, for an update, that the caller is the stored trigger's owner.
@@ -410,7 +407,6 @@ func triggerAuditDetails(t *trigger.Trigger, reason string) map[string]interface
 	if t.Authority != nil && t.Authority.GrantID != "" {
 		d["grant_id"] = logging.SanitizeLogValue(t.Authority.GrantID)
 	}
-	setupGrantAuditDetails(d, t)
 	if reason != "" {
 		d["reason"] = logging.SanitizeLogValue(reason)
 	}

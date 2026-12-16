@@ -171,42 +171,16 @@ func (h *WorkflowHandler) ownShareOf(ctx context.Context, rs workflowRunScope, f
 }
 
 // admitSharedRun checks a run of a version held through its owner's share before it
-// starts: the version's Publication must verify in the owner tenant now, and its content
-// hash must be the one that was shared. A refusal is a 409 SHARED_VERSION_NOT_VERIFIED,
-// audited as a denied workflow.run under the run tenant, and nothing starts. A run of a
+// starts: a shared version that calls other workflows is refused 409
+// WORKFLOW_NOT_SHAREABLE, audited as a denied workflow.run under the run tenant. That the
+// version is the content shared and its Publication verifies in the owner tenant now is
+// the one start check's (launchManualRun, a 409 SHARED_VERSION_NOT_VERIFIED). A run of a
 // version not held through a share passes.
 func (h *WorkflowHandler) admitSharedRun(w http.ResponseWriter, r *http.Request, principal *Principal, run manualRun) bool {
-	if run.share == nil {
+	if run.share == nil || !callsOtherWorkflows(run.vw) {
 		return true
 	}
-	if callsOtherWorkflows(run.vw) {
-		h.refuseSharedRun(w, r, principal, run, errCodeWorkflowNotShareable, msgWorkflowNotShareable, sharedRunCallsWorkflowsDetail)
-		return false
-	}
-	reason := ""
-	switch {
-	case h.verifyPublicationFn == nil:
-		reason = "publication_verifier_unavailable"
-	case run.vw.Publication == nil || run.vw.Publication.ContentHash != run.share.ContentHash:
-		reason = "content_not_shared"
-	default:
-		if err := h.verifyPublicationFn(r.Context(), run.owner, run.vw); err != nil {
-			h.logger.Warn("Shared workflow version did not verify in its owner tenant",
-				"name", logging.SanitizeLogValue(run.vw.Name),
-				"error", logging.SanitizeLogValue(err.Error()))
-			reason = "publication_not_verified"
-		}
-	}
-	if reason == "" {
-		return true
-	}
-	// The denied event is filed under the run tenant, so it does not say why the owner's
-	// version failed; the owner-side reason goes to the log only.
-	h.logger.Warn("Run of a shared workflow version refused",
-		"name", logging.SanitizeLogValue(run.vw.Name),
-		"reason", reason)
-	h.refuseSharedRun(w, r, principal, run, errCodeSharedVersionNotVerified,
-		"the shared workflow version is no longer published by its owner tenant", sharedRunNotVerifiedDetail)
+	h.refuseSharedRun(w, r, principal, run, errCodeWorkflowNotShareable, msgWorkflowNotShareable, sharedRunCallsWorkflowsDetail)
 	return false
 }
 

@@ -69,13 +69,17 @@ type runGuardHookStore struct {
 	mu     sync.Mutex
 	before func()
 	after  func()
+	// skip is how many run-bound grant reads still pass unhooked: the start check
+	// (authorizeRunStart) reads the grant once before the run starts, and the hooks are
+	// for the guard's reads after it.
+	skip int
 }
 
 // armBefore sets a hook that runs before the guard's first grant read reaches the store.
 func (s *runGuardHookStore) armBefore(hook func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.before = hook
+	s.before, s.skip = hook, 1
 }
 
 // armAfter sets a hook that runs once the guard's first grant read has returned from
@@ -83,12 +87,40 @@ func (s *runGuardHookStore) armBefore(hook func()) {
 func (s *runGuardHookStore) armAfter(hook func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.after = hook
+	s.after, s.skip = hook, 1
+}
+
+// armStartCheck sets a hook that runs before the start check's grant read, the first
+// run-bound grant read of a start.
+func (s *runGuardHookStore) armStartCheck(hook func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.before, s.skip = hook, 0
+}
+
+// runBoundGrantRead reports whether key is a grant read made for a run.
+func runBoundGrantRead(ctx context.Context, key *cfgconfig.ConfigKey) bool {
+	return key != nil && key.Namespace == automationGrantConfigNamespace && automationRunFromContext(ctx) != nil
+}
+
+// skipped reports whether this run-bound grant read is one the hooks let pass (the start
+// check's), and counts it.
+func (s *runGuardHookStore) skipped(ctx context.Context, key *cfgconfig.ConfigKey) bool {
+	if !runBoundGrantRead(ctx, key) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.skip == 0 {
+		return false
+	}
+	s.skip--
+	return true
 }
 
 // take returns and clears the hook for a run-bound grant read, or nil for any other read.
 func (s *runGuardHookStore) take(ctx context.Context, key *cfgconfig.ConfigKey, which func(*runGuardHookStore) *func()) func() {
-	if key == nil || key.Namespace != automationGrantConfigNamespace || automationRunFromContext(ctx) == nil {
+	if !runBoundGrantRead(ctx, key) {
 		return nil
 	}
 	s.mu.Lock()
@@ -100,6 +132,9 @@ func (s *runGuardHookStore) take(ctx context.Context, key *cfgconfig.ConfigKey, 
 }
 
 func (s *runGuardHookStore) GetConfig(ctx context.Context, key *cfgconfig.ConfigKey) (*cfgconfig.ConfigEntry, error) {
+	if s.skipped(ctx, key) {
+		return s.ConfigStore.GetConfig(ctx, key)
+	}
 	if hook := s.take(ctx, key, func(s *runGuardHookStore) *func() { return &s.before }); hook != nil {
 		hook()
 	}

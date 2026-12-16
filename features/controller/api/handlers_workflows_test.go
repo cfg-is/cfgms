@@ -41,8 +41,16 @@ func newTestWorkflowHandler(t *testing.T) (*WorkflowHandler, cfgconfig.ConfigSto
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
 
-	handler := NewWorkflowHandler(engine, configStore, nil, logger)
+	handler := withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
 	return handler, configStore
+}
+
+// withStartCheck wires the one start check (Server.authorizeRunStart) on a handler built
+// without SetWorkflowHandler: a Server without stores decides a person's start the way
+// production does (workflow:execute in the run tenant the request admitted).
+func withStartCheck(h *WorkflowHandler) *WorkflowHandler {
+	h.SetRunStartCheck((&Server{logger: logging.NewNoopLogger()}).authorizeRunStart)
+	return h
 }
 
 // withTenantContext injects a tenant ID into the request context, as the auth middleware
@@ -66,7 +74,8 @@ func withTenantContext(r *http.Request, tenantID string) *http.Request {
 // AUTHENTICATION_REQUIRED, TestManualRun_NoPrincipalIsRefused).
 func asRunner(r *http.Request) *http.Request {
 	tenant, _ := r.Context().Value(ctxkeys.TenantID).(string)
-	p := &Principal{ID: "test-runner", Name: "test-runner", Channel: AuthChannelWebCookie, TenantID: tenant}
+	p := &Principal{ID: "test-runner", Name: "test-runner", Channel: AuthChannelWebCookie, TenantID: tenant,
+		Permissions: []string{"workflow:execute"}}
 	return r.WithContext(context.WithValue(r.Context(), principalContextKey, p))
 }
 
@@ -659,7 +668,7 @@ func newTestWorkflowHandlerAndEngine(t *testing.T) (*WorkflowHandler, cfgconfig.
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, nil, nil, nil, nil, nil,
 		workflow.WithContentPermissionLookup(workflowStepPermissionsIn(configStore)))
-	handler := NewWorkflowHandler(engine, configStore, nil, logger)
+	handler := withStartCheck(NewWorkflowHandler(engine, configStore, nil, logger))
 	return handler, configStore, engine
 }
 
@@ -1303,7 +1312,8 @@ func TestWorkflowPermission_Cancel_ForbiddenWithoutPermission(t *testing.T) {
 	require.Equal(t, http.StatusCreated, createRec.Code)
 
 	execReq := httptest.NewRequest("POST", "/workflows/perm-cancel-wf/execute", nil)
-	execReq = withTenantContext(withAdminPrincipal(execReq), "test-tenant")
+	// The run is started by a person who may trigger it (the one start check).
+	execReq = asRunner(withTenantContext(execReq, "test-tenant"))
 	execRec := httptest.NewRecorder()
 	router.ServeHTTP(execRec, execReq)
 	require.Equal(t, http.StatusAccepted, execRec.Code)
@@ -1341,7 +1351,8 @@ func TestWorkflowPermission_Cancel_SucceedsWithPermission(t *testing.T) {
 	require.Equal(t, http.StatusCreated, createRec.Code)
 
 	execReq := httptest.NewRequest("POST", "/workflows/perm-cancel-ok-wf/execute", nil)
-	execReq = withTenantContext(withAdminPrincipal(execReq), "test-tenant")
+	// The run is started by a person who may trigger it (the one start check).
+	execReq = asRunner(withTenantContext(execReq, "test-tenant"))
 	execRec := httptest.NewRecorder()
 	router.ServeHTTP(execRec, execReq)
 	require.Equal(t, http.StatusAccepted, execRec.Code)
@@ -2087,6 +2098,7 @@ func newPublishedRunFixtureIn(t *testing.T, runTenant string) *publishedRunFixtu
 
 	f.handler = NewWorkflowHandler(engine, configStore, nil, logging.NewNoopLogger())
 	f.server.workflowHandler = f.handler
+	f.handler.SetRunStartCheck(f.server.authorizeRunStart)
 	return &publishedRunFixture{publishFixture: f, queue: queue}
 }
 

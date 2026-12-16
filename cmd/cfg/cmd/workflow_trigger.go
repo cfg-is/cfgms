@@ -49,16 +49,15 @@ type triggerRecord struct {
 	Ownerless    bool             `json:"ownerless"`
 	Schedule     *triggerSchedule `json:"schedule"`
 
-	Owner           string                 `json:"owner"`
-	WorkflowVersion string                 `json:"workflow_version"`
-	Scope           *triggerScopeView      `json:"scope"`
-	Authority       *triggerAuthorityView  `json:"authority"`
-	AuthorizedBy    string                 `json:"authorized_by"`
-	AuthorizedAt    *time.Time             `json:"authorized_at"`
-	Attention       []string               `json:"attention"`
-	Stopped         *triggerStoppedView    `json:"stopped"`
-	LastFire        *triggerLastFireView   `json:"last_fire"`
-	SetupGrant      *triggerSetupGrantView `json:"setup_grant"`
+	Owner           string                `json:"owner"`
+	WorkflowVersion string                `json:"workflow_version"`
+	Scope           *triggerScopeView     `json:"scope"`
+	Authority       *triggerAuthorityView `json:"authority"`
+	AuthorizedBy    string                `json:"authorized_by"`
+	AuthorizedAt    *time.Time            `json:"authorized_at"`
+	Attention       []string              `json:"attention"`
+	Stopped         *triggerStoppedView   `json:"stopped"`
+	LastFire        *triggerLastFireView  `json:"last_fire"`
 }
 
 // triggerListResponse is the JSON shape of GET /api/v1/triggers.
@@ -100,9 +99,7 @@ var workflowTriggerListCmd = &cobra.Command{
 	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow, the next
 execution time the controller reports for the trigger, the pinned version, the owner, where it runs
 (RUNS IN: own, clients or N tenants), whose authority it runs with (RUNS AS: owner or grant <id>) and
-the number of permissions in its set-up grant (SETUP GRANT; stored and checked, not yet used by script
-runs) and what needs
-attention (ATTENTION: owner_unknown, not_pinned, stopped). "-" marks a value the controller
+what needs attention (ATTENTION: owner_unknown, not_pinned, stopped). "-" marks a value the controller
 does not report.
 
 --attention owner_unknown|not_pinned|stopped|any lists only the triggers that need that attention; a
@@ -122,8 +119,7 @@ var workflowTriggerShowCmd = &cobra.Command{
 	Long: `Print the id, name, type, status and workflow of a trigger. A trigger with a schedule also
 shows its cron expression, whether the schedule is enabled, and the last and next execution
 times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
-(with the tenant list), authority (with the grant's tenant), who authorized it and when, its set-up grant (the permissions,
-who set them and when; script runs do not use it yet), what needs
+(with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
 attention, why the controller stopped it, and the last time it fired: the outcome and reason, the
 run in each tenant, the tenants dropped and the fan-out id.
 
@@ -424,7 +420,7 @@ func triggerListRows(triggers []triggerRecord) [][]string {
 		}
 		return a.ID < b.ID
 	})
-	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN", "VERSION", "OWNER", "RUNS IN", "RUNS AS", "SETUP GRANT", "ATTENTION"}}
+	rows := [][]string{{"ID", "NAME", "TYPE", "STATUS", "WORKFLOW", "NEXT RUN", "VERSION", "OWNER", "RUNS IN", "RUNS AS", "ATTENTION"}}
 	for _, t := range triggers {
 		rows = append(rows, triggerListRow(t))
 	}
@@ -436,7 +432,7 @@ func triggerListRow(t triggerRecord) []string {
 	return []string{triggerCell(t.ID), triggerCell(t.Name), triggerCell(t.Type),
 		triggerCell(t.Status), triggerCell(t.WorkflowName), triggerNextRun(t), triggerCell(t.WorkflowVersion), triggerCell(t.Owner),
 		triggerRunsIn(t.Scope), triggerRunsAs(t.Authority),
-		triggerSetupGrantCount(t.SetupGrant), triggerAttentionText(t.Attention)}
+		triggerAttentionText(t.Attention)}
 }
 
 func runWorkflowTriggerShow(cmd *cobra.Command, args []string) error {
