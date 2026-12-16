@@ -89,7 +89,9 @@ export class RunError extends Error {
  * POST /api/v1/workflows/{name}/execute[?tenant=..&origin=..]. `target.tenant` is
  * the tenant the run starts in, `target.origin` the holder of the name. A 400 carrying `fields` (the engine's
  * per-input errors) throws a RunError whose fieldErrors maps input name to
- * message; any other failure throws a RunError with no field errors.
+ * message; any other failure throws a RunError with no field errors. `version`,
+ * when set, is the exact version the run must start (refused unless it is the
+ * published version the name resolves to).
  */
 export async function startWorkflowRun(
   workflowName: string,
@@ -97,9 +99,11 @@ export async function startWorkflowRun(
   variables: Record<string, string> = {},
   target?: WorkflowTarget,
   label?: TenantLabeler,
+  version?: string,
 ): Promise<string | null> {
   const body: Record<string, unknown> = { variables }
   if (Object.keys(inputs).length > 0) body.inputs = inputs
+  if (version !== undefined) body.version = version
   const response = await apiFetch(`/api/v1/workflows/${encodeURIComponent(workflowName)}/execute${workflowQuery(target)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

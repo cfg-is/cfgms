@@ -754,6 +754,8 @@ submitting and reports the remaining stewards as not submitted.
 | List unbound enrolment-flow certificates (administrator) | `cfg credential list-orphaned`, or Registration → Orphaned in the web console |
 | Revoke a listed unbound certificate (administrator) | `cfg credential revoke-orphaned <serial>`, or Revoke on the row in Registration → Orphaned in the web console |
 | Start/stop/restart a service, or end/suspend/resume a process | `cfg steward service` / `cfg steward process` |
+| Publish the one-step workflow a library script version runs through | `cfg script run-workflow publish <id> --version <version> --authenticator <name>` |
+| Run a library script version now | `cfg steward run-script --script <id> --version <version> --target <selector>` (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)) |
 | Check active session | `cfg connections current` |
 | List all connections | `cfg connections list` |
 | Disconnect | `cfg disconnect` |

@@ -6,7 +6,8 @@
  * Consumes GET /api/v1/runs (script-library-backed runs) and GET /api/v1/jobs
  * (batch jobs) from the list endpoints added in Issue #2987. Opening a run
  * renders RunDetail, which reads GET /api/v1/runs/{run_id} and
- * GET /api/v1/runs/{run_id}/jobs and can cancel the run.
+ * GET /api/v1/runs/{run_id}/jobs and can cancel the run. A run that a workflow
+ * execution started (run now of a library script) names the workflow.
  * Opening a batch job renders BatchJobPanel, which reads GET /api/v1/jobs/{id}.
  * Each batch job row can be paused, resumed or cancelled (BatchJobControls);
  * the list, and the open job, are re-read after every action.
@@ -124,6 +125,12 @@ export default function RunsView() {
                 </td>
                 <td>
                   <span className="nm">{r.script_ref || '—'}</span>
+                  {r.workflow_name !== '' && (
+                    <span className="mut" data-testid="run-row-workflow">
+                      {' '}
+                      via {r.workflow_name}
+                    </span>
+                  )}
                 </td>
                 <td>
                   <span className={`pill ${statusTone(r.status)}`}>

@@ -190,6 +190,11 @@ func workflowRequestTimeout(ctx context.Context, method, path string, body []byt
 	if timeout > 0 {
 		client.httpClient.Timeout = timeout
 	}
+	return workflowClientRequest(ctx, client, method, path, body)
+}
+
+// workflowClientRequest is workflowRequest through a client the caller already holds.
+func workflowClientRequest(ctx context.Context, client *APIClient, method, path string, body []byte) (*workflowResult, error) {
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)

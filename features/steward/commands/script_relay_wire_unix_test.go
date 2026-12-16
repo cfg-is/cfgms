@@ -6,6 +6,7 @@ package commands
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -272,15 +273,22 @@ func TestScriptRelayWire_PeerCheck_OnlyTheScriptTreeIsServed(t *testing.T) {
 	// end of stream, or a reset because the request was never read).
 	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
 	require.NoError(t, err)
+	// The relay may close the refused connection before the request is written
+	// (EPIPE or a reset on the write) or after (an end of stream or a reset on
+	// the read); either way no answer comes back.
 	_, err = fmt.Fprintf(conn, "GET /api/v1/from-test HTTP/1.1\r\nHost: cfgms\r\nConnection: close\r\n\r\n")
-	require.NoError(t, err)
-	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-	reply, readErr := io.ReadAll(conn)
-	_ = conn.Close()
-	if readErr != nil {
-		require.ErrorIs(t, readErr, syscall.ECONNRESET, "the relay closes a refused connection rather than leaving it open")
+	if err != nil {
+		require.True(t, errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET),
+			"the relay closes a refused connection: %v", err)
+	} else {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		reply, readErr := io.ReadAll(conn)
+		if readErr != nil {
+			require.ErrorIs(t, readErr, syscall.ECONNRESET, "the relay closes a refused connection rather than leaving it open")
+		}
+		require.Empty(t, reply, "a process outside the script's tree gets no answer")
 	}
-	require.Empty(t, reply, "a process outside the script's tree gets no answer")
+	_ = conn.Close()
 
 	// A sibling process of the script.
 	sibling := exec.Command("curl", "--silent", "--show-error", "--max-time", "30", "--unix-socket", socketPath, "http://localhost/api/v1/from-sibling") // #nosec G204 -- fixed test arguments

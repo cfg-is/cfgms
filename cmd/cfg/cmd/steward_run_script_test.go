@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package cmd
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	wfpkg "github.com/cfgis/cfgms/features/workflow"
+)
+
+// runWorkflowController answers the routes `cfg steward run-script` uses with the
+// controller's shapes: the run-workflow state (envelope), the fleet resolve, the
+// workflow execute (202, bare JSON), the execution read (bare JSON, variables.run_id
+// set by the run step) and the run read. POST /api/v1/runs/script is never served:
+// a request to it fails the test.
+type runWorkflowController struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu         sync.Mutex
+	state      string
+	mayPublish bool
+	matches    []map[string]any
+	// pendingReads is how many execution reads answer "running" without a run_id.
+	pendingReads int
+	// execFailure, when set, ends the execution "failed" with this error and no run.
+	execFailure string
+	// executeStatus and executeBody, when set, refuse the execute.
+	executeStatus int
+	executeBody   map[string]any
+	// runStatuses are the statuses GET /api/v1/runs/{id} answers, in order; the last repeats.
+	runStatuses []string
+
+	requests     []string // "METHOD path?query"
+	executeQuery string
+	gotExecute   map[string]any
+	runReads     int
+}
+
+const (
+	rwScript  = "patch-probe"
+	rwVersion = "1.2.0"
+	rwExecID  = "exec_rw_1"
+	rwRunID   = "run-rw-1"
+)
+
+func newRunWorkflowController(t *testing.T) *runWorkflowController {
+	t.Helper()
+	c := &runWorkflowController{t: t, state: "published", mayPublish: true,
+		matches: []map[string]any{{"id": "s1", "status": "online"}}, runStatuses: []string{"completed"}}
+	c.srv = httptest.NewServer(http.HandlerFunc(c.serve))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	line := r.Method + " " + r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		line += "?" + r.URL.RawQuery
+	}
+	c.requests = append(c.requests, line)
+	wfID := wfpkg.ScriptRunWorkflowName(rwScript)
+	path := r.URL.EscapedPath()
+	switch {
+	case path == "/api/v1/runs/script":
+		c.t.Errorf("cfg must not use POST /api/v1/runs/script")
+		w.WriteHeader(http.StatusGone)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/scripts/") && strings.HasSuffix(path, "/run-workflow"):
+		parts := strings.Split(path, "/")
+		id, _ := url.PathUnescape(parts[4])
+		version, _ := url.PathUnescape(parts[6])
+		writeRunAPIResponse(w, map[string]any{"state": c.state, "workflow_id": wfpkg.ScriptRunWorkflowName(id),
+			"workflow_version": version, "content_hash": "hash-1", "may_publish": c.mayPublish})
+	case r.Method == http.MethodPost && path == "/api/v1/fleet/resolve":
+		writeRunAPIResponse(w, c.matches)
+	case r.Method == http.MethodPost && path == "/api/v1/workflows/"+wfID+"/execute":
+		raw, _ := io.ReadAll(r.Body)
+		c.executeQuery = r.URL.RawQuery
+		c.gotExecute = map[string]any{}
+		_ = json.Unmarshal(raw, &c.gotExecute)
+		if c.executeStatus != 0 {
+			writeTriggerJSON(c.t, w, c.executeStatus, c.executeBody)
+			return
+		}
+		writeTriggerJSON(c.t, w, http.StatusAccepted, map[string]any{"execution_id": rwExecID, "workflow_name": wfID, "status": "running"})
+	case r.Method == http.MethodGet && path == "/api/v1/workflows/"+wfID+"/executions/"+rwExecID:
+		switch {
+		case c.execFailure != "":
+			writeTriggerJSON(c.t, w, http.StatusOK, map[string]any{"id": rwExecID, "status": "failed", "error": c.execFailure, "variables": map[string]any{}})
+		case c.pendingReads > 0:
+			c.pendingReads--
+			writeTriggerJSON(c.t, w, http.StatusOK, map[string]any{"id": rwExecID, "status": "running", "variables": map[string]any{"targets": "x"}})
+		default:
+			writeTriggerJSON(c.t, w, http.StatusOK, map[string]any{"id": rwExecID, "status": "completed", "variables": map[string]any{"run_id": rwRunID}})
+		}
+	case r.Method == http.MethodGet && path == "/api/v1/runs/"+rwRunID:
+		status := c.runStatuses[min(c.runReads, len(c.runStatuses)-1)]
+		c.runReads++
+		writeRunAPIResponse(w, map[string]any{"run_id": rwRunID, "status": status, "job_count": 1,
+			"completed_jobs": map[bool]int{true: 1}[status == "completed"], "failed_jobs": 0,
+			"workflow_execution_id": rwExecID, "workflow_name": wfID})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (c *runWorkflowController) snapshot() (requests []string, query string, body map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.requests...), c.executeQuery, c.gotExecute
+}
+
+func (c *runWorkflowController) executed() bool {
+	reqs, _, _ := c.snapshot()
+	for _, r := range reqs {
+		if strings.HasPrefix(r, "POST /api/v1/workflows/") {
+			return true
+		}
+	}
+	return false
+}
+
+// useRunWorkflowController points run-script at c with a valid run.
+func useRunWorkflowController(t *testing.T, c *runWorkflowController) {
+	t.Helper()
+	saveStewardRunGlobals(t)
+	origPoll, origTimeout := runIDPollInterval, runIDWaitTimeout
+	t.Cleanup(func() { runIDPollInterval, runIDWaitTimeout = origPoll, origTimeout })
+	runIDPollInterval = time.Millisecond
+	stewardURL = c.srv.URL
+	stewardTLSInsecure = true
+	stewardRunScript = rwScript
+	stewardRunVersion = rwVersion
+	stewardRunTarget = "os:linux"
+}
+
+func TestStewardRunScript_RunsThePublishedWorkflowAndPrintsTheRunID(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.pendingReads = 2
+	useRunWorkflowController(t, c)
+	stewardRunParams = []string{"env=prod", "region=us-east-1"}
+
+	out := captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	assert.Equal(t, rwRunID+"\n", out)
+	reqs, query, body := c.snapshot()
+	wfID := wfpkg.ScriptRunWorkflowName(rwScript)
+	assert.Equal(t, []string{
+		"GET /api/v1/scripts/" + rwScript + "/versions/" + rwVersion + "/run-workflow",
+		"POST /api/v1/fleet/resolve",
+		"POST /api/v1/workflows/" + wfID + "/execute",
+		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
+		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
+		"GET /api/v1/workflows/" + wfID + "/executions/" + rwExecID,
+	}, reqs)
+	assert.Empty(t, query)
+	assert.Equal(t, map[string]any{
+		"version": rwVersion,
+		"inputs":  map[string]any{"targets": "os:linux", "param_env": "prod", "param_region": "us-east-1"},
+	}, body, "the exact version, the targets and each parameter as a run input")
+}
+
+func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	useRunWorkflowController(t, c)
+	stewardRunTenant = "msp a&x=1"
+
+	_ = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	reqs, query, _ := c.snapshot()
+	assert.Equal(t, "tenant=msp+a%26x%3D1", query)
+	for _, r := range reqs {
+		if strings.Contains(r, "/run-workflow") || strings.Contains(r, "/workflows/") {
+			assert.True(t, strings.HasSuffix(r, "?tenant=msp+a%26x%3D1"), "tenant query on %s", r)
+		}
+	}
+}
+
+func TestStewardRunScript_NotPublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
+	ciReportOnFailure(t)
+	for state, want := range map[string]string{
+		"missing": "has no saved run workflow",
+		"saved":   "saved but not published",
+		"stale":   "(stale)",
+	} {
+		t.Run(state, func(t *testing.T) {
+			ciReportOnFailure(t)
+			c := newRunWorkflowController(t)
+			c.state = state
+			c.mayPublish = false
+			useRunWorkflowController(t, c)
+
+			err := runRunScript(stewardRunScriptCmd, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), want)
+			assert.Contains(t, err.Error(), "cfg script run-workflow publish "+rwScript+" --version "+rwVersion+" --authenticator <name>")
+			assert.Contains(t, err.Error(), "nothing was run")
+			assert.Contains(t, err.Error(), "Your account may not publish there.")
+			assert.False(t, c.executed(), "nothing is executed")
+		})
+	}
+}
+
+func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.state = "foreign"
+	useRunWorkflowController(t, c)
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "an ancestor tenant holds the workflow name script-run."+rwScript)
+	assert.NotContains(t, err.Error(), "run-workflow publish", "the caller cannot publish a name an ancestor holds")
+	assert.False(t, c.executed())
+}
+
+func TestStewardRunScript_RefusedBeforeAnyRequest(t *testing.T) {
+	ciReportOnFailure(t)
+	cases := map[string]func(){
+		"no version":      func() { stewardRunVersion = " " },
+		"no script":       func() { stewardRunScript = "" },
+		"no target":       func() { stewardRunTarget = "" },
+		"target tenant":   func() { stewardRunTarget = "acme-corp/web-01" },
+		"skip offline":    func() { stewardRunSkipOffline = true },
+		"malformed param": func() { stewardRunParams = []string{"no-equals-sign"} },
+	}
+	for name, set := range cases {
+		t.Run(name, func(t *testing.T) {
+			ciReportOnFailure(t)
+			c := newRunWorkflowController(t)
+			useRunWorkflowController(t, c)
+			set()
+
+			require.Error(t, runRunScript(stewardRunScriptCmd, nil))
+			reqs, _, _ := c.snapshot()
+			assert.Empty(t, reqs, "no request is made")
+		})
+	}
+}
+
+func TestStewardRunScript_TargetTenantErrorNamesTheFlag(t *testing.T) {
+	ciReportOnFailure(t)
+	saveStewardRunGlobals(t)
+	stewardRunScript, stewardRunTarget = rwScript, "acme-corp/web-01"
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--tenant")
+}
+
+func TestStewardRunScript_ConfirmGateResolvesInsideTheRunTenant(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.matches = []map[string]any{{"id": "s1"}, {"id": "s2"}}
+	useRunWorkflowController(t, c)
+	stewardYes = false
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "yes")
+	assert.False(t, c.executed(), "a refused confirmation runs nothing")
+
+	var resolved string
+	c.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/fleet/resolve" {
+			raw, _ := io.ReadAll(r.Body)
+			var b struct {
+				Selector string `json:"selector"`
+			}
+			_ = json.Unmarshal(raw, &b)
+			resolved = b.Selector
+		}
+		c.serve(w, r)
+	})
+	stewardRunTenant, stewardYes = "acme-corp", true
+	_ = captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+	assert.Equal(t, "acme-corp/os:linux", resolved, "the confirm count is of the run tenant's devices")
+}
+
+func TestStewardRunScript_ExecuteRefusalIsReturned(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.executeStatus = http.StatusConflict
+	c.executeBody = map[string]any{"error": "version is not published", "code": "VERSION_NOT_PUBLISHED"}
+	useRunWorkflowController(t, c)
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "run script")
+	assert.Contains(t, err.Error(), "version is not published")
+}
+
+func TestStewardRunScript_ExecutionThatEndsWithoutARunIsAnError(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.execFailure = "the targets matched no device in the run tenant; nothing was queued\x1b[2J"
+	useRunWorkflowController(t, c)
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "without starting a run")
+	assert.Contains(t, err.Error(), "matched no device")
+	assert.NotContains(t, err.Error(), "\x1b", "controller text is escaped")
+}
+
+func TestStewardRunScript_WaitForTheRunIDIsBounded(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.pendingReads = 1 << 20
+	useRunWorkflowController(t, c)
+	runIDWaitTimeout = 20 * time.Millisecond
+
+	err := runRunScript(stewardRunScriptCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "has not started its run")
+	assert.Contains(t, err.Error(), "cfg workflow status "+rwExecID)
+}
+
+func TestStewardRunScript_WaitFollowsTheRun(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.runStatuses = []string{"running", "completed"}
+	useRunWorkflowController(t, c)
+	stewardRunWait = true
+	stewardRunWaitTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+
+	out := captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	assert.Contains(t, out, "Run ID: "+rwRunID)
+	assert.Contains(t, out, "Execution ID: "+rwExecID)
+	assert.Contains(t, out, "Status: completed")
+}
+
+func TestStewardRunScript_WaitTimesOut(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.runStatuses = []string{"running"}
+	useRunWorkflowController(t, c)
+	stewardRunWait = true
+	stewardRunWaitTimeout = 10 * time.Millisecond
+	runWaitPollInterval = time.Millisecond
+
+	_ = captureStdout(t, func() {
+		err := runRunScript(stewardRunScriptCmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "timed out")
+	})
+}
+
+func TestStewardRunScript_JSONOutputKeyedBySteward(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	c.matches = []map[string]any{
+		{"id": "s1", "dna": map[string]any{"hostname": "host-one"}},
+		{"id": "s2", "dna": map[string]any{"hostname": "host-two"}},
+	}
+	useRunWorkflowController(t, c)
+	stewardYes = true
+	stewardRunScriptJSONOutput = true
+
+	out := captureStdout(t, func() { require.NoError(t, runRunScript(stewardRunScriptCmd, nil)) })
+
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &entries))
+	require.Len(t, entries, 2)
+	keys := map[string]bool{}
+	for _, e := range entries {
+		keys[e["key"].(string)] = true
+		payload := e["payload"].(map[string]any)
+		assert.Equal(t, rwRunID, payload["run_id"])
+		assert.Equal(t, rwExecID, payload["execution_id"])
+	}
+	assert.True(t, keys["host-one#s1"] && keys["host-two#s2"])
+}
+
+// run-status reads a run a workflow execution started exactly as any other run and
+// names the execution.
+func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
+	ciReportOnFailure(t)
+	c := newRunWorkflowController(t)
+	useRunWorkflowController(t, c)
+
+	out := captureStdout(t, func() { require.NoError(t, runRunStatus(stewardRunStatusCmd, []string{rwRunID})) })
+
+	assert.Contains(t, out, "Status:    completed")
+	assert.Contains(t, out, "Workflow:  script-run."+rwScript+" (execution "+rwExecID+")")
+}
+
+func TestStewardRunScript_HelpAndFlags(t *testing.T) {
+	ciReportOnFailure(t)
+	assert.Contains(t, stewardRunScriptCmd.Long, "cfg script run-workflow publish")
+	assert.Contains(t, stewardRunScriptCmd.Long, "--tenant acme-corp --target web-01")
+	for _, flag := range []string{"target", "script", "version", "param", "wait", "wait-timeout", "tenant", "json"} {
+		assert.NotNil(t, stewardRunScriptCmd.Flags().Lookup(flag), "--%s", flag)
+	}
+	assert.True(t, stewardRunScriptCmd.Flags().Lookup("skip-offline").Hidden)
+}
+
+// Required: the execute of the run workflow takes its own presence tap (workflow:execute)
+// bound to the exact request, and the run is read through the same session.
+func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
+	wfID := wfpkg.ScriptRunWorkflowName(rwScript)
+	path := "/api/v1/workflows/" + wfID + "/execute"
+	saveStewardRunGlobals(t) // before the fixture: it replaces the credential and session stores
+	pc := newPresenceController(t)
+	c := newRunWorkflowController(t)
+	g := guardPresenceRoute(t, pc, path, "workflow:execute", http.StatusAccepted,
+		map[string]any{"execution_id": rwExecID, "workflow_name": wfID, "status": "running"})
+	guarded := pc.f.srv.Config.Handler
+	pc.f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.EscapedPath()
+		if p != path && (strings.HasPrefix(p, "/api/v1/scripts/") || strings.HasPrefix(p, "/api/v1/workflows/") ||
+			strings.HasPrefix(p, "/api/v1/fleet/") || strings.HasPrefix(p, "/api/v1/runs/")) {
+			c.serve(w, r)
+			return
+		}
+		guarded.ServeHTTP(w, r)
+	})
+	origPoll := runIDPollInterval
+	t.Cleanup(func() { runIDPollInterval = origPoll })
+	runIDPollInterval = time.Millisecond
+
+	var out string
+	var err error
+	stdout := captureStdout(t, func() {
+		out, err = runTriggerCmd(t, "steward", "run-script", "--script", rwScript, "--version", rwVersion,
+			"--target", "os:linux", "--param", "env=prod", "--authenticator", "agent-1")
+	})
+	require.NoError(t, err, out)
+	assert.Equal(t, rwRunID+"\n", stdout)
+
+	body, mErr := json.Marshal(map[string]any{"version": rwVersion,
+		"inputs": map[string]string{"targets": "os:linux", "param_env": "prod"}})
+	require.NoError(t, mErr)
+	g.assertAnswered(t, pc, "workflow:execute", path, body)
+}
