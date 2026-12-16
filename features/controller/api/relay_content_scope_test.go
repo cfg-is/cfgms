@@ -61,6 +61,7 @@ type stepScopeChain struct {
 	runs   *controllerrun.Manager
 	cp     *sendSwitch
 	engine *workflow.Engine
+	steps  *workflownodes.ScriptStepExecutor
 	d      *dispatcher.Dispatcher
 	relay  *relayScopeEnv
 }
@@ -97,6 +98,7 @@ func newStepScopeChain(t *testing.T) *stepScopeChain {
 	t.Cleanup(c.d.Stop)
 
 	steps := workflownodes.NewScriptStepExecutor(f.library, monitor)
+	c.steps = steps
 	steps.SetExecutionQueue(c.queue)
 	steps.SetFleetQuery(fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
 		{ID: c.device, TenantID: publishTenant, Status: "online", LastHeartbeat: time.Now()},
@@ -163,16 +165,20 @@ func (c *stepScopeChain) dispatch(t *testing.T, execID string) {
 	}, 5*time.Second, 10*time.Millisecond, "the entry is dispatched")
 }
 
-// lastScope is the required_api_scope of the last execute_script the chain sent.
+// lastScope is the required_api_scope of the last execute_script the chain sent. The
+// entry can show dispatched and its grant exist before the send is recorded,
+// so the command is waited for, not read once.
 func (c *stepScopeChain) lastScope(t *testing.T) interface{} {
 	t.Helper()
 	var last *cpTypes.SignedCommand
-	for _, cmd := range c.cp.SentCommands() {
-		if cmd.Command.Type == cpTypes.CommandExecuteScript {
-			last = cmd
+	require.Eventually(t, func() bool {
+		for _, cmd := range c.cp.SentCommands() {
+			if cmd.Command.Type == cpTypes.CommandExecuteScript {
+				last = cmd
+			}
 		}
-	}
-	require.NotNil(t, last, "an execute_script was sent")
+		return last != nil
+	}, 5*time.Second, 10*time.Millisecond, "an execute_script was sent")
 	return last.Command.Params["required_api_scope"]
 }
 

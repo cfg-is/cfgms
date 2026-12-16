@@ -44,7 +44,7 @@ func nullJSON(b []byte) interface{} {
 
 const scriptRunColumns = `run_id, tenant_id, created_by, created_at, status, filter_json,
 	script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
-	script_version, script_hash, script_version_requested`
+	script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name`
 
 const scriptRunJobColumns = `job_id, run_id, device_id, execution_id, status,
 	created_at, completed_at, output, stderr, exit_code, result_code, dispatched_at,
@@ -61,11 +61,11 @@ func runKindOrScript(kind string) string {
 // CreateRun implements business.ScriptRunStore.
 func (s *DatabaseScriptRunStore) CreateRun(ctx context.Context, r *business.ScriptRun) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cfgms_script_runs (`+scriptRunColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
 		r.RunID, r.TenantID, r.CreatedBy, r.CreatedAt.UTC(), r.Status, nullJSON(r.FilterJSON),
 		r.ScriptRef, r.InlineContent, r.Shell, r.JobCount, r.CompletedJobs, r.FailedJobs,
 		runKindOrScript(r.Kind), nullJSON(r.ActionJSON),
-		r.ScriptVersion, r.ScriptHash, r.ScriptVersionRequested)
+		r.ScriptVersion, r.ScriptHash, r.ScriptVersionRequested, r.WorkflowExecutionID, r.WorkflowName)
 	if err != nil {
 		return fmt.Errorf("database: create script run: %w", err)
 	}
@@ -96,7 +96,8 @@ func scanScriptRun(row rowScanner) (*business.ScriptRun, error) {
 	var filter, action sql.NullString
 	if err := row.Scan(&r.RunID, &r.TenantID, &r.CreatedBy, &r.CreatedAt, &r.Status, &filter,
 		&r.ScriptRef, &r.InlineContent, &r.Shell, &r.JobCount, &r.CompletedJobs, &r.FailedJobs,
-		&r.Kind, &action, &r.ScriptVersion, &r.ScriptHash, &r.ScriptVersionRequested); err != nil {
+		&r.Kind, &action, &r.ScriptVersion, &r.ScriptHash, &r.ScriptVersionRequested,
+		&r.WorkflowExecutionID, &r.WorkflowName); err != nil {
 		return nil, err
 	}
 	if filter.Valid {

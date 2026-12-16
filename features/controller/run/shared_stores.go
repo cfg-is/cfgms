@@ -38,6 +38,7 @@ func toBusinessRun(r *RunRecord) (*business.ScriptRun, error) {
 		JobCount: r.JobCount, CompletedJobs: r.CompletedJobs, FailedJobs: r.FailedJobs,
 		Kind: r.Kind, ActionJSON: r.ActionJSON,
 		ScriptVersion: r.ScriptVersion, ScriptHash: r.ScriptHash, ScriptVersionRequested: r.ScriptVersionRequested,
+		WorkflowExecutionID: r.WorkflowExecutionID, WorkflowName: r.WorkflowName,
 	}, nil
 }
 
@@ -49,6 +50,7 @@ func fromBusinessRun(b *business.ScriptRun) *RunRecord {
 		CompletedJobs: b.CompletedJobs, FailedJobs: b.FailedJobs,
 		Kind: b.Kind, ActionJSON: b.ActionJSON,
 		ScriptVersion: b.ScriptVersion, ScriptHash: b.ScriptHash, ScriptVersionRequested: b.ScriptVersionRequested,
+		WorkflowExecutionID: b.WorkflowExecutionID, WorkflowName: b.WorkflowName,
 	}
 	if len(b.FilterJSON) > 0 {
 		_ = json.Unmarshal(b.FilterJSON, &r.Filter)

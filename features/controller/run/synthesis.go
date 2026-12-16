@@ -191,8 +191,11 @@ func SynthesizeScriptRunForDevices(
 	if err := validateOperatorPin(pin); err != nil {
 		return "", err
 	}
-	return synthesizeScriptRun(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope, pin)
+	return StartScriptStep(ctx, manager, executionQueue, ScriptStep{
+		Devices: devices, TenantID: tenantID, CreatedBy: createdBy, Filter: filter, ScriptRef: scriptRef,
+		Shell: shell, Params: runtimeParams, ScriptMeta: scriptMeta, ParamBindings: paramPlatformBindings,
+		RequiredAPIScope: requiredAPIScope, Pin: pin,
+	})
 }
 
 // ScriptRunPin binds a synthesized run to the library object it delivers. OwnerTenant,
@@ -252,165 +255,10 @@ func SynthesizeScriptRunForDevicesPinned(
 	if !pin.complete() || pin.GuardRunID == "" || pin.GuardGrantID == "" {
 		return "", errors.New("synthesize script run: a pinned run needs owner tenant, version, approval hash, content hash, run id and grant id")
 	}
-	return synthesizeScriptRun(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, shell, runtimeParams, scriptMeta, nil, nil, pin)
-}
-
-// synthesizeScriptRun is the shared body of the operator and grant runs; pin has
-// been validated by the caller.
-func synthesizeScriptRun(
-	ctx context.Context,
-	manager *Manager,
-	executionQueue *scriptmodule.ExecutionQueue,
-	devices []fleet.StewardResult,
-	tenantID, createdBy string,
-	filter fleet.Filter,
-	scriptRef string,
-	shell scriptmodule.ShellType,
-	runtimeParams map[string]string,
-	scriptMeta *scriptmodule.ScriptMetadata,
-	paramPlatformBindings map[string]string,
-	requiredAPIScope []string,
-	pin ScriptRunPin,
-) (string, error) {
-	filter.TenantID = tenantID
-
-	// Resolve every device's parameters before creating anything, so a resolution
-	// failure leaves no run, job or queued execution behind.
-	resolvedByDevice, err := resolveDeviceParams(devices, scriptMeta, paramPlatformBindings, runtimeParams)
-	if err != nil {
-		return "", err
-	}
-
-	runID := uuid.New().String()
-	now := time.Now().UTC()
-
-	run := &RunRecord{
-		RunID:                  runID,
-		TenantID:               tenantID,
-		CreatedBy:              createdBy,
-		CreatedAt:              now,
-		Status:                 RunStatusPending,
-		Filter:                 filter,
-		ScriptRef:              scriptRef,
-		ScriptVersion:          pin.Version,
-		ScriptHash:             pin.ContentHash,
-		ScriptVersionRequested: pin.RequestedVersion,
-		Shell:                  shell,
-		JobCount:               len(devices),
-	}
-	if err := manager.store.CreateRun(run); err != nil {
-		return "", fmt.Errorf("synthesize script run: create run: %w", err)
-	}
-
-	idempotent := scriptMeta != nil && scriptMeta.Idempotent
-	var declaredTimeout time.Duration
-	if scriptMeta != nil {
-		declaredTimeout = scriptMeta.Timeout
-	}
-
-	progress := &synthesisProgress{}
-	for _, device := range devices {
-		jobID := uuid.New().String()
-		executionID := uuid.New().String()
-
-		job := &JobRecord{
-			JobID:         jobID,
-			RunID:         runID,
-			DeviceID:      device.ID,
-			ExecutionID:   executionID,
-			Status:        JobStatusPending,
-			CreatedAt:     now,
-			ScriptVersion: pin.Version,
-			ScriptHash:    pin.ContentHash,
-		}
-		progress.jobIDs = append(progress.jobIDs, jobID)
-		if err := manager.store.CreateJob(job); err != nil {
-			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err))
-		}
-
-		qe := newScriptExecution(scriptExecutionSpec{
-			executionID: executionID, runID: runID, jobID: jobID, tenantID: tenantID, createdBy: createdBy,
-			scriptRef: scriptRef, shell: shell, params: resolvedByDevice[device.ID],
-			idempotent: idempotent, requiredAPIScope: requiredAPIScope, pin: pin,
-			timeout: declaredTimeout,
-		})
-		if err := progress.enqueue(executionQueue, device.ID, qe); err != nil {
-			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err))
-		}
-	}
-
-	if err := manager.store.UpdateRunStatus(runID, RunStatusRunning); err != nil {
-		return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize script run: update run status: %w", err))
-	}
-
-	return runID, nil
-}
-
-// resolveDeviceParams resolves the parameters of every device, failing on the first
-// device whose parameters cannot be resolved.
-func resolveDeviceParams(devices []fleet.StewardResult, scriptMeta *scriptmodule.ScriptMetadata, paramPlatformBindings, runtimeParams map[string]string) (map[string]map[string]string, error) {
-	resolvedByDevice := make(map[string]map[string]string, len(devices))
-	for _, device := range devices {
-		resolved, err := scriptmodule.ResolveParams(scriptMeta, paramPlatformBindings, runtimeParams, device.DNAAttributes)
-		if err != nil {
-			return nil, fmt.Errorf("synthesize script run: resolve params for device %s: %w", device.ID, err)
-		}
-		resolvedByDevice[device.ID] = resolved
-	}
-	return resolvedByDevice, nil
-}
-
-// scriptExecutionSpec is what one queued script execution of a synthesized run is
-// built from.
-type scriptExecutionSpec struct {
-	executionID, runID, jobID, tenantID, createdBy string
-	scriptRef                                      string
-	shell                                          scriptmodule.ShellType
-	params                                         map[string]string
-	idempotent                                     bool
-	requiredAPIScope                               []string
-	pin                                            ScriptRunPin
-	timeout                                        time.Duration // the script's declared timeout; zero means the default
-}
-
-// newScriptExecution builds the queue entry of one device. Every entry carries the
-// pin; an operator run (a pin without guard) also records the operator on it and
-// keeps the requiredAPIScope it was queued with, narrowed at dispatch to the
-// version's list (WithPin). A grant run carries the guard reference instead, is
-// never stamped with an operator principal, and holds what the version's list
-// allows at each dispatch (WithPinScriptScope).
-func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution {
-	meta := map[string]interface{}{
-		"workflow_run_id": spec.runID,
-		"job_id":          spec.jobID,
-		"tenant_id":       spec.tenantID,
-	}
-	if spec.idempotent {
-		meta["idempotent"] = true
-	}
-	if !spec.pin.guarded() {
-		stampOperatorPrincipal(meta, spec.createdBy)
-	}
-	if len(spec.requiredAPIScope) > 0 {
-		meta["required_api_scope"] = spec.requiredAPIScope
-	}
-	qe := &scriptmodule.QueuedExecution{
-		ExecutionID:   spec.executionID,
-		ScriptRef:     spec.scriptRef,
-		ScriptVersion: spec.pin.Version,
-		Shell:         spec.shell,
-		Parameters:    spec.params,
-		Metadata:      meta,
-		Timeout:       spec.timeout,
-	}
-	if spec.pin.guarded() {
-		// A grant run acts with its script version's list like any other run: its
-		// relay scope is decided from that list at every dispatch (Epic #6900).
-		return qe.WithPinScriptScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash).
-			WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
-	}
-	return qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
+	return StartScriptStep(ctx, manager, executionQueue, ScriptStep{
+		Devices: devices, TenantID: tenantID, CreatedBy: createdBy, Filter: filter, ScriptRef: scriptRef,
+		Shell: shell, Params: runtimeParams, ScriptMeta: scriptMeta, Pin: pin,
+	})
 }
 
 // SynthesizeCommandRun resolves matching devices and creates a RunRecord plus one

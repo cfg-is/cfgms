@@ -141,6 +141,12 @@ type RunRecord struct {
 	// requires one); it is empty on a run under an automation grant and on a run created before the
 	// route required a version.
 	ScriptVersionRequested string `json:"script_version_requested,omitempty"`
+
+	// WorkflowExecutionID and WorkflowName name the workflow execution whose script
+	// step started the run (a run now or a trigger of a published one-step
+	// workflow); both are empty on a direct run and a grant run.
+	WorkflowExecutionID string `json:"workflow_execution_id,omitempty"`
+	WorkflowName        string `json:"workflow_name,omitempty"`
 }
 
 // JobRecord tracks the dispatch state for one steward within a run.
@@ -291,7 +297,9 @@ CREATE TABLE IF NOT EXISTS script_runs (
     action_json    TEXT,
     script_version TEXT,
     script_hash    TEXT,
-    script_version_requested TEXT
+    script_version_requested TEXT,
+    workflow_execution_id TEXT,
+    workflow_name TEXT
 );`
 	const createJobs = `
 CREATE TABLE IF NOT EXISTS script_run_jobs (
@@ -373,6 +381,8 @@ func (s *RunStoreSQL) migrateRunColumns() error {
 		{"script_version", "ALTER TABLE script_runs ADD COLUMN script_version TEXT"},
 		{"script_hash", "ALTER TABLE script_runs ADD COLUMN script_hash TEXT"},
 		{"script_version_requested", "ALTER TABLE script_runs ADD COLUMN script_version_requested TEXT"},
+		{"workflow_execution_id", "ALTER TABLE script_runs ADD COLUMN workflow_execution_id TEXT"},
+		{"workflow_name", "ALTER TABLE script_runs ADD COLUMN workflow_name TEXT"},
 	})
 }
 
@@ -448,8 +458,8 @@ func (s *RunStoreSQL) CreateRun(r *RunRecord) error {
 INSERT INTO script_runs
     (run_id, tenant_id, created_by, created_at, status, filter_json,
      script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
-     script_version, script_hash, script_version_requested)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	kind := r.Kind
 	if kind == "" {
 		kind = RunKindScript
@@ -464,6 +474,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		r.JobCount, r.CompletedJobs, r.FailedJobs,
 		kind, nullableStr(string(r.ActionJSON)),
 		nullableStr(r.ScriptVersion), nullableStr(r.ScriptHash), nullableStr(r.ScriptVersionRequested),
+		nullableStr(r.WorkflowExecutionID), nullableStr(r.WorkflowName),
 	)
 	return err
 }
@@ -496,7 +507,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 const runSelectCols = `
 SELECT run_id, tenant_id, created_by, created_at, status, filter_json,
        script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs,
-       kind, action_json, script_version, script_hash, script_version_requested
+       kind, action_json, script_version, script_hash, script_version_requested,
+       workflow_execution_id, workflow_name
 FROM script_runs`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
@@ -517,6 +529,8 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		scriptVersion sql.NullString
 		scriptHash    sql.NullString
 		versionReq    sql.NullString
+		wfExecution   sql.NullString
+		wfName        sql.NullString
 	)
 	if err := row.Scan(
 		&r.RunID, &r.TenantID, &createdBy, &r.CreatedAt,
@@ -524,6 +538,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&scriptRef, &inlineContent, &shell,
 		&r.JobCount, &r.CompletedJobs, &r.FailedJobs,
 		&kind, &actionJSON, &scriptVersion, &scriptHash, &versionReq,
+		&wfExecution, &wfName,
 	); err != nil {
 		return nil, err
 	}
@@ -535,6 +550,8 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 	r.ScriptVersion = scriptVersion.String
 	r.ScriptHash = scriptHash.String
 	r.ScriptVersionRequested = versionReq.String
+	r.WorkflowExecutionID = wfExecution.String
+	r.WorkflowName = wfName.String
 	if r.Kind == "" {
 		r.Kind = RunKindScript
 	}

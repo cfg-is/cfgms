@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package nodes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/features/controller/fleet/selector"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
+)
+
+// A run step is the script step of a script's one-step workflow
+// (workflow.BuildScriptRunWorkflow): its targets and parameter values are run
+// inputs, never content. It starts one script run (RunRecord plus one JobRecord per
+// device) through controllerrun.StartScriptStep, the function a direct run uses, so
+// the run's status, per-device results and cancel are read and acted on through
+// /api/v1/runs/{id} like a direct run's.
+
+// readsRunInputs reports whether the step is a run step.
+func (c *ScriptStepConfig) readsRunInputs() bool {
+	return c.TargetInput != "" || len(c.ParameterInputs) > 0
+}
+
+// isRunStep reports whether step's raw config makes it a run step.
+func isRunStep(step workflow.Step) bool {
+	_, target := step.Config[workflow.StepConfigTargetInput]
+	_, params := step.Config[workflow.StepConfigParameterInputs]
+	return step.Type == workflow.StepTypeScript && (target || params)
+}
+
+// parseRunInputConfig reads the run-input keys of a step config: target_input, a
+// string, and parameter_inputs, a mapping of parameter names to input names.
+func parseRunInputConfig(configMap map[string]interface{}, config *ScriptStepConfig) error {
+	if v, present := configMap[workflow.StepConfigTargetInput]; present {
+		s, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%s must name a run input", workflow.StepConfigTargetInput)
+		}
+		config.TargetInput = s
+	}
+	raw, present := configMap[workflow.StepConfigParameterInputs]
+	if !present || raw == nil {
+		return nil
+	}
+	m, ok := raw.(map[string]interface{})
+	if !ok {
+		return fmt.Errorf("%s must map parameter names to run inputs", workflow.StepConfigParameterInputs)
+	}
+	config.ParameterInputs = make(map[string]string, len(m))
+	for param, in := range m {
+		name, ok := in.(string)
+		if !ok || name == "" {
+			return fmt.Errorf("%s: parameter %q must name a run input", workflow.StepConfigParameterInputs, param)
+		}
+		config.ParameterInputs[param] = name
+	}
+	return nil
+}
+
+// runStepOriginOf is the origin of the run steps of execution.
+func runStepOriginOf(execution *workflow.WorkflowExecution) runStepOrigin {
+	o := runStepOrigin{executionID: execution.ID, workflowName: execution.WorkflowName}
+	if execution.Record != nil {
+		o.startedBy = execution.Record.StartedBy.ID
+	}
+	return o
+}
+
+// executeRunStep runs a run step: it is admitted like any published step (the
+// Publication binds the library version read now), its devices come from the
+// targets input inside the run tenant, its parameter values from the parameter
+// inputs (literal values of declared parameters only), and its run starts through
+// controllerrun.StartScriptStep. The inputs are read only from the execution's
+// admitted run-input snapshot (n.runInputs), never from input.Data: a step that ran
+// before it can set any variable. Every refusal happens with nothing created or
+// queued. The step output names the run (run_id).
+func (n *ScriptNode) executeRunStep(ctx context.Context, _ workflow.NodeInput) (workflow.NodeOutput, error) {
+	vs, err := n.admitRunStep()
+	if err != nil {
+		return refuseStep(err)
+	}
+	devices, filter, err := n.runStepTargets(ctx, n.runInputs)
+	if err != nil {
+		return refuseStep(err)
+	}
+	params, err := n.runStepParams(vs, n.runInputs)
+	if err != nil {
+		return refuseStep(err)
+	}
+	bindings, err := n.scriptParamBindings(ctx, vs.Metadata)
+	if err != nil {
+		return refuseStep(err)
+	}
+	runID, err := controllerrun.StartScriptStep(ctx, n.runs, n.executionQueue, n.runStepSpec(vs, devices, filter, params, bindings))
+	if err != nil {
+		return refuseStep(fmt.Errorf("the run of script %q could not be started; nothing was queued: %w", n.config.ScriptID, err))
+	}
+	data := map[string]interface{}{"run_id": runID, "queued": len(devices)}
+	return workflow.NodeOutput{Success: true, Data: recordLibraryPin(data, n.stepPinRecord(vs))}, nil
+}
+
+// admitRunStep refuses a run step that is not of a published version, carries
+// targets or parameter values as content, or cannot record its run; then reads the
+// library version the Publication binds.
+func (n *ScriptNode) admitRunStep() (*script.VersionedScript, error) {
+	if err := n.checkRunStepConfig(); err != nil {
+		return nil, err
+	}
+	if err := n.checkPublishedConfig(); err != nil {
+		return nil, err
+	}
+	return n.readPublishedScript()
+}
+
+func (n *ScriptNode) checkRunStepConfig() error {
+	c := n.config
+	switch {
+	case !n.published:
+		return errors.New("a script step that reads run inputs runs only from a published workflow version")
+	case c.TargetInput == "":
+		return errors.New("a script step that reads run inputs needs a target_input")
+	case len(c.Devices) > 0 || c.DeviceFilter != nil || len(c.Parameters) > 0:
+		return errors.New("a script step that reads run inputs takes its targets and parameter values only from the run inputs")
+	case n.runs == nil:
+		return errors.New("no run manager is configured; a script step that reads run inputs cannot record its run")
+	}
+	return nil
+}
+
+// runStepTargets selects the devices of the targets input inside the run tenant
+// (resolveRestrictedDevices). A selector that names a tenant, does not parse or
+// matches no device of the run tenant refuses the step.
+func (n *ScriptNode) runStepTargets(ctx context.Context, vars map[string]interface{}) ([]fleet.StewardResult, fleet.Filter, error) {
+	expr, _ := vars[n.config.TargetInput].(string)
+	filter, tenantPath, err := selector.Parse(expr)
+	switch {
+	case !workflow.IsLiteralRunInput(expr):
+		return nil, filter, errors.New("the targets input takes a literal device selector only; nothing was queued")
+	case err != nil:
+		return nil, filter, fmt.Errorf("the targets input is not a device selector: %w; nothing was queued", err)
+	case tenantPath != "":
+		return nil, filter, errors.New("the targets input selects devices inside the run tenant; it never names a tenant; nothing was queued")
+	}
+	n.config.DeviceFilter = &filter
+	devices, err := n.resolveRestrictedDevices(ctx)
+	if err != nil {
+		return nil, filter, fmt.Errorf("failed to resolve device IDs: %w", err)
+	}
+	if len(devices) == 0 {
+		return nil, filter, errors.New("the targets matched no device in the run tenant; nothing was queued")
+	}
+	return devices, filter, requireNamedDevices(filter.IDs, devices)
+}
+
+// requireNamedDevices refuses a selector that names a device id the run tenant's
+// matches do not hold: a device of another tenant, or one that does not exist, is
+// refused, never silently dropped.
+func requireNamedDevices(ids []string, devices []fleet.StewardResult) error {
+	found := make(map[string]bool, len(devices))
+	for _, d := range devices {
+		found[d.ID] = true
+	}
+	for _, id := range ids {
+		if !found[id] {
+			return fmt.Errorf("the targets name device %q, which is not a matched device of the run tenant; nothing was queued", id)
+		}
+	}
+	return nil
+}
+
+// runStepParams returns the literal values of the parameter inputs supplied, each
+// for a parameter vs declares. A mapped parameter vs does not declare and a value
+// that is not a literal string refuse the step. (A supplied param_<name> no step
+// reads is refused at start, CheckRunInputs, and never enters the snapshot.)
+func (n *ScriptNode) runStepParams(vs *script.VersionedScript, vars map[string]interface{}) (map[string]string, error) {
+	declared := make(map[string]bool, len(vs.Metadata.Parameters))
+	for _, p := range vs.Metadata.Parameters {
+		declared[p.Name] = true
+	}
+	params := make(map[string]string, len(n.config.ParameterInputs))
+	for param, in := range n.config.ParameterInputs {
+		if !declared[param] {
+			return nil, fmt.Errorf("script %q version %q declares no parameter %q; nothing was queued", n.config.ScriptID, n.config.ScriptVersion, param)
+		}
+		raw, present := vars[in]
+		if !present || raw == nil {
+			continue
+		}
+		v, ok := raw.(string)
+		if !ok || !workflow.IsLiteralRunInput(v) {
+			return nil, fmt.Errorf("parameter %q takes a literal value only; nothing was queued", param)
+		}
+		params[param] = v
+	}
+	return params, nil
+}
+
+// runStepSpec is the script run a run step starts: the pinned library version of
+// the published step, the execution's tenant and devices, and the execution as its
+// origin, whose list version bounds the relay scope at each dispatch.
+func (n *ScriptNode) runStepSpec(vs *script.VersionedScript, devices []fleet.StewardResult, filter fleet.Filter,
+	params, bindings map[string]string) controllerrun.ScriptStep {
+	owner, version, approvalHash := n.stepPin(vs)
+	return controllerrun.ScriptStep{
+		Devices: devices, TenantID: n.tenantID, CreatedBy: n.origin.startedBy, Filter: filter,
+		ScriptRef: n.config.ScriptID, Shell: vs.Metadata.Shell,
+		Params: params, ScriptMeta: vs.Metadata, ParamBindings: bindings,
+		Pin: controllerrun.ScriptRunPin{OwnerTenant: owner, Version: version, ApprovalHash: approvalHash,
+			ContentHash: vs.Hash, RequestedVersion: n.config.ScriptVersion},
+		Workflow: &controllerrun.WorkflowOrigin{ExecutionID: n.origin.executionID, Name: n.origin.workflowName,
+			ListVersion: n.listVersion},
+	}
+}

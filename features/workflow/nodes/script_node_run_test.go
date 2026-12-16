@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package nodes
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/fleet"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
+)
+
+// Run now of a library script (Epic #6900): the script's one-step workflow, built
+// from the script version and published, runs through the real engine; its script
+// step reads the targets and parameter values from the run inputs and starts a
+// script run through the same function a direct run uses (controllerrun.StartScriptStep),
+// over a real run store and the real queue.
+
+const otherTenantDevice = "dev-other"
+
+type runStepFixture struct {
+	*restrictedFixture
+	publisher *testPublisher
+	runs      *controllerrun.Manager
+	engine    *workflow.Engine
+}
+
+func newRunStepFixture(t *testing.T, wireRuns bool) *runStepFixture {
+	t.Helper()
+	f := &runStepFixture{restrictedFixture: newRestrictedFixture(t), publisher: newTestPublisher(t)}
+	f.publisher.library = f.repo
+	db, err := sqlitefile.Open(filepath.Join(t.TempDir(), "runs.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := controllerrun.NewRunStoreSQL(db)
+	require.NoError(t, store.Init(context.Background()))
+	f.runs = controllerrun.NewManager(store, f.queue)
+
+	stewards := []fleet.StewardData{{ID: otherTenantDevice, TenantID: "other-client", Status: "online", LastHeartbeat: time.Now()}}
+	for id, attrs := range twoSiteDevices() {
+		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: attrs})
+	}
+	e := NewScriptStepExecutor(f.repo, f.monitor)
+	e.SetExecutionQueue(f.queue)
+	e.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: stewards}))
+	if wireRuns {
+		e.SetRunManager(f.runs)
+	}
+	f.engine = workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
+		workflow.WithScriptStepExecutor(e), workflow.WithPublicationVerifier(f.publisher.verifier()))
+	t.Cleanup(f.engine.Shutdown)
+	return f
+}
+
+// publishedRunWorkflow stores the script with a DNA-bound and a plain parameter and
+// returns its one-step workflow, published.
+func (f *runStepFixture) publishedRunWorkflow(t *testing.T) *workflow.VersionedWorkflow {
+	t.Helper()
+	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n", siteParam(true),
+		script.ScriptParameter{Name: "zone", Type: "string", Required: true})
+	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	require.NoError(t, err)
+	f.publisher.publish(t, rsRunTenant, vw)
+	return vw
+}
+
+func (f *runStepFixture) start(vw *workflow.VersionedWorkflow, inputs map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	ctx := workflow.WithRunRecord(workflow.WithExecutingVersion(tenantCtx(), vw), workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"},
+		Authority: workflow.RunAuthorityCaller, Version: vw.SemanticVersion.String(),
+	})
+	return f.engine.ExecuteWorkflow(ctx, vw.Workflow, inputs)
+}
+
+func (f *runStepFixture) assertNothingStarted(t *testing.T) {
+	t.Helper()
+	assert.Zero(t, f.queued(), "nothing was queued")
+	runs, err := f.runs.ListRuns(context.Background(), rsRunTenant, 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, runs, "no run was created")
+}
+
+func TestRunStep_RunNowStartsOneRunWithAJobPerTargetedDevice(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+
+	exec, err := f.start(vw, map[string]interface{}{"targets": "all", "param_zone": "eu"})
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+
+	out := publishedStepOutput(t, exec, "s0")
+	runID, _ := out["run_id"].(string)
+	require.NotEmpty(t, runID, "the step output names the run")
+	assert.Equal(t, runID, exec.GetVariables()["run_id"], "the execution exposes the run id")
+	assert.Equal(t, "1.0.0", out["script_version"])
+
+	rec, err := f.runs.GetRun(context.Background(), runID)
+	require.NoError(t, err)
+	assert.Equal(t, exec.ID, rec.WorkflowExecutionID)
+	assert.Equal(t, vw.Name, rec.WorkflowName)
+	assert.Equal(t, rsRunTenant, rec.TenantID)
+	assert.Equal(t, "alice", rec.CreatedBy)
+	assert.Equal(t, 2, rec.JobCount)
+
+	jobs, err := f.runs.ListRunJobs(context.Background(), runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	jobByDevice := map[string]string{}
+	for _, j := range jobs {
+		jobByDevice[j.DeviceID] = j.JobID
+	}
+	for device, site := range map[string]string{paramDeviceA: "site-a", paramDeviceB: "site-b"} {
+		peek := f.queue.PeekForDevice(device)
+		require.Len(t, peek, 1)
+		md := peek[0].Metadata
+		assert.Equal(t, map[string]string{"site": site, "zone": "eu"}, peek[0].Parameters,
+			"the literal input and the DNA-bound value of this device")
+		assert.Equal(t, runID, md["workflow_run_id"])
+		assert.Equal(t, jobByDevice[device], md["job_id"])
+		assert.Equal(t, exec.ID, md["workflow_execution_id"])
+		assert.Equal(t, "step", md[script.MetaPinAPIScope])
+		assert.Equal(t, rsRunTenant, md[script.MetaPinOwnerTenant])
+		assert.Equal(t, "1.0.0", md[script.MetaPinVersion])
+		assert.NotContains(t, md, script.MetaOperatorPrincipal, "a workflow run is not operator-origin")
+	}
+	assert.Empty(t, f.queue.PeekForDevice(otherTenantDevice), "a device of another tenant is never targeted")
+}
+
+func TestRunStep_RefusedAtStartForUndeclaredOrNonLiteralParameters(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	for name, inputs := range map[string]map[string]interface{}{
+		"undeclared":  {"targets": "all", "param_zone": "eu", "param_other": "x"},
+		"non-literal": {"targets": "all", "param_zone": "{{ .x }}"},
+		"no targets":  {"param_zone": "eu"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := f.start(vw, inputs)
+			_, ok := workflow.AsInputsError(err)
+			assert.True(t, ok, "an input error: %v", err)
+			f.assertNothingStarted(t)
+		})
+	}
+}
+
+func TestRunStep_TargetsSelectInsideTheRunTenantOnly(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	for name, targets := range map[string]string{
+		"names a tenant":          "other-client/all",
+		"another tenant's device": "id:" + otherTenantDevice,
+		"not a selector":          "bogus:1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec, err := f.start(vw, map[string]interface{}{"targets": targets, "param_zone": "eu"})
+			require.NoError(t, err)
+			waitExecution(t, exec)
+			assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+			f.assertNothingStarted(t)
+		})
+	}
+}
+
+func TestRunStep_RefusedWithoutARunManager(t *testing.T) {
+	f := newRunStepFixture(t, false)
+	vw := f.publishedRunWorkflow(t)
+	exec, err := f.start(vw, map[string]interface{}{"targets": "all", "param_zone": "eu"})
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	assert.Zero(t, f.queued())
+}
+
+func TestRunStep_UnpublishedVersionNeverStarts(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n")
+	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	require.NoError(t, err)
+	_, err = f.start(vw, map[string]interface{}{"targets": "all"})
+	assert.ErrorIs(t, err, workflow.ErrScriptStepNotRestricted)
+	f.assertNothingStarted(t)
+}
+
+// A run step never takes devices or parameters from its content, and a restricted
+// (grant) execution refuses its run-input keys.
+func TestRunStep_ContentCarriesNoTargetsOrParameters(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vs := f.put(t, rsRunTenant, "inventory", "echo ok\n")
+	vw, err := workflow.BuildScriptRunWorkflow(vs)
+	require.NoError(t, err)
+	vw.Steps[0].Config["devices"] = []interface{}{paramDeviceA}
+	f.publisher.publish(t, rsRunTenant, vw)
+	exec, err := f.start(vw, map[string]interface{}{"targets": "all"})
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
+	f.assertNothingStarted(t)
+
+	assert.Error(t, validateRestrictedStepConfig(map[string]interface{}{"script_id": "x", "target_input": "targets"}))
+}
+
+// runStepNode is the run step of the published one-step workflow vw, as the step
+// executor builds it, with the admitted run-input snapshot snapshot.
+func (f *runStepFixture) runStepNode(t *testing.T, vw *workflow.VersionedWorkflow, snapshot map[string]interface{}) *ScriptNode {
+	t.Helper()
+	cfg, err := parseScriptStepConfig(vw.Steps[0].Config)
+	require.NoError(t, err)
+	stewards := []fleet.StewardData{{ID: otherTenantDevice, TenantID: "other-client", Status: "online", LastHeartbeat: time.Now()}}
+	for id, attrs := range twoSiteDevices() {
+		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: attrs})
+	}
+	n := NewScriptNode("run", "run", cfg, f.repo, f.monitor)
+	n.SetExecutionQueue(f.queue)
+	n.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: stewards}))
+	n.SetTenantID(rsRunTenant)
+	n.SetPublishedFrom("", vw.Publication.ScriptBindings)
+	n.runs, n.runInputs = f.runs, snapshot
+	n.origin = runStepOrigin{executionID: "exec-1", workflowName: vw.Name, startedBy: "alice"}
+	return n
+}
+
+// A step that ran before the run step can set any variable (an http step named
+// "param" sets param_body, a loop its item): the run step reads its targets and
+// parameter values only from the snapshot admitted at start.
+func TestRunStep_ReadsOnlyTheAdmittedSnapshotNotTheLiveVariables(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	n := f.runStepNode(t, vw, map[string]interface{}{"targets": "id:" + paramDeviceA, "param_zone": "eu"})
+
+	out, err := n.Execute(context.Background(), workflow.NodeInput{Data: map[string]interface{}{
+		"targets": "all", "param_zone": "{{ injected }}", "param_site": "x", "param_body": "set by an earlier step",
+	}})
+	require.NoError(t, err)
+	require.True(t, out.Success, out.Error)
+	assert.Equal(t, map[string]string{"site": "site-a", "zone": "eu"}, queuedParams(f.restrictedFixture, paramDeviceA))
+	assert.Empty(t, f.queue.PeekForDevice(paramDeviceB), "the live targets variable does not widen the run")
+}
+
+// A run step with no admitted snapshot (no targets input) runs nothing, whatever the
+// live variables hold.
+func TestRunStep_NoSnapshotRunsNothing(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	n := f.runStepNode(t, vw, nil)
+	out, err := n.Execute(context.Background(), workflow.NodeInput{Data: map[string]interface{}{"targets": "all", "param_zone": "eu"}})
+	require.Error(t, err)
+	assert.False(t, out.Success)
+	f.assertNothingStarted(t)
+}
+
+// A selector naming a device the run tenant's matches do not hold is refused, not
+// silently narrowed.
+func TestRunStep_NamedDeviceOutsideTheRunTenantRefusesTheRun(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	for name, targets := range map[string]string{
+		"another tenant's device": "id:" + paramDeviceA + "," + otherTenantDevice,
+		"unknown device":          "id:" + paramDeviceA + ",no-such-device",
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := f.runStepNode(t, vw, map[string]interface{}{"targets": targets, "param_zone": "eu"})
+			_, err := n.Execute(context.Background(), workflow.NodeInput{})
+			require.Error(t, err)
+			f.assertNothingStarted(t)
+		})
+	}
+}
+
+// The engine takes the snapshot from the admitted values at start.
+func TestRunStep_EngineSnapshotsTheAdmittedInputs(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	exec, err := f.start(vw, map[string]interface{}{"targets": "all", "param_zone": "eu", "other": "kept out"})
+	require.NoError(t, err)
+	waitExecution(t, exec)
+	assert.Equal(t, map[string]interface{}{"targets": "all", "param_zone": "eu"}, exec.RunInputs)
+}

@@ -1193,6 +1193,85 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /scripts/{id}/versions/{version}/run-workflow:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Script id
+        schema:
+          type: string
+      - name: version
+        in: path
+        required: true
+        description: Exact script version
+        schema:
+          type: string
+    get:
+      summary: State of a script version's one-step workflow
+      description: >-
+        Run now of a library script is a trigger of its published one-step workflow
+        script-run.<id>, version = the script version, whose one script step reads the
+        run inputs targets and param_<name>. Requires workflow:read and script:admin
+        (the script library read permission); no tap. The tenant is resolved as on the workflow read routes. state
+        is missing, saved, published, stale (the script version changed since the
+        workflow version was built or published) or foreign (an ancestor holds the
+        name; it is not named). may_publish is whether the caller may publish
+        in the tenant now.
+      operationId: getScriptRunWorkflow
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptRunWorkflowEnvelope'
+        '400':
+          description: INVALID_SCRIPT_VERSION
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: SCRIPT_NOT_FOUND, or TENANT_NOT_FOUND for a tenant the caller may not act in
+        '422':
+          description: SCRIPT_NOT_RUNNABLE; a parameter name cannot name a run input
+        '503':
+          description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
+    post:
+      summary: Save a script version's one-step workflow
+      description: >-
+        Requires workflow:write: strong assurance and a presence tap for a human
+        session. Saves the workflow version built from the script version in the
+        caller's own tenant and answers the state. A version already saved with the
+        same content is kept, its Publication included; a missing or stale one is
+        written and must be published again (the workflow publish ceremony). Saving
+        never publishes.
+      operationId: saveScriptRunWorkflow
+      tags:
+        - Scripts
+      responses:
+        '200':
+          description: The state after the save
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptRunWorkflowEnvelope'
+        '400':
+          description: INVALID_SCRIPT_VERSION
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: FORBIDDEN (a descendant named with ?tenant=), or the permission, assurance or tap is not met
+        '404':
+          description: SCRIPT_NOT_FOUND
+        '409':
+          description: RUN_WORKFLOW_FOREIGN; an ancestor holds the workflow name
+        '422':
+          description: SCRIPT_NOT_RUNNABLE
+        '503':
+          description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
+
   /runs/script:
     post:
       summary: Run a library script on matched stewards
@@ -1316,7 +1395,11 @@ paths:
         (the library's content hash of that version) and
         script_version_requested (the version the caller of POST /runs/script
         named; absent on a run under an automation grant and on a run created
-        before the route required a version).
+        before the route required a version). A run started by the script step of
+        a workflow execution (run now of a library script) also returns
+        workflow_execution_id and workflow_name. Requires steward:read-scripts; a
+        caller without it that holds workflow:read reaches only a run a workflow
+        execution started (any other run is a 404).
       operationId: getRun
       tags:
         - Steward Actions
@@ -1358,7 +1441,9 @@ paths:
         that code, because an earlier attempt ran. Each job of
         a library script run carries
         script_version and script_hash, the pinned version and its content hash;
-        for a job that ran they are what its steward received.
+        for a job that ran they are what its steward received. Requires
+        steward:read-scripts, or workflow:read for a run a workflow execution
+        started.
       operationId: getRunJobs
       tags:
         - Steward Actions
@@ -1720,6 +1805,14 @@ paths:
                   type: object
                   description: Values for the workflow's declared inputs; merged with variables, an input wins on a name clash
                   additionalProperties: true
+                version:
+                  type: string
+                  description: >-
+                    The exact version the client checked. When set the run starts only if it
+                    is the version the name resolves to and it carries a Publication
+                    (INVALID_VERSION 400, VERSION_NOT_FOUND 404, VERSION_NOT_LATEST or
+                    VERSION_NOT_PUBLISHED 409; nothing starts). An input or variable named
+                    run_id is refused with 400 for every workflow.
       responses:
         '202':
           description: Run started
@@ -1749,9 +1842,9 @@ paths:
             step, checked for every step before any runs, nothing ran), or the
             permission or assurance is not met
         '404':
-          description: Unknown workflow, or TENANT_NOT_FOUND for a tenant the caller may not act in
+          description: Unknown workflow, TENANT_NOT_FOUND for a tenant the caller may not act in, or VERSION_NOT_FOUND for a named version the owner does not hold
         '409':
-          description: WORKFLOW_NAME_AMBIGUOUS (with holders), SHARED_VERSION_NOT_VERIFIED, or WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows). The body is {"error", "code"}; nothing started.
+          description: WORKFLOW_NAME_AMBIGUOUS (with holders), SHARED_VERSION_NOT_VERIFIED, WORKFLOW_NOT_SHAREABLE (a shared version that calls other workflows), VERSION_NOT_LATEST or VERSION_NOT_PUBLISHED (a named version that is not the latest, or carries no Publication). The body is {"error", "code"}; nothing started.
         '500':
           description: The engine could not start the run
         '503':
@@ -5468,6 +5561,19 @@ components:
         set_at: {type: string, format: date-time, description: Only for state edited in the caller's own library}
         revision: {type: integer}
         approval_hash: {type: string}
+    ScriptRunWorkflowEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [missing, saved, published, stale, foreign]
+            workflow_id: {type: string, description: 'script-run.<script id>'}
+            workflow_version: {type: string, description: The script version}
+            content_hash: {type: string, description: Canonical hash of the workflow version built from the script version now}
+            may_publish: {type: boolean}
     ScriptVersionPermissionsEnvelope:
       type: object
       properties:

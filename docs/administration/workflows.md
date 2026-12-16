@@ -319,6 +319,41 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 `--bundle`, `--no-bundle` and `--tls-insecure` cannot be combined with `--authenticator`.
 
+### Running a library script now
+
+Running a library script now is a trigger of a published one-step workflow: one workflow
+per library script (`script-run.<script id>`), one version per script version, whose one
+script step runs exactly that script version. The devices (`targets`, a selector inside
+the run tenant) and the parameter values (`param_<name>`, literal values of the
+parameters the script version declares) are given with each run; they are never part of
+the workflow. On the controller the flow is:
+
+1. `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state:
+   `missing`, `saved`, `published`, `stale` (the script version changed; save and publish
+   again) or `foreign` (an ancestor tenant holds the name), and whether you may publish.
+   It needs `workflow:read` and `script:admin`.
+2. `POST` on the same path saves the workflow version in your tenant (`workflow:write`,
+   a tap).
+3. A person who holds `workflow:publish` publishes it with the publish ceremony
+   (`cfg workflow publish script-run.<id> <version> --authenticator <name>`).
+4. Set its permission list (`cfg workflow permissions`, a tap). The script's relay
+   gets the items on both this list and the script version's list.
+5. Run it: `POST /api/v1/workflows/script-run.<id>/execute` with
+   `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
+   (`workflow:execute`, a tap). The execution's `run_id` variable names the run; read
+   its status and per-device results with `GET /api/v1/runs/{run_id}` and
+   `GET /api/v1/runs/{run_id}/jobs`, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+   `workflow:read` and `workflow:execute` in the run tenant are enough for these three.
+
+A parameter you give no value is filled per device as on a direct run (admin DNA binding,
+then the parameter's `dna_path`, then its default); a value you give, even an empty one,
+wins over all three. The names `script-run.*` (for any other content) and the input
+`run_id` are reserved. A `param_<name>` the script version
+does not declare, or a value holding `{{` or `${`, is refused before the run starts. A
+`targets` selector that names a tenant, matches no device of the run tenant, or names a
+device the run tenant does not hold, fails the run with nothing queued. During a rolling
+upgrade a controller node that predates this step fails the run with nothing queued. See [Run now of a library script](../api/rest-api.md#run-now-of-a-library-script).
+
 ### cfg workflow promote-hv-role
 
 Promote a Hyper-V VM from standalone to Failover Cluster role by submitting the

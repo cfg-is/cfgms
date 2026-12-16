@@ -18,7 +18,9 @@ func registerRunRoutes(s *Server, api *mux.Router) {
 	runs.Handle("", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleListRuns))).Methods("GET")
 	runs.Handle("/script", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handlePostRunScript))).Methods("POST")
 	runs.Handle("/command", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handlePostRunCommand))).Methods("POST")
-	runs.Handle("/{run_id}", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetRun))).Methods("GET")
-	runs.Handle("/{run_id}/jobs", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetRunJobs))).Methods("GET")
-	runs.Handle("/{run_id}", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handleDeleteRun))).Methods("DELETE")
+	// One run's status, jobs and cancel also admit workflow:read / workflow:execute,
+	// for a run a workflow execution started (requireRunPermission).
+	runs.Handle("/{run_id}", s.requireRunPermission("read-scripts", "read")(http.HandlerFunc(s.handleGetRun))).Methods("GET")
+	runs.Handle("/{run_id}/jobs", s.requireRunPermission("read-scripts", "read")(http.HandlerFunc(s.handleGetRunJobs))).Methods("GET")
+	runs.Handle("/{run_id}", s.requireRunPermission("execute-scripts", "execute")(http.HandlerFunc(s.handleDeleteRun))).Methods("DELETE")
 }

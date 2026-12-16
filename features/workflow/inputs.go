@@ -74,6 +74,8 @@ var reservedInputNames = map[string]bool{
 	"tenantid": true, "tenant": true, "executionid": true, "workflowname": true,
 	"workflow": true, "execution": true, "step": true, "steps": true,
 	"variables": true, "inputs": true,
+	// run_id names the run a script's one-step workflow starts; the run step sets it.
+	"runid": true,
 }
 
 func isReservedInputName(name string) bool {

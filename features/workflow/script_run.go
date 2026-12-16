@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package workflow
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+)
+
+// Run now of a library script is a trigger of a published one-step workflow (Epic
+// #6900). The workflow is content: one workflow per library script
+// (ScriptRunWorkflowName), one version per script version, whose one script step
+// pins that script version. The targets and the parameter values are run inputs,
+// never content: the step reads the device selector from the input
+// ScriptRunTargetsInput and each parameter's literal value from the input
+// ScriptRunParamInputPrefix + the parameter's name.
+const (
+	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow.
+	ScriptRunWorkflowPrefix = "script-run."
+	// ScriptRunTargetsInput is the run input holding the device selector, which
+	// selects devices inside the run tenant only.
+	ScriptRunTargetsInput = "targets"
+	// ScriptRunParamInputPrefix prefixes the run input of one script parameter.
+	ScriptRunParamInputPrefix = "param_"
+	// ScriptRunStepName is the name of the one script step.
+	ScriptRunStepName = "run"
+	// StepConfigTargetInput names the run input a script step reads its device
+	// selector from; StepConfigParameterInputs maps a script parameter to the run
+	// input holding its literal value.
+	StepConfigTargetInput     = "target_input"
+	StepConfigParameterInputs = "parameter_inputs"
+)
+
+// ScriptRunWorkflowName is the name of the one-step workflow of library script scriptID.
+func ScriptRunWorkflowName(scriptID string) string {
+	return ScriptRunWorkflowPrefix + scriptID
+}
+
+// BuildScriptRunWorkflow returns the one-step workflow version that runs exactly the
+// library script version vs: named ScriptRunWorkflowName, versioned as the script
+// version, with one script step pinning that version and reading the run inputs
+// (targets and one param_<name> per declared parameter). It is deterministic: the
+// same script version always yields the same content hash. A script whose version
+// is not one exact version, or whose parameter name cannot name a run input, is
+// refused.
+func BuildScriptRunWorkflow(vs *script.VersionedScript) (*VersionedWorkflow, error) {
+	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil || vs.Metadata.ID == "" {
+		return nil, errors.New("build script run workflow: the script version is incomplete")
+	}
+	version := vs.Metadata.Version.String()
+	sv, err := ParseSemanticVersion(version)
+	if err != nil || vs.Metadata.Version.BuildMeta != "" {
+		return nil, fmt.Errorf("build script run workflow: %q is not one exact version", version)
+	}
+	inputs, paramInputs, err := scriptRunInputs(vs.Metadata.Parameters)
+	if err != nil {
+		return nil, err
+	}
+	config := map[string]interface{}{
+		"script_id":           vs.Metadata.ID,
+		"script_version":      version,
+		StepConfigTargetInput: ScriptRunTargetsInput,
+	}
+	if len(paramInputs) > 0 {
+		config[StepConfigParameterInputs] = paramInputs
+	}
+	return &VersionedWorkflow{
+		Workflow: Workflow{
+			Name:        ScriptRunWorkflowName(vs.Metadata.ID),
+			Description: fmt.Sprintf("Runs library script %s version %s", vs.Metadata.ID, version),
+			Version:     version,
+			Inputs:      inputs,
+			Steps:       []Step{{Name: ScriptRunStepName, Type: StepTypeScript, Config: config}},
+		},
+		SemanticVersion: *sv,
+	}, nil
+}
+
+// scriptRunInputs declares the run inputs of a script's parameters, sorted by name,
+// after the required targets input, and maps each parameter to its input.
+func scriptRunInputs(params []script.ScriptParameter) ([]InputSpec, map[string]interface{}, error) {
+	sorted := append([]script.ScriptParameter(nil), params...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	inputs := []InputSpec{{Name: ScriptRunTargetsInput, Type: InputTypeString, Required: true,
+		Description: "The devices to run on, selected inside the run tenant"}}
+	paramInputs := make(map[string]interface{}, len(sorted))
+	for _, p := range sorted {
+		spec := InputSpec{Name: ScriptRunParamInputPrefix + p.Name, Type: InputTypeString, Description: p.Description}
+		if len(p.AllowedValues) > 0 {
+			spec.Type, spec.Options = InputTypeEnum, append([]string(nil), p.AllowedValues...)
+		}
+		inputs = append(inputs, spec)
+		paramInputs[p.Name] = spec.Name
+	}
+	if err := ValidateInputSpecs(inputs); err != nil {
+		return nil, nil, fmt.Errorf("build script run workflow: a script parameter cannot be a run input: %w", err)
+	}
+	return inputs, paramInputs, nil
+}
+
+// runInputSteps collects the run inputs every script step of steps reads: the
+// targets inputs and the parameter inputs. reads is false when no step reads any.
+func runInputSteps(steps []Step, depth int, targets, params map[string]bool) (reads bool) {
+	if depth > maxScriptWalkDepth {
+		return false
+	}
+	for _, step := range steps {
+		if step.Type == StepTypeScript {
+			reads = collectRunInputs(step.Config, targets, params) || reads
+		}
+		reads = runInputSteps(scriptCarrierSteps(step), depth+1, targets, params) || reads
+	}
+	return reads
+}
+
+// collectRunInputs adds the run inputs one script step's config reads.
+func collectRunInputs(config map[string]interface{}, targets, params map[string]bool) bool {
+	target, hasTarget := config[StepConfigTargetInput].(string)
+	if hasTarget {
+		targets[target] = true
+	}
+	mapped, hasParams := config[StepConfigParameterInputs].(map[string]interface{})
+	for _, in := range mapped {
+		if name, ok := in.(string); ok {
+			params[name] = true
+		}
+	}
+	return hasTarget || hasParams
+}
+
+// IsLiteralRunInput reports whether v carries no template or variable-reference
+// marker: a run input is data, never an expression.
+func IsLiteralRunInput(v string) bool {
+	return !strings.Contains(v, "{{") && !strings.Contains(v, "${")
+}
+
+// CheckRunInputSteps refuses a workflow whose script steps read a run input that is
+// not one of its declared inputs: a run input is only ever the caller's value,
+// admitted at start, never a variable a step sets. A violation is an *InputsError
+// naming every such input.
+func CheckRunInputSteps(w Workflow) error {
+	targets, params := map[string]bool{}, map[string]bool{}
+	if !runInputSteps(w.Steps, 0, targets, params) {
+		return nil
+	}
+	declared := make(map[string]bool, len(w.Inputs))
+	for _, in := range w.Inputs {
+		declared[in.Name] = true
+	}
+	var bad []InputFieldError
+	for _, read := range []map[string]bool{targets, params} {
+		for name := range read {
+			if !declared[name] {
+				bad = append(bad, InputFieldError{Field: name, Message: "is read by a script step but is not a declared input"})
+			}
+		}
+	}
+	return inputsError(bad)
+}
+
+// inputsError is nil for no violations, else an *InputsError naming them in order.
+func inputsError(bad []InputFieldError) error {
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Slice(bad, func(i, j int) bool { return bad[i].Field < bad[j].Field })
+	return &InputsError{Fields: bad}
+}
+
+// RunInputSnapshot returns the admitted values of the run inputs w's script steps
+// read, taken once at start. A script step reads its targets and parameter values
+// only from this snapshot, never from the live variables a step before it can set.
+// Nil when no script step reads run inputs.
+func RunInputSnapshot(w Workflow, values map[string]interface{}) map[string]interface{} {
+	targets, params := map[string]bool{}, map[string]bool{}
+	if !runInputSteps(w.Steps, 0, targets, params) {
+		return nil
+	}
+	snapshot := make(map[string]interface{}, len(targets)+len(params))
+	for name, v := range values {
+		if targets[name] || params[name] {
+			snapshot[name] = v
+		}
+	}
+	return snapshot
+}
+
+// CheckRunInputs refuses, before a run starts, a workflow whose script steps read a
+// run input it does not declare (CheckRunInputSteps), and the run inputs such a step
+// must not get: a supplied param_<name> value that no step maps to a parameter (the
+// script version does not declare it), and a targets or parameter value that is not a
+// literal string. A workflow whose script steps read no run inputs is not checked. A
+// violation is an *InputsError naming every field.
+func CheckRunInputs(w Workflow, values map[string]interface{}) error {
+	if err := CheckRunInputSteps(w); err != nil {
+		return err
+	}
+	targets, params := map[string]bool{}, map[string]bool{}
+	if !runInputSteps(w.Steps, 0, targets, params) {
+		return nil
+	}
+	var bad []InputFieldError
+	for name, v := range values {
+		read := targets[name] || params[name]
+		switch {
+		case !read && strings.HasPrefix(name, ScriptRunParamInputPrefix):
+			bad = append(bad, InputFieldError{Field: name, Message: "is not a parameter of the script version"})
+		case read && !isLiteralString(v):
+			bad = append(bad, InputFieldError{Field: name, Message: "must be a literal value"})
+		}
+	}
+	return inputsError(bad)
+}
+
+func isLiteralString(v interface{}) bool {
+	s, ok := v.(string)
+	return ok && IsLiteralRunInput(s)
+}

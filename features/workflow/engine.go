@@ -483,6 +483,11 @@ func (e *Engine) admitWorkflow(ctx context.Context, workflow Workflow, variables
 	if inputErr != nil {
 		return false, nil, inputErr
 	}
+	// A script step that reads run inputs (a script's one-step workflow) takes
+	// literal values only, and only for the parameters its script version declares.
+	if inputErr = CheckRunInputs(workflow, resolvedInputs); inputErr != nil {
+		return false, nil, inputErr
+	}
 	return publicationVerified, resolvedInputs, nil
 }
 
@@ -558,6 +563,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		Restricted:          restricted,
 		PublicationVerified: publicationVerified,
 		PublishedScripts:    publishedScripts(publicationVerified, version),
+		RunInputs:           RunInputSnapshot(workflow, variables),
 		stepPerms:           grant,
 		Record:              record,
 		Status:              StatusPending,

@@ -931,7 +931,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			action_json    JSONB,
 			script_version TEXT NOT NULL DEFAULT '',
 			script_hash    TEXT NOT NULL DEFAULT '',
-			script_version_requested TEXT NOT NULL DEFAULT ''
+			script_version_requested TEXT NOT NULL DEFAULT '',
+			workflow_execution_id TEXT NOT NULL DEFAULT '',
+			workflow_name TEXT NOT NULL DEFAULT ''
 		);`,
 		// Migration for tables created before steward actions (Issue #4625): existing
 		// rows take the 'script' default.
@@ -940,6 +942,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS script_version_requested TEXT NOT NULL DEFAULT '';",
+		// A run started by a workflow script step names its execution (Epic #6900).
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_execution_id TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_name TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_runs_tenant_created ON cfgms_script_runs(tenant_id, created_at DESC);",
 		`CREATE TABLE IF NOT EXISTS cfgms_script_run_jobs (
 			job_id       TEXT PRIMARY KEY,

@@ -496,8 +496,44 @@ func (s *Server) authorizeRunTargetTenants(w http.ResponseWriter, r *http.Reques
 // needs a crossing for a run in a tenant below root (Issue #4665). Callers answer
 // tenantAuthDenied with 404 (not 403) to avoid leaking cross-tenant run existence
 // (Issue #1990), and tenantAuthNeedsCrossing with the crossing challenge.
+//
+// A caller admitted by the workflow permission alone (requireRunPermission) reaches
+// only a run a workflow execution started; any other run is denied like a run of
+// another tenant.
 func (s *Server) runAccess(ctx context.Context, scope ctxkeys.TenantScope, run *controllerrun.RunRecord, route string) tenantAuthDecision {
+	if workflowOnly, _ := ctx.Value(runWorkflowPermissionKey{}).(bool); workflowOnly && run.WorkflowExecutionID == "" {
+		return tenantAuthDenied
+	}
 	return s.tenantAccessForScope(ctx, scope, run.TenantID, route)
+}
+
+// runWorkflowPermissionKey marks a request to one run admitted by the workflow
+// permission rather than the steward script permission.
+type runWorkflowPermissionKey struct{}
+
+// requireRunPermission gates the status, jobs and cancel of one run (Epic #6900). A
+// caller that holds steward:<scriptAction> passes requirePermission for it, as
+// always. A caller that holds only workflow:<workflowAction> passes requirePermission
+// for that instead (every stage: assurance, presence, tenant scope), and runAccess
+// then admits only a run a workflow execution started: the run of a script's
+// one-step workflow is read and cancelled with the workflow permissions in its tenant.
+func (s *Server) requireRunPermission(scriptAction, workflowAction string) func(http.Handler) http.Handler {
+	viaScript := s.requirePermission("steward", scriptAction)
+	viaWorkflow := s.requirePermission("workflow", workflowAction)
+	return func(next http.Handler) http.Handler {
+		script := viaScript(next)
+		wf := viaWorkflow(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runWorkflowPermissionKey{}, true)))
+		}))
+		return permissionGate(func(w http.ResponseWriter, r *http.Request) {
+			p, _ := r.Context().Value(principalContextKey).(*Principal)
+			if !s.hasPermission(p, "steward:"+scriptAction) && s.hasPermission(p, "workflow:"+workflowAction) {
+				wf.ServeHTTP(w, r)
+				return
+			}
+			script.ServeHTTP(w, r)
+		})
+	}
 }
 
 // writeUnsupportedRunShell writes the 400 for a shell outside allowedShells.

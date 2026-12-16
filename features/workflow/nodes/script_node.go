@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -60,6 +61,16 @@ type ScriptStepConfig struct {
 	// secret store at execution time. Secrets are delivered via env vars and
 	// never appear in command-line arguments or script block content.
 	SecretBindings []script.ParamBinding `yaml:"secret_bindings,omitempty" json:"secret_bindings,omitempty"`
+
+	// TargetInput names the run input holding the device selector of a run step
+	// (a script's one-step workflow, workflow.BuildScriptRunWorkflow). The selector
+	// selects devices inside the execution's tenant only and never names a tenant.
+	TargetInput string `yaml:"target_input,omitempty" json:"target_input,omitempty"`
+
+	// ParameterInputs maps a parameter the script version declares to the run input
+	// holding its literal value. A parameter with no value is resolved per device
+	// (DNA binding, dna_path, default) as on a direct run.
+	ParameterInputs map[string]string `yaml:"parameter_inputs,omitempty" json:"parameter_inputs,omitempty"`
 
 	// OnSuccess defines actions to take on successful execution
 	OnSuccess *ScriptActionConfig `yaml:"on_success,omitempty" json:"on_success,omitempty"`
@@ -135,7 +146,19 @@ type ScriptNode struct {
 	// paramBindings reads the admin DNA bindings of a library script's parameters in
 	// a tenant. Nil means no bindings.
 	paramBindings ParamBindingLookup
+	// runs records the run a run step starts (controllerrun.StartScriptStep); a run
+	// step without it refuses to run. origin names the execution that starts it.
+	runs   *controllerrun.Manager
+	origin runStepOrigin
+	// runInputs is the execution's admitted run-input snapshot
+	// (WorkflowExecution.RunInputs): the only source of a run step's targets and
+	// parameter values.
+	runInputs map[string]interface{}
 }
+
+// runStepOrigin is the execution a run step belongs to: its id, its workflow name
+// and who started it, set by the step executor from the execution.
+type runStepOrigin struct{ executionID, workflowName, startedBy string }
 
 // ParamBindingLookup returns the admin-configured DNA key paths bound to a library
 // script's parameters (parameter name to DNA path) in tenantID. A nil map means no
@@ -257,6 +280,9 @@ func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (wor
 	if n.restricted != nil {
 		return n.executeRestricted(ctx, input)
 	}
+	if n.config.readsRunInputs() {
+		return n.executeRunStep(ctx, input)
+	}
 	if n.published {
 		return n.executePublished(ctx, input)
 	}
@@ -371,18 +397,12 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 // Values are never logged.
 func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult) (map[string]map[string]string, error) {
 	var meta *script.ScriptMetadata
-	var bindings map[string]string
 	if vs != nil {
 		meta = vs.Metadata
-		if meta != nil && n.paramBindings != nil {
-			var err error
-			bindings, err = n.paramBindings(ctx, n.tenantID, n.config.ScriptID)
-			if err != nil {
-				scriptNodeLogger.Warn("script parameter bindings could not be read",
-					"script_id", logging.SanitizeLogValue(n.config.ScriptID), "error", logging.SanitizeLogValue(err.Error()))
-				return nil, fmt.Errorf("the parameter bindings of script %q could not be read; nothing was queued", n.config.ScriptID)
-			}
-		}
+	}
+	bindings, err := n.scriptParamBindings(ctx, meta)
+	if err != nil {
+		return nil, err
 	}
 	out := make(map[string]map[string]string, len(devices))
 	for _, d := range devices {
@@ -393,6 +413,22 @@ func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.Version
 		out[d.ID] = resolved
 	}
 	return out, nil
+}
+
+// scriptParamBindings reads the admin DNA bindings of the step's library script in
+// the execution's tenant, the record a direct run reads. A step with no script
+// metadata or no lookup has none; a failed lookup is an error, so nothing is queued.
+func (n *ScriptNode) scriptParamBindings(ctx context.Context, meta *script.ScriptMetadata) (map[string]string, error) {
+	if meta == nil || n.paramBindings == nil {
+		return nil, nil
+	}
+	bindings, err := n.paramBindings(ctx, n.tenantID, n.config.ScriptID)
+	if err != nil {
+		scriptNodeLogger.Warn("script parameter bindings could not be read",
+			"script_id", logging.SanitizeLogValue(n.config.ScriptID), "error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("the parameter bindings of script %q could not be read; nothing was queued", n.config.ScriptID)
+	}
+	return bindings, nil
 }
 
 // pinRecord is what a step's output says about the library object its queued
@@ -987,11 +1023,8 @@ func (n *ScriptNode) executePublished(ctx context.Context, input workflow.NodeIn
 	if err := n.checkPublishedConfig(); err != nil {
 		return refuseStep(err)
 	}
-	vs, err := n.readLibraryScript(n.repository.(script.TenantScriptResolver))
+	vs, err := n.readPublishedScript()
 	if err != nil {
-		return refuseStep(err)
-	}
-	if err := n.checkPublishedBinding(vs); err != nil {
 		return refuseStep(err)
 	}
 	devices, err := n.resolveRestrictedDevices(ctx)
@@ -1069,6 +1102,19 @@ func (n *ScriptNode) readLibraryScript(resolver script.TenantScriptResolver) (*s
 	vs, err := resolver.GetForTenant(n.libraryTenantID(), n.config.ScriptID, n.config.ScriptVersion)
 	if err != nil || vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
 		return nil, fmt.Errorf("script %q version %q could not be read from the tenant's library; nothing was queued", n.config.ScriptID, n.config.ScriptVersion)
+	}
+	return vs, nil
+}
+
+// readPublishedScript reads the step's library version and refuses it unless the
+// verified Publication binds it (checkPublishedBinding).
+func (n *ScriptNode) readPublishedScript() (*script.VersionedScript, error) {
+	vs, err := n.readLibraryScript(n.repository.(script.TenantScriptResolver))
+	if err != nil {
+		return nil, err
+	}
+	if err := n.checkPublishedBinding(vs); err != nil {
+		return nil, err
 	}
 	return vs, nil
 }
@@ -1175,6 +1221,7 @@ func (n *ScriptNode) SetResultWaitTimeout(d time.Duration) {
 
 // ScriptStepExecutor executes script workflow steps
 type ScriptStepExecutor struct {
+	runs             *controllerrun.Manager
 	paramBindings    ParamBindingLookup
 	repository       script.ScriptRepository
 	monitor          *script.ExecutionMonitor
@@ -1289,6 +1336,12 @@ func (e *ScriptStepExecutor) SetParamBindingLookup(l ParamBindingLookup) {
 	e.paramBindings = l
 }
 
+// SetRunManager sets the run manager a run step records its run in; without one a
+// run step refuses to run.
+func (e *ScriptStepExecutor) SetRunManager(m *controllerrun.Manager) {
+	e.runs = m
+}
+
 // SetFleetQuery sets the fleet query implementation propagated to created script nodes.
 func (e *ScriptStepExecutor) SetFleetQuery(q fleet.FleetQuery) {
 	e.fleetQuery = q
@@ -1328,6 +1381,7 @@ func checkRestrictedStep(step workflow.Step, execution *workflow.WorkflowExecuti
 // execution, never from step.Config.
 func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *workflow.WorkflowExecution) {
 	node.SetWorkflowListVersion(execution.PermissionListVersion())
+	node.runs, node.origin, node.runInputs = e.runs, runStepOriginOf(execution), execution.RunInputs
 	if execution.Restricted == nil {
 		if execution.PublicationVerified {
 			node.SetPublishedFrom(execution.DefinitionTenant(), execution.PublishedScripts)
@@ -1340,10 +1394,15 @@ func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *wo
 }
 
 // publishRestrictedResult makes a restricted step's output a variable of the run,
-// <step>_result, which the steps after it read.
+// <step>_result, which the steps after it read. A run step's run id becomes the
+// variable run_id, so a client polling the execution finds the run to read and
+// cancel through /api/v1/runs/{run_id}; no other step sets it from its output.
 func publishRestrictedResult(step workflow.Step, execution *workflow.WorkflowExecution, output workflow.NodeOutput) {
 	if execution.Restricted != nil && output.Data != nil {
 		execution.SetVariable(step.Name+"_result", output.Data)
+	}
+	if runID, ok := output.Data["run_id"].(string); ok && isRunStep(step) {
+		execution.SetVariable("run_id", runID)
 	}
 }
 
@@ -1413,42 +1472,10 @@ func parseScriptStepConfig(configMap map[string]interface{}) (*ScriptStepConfig,
 
 	// Parse device_filter into fleet.Filter
 	if df, ok := configMap["device_filter"].(map[string]interface{}); ok {
-		filter := &fleet.Filter{}
-		if v, ok := df["tenant_id"].(string); ok {
-			filter.TenantID = v
-		}
-		if v, ok := df["os"].(string); ok {
-			filter.OS = v
-		}
-		if v, ok := df["platform"].(string); ok {
-			filter.Platform = v
-		}
-		if v, ok := df["architecture"].(string); ok {
-			filter.Architecture = v
-		}
-		if v, ok := df["status"].(string); ok {
-			filter.Status = v
-		}
-		if v, ok := df["hostname"].(string); ok {
-			filter.Hostname = v
-		}
-		if rawTags, ok := df["tags"].([]interface{}); ok {
-			filter.Tags = make([]string, 0, len(rawTags))
-			for _, t := range rawTags {
-				if s, ok := t.(string); ok {
-					filter.Tags = append(filter.Tags, s)
-				}
-			}
-		}
-		if rawAttrs, ok := df["dna_attributes"].(map[string]interface{}); ok {
-			filter.DNAAttributes = make(map[string]string, len(rawAttrs))
-			for k, v := range rawAttrs {
-				if s, ok := v.(string); ok {
-					filter.DNAAttributes[k] = s
-				}
-			}
-		}
-		config.DeviceFilter = filter
+		config.DeviceFilter = parseDeviceFilter(df)
+	}
+	if err := parseRunInputConfig(configMap, config); err != nil {
+		return nil, err
 	}
 
 	// Parse timeout duration
@@ -1496,4 +1523,53 @@ func parseScriptStepConfig(configMap map[string]interface{}) (*ScriptStepConfig,
 	}
 
 	return config, nil
+}
+
+// parseDeviceFilter converts a step's device_filter mapping to a fleet.Filter. A
+// value of the wrong type is ignored, as for every other key of the step config.
+func parseDeviceFilter(df map[string]interface{}) *fleet.Filter {
+	filter := &fleet.Filter{}
+	for key, dst := range map[string]*string{
+		"tenant_id": &filter.TenantID, "os": &filter.OS, "platform": &filter.Platform,
+		"architecture": &filter.Architecture, "status": &filter.Status, "hostname": &filter.Hostname,
+	} {
+		if v, ok := df[key].(string); ok {
+			*dst = v
+		}
+	}
+	filter.Tags = stringList(df["tags"])
+	filter.DNAAttributes = stringMap(df["dna_attributes"])
+	return filter
+}
+
+// stringList returns the string items of raw when it is a list (non-nil, possibly
+// empty), else nil.
+func stringList(raw interface{}) []string {
+	items, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// stringMap returns the string values of raw when it is a mapping (non-nil,
+// possibly empty), else nil.
+func stringMap(raw interface{}) map[string]string {
+	m, ok := raw.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
 }

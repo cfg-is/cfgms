@@ -1871,6 +1871,7 @@ func (s *Server) SetWorkflowHandler(h *WorkflowHandler) {
 	h.SetFanoutTargetResolution(s.selectFanoutTargets, s.fanoutTargetStillAllowed)
 	// Epic #6900: every manual run start passes the one start check.
 	h.SetRunStartCheck(s.authorizeRunStart)
+	h.SetScriptRunContentCheck(s.checkScriptRunContent)
 	// ADR-036 Amendment 3: the trigger manager checks and audits every set-up.
 	s.installTriggerSetup(h)
 	workflowRouter := s.apiRouter.PathPrefix("/workflows").Subrouter()
