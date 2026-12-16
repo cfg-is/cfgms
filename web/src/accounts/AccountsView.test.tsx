@@ -12,6 +12,13 @@ import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import AccountsView from './AccountsView.tsx'
 import { withSessionProbe } from '../test/sessionProbe.ts'
+import {
+  VECTOR_FINGERPRINT,
+  VECTOR_TEXT,
+  newTestSigner,
+  payloadFields,
+  signedRequest,
+} from './enrollmentRequest.testdata.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -1846,5 +1853,332 @@ describe('AccountsView — per-action presence tap (Issue #6408, ADR-021 Amendme
     const deletes = () => callsTo('DELETE', (u) => u === '/api/v1/accounts/fleet-admin')
     await waitFor(() => expect(deletes()).toHaveLength(1))
     expectTapFree(deletes())
+  })
+})
+
+// ── Agent enrollment request on account create (ADR-021 Amendment 14) ─────────
+
+describe('AccountsView — agent enrollment request', () => {
+  function keyCreateResponse(extra: Record<string, unknown> = {}) {
+    return new Response(
+      JSON.stringify({
+        data: {
+          id: 'acc-agent',
+          username: 'agent-01',
+          tenant_id: 'default',
+          permissions: [],
+          created_at: '2026-01-01T00:00:00Z',
+          has_outstanding_enrollment_link: false,
+          enrollment_key: {
+            fingerprint: VECTOR_FINGERPRINT,
+            credential_id: 'Y3JlZC1pZC0wMTIzNDU2Nzg5',
+            approved_at: '2026-01-01T00:00:00Z',
+            expires_at: '2026-01-02T00:00:00Z',
+          },
+          ...extra,
+        },
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    )
+  }
+
+  function stubCreate(response: () => Response) {
+    fetchMock.mockImplementation((url, init) => {
+      if (String(url) === '/api/v1/accounts' && init?.method === 'POST') return Promise.resolve(response())
+      return Promise.resolve(makeAccountsResponse([]))
+    })
+  }
+
+  async function openCreate() {
+    renderAccountsView()
+    await waitFor(() => expect(screen.getByTestId('toggle-create-btn')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('toggle-create-btn'))
+  }
+
+  function paste(text: string) {
+    fireEvent.change(screen.getByTestId('account-enrollment-request-input'), { target: { value: text } })
+  }
+
+  function postBody(): Record<string, unknown> {
+    const call = fetchMock.mock.calls.find(([u, i]) => String(u) === '/api/v1/accounts' && i?.method === 'POST')
+    return JSON.parse(call![1]!.body as string) as Record<string, unknown>
+  }
+
+  it('shows the fingerprint and the compare-on-the-agent-host line after a paste', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+    )
+    expect(screen.getByTestId('account-enrollment-request-summary')).toHaveTextContent(/compare.*agent host/i)
+  })
+
+  it('fills an empty username from the request account', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+  })
+
+  it('loads a text file into the request box', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    const file = new File([VECTOR_TEXT], 'request.txt', { type: 'text/plain' })
+    fireEvent.change(screen.getByTestId('account-enrollment-request-file'), { target: { files: [file] } })
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+    )
+    expect(screen.getByTestId('account-enrollment-request-input')).toHaveValue(VECTOR_TEXT)
+  })
+
+  it('refuses a file over the 8192-byte bound the controller applies before removing white space', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    const file = new File(['x'.repeat(8193)], 'big.txt', { type: 'text/plain' })
+    fireEvent.change(screen.getByTestId('account-enrollment-request-file'), { target: { files: [file] } })
+    await waitFor(() => expect(screen.getByTestId('account-enrollment-request-upload-error')).toBeInTheDocument())
+    expect(screen.getByTestId('account-enrollment-request-upload-error')).toHaveTextContent('8192 bytes')
+    expect(screen.getByTestId('account-enrollment-request-input')).toHaveValue('')
+  })
+
+  it('loads a file of exactly 8192 bytes (a request padded with white space)', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    const text = VECTOR_TEXT + '\n'.repeat(8192 - VECTOR_TEXT.length)
+    const file = new File([text], 'request', { type: '' })
+    expect(file.size).toBe(8192)
+    fireEvent.change(screen.getByTestId('account-enrollment-request-file'), { target: { files: [file] } })
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+    )
+    expect(screen.queryByTestId('account-enrollment-request-upload-error')).not.toBeInTheDocument()
+  })
+
+  it('accepts any file type and says the file must be plain UTF-8 text', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    expect(screen.getByTestId('account-enrollment-request-file')).not.toHaveAttribute('accept')
+    expect(screen.getByTestId('account-enrollment-request-file-hint')).toHaveTextContent(/plain UTF-8 text/)
+  })
+
+  it('shows a plain error for a malformed request and does not echo it', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste('<img src=x onerror=alert(1)>')
+    await waitFor(() => expect(screen.getByTestId('account-enrollment-request-error')).toBeInTheDocument())
+    expect(screen.getByTestId('account-enrollment-request-error')).not.toHaveTextContent('onerror')
+    expect(document.querySelector('img')).toBeNull()
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'agent-01' } })
+    fireEvent.click(screen.getByTestId('account-save-btn'))
+    expect(screen.getByTestId('account-save-error')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'POST')).toBe(false)
+  })
+
+  it('blocks submit when the username differs from the request account', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'someone-else' } })
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByTestId('account-enrollment-request-mismatch')).toBeInTheDocument())
+    expect(screen.getByLabelText(/username/i)).toHaveValue('someone-else')
+    expect(screen.getByTestId('account-save-btn')).toBeEnabled()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    expect(screen.getByTestId('account-save-error')).toHaveTextContent(
+      'The username must match the account named in the enrollment request.',
+    )
+    expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'POST')).toBe(false)
+  })
+
+  it('clears an autofilled username when the request is cleared', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    paste('')
+    expect(screen.getByLabelText(/username/i)).toHaveValue('')
+  })
+
+  it('keeps a username the admin edited after autofill when the request is cleared', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'agent-01x' } })
+    paste(' \n')
+    expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01x')
+  })
+
+  it('keeps a username the admin typed before pasting when the request is cleared', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'agent-01' } })
+    paste(VECTOR_TEXT)
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+    )
+    paste('')
+    expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01')
+  })
+
+  it('replaces an autofilled username when a request for another account is pasted', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    const signer = await newTestSigner()
+    paste(await signedRequest(signer, JSON.stringify(payloadFields(signer, { account: 'agent-02' }))))
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-02'))
+    expect(screen.queryByTestId('account-enrollment-request-mismatch')).not.toBeInTheDocument()
+  })
+
+  it('submits enrollment_request and shows the approved key with no link section', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+    expect(postBody()).toMatchObject({ username: 'agent-01', enrollment_request: VECTOR_TEXT })
+    expect(screen.getByTestId('approved-key-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT)
+    expect(screen.getByTestId('approved-key-no-link')).toHaveTextContent(/no enrollment link/i)
+    expect(screen.queryByTestId('approved-key-mismatch')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('approved-key-pending')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('enrollment-link-value')).not.toBeInTheDocument()
+  })
+
+  it('warns when the controller approved a key other than the one in the request shown', async () => {
+    stubCreate(() =>
+      keyCreateResponse({
+        enrollment_key: {
+          fingerprint: 'AAAA-BBBB-CCCC-DDDD',
+          credential_id: 'Y3JlZA',
+          approved_at: '2026-01-01T00:00:00Z',
+          expires_at: '2026-01-02T00:00:00Z',
+        },
+      }),
+    )
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+    expect(screen.getByTestId('approved-key-fingerprint')).toHaveTextContent('AAAA-BBBB-CCCC-DDDD')
+    const warning = screen.getByTestId('approved-key-mismatch')
+    expect(warning).toHaveAttribute('role', 'alert')
+    expect(warning).toHaveTextContent(/differs from the key in the request shown/)
+    expect(warning).toHaveTextContent(VECTOR_FINGERPRINT)
+    expect(warning).toHaveTextContent(/revoke the approved key for agent-01/)
+  })
+
+  it('says the account may have been created and refreshes the list when the result is unusable', async () => {
+    stubCreate(() => keyCreateResponse({ enrollment_key: undefined }))
+    await openCreate()
+    const listGets = () =>
+      fetchMock.mock.calls.filter(([u, i]) => String(u) === '/api/v1/accounts' && (i?.method ?? 'GET') === 'GET').length
+    await waitFor(() => expect(listGets()).toBeGreaterThan(0))
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    const before = listGets()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('account-save-error')).toHaveTextContent(/may have been created/i))
+    expect(screen.getByTestId('account-save-error')).toHaveTextContent(/check the account list/i)
+    await waitFor(() => expect(listGets()).toBe(before + 1))
+    expect(screen.queryByTestId('approved-key-panel')).not.toBeInTheDocument()
+  })
+
+  it('does not refresh the list for a create the controller refused', async () => {
+    stubCreate(
+      () =>
+        new Response(JSON.stringify({ error: { message: 'Invalid enrollment request' } }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    )
+    await openCreate()
+    const listGets = () =>
+      fetchMock.mock.calls.filter(([u, i]) => String(u) === '/api/v1/accounts' && (i?.method ?? 'GET') === 'GET').length
+    await waitFor(() => expect(listGets()).toBeGreaterThan(0))
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    const before = listGets()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('account-save-error')).toHaveTextContent('Invalid enrollment request'))
+    expect(screen.getByTestId('account-save-error')).not.toHaveTextContent(/may have been created/i)
+    expect(listGets()).toBe(before)
+  })
+
+  it('words an existing pending key as such when no request was submitted', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'agent-01' } })
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+    expect(postBody()).not.toHaveProperty('enrollment_request')
+    expect(screen.getByTestId('approved-key-pending')).toHaveTextContent(/already holds an approved key/)
+    expect(screen.getByTestId('approved-key-pending')).toHaveTextContent(/No new key was approved/)
+    expect(screen.getByTestId('approved-key-panel')).not.toHaveTextContent(/created\. Key approved/)
+    expect(screen.queryByTestId('approved-key-mismatch')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+  })
+
+  it('does not show a link the controller returned for a key request', async () => {
+    stubCreate(() => keyCreateResponse({ enrollment_magic_link: 'deadbeefdeadbeef' }))
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('account-save-error')).toBeInTheDocument())
+    expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('deadbeefdeadbeef')
+  })
+
+  it('keeps the person-account link behaviour without a request', async () => {
+    stubCreate(() => makeCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'fleet-admin' } })
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('enrollment-link-panel')).toBeInTheDocument())
+    expect(postBody()).not.toHaveProperty('enrollment_request')
+    expect(screen.queryByTestId('approved-key-panel')).not.toBeInTheDocument()
+  })
+
+  it('lists an approved key on the account row', async () => {
+    fetchMock.mockResolvedValue(
+      makeAccountsResponse([
+        makeAccount({
+          username: 'agent-01',
+          enrollment_key: {
+            fingerprint: VECTOR_FINGERPRINT,
+            credential_id: 'Y3JlZA',
+            approved_at: '2026-01-01T00:00:00Z',
+            expires_at: '2026-01-02T00:00:00Z',
+          },
+        }),
+        makeAccount({ id: 'acc-2', username: 'plain' }),
+      ]),
+    )
+    renderAccountsView()
+    await waitFor(() => expect(screen.getAllByTestId('account-row')).toHaveLength(2))
+    const keys = screen.getAllByTestId('account-enrollment-key')
+    expect(keys).toHaveLength(1)
+    expect(keys[0]).toHaveTextContent(`Key approved, fingerprint ${VECTOR_FINGERPRINT}`)
   })
 })
