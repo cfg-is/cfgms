@@ -65,7 +65,7 @@ A histogram is exported as `<name>_bucket` (with an `le` label, cumulative, plus
 | `outcome` | `cfgms_command_completion_seconds` | `completed`, `failed`, `timeout` |
 | `outcome` | `cfgms_osquery_queries_total` | `ok`, `partial`, `failed` |
 | `result` | `cfgms_osquery_steward_results_total` | `steward_ok`, `steward_failed` |
-| `route_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `accounts`, `alerts`, `api-keys`, `audit`, `automation`, `billing`, `cases`, `certificates`, `cli-login`, `cli-presence`, `cluster`, `clusters`, `commands`, `compliance`, `config`, `configs`, `credential-renewal`, `credential-requests`, `directory`, `enrolment-tokens`, `entities`, `fleet`, `ha`, `health`, `hyperv`, `installer`, `jobs`, `modules`, `monitoring`, `notifications`, `operator-payload`, `osquery`, `public`, `rbac`, `ready`, `register`, `registration`, `reports`, `rollback`, `roles`, `rollout`, `rollout-credentials`, `rollout-settings`, `runs`, `scripts`, `sessions`, `signing-credential`, `stewards`, `tenant-crossings`, `tenants`, `terminal`, `triggers`, `web`, `webauthn`, `webhooks`, `workflows`, `static`, `other`. The first segment after `/api/v1` of the matched route when it is in this set (every value but `static` and `other`), `static` for the web application fallback route, and `other` for every route outside the set, an unmatched path and a method mismatch |
+| `route_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `accounts`, `alerts`, `api-keys`, `audit`, `automation`, `billing`, `cases`, `certificates`, `cli-login`, `cli-presence`, `cluster`, `clusters`, `commands`, `compliance`, `config`, `configs`, `credential-renewal`, `credential-requests`, `directory`, `enrolment-tokens`, `entities`, `fleet`, `ha`, `health`, `hyperv`, `installer`, `jobs`, `launcher-rollout`, `modules`, `monitoring`, `notifications`, `operator-payload`, `osquery`, `public`, `rbac`, `ready`, `register`, `registration`, `reports`, `rollback`, `roles`, `rollout`, `rollout-credentials`, `rollout-settings`, `runs`, `scripts`, `sessions`, `signing-credential`, `stewards`, `tenant-crossings`, `tenants`, `terminal`, `triggers`, `web`, `webauthn`, `webhooks`, `workflows`, `static`, `other`. The first segment after `/api/v1` of the matched route when it is in this set (every value but `static` and `other`), `static` for the web application fallback route, and `other` for every route outside the set, an unmatched path and a method mismatch |
 | `status_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `2xx`, `3xx`, `4xx`, `5xx` |
 | `revision` | `cfgms_build_info` | A hex commit id, optionally suffixed `-dirty`, or `unknown`; any other build value is exported as `unknown` |
 | `version` | `cfgms_build_info` | The controller version string |
@@ -226,8 +226,8 @@ The response is `201` with `id`, `time`, `kind`, `revision`, `principal`,
 caller. `monitoring:write-markers` requires a strong-assurance session or an
 API key.
 
-The controller itself writes six more marker kinds for rollout and upgrade
-events. `POST /api/v1/monitoring/markers` does not accept them:
+The controller itself writes nine more marker kinds for rollout, upgrade and
+launcher rollout events. `POST /api/v1/monitoring/markers` does not accept them:
 
 | Kind | Written when |
 |---|---|
@@ -237,13 +237,17 @@ events. `POST /api/v1/monitoring/markers` does not accept them:
 | `rollout_auto_halted` | The controller halts a rollout on its own |
 | `upgrade_dispatched` | A steward upgrade is dispatched |
 | `upgrade_rolled_back` | A steward upgrade is rolled back |
+| `launcher_rollout_started` | A launcher version is declared on a steward or tenant |
+| `launcher_rollout_halted` | A launcher declaration is removed |
+| `launcher_rolled_back` | An older launcher version is declared with the launcher downgrade authorized |
 
 These are written under the system tenant for every rollout, including a
 tenant-scoped one, which also writes its audit event under the owning tenant.
 A marker carries only the revision, the principal and the rollout or upgrade
-identifier. The audit action name of an upgrade event
-(`steward_upgrade_dispatched`) differs from its marker kind; this page lists
-marker kinds.
+identifier, or for a launcher rollout the target (`steward/<id>` or
+`tenant/<id>`). The audit action name of an upgrade event
+(`steward_upgrade_dispatched`) differs from its marker kind; a launcher rollout
+event's audit action and marker kind are the same. This page lists marker kinds.
 
 `GET /api/v1/monitoring/markers` lists markers oldest first, with optional
 `since` and `until` (RFC 3339, inclusive) and `kind` (lowercase letters, digits

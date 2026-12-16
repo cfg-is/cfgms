@@ -40,10 +40,37 @@ func NewManagerWithStorageManager(storageManager *interfaces.StorageManager) *Ma
 
 // StoreConfiguration stores a configuration in the persistent storage
 func (m *Manager) StoreConfiguration(ctx context.Context, tenantID, stewardID string, config interface{}) error {
+	configEntry, err := newStewardConfigEntry(tenantID, stewardID, config)
+	if err != nil {
+		return err
+	}
+
+	// Store configuration using ConfigStore interface
+	return m.configStore.StoreConfig(ctx, configEntry)
+}
+
+// UpdateConfiguration stores config for a steward as StoreConfiguration does, but reads
+// and writes the steward's document inside cfgconfig.AtomicUpdate, so a concurrent
+// write to the same document is never lost. prepare is called with the entry stored now
+// (nil when there is none) before config is marshalled: it may adjust config, or return
+// an error, which aborts the write and is returned as is. prepare may run more than once.
+func (m *Manager) UpdateConfiguration(ctx context.Context, tenantID, stewardID string, config interface{}, prepare func(current *cfgconfig.ConfigEntry) error) error {
+	key := &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "stewards", Name: stewardID}
+	return cfgconfig.AtomicUpdate(ctx, m.configStore, key, func(current *cfgconfig.ConfigEntry) (*cfgconfig.ConfigEntry, error) {
+		if err := prepare(current); err != nil {
+			return nil, err
+		}
+		return newStewardConfigEntry(tenantID, stewardID, config)
+	})
+}
+
+// newStewardConfigEntry is the entry StoreConfiguration and UpdateConfiguration store
+// for a steward's own configuration document.
+func newStewardConfigEntry(tenantID, stewardID string, config interface{}) (*cfgconfig.ConfigEntry, error) {
 	// Marshal configuration to YAML for human-readable storage
 	configData, err := yaml.Marshal(config)
 	if err != nil {
-		return fmt.Errorf("failed to marshal configuration to YAML: %w", err)
+		return nil, fmt.Errorf("failed to marshal configuration to YAML: %w", err)
 	}
 
 	// Calculate checksum for data integrity
@@ -66,9 +93,7 @@ func (m *Manager) StoreConfiguration(ctx context.Context, tenantID, stewardID st
 		Source:    "cfgms-controller",
 		Tags:      []string{"steward-config"},
 	}
-
-	// Store configuration using ConfigStore interface
-	return m.configStore.StoreConfig(ctx, configEntry)
+	return configEntry, nil
 }
 
 // GetConfiguration retrieves a configuration from persistent storage
@@ -134,6 +159,15 @@ func (m *Manager) DeleteConfiguration(ctx context.Context, tenantID, stewardID s
 	}
 
 	return m.configStore.DeleteConfig(ctx, configKey)
+}
+
+// DeleteConfigurationIf deletes a steward's configuration document if check, called
+// with the entry stored now, returns nil. The check and the delete are one atomic step
+// (cfgconfig.AtomicDelete). An absent document is cfgconfig.ErrConfigNotFound; a read
+// failure or check's error is returned and nothing is deleted.
+func (m *Manager) DeleteConfigurationIf(ctx context.Context, tenantID, stewardID string, check func(current *cfgconfig.ConfigEntry) error) error {
+	key := &cfgconfig.ConfigKey{TenantID: tenantID, Namespace: "stewards", Name: stewardID}
+	return cfgconfig.AtomicDelete(ctx, m.configStore, key, check)
 }
 
 // ListConfigurations lists all configurations for a tenant

@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/audit"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
@@ -103,63 +104,17 @@ func (s *Server) handlePutTenantRebootWindow(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Read-modify-write: preserve any existing fields in the stored config doc.
-	storedCfg := &stewardtypes.StewardConfig{}
-	existing, getErr := configStore.GetConfig(r.Context(), configKey)
-	if getErr != nil && !errors.Is(getErr, cfgconfig.ErrConfigNotFound) {
-		s.logger.Error("Failed to read existing tenant config",
-			"tenant_id", logging.SanitizeLogValue(tenantID),
-			"error", logging.SanitizeLogValue(getErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read existing config", "INTERNAL_ERROR")
-		return
-	}
-	if existing != nil {
-		if parseErr := yaml.Unmarshal(existing.Data, storedCfg); parseErr != nil {
-			// An unparsable document must not be replaced: that would drop every other field.
-			s.logger.Error("Existing tenant config is unparsable; refusing to overwrite",
-				"tenant_id", logging.SanitizeLogValue(tenantID),
-				"error", logging.SanitizeLogValue(parseErr.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read existing config", "INTERNAL_ERROR")
-			return
+	storedCfg, _, ok := s.modifyLevelConfig(w, r, configStore, levelConfigWrite{
+		key: configKey, actorID: principal.ID, source: "reboot-window-admin",
+		target: "tenant/" + tenantID,
+	}, func(cfg *stewardtypes.StewardConfig) (bool, error) {
+		cfg.Steward.RebootWindow = parsed
+		if req.TenantDefaultTimezone != "" {
+			cfg.Steward.TenantDefaultTimezone = req.TenantDefaultTimezone
 		}
-	}
-
-	storedCfg.Steward.RebootWindow = parsed
-	if req.TenantDefaultTimezone != "" {
-		storedCfg.Steward.TenantDefaultTimezone = req.TenantDefaultTimezone
-	}
-
-	data, marshalErr := yaml.Marshal(storedCfg)
-	if marshalErr != nil {
-		s.logger.Error("Failed to marshal updated config",
-			"tenant_id", logging.SanitizeLogValue(tenantID),
-			"error", logging.SanitizeLogValue(marshalErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to store config", "INTERNAL_ERROR")
-		return
-	}
-
-	now := time.Now().UTC()
-	checksum := fmt.Sprintf("%x", sha256.Sum256(data))
-	entry := &cfgconfig.ConfigEntry{
-		Key:       configKey,
-		Data:      data,
-		Format:    cfgconfig.ConfigFormatYAML,
-		Checksum:  checksum,
-		CreatedAt: now,
-		UpdatedAt: now,
-		CreatedBy: principal.ID,
-		UpdatedBy: principal.ID,
-		Source:    "reboot-window-admin",
-	}
-	if existing != nil {
-		entry.CreatedAt = existing.CreatedAt
-		entry.CreatedBy = existing.CreatedBy
-	}
-
-	if storeErr := configStore.StoreConfig(r.Context(), entry); storeErr != nil {
-		s.logger.Error("Failed to store reboot_window config",
-			"tenant_id", logging.SanitizeLogValue(tenantID),
-			"error", logging.SanitizeLogValue(storeErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to store config", "INTERNAL_ERROR")
+		return true, nil
+	})
+	if !ok {
 		return
 	}
 
@@ -279,67 +234,14 @@ func (s *Server) handlePutStewardRebootWindow(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	configKey := &cfgconfig.ConfigKey{
-		TenantID:  stewardTenant,
-		Namespace: "stewards",
-		Name:      stewardID,
-	}
-
 	// Read-modify-write: preserve any existing steward-level fields.
-	storedCfg := &stewardtypes.StewardConfig{}
-	existing, getErr := configStore.GetConfig(r.Context(), configKey)
-	if getErr != nil && !errors.Is(getErr, cfgconfig.ErrConfigNotFound) {
-		s.logger.Error("Failed to read existing steward config",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(getErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read existing config", "INTERNAL_ERROR")
-		return
-	}
-	if existing != nil {
-		if parseErr := yaml.Unmarshal(existing.Data, storedCfg); parseErr != nil {
-			// An unparsable document must not be replaced: that would drop every other field.
-			s.logger.Error("Existing steward config is unparsable; refusing to overwrite",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(parseErr.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read existing config", "INTERNAL_ERROR")
-			return
-		}
-	}
-
-	storedCfg.Steward.RebootWindow = parsed
-
-	data, marshalErr := yaml.Marshal(storedCfg)
-	if marshalErr != nil {
-		s.logger.Error("Failed to marshal steward config",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(marshalErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to store config", "INTERNAL_ERROR")
-		return
-	}
-
-	now := time.Now().UTC()
-	checksum := fmt.Sprintf("%x", sha256.Sum256(data))
-	entry := &cfgconfig.ConfigEntry{
-		Key:       configKey,
-		Data:      data,
-		Format:    cfgconfig.ConfigFormatYAML,
-		Checksum:  checksum,
-		CreatedAt: now,
-		UpdatedAt: now,
-		CreatedBy: principal.ID,
-		UpdatedBy: principal.ID,
-		Source:    "reboot-window-admin",
-	}
-	if existing != nil {
-		entry.CreatedAt = existing.CreatedAt
-		entry.CreatedBy = existing.CreatedBy
-	}
-
-	if storeErr := configStore.StoreConfig(r.Context(), entry); storeErr != nil {
-		s.logger.Error("Failed to store steward reboot_window",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(storeErr.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to store config", "INTERNAL_ERROR")
+	if _, _, ok := s.modifyLevelConfig(w, r, configStore, levelConfigWrite{
+		key: stewardLevelConfigKey(stewardTenant, stewardID), actorID: principal.ID, source: "reboot-window-admin",
+		target: "steward/" + stewardID,
+	}, func(cfg *stewardtypes.StewardConfig) (bool, error) {
+		cfg.Steward.RebootWindow = parsed
+		return true, nil
+	}); !ok {
 		return
 	}
 
@@ -594,4 +496,164 @@ func (s *Server) recordRebootWindowAuditEvent(ctx context.Context, tenantID, res
 			"resource_id", logging.SanitizeLogValue(resourceID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
+}
+
+// errLevelConfigUnparsable is returned by readLevelConfig when a stored document does
+// not parse as a StewardConfig. Such a document is never replaced: that would drop
+// every other field stored at that level.
+var errLevelConfigUnparsable = errors.New("stored config document is unparsable")
+
+// stewardLevelConfigKey is the key of a steward's own config document, the one the
+// inheritance resolver applies last (device level).
+func stewardLevelConfigKey(stewardTenant, stewardID string) *cfgconfig.ConfigKey {
+	return &cfgconfig.ConfigKey{TenantID: stewardTenant, Namespace: "stewards", Name: stewardID}
+}
+
+// readLevelConfig returns the config document stored under key and its parsed form.
+// A document that does not exist is (nil, empty config, nil). A read failure is
+// returned as is; a document that does not parse is errLevelConfigUnparsable.
+func readLevelConfig(ctx context.Context, store cfgconfig.ConfigStore, key *cfgconfig.ConfigKey) (*cfgconfig.ConfigEntry, *stewardtypes.StewardConfig, error) {
+	cfg := &stewardtypes.StewardConfig{}
+	existing, err := store.GetConfig(ctx, key)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return nil, cfg, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := yaml.Unmarshal(existing.Data, cfg); err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", errLevelConfigUnparsable, err)
+	}
+	return existing, cfg, nil
+}
+
+// levelConfigWrite names one read-modify-write of the config document stored at one
+// level: a tenant's policy document or a steward's own document.
+type levelConfigWrite struct {
+	key     *cfgconfig.ConfigKey
+	actorID string
+	// source is recorded as the entry's Source.
+	source string
+	// target names the level in log lines (e.g. "steward/<id>"); it is sanitized.
+	target string
+}
+
+// levelConfigRefusal is returned by a modifyLevelConfig mutation to refuse the write
+// with a client error. Its message is sent to the client as is, so it names nothing
+// internal.
+type levelConfigRefusal struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *levelConfigRefusal) Error() string { return e.message }
+
+// errLevelConfigUnchanged aborts an atomic update whose mutation changed nothing, so
+// nothing is stored.
+var errLevelConfigUnchanged = errors.New("level config unchanged")
+
+// modifyLevelConfig reads the document stored under wr.key, applies mutate to it and
+// stores the result, so every field mutate does not touch is kept. The document's
+// creation stamp is kept too. The read and the store run inside the config store's
+// atomic update (cfgconfig.AtomicUpdate), so two writes to the same level never lose
+// each other's fields; mutate may run more than once and must not keep state between
+// runs other than what it returns.
+//
+// mutate reports whether it changed anything; when it did not, nothing is stored and
+// changed is false. A *levelConfigRefusal from mutate is written as that client error and
+// nothing is stored. A document that cannot be read or parsed is never replaced. On
+// failure it writes the response and returns ok=false; on success it returns the config
+// as stored (or as found, when nothing changed).
+func (s *Server) modifyLevelConfig(w http.ResponseWriter, r *http.Request, store cfgconfig.ConfigStore, wr levelConfigWrite, mutate func(*stewardtypes.StewardConfig) (bool, error)) (cfg *stewardtypes.StewardConfig, changed bool, ok bool) {
+	err := cfgconfig.AtomicUpdate(r.Context(), store, wr.key, func(current *cfgconfig.ConfigEntry) (*cfgconfig.ConfigEntry, error) {
+		var next *cfgconfig.ConfigEntry
+		var err error
+		cfg, next, err = nextLevelConfigEntry(current, wr, mutate)
+		return next, err
+	})
+	switch {
+	case err == nil:
+		return cfg, true, true
+	case errors.Is(err, errLevelConfigUnchanged):
+		return cfg, false, true
+	}
+	var refusal *levelConfigRefusal
+	if errors.As(err, &refusal) {
+		s.writeErrorResponse(w, refusal.status, refusal.message, refusal.code)
+		return nil, false, false
+	}
+	msg := "Failed to store config document"
+	if errors.Is(err, errLevelConfigUnparsable) {
+		msg = "Existing config document is unparsable; refusing to overwrite"
+	}
+	s.logger.Error(msg,
+		"target", logging.SanitizeLogValue(wr.target),
+		"namespace", logging.SanitizeLogValue(wr.key.Namespace),
+		"error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to store config", "INTERNAL_ERROR")
+	return nil, false, false
+}
+
+// nextLevelConfigEntry parses current (nil when nothing is stored), applies mutate and
+// returns the parsed config and the entry to store. It returns errLevelConfigUnchanged
+// when mutate changed nothing.
+func nextLevelConfigEntry(current *cfgconfig.ConfigEntry, wr levelConfigWrite, mutate func(*stewardtypes.StewardConfig) (bool, error)) (*stewardtypes.StewardConfig, *cfgconfig.ConfigEntry, error) {
+	cfg := &stewardtypes.StewardConfig{}
+	if current != nil {
+		if err := yaml.Unmarshal(current.Data, cfg); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", errLevelConfigUnparsable, err)
+		}
+	}
+	changed, err := mutate(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !changed {
+		return cfg, nil, errLevelConfigUnchanged
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal updated config document: %w", err)
+	}
+	now := time.Now().UTC()
+	entry := &cfgconfig.ConfigEntry{
+		Key:       wr.key,
+		Data:      data,
+		Format:    cfgconfig.ConfigFormatYAML,
+		Checksum:  fmt.Sprintf("%x", sha256.Sum256(data)),
+		CreatedAt: now,
+		UpdatedAt: now,
+		CreatedBy: wr.actorID,
+		UpdatedBy: wr.actorID,
+		Source:    wr.source,
+	}
+	if current != nil {
+		entry.CreatedAt = current.CreatedAt
+		entry.CreatedBy = current.CreatedBy
+	}
+	return cfg, entry, nil
+}
+
+// launcherDeclarationManagedMessage tells a caller of a general config write where a
+// launcher declaration is written instead.
+const launcherDeclarationManagedMessage = "steward.upgrade.desired_launcher_version and allow_launcher_downgrade are set only through the launcher rollout API (POST /api/v1/launcher-rollout, .../halt and .../rollback); leave them out of this write or match the stored declaration"
+
+// writeLauncherDeclarationManaged writes the 403 a general config write gets when it
+// would set, change or drop a launcher declaration.
+func (s *Server) writeLauncherDeclarationManaged(w http.ResponseWriter) {
+	s.writeErrorResponse(w, http.StatusForbidden, launcherDeclarationManagedMessage, "LAUNCHER_DECLARATION_MANAGED")
+}
+
+// refuseLauncherDeclarationWrite writes the 403 and returns true when err is the config
+// service's refusal of a general write that would set, change or drop a launcher
+// declaration (service.ErrLauncherDeclarationManaged).
+func (s *Server) refuseLauncherDeclarationWrite(w http.ResponseWriter, err error, stewardIDForLog string) bool {
+	if err == nil || !errors.Is(err, service.ErrLauncherDeclarationManaged) {
+		return false
+	}
+	s.logger.Info("General config write refused: launcher declaration is managed by the launcher rollout API",
+		"steward_id", stewardIDForLog)
+	s.writeLauncherDeclarationManaged(w)
+	return true
 }

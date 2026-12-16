@@ -678,8 +678,14 @@ func (s *ConfigurationServiceV2) SetConfiguration(ctx context.Context, tenantID,
 		return err
 	}
 
-	// Store configuration
-	if err := s.configManager.StoreConfiguration(ctx, tenantID, stewardID, config); err != nil {
+	// Store configuration. The read and the write are one atomic update so the
+	// launcher declaration stored at this level is judged and carried forward against
+	// what is stored at the moment of the write (ErrLauncherDeclarationManaged).
+	requested := launcherDeclarationOf(config)
+	inherited := s.effectiveLauncherDeclaration(ctx, tenantID, stewardID, requested)
+	if err := s.configManager.UpdateConfiguration(ctx, tenantID, stewardID, config, func(current *cfgconfig.ConfigEntry) error {
+		return carryLauncherDeclaration(current, config, requested, inherited)
+	}); err != nil {
 		s.undoClaim(ctx, claim)
 		return fmt.Errorf("failed to store configuration: %w", err)
 	}
@@ -839,7 +845,10 @@ func (s *ConfigurationServiceV2) DeleteConfiguration(ctx context.Context, tenant
 	if err != nil {
 		return err
 	}
-	if err := s.configManager.DeleteConfiguration(ctx, tenantID, stewardID); err != nil {
+	// A document that declares a launcher is not deleted: that would drop the
+	// declaration outside the launcher rollout API (halt the rollout first). The check
+	// and the delete are one atomic step, and a read failure deletes nothing.
+	if err := s.configManager.DeleteConfigurationIf(ctx, tenantID, stewardID, refuseDeclaredLauncher); err != nil {
 		return err
 	}
 	s.releaseDirectoryDomains(ctx, tenantID, stewardID, prevDomains)
@@ -851,9 +860,9 @@ func (s *ConfigurationServiceV2) GetConfigurationHistory(ctx context.Context, te
 	return s.configManager.GetConfigurationHistory(ctx, tenantID, stewardID, limit)
 }
 
-// BatchSetConfigurations stores multiple configurations atomically
-func (s *ConfigurationServiceV2) BatchSetConfigurations(ctx context.Context, configs []*config.BatchConfigurationEntry) error {
-	// Validate all configurations first
+// validateBatchConfigurations validates every batch entry and then applies the
+// launcher declaration rule to each (carryBatchLauncherDeclarations).
+func (s *ConfigurationServiceV2) validateBatchConfigurations(ctx context.Context, configs []*config.BatchConfigurationEntry) error {
 	for _, entry := range configs {
 		validationResult := s.validateConfiguration(ctx, entry.TenantID, entry.StewardID, entry.Config)
 		if !validationResult.Valid {
@@ -863,6 +872,33 @@ func (s *ConfigurationServiceV2) BatchSetConfigurations(ctx context.Context, con
 			}
 			return fmt.Errorf("validation failed for steward %s: %v", entry.StewardID, errorMessages)
 		}
+	}
+	return s.carryBatchLauncherDeclarations(ctx, configs)
+}
+
+// carryBatchLauncherDeclarations applies the launcher declaration rule of
+// SetConfiguration to every batch entry: no entry may set, change or drop a stored
+// declaration. The batch store has no atomic read-modify-write, so each stored document
+// is read just before the batch is written.
+func (s *ConfigurationServiceV2) carryBatchLauncherDeclarations(ctx context.Context, configs []*config.BatchConfigurationEntry) error {
+	for _, entry := range configs {
+		current, err := s.storageManager.GetConfigStore().GetConfig(ctx,
+			&cfgconfig.ConfigKey{TenantID: entry.TenantID, Namespace: "stewards", Name: entry.StewardID})
+		if err != nil && !errors.Is(err, cfgconfig.ErrConfigNotFound) {
+			return fmt.Errorf("failed to read configuration for steward %s: %w", entry.StewardID, err)
+		}
+		if err := carryLauncherDeclaration(current, entry.Config, launcherDeclarationOf(entry.Config), launcherDeclaration{}); err != nil {
+			return fmt.Errorf("steward %s: %w", entry.StewardID, err)
+		}
+	}
+	return nil
+}
+
+// BatchSetConfigurations stores multiple configurations atomically
+func (s *ConfigurationServiceV2) BatchSetConfigurations(ctx context.Context, configs []*config.BatchConfigurationEntry) error {
+	// Validate all configurations first, then apply the launcher declaration rule.
+	if err := s.validateBatchConfigurations(ctx, configs); err != nil {
+		return err
 	}
 
 	// Register declared directory domains entry by entry; the first failure undoes

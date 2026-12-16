@@ -20,10 +20,11 @@ const (
 	gateRouteDispatchUpgrade = "POST /api/v1/stewards/upgrade"
 	gateRoutePublishBinary   = "POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}"
 	gateRoutePublishLauncher = "POST /api/v1/installer/launchers/{version}/{platform}/{arch}"
+	gateRouteStartLauncher   = "POST /api/v1/launcher-rollout"
 )
 
 // refuseUnattendedRollout is the gate for the routes that start a rollout, dispatch an
-// upgrade or publish a steward binary. It refuses the scoped rollout credential (by its
+// upgrade, publish a steward binary or launcher, or start a launcher rollout. It refuses the scoped rollout credential (by its
 // explicit key kind, never its permission list) unless the cell's unattended-rollouts
 // setting is on, writes the response and returns true. Every other principal passes
 // untouched, as does the credential while the setting is on.

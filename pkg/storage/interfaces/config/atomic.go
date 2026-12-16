@@ -24,6 +24,10 @@ var (
 
 	// ErrAlreadyExists is returned by CreateIfAbsent when an entry exists.
 	ErrAlreadyExists = errors.New("config entry already exists")
+
+	// ErrNoConditionalDelete is returned by AtomicDelete for a compare-and-swap store
+	// that cannot delete conditionally. Nothing is deleted.
+	ErrNoConditionalDelete = errors.New("config store cannot delete conditionally")
 )
 
 var clusterConfigured atomic.Bool
@@ -121,6 +125,82 @@ func atomicUpdateCAS(ctx context.Context, store ConditionalConfigStore, key *Con
 		}
 	}
 	return ErrAtomicRetryExhausted
+}
+
+// AtomicDelete deletes the entry under key if check, called with the entry stored now
+// (nil if absent), returns nil; an error from check aborts without deleting and is
+// returned as is. An absent entry is ErrConfigNotFound after check has seen it. The
+// check and the delete are one step: with a ConditionalDeleteConfigStore the delete is
+// conditional on the version check saw, with bounded retry (check may run more than
+// once); otherwise the per-key file lock AtomicUpdate takes is held across both.
+func AtomicDelete(ctx context.Context, store ConfigStore, key *ConfigKey, check func(current *ConfigEntry) error) error {
+	if store == nil || key == nil || check == nil {
+		return errors.New("atomic delete requires a store, key and function")
+	}
+	if err := checkCluster(store); err != nil {
+		return err
+	}
+	if _, ok := store.(ConditionalConfigStore); ok {
+		del, ok := store.(ConditionalDeleteConfigStore)
+		if !ok {
+			return ErrNoConditionalDelete
+		}
+		return atomicDeleteCAS(ctx, del, key, check)
+	}
+	dir, err := atomicLockDir(store)
+	if err != nil {
+		return err
+	}
+	release, err := acquireAtomicLock(ctx, dir, key)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	current, err := checkedCurrent(ctx, store, key, check)
+	if err != nil {
+		return err
+	}
+	return store.DeleteConfig(ctx, current.Key)
+}
+
+func atomicDeleteCAS(ctx context.Context, store ConditionalDeleteConfigStore, key *ConfigKey, check func(*ConfigEntry) error) error {
+	for attempt := 0; attempt < atomicMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := checkedCurrent(ctx, store, key, check)
+		if err != nil {
+			return err
+		}
+		ok, err := store.CompareAndDeleteConfig(ctx, key, current.Version)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+	}
+	return ErrAtomicRetryExhausted
+}
+
+// checkedCurrent reads the entry under key and runs check on it: check's error, or
+// ErrConfigNotFound for an absent entry check admitted, or the entry.
+func checkedCurrent(ctx context.Context, store ConfigStore, key *ConfigKey, check func(*ConfigEntry) error) (*ConfigEntry, error) {
+	current, err := readCurrent(ctx, store, key)
+	if err != nil {
+		return nil, err
+	}
+	if err := check(current); err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, ErrConfigNotFound
+	}
+	if current.Key == nil {
+		current.Key = key
+	}
+	return current, nil
 }
 
 // readCurrent returns the stored entry, or nil if none exists.

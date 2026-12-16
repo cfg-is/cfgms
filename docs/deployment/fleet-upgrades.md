@@ -1,6 +1,6 @@
 # Fleet Upgrades
 
-This document describes the operator workflow for upgrading steward binaries across a fleet using the `cfg` CLI, and for publishing and approving launchers (see [Launchers](#launchers)).
+This document describes the operator workflow for upgrading steward binaries across a fleet using the `cfg` CLI, and for publishing, approving, rolling out, halting and rolling back launchers (see [Launchers](#launchers)).
 
 ## Overview
 
@@ -449,6 +449,119 @@ GET /api/v1/public/launchers-authenticated/{version}/{platform}/{arch}?tenant=<n
 with the same four mTLS conditions as the steward binary route, and shares its download
 budgets (one download in flight per steward across both kinds, `steward_binary_download.max_concurrent`
 per node). An unapproved launcher returns 404. There is no anonymous launcher route.
+
+### Roll out a launcher
+
+A launcher rollout is a declaration in the controller's config store, not a push:
+`steward.upgrade.desired_launcher_version` written on one steward or on one tenant. There is
+no per-steward dispatch record. Each steward places the declared launcher itself (see
+[How a steward replaces its launcher](#how-a-steward-replaces-its-launcher)) when the config
+reaches it and again on each convergence tick until it runs that version.
+
+```
+# One steward
+cfg steward launcher rollout v0.5.12 --steward steward-abc123
+
+# Every steward under a tenant (declared on the tenant's policy document)
+cfg steward launcher rollout v0.5.12 --tenant acme-corp
+
+# What is declared on a steward or tenant (that level only, not the inherited value)
+cfg steward launcher show --tenant acme-corp
+```
+
+`--json` (or `--output json`) prints the declaration as JSON. In the web UI, use the
+**Launcher rollout** section of the Installer page.
+
+The command calls `POST /api/v1/launcher-rollout` with
+`{"steward_id": "<id>", "version": "<version>"}` or `{"tenant_id": "<tenant>", "version": "<version>"}`
+(exactly one of the two; `400` `INVALID_TARGET` otherwise). `GET /api/v1/launcher-rollout?steward_id=<id>`
+or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route answers with
+`{"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}`.
+
+- The version must be a semantic version of the form the publish route accepts (`400`
+  `INVALID_VERSION`), and a launcher of that version must be published and approved for at
+  least one platform and arch where every steward the declaration reaches can fetch it
+  (`403` `NOT_APPROVED` otherwise). A steward fetches from its own tenant's namespace and then
+  `default`. A declaration on one steward needs the launcher approved in that steward's tenant
+  namespace or in `default`. A declaration on a tenant needs it approved in `default`, or else
+  in the namespace of the tenant and of every tenant under it that has a registered steward.
+  An approved steward binary of the same version does not count.
+- A rollout sets the launcher's downgrade authorization off (`allow_launcher_downgrade:
+  false`): a steward that runs a newer launcher keeps it.
+- Every other field stored at that level is kept; the steward binary's own `allow_downgrade`
+  and `desired_version` are never changed.
+- **Who may do it:** `installer:dispatch:steward`, inside the caller's tenant scope (an
+  out-of-scope steward is `404`, an out-of-scope tenant `403` `CROSS_TENANT`). A person needs a
+  Strong session and confirms each rollout with a passkey tap; an API key that holds the
+  permission needs no tap. Reading a declaration needs `installer:read`. The rollout credential
+  ([Test cell deploy agent](../operations/test-cell-deploy-agent.md)) may start a launcher
+  rollout only while the cell's unattended-rollouts setting is on; otherwise it is refused with
+  `403` `UNATTENDED_ROLLOUTS_DISABLED` and the refusal is audited.
+- **Only through these routes:** the general config write (`PUT /api/v1/stewards/{id}/config`)
+  keeps a stored declaration and refuses to set or change one (`403`
+  `LAUNCHER_DECLARATION_MANAGED`); deleting a steward's config document is refused while it
+  declares a launcher, and a role fragment cannot declare one.
+- **When it arrives:** every write that changes the declaration is delivered the way a
+  per-steward config update is: a `sync_config` delivery record and an immediate sync trigger.
+  A write on one steward goes to that steward before the response. A write on a tenant goes,
+  in the background after the response, to every registered steward in that tenant or any
+  tenant under it, except stewards that are lost, deregistered, quarantined or tampered. A
+  steward that is offline, or not reached before a controller shutdown, receives its config
+  when it connects. A failed delivery is logged and never undoes the stored declaration.
+- **Repeating a write is a no-op:** declaring the version a level already declares (with the
+  same downgrade setting), or halting a level with no declaration, stores, audits and
+  delivers nothing, and still answers `200`.
+- Audited as `launcher_rollout_started` with the target, the version and the principal, and
+  written as the marker `marker_launcher_rollout_started`.
+
+### Halt a launcher rollout
+
+```
+cfg steward launcher halt --steward steward-abc123
+cfg steward launcher halt --tenant acme-corp
+```
+
+The command calls `POST /api/v1/launcher-rollout/halt` with `{"steward_id": "<id>"}` or
+`{"tenant_id": "<tenant>"}`. It removes the launcher declaration (the version and the downgrade
+authorization) stored at that level; every other field is kept. Halt does not revert anything:
+stewards keep the launcher they run, and a steward still under a declaration at another level
+(for example a parent tenant) keeps converging to that one. Halting a level that declares
+nothing answers `200` and writes nothing.
+
+Halt needs `installer:dispatch:steward` and no passkey tap, so it stays fast during an
+incident; the rollout credential may halt whether or not unattended rollouts are on. Audited as
+`launcher_rollout_halted` with the removed version (marker `marker_launcher_rollout_halted`).
+
+### Roll back a launcher
+
+```
+cfg steward launcher rollback v0.5.11 --steward steward-abc123
+cfg steward launcher rollback v0.5.11 --tenant acme-corp
+```
+
+The command calls `POST /api/v1/launcher-rollout/rollback` with the same body as a rollout. A
+rollback must go back: the level must already declare a launcher and the version must be older
+(by semantic version precedence) than the declared one. Otherwise it is refused with `409`
+(`NO_LAUNCHER_DECLARATION` or `ROLLBACK_NOT_OLDER`) and nothing is stored; a newer or equal
+version is a rollout, with its passkey tap and unattended-rollouts gate. A rollback may name
+any approved version older than the declared one, not only the version declared before it, and
+stewards that had not yet moved to the declared version move to the rollback version too. A
+rollback declares the version and authorizes the downgrade with the launcher's own setting,
+`allow_launcher_downgrade: true`; the steward binary's `allow_downgrade` is never set. The same
+approved-launcher check applies (`403` `NOT_APPROVED`). Rollback needs
+`installer:dispatch:steward` and no passkey tap, and the rollout credential may roll back
+whether or not unattended rollouts are on. A later rollout at the same level turns the
+downgrade authorization off again. Audited as `launcher_rolled_back` with the
+new `version`, the `previous_version` and `allow_launcher_downgrade: true` (marker
+`marker_launcher_rolled_back`).
+
+### Follow a launcher rollout
+
+Progress is what each steward reports (see [Which launcher a steward runs](#which-launcher-a-steward-runs)):
+`cfg steward status <id>` prints the `Launcher:` and `Launcher change:` lines, and the web fleet
+view has the **Launcher** and **Launcher change** columns. A steward that places the declared
+launcher shows `Launcher change:  pending (<version>)` and then `committed`, or `rolled back`
+when the new launcher did not come up and the guard put the previous one back.
 
 ### How a steward replaces its launcher
 

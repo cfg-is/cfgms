@@ -896,13 +896,26 @@ func (t tenantSubtreeSet) Contains(tenantID string) bool {
 // yields an empty set. A nil tenant manager or a failed walk yields only the
 // callerTenant (fail closed: descendants are not granted on error).
 func (s *Server) tenantSubtreeIDs(ctx context.Context, callerTenant string) tenantSubtreeSet {
+	set, err := s.tenantSubtreeIDsErr(ctx, callerTenant)
+	if err != nil {
+		s.logger.Warn("Tenant subtree walk failed; descendants not granted",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return tenantSubtreeSet{callerTenant: {}}
+	}
+	return set
+}
+
+// tenantSubtreeIDsErr is tenantSubtreeIDs for a caller that must know when the walk
+// failed (for example to refuse, rather than narrow, a check that needs the whole
+// subtree): a failed walk returns the error and no set.
+func (s *Server) tenantSubtreeIDsErr(ctx context.Context, callerTenant string) (tenantSubtreeSet, error) {
 	set := tenantSubtreeSet{}
 	if callerTenant == "" {
-		return set
+		return set, nil
 	}
 	set[callerTenant] = struct{}{}
 	if s.tenantManager == nil {
-		return set
+		return set, nil
 	}
 	queue := []string{callerTenant}
 	for len(queue) > 0 {
@@ -910,9 +923,7 @@ func (s *Server) tenantSubtreeIDs(ctx context.Context, callerTenant string) tena
 		queue = queue[1:]
 		children, err := s.tenantManager.GetChildTenants(ctx, parent)
 		if err != nil {
-			s.logger.Warn("Tenant subtree walk failed; descendants not granted",
-				"error", logging.SanitizeLogValue(err.Error()))
-			return tenantSubtreeSet{callerTenant: {}}
+			return nil, err
 		}
 		for _, c := range children {
 			if c == nil || c.ID == "" {
@@ -925,7 +936,7 @@ func (s *Server) tenantSubtreeIDs(ctx context.Context, callerTenant string) tena
 			queue = append(queue, c.ID)
 		}
 	}
-	return set
+	return set, nil
 }
 
 // scopeFilterToTenantSubtree scopes f to tenantID's subtree: TenantSubtree is the
