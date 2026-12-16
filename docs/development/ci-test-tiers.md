@@ -73,7 +73,7 @@ workflow jobs it replaced no longer run on a pull request:
 | `e2e` (`TestE2EScenarios`, no Docker) | `cross-platform-build-pr.yml` | `make test-e2e-nodocker` |
 
 The PR-side `Build Gate` now aggregates only the native Windows and macOS legs (and
-`macos-brew-live`); it still fails unless `changes` succeeded with a `code` output of
+`macos-brew-live`, `linux-launcher-guard-live` and `macos-launcher-guard-live`); it still fails unless `changes` succeeded with a `code` output of
 exactly `true` or `false`, and judges every skipped leg with
 `scripts/macos-gate-rule.sh`.
 
@@ -385,6 +385,17 @@ not root, when `brew` is missing at its fixed path, or when `hello` is already i
 out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judges the job with its own
 `scripts/macos-gate-rule.sh` call (same skip rule as the legs), and `test_build_gate_requires_macos_brew_live` in
 `scripts/test-scripts.sh` asserts the wiring.
+
+**Live launcher guard jobs (PR side, current state, Epic #6896).** The launcher guard's real-mechanism tests in
+`features/steward/launcherupdate` start, enable and restart real system units, which needs root, so the unit legs skip them.
+Two further jobs, neither a unit-test leg, run them: `linux-launcher-guard-live` on `ubuntu-latest` (trigger
+`changes.outputs.code == 'true'`, runs `^TestRealSystemd`, real systemd) and `macos-launcher-guard-live` on `macos-latest`
+(trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`, real launchd). Each job has `timeout-minutes: 15` and
+`permissions: contents: read`. Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
+runner-owned) and runs only that binary under `sudo` with `-test.run` restricted to its pattern, from the package directory
+because the tests `go build` their helper programs from `./testdata`. `build-gate-pr-stub` judges each job with its own
+`scripts/macos-gate-rule.sh` call (Linux with `$CODE_CHANGES` and the label `Linux`, macOS with `$MACOS_CHANGES`), never in the
+unit-leg loop.
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
 on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups

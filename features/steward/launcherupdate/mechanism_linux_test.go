@@ -142,7 +142,7 @@ func requireRealSystemd(t *testing.T) {
 func installProbe(t *testing.T) (root, exe string) {
 	t.Helper()
 	probe := buildBinary(t, "guardprobe", "./testdata/guardprobe", "")
-	root = t.TempDir()
+	root = realMechanismRoot(t)
 	exe = filepath.Join(root, "versions", "probe", "cfgms-steward")
 	writeFile(t, exe, readFile(t, probe))
 	trustDirs(t, Paths{Root: root})

@@ -1260,6 +1260,105 @@ jobs:
       shell: bash
       run: sudo "$RUNNER_TEMP/brewlive.test" -test.run '^TestBrewLiveRunsAsPrefixOwner$' -test.v -test.timeout 6m
 
+  linux-launcher-guard-live:
+    # Epic #6896: the launcher guard's real-mechanism tests. They start, enable
+    # and restart real system units (systemd here, a LaunchDaemon in the macOS
+    # job below), which needs root, so the unit legs skip them. Each job builds
+    # the test binary as the runner user and runs only those tests as root
+    # (hosted runners allow it without a password), from the package
+    # directory, because the tests `go build` their helper programs from
+    # ./testdata. -buildvcs=false: root may not run git on the runner-owned
+    # checkout.
+    name: Linux Live Launcher Guard (root, real systemd)
+    permissions:
+      contents: read
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: always() && needs.changes.outputs.code == 'true'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    # Restore-only (Issue #4234), as in the unit legs above.
+    - name: Restore Go module/build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-modules-
+
+    - name: Download dependencies
+      run: bash scripts/go-fetch-retry.sh mod download
+
+    - name: Build the launcher guard test binary (runner user)
+      shell: bash
+      run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
+
+    - name: Run the real systemd tests as root
+      shell: bash
+      working-directory: features/steward/launcherupdate
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 12m
+
+  macos-launcher-guard-live:
+    name: macOS Live Launcher Guard (root, real launchd)
+    permissions:
+      contents: read
+    needs: changes
+    runs-on: macos-latest
+    timeout-minutes: 15
+    if: always() && needs.changes.outputs.macos == 'true'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    # Restore-only (Issue #4234), as in the unit legs above.
+    - name: Restore Go module/build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ~/Library/Caches/go-build
+        key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-modules-
+
+    - name: Download dependencies
+      run: bash scripts/go-fetch-retry.sh mod download
+
+    - name: Build the launcher guard test binary (runner user)
+      shell: bash
+      run: go test -c -o "$RUNNER_TEMP/launcherupdate.test" ./features/steward/launcherupdate
+
+    - name: Run the real launchd tests as root
+      shell: bash
+      working-directory: features/steward/launcherupdate
+      run: |
+        sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 12m
+
   # PR-side `Build Gate` context. Docker integration tests and the queue's own
   # re-validation of the merge commit remain deferred to the merge queue, where
   # cross-platform-build.yml's `build-gate` job posts the authoritative result
@@ -1288,6 +1387,8 @@ jobs:
       - macos-rest-1
       - macos-rest-2
       - macos-brew-live
+      - linux-launcher-guard-live
+      - macos-launcher-guard-live
     runs-on: ubuntu-latest
     # Pull requests only. The daily schedule and a manual dispatch run every
     # leg on the default branch, but must not post a `Build Gate` check there:
@@ -1321,6 +1422,8 @@ jobs:
         MACOS_REST_1_RESULT: ${{ needs.macos-rest-1.result }}
         MACOS_REST_2_RESULT: ${{ needs.macos-rest-2.result }}
         MACOS_BREW_LIVE_RESULT: ${{ needs.macos-brew-live.result }}
+        LINUX_LAUNCHER_GUARD_LIVE_RESULT: ${{ needs.linux-launcher-guard-live.result }}
+        MACOS_LAUNCHER_GUARD_LIVE_RESULT: ${{ needs.macos-launcher-guard-live.result }}
         CHANGES_RESULT: ${{ needs.changes.result }}
         CODE_CHANGES: ${{ needs.changes.outputs.code }}
         MACOS_CHANGES: ${{ needs.changes.outputs.macos }}
@@ -1353,6 +1456,8 @@ jobs:
         echo "| macOS: rest shard 1/2 | $MACOS_REST_1_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: rest shard 2/2 | $MACOS_REST_2_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| macOS: live Homebrew as root | $MACOS_BREW_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
+        echo "| Linux: live launcher guard as root (systemd) | $LINUX_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
+        echo "| macOS: live launcher guard as root (launchd) | $MACOS_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Cross-compile, macOS test compile, E2E (no Docker) | \`validator\` required status |" >> $GITHUB_STEP_SUMMARY
         echo "| Docker Integration + Queue Re-validation | deferred to merge queue |" >> $GITHUB_STEP_SUMMARY
         echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
@@ -1405,6 +1510,11 @@ jobs:
         # The live root-to-owner job (Issue #6464) has the same skip rule but is
         # judged by its own call, not by the unit-leg loop above.
         bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_BREW_LIVE_RESULT" || fail=1
+
+        # The live launcher guard jobs (Epic #6896): macOS skips with the macOS
+        # closure, Linux only on a PR with no code change.
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_LAUNCHER_GUARD_LIVE_RESULT" || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$CODE_CHANGES" "$LINUX_LAUNCHER_GUARD_LIVE_RESULT" Linux || fail=1
 
         if [ "$fail" -eq 0 ]; then
           echo "### BUILD GATE PASSED (PR stub)" >> $GITHUB_STEP_SUMMARY
