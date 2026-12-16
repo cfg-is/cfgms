@@ -37,7 +37,7 @@
  *
  * Delete requires a confirm step (modal) per implementation notes.
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import {
   useWebAccountList,
@@ -50,11 +50,19 @@ import {
   revokeSubjectRole,
   validateJustification,
   EscalationError,
+  AccountCreateUncertainError,
+  type WebAccountCreateResult,
   type WebAccountInfo,
   type RoleInfo,
 } from './useAccounts.ts'
 import RolesView, { JustificationField } from './RolesView.tsx'
 import CertBindingsSection from './CertBindingsSection.tsx'
+import {
+  MAX_ENROLLMENT_REQUEST_TEXT_LEN,
+  isBlankEnrollmentRequest,
+  parseEnrollmentRequest,
+  type EnrollmentRequestInfo,
+} from './enrollmentRequest.ts'
 
 function LoadingRows() {
   return (
@@ -91,6 +99,70 @@ function AccountEmpty() {
       <div className="ic">◍</div>
       <h3>No accounts found</h3>
       <p>No web admin accounts have been created yet. Use New account to get started.</p>
+    </div>
+  )
+}
+
+/**
+ * ApprovedKeyPanel is shown after a create that left the account holding an
+ * approved, not yet registered agent key. No enrollment link exists for such an
+ * account, so none is rendered.
+ *
+ * requestedFingerprint is the fingerprint the administrator was shown for the
+ * request they submitted, or null when they submitted none (the account already
+ * held an approved key). When the controller reports a different key than the one
+ * shown, the panel says so: the key the admin compared with the agent host is not
+ * the key that was approved.
+ */
+function ApprovedKeyPanel({
+  username,
+  fingerprint,
+  requestedFingerprint,
+  onDismiss,
+}: {
+  username: string
+  fingerprint: string
+  requestedFingerprint: string | null
+  onDismiss: () => void
+}) {
+  const mismatch = requestedFingerprint !== null && requestedFingerprint !== fingerprint
+  return (
+    <div className="wf-form-panel" data-testid="approved-key-panel">
+      <div className="wf-form">
+        {requestedFingerprint === null ? (
+          <p data-testid="approved-key-pending">
+            Account <b>{username}</b> already holds an approved key that its agent has not registered yet,
+            fingerprint <b className="mono2" data-testid="approved-key-fingerprint">{fingerprint}</b>. No new
+            key was approved.
+          </p>
+        ) : (
+          <p>
+            Account <b>{username}</b> created. Key approved, fingerprint{' '}
+            <b className="mono2" data-testid="approved-key-fingerprint">{fingerprint}</b>.
+          </p>
+        )}
+        {mismatch && (
+          <p className="wf-form-error" role="alert" data-testid="approved-key-mismatch">
+            The approved key differs from the key in the request shown before you created the account
+            (fingerprint <b className="mono2">{requestedFingerprint}</b>). Do not let the agent register with it:
+            revoke the approved key for {username} now (cfg account revoke-enrollment-key {username}) and check
+            the request with the agent host again.
+          </p>
+        )}
+        <p data-testid="approved-key-no-link">
+          No enrollment link was issued: the agent registers with the approved key.
+        </p>
+        <div className="wf-form-actions">
+          <button
+            type="button"
+            className="wf-btn-secondary"
+            onClick={onDismiss}
+            data-testid="approved-key-dismiss-btn"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
     </div>
   )
 }
@@ -523,6 +595,11 @@ function AccountRow({
       >
         <td>
           <span className="nm">{account.username}</span>
+          {account.enrollment_key && (
+            <div className="mono2" data-testid="account-enrollment-key">
+              Key approved, fingerprint {account.enrollment_key.fingerprint}
+            </div>
+          )}
           {account.disabled && (
             <span
               className="chip"
@@ -607,31 +684,127 @@ interface CreateFormState {
   username: string
   tenantId: string
   permissions: string
+  enrollmentRequest: string
+  /** The username the form filled in from the request, while the admin has not changed it. */
+  autofilledUsername: string | null
 }
 
 function defaultCreateForm(): CreateFormState {
-  return { username: '', tenantId: '', permissions: '' }
+  return { username: '', tenantId: '', permissions: '', enrollmentRequest: '', autofilledUsername: null }
 }
 
 function CreateAccountPanel({
   onSaved,
+  onMaybeCreated,
   onClose,
 }: {
-  onSaved: (username: string, enrollmentLink: string) => void
+  /** submitted is the parsed request the admin reviewed and submitted, or null. */
+  onSaved: (result: WebAccountCreateResult, submitted: EnrollmentRequestInfo | null) => void
+  /** Called when the create may have happened but its result could not be confirmed. */
+  onMaybeCreated: () => void
   onClose: () => void
 }) {
   const [form, setForm] = useState<CreateFormState>(defaultCreateForm)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
+  const [parsed, setParsed] = useState<{
+    text: string
+    info: EnrollmentRequestInfo | null
+    error: string | null
+  } | null>(null)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+
   function set<K extends keyof CreateFormState>(key: K, value: CreateFormState[K]) {
     setForm((prev) => ({ ...prev, [key]: value }))
+  }
+
+  // Clearing the request also clears a username that was filled in from it, unless
+  // the admin has edited the username since.
+  function setRequestText(value: string) {
+    setForm((prev) => {
+      if (!isBlankEnrollmentRequest(value) || prev.autofilledUsername === null) {
+        return { ...prev, enrollmentRequest: value }
+      }
+      return {
+        ...prev,
+        enrollmentRequest: value,
+        username: prev.username === prev.autofilledUsername ? '' : prev.username,
+        autofilledUsername: null,
+      }
+    })
+  }
+
+  const requestText = form.enrollmentRequest
+  // The parse result counts only while it describes the text now in the box.
+  const current = parsed !== null && parsed.text === requestText ? parsed : null
+  const request = current?.info ?? null
+  const requestError = current?.error ?? null
+
+  // Parse the pasted request in the browser to show its fingerprint. The controller
+  // verifies it again; this only lets the admin compare it with the agent host.
+  useEffect(() => {
+    if (isBlankEnrollmentRequest(requestText)) return
+    let cancelled = false
+    parseEnrollmentRequest(requestText).then(
+      (info) => {
+        if (cancelled) return
+        setParsed({ text: requestText, info, error: null })
+        // Fill the username from the request when it is empty or was filled from an
+        // earlier request; never overwrite a username the admin typed.
+        setForm((prev) =>
+          prev.username.trim() === '' || prev.username === prev.autofilledUsername
+            ? { ...prev, username: info.account, autofilledUsername: info.account }
+            : prev,
+        )
+      },
+      (cause: unknown) => {
+        if (cancelled) return
+        setParsed({
+          text: requestText,
+          info: null,
+          error: cause instanceof Error ? cause.message : 'This is not a valid agent enrollment request.',
+        })
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [requestText])
+
+  const accountMismatch =
+    request !== null && form.username.trim() !== '' && form.username.trim() !== request.account
+
+  async function handleFile(file: File | undefined) {
+    setUploadError(null)
+    if (!file) return
+    if (file.size > MAX_ENROLLMENT_REQUEST_TEXT_LEN) {
+      setUploadError(`The file is larger than ${MAX_ENROLLMENT_REQUEST_TEXT_LEN} bytes, so it is not an enrollment request.`)
+      return
+    }
+    try {
+      setRequestText(await file.text())
+    } catch {
+      setUploadError('The file could not be read.')
+    }
   }
 
   async function handleSubmit() {
     if (!form.username.trim()) {
       setSaveError('Username is required')
       return
+    }
+    let submitted: EnrollmentRequestInfo | null = null
+    if (!isBlankEnrollmentRequest(form.enrollmentRequest)) {
+      if (request === null) {
+        setSaveError('Fix or clear the enrollment request before creating the account.')
+        return
+      }
+      if (accountMismatch) {
+        setSaveError('The username must match the account named in the enrollment request.')
+        return
+      }
+      submitted = request
     }
 
     const permissions = form.permissions
@@ -646,9 +819,15 @@ function CreateAccountPanel({
         form.username.trim(),
         form.tenantId.trim() || undefined,
         permissions.length > 0 ? permissions : undefined,
+        // Sent exactly as parsed, so the controller verifies the text whose
+        // fingerprint the admin was shown.
+        submitted !== null ? form.enrollmentRequest : undefined,
       )
-      onSaved(result.account.username, result.enrollment_magic_link)
+      onSaved(result, submitted)
     } catch (cause: unknown) {
+      // The controller accepted the create but its answer was unusable: the account
+      // may exist, so refresh the list for the admin to check.
+      if (cause instanceof AccountCreateUncertainError) onMaybeCreated()
       setSaveError(
         cause instanceof Error && cause.message ? cause.message : 'Create failed',
       )
@@ -695,6 +874,59 @@ function CreateAccountPanel({
               className="wide"
               data-testid="account-permissions-input"
             />
+          </div>
+        </div>
+        <div className="wf-form-row">
+          <div className="wf-form-field">
+            <span className="wf-form-label">Agent enrollment request</span>
+            <textarea
+              aria-label="Agent enrollment request"
+              placeholder="CFGMS-ENROLL-1.…"
+              rows={3}
+              value={form.enrollmentRequest}
+              onChange={(e) => setRequestText(e.target.value)}
+              className="wide"
+              spellCheck={false}
+              data-testid="account-enrollment-request-input"
+            />
+            <div data-testid="account-enrollment-request-file-hint">
+              Or load the request from a file: plain UTF-8 text, at most {MAX_ENROLLMENT_REQUEST_TEXT_LEN} bytes.
+            </div>
+            <input
+              type="file"
+              aria-label="Load enrollment request from file"
+              onChange={(e) => {
+                void handleFile(e.target.files?.[0])
+                e.target.value = ''
+              }}
+              data-testid="account-enrollment-request-file"
+            />
+            {uploadError && (
+              <span className="wf-form-error" data-testid="account-enrollment-request-upload-error">
+                {uploadError}
+              </span>
+            )}
+            {requestError && (
+              <span className="wf-form-error" data-testid="account-enrollment-request-error">
+                {requestError}
+              </span>
+            )}
+            {request && (
+              <div data-testid="account-enrollment-request-summary">
+                <div>
+                  Key fingerprint:{' '}
+                  <b className="mono2" data-testid="account-enrollment-request-fingerprint">
+                    {request.fingerprint}
+                  </b>
+                </div>
+                <div>Compare this fingerprint with the one shown on the agent host before creating the account.</div>
+              </div>
+            )}
+            {accountMismatch && request && (
+              <span className="wf-form-error" data-testid="account-enrollment-request-mismatch">
+                The username must match the account named in the request ({request.account}).
+              </span>
+            )}
           </div>
         </div>
         <div className="wf-form-actions">
@@ -817,6 +1049,11 @@ export default function AccountsView() {
   const [deleting, setDeleting] = useState(false)
   // Issue #2974: enrollment link shown once after create or credential reset.
   const [enrollmentLink, setEnrollmentLink] = useState<{ username: string; token: string } | null>(null)
+  const [approvedKey, setApprovedKey] = useState<{
+    username: string
+    fingerprint: string
+    requestedFingerprint: string | null
+  } | null>(null)
   const [revokeError, setRevokeError] = useState<string | null>(null)
   // Issue #3132: edit, password reset, enable/disable.
   const [editingAccount, setEditingAccount] = useState<WebAccountInfo | null>(null)
@@ -831,8 +1068,21 @@ export default function AccountsView() {
     setExpandedAccountId((prev) => (prev === id ? null : id))
   }
 
-  function handleCreateSaved(username: string, token: string) {
+  function handleCreateSaved(result: WebAccountCreateResult, submitted: EnrollmentRequestInfo | null) {
     setShowCreate(false)
+    const username = result.account.username
+    const token = result.enrollment_magic_link
+    const key = result.account.enrollment_key
+    if (key && !token) {
+      // The account holds an approved agent key and no link exists: approved from the
+      // submitted request, or (no request submitted) one approved earlier. A key
+      // request always lands here; createWebAccount refuses any other answer to one.
+      setEnrollmentLink(null)
+      setApprovedKey({ username, fingerprint: key.fingerprint, requestedFingerprint: submitted?.fingerprint ?? null })
+      retry()
+      return
+    }
+    setApprovedKey(null)
     // The controller mints no enrollment link when the target account already
     // holds a passkey (ADR-021 Amendment 1 Decision 3), so the response may carry
     // no token. Only show the shown-once panel when a link was actually issued.
@@ -987,6 +1237,7 @@ export default function AccountsView() {
           {showCreate && (
             <CreateAccountPanel
               onSaved={handleCreateSaved}
+              onMaybeCreated={retry}
               onClose={() => setShowCreate(false)}
             />
           )}
@@ -997,6 +1248,15 @@ export default function AccountsView() {
               account={editingAccount}
               onSaved={handleEditSaved}
               onClose={() => setEditingAccount(null)}
+            />
+          )}
+
+          {approvedKey !== null && (
+            <ApprovedKeyPanel
+              username={approvedKey.username}
+              fingerprint={approvedKey.fingerprint}
+              requestedFingerprint={approvedKey.requestedFingerprint}
+              onDismiss={() => setApprovedKey(null)}
             />
           )}
 

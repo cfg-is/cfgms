@@ -22,6 +22,7 @@ import {
   revokeSubjectRole,
   updateWebAccount,
   EscalationError,
+  AccountCreateUncertainError,
 } from './useAccounts.ts'
 
 describe('parseWebAccountInfo', () => {
@@ -477,6 +478,114 @@ describe('createWebAccount', () => {
     const call = fetchMock.mock.calls.at(-1)!
     const body = JSON.parse((call[1] as RequestInit).body as string) as Record<string, unknown>
     expect(body).not.toHaveProperty('tenant_id')
+  })
+})
+
+// ── createWebAccount with an agent enrollment request (ADR-021 Amendment 14) ──
+
+describe('createWebAccount with enrollment_request', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+  const keyData = {
+    id: 'acc-agent',
+    username: 'agent-01',
+    tenant_id: 'default',
+    permissions: [],
+    created_at: '2026-01-01T00:00:00Z',
+    has_outstanding_enrollment_link: false,
+    enrollment_key: {
+      fingerprint: 'DFKS-JCEN-EJMP-LM44',
+      credential_id: 'Y3JlZA',
+      approved_at: '2026-01-01T00:00:00Z',
+      expires_at: '2026-01-02T00:00:00Z',
+    },
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: keyData }), { status: 201 }),
+    )
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('sends the request text as enrollment_request', async () => {
+    await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b')
+    const body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body).toHaveProperty('enrollment_request', 'CFGMS-ENROLL-1.a.b')
+    expect(body).toHaveProperty('username', 'agent-01')
+  })
+
+  it('omits enrollment_request when none is given', async () => {
+    await createWebAccount('agent-01')
+    const body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body).not.toHaveProperty('enrollment_request')
+  })
+
+  it('returns the approved key and no link', async () => {
+    const result = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b')
+    expect(result.account.enrollment_key?.fingerprint).toBe('DFKS-JCEN-EJMP-LM44')
+    expect(result.enrollment_magic_link).toBe('')
+  })
+
+  it('throws instead of returning a link the controller sent for a key request', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { ...keyData, enrollment_magic_link: 'deadbeef' } }), { status: 201 }),
+    )
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AccountCreateUncertainError)
+    expect((err as Error).message).toMatch(/enrollment link/i)
+    expect((err as Error).message).toMatch(/may have been created/i)
+    expect((err as Error).message).not.toContain('deadbeef')
+  })
+
+  it('throws when a key request is answered without the approved key', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { ...keyData, enrollment_key: undefined } }), { status: 201 }),
+    )
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AccountCreateUncertainError)
+    expect((err as Error).message).toMatch(/approved key/i)
+    expect((err as Error).message).toMatch(/may have been created/i)
+  })
+
+  it('reports an unreadable 2xx create response as possibly created', async () => {
+    fetchMock.mockResolvedValue(new Response('not json', { status: 201 }))
+    await expect(createWebAccount('agent-01')).rejects.toBeInstanceOf(AccountCreateUncertainError)
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: { username: 'no-id' } }), { status: 201 }))
+    await expect(createWebAccount('agent-01')).rejects.toBeInstanceOf(AccountCreateUncertainError)
+  })
+
+  it('keeps a refused create (non-2xx) a plain error, not a possibly-created one', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: 'Invalid enrollment request' } }), { status: 400 }),
+    )
+    const err = await createWebAccount('agent-01', undefined, undefined, 'CFGMS-ENROLL-1.a.b').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err).not.toBeInstanceOf(AccountCreateUncertainError)
+  })
+
+  it('sends the request text exactly as given and treats Go-blank text as no request', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ data: keyData }), { status: 201 })),
+    )
+    await createWebAccount('agent-01', undefined, undefined, '  CFGMS-ENROLL-1.a.b\u0085\n')
+    let body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body).toHaveProperty('enrollment_request', '  CFGMS-ENROLL-1.a.b\u0085\n')
+    await createWebAccount('agent-01', undefined, undefined, ' \u0085\u3000\n')
+    body = JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body).not.toHaveProperty('enrollment_request')
+  })
+
+  it('parses enrollment_key on an account and tolerates its absence', () => {
+    expect(parseWebAccountInfo(keyData)?.enrollment_key?.fingerprint).toBe('DFKS-JCEN-EJMP-LM44')
+    const plain = parseWebAccountInfo({ ...keyData, enrollment_key: undefined })
+    expect(plain).not.toBeNull()
+    expect(plain).not.toHaveProperty('enrollment_key')
+    expect(parseWebAccountInfo({ ...keyData, enrollment_key: 'junk' })).not.toHaveProperty('enrollment_key')
   })
 })
 

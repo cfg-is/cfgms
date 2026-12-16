@@ -6,7 +6,7 @@
  *
  * Endpoints covered:
  *   GET    /api/v1/accounts                                → useWebAccountList
- *   POST   /api/v1/accounts                               → createWebAccount (step-up gated; mints enrollment link)
+ *   POST   /api/v1/accounts                               → createWebAccount (step-up gated; mints enrollment link, or approves an agent enrollment_request key)
  *   PUT    /api/v1/accounts/{u}                           → updateWebAccount (Issue #3132; permissions/disabled/reset_credentials)
  *   POST   /api/v1/accounts/{u}/enrollment-link/revoke    → revokeEnrollmentLink
  *   GET    /api/v1/rbac/roles                                  → useRoleList
@@ -37,6 +37,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
+import { isBlankEnrollmentRequest } from './enrollmentRequest.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -61,6 +62,16 @@ export interface WebAccountInfo {
   has_outstanding_enrollment_link: boolean // Issue #2974
   /** Role names (Issue #4602). Undefined when the caller may not read subject roles. */
   roles?: string[]
+  /** Approved agent public key not yet registered (ADR-021 Amendment 14). Absent when none is pending. */
+  enrollment_key?: EnrollmentKeyInfo
+}
+
+/** An administrator-approved authenticator public key; public data only. */
+export interface EnrollmentKeyInfo {
+  fingerprint: string
+  credential_id: string
+  approved_at: string
+  expires_at: string
 }
 
 /**
@@ -95,11 +106,25 @@ export interface PermissionInfo {
 
 // ── Parse helpers ─────────────────────────────────────────────────────────────
 
+function parseEnrollmentKey(value: unknown): EnrollmentKeyInfo | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const r = value as Record<string, unknown>
+  const fingerprint = str(r.fingerprint)
+  if (!fingerprint) return undefined
+  return {
+    fingerprint,
+    credential_id: str(r.credential_id),
+    approved_at: str(r.approved_at),
+    expires_at: str(r.expires_at),
+  }
+}
+
 export function parseWebAccountInfo(value: unknown): WebAccountInfo | null {
   if (typeof value !== 'object' || value === null) return null
   const r = value as Record<string, unknown>
   const id = str(r.id)
   if (!id) return null
+  const enrollmentKey = parseEnrollmentKey(r.enrollment_key)
   return {
     id,
     username: str(r.username),
@@ -109,6 +134,7 @@ export function parseWebAccountInfo(value: unknown): WebAccountInfo | null {
     created_at: str(r.created_at),
     has_outstanding_enrollment_link: r.has_outstanding_enrollment_link === true,
     ...(Array.isArray(r.roles) ? { roles: strArr(r.roles) } : {}),
+    ...(enrollmentKey ? { enrollment_key: enrollmentKey } : {}),
   }
 }
 
@@ -354,6 +380,19 @@ export function usePermissionList(): UsePermissionListResult {
 // ── Web account mutations (Issue #2974) ──────────────────────────────────────
 
 /**
+ * AccountCreateUncertainError is thrown when the controller accepted an account
+ * create (2xx) but the response cannot be used as asked: the account may exist
+ * now, so the caller must refresh the account list and tell the operator to check
+ * it rather than report that nothing happened.
+ */
+export class AccountCreateUncertainError extends Error {
+  constructor(detail: string) {
+    super(`The account may have been created, but the result cannot be confirmed: ${detail} Check the account list before trying again.`)
+    this.name = 'AccountCreateUncertainError'
+  }
+}
+
+/**
  * Create a new web-admin account (step-up gated via apiFetch interceptor).
  *
  * No password is ever sent — accounts are passkey-only (ADR-021 Amendment 1).
@@ -365,8 +404,13 @@ export async function createWebAccount(
   username: string,
   tenantId?: string,
   permissions?: string[],
+  enrollmentRequest?: string,
 ): Promise<WebAccountCreateResult> {
   const body: Record<string, unknown> = { username }
+  // Blank by the controller's own white-space rule; anything else is sent exactly
+  // as given, so the controller verifies the same text the browser parsed.
+  const hasRequest = enrollmentRequest !== undefined && !isBlankEnrollmentRequest(enrollmentRequest)
+  if (hasRequest) body.enrollment_request = enrollmentRequest
   if (tenantId && tenantId.trim()) body.tenant_id = tenantId.trim()
   if (permissions && permissions.length > 0) body.permissions = permissions
 
@@ -382,9 +426,28 @@ export async function createWebAccount(
       `Create failed — ${response.status}`
     throw new Error(errMsg)
   }
-  const respBody = (await response.json()) as Record<string, unknown>
-  const result = parseWebAccountCreateResult(respBody.data ?? respBody)
-  if (result === null) throw new Error('Unexpected response shape from account create')
+  // From here on the controller has answered 2xx: the account exists (or was
+  // updated) whatever goes wrong next, so every failure is AccountCreateUncertainError.
+  let respBody: Record<string, unknown>
+  try {
+    respBody = (await response.json()) as Record<string, unknown>
+  } catch {
+    throw new AccountCreateUncertainError('The controller response could not be read.')
+  }
+  const result = parseWebAccountCreateResult(respBody?.data ?? respBody)
+  if (result === null) {
+    throw new AccountCreateUncertainError('The controller response had an unexpected shape.')
+  }
+  // An approved key mints no enrollment link. A link in this response means the
+  // controller did something other than what was asked: never show it.
+  if (hasRequest && result.enrollment_magic_link) {
+    throw new AccountCreateUncertainError(
+      'The controller returned an enrollment link for an agent enrollment request; the link was discarded.',
+    )
+  }
+  if (hasRequest && !result.account.enrollment_key) {
+    throw new AccountCreateUncertainError('The controller did not report the approved key for the enrollment request.')
+  }
   return result
 }
 
