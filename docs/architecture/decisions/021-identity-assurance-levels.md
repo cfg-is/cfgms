@@ -1487,3 +1487,35 @@ This **supersedes** Amendment 1's statement that "`webauthn:register` (add-to-ex
 - **The web needs no new mechanism.** `apiFetch` already runs the step-up modal on any `CFGMS-StepUp` 401 with `presence="required"`.
 - **Not covered here.** Presence for `terminal:create`, `steward:execute-scripts`, `script:admin` and installer writes stays the separate decision Amendment 8 left open. `tenant:crossing-approve-break-glass` is already presence-gated, and the second-approver rules are unchanged.
 - **Accepted residual risk.** Amendment 9's residual risk applies to the new taps: a compromised page can show the admin one action and bind the tap to another. The server-side action binding (method, path, body hash, permission) still refuses a token minted for a different request.
+
+## Amendment 14 (2026-12-06): An agent's authenticator enrolls by an approved public key, with no enrollment link (Epic #6825)
+
+**Status:** Accepted · **Deciders:** Founder · **Amends:** Amendment 10, Decision 4
+
+### Context
+
+An enrollment link is a bearer secret: whoever redeems it first registers a passkey on the account. For an agent account, `cfg account create` prints the link, and a person carries it to the agent host. On the way it passes through a screen, a terminal, a chat or an assistant's context, and in some remote terminals copy and paste does not work. `cfg` exists so that agents can operate the platform. The link only authorizes a public key that the agent host has already made.
+
+### Decision
+
+1. **Enrollment request.** `cfg` produces, from an agent's software authenticator, an enrollment request: the public key and credential ID, signed by that key, and a short fingerprint of the key. It holds no secret and may travel by any channel.
+2. **The admin approves the key.** An agent account is created, or given its authenticator, with an enrollment request. This needs the same authority and presence tap as `account:create` (Amendment 13). The controller stores the approved public key on the account and audits it. No enrollment link is minted for that account, and no response, output, log or audit record holds one.
+3. **Registration proves possession live.** The agent host registers in a ceremony with a fresh controller challenge. The controller accepts only a credential whose public key equals the approved one. Any other key is refused and nothing is stored. The approval is single use, and a refused attempt does not consume it. An approved key that is not yet registered can be revoked without a tap, as an access reduction.
+4. **The gates are unchanged.** Amendment 10's two switches and excluded account shapes, Amendment 11's root agent setting and allowlist, and Amendment 12's server-verified TPM attestation apply to this route exactly as to the enrollment-link route.
+5. **The fingerprint guards the hand-over.** `cfg` and the web app show the fingerprint on both sides. Comparing it catches a key swapped in transit.
+6. **Scope.** This applies to agent software authenticators. A person's first passkey still enrolls through an enrollment link. How that link is handed over is a separate decision.
+
+Amendment 10, Decision 4 is amended: the first tenant agent account enrolls its authenticator by an approved public key under this amendment, not through the enrollment link.
+
+### Threat-model bounds
+
+- A leaked enrollment request gives nothing. It registers only the key whose private half stays on the agent host.
+- A phished admin session without the passkey cannot approve a key, because approval needs a tap.
+- A phished admin who can tap can approve an attacker's key, as today the same admin can create an account and take its link. Audit and revocation bound it.
+- An attacker who swaps the request in transit gets their key approved unless the fingerprint is compared. This risk is accepted; `cfg` and the web app show the fingerprint on both sides.
+
+### Consequences
+
+- An agent can drive every step of agent onboarding through `cfg`. Nothing secret is printed, written or carried.
+- "No cleartext secrets on disk" needs no exception.
+- Person accounts keep the enrollment link until that separate decision is made.
