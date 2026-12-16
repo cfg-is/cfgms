@@ -42,9 +42,11 @@ var ErrUntrustedDir = errors.New("launcherupdate: launcher directory is not trus
 // once would only repeat: pending.json cannot be read, the launcher
 // directories are not trusted, or guard.lock cannot be opened. The guard then
 // exits with GuardExitCannotRetry, which the Linux guard unit lists in
-// RestartPreventExitStatus=, so systemd does not restart it in a loop (on
-// macOS the guard command exits 0 instead, as launchd has no such list). The
-// registration stays, so the guard tries once more at the next boot.
+// RestartPreventExitStatus=, so systemd does not restart it in a loop. On
+// macOS the guard command exits 0 instead, as launchd has no such list; Task
+// Scheduler never restarts a guard that exited (the task has no
+// RestartOnFailure). The registration stays, so the guard tries once more at
+// the next boot.
 var ErrGuardCannotRetry = errors.New("launcherupdate: the launcher guard cannot finish the change by retrying")
 
 // GuardExitCannotRetry is the exit status of `cfgms-steward launcher-guard`
@@ -193,9 +195,11 @@ func (g *Guard) Run(ctx context.Context) (State, error) {
 // GuardRegistration is the OS registration that starts the guard, also at
 // boot, while a launcher change is pending (ADR-013 Amendment 1, point 6): the
 // systemd unit cfgms-launcher-guard.service on Linux, the LaunchDaemon
-// com.cfgms.launcher-guard on macOS. Remove deletes it; a registration that
-// is already gone is not an error. On macOS removing it ends the calling
-// guard, so the guard calls Remove last.
+// com.cfgms.launcher-guard on macOS, the scheduled task \CFGMS\LauncherGuard
+// on Windows. Remove deletes it; a registration that is already gone is not
+// an error. On macOS removing it ends the calling guard, and Task Scheduler
+// may end the running instance of a task that is deleted, so the guard calls
+// Remove last.
 type GuardRegistration interface {
 	Remove(ctx context.Context) error
 }

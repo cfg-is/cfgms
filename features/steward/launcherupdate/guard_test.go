@@ -120,6 +120,33 @@ func trustDirs(t *testing.T, p Paths) {
 	}
 }
 
+// trustedGuardExe writes a guard executable at root/versions/<rel> as the OS
+// would start it (trustGuardExe).
+func trustedGuardExe(t *testing.T, root, rel string) string {
+	t.Helper()
+	exe := filepath.Join(root, "versions", rel)
+	writeFile(t, exe, []byte("guard"))
+	trustGuardExe(t, root, exe)
+	return exe
+}
+
+// trustGuardExe makes every directory from root/versions/ down to exe pass
+// checkTrustedDir (trustTestDir) and exe pass checkTrustedFile
+// (trustTestFile): on POSIX mode 0755 whatever the umask of the test run, on
+// Windows owner Administrators and a SYSTEM and Administrators DACL whatever
+// the test account and the inherited ACL.
+func trustGuardExe(t *testing.T, root, exe string) {
+	t.Helper()
+	versions := filepath.Join(root, "versions")
+	for dir := filepath.Dir(exe); ; dir = filepath.Dir(dir) {
+		trustTestDir(t, dir)
+		if dir == versions || len(dir) <= len(versions) {
+			break
+		}
+	}
+	trustTestFile(t, exe)
+}
+
 func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

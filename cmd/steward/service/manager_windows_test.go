@@ -22,7 +22,9 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/security"
+	"github.com/cfgis/cfgms/pkg/testutil/winacct"
 )
 
 func TestWindowsManagerInstallPath(t *testing.T) {
@@ -229,8 +231,10 @@ func TestBuildLauncherServiceArgs(t *testing.T) {
 // installed under the install dir whose default Program Files ACL restricts
 // writes to Administrators/SYSTEM. No install-dir ACL is loosened by this
 // package (copyBinary sets no Windows ACLs; the directory inherits Program
-// Files protection), so the load-bearing guarantee is that the path never
-// moves out from under it.
+// Files protection, and secureStagedSteward only replaces the ACL of what the
+// installing account owns with SYSTEM and Administrators full control and
+// Users read and execute), so the load-bearing guarantee is that the path
+// never moves out from under it.
 func TestWindowsLauncherUnderProgramFilesACL(t *testing.T) {
 	assert.True(t, strings.HasPrefix(windowsLauncherPath, windowsInstallDir+`\`),
 		"launcher must live inside the install dir")
@@ -255,13 +259,15 @@ func TestPlatformLogDir(t *testing.T) {
 }
 
 // recordedInstallSteps returns installSteps whose closures append their name
-// to calls, with stage returning stageErr and restartExisting returning
-// restartErr.
-func recordedInstallSteps(calls *[]string, existingFound bool, stageErr, restartErr error) installSteps {
+// to calls, with stopExisting reporting whether the service ran (wasRunning),
+// stage returning stageErr, restartExisting returning restartErr and no
+// launcher change cancelled.
+func recordedInstallSteps(calls *[]string, wasRunning bool, stageErr, restartErr error) installSteps {
 	return installSteps{
+		changeCancelled: func() bool { return false },
 		stopExisting: func() bool {
 			*calls = append(*calls, "stop")
-			return existingFound
+			return wasRunning
 		},
 		restartExisting: func() error {
 			*calls = append(*calls, "restart-existing")
@@ -301,13 +307,88 @@ func TestRunInstallSequenceSuccessOrder(t *testing.T) {
 }
 
 // TestRunInstallSequenceStageFailureNoExisting verifies that with no existing
-// service there is nothing to restore: the stage error is returned as-is.
+// service, or one that was not running, there is nothing to restore: the
+// stage error is returned as-is and the service stays stopped.
 func TestRunInstallSequenceStageFailureNoExisting(t *testing.T) {
 	var calls []string
 	stageErr := errors.New("launcher copy failed")
 	err := runInstallSequence(recordedInstallSteps(&calls, false, stageErr, nil))
 	require.ErrorIs(t, err, stageErr)
 	assert.Equal(t, []string{"stop", "stage"}, calls)
+}
+
+// TestRunInstallSequenceStageFailureAfterCancelledChangeRestarts: a service
+// seen stopped may have been stopped by a guard in the middle of its restart.
+// When stage cancelled that launcher change (and with it the guard that would
+// have started the service again) and then failed, the existing service is
+// started again all the same.
+func TestRunInstallSequenceStageFailureAfterCancelledChangeRestarts(t *testing.T) {
+	var calls []string
+	stageErr := errors.New("launcher copy failed")
+	steps := recordedInstallSteps(&calls, false, stageErr, nil)
+	steps.changeCancelled = func() bool { return true }
+	require.ErrorIs(t, runInstallSequence(steps), stageErr)
+	assert.Equal(t, []string{"stop", "stage", "restart-existing"}, calls)
+
+	calls = nil
+	steps = recordedInstallSteps(&calls, false, nil, nil)
+	steps.changeCancelled = func() bool { return true }
+	require.NoError(t, runInstallSequence(steps))
+	assert.Equal(t, []string{"stop", "stage", "replace-definition"}, calls, "a successful install restarts nothing")
+}
+
+// TestRunInstallSequenceStageStartedServiceStartsItOnce: when stage left a
+// launcher change pending (its previous launcher could not be put back) and
+// failed before writing the install's launcher, its launcher change side
+// started the existing service again before it re-armed that change's guard
+// (launcherInstall.abort). The restart runInstallSequence makes after the
+// failed stage shares that start (startOnce, as Install wires it) and starts
+// nothing more, whether or not the service ran before.
+func TestRunInstallSequenceStageStartedServiceStartsItOnce(t *testing.T) {
+	for _, wasRunning := range []bool{true, false} {
+		var calls []string
+		stageErr := errors.New("launcher copy failed")
+		steps := recordedInstallSteps(&calls, wasRunning, stageErr, nil)
+		steps.changeCancelled = func() bool { return true }
+		start := startOnce(steps.restartExisting)
+		steps.restartExisting = start
+		steps.stage = func() error {
+			calls = append(calls, "stage")
+			require.NoError(t, start(), "the launcher change side starts the service")
+			return stageErr
+		}
+		require.ErrorIs(t, runInstallSequence(steps), stageErr)
+		assert.Equal(t, []string{"stop", "stage", "restart-existing"}, calls, "was running: %v", wasRunning)
+	}
+}
+
+// TestStartOnce: only the first call starts the service and returns its
+// result; every later call starts nothing and returns nil.
+func TestStartOnce(t *testing.T) {
+	starts := 0
+	startErr := errors.New("start refused")
+	start := startOnce(func() error { starts++; return startErr })
+	require.ErrorIs(t, start(), startErr)
+	require.NoError(t, start())
+	require.NoError(t, start())
+	assert.Equal(t, 1, starts)
+}
+
+// TestWindowsLauncherInstall: the Windows install's launcher change side
+// works on the production launcher paths and starts the service again
+// through the start Install gives it, as on Linux and macOS; a change left
+// pending is handed to a guard (EnsureGuard) and the guard stopped through
+// the production StopGuard.
+func TestWindowsLauncherInstall(t *testing.T) {
+	starts := 0
+	in := windowsLauncherInstall(func() error { starts++; return nil })
+	assert.Equal(t, windowsLauncherChangePaths(), in.Paths)
+	require.NotNil(t, in.StartService)
+	require.NoError(t, in.StartService())
+	assert.Equal(t, 1, starts, "StartService is the start Install passes")
+	assert.NotNil(t, in.StopService)
+	assert.NotNil(t, in.StopGuard)
+	assert.NotNil(t, in.EnsureGuard)
 }
 
 // TestRunInstallSequenceRestartFailureReturnsBoth verifies that when the
@@ -537,10 +618,9 @@ func setOwnerWithRestorePrivilege(t *testing.T, path, sidString string) {
 // including the flag that makes the launcher's non-zero service-specific exit
 // code trigger the restart actions.
 func TestConfigureServiceRecovery_AppliesToNonCrashFailures(t *testing.T) {
+	requireElevatedToken(t, "connecting to the SCM with full access and creating a service need Administrator")
 	scm, err := mgr.Connect()
-	if err != nil {
-		t.Skipf("skipping - requires Administrator (SCM connect failed: %v)", err)
-	}
+	require.NoError(t, err)
 	defer func() { _ = scm.Disconnect() }()
 
 	name := fmt.Sprintf("CFGMSRecoveryTest_%d", os.Getpid())
@@ -593,8 +673,36 @@ func TestRemoveLauncherStateFiles_RemovesStateAndLockOnly(t *testing.T) {
 	require.NoError(t, removeLauncherStateFiles(root), "a root with no state files is not an error")
 }
 
+// TestSecureStagedSteward_HandsInstallerOwnedEntriesToAdministrators: an
+// install by an account whose token makes itself the owner (the built-in
+// Administrator, UAC off, a CI runner) leaves the install root, versions\, the
+// version directory and the staged steward owned by that account, with full
+// control for it through the inherited Program Files CREATOR OWNER entry.
+// secureStagedSteward hands them to Administrators with full control for
+// SYSTEM and Administrators and read and execute for Users only.
+func TestSecureStagedSteward_HandsInstallerOwnedEntriesToAdministrators(t *testing.T) {
+	requireElevatedToken(t, "BUILTIN\\Administrators can be made the owner only with an elevated token")
+	pf := winacct.ProgramFilesDir(t)
+	winacct.SetDefaultOwner(t, winacct.CurrentUser(t))
+	root := filepath.Join(pf, "CFGMS")
+	exe := filepath.Join(root, "versions", "1.0.0", stewardBinaryName)
+	require.NoError(t, os.MkdirAll(filepath.Dir(exe), 0755))
+	require.NoError(t, os.WriteFile(exe, []byte("steward"), 0600))
+
+	require.NoError(t, secureStagedSteward(root))
+
+	for _, p := range []string{root, filepath.Join(root, "versions"), filepath.Dir(exe), exe} {
+		assert.Equal(t, "S-1-5-32-544", winacct.Owner(t, p), "%s must be handed to Administrators", p)
+		sids, _ := fileACESIDs(t, p)
+		assert.ElementsMatch(t, []string{"S-1-5-18", "S-1-5-32-544", sidUsers}, sids, p)
+	}
+}
+
 func TestWindowsLauncherChangePaths(t *testing.T) {
 	p := windowsLauncherChangePaths()
 	assert.Equal(t, `C:\Program Files\CFGMS\launchers\pending.json`, p.PendingPath())
 	assert.Equal(t, `C:\Program Files\CFGMS\.cfgms-steward-launcher.exe.incoming`, p.IncomingPath())
+	assert.Equal(t, `C:\Program Files\CFGMS\launchers\previous\cfgms-steward-launcher.exe`, p.PreviousPath(),
+		"a cancel restores the previous launcher file, not the launchers\\previous directory")
+	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
 }

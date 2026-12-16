@@ -35,6 +35,11 @@ func TestWindowsProductionMechanismNames(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, `\CFGMS\LauncherGuard`, s.taskName)
 	assert.Equal(t, DefaultPaths().Root, s.root)
+
+	reg, ok := defaultGuardRegistration().(windowsTaskRegistration)
+	require.True(t, ok, "the production guard removes its task registration")
+	assert.Equal(t, `\CFGMS\LauncherGuard`, reg.taskName)
+	assert.Equal(t, `C:\Program Files\CFGMS\launchers\guard-task.xml`, reg.definitionPath)
 }
 
 func TestWindowsSchtasksPath(t *testing.T) {
@@ -58,14 +63,16 @@ func longTempDir(t *testing.T) string {
 	return windows.UTF16ToString(buf[:n])
 }
 
-// TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError: deleting a task that
-// was never registered succeeds.
+// TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError: stopping the guard
+// of a task that was never registered succeeds.
 func TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
 	name := fmt.Sprintf(`\CFGMSLauncherGuardTest_none_%d_%d`, os.Getpid(), time.Now().UnixNano())
 	assert.False(t, guardTaskRegistered(name))
-	mustNoError(t, deleteGuardTask(context.Background(), schtasksPath(), name))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	mustNoError(t, windowsGuardSpawner{taskName: name, root: t.TempDir()}.stop(ctx))
 }
 
 func TestWindowsValidateGuardExe_IgnoresCase(t *testing.T) {
@@ -216,10 +223,14 @@ func throwawayTask(t *testing.T, release, helperExe string) string {
 		_ = os.WriteFile(release, []byte("release"), 0o600)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if err := deleteGuardTask(ctx, schtasksPath(), name); err != nil {
+		if guardTaskRegistered(name) {
+			// /End fails for a task that is not running; the delete decides.
+			_ = runSchtasks(ctx, schtasksPath(), schtasksEndArgs(name))
+		}
+		if err := unregisterGuardTask(ctx, schtasksPath(), name); err != nil {
 			t.Errorf("delete throwaway task: %v", err)
 		}
-		assert.False(t, guardTaskRegistered(name), "the task is gone after deleteGuardTask")
+		assert.False(t, guardTaskRegistered(name), "the task is gone after cleanup")
 		if helperExe != "" {
 			removeWhenNotRunning(t, helperExe, 30*time.Second)
 		}
@@ -245,11 +256,11 @@ func removeWhenNotRunning(t *testing.T, exe string, timeout time.Duration) {
 	}
 }
 
-// TestRealWindowsGuardSpawner_RunsGuardAsSystem: Spawn registers and runs the
-// one-time task through schtasks.exe; the guard runs as SYSTEM with the fixed
-// launcher-guard argument; a second Spawn while it runs returns
-// ErrGuardRunning; once it finished, the still-registered task is replaced and
-// run again by the next Spawn.
+// TestRealWindowsGuardSpawner_RunsGuardAsSystem: Spawn registers the task with
+// its boot trigger through schtasks.exe and runs it; the guard runs as SYSTEM
+// with the fixed launcher-guard argument; a second Spawn while it runs returns
+// ErrGuardRunning; once it finished, a task left registered (this stand-in
+// guard does not remove it) is run again by the next Spawn.
 func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
@@ -257,6 +268,7 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
 	trustDirs(t, Paths{Root: root})
+	trustGuardExe(t, root, exe)
 	dir := filepath.Dir(exe)
 	ran := filepath.Join(dir, guardRanFile)
 	release := filepath.Join(dir, guardReleaseFile)
@@ -273,7 +285,7 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(sp.taskName)...).Output()
 	mustNoError(t, err)
 	mustNoError(t, verifyGuardTask(def, exe), "the registered task runs the guard as SYSTEM")
-	for _, want := range []string{"IgnoreNew", "PT30M"} {
+	for _, want := range []string{"IgnoreNew", "PT30M", "<BootTrigger>"} {
 		assert.Contains(t, string(decodeSchtasksText(def)), want)
 	}
 
@@ -287,18 +299,19 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 
 	mustNoError(t, os.Remove(ran))
 	mustNoError(t, os.Remove(release))
-	mustNoError(t, sp.Spawn(ctx, exe), "a finished task is replaced by the next Spawn")
+	mustNoError(t, sp.Spawn(ctx, exe), "a finished task is run again by the next Spawn")
 	assert.Equal(t, "S-1-5-18", waitForFile(t, ran, 60*time.Second))
 
 	// Stopping ends the running guard (which holds guard.lock), deletes the
-	// task and returns only once guard.lock is free.
+	// task and its definition file and returns only once guard.lock is free.
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Minute)
 	defer stopCancel()
-	mustNoError(t, stopGuardTask(stopCtx, schtasksPath(), sp.taskName, Paths{Root: root}))
+	mustNoError(t, sp.stop(stopCtx))
 	held, err := guardLockHeld(ctx, Paths{Root: root})
 	mustNoError(t, err)
 	assert.False(t, held, "no guard holds guard.lock after stopGuardTask")
 	assert.False(t, guardTaskRegistered(sp.taskName))
+	assert.True(t, fileGone(guardTaskDefinitionPath(Paths{Root: root})), "the task definition file is removed")
 }
 
 // TestRealWindowsGuardSpawner_ExePathWithSpace: a steward path with a space,
@@ -310,6 +323,7 @@ func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	copySelf(t, exe)
 	trustDirs(t, Paths{Root: root})
+	trustGuardExe(t, root, exe)
 	release := filepath.Join(filepath.Dir(exe), guardReleaseFile)
 	sp := windowsGuardSpawner{taskName: throwawayTask(t, release, exe), root: root}
 	mustNoError(t, WritePending(Paths{Root: root}, Pending{Version: "2"}))
@@ -326,14 +340,17 @@ func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 
 // TestRealWindowsGuardSpawner_GuardThatNeverStartsFails: when the task runs
 // but no guard takes guard.lock or records RestartedAt, Spawn returns an
-// error (Place then restores the previous launcher). The task's command is a
-// steward path with no file behind it, so the task starts nothing.
+// error, and Withdraw (which Place calls before it restores the previous
+// launcher) deletes the task, so its boot trigger does not stay for a change
+// that ends there. The task's command is a trusted steward path (Spawn
+// refuses one another account could replace) whose file is no program, so the
+// task starts nothing.
 func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
 	root := filepath.Join(longTempDir(t), "CFGMS")
-	exe := filepath.Join(root, "versions", "1.0.0", guardHelperExeName)
 	trustDirs(t, Paths{Root: root})
+	exe := trustedGuardExe(t, root, filepath.Join("1.0.0", guardHelperExeName))
 	sp := windowsGuardSpawner{
 		taskName:  throwawayTask(t, filepath.Join(t.TempDir(), guardReleaseFile), ""),
 		root:      root,
@@ -344,6 +361,70 @@ func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 	defer cancel()
 	err := sp.Spawn(ctx, exe)
 	require.ErrorIs(t, err, ErrGuardNotStarted)
+	assert.True(t, guardTaskRegistered(sp.taskName), "the failed Spawn left its task registered")
+
+	mustNoError(t, sp.Withdraw(ctx))
+	assert.False(t, guardTaskRegistered(sp.taskName), "Withdraw deletes the task")
+	assert.True(t, fileGone(guardTaskDefinitionPath(Paths{Root: root})), "and its definition file")
+	var _ GuardWithdrawer = sp
+}
+
+// TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing: Task
+// Scheduler starts the guard executable as SYSTEM, also at boot, so Spawn
+// refuses one another account could replace (a write grant for Users on the
+// executable or a directory from versions\ down to it, or a non-admin owner)
+// with ErrUntrustedDir before it writes the task definition or registers the
+// task.
+func TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	p := Paths{Root: root}
+	trustDirs(t, p)
+	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
+	mustNoError(t, checkGuardRegistrationTrusted(p, exe), "the trusted guard executable passes")
+	sp := windowsGuardSpawner{taskName: throwawayTask(t, filepath.Join(t.TempDir(), guardReleaseFile), ""), root: root}
+	versionDir := filepath.Dir(exe)
+	versions := filepath.Join(root, "versions")
+
+	for _, c := range []struct {
+		name, path, sddl, trusted string
+	}{
+		{"exe grants Users write", exe, trustedFileSDDL + "(A;;FA;;;BU)", trustedFileSDDL},
+		{"exe owned by Users", exe, "O:BUD:P(A;;FA;;;SY)(A;;FA;;;BA)", trustedFileSDDL},
+		{"version dir grants Users write", versionDir, trustedDirSDDL + "(A;;FA;;;BU)", trustedDirSDDL},
+		{"versions grants Users write", versions, trustedDirSDDL + "(A;;FA;;;BU)", trustedDirSDDL},
+	} {
+		setDirSDDL(t, c.path, c.sddl)
+		require.ErrorIs(t, sp.Spawn(context.Background(), exe), ErrUntrustedDir, c.name)
+		assert.False(t, guardTaskRegistered(sp.taskName), "%s: no task is registered", c.name)
+		assert.True(t, fileGone(guardTaskDefinitionPath(p)), "%s: no task definition is written", c.name)
+		setDirSDDL(t, c.path, c.trusted)
+		mustNoError(t, checkGuardRegistrationTrusted(p, exe), "after %s was undone", c.name)
+	}
+}
+
+// TestRealWindowsGuardSpawner_UntrustedPreviousDir_RegistersNothing: the guard
+// copies launchers\previous to the fixed path as SYSTEM, so Spawn refuses a
+// launchers\previous that grants anyone but SYSTEM and Administrators access
+// (checkTrustedDirs) with ErrUntrustedDir before it writes the task
+// definition or registers the task.
+func TestRealWindowsGuardSpawner_UntrustedPreviousDir_RegistersNothing(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	p := realGuardPaths(root)
+	trustDirs(t, p)
+	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
+	sp := windowsGuardSpawner{taskName: throwawayTask(t, filepath.Join(t.TempDir(), guardReleaseFile), ""), root: root}
+	previous := filepath.Dir(p.PreviousPath())
+
+	setDirSDDL(t, previous, trustedDirSDDL+"(A;OICI;0x1200a9;;;BU)")
+	require.ErrorIs(t, sp.Spawn(context.Background(), exe), ErrUntrustedDir, "launchers\\previous grants Users read")
+	assert.False(t, guardTaskRegistered(sp.taskName), "no task is registered")
+	assert.True(t, fileGone(guardTaskDefinitionPath(p)), "no task definition is written")
+	setDirSDDL(t, previous, trustedDirSDDL)
+	mustNoError(t, checkGuardRegistrationTrusted(p, exe), "after launchers\\previous was trusted again")
 }
 
 // TestWindowsGuardSpawner_RejectsExeOutsideVersions: the spawner refuses a
@@ -357,15 +438,48 @@ func TestWindowsGuardSpawner_RejectsExeOutsideVersions(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrGuardRunning)
 }
 
-// Preflight accepts a steward exe under <root>\versions\ when schtasks.exe is
-// present, refuses any other path, and changes nothing.
+// Preflight refuses a path outside <root>\versions\ or with a character the
+// guard path rules refuse, and a guard executable that does not exist
+// (checkGuardExeTrusted), and changes nothing.
 func TestWindowsGuardSpawner_Preflight(t *testing.T) {
 	ciReportOnFailure(t)
-	root := `C:\Program Files\CFGMS`
+	root := filepath.Join(longTempDir(t), "CFGMS")
 	sp := windowsGuardSpawner{taskName: `\CFGMSLauncherGuardTest_preflight_never_created`, root: root}
-	mustNoError(t, sp.Preflight(root+`\versions\1.2.3\cfgms-steward.exe`))
 	require.Error(t, sp.Preflight(`C:\Windows\System32\cmd.exe`))
 	require.Error(t, sp.Preflight(root+`\versions\1.2.3\"cfgms-steward.exe`))
+	require.ErrorIs(t, sp.Preflight(root+`\versions\1.2.3\cfgms-steward.exe`), ErrUntrustedDir, "a missing guard executable")
+	assert.True(t, fileGone(root), "Preflight creates nothing")
+}
+
+// TestRealWindowsGuardSpawner_PreflightRefusesUntrustedGuardExe: Preflight
+// makes the guard executable check Spawn makes (checkGuardExeTrusted), so
+// Place refuses a guard executable Users can write with ErrUntrustedDir before
+// it stages the candidate, writes pending.json or moves it to the fixed path.
+func TestRealWindowsGuardSpawner_PreflightRefusesUntrustedGuardExe(t *testing.T) {
+	ciReportOnFailure(t)
+	requireElevated(t)
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	p := realGuardPaths(root)
+	trustDirs(t, p)
+	exe := trustedGuardExe(t, root, filepath.Join("2.0.0", guardHelperExeName))
+	sp := windowsGuardSpawner{taskName: `\CFGMSLauncherGuardTest_preflight_never_created`, root: root}
+	mustNoError(t, sp.Preflight(exe), "a trusted guard executable passes")
+
+	setDirSDDL(t, exe, trustedFileSDDL+"(A;;FA;;;BU)")
+	require.ErrorIs(t, sp.Preflight(exe), ErrUntrustedDir, "an executable Users can write")
+
+	oldLauncher, newLauncher := []byte("running launcher"), []byte("candidate launcher")
+	writeFile(t, p.LauncherPath, oldLauncher)
+	src := filepath.Join(t.TempDir(), "launcher.bin")
+	writeFile(t, src, newLauncher)
+	req := PlaceRequest{Version: "1.1.0", SHA256: sha256Hex(newLauncher), SourcePath: src, StewardExe: exe}
+	require.ErrorIs(t, Place(context.Background(), p, req, sp, time.Now), ErrUntrustedDir)
+	assert.Equal(t, oldLauncher, readFile(t, p.LauncherPath), "the fixed path keeps the running launcher")
+	assert.True(t, fileGone(p.PendingPath()), "no pending.json is written")
+	staged, err := p.VersionDir("1.1.0")
+	mustNoError(t, err)
+	assert.True(t, fileGone(staged), "no candidate is staged")
+	assert.False(t, guardTaskRegistered(sp.taskName), "no task is registered")
 }
 
 // TestWindowsStillServiceProcess: the service process is terminated only
