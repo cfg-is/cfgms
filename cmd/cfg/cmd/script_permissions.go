@@ -110,7 +110,12 @@ func scriptPermissionsPath(id string) (string, error) {
 	if scriptPermsVersion == "" {
 		return "", errors.New("--version is required")
 	}
-	return "/api/v1/scripts/" + url.PathEscape(id) + "/versions/" + url.PathEscape(scriptPermsVersion) + "/permissions", nil
+	return scriptVersionPath(id, scriptPermsVersion, "/permissions"), nil
+}
+
+// scriptVersionPath is the route of one script version with suffix, both segments escaped.
+func scriptVersionPath(id, version, suffix string) string {
+	return "/api/v1/scripts/" + url.PathEscape(id) + "/versions/" + url.PathEscape(version) + suffix
 }
 
 // scriptPermissionsCall sends one request and decodes the list it answers.

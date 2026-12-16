@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-webauthn/webauthn/metadata"
+	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/cfgis/cfgms/pkg/softauthn"
@@ -49,6 +51,12 @@ type WebAuthnCredential struct {
 	// by the server from its own verification, never from a client claim. A root agent
 	// account's credential without it is not usable.
 	TPMAttestation *TPMAttestationRecord `json:"tpm_attestation,omitempty"`
+
+	// selfAttested is set by newStoredCredential when the library verified a "packed"
+	// self attestation (WebAuthn §8.2): a signature by the credential key itself over
+	// the registration, which proves the registrant held the private key. It is never
+	// persisted; only the registration route that checks it reads it (Epic #6825).
+	selfAttested bool
 }
 
 // TPMAttestationRecord is the endorsement-certificate identity of the TPM that holds a
@@ -109,6 +117,10 @@ func newStoredCredential(cred *webauthn.Credential, label string, now time.Time)
 		BackupState:       cred.Flags.BackupState,
 		AAGUID:            append([]byte(nil), cred.Authenticator.AAGUID...),
 		AttestationFormat: cred.AttestationFormat,
+		// The library sets AttestationType to "basic_surrogate" only after it verified
+		// a packed statement with no x5c against the credential public key.
+		selfAttested: cred.AttestationFormat == string(protocol.AttestationFormatPacked) &&
+			cred.AttestationType == string(metadata.BasicSurrogate),
 	}
 }
 

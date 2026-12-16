@@ -956,12 +956,16 @@ other `cfg` commands). The server enforces the required permission on each verb.
 
 ### cfg account create
 
-Creates a new web-admin account, or resets an existing one (upsert). On creation
+Creates a new web-admin account, or resets an existing one (upsert). For a person,
 a single-use enrollment magic link is printed once for the admin to share with the
-account holder via a secure channel.
+account holder via a secure channel; the person enrolls a browser passkey with it.
+For an agent, pass the agent's enrollment request instead: the controller approves
+the request's public key on the account, issues no link, and the agent registers its
+software authenticator itself (see [Agent software
+authenticator](#agent-software-authenticator)).
 
 ```
-cfg account create --username <u> [--tenant-id <t> | --root-scope] [--permission <p>]... [--json]
+cfg account create [--username <u>] [--tenant-id <t> | --root-scope] [--permission <p>]... [--enrollment-request <text> | --enrollment-request-file <path>] [--reset-credentials] [--json]
 ```
 
 Example:
@@ -980,12 +984,21 @@ cfg account create --username alice --tenant-id acme-corp
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--username` | — | Account username (required) |
+| `--username` | — | Account username (required, unless `--enrollment-request` or `--enrollment-request-file` is given: it is then taken from the request, and a different value is refused) |
 | `--tenant-id` | — | Scope account to this tenant |
 | `--root-scope` | false | Grant cross-tenant root scope (mutually exclusive with `--tenant-id`) |
 | `--permission` | — | Permission to grant (repeatable) |
-| `--json` | false | Output as JSON (includes the enrollment link) |
+| `--enrollment-request` | — | An agent's enrollment request (`CFGMS-ENROLL-1....`, from `cfg authenticator request`). Approves its public key on the account instead of issuing an enrollment link |
+| `--enrollment-request-file` | — | Read the enrollment request from this file (`-` for standard input); not combined with `--enrollment-request` |
+| `--reset-credentials` | false | Valid only with an enrollment request (`--enrollment-request` or `--enrollment-request-file`): re-approves a key for an existing agent account that holds passkeys, removing them. Without a request it is refused; reset a person account with `cfg account update <username> --reset-credentials` |
+| `--json` | false | Output as JSON (includes the enrollment link for a person account; for an agent account, the approved key's fingerprint as `enrollment_key`) |
 | `--url` | env/bundle | Override controller URL |
+
+With an enrollment request, `cfg` shows the request's fingerprint before it sends
+anything; compare it with the fingerprint `cfg authenticator request` showed on the
+agent host, which guards against a key swapped in transit. The output shows the
+approved key's fingerprint (`enrollment_key`). `cfg account get <username>` shows a
+pending approved key with its fingerprint and expiry.
 
 The endpoint is gated by the `account:create` permission at `AssuranceStrong` plus a
 fresh proof of presence for each request. Only a root-scope identity can give that
@@ -1027,7 +1040,8 @@ cfg account list [--json]
 
 Gets account identity and status for a single web-admin account. Returns
 `tenant_id`, `root_scope`, `permissions`, `disabled` state, and whether an
-outstanding enrollment link exists.
+outstanding enrollment link exists or an approved enrollment key is pending (its
+fingerprint and expiry).
 
 ```
 cfg account get <username> [--json]
@@ -1195,6 +1209,29 @@ gated by the `account:revoke-enrollment-link` permission at `AssuranceStrong`
 - the account was modified concurrently: `account "<username>" was modified
   concurrently; run the command again`.
 
+### cfg account revoke-enrollment-key
+
+Revokes the approved enrollment key of an agent account that has not yet registered,
+so the approval can no longer be used. The account and its other credentials are
+unchanged. The revocation is audited as `account.enrollment_key.revoked`. A new key is
+approved with `cfg account create --username <username> --enrollment-request-file <path>`;
+`--reset-credentials` is not needed, because the account holds no passkey while its key
+is pending.
+
+```
+cfg account revoke-enrollment-key <username>
+```
+
+**Flags:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--url` | env/bundle | Override controller URL |
+
+The command calls `POST /api/v1/accounts/{username}/enrollment-key/revoke`, gated by
+the `account:revoke-enrollment-link` permission. It is refused when the account has no
+approved key pending.
+
 ### cfg account rotate-cert
 
 Atomically binds a new certificate serial and revokes the old one in a single
@@ -1230,7 +1267,8 @@ here as they ship.
 cfg authenticator create <name> --url <controller URL> [--rp-id <id>] [--origin <origin>] [--ca-cert <file>] [--label <text>] [--key-provider platform|store|tpm]
 cfg authenticator list [--json]
 cfg authenticator delete <name> [--force]
-cfg authenticator enroll <name> (--link-file <path> | --link-stdin)
+cfg authenticator request <name> --account <username> [--output <path>] [--json]
+cfg authenticator enroll <name>
 cfg webauthn register --username <user> --authenticator <name> [--label <text>]
 ```
 
@@ -1307,17 +1345,31 @@ refuses the registration with `TPM_ATTESTATION_REQUIRED`, the account requires a
 TPM-held key: create a new authenticator with `--key-provider tpm` on a host with a
 TPM and register that one instead.
 
-- **`cfg authenticator enroll <name>`** completes first-passkey enrollment for the
-  account an enrollment link was issued for (`cfg account create` prints the link).
-  It runs the controller's `/api/v1/web/passkey/enroll/begin` and `/finish` routes,
-  sending the token in the `X-Enrollment-Token` header, and verifies the controller
-  with the record's `ca_cert_pem`. The link is a single-use bearer secret, so
-  there is no flag that takes it as a value: give it with `--link-file <path>`,
-  with `--link-stdin`, or in the `CFGMS_ENROLLMENT_LINK` environment variable
-  (used when neither flag is given; the two flags cannot be combined). The link's
-  scheme and host must match the authenticator's origin, otherwise `enroll`
-  refuses before any network call. The token is never printed, logged or stored.
-  The record's `--label`, if any, is stored on the credential.
+- **`cfg authenticator request <name> --account <username>`** makes the
+  authenticator's enrollment request: its public key and credential ID for the named
+  account, signed by that key (`CFGMS-ENROLL-1....`). It holds nothing secret and may
+  travel by any channel. `--account` must be a controller account username (3-64
+  characters: alphanumerics, `.`, `_`, `-`, starting with an alphanumeric); any other
+  name is refused before anything is built. It prints the request and its fingerprint
+  (`XXXX-XXXX-XXXX-XXXX`); `--output <path>` writes the request to a file and prints
+  only the fingerprint and the path. `--json` prints one object with the request text
+  and its fingerprint, also when `--output` is given (the object then names the file as
+  `output_file`). The administrator passes the
+  request to `cfg account create --enrollment-request` (or
+  `--enrollment-request-file`) and compares the fingerprint `cfg` shows with this one.
+  The controller stores the approved key on the account and issues no enrollment link.
+- **`cfg authenticator enroll <name>`** registers the authenticator on the account
+  that approved its key, in a live WebAuthn ceremony with a fresh controller
+  challenge. It needs no link or token. The controller accepts only the approved key;
+  a different key is refused, and a refused attempt does not use up the approval. The
+  approval is single use and expires after the controller's enrollment link TTL
+  (`registration.enrollment_link_ttl`). `enroll` verifies the controller with the
+  record's `ca_cert_pem`. The record's `--label`, if any, is stored on the
+  credential. An authenticator that is already registered is refused before anything
+  is sent. A root agent account needs an authenticator created with
+  `--key-provider tpm`: for any other, the controller refuses the registration with
+  `TPM_ATTESTATION_REQUIRED` (begin) or `ENROLLMENT_PROOF_REQUIRED` (finish), and
+  `enroll` names that remedy; the new authenticator needs its own request approved.
 - **`cfg webauthn register --username <user> --authenticator <name>`** registers the
   authenticator on an existing account through the admin register routes. It still
   needs the admin bundle (mTLS certificate); a session alone fails with the

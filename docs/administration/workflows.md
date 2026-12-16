@@ -361,6 +361,43 @@ does not declare, or a value holding `{{` or `${`, is refused before the run sta
 device the run tenant does not hold, fails the run with nothing queued. During a rolling
 upgrade a controller node that predates this step fails the run with nothing queued. See [Run now of a library script](../api/rest-api.md#run-now-of-a-library-script).
 
+#### From cfg
+
+`cfg script run-workflow publish <id> --version <version> --authenticator <name>` does
+steps 1 to 4 for one script version: it reads the state, saves the workflow version when
+it is `missing` or `stale` (a tap), publishes it through the publish ceremony unless it
+is already published (a passkey tap; cfg refuses to sign when the ceremony names other
+content than the state read), and, when the script version's permission list holds a
+permission beyond the script basic set, sets the workflow version's list to the script
+version's items (a tap) unless it already holds exactly those. It needs `workflow:read`,
+`workflow:write`, `workflow:publish` and `script:admin`, and it never runs the script.
+A `foreign` name is refused.
+
+`cfg steward run-script --script <id> --version <version> --target <selector>
+[--param name=value ...] [--tenant <tenant>] [--wait]` is step 5. It reads the state
+first; when the workflow is not `published` it runs nothing and prints the
+`cfg script run-workflow publish` command to run (and says when your account may not
+publish). Otherwise it confirms the matched stewards (`--yes` for more than one), runs
+the workflow at that exact version with `--target` as `targets` and each `--param` as
+`param_<name>` (a tap), waits at most a minute for the execution to name its run, and
+prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
+cancel that run as any other; `run-status` also names the workflow execution. `--target`
+selects devices inside the run tenant only; name a child tenant with `--tenant`, never
+in the selector. `--skip-offline` is not available for a library script.
+
+#### From the web UI
+
+The script run panel (Scripts, then a row of the library table) shows the state of the one-step
+workflow of the script version you picked. A person who may publish gets a Publish
+action that does what `cfg script run-workflow publish` does: save (a tap), the
+passkey ceremony, and the permission list when the script version needs one (a tap).
+Run script is enabled only for a published workflow: after you resolve the target
+count, the confirm step shows the script, its version, the workflow version and the
+count; Confirm run runs the workflow (a tap), waits for its run, and shows the run's
+status, per-device results and a Cancel run control. Runs a workflow started name the
+workflow in the run list and the run detail. Inline commands (Run command) stay
+outside workflows.
+
 ### cfg workflow promote-hv-role
 
 Promote a Hyper-V VM from standalone to Failover Cluster role by submitting the

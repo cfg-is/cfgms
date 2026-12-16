@@ -104,7 +104,7 @@ func TestAuthenticatorCommandsRegisteredOnRoot(t *testing.T) {
 	for _, c := range authenticatorCmd.Commands() {
 		verbs[c.Name()] = true
 	}
-	assert.Equal(t, map[string]bool{"create": true, "list": true, "delete": true, "enroll": true}, verbs)
+	assert.Equal(t, map[string]bool{"create": true, "list": true, "delete": true, "enroll": true, "request": true}, verbs)
 }
 
 // Required: after create the credentials directory holds authenticator.<name>.enc and

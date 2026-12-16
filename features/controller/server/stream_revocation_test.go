@@ -151,10 +151,15 @@ func TestStreamRevocation_ValidCertCancelledAfterRevocation(t *testing.T) {
 	got := make(chan error, 1)
 	go func() { got <- recv() }()
 
+	// Revoke only once the server has admitted the stream; a revoke that lands
+	// before admission is refused at the admission check and never reaches the
+	// re-check this test is about.
 	select {
+	case <-env.admittedCh:
 	case err := <-got:
-		t.Fatalf("stream ended before revocation: %v", err)
-	case <-time.After(150 * time.Millisecond):
+		t.Fatalf("stream ended before admission: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream was not admitted")
 	}
 
 	require.NoError(t, env.mgr.Revoke(serial))

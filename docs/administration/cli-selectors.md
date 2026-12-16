@@ -228,7 +228,8 @@ The `payload` field is verb-specific:
 | `exec` | `exit_code`, `output`, `status` |
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
-| `upgrade`, `run-script`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
+| `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets) |
+| `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
 
 ---
 
@@ -320,6 +321,15 @@ cfg steward process web-01 end --pid 4120 --image notepad.exe --justification "h
 `major.minor.patch` or `major.minor.patch-prerelease`. It names no "latest", so a
 version published after you chose one never runs in its place. Without `--version`
 the command fails before it sends any request.
+
+`run-script` runs the script version's published one-step workflow
+(`script-run.<script id>`; see
+[Running a library script now](workflows.md#running-a-library-script-now)). Its
+`--target` selects stewards inside the run tenant only: a selector that names a
+tenant (`acme-corp/web-01`) is refused before any request. Name a child tenant with
+`--tenant acme-corp --target web-01`; the confirmation count is then resolved inside
+that tenant. `--skip-offline` is not available for a library script. With `--json`
+each entry's payload carries the `run_id` and the workflow `execution_id`.
 
 `service <selector> <start|stop|restart> --name <service>` and
 `process <selector> <end|suspend|resume> --pid <n> --image <name>` sign one

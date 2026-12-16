@@ -3,7 +3,8 @@
 
 // Package softauthn is a software WebAuthn authenticator core. Given a P-256
 // crypto.Signer it produces standards-conformant registration (attestation
-// "none", or "tpm" when an Attester is configured) and assertion responses for
+// "none"; "packed" self attestation when SelfAttest is set; "tpm" when an Attester is
+// configured) and assertion responses for
 // a single relying party. It stores no key material and talks to no controller:
 // the caller owns key storage and transport. See README.md for the limits of what a response from this package
 // proves.
@@ -31,8 +32,8 @@ import (
 
 // AAGUID is the fixed CFGMS software-authenticator identifier
 // (50669e9d-c34a-453b-9701-ebe87092fa00). It is self-asserted: with attestation
-// "none" any client can claim it, and a "tpm" attestation proves where the key is
-// held, not what built the response.
+// "none" or "packed" self attestation any client can claim it, and a "tpm"
+// attestation proves where the key is held, not what built the response.
 var AAGUID = [16]byte{
 	0x50, 0x66, 0x9e, 0x9d, 0xc3, 0x4a, 0x45, 0x3b,
 	0x97, 0x01, 0xeb, 0xe8, 0x70, 0x92, 0xfa, 0x00,
@@ -87,6 +88,13 @@ type Config struct {
 	// statement it returns instead of format "none". The AAGUID is unchanged:
 	// nothing an Attester returns can alter it. Assertions are not affected.
 	Attester Attester
+	// SelfAttest, when set and no Attester is configured, makes Register emit
+	// attestation format "packed" self attestation (WebAuthn §8.2): attStmt
+	// {alg: -7, sig} with no x5c, where sig is the credential key's ES256 signature
+	// over authData || SHA-256(clientDataJSON). It proves the registration was made
+	// by the holder of the credential private key, and nothing about where that key
+	// is held. Without it the output is unchanged (format "none").
+	SelfAttest bool
 }
 
 // TPMStatement holds the fields of a WebAuthn "tpm" attestation statement that
@@ -122,6 +130,7 @@ type Authenticator struct {
 	aaguid       [16]byte
 	cosePubKey   []byte
 	attester     Attester
+	selfAttest   bool
 
 	mu         sync.Mutex
 	userHandle []byte
@@ -163,6 +172,7 @@ func New(cfg Config) (*Authenticator, error) {
 		cosePubKey:   encodeCOSEKey(pub),
 		userHandle:   append([]byte(nil), cfg.UserHandle...),
 		attester:     cfg.Attester,
+		selfAttest:   cfg.SelfAttest,
 	}
 	if cfg.AAGUID != nil {
 		a.aaguid = *cfg.AAGUID
@@ -211,16 +221,9 @@ func (a *Authenticator) Register(creationJSON []byte) ([]byte, error) {
 	}
 
 	authData := a.authData(flagUP|flagUV|flagAT, true)
-	attObj := encodeAttestationNone(authData)
-	if a.attester != nil {
-		clientDataHash := sha256.Sum256(clientData)
-		stmt, err := a.attester.AttestTPM(authData, clientDataHash[:])
-		if err != nil {
-			return nil, fmt.Errorf("softauthn: attestation failed: %w", err)
-		}
-		if attObj, err = encodeAttestationTPM(authData, stmt); err != nil {
-			return nil, err
-		}
+	attObj, err := a.attestationObject(authData, clientData)
+	if err != nil {
+		return nil, err
 	}
 
 	a.rememberUser(opts.User.ID)
@@ -263,13 +266,9 @@ func (a *Authenticator) Assert(requestJSON []byte) ([]byte, error) {
 		return nil, err
 	}
 	authData := a.authData(flagUP|flagUV, false)
-
-	cdHash := sha256.Sum256(clientData)
-	signed := append(append([]byte(nil), authData...), cdHash[:]...)
-	digest := sha256.Sum256(signed)
-	sig, err := a.signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	sig, err := a.sign(authData, clientData)
 	if err != nil {
-		return nil, errors.New("softauthn: signing failed")
+		return nil, err
 	}
 
 	resp := protocol.CredentialAssertionResponse{
@@ -288,6 +287,43 @@ func (a *Authenticator) Assert(requestJSON []byte) ([]byte, error) {
 		},
 	}
 	return json.Marshal(resp)
+}
+
+// attestationObject encodes the registration's attestation object: format "tpm" with
+// the Attester's statement when one is configured, else "packed" self attestation when
+// SelfAttest is set, else "none".
+func (a *Authenticator) attestationObject(authData, clientData []byte) ([]byte, error) {
+	switch {
+	case a.attester != nil:
+		clientDataHash := sha256.Sum256(clientData)
+		stmt, err := a.attester.AttestTPM(authData, clientDataHash[:])
+		if err != nil {
+			return nil, fmt.Errorf("softauthn: attestation failed: %w", err)
+		}
+		return encodeAttestationTPM(authData, stmt)
+	case a.selfAttest:
+		sig, err := a.sign(authData, clientData)
+		if err != nil {
+			return nil, err
+		}
+		return encodeAttestationPacked(authData, sig), nil
+	default:
+		return encodeAttestationNone(authData), nil
+	}
+}
+
+// sign returns the credential key's ES256 signature over
+// authData || SHA-256(clientDataJSON), the bytes both an assertion and a packed self
+// attestation sign. A signer error is not passed through.
+func (a *Authenticator) sign(authData, clientData []byte) ([]byte, error) {
+	cdHash := sha256.Sum256(clientData)
+	signed := append(append([]byte(nil), authData...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, err := a.signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if err != nil {
+		return nil, errors.New("softauthn: signing failed")
+	}
+	return sig, nil
 }
 
 // checkCreation refuses registration options this authenticator must not sign.
@@ -454,6 +490,24 @@ func encodeAttestationNone(authData []byte) []byte {
 	b = append(b, cborText("none")...)
 	b = append(b, cborText("attStmt")...)
 	b = append(b, cborHead(5, 0)...)
+	b = append(b, cborText("authData")...)
+	b = append(b, cborBytes(authData)...)
+	return b
+}
+
+// encodeAttestationPacked encodes {"fmt":"packed","attStmt":{"alg":-7,"sig":h'..'},
+// "authData":h'..'}: packed self attestation, no x5c (WebAuthn §8.2).
+func encodeAttestationPacked(authData, sig []byte) []byte {
+	var b []byte
+	b = append(b, cborHead(5, 3)...)
+	b = append(b, cborText("fmt")...)
+	b = append(b, cborText("packed")...)
+	b = append(b, cborText("attStmt")...)
+	b = append(b, cborHead(5, 2)...)
+	b = append(b, cborText("alg")...)
+	b = append(b, cborInt(coseAlgES256)...)
+	b = append(b, cborText("sig")...)
+	b = append(b, cborBytes(sig)...)
 	b = append(b, cborText("authData")...)
 	b = append(b, cborBytes(authData)...)
 	return b

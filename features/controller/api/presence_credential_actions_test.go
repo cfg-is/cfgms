@@ -54,6 +54,7 @@ var tappedRoutes = []presenceRouteCase{
 var tapFreeRoutes = []presenceRouteCase{
 	{http.MethodDelete, "/api/v1/accounts/{username}", "/api/v1/accounts/u1", ``, "account:delete"},
 	{http.MethodPost, "/api/v1/accounts/{username}/enrollment-link/revoke", "/api/v1/accounts/u1/enrollment-link/revoke", ``, "account:revoke-enrollment-link"},
+	{http.MethodPost, "/api/v1/accounts/{username}/enrollment-key/revoke", "/api/v1/accounts/u1/enrollment-key/revoke", ``, "account:revoke-enrollment-link"},
 	{http.MethodPost, "/api/v1/accounts/{username}/certs/revoke/{serial}", "/api/v1/accounts/u1/certs/revoke/7", ``, "cert-binding:revoke"},
 	{http.MethodPost, "/api/v1/accounts/{username}/webauthn/revoke/{credential_id}", "/api/v1/accounts/u1/webauthn/revoke/Y3JlZA", ``, "webauthn:revoke"},
 	{http.MethodDelete, "/api/v1/rbac/subjects/{id}/roles/{role_id}", "/api/v1/rbac/subjects/s1/roles/r1", ``, "rbac:revoke-role"},

@@ -928,7 +928,7 @@ no tap.
 
 Body fields: `target` (fleet selector), `script_id` (required), `script_version` (required: the exact library version to run, `major.minor.patch` or `major.minor.patch-prerelease`), `shell` (optional shell override) and `params` (script parameters).
 
-A human run names the version it runs. There is no default and no `latest`: a request with an empty or missing `script_version` is refused with `400` `MISSING_SCRIPT_VERSION`, and one whose `script_version` is not a single exact version (for example `latest`, a leading `v`, a range, a missing part or build metadata) with `400` `INVALID_SCRIPT_VERSION`. Both refusals come after authentication, the permission check and the `script_id` check, and before the shell, target, tenant and library are checked; nothing is created. A stored record whose own version is not the one named is answered as `SCRIPT_NOT_FOUND`, so the run never executes another version. The web Run panel sends the version its confirm step showed, and `cfg steward run-script` requires `--version`, so a version published between the moment an operator chose a script and the run never runs in its place.
+A human run names the version it runs. There is no default and no `latest`: a request with an empty or missing `script_version` is refused with `400` `MISSING_SCRIPT_VERSION`, and one whose `script_version` is not a single exact version (for example `latest`, a leading `v`, a range, a missing part or build metadata) with `400` `INVALID_SCRIPT_VERSION`. Both refusals come after authentication, the permission check and the `script_id` check, and before the shell, target, tenant and library are checked; nothing is created. A stored record whose own version is not the one named is answered as `SCRIPT_NOT_FOUND`, so the run never executes another version. The web script run panel and `cfg steward run-script` no longer call this route: they run a library script version through its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)), naming the exact workflow version, so a version published between the moment an operator chose a script and the run never runs in its place. The route itself is unchanged.
 
 **Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant and of its descendant tenants. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant (not of the tenants beneath it), and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
 
@@ -978,6 +978,8 @@ Running a library script now is a trigger of a published one-step workflow. The 
 4. Set its [permission list](#put-apiv1workflowsidversionsversionpermissions) (a tap, checked against the person setting it).
 5. Run it with [`POST /api/v1/workflows/script-run.<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
 6. Poll `GET /api/v1/workflows/script-run.<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+
+`cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
@@ -5600,6 +5602,12 @@ credentials yet, so the response also mints a single-use, TTL-bounded
 (Issue #2974). Resetting an account that already holds passkeys does not mint
 a new link.
 
+A request that carries `enrollment_request` approves an agent's authenticator key
+instead and mints **no** link: the account's first passkey is the key the request
+names, registered through the enrollment-key ceremony. The request names the account
+it is for and is refused for any other username. See
+[Approving an agent key](#approving-an-agent-key-enrollment_request) below.
+
 **Authentication:** Required  
 **Required permission:** `account:create`  
 **Assurance:** Strong session (passkey or elevated mTLS) and a presence tap: a fresh
@@ -5652,11 +5660,70 @@ and collect the enrollment link for it. Checked independently of the tenant chec
 | `username` | string | 3–64 chars, starting alphanumeric, then `[a-zA-Z0-9._-]` |
 | `root_scope` | bool | Grant cross-tenant root scope. Mutually exclusive with `tenant_id`. |
 | `tenant_id` | string | Scope account to this tenant subtree. Mutually exclusive with `root_scope`. |
+| `permissions` | array | Permission IDs (e.g. `"steward:list"`). Unknown IDs are rejected. |
+| `reset_credentials` | bool | Re-provision an existing account to zero passkeys and mint a fresh enrollment link (or approve the key in `enrollment_request`). |
+| `enrollment_request` | string | Optional. The text form of an agent's signed enrollment request (`CFGMS-ENROLL-1.…`) made for this `username`. Approves that public key for the account; no enrollment link is minted. |
 
 A root-scope account belongs to the deployment's root tenant (the single tenant with no
 parent): responses report that tenant's ID in `tenant_id` alongside `root_scope: true`.
 Root authority comes only from `root_scope`; an empty tenant never means root.
-| `permissions` | array | Permission IDs (e.g. `"steward:list"`). Unknown IDs are rejected. |
+
+##### Approving an agent key (`enrollment_request`)
+
+An agent host's software authenticator makes a signed enrollment request: its public
+key, credential ID, the relying party ID of the controller it is for and the username
+of the account it is for, signed by that key. The request holds nothing secret. The
+username binding means an administrator who sees a request meant for another account,
+in another tenant, cannot approve it for an account of their own. When
+`enrollment_request` is present,
+the account records the key as its **approved enrollment key**, and no
+`enrollment_magic_link` is returned (`has_outstanding_enrollment_link` is `false`).
+Only the holder of the private key can later register that key; registering it
+consumes the approval. The approval expires like an enrollment link, after the
+controller's `registration.enrollment_link_ttl` (default 72 hours); an expired approval
+authorizes no registration but stays on the account, with its `expires_at`, until it is
+revoked or replaced. The same permission, assurance, presence tap, tenant scope and
+permission ceiling apply as for any other create. An account never holds both an
+outstanding link and an approved key.
+
+The request is checked with the body, before any account is read:
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 400 | `INVALID_ENROLLMENT_REQUEST` | The text does not parse or its signature does not verify. The message does not echo the input. |
+| 503 | `WEBAUTHN_NOT_CONFIGURED` | The controller has no WebAuthn relying party. |
+| 400 | `ENROLLMENT_REQUEST_WRONG_CONTROLLER` | The request is bound to a different relying party ID than this controller's. |
+| 400 | `ENROLLMENT_REQUEST_WRONG_ACCOUNT` | The request was made for a different username than the body's `username`. The message does not echo either. |
+
+After the authorization checks, the account state is checked:
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 409 | `ALREADY_ENROLLED` | The account would still hold a passkey. Send `reset_credentials: true` to wipe them and approve the key. |
+| 409 | `CREDENTIAL_REVOKED` | The credential ID is one of the account's revoked passkeys. |
+
+Approvals are per account: two accounts may approve the same credential ID, each from
+a request made for its own username. The registration routes select the account by
+username, so neither reaches the other's approval.
+
+Sending the request again for an account with a pending key replaces the key (with a
+new expiry) and revokes any link the record held. An upsert without
+`enrollment_request` keeps a pending key, with its expiry, and mints no link. If it
+moves the account to another tenant or changes its root scope, the approval does not
+follow the account: the move drops the key and still mints no link, so the
+administrator approves a request again in the new place. With `reset_credentials: true` the upsert drops the key and mints a
+link. Adding a passkey to the account by any route (this ceremony, the enrollment
+link, or `POST /api/v1/accounts/{username}/webauthn/register/finish`) removes the
+approval, so revoking that passkey later does not restore it.
+
+The audit event of the write (`account.created` or `account.reset`) carries:
+
+| Detail | When |
+|--------|------|
+| `enrollment_key_approved` | Always: whether this request approved a key. |
+| `key_fingerprint` | This request approved a key: its fingerprint. |
+| `carried_key_fingerprint` | An upsert kept the pending key the account already had. |
+| `replaced_key_fingerprint` | The write replaced a pending key: by a newly approved key, by a link, or by nothing. |
 
 **Response (201 Created or 200 OK on reset):**
 
@@ -5681,6 +5748,7 @@ Root-scoped accounts have `tenant_id: ""` and `root_scope: true` in the response
 | Field | Type | Description |
 |-------|------|-------------|
 | `data.has_outstanding_enrollment_link` | bool | True when the account has an unredeemed, unexpired, unrevoked enrollment link. |
+| `data.enrollment_key` | object | Present while the account has an approved, not yet registered key: `fingerprint` (16 base32 characters in four groups, for comparing with the agent host), `credential_id` (base64url), `approved_at` and `expires_at` (after which the approval authorizes no registration; an expired approval is still shown). Public data only. Also returned by `GET /api/v1/accounts`, `GET /api/v1/accounts/{username}` and `PUT /api/v1/accounts/{username}`. |
 | `data.enrollment_magic_link` | string | The raw enrollment token. Present **only** in this response, when a link was minted (zero-credential account) — omitted otherwise. The server stores only a SHA-256 hash of this value and never returns or logs the raw token again; the admin UI shows it once for copy-to-clipboard handoff. Single-use and expires 72 hours after minting. |
 
 #### POST /api/v1/accounts/{username}/enrollment-link/revoke
@@ -5722,6 +5790,123 @@ enrollment status.
 | 403 | `FORBIDDEN` | Caller's tenant scope does not contain the account's tenant |
 | 404 | `ACCOUNT_NOT_FOUND` | No account with that username |
 | 409 | `NO_OUTSTANDING_LINK` | No unredeemed, unexpired, unrevoked link exists for this account |
+
+#### POST /api/v1/accounts/{username}/enrollment-key/revoke
+
+Withdraw an approved, not yet registered enrollment key, so the agent's
+authenticator can no longer enroll against the account. Does not delete or
+otherwise modify the account.
+
+**Authentication:** Required
+**Required permission:** `account:revoke-enrollment-link`
+**Assurance:** Strong session (passkey or elevated mTLS); no presence tap, because
+revoking reduces access
+
+The caller's tenant scope is checked before the key state is evaluated, so an
+out-of-subtree caller cannot probe an account's enrollment status.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "username": "agent-1",
+    "revoked": true,
+    "fingerprint": "ABCD-EFGH-IJKL-MNOP"
+  },
+  "timestamp": "2026-01-12T10:30:00Z"
+}
+```
+
+Audit action: `account.enrollment_key.revoked`, with `key_fingerprint`.
+
+**Errors:**
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 403 | `FORBIDDEN` | Caller's tenant scope does not contain the account's tenant |
+| 404 | `ACCOUNT_NOT_FOUND` | No account with that username |
+| 409 | `NO_PENDING_ENROLLMENT_KEY` | The account has no approved key to revoke |
+| 409 | `ACCOUNT_MODIFIED` | The account changed during the request; retry |
+
+#### POST /api/v1/web/passkey/enroll-key/begin and /finish
+
+Register an agent's software authenticator as the first passkey of the account that
+approved its key (see [Approving an agent key](#approving-an-agent-key-enrollment_request)).
+No session, link or token is used: the approved key is the authorization and a fresh
+WebAuthn challenge, answered with proof that the agent host holds the private key, is
+the registration. Both routes are public and rate limited like the other passkey routes.
+
+**Headers (both calls):**
+
+| Header | Description |
+|--------|-------------|
+| `X-Enrollment-Account` | The username of the account the key was approved for (the `account` the enrollment request names). |
+| `X-Enrollment-Credential` | The approved credential ID, base64url without padding. |
+| `X-Enrollment-Ceremony` | A random value the client makes for this ceremony (16 to 64 bytes, base64url without padding) and sends on both calls. The pending ceremony is stored under a hash of the username, credential ID and this value, so a party that holds only the public request cannot replace or consume it. |
+
+`begin` resolves the account by username, with one read of the account store, and
+requires an unexpired approval of the credential ID. It answers with the WebAuthn
+creation options (for a root agent account, with the TPM challenge, as on every
+registration of such an account), so a caller holding the public enrollment request
+learns whether the account is a root agent account and its WebAuthn user handle; both
+are bound to that request, whose holder could learn them by enrolling.
+
+Pending ceremonies are capped in total and per account: an account has at most 4
+pending ceremonies, so a party holding one public request cannot fill the total cap
+for every other agent. Past either cap `begin` answers `503 CEREMONY_CAPACITY`, as the
+passkey login begin does, before it starts a ceremony or reads TPM material. On a
+single controller a slot is given back when its ceremony is finished (whatever the
+outcome), expires, or is replaced by a `begin` with the same headers, and when `begin`
+fails after reserving it. In a cluster the caps count `begin` calls per 5-minute
+ceremony lifetime on the shared counter store; a `begin` that is refused or fails
+before its ceremony is stored does not count.
+`finish` takes the authenticator's registration response and answers `201 Created` with
+the credential ID.
+
+**Proof of possession.** The approved credential ID and key are public, so `finish`
+requires the registration to prove the caller holds the private key. An ordinary
+account's registration must carry attestation format `packed` with self attestation
+(WebAuthn §8.2: `attStmt` `{alg: -7, sig}`, no `x5c`, `sig` made by the credential key
+over `authData || SHA-256(clientDataJSON)`), which the controller verifies against the
+credential key; the CFGMS software authenticator produces it with
+`softauthn.Config.SelfAttest`. A root agent account's registration must carry the `tpm`
+attestation the controller verified. Either way the sign count must be zero and the
+backup-eligible and backed-up flags clear. Anything else, including attestation `none`,
+is refused with `403 ENROLLMENT_PROOF_REQUIRED`.
+
+The controller then accepts only a CFGMS software authenticator whose credential ID and
+public key equal the approved ones, and applies the software-authenticator policy (the
+account flag, the tenant list and `root_agent_accounts` in `controller.cfg`, the
+excluded account shapes, and the TPM attestation of a root agent account). A refused
+attempt stores nothing and leaves the approval in place; a successful one consumes it.
+Audit: `account.passkey_enrolled` with `delivery_channel: approved_key` and
+`key_fingerprint`; a refused registration is audited as
+`account.passkey_registration_denied` with its reason.
+
+**Errors:**
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 400 | `MISSING_ENROLLMENT_ACCOUNT`, `MISSING_ENROLLMENT_CREDENTIAL`, `INVALID_ENROLLMENT_CEREMONY` | A header is missing or malformed |
+| 401 | `ENROLLMENT_KEY_NOT_APPROVED` | No usable approval of this credential ID on the named account (no such account, no approval, approval expired, revoked, account disabled or already enrolled); one answer for all of them, at `begin` and at the start of `finish` |
+| 400 | `TPM_ATTESTATION_REQUIRED` | `begin` for a root agent account without the TPM material |
+| 403 | `TPM_ATTESTATION_REFUSED` | The TPM material or attestation of a root agent account does not verify |
+| 400 | `NO_ACTIVE_ENROLLMENT`, `SESSION_EXPIRED` | `finish` without a matching, live `begin` |
+| 400 | `WEBAUTHN_VERIFY_ERROR` | The registration response does not verify (challenge, origin, RP ID or attestation signature) |
+| 403 | `ENROLLMENT_PROOF_REQUIRED` | The registration does not prove possession of the key (see above) |
+| 403 | `ENROLLMENT_KEY_MISMATCH` | The registered credential ID or key is not the approved one |
+| 403 | `SOFTWARE_AUTHENTICATOR_REQUIRED` | The registration is not from a CFGMS software authenticator |
+| 403 | `SOFTWARE_AUTHENTICATOR_NOT_ALLOWED` | The software-authenticator policy refuses the account |
+| 409 | `ALREADY_ENROLLED` | The account gained a passkey while the ceremony ran |
+| 409 | `CREDENTIAL_REVOKED` | The credential ID is one of the account's revoked passkeys |
+| 409 | `ACCOUNT_MODIFIED` | The account changed while the credential was written; restart with `begin` |
+| 410 | `ENROLLMENT_KEY_NOT_APPROVED` | The approval was revoked, changed or expired while the registration was verified |
+| 500 | `STORE_ERROR` | The account store could not be read or written |
+| 503 | `WEBAUTHN_NOT_CONFIGURED` | The controller has no WebAuthn relying party |
+| 503 | `CEREMONY_CAPACITY` | `begin` while the total or the account's pending-ceremony cap is reached; retry later |
+| 503 | `WEBAUTHN_CEREMONY_STORE_UNAVAILABLE` | In a cluster, the shared ceremony or counter store is unavailable |
+| 503 | `SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE` | The policy cannot be evaluated (root tenant unresolved) |
 
 #### GET /api/v1/accounts
 
@@ -5803,8 +5988,10 @@ independent of the tenant check.
 }
 ```
 
-**Response (200 OK):** the updated `AccountInfo`, plus `enrollment_magic_link` when
-`reset_credentials: true` minted a fresh one.
+**Response (200 OK):** the updated `AccountInfo` (with `enrollment_key` while a key is
+pending), plus `enrollment_magic_link` when `reset_credentials: true` minted a fresh
+one. `reset_credentials: true` also clears a pending approved key; any other update
+keeps it.
 
 #### GET /api/v1/accounts/{username}/webauthn/credentials
 

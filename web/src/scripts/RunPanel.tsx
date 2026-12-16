@@ -5,9 +5,17 @@
  * Run panel (Issue #2988): selector-targeted script run with a confirm step
  * that shows the resolved steward count before committing.
  *
- * POST /api/v1/runs/script returns { data: { run_id } }; RunDetail then
- * renders the status and per-device jobs, polling GET /api/v1/runs/{run_id}
- * and GET /api/v1/runs/{run_id}/jobs until the run reaches a terminal state.
+ * Running a library script version now is a trigger of its published one-step
+ * workflow (Epic #6900): the panel reads the workflow's state for the script
+ * version (GET .../run-workflow) and shows it. A person who may publish gets a
+ * Publish action: it saves the workflow when it is missing or stale (a tap),
+ * publishes it through the passkey ceremony, and sets its permission list when the
+ * script version needs one (a tap). Only a published workflow can be run. Run now
+ * executes it at its exact version with the selector and the parameter values as
+ * run inputs (one tap), waits for the execution to name its run, and RunDetail
+ * then renders the run's status and per-device jobs from GET /api/v1/runs/{run_id}
+ * and GET /api/v1/runs/{run_id}/jobs, with cancel. Publishing and running are
+ * separate acts.
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data — rendered as JSX text nodes only, never
@@ -16,9 +24,9 @@
  * Destructive-action confirm gate (AC): the Run button only fires after the
  * user sees the resolved steward count and explicitly clicks "Confirm run" —
  * matching the PushPanel pattern (cfg-overlay/cfg-modal). The confirm step also
- * shows the script and version captured when the operator pressed "Run script", and
- * the request names exactly that script and version (script_id, script_version) so
- * the run executes only the version the operator was shown. A script with no version cannot be run.
+ * shows the script, version and workflow captured when the operator pressed "Run
+ * script", and the run names exactly that workflow version, so it executes only the
+ * version the operator was shown. A script with no version cannot be run.
  *
  * "Run command" mode runs an inline ad-hoc command. The admin's passkey signs the
  * envelope (content, shell, resolved targets, nonce, expiry) through signContent; the
@@ -30,13 +38,24 @@ import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import {
+  ContentMismatchError,
   ControlHttpError,
   NoPasskeyError,
   SignCancelledError,
   signContent,
 } from '../fleet/signAction.ts'
+import { RunError } from '../workflow/runInputs.ts'
 import RunDetail from './RunDetail.tsx'
-import { formatScriptVersion, type ScriptMetadata } from './useScripts.ts'
+import {
+  awaitScriptRunId,
+  formatScriptVersion,
+  publishScriptRunWorkflow,
+  startScriptRun,
+  useScriptRunWorkflow,
+  type RunWorkflowState,
+  type ScriptMetadata,
+  type ScriptRunWorkflow,
+} from './useScripts.ts'
 
 interface RunPanelProps {
   script: ScriptMetadata
@@ -50,6 +69,7 @@ interface ConfirmState {
   scriptId: string
   scriptName: string
   version: string
+  runWorkflow: ScriptRunWorkflow
 }
 
 interface CommandConfirmState {
@@ -60,6 +80,35 @@ interface CommandConfirmState {
 }
 
 const COMMAND_SHELLS = ['bash', 'sh', 'powershell', 'pwsh', 'cmd']
+
+const RUN_WORKFLOW_TEXT: Record<RunWorkflowState, string> = {
+  published: 'published — ready to run',
+  missing: 'not saved yet — it must be published before this script can be run',
+  saved: 'saved, not published — it must be published before this script can be run',
+  stale: 'the script version changed since it was published — it must be published again',
+  foreign: 'an ancestor tenant holds this workflow name — this script cannot be run now here',
+}
+
+function publishErrorMessage(cause: unknown): string {
+  if (cause instanceof SignCancelledError) return 'Passkey prompt cancelled — nothing was published'
+  if (cause instanceof NoPasskeyError) return 'Register a passkey before publishing'
+  if (cause instanceof ContentMismatchError) {
+    return 'The controller offered other content to sign — nothing was published'
+  }
+  if (cause instanceof ControlHttpError) {
+    if (cause.status === 403) return 'You do not have permission to publish this workflow'
+    return `Publish failed — ${cause.status}`
+  }
+  return cause instanceof Error && cause.message ? cause.message : 'Publish failed'
+}
+
+function runErrorMessage(cause: unknown): string {
+  if (cause instanceof RunError && Object.keys(cause.fieldErrors).length > 0) {
+    const fields = Object.entries(cause.fieldErrors).map(([name, msg]) => `${name}: ${msg}`)
+    return `${cause.message} (${fields.join('; ')})`
+  }
+  return cause instanceof Error && cause.message ? cause.message : 'Run failed'
+}
 
 function utf8ToBase64(text: string): string {
   let binary = ''
@@ -85,6 +134,17 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [activeRunId, setActiveRunId] = useState<string | null>(null)
+  const [startedExecId, setStartedExecId] = useState<string | null>(null)
+
+  const scriptVersion = formatScriptVersion(script.version)
+  const {
+    runWorkflow,
+    loading: runWorkflowLoading,
+    error: runWorkflowError,
+    reload: reloadRunWorkflow,
+  } = useScriptRunWorkflow(script.id, scriptVersion)
+  const [publishing, setPublishing] = useState(false)
+  const [publishError, setPublishError] = useState<string | null>(null)
 
   async function handleResolve() {
     if (!selector.trim()) {
@@ -122,9 +182,13 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setRunError('Resolve target count first')
       return
     }
-    const version = formatScriptVersion(script.version)
+    const version = scriptVersion
     if (version === null) {
       setRunError('This script has no version and cannot be run')
+      return
+    }
+    if (runWorkflow === null || runWorkflow.state !== 'published') {
+      setRunError('Publish the run workflow before running this script')
       return
     }
     setRunError(null)
@@ -138,40 +202,38 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       scriptId: script.id,
       scriptName: script.name,
       version,
+      runWorkflow,
     })
+  }
+
+  async function handlePublish() {
+    if (scriptVersion === null || publishing) return
+    setPublishing(true)
+    setPublishError(null)
+    try {
+      await publishScriptRunWorkflow(script.id, scriptVersion)
+    } catch (cause: unknown) {
+      setPublishError(publishErrorMessage(cause))
+    } finally {
+      setPublishing(false)
+      reloadRunWorkflow()
+    }
   }
 
   async function handleConfirmRun() {
     if (!confirm) return
+    const { runWorkflow: wf, selector: targets, params: runParams } = confirm
     setRunning(true)
     setRunError(null)
     setActiveRunId(null)
+    setStartedExecId(null)
     setConfirm(null)
     try {
-      const body = {
-        target: confirm.selector,
-        script_id: confirm.scriptId,
-        params: confirm.params,
-        script_version: confirm.version,
-      }
-      const response = await apiFetch('/api/v1/runs/script', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (!response.ok) {
-        const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
-        throw new Error(
-          (errBody?.error as string) || `Run failed — ${response.status}`,
-        )
-      }
-      const result = (await response.json()) as Record<string, unknown>
-      const data = result?.data as Record<string, unknown> | undefined
-      setActiveRunId((data?.run_id as string) || null)
+      const execId = await startScriptRun(wf, targets, runParams)
+      setStartedExecId(execId)
+      setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId))
     } catch (cause: unknown) {
-      setRunError(
-        cause instanceof Error && cause.message ? cause.message : 'Run failed',
-      )
+      setRunError(runErrorMessage(cause))
     } finally {
       setRunning(false)
     }
@@ -242,8 +304,15 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
 
   const canResolve = selector.trim().length > 0 && !resolving
   const hasVersion = script.version !== null
+  const runWorkflowPublished = runWorkflow?.state === 'published'
+  const mayPublishHere =
+    runWorkflow !== null &&
+    runWorkflow.may_publish &&
+    runWorkflow.state !== 'published' &&
+    runWorkflow.state !== 'foreign'
   const canRequestRun =
     hasVersion &&
+    runWorkflowPublished &&
     selector.trim().length > 0 &&
     resolvedCount !== null &&
     !running &&
@@ -319,6 +388,51 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                 data-testid="command-content"
               />
             </div>
+          </div>
+        )}
+
+        {mode === 'script' && hasVersion && (
+          <div className="cfg-push-row" data-testid="run-workflow">
+            {runWorkflowLoading && (
+              <span className="mono2" data-testid="run-workflow-loading">
+                Reading the run workflow…
+              </span>
+            )}
+            {runWorkflowError !== null && (
+              <span className="cfg-validation-err" data-testid="run-workflow-error">
+                {runWorkflowError}
+              </span>
+            )}
+            {runWorkflow !== null && (
+              <span className="mono2" data-testid="run-workflow-state">
+                Runs through workflow <code>{runWorkflow.workflow_id}</code> version{' '}
+                <code>{runWorkflow.workflow_version}</code>: {RUN_WORKFLOW_TEXT[runWorkflow.state]}
+              </span>
+            )}
+            {mayPublishHere && (
+              <button
+                type="button"
+                className="cfg-btn-secondary"
+                disabled={publishing}
+                onClick={handlePublish}
+                data-testid="run-workflow-publish-btn"
+              >
+                {publishing ? 'Publishing…' : 'Publish'}
+              </button>
+            )}
+            {runWorkflow !== null &&
+              !runWorkflow.may_publish &&
+              runWorkflow.state !== 'published' &&
+              runWorkflow.state !== 'foreign' && (
+                <span className="mut" data-testid="run-workflow-no-publish">
+                  A person who may publish (workflow:publish) must publish it before it can be run.
+                </span>
+              )}
+            {publishError !== null && (
+              <span className="cfg-validation-err" role="alert" data-testid="run-workflow-publish-error">
+                {publishError}
+              </span>
+            )}
           </div>
         )}
 
@@ -410,6 +524,12 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
           </div>
         )}
 
+        {running && startedExecId !== null && activeRunId === null && (
+          <div className="mono2" data-testid="run-waiting">
+            Execution {startedExecId} started — waiting for its run…
+          </div>
+        )}
+
         {activeRunId !== null && <RunDetail key={activeRunId} runId={activeRunId} />}
       </div>
 
@@ -475,11 +595,15 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               matching{' '}
               <code>{confirm.selector}</code>.
             </p>
+            <p data-testid="run-confirm-workflow">
+              It runs through workflow <code>{confirm.runWorkflow.workflow_id}</code> version{' '}
+              <code>{confirm.runWorkflow.workflow_version}</code>.
+            </p>
             <div className="cfg-modal-count" data-testid="run-confirm-count">
               {confirm.targetCount} steward{confirm.targetCount !== 1 ? 's' : ''} will
               execute this script
             </div>
-            <p>This action will run against active endpoints. Proceed?</p>
+            <p>This action will run against active endpoints. You may be asked to confirm with your passkey. Proceed?</p>
             <div className="cfg-modal-actions">
               <button
                 type="button"

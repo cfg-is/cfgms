@@ -78,10 +78,15 @@ export function publicationFrom(value: unknown): PublicationInfo | null {
  * Runs publish/begin, the passkey prompt and publish/finish for one stored version.
  * Throws SignCancelledError if the prompt is dismissed (nothing is finished),
  * NoPasskeyError when the account has no passkey, ContentMismatchError when the
- * controller's answers do not name the version the operator asked to publish, and
+ * controller's answers do not name the version the operator asked to publish (or,
+ * with expectedContentHash, begin reports other content; nothing is prompted), and
  * ControlHttpError for any refused request.
  */
-export async function publishWorkflow(name: string, version: string): Promise<PublicationInfo> {
+export async function publishWorkflow(
+  name: string,
+  version: string,
+  expectedContentHash?: string,
+): Promise<PublicationInfo> {
   const base = `/api/v1/workflows/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/publish`
 
   let begin: BeginResponse
@@ -93,6 +98,10 @@ export async function publishWorkflow(name: string, version: string): Promise<Pu
   }
   // Refuse to prompt for anything other than the version the operator asked to publish.
   if (begin.name !== name || begin.version !== version) throw new ContentMismatchError()
+  // When the caller read the content it means to publish, refuse to prompt for other content.
+  if (expectedContentHash !== undefined && begin.content_hash !== expectedContentHash) {
+    throw new ContentMismatchError()
+  }
 
   const pk = begin.assertion.publicKey
   let cred: Credential | null

@@ -22,12 +22,39 @@ JSON the controller returns from its begin endpoints, with the API envelope
 
 ## What it produces
 
-- Registration: attestation format `none` (or `tpm` when an `Attester` is
-  configured, see below); flags UP, UV and AT; BE=0, BS=0; AAGUID
+- Registration: attestation format `none`, `packed` self attestation when
+  `Config.SelfAttest` is set, or `tpm` when an `Attester` is configured (see
+  below; an `Attester` takes precedence); flags UP, UV and AT; BE=0, BS=0; AAGUID
   `softauthn.AAGUID`; ES256 (alg -7) COSE public key; discoverable
   (resident-key capable) credential.
 - Assertion: flags UP and UV; signature is ES256 over
   `authData || SHA-256(clientDataJSON)`.
+
+## Self attestation (optional)
+
+`Config.SelfAttest` makes `Register` emit attestation format `packed` with a
+self attestation statement (WebAuthn §8.2): `attStmt` is `{alg: -7, sig}` with
+no `x5c`, and `sig` is the credential key's ES256 signature over
+`authData || SHA-256(clientDataJSON)`. A relying party that verifies it learns
+that whoever built the response holds the credential private key: the response
+cannot be assembled from the public key alone. It says nothing about where the
+key is held or what software built the response. Without `SelfAttest` the output
+is byte-for-byte format `none`. When an `Attester` is also configured, the `tpm`
+statement is emitted and `SelfAttest` has no effect. A signer error makes
+`Register` fail; it never falls back to `none`.
+
+The controller's approved-key enrollment route (ADR-021 Amendment 14) requires
+this proof, so an agent that enrolls by a signed enrollment request sets
+`SelfAttest`.
+
+## Enrollment requests
+
+`NewEnrollmentRequest(signer, rpID, account, credentialID)` builds the text form
+of a request that asks an administrator to approve the signer's public key for
+the account named `account` on the relying party `rpID`; the request is signed
+by that key. `account` is 1 to 64 bytes of printable ASCII without whitespace.
+`ParseEnrollmentRequest` verifies the signature and refuses unknown fields,
+trailing data and a missing or malformed account. The request holds no secret.
 
 ## TPM attestation (optional)
 
@@ -83,8 +110,8 @@ RP ID (the host equals the RP ID or is a subdomain of it) is refused by `New`.
   of 0/0, and this package has no storage in which to keep an advancing
   counter. Counter-based clone detection therefore does not apply to a
   credential produced here.
-- **The AAGUID is self-asserted.** With attestation `none` any client can claim
-  the CFGMS AAGUID. It labels the authenticator type; it is not proof of what
+- **The AAGUID is self-asserted.** With attestation `none` or `packed` self
+  attestation any client can claim the CFGMS AAGUID. It labels the authenticator type; it is not proof of what
   produced the response. A `tpm` attestation proves where the credential key is
   held, not what software built the response, so it does not change this.
   `Config.AAGUID` exists only so tests can model a non-CFGMS authenticator.
