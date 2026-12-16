@@ -10,7 +10,6 @@ import {
   parseExecutionList,
   parseTriggerItem,
   parseTriggerList,
-  parseTriggerSetupGrant,
   parseRunRecord,
   parseWorkflowShare,
   entryKey,
@@ -274,24 +273,13 @@ describe('parseTriggerList', () => {
   })
 })
 
-describe('parseTriggerSetupGrant and the set-up grant of a list row', () => {
-  const grant = { permissions: ['workflow:read', 'device:read'], set_by: 'acct-9', set_at: '2026-03-01T10:00:00Z' }
-
-  it('every list row carries the set-up grant the controller sent, with who set it and when', () => {
-    const [row] = parseTriggerList([makeTrigger({ setup_grant: grant })])
-    expect(row!.setup_grant).toEqual(grant)
-  })
-
-  it('reads an absent or null grant as none', () => {
-    expect(parseTriggerSetupGrant(undefined)).toBeUndefined()
-    expect(parseTriggerSetupGrant(null)).toBeUndefined()
-    expect(parseTriggerList([makeTrigger()])[0]!.setup_grant).toBeUndefined()
-  })
-
-  it('reads a grant it cannot read in full as unreadable (null), never as an empty list', () => {
-    for (const bad of ['x', [], { permissions: 'workflow:read' }, { permissions: ['ok', 7] }, {}]) {
-      expect(parseTriggerSetupGrant(bad)).toBeNull()
-    }
+describe('a list row of a trigger stored with a set-up grant', () => {
+  it('carries no set-up grant: the field is gone', () => {
+    const [row] = parseTriggerList([
+      makeTrigger({ setup_grant: { permissions: ['workflow:read'], set_by: 'acct-9', set_at: '2026-03-01T10:00:00Z' } }),
+    ])
+    expect(row).toBeDefined()
+    expect('setup_grant' in row!).toBe(false)
   })
 })
 

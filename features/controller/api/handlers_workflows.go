@@ -53,7 +53,8 @@ type WorkflowHandler struct {
 	// re-verifies a version's Publication in the tenant that owns it. Both serve shared
 	// workflows (handlers_workflows_share.go) and are wired from the Server in
 	// SetWorkflowHandler. While ancestorsFn is unset nothing is shared with a request;
-	// while verifyPublicationFn is unset nothing can be shared or run through a share.
+	// while verifyPublicationFn is unset nothing can be shared (a run through a share is
+	// verified by the one start check, runStartFn).
 	ancestorsFn         func(ctx context.Context, tenantID string) ([]string, error)
 	verifyPublicationFn func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error
 	// auditManager records approval decisions (Issue #4610); nil disables auditing.
@@ -65,6 +66,9 @@ type WorkflowHandler struct {
 	holdsPermissionFn func(r *http.Request, permissionID string) bool
 	// fanoutTargetsFn selects a fan-out's targets (handlers_workflows_fanout.go). It is
 	// wired from the Server in SetWorkflowHandler; while unset a fan-out is refused.
+	// runStartFn is the one start check of a run (Server.authorizeRunStart), wired from
+	// the Server in SetWorkflowHandler. While unset, no manual run starts (fail closed).
+	runStartFn      func(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal)
 	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
 	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this

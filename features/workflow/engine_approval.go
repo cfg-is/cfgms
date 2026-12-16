@@ -180,8 +180,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		StepResults:      results,
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
-		// A resumed run does not keep the trigger's set-up grant: no API access after a pause.
-		RunRecord:        withoutSetupGrant(execution.Record),
+		RunRecord:        copyRunRecord(execution.Record),
 		PermissionSource: stepPermsSourceOf(execution),
 	})
 	if err != nil {
@@ -351,7 +350,7 @@ func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalC
 		ID:           rec.ExecutionID,
 		WorkflowName: cp.Workflow.Name,
 		TenantID:     rec.TenantID,
-		Record:       withoutSetupGrant(cp.RunRecord),
+		Record:       copyRunRecord(cp.RunRecord),
 		Status:       StatusPending,
 		StartTime:    cp.StartTime,
 		StepResults:  cp.StepResults,

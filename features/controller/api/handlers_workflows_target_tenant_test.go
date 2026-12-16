@@ -268,10 +268,30 @@ func TestManualRun_TargetRefusalMatrix(t *testing.T) {
 // a tenant scope over the root tenant.
 func rootTenantCallers() []*Principal {
 	return []*Principal{
-		{ID: "root-tenant-key", Name: "root-tenant-key", Channel: AuthChannelAPIKey, Assurance: session.AssuranceMachine, TenantID: testRootTenantID},
+		{ID: "root-tenant-key", Name: "root-tenant-key", Channel: AuthChannelAPIKey, Assurance: session.AssuranceMachine, TenantID: testRootTenantID,
+			Permissions: []string{"workflow:execute"}},
 		{ID: "root-tenant-account", Name: "root-tenant-account", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
-			TenantID: testRootTenantID, AccountBound: true},
+			TenantID: testRootTenantID, AccountBound: true, Permissions: []string{"workflow:execute"}},
 	}
+}
+
+// rootTenantRunners are rootTenantCallers whose account is stored: the one start check
+// reads a person's account fresh, so an account principal starts a run only when its
+// account exists, holds workflow:execute and, below the root tenant, has a crossing.
+func (f *manualRunFixture) rootTenantRunners(t *testing.T) []*Principal {
+	t.Helper()
+	callers := rootTenantCallers()
+	for _, p := range callers {
+		if !p.AccountBound {
+			continue
+		}
+		rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
+			Username: p.Name, TenantID: testRootTenantID, Permissions: []string{"workflow:execute"},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		p.ID = testAccountID(t, f.srv, p.Name)
+	}
+	return callers
 }
 
 // sixRoutes are the read and run routes for workflow "slow" and execution execID.
@@ -323,7 +343,7 @@ func (f *manualRunFixture) assertRootTenantCallersNeedCrossing(t *testing.T, unk
 		ID: "grant-mr-msp-a", TenantID: mrMSP, Kind: business.TenantCrossingKindGrant, GrantedBy: "msp-admin",
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}))
-	for _, caller := range rootTenantCallers() {
+	for _, caller := range f.rootTenantRunners(t) {
 		for _, target := range []string{mrMSP, mrClient1} {
 			id := f.executeOK(t, "/workflows/slow/execute?tenant="+target, caller)
 			t.Cleanup(func() { _ = f.engine.CancelExecution(id) })

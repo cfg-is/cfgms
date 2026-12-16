@@ -1742,8 +1742,9 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: >-
-            START_REFUSED ({"error", "code"}; the version owner and run-record owner
-            differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
+            START_NOT_PERMITTED ({"error", "code"}; the one start check refused a caller
+            without workflow:execute, nothing ran), START_REFUSED ({"error", "code"}; the
+            version owner and run-record owner differ, nothing ran), STEP_NOT_PERMITTED ({"error", "code", "step",
             "step_type", "permission"}; the version's permission list does not allow a
             step, checked for every step before any runs, nothing ran), or the
             permission or assurance is not met
@@ -1755,8 +1756,9 @@ paths:
           description: The engine could not start the run
         '503':
           description: >-
-            Workflow engine or tenant resolution not available, or
-            STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
+            Workflow engine or tenant resolution not available,
+            START_CHECK_UNAVAILABLE (the one start check could not be made; nothing ran),
+            or STEP_PERMISSIONS_UNAVAILABLE (the version's permission list could not be
             read; nothing ran)
 
   /workflows/{id}/executions:

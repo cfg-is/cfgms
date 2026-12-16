@@ -59,6 +59,7 @@ func newPublishFixture(t *testing.T) *publishFixture {
 
 	h, configStore := newTestWorkflowHandler(t)
 	server.workflowHandler = h
+	h.SetRunStartCheck(server.authorizeRunStart)
 	library, err := script.NewTenantScriptRepository(configStore)
 	require.NoError(t, err)
 	server.SetScriptRepository(library)

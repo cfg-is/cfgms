@@ -323,10 +323,6 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	// and the fire-time check refuses it (owner_unknown). The pinned content hash is set
 	// by the authorizer only.
 	tm.setCreatedOwner(trigger, principal, now)
-	// The set-up grant carries only the chosen permissions from the body; who set it and
-	// when are stamped here.
-	normalizeSetupGrant(trigger)
-	stampSetupGrant(trigger, principal, now)
 	// The fire record is server-set only, never taken from a request body.
 	trigger.LastFire = nil
 	trigger.Stopped = nil
@@ -438,9 +434,6 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	clearServerSetAuthority(trigger)
 	trigger.AuthorizedBy = principal
 	trigger.AuthorizedAt = trigger.UpdatedAt
-	// A body without setup_grant removes the grant; one with it is restamped.
-	normalizeSetupGrant(trigger)
-	stampSetupGrant(trigger, principal, trigger.UpdatedAt)
 
 	// Validate updated configuration
 	if err := tm.validateTrigger(ctx, trigger); err != nil {
@@ -461,9 +454,6 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	if setupFieldsEqual(trigger, existingTrigger) {
 		trigger.AuthorizedBy = existingTrigger.AuthorizedBy
 		trigger.AuthorizedAt = existingTrigger.AuthorizedAt
-		if existingTrigger.SetupGrant != nil && trigger.SetupGrant != nil {
-			trigger.SetupGrant.SetBy, trigger.SetupGrant.SetAt = existingTrigger.SetupGrant.SetBy, existingTrigger.SetupGrant.SetAt
-		}
 	}
 
 	if err := tm.replaceTriggerLocked(ctx, existingTrigger, trigger); err != nil {
@@ -660,22 +650,9 @@ func (tm *TriggerManagerImpl) DisableTrigger(ctx context.Context, triggerID stri
 	return tm.setTriggerStatus(ctx, triggerID, TriggerStatusInactive)
 }
 
-// checkRunNowOwner refuses a run now of a trigger that has a set-up grant unless the
-// caller is the trigger's owner.
-func checkRunNowOwner(ctx context.Context, trig *Trigger) error {
-	if trig.SetupGrant == nil {
-		return nil
-	}
-	if caller := extractPrincipalFromContext(ctx); caller == "" || caller != trig.Owner {
-		return NewSetupError(ErrSetupForbidden, SetupReasonGrantOwnerOnly,
-			"only the owner of a trigger with a set-up grant can run it now")
-	}
-	return nil
-}
-
 // runNowRefusalReason is the reason code of a run now that started nothing: a fire-time
-// refusal, or the caller's SetupError (the owner-only rule on the stored trigger). It is
-// "" for any other outcome.
+// refusal, or the caller's SetupError (a caller who may not trigger the run). It is ""
+// for any other outcome.
 func runNowRefusalReason(err error) string {
 	if reason := FireRefusalReason(err); reason != "" {
 		return reason
@@ -685,6 +662,13 @@ func runNowRefusalReason(err error) string {
 		return setupReason(err)
 	}
 	return ""
+}
+
+// WorkflowTrigger returns the seam every fire path of this manager starts a run
+// through: the cron scheduler, the webhook handler, the SIEM processor and run now
+// (in the controller, the adapter that runs trigger.Firer).
+func (tm *TriggerManagerImpl) WorkflowTrigger() WorkflowTrigger {
+	return tm.workflowTrigger
 }
 
 // ExecuteTrigger manually executes a trigger
@@ -712,13 +696,8 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	if trigger.TenantID != tenantID {
 		return nil, ErrTriggerNotFound
 	}
-	// A trigger with a set-up grant is run by hand only by its owner: the grant is the
-	// owner's choice and another person's run-now must not use it. This is an early
-	// refusal on this node's copy; the decision that counts is made by the Firer on the
-	// trigger as stored when it fires (withRunNow), so a grant added in between is seen.
-	if err := checkRunNowOwner(ctx, trigger); err != nil {
-		return nil, err
-	}
+	// A run now is started by the caller the context names: the fire-time check also
+	// requires that caller, when not the owner, to be one who may trigger the run.
 	ctx = withRunNow(ctx)
 
 	logger.InfoCtx(ctx, "Manually executing trigger",
@@ -767,9 +746,9 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	execution.Duration = execution.EndTime.Sub(execution.StartTime)
 
 	if reason := runNowRefusalReason(err); reason != "" {
-		// The fire-time check refused the run, or the caller may not run it now (the
-		// owner-only rule on the stored trigger): nothing started, and the caller is told
-		// so (the REST route answers 409 with the reason code, or the set-up refusal).
+		// The fire-time check refused the run, or the caller may not trigger it: nothing
+		// started, and the caller is told so (the REST route answers 409 with the
+		// reason code, or 403 for the caller).
 		execution.Status = TriggerExecutionStatusSkipped
 		execution.Error = err.Error()
 		tm.mutex.Unlock()
@@ -1488,8 +1467,6 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.WorkflowHash = stored.WorkflowHash
 		trigger.AuthorizedBy = stored.AuthorizedBy
 		trigger.AuthorizedAt = stored.AuthorizedAt
-		// A payload written before the set-up grant existed has none: no API access.
-		trigger.SetupGrant = stored.SetupGrant
 		// Fire-time record (fire.go).
 		trigger.LastFire = stored.LastFire
 		trigger.Stopped = stored.Stopped

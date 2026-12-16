@@ -14,6 +14,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -159,7 +160,7 @@ func (s *Server) handleAutomationPostWorkflowRun(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	decision, ok := s.requireApprovedWorkflow(w, r, run, env, res, ev)
+	decision, ok := s.requireGrantStart(w, r, run, env, res, ev)
 	if !ok {
 		return
 	}
@@ -258,28 +259,37 @@ func (s *Server) resolveGrantWorkflow(w http.ResponseWriter, r *http.Request, ru
 	return &workflowResolved{vw: vw, owner: owner}, true
 }
 
-// requireApprovedWorkflow evaluates the exact resolved version for the run tenant,
-// under the owner tenant's mode and records. A pending outcome asks for approval and
-// never falls back to an older approved version; a denied outcome and every evaluator
-// failure refuse the start. It returns the approving decision and whether the start may
-// go on.
-func (s *Server) requireApprovedWorkflow(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, res *workflowResolved, ev *workflowRunEvidence) (Decision, bool) {
-	d, err := env.evaluator.EvaluateWorkflow(r.Context(), run.TenantID, res.vw, res.owner)
-	ev.approvalHash = d.ApprovalHash
-	if err != nil {
-		s.logger.Error("Automation workflow run: evaluation failed", "error", logging.SanitizeLogValue(err.Error()))
-		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable, "Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE", "evaluation_failed")
-		return Decision{}, false
+// requireGrantStart passes the start through the one start check (authorizeRunStart)
+// with the grant as its origin: the grant, read now, is neither revoked nor expired, the
+// run tenant exists, is active and lies in its reach, and the exact resolved version is approved for
+// automation, evaluated for the run tenant under the owner tenant's mode and records. A
+// pending outcome asks for approval and never falls back to an older approved version; a
+// denied outcome and every failure refuse the start. It returns the approving decision
+// and whether the start may go on.
+func (s *Server) requireGrantStart(w http.ResponseWriter, r *http.Request, run *RunBinding, env *automationWorkflowEnv, res *workflowResolved, ev *workflowRunEvidence) (Decision, bool) {
+	plan, refusal := s.authorizeRunStart(r.Context(), runStart{origin: runOriginGrant, grantTenant: run.GrantTenantID,
+		grantID: run.GrantID, tenant: run.TenantID, content: runContent{vw: res.vw, owner: res.owner}, env: env})
+	if plan != nil {
+		ev.approvalHash = plan.approval.ApprovalHash
 	}
-	switch d.State {
-	case ContentDecisionApproved:
-		return d, true
-	case ContentDecisionPending:
+	if refusal == nil {
+		return plan.approval, true
+	}
+	switch {
+	case refusal.Reason == trigger.FireReasonVersionNotApproved && plan.approval.State == ContentDecisionPending:
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusConflict,
 			"This workflow version awaits approval", "APPROVAL_PENDING", "approval_pending")
-	default:
+	case refusal.Reason == trigger.FireReasonVersionNotApproved:
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusForbidden,
 			"This workflow version is not approved for automation", "CONTENT_NOT_APPROVED", "content_not_approved")
+	case refusal.Reason == trigger.FireReasonAuthorizationUnavailable:
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusServiceUnavailable,
+			"Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE", "start_check_unavailable")
+	default:
+		// The grant is revoked, expired or gone, or the run tenant is unavailable or
+		// outside its reach.
+		s.refuseWorkflowRun(w, r, run, ev, http.StatusForbidden,
+			"The automation run does not permit this request", "AUTOMATION_RUN_DENIED", refusal.Reason)
 	}
 	return Decision{}, false
 }
