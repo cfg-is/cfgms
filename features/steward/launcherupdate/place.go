@@ -7,10 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -25,6 +28,10 @@ var (
 	// ErrAlreadyCurrent is returned when the fixed path already holds the
 	// requested version with the requested bytes. Nothing was changed.
 	ErrAlreadyCurrent = errors.New("launcherupdate: launcher is already current")
+	// ErrPreviousNotRestored: CancelPending could not put launchers/previous/
+	// back at the fixed path because it is missing or not the recorded
+	// SHA-256 (no other failure); the change stays pending.
+	ErrPreviousNotRestored = errors.New("launcherupdate: the previous launcher could not be put back")
 )
 
 // PlaceRequest is one verified launcher to place. The caller has already
@@ -69,9 +76,16 @@ var moveToFixedPath = putAtFixedPath
 // still at the fixed path, and the guard's rollback to previous restores the
 // same bytes. If the move fails, pending.json is removed; if the move may have
 // left the fixed path empty, previous is put back, and when even that fails
-// pending.json stays and a guard is started to retry the restore. If the guard cannot
-// be started, the previous launcher is put back and then pending.json is
-// removed, so a new launcher never stays at the fixed path without a guard.
+// pending.json stays and a guard is started to retry the restore. When another
+// guard is still running, Place waits for it (awaitRunningGuard): that guard
+// may take the new change, or end so that the guard can be started after all.
+// If the guard cannot be started, its registration is withdrawn (GuardWithdrawer), and,
+// holding guard.lock, the previous launcher is put back and then pending.json
+// is removed, so a new launcher never stays at the fixed path without a
+// guard. When the withdrawal fails, or a guard holds guard.lock, a guard may
+// still act and owns the change: Place leaves the new launcher, previous and
+// pending.json to that guard (or to the guard its registration or the next
+// steward start brings back) and returns both errors (guardNotStarted).
 func Place(ctx context.Context, p Paths, req PlaceRequest, spawner GuardSpawner, now func() time.Time) error {
 	if err := checkPlaceable(p, req); err != nil {
 		return err
@@ -104,16 +118,190 @@ func Place(ctx context.Context, p Paths, req PlaceRequest, spawner GuardSpawner,
 		}
 		return withdrawPending(p, err)
 	}
-	if err := spawner.Spawn(ctx, req.StewardExe); err != nil {
-		return restorePrevious(p, prevSHA, fmt.Errorf("launcherupdate: start launcher guard: %w", err))
+	return startGuard(ctx, p, prevSHA, spawner, req.StewardExe)
+}
+
+// runningGuardMargin is how long Place waits for a guard that was already
+// running when it spawned one, beyond the time the OS may hold back a guard
+// restart (runningGuardWaitFor).
+const runningGuardMargin = 30 * time.Second
+
+// runningGuardWaitFor is the wait for a running guard on goos: on darwin
+// launchd may hold a guard job that exited unsuccessfully for its
+// ThrottleInterval (guardRestartThrottle) before it starts it again, and
+// Spawn reports ErrGuardRunning for that whole time without anyone holding
+// guard.lock, so the wait covers the throttle plus runningGuardMargin.
+// Elsewhere it is runningGuardMargin.
+func runningGuardWaitFor(goos string) time.Duration {
+	if goos == "darwin" {
+		return guardRestartThrottle*time.Second + runningGuardMargin
+	}
+	return runningGuardMargin
+}
+
+// runningGuardWait bounds how long Place waits for a guard that was already
+// running when it spawned one (awaitRunningGuard); runningGuardPoll is how
+// often it looks. Variables so tests can shorten them.
+var (
+	runningGuardWait = runningGuardWaitFor(runtime.GOOS)
+	runningGuardPoll = 250 * time.Millisecond
+)
+
+// startGuard starts the guard for the change Place just placed. When another
+// guard runs (ErrGuardRunning), it waits for that guard (awaitRunningGuard)
+// instead of restoring the previous launcher underneath a guard that may have
+// taken the new change. A guard that could not be started ends the placement
+// (guardNotStarted).
+func startGuard(ctx context.Context, p Paths, prevSHA string, spawner GuardSpawner, stewardExe string) error {
+	err := spawner.Spawn(ctx, stewardExe)
+	if errors.Is(err, ErrGuardRunning) {
+		err = awaitRunningGuard(ctx, p, spawner, stewardExe)
+	}
+	if err != nil {
+		return guardNotStarted(ctx, p, prevSHA, spawner, err)
+	}
+	return nil
+}
+
+// guardOwnsChange reports whether pending.json records that a guard restarted
+// the service for the change (RestartedAt), or is gone because the change
+// ended. An unreadable pending.json counts as neither.
+func guardOwnsChange(p Paths) bool {
+	pending, err := ReadPending(p)
+	return err == nil && (pending == nil || !pending.RestartedAt.IsZero())
+}
+
+// awaitRunningGuard waits, at most runningGuardWait, after a Spawn found
+// another guard running. It returns nil when that guard took the change
+// (pending.json records RestartedAt) or the change already ended
+// (pending.json gone). When guard.lock is free, the other guard has ended:
+// it spawns once more, the normal path, and returns that result unless it is
+// ErrGuardRunning again (on Linux a guard unit that is still active, on macOS
+// a guard job launchd holds back for its ThrottleInterval), in which case it
+// keeps waiting until the deadline. After the wait it returns an error
+// wrapping ErrGuardRunning; Place then ends the change only if it can take
+// guard.lock (guardNotStarted), without withdrawing the other guard's
+// registration.
+func awaitRunningGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewardExe string) error {
+	deadline := time.Now().Add(runningGuardWait)
+	for {
+		if guardOwnsChange(p) {
+			return nil
+		}
+		if held, err := guardLockHeld(ctx, p); err == nil && !held {
+			if err := spawner.Spawn(ctx, stewardExe); !errors.Is(err, ErrGuardRunning) {
+				return err
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: it did not take the change within %s", ErrGuardRunning, runningGuardWait)
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ErrGuardRunning, ctx.Err())
+		case <-time.After(runningGuardPoll):
+		}
+	}
+}
+
+// guardNotStarted ends a placement whose guard could not be started (spawnErr):
+// it withdraws the guard registration (unless another guard runs,
+// ErrGuardRunning, and did not take the change within runningGuardWait) and
+// then, holding guard.lock, puts the previous launcher back and removes
+// pending.json. It never restores while a guard may act:
+//
+//   - When the withdrawal fails, a guard the failed start left may still run
+//     or be stopping: it owns the change, and its rollback restores previous.
+//   - When guard.lock is held, a guard runs; it is registered and will commit
+//     or roll back the change.
+//
+// In both cases the change stays pending for that guard (leaveToGuard). While
+// Place holds guard.lock no guard can act, and a guard that took the change
+// just before (ErrGuardRunning, and pending.json now records RestartedAt or
+// is gone) keeps it: Place returns nil as awaitRunningGuard would.
+func guardNotStarted(ctx context.Context, p Paths, prevSHA string, spawner GuardSpawner, spawnErr error) error {
+	cause := fmt.Errorf("launcherupdate: start launcher guard: %w", spawnErr)
+	guardRunning := errors.Is(spawnErr, ErrGuardRunning)
+	if !guardRunning {
+		if err := withdrawGuard(ctx, spawner); err != nil {
+			return leaveToGuard(cause, err)
+		}
+	}
+	unlock, err := lockForRestore(ctx, p)
+	if err != nil {
+		return leaveToGuard(cause, err)
+	}
+	defer unlock()
+	if guardRunning && guardOwnsChange(p) {
+		return nil
+	}
+	return restorePrevious(p, prevSHA, cause)
+}
+
+// errGuardHoldsLock: Place could not take guard.lock to end a change whose
+// guard did not start, because a guard holds it.
+var errGuardHoldsLock = errors.New("launcherupdate: a launcher guard holds guard.lock; the change is left to it")
+
+// lockForRestore takes guard.lock without waiting (guardLockProbe), so no
+// guard acts while Place puts the previous launcher back. It returns
+// errGuardHoldsLock when a guard holds it. When the lock cannot be opened at
+// all, no guard can hold it either (a guard exits without acting then), so
+// the restore goes ahead without it; ctx being cancelled does not stop it.
+func lockForRestore(ctx context.Context, p Paths) (unlock func(), err error) {
+	lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), guardLockProbe)
+	defer cancel()
+	unlock, err = atomicfile.LockFile(lockCtx, p.GuardLockPath())
+	switch {
+	case err == nil:
+		return unlock, nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return nil, errGuardHoldsLock
+	default:
+		return func() {}, nil
+	}
+}
+
+// leaveToGuard is the result of a placement that leaves its change pending,
+// with the new launcher and launchers/previous/ in place, to a guard that may
+// still act (or to the one its registration or the next steward start brings
+// back): cause joined with the reason (err).
+func leaveToGuard(cause, err error) error {
+	return errors.Join(cause, err)
+}
+
+// GuardWithdrawer is implemented by a GuardSpawner whose OS registration
+// outlives a failed Spawn (the Linux unit, the macOS LaunchDaemon). Withdraw
+// stops a guard the failed Spawn may still have started and removes the
+// registration, as StopGuard does.
+type GuardWithdrawer interface {
+	Withdraw(ctx context.Context) error
+}
+
+// withdrawGuard withdraws the guard registration of a Spawn that failed for
+// any reason but ErrGuardRunning (then another guard owns it), before Place
+// puts the previous launcher back, so no registration stays for a change that
+// ends here and no late guard acts during the restore. It returns the
+// withdraw failure, if any.
+func withdrawGuard(ctx context.Context, spawner GuardSpawner) error {
+	w, ok := spawner.(GuardWithdrawer)
+	if !ok {
+		return nil
+	}
+	if err := w.Withdraw(ctx); err != nil {
+		return fmt.Errorf("launcherupdate: withdraw launcher guard registration: %w", err)
 	}
 	return nil
 }
 
 // EnsureGuard starts the guard when a launcher change is pending, for a
-// steward that starts while its guard is gone (for example after a reboot). A
-// guard that already runs is not an error; a second guard exits on its own
-// when another one holds the guard lock.
+// steward that starts while its guard is gone (for example after a reboot).
+// When a guard already runs (ErrGuardRunning) it waits for it as Place does
+// (awaitRunningGuard): a guard that runs may be exiting without acting (one
+// that removed its registration when it found no launchers directory), so
+// once guard.lock is free it spawns again, which registers the guard. A guard
+// that took the change, or one still reported running when the wait ends,
+// is not an error; a second guard exits on its own when another one holds
+// the guard lock.
 func EnsureGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewardExe string) error {
 	pending, err := ReadPending(p)
 	if err != nil {
@@ -130,7 +318,11 @@ func EnsureGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewardExe 
 	if err := spawner.Preflight(stewardExe); err != nil {
 		return fmt.Errorf("launcherupdate: no launcher guard can run: %w", err)
 	}
-	if err := spawner.Spawn(ctx, stewardExe); err != nil && !errors.Is(err, ErrGuardRunning) {
+	err = spawner.Spawn(ctx, stewardExe)
+	if errors.Is(err, ErrGuardRunning) {
+		err = awaitRunningGuard(ctx, p, spawner, stewardExe)
+	}
+	if err != nil && !errors.Is(err, ErrGuardRunning) {
 		return fmt.Errorf("launcherupdate: start launcher guard: %w", err)
 	}
 	return nil
@@ -258,6 +450,64 @@ func recoverEmptyFixedPath(ctx context.Context, p Paths, prevSHA string, cause e
 		return errors.Join(cause, fmt.Errorf("launcherupdate: start launcher guard: %w", err))
 	}
 	return cause
+}
+
+// CancelPending ends a launcher change that no guard will finish, for an
+// install or uninstall that has stopped the guard: it puts
+// <Root>/launchers/previous/ back at the fixed path, checked against the
+// SHA-256 recorded in pending.json, and then removes pending.json, so a
+// service started afterwards runs the launcher that worked and never an
+// uncommitted new one. Nothing pending is not an error.
+//
+// When the previous launcher cannot be put back because it is missing or not
+// the recorded SHA-256, pending.json stays and the error wraps
+// ErrPreviousNotRestored: an install can still go on and write its own
+// launcher to the fixed path (and end the change only after that write), and
+// an uninstall can drop the change (RemovePending). Any other restore failure
+// (an I/O error at the fixed path, ErrFixedPathMayBeEmpty) also keeps
+// pending.json but does not wrap ErrPreviousNotRestored, so install and
+// uninstall fail instead of dropping a change previous could still end.
+//
+// Like the guard, it first refuses a launcher root another account could
+// change (checkTrustedDirs): such an account could forge pending.json's
+// PreviousSHA256 and launchers/previous/ together and so have its binary put
+// at the fixed path the service runs as root or SYSTEM. It then restores
+// nothing, keeps pending.json and returns an error wrapping ErrUntrustedDir.
+func CancelPending(p Paths) error {
+	pending, err := ReadPending(p)
+	if err != nil {
+		return fmt.Errorf("launcherupdate: read pending change: %w", err)
+	}
+	if pending == nil {
+		return nil
+	}
+	if err := checkTrustedDirs(p); err != nil {
+		return fmt.Errorf("launcherupdate: refusing to restore the previous launcher: %w", err)
+	}
+	if err := putAtFixedPath(p, p.PreviousPath(), pending.PreviousSHA256); err != nil {
+		if previousBroken(p, err) {
+			return fmt.Errorf("%w: %w", ErrPreviousNotRestored, err)
+		}
+		return fmt.Errorf("launcherupdate: restore previous launcher: %w", err)
+	}
+	return withdrawPending(p, nil)
+}
+
+// previousBroken reports whether a failed restore (err from putAtFixedPath)
+// failed because launchers/previous/ itself is unusable: it is missing, or its
+// bytes are not the recorded SHA-256. Any other failure (an I/O error at the
+// fixed path, ErrFixedPathMayBeEmpty) may pass on a retry, so it is not
+// reported as ErrPreviousNotRestored, which lets install and uninstall go on
+// without the previous launcher.
+func previousBroken(p Paths, err error) bool {
+	if errors.Is(err, ErrFixedPathMayBeEmpty) {
+		return false
+	}
+	if errors.Is(err, ErrHashMismatch) {
+		return true
+	}
+	_, statErr := os.Lstat(p.PreviousPath())
+	return errors.Is(err, fs.ErrNotExist) && errors.Is(statErr, fs.ErrNotExist)
 }
 
 // restorePrevious puts <Root>/launchers/previous/ back at the fixed path and

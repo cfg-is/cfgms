@@ -1310,7 +1310,7 @@ jobs:
       working-directory: features/steward/launcherupdate
       run: |
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
-          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealSystemd' -test.v -test.timeout 12m
 
   macos-launcher-guard-live:
@@ -1356,7 +1356,7 @@ jobs:
       working-directory: features/steward/launcherupdate
       run: |
         sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$RUNNER_TEMP/gocache-root" \
-          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local \
+          GOFLAGS=-buildvcs=false GOTOOLCHAIN=local CFGMS_REQUIRE_REAL_MECHANISM=1 \
           "$RUNNER_TEMP/launcherupdate.test" -test.run '^TestRealLaunchd' -test.v -test.timeout 12m
 
   # PR-side `Build Gate` context. Docker integration tests and the queue's own

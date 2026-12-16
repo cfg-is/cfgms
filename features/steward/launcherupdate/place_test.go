@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// recordingSpawner stands in for the OS one-shot facility (systemd-run, a
+// recordingSpawner stands in for the OS guard facility (a systemd unit, a
 // LaunchDaemon, a scheduled task). It records the steward exe of every Spawn
 // and Preflight and returns err and preflightErr.
 type recordingSpawner struct {
@@ -25,6 +25,8 @@ type recordingSpawner struct {
 	preflights   []string
 	err          error
 	preflightErr error
+	// onSpawn, when set, answers the n-th Spawn (1-based) instead of err.
+	onSpawn func(n int) error
 }
 
 func (s *recordingSpawner) Preflight(stewardExe string) error {
@@ -42,8 +44,12 @@ func (s *recordingSpawner) preflighted() []string {
 
 func (s *recordingSpawner) Spawn(_ context.Context, stewardExe string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.calls = append(s.calls, stewardExe)
+	n, onSpawn := len(s.calls), s.onSpawn
+	s.mu.Unlock()
+	if onSpawn != nil {
+		return onSpawn(n)
+	}
 	return s.err
 }
 
@@ -311,23 +317,24 @@ func TestPlace_SourceHashMismatchRefused(t *testing.T) {
 	assertNothingPlaced(t, f, sp)
 }
 
+// TestPlace_SpawnFailureRestoresPreviousAndRemovesPending: a guard that could
+// not be started, with no other guard running, ends the change. (A guard
+// that holds guard.lock for the whole wait keeps it instead:
+// TestPlace_GuardRunningKeepsTheRegistration.)
 func TestPlace_SpawnFailureRestoresPreviousAndRemovesPending(t *testing.T) {
-	for _, spawnErr := range []error{errors.New("systemd-run failed"), ErrGuardRunning} {
-		t.Run(spawnErr.Error(), func(t *testing.T) {
-			f := newPlaceFixture(t)
-			sp := &recordingSpawner{err: spawnErr}
+	f := newPlaceFixture(t)
+	spawnErr := errors.New("systemctl start failed")
+	sp := &recordingSpawner{err: spawnErr}
 
-			err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
-			require.ErrorIs(t, err, spawnErr)
+	err := Place(context.Background(), f.p, f.request("v1.1.0", "v1.0.0"), sp, fixedNow)
+	require.ErrorIs(t, err, spawnErr)
 
-			fixed, readErr := os.ReadFile(f.p.LauncherPath)
-			require.NoError(t, readErr)
-			assert.Equal(t, f.oldBytes, fixed, "the running launcher is back at the fixed path")
-			assert.NoFileExists(t, f.p.PendingPath(), "no pending change without a guard")
-			assert.NoFileExists(t, f.p.IncomingPath())
-			assert.Equal(t, []string{testStewardExe}, sp.spawned())
-		})
-	}
+	fixed, readErr := os.ReadFile(f.p.LauncherPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, f.oldBytes, fixed, "the running launcher is back at the fixed path")
+	assert.NoFileExists(t, f.p.PendingPath(), "no pending change without a guard")
+	assert.NoFileExists(t, f.p.IncomingPath())
+	assert.Equal(t, []string{testStewardExe}, sp.spawned())
 }
 
 func TestEnsureGuard(t *testing.T) {
@@ -344,12 +351,24 @@ func TestEnsureGuard(t *testing.T) {
 		require.NoError(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe))
 		assert.Equal(t, []string{testStewardExe}, sp.spawned())
 	})
-	t.Run("a guard that already runs is fine", func(t *testing.T) {
+	t.Run("a guard that already runs and took the change is fine", func(t *testing.T) {
 		f := newPlaceFixture(t)
-		sp := &recordingSpawner{err: ErrGuardRunning}
 		f.pendingChange(t)
+		pending, err := ReadPending(f.p)
+		require.NoError(t, err)
+		pending.RestartedAt = placeTestNow
+		require.NoError(t, WritePending(f.p, *pending))
+		sp := &recordingSpawner{onSpawn: func(n int) error { holdGuardLockOnce(t, f.p, n); return ErrGuardRunning }}
 		require.NoError(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe))
 		assert.Len(t, sp.spawned(), 1)
+	})
+	t.Run("a guard that holds the lock for the whole wait is fine", func(t *testing.T) {
+		shortRunningGuardWait(t)
+		f := newPlaceFixture(t)
+		f.pendingChange(t)
+		sp := &recordingSpawner{onSpawn: func(n int) error { holdGuardLockOnce(t, f.p, n); return ErrGuardRunning }}
+		require.NoError(t, EnsureGuard(context.Background(), f.p, sp, testStewardExe))
+		assert.Len(t, sp.spawned(), 1, "a held guard.lock is not spawned over")
 	})
 	t.Run("a spawn failure is returned", func(t *testing.T) {
 		f := newPlaceFixture(t)
@@ -489,7 +508,7 @@ func TestPlace_PreflightsBeforeTheGuardStarts(t *testing.T) {
 
 func TestEnsureGuard_PreflightFailureStartsNoGuard(t *testing.T) {
 	f := newPlaceFixture(t)
-	boom := errors.New("systemd-run missing")
+	boom := errors.New("systemctl missing")
 	sp := &recordingSpawner{preflightErr: boom}
 	f.pendingChange(t)
 

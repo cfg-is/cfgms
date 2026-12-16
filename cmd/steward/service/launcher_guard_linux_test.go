@@ -4,30 +4,23 @@
 package service
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-)
 
-// TestGuardStopResult: a guard unit that is not loaded is already stopped;
-// any other systemctl failure is reported.
-func TestGuardStopResult(t *testing.T) {
-	exit5 := errors.New("exit status 5")
-	assert.NoError(t, guardStopResult(nil, nil))
-	assert.NoError(t, guardStopResult([]byte("Failed to stop cfgms-launcher-guard.service: Unit cfgms-launcher-guard.service not loaded.\n"), exit5))
-	err := guardStopResult([]byte("Failed to connect to bus: No such file or directory"), errors.New("exit status 1"))
-	assert.ErrorContains(t, err, "Failed to connect to bus")
-}
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+)
 
 func TestLinuxLauncherChangePaths(t *testing.T) {
 	p := linuxLauncherChangePaths()
 	assert.Equal(t, "/opt/cfgms/launchers/pending.json", p.PendingPath())
 	assert.Equal(t, "/usr/local/bin/.cfgms-launcher.incoming", p.IncomingPath())
-	assert.Equal(t, "cfgms-launcher-guard.service", linuxLauncherGuardUnit)
+	assert.Equal(t, "/opt/cfgms/launchers/previous/cfgms-steward-launcher", p.PreviousPath(),
+		"a cancel restores the previous launcher file, not the launchers/previous directory")
+	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
 }
 
 func TestRemoveSystemdUnitFile(t *testing.T) {
@@ -36,4 +29,16 @@ func TestRemoveSystemdUnitFile(t *testing.T) {
 	require.NoError(t, removeSystemdUnitFile(unit))
 	assert.NoFileExists(t, unit)
 	require.NoError(t, removeSystemdUnitFile(unit), "a missing unit file is not an error")
+}
+
+// TestLinuxServiceRunning: a steward that crash-loops (systemd restarting it)
+// reports "activating", which counts as running for the restart decision of
+// a failed install.
+func TestLinuxServiceRunning(t *testing.T) {
+	for state, want := range map[string]bool{
+		"active\n": true, "activating\n": true, "reloading\n": true,
+		"inactive\n": false, "failed\n": false, "deactivating\n": false, "": false,
+	} {
+		assert.Equal(t, want, linuxServiceStateRunning(state), "state %q", state)
+	}
 }

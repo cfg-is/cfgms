@@ -47,36 +47,52 @@ func TestRemoveLauncherChangeFiles(t *testing.T) {
 	require.NoError(t, removeLauncherChangeFiles(p), "nothing left to remove is not an error")
 }
 
-// TestCancelLauncherChange stops the guard first, then removes pending.json and
-// nothing else; a guard that cannot be stopped leaves the change in place.
-func TestCancelLauncherChange(t *testing.T) {
-	p := launcherupdate.Paths{Root: t.TempDir(), LauncherPath: filepath.Join(t.TempDir(), "cfgms-launcher")}
-	pending := launcherupdate.Pending{Version: "1.1.0", SHA256: "a", PreviousSHA256: "b"}
-	require.NoError(t, launcherupdate.WritePending(p, pending))
-	require.NoError(t, launcherupdate.WriteResult(p, launcherupdate.Result{Version: "1.0.0", State: launcherupdate.StateCommitted}))
+// TestCancelLauncherChange_GuardNotStopped_KeepsChange: a guard that cannot
+// be stopped still owns the change; nothing is touched and the error is
+// returned. (The restore itself, which needs a trusted launcher root, is
+// tested in launcher_purge_posix_test.go.)
+func TestCancelLauncherChange_GuardNotStopped_KeepsChange(t *testing.T) {
+	p := launcherupdate.Paths{Root: t.TempDir(), LauncherPath: filepath.Join(t.TempDir(), "cfgms-launcher"), LauncherName: "cfgms-steward-launcher"}
+	require.NoError(t, os.WriteFile(p.LauncherPath, []byte("new launcher"), 0o755)) //nolint:gosec // test executable fixture
+	require.NoError(t, launcherupdate.WritePending(p, launcherupdate.Pending{Version: "1.1.0", SHA256: "a", PreviousSHA256: "b"}))
 
 	stopErr := errors.New("guard unit refused to stop")
-	err := cancelLauncherChange(p, func() error { return stopErr })
-	require.ErrorIs(t, err, stopErr)
+	require.ErrorIs(t, cancelLauncherChange(p, func() error { return stopErr }), stopErr)
 	got, err := launcherupdate.ReadPending(p)
 	require.NoError(t, err)
 	require.NotNil(t, got, "a change whose guard still runs stays pending")
-
-	stopped := false
-	require.NoError(t, cancelLauncherChange(p, func() error {
-		got, err := launcherupdate.ReadPending(p)
-		require.NoError(t, err)
-		assert.NotNil(t, got, "the guard is stopped before pending.json goes")
-		stopped = true
-		return nil
-	}))
-	assert.True(t, stopped)
-	got, err = launcherupdate.ReadPending(p)
+	data, err := os.ReadFile(p.LauncherPath)
 	require.NoError(t, err)
-	assert.Nil(t, got)
-	result, err := launcherupdate.ReadResult(p)
-	require.NoError(t, err)
-	assert.NotNil(t, result, "the last result is kept")
+	assert.Equal(t, []byte("new launcher"), data, "a change whose guard still runs keeps its launcher")
 
-	require.NoError(t, cancelLauncherChange(p, nil), "nothing pending and no guard is not an error")
+	empty := launcherupdate.Paths{Root: t.TempDir(), LauncherPath: filepath.Join(t.TempDir(), "cfgms-launcher")}
+	require.NoError(t, cancelLauncherChange(empty, nil), "nothing pending and no guard is not an error")
+}
+
+// TestStopServiceThenCancelLauncherChange_InstallFailureStartsServiceAgain:
+// an install whose cancel fails starts the steward service it stopped, so the
+// old steward keeps running; a failed start is reported with the cancel
+// error. An uninstall (no start function) leaves the service stopped.
+func TestStopServiceThenCancelLauncherChange_InstallFailureStartsServiceAgain(t *testing.T) {
+	p := launcherupdate.Paths{Root: t.TempDir(), LauncherPath: filepath.Join(t.TempDir(), "cfgms-launcher")}
+	var steps []string
+	stopService := func() { steps = append(steps, "stop service") }
+	stopErr := errors.New("guard unit refused to stop")
+	stopGuard := func() error { steps = append(steps, "stop guard"); return stopErr }
+
+	err := stopServiceThenCancelLauncherChange(stopService, func() error { steps = append(steps, "start service"); return nil }, p, stopGuard)
+	require.ErrorIs(t, err, stopErr)
+	assert.Equal(t, []string{"stop service", "stop guard", "start service"}, steps)
+
+	steps = nil
+	startErr := errors.New("unit failed to start")
+	err = stopServiceThenCancelLauncherChange(stopService, func() error { steps = append(steps, "start service"); return startErr }, p, stopGuard)
+	require.ErrorIs(t, err, stopErr)
+	require.ErrorIs(t, err, startErr)
+	assert.Equal(t, []string{"stop service", "stop guard", "start service"}, steps)
+
+	steps = nil
+	err = stopServiceThenCancelLauncherChange(stopService, nil, p, stopGuard)
+	require.ErrorIs(t, err, stopErr)
+	assert.Equal(t, []string{"stop service", "stop guard"}, steps, "uninstall leaves the service stopped")
 }

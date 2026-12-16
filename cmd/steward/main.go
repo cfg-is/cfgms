@@ -532,7 +532,7 @@ func main() {
 
 	rootCmd := buildRootCommand()
 	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
+		os.Exit(commandExitStatus(err))
 	}
 }
 
@@ -635,9 +635,11 @@ var rootRunSteward = runSteward
 // Windows service handler.
 func runSteward(ctx context.Context, regToken, controllerURL, configPath string) error {
 	// A launcher change that is still pending needs its guard. Starting it does
-	// not depend on the controller or the data directory, so it runs before
-	// either is touched.
-	ensureLauncherGuardAtStart(ctx, logging.NewLogger(logLevelFromEnv()))
+	// not depend on the controller or the data directory. It runs beside the
+	// start, never before it: EnsureGuard may wait for a guard that is still
+	// running (up to runningGuardWait), and the steward must not wait to reach
+	// the controller.
+	go ensureLauncherGuardAtStart(ctx, logging.NewLogger(logLevelFromEnv()))
 	return runStewardInternal(ctx, regToken, controllerURL, configPath, nil)
 }
 

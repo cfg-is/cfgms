@@ -25,10 +25,40 @@ func TestRestartServiceArgv(t *testing.T) {
 	}
 }
 
-func TestGuardPlistPathIsOutsideLaunchDaemons(t *testing.T) {
-	got := guardPlistPath("/opt/cfgms")
-	if got != "/opt/cfgms/launchers/guard.plist" || strings.HasPrefix(got, "/Library/LaunchDaemons") {
-		t.Fatalf("plist path = %q", got)
+func TestKickstartArgv(t *testing.T) {
+	want := []string{"/bin/launchctl", "kickstart", "-k", "system/com.example.test"}
+	if got := kickstartArgv("com.example.test"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv = %v, want %v", got, want)
+	}
+}
+
+// TestGuardPlistPath_FixedAndLoadedAtBoot: the guard's plist has a fixed,
+// declared path in /Library/LaunchDaemons (loaded at boot) named after the
+// fixed label; the legacy path under the launcher root is still known so the
+// registration's removal deletes it.
+func TestGuardPlistPath_FixedAndLoadedAtBoot(t *testing.T) {
+	if guardPlistPath != "/Library/LaunchDaemons/com.cfgms.launcher-guard.plist" {
+		t.Fatalf("plist path = %q", guardPlistPath)
+	}
+	if got := legacyGuardPlistPath("/opt/cfgms"); got != "/opt/cfgms/launchers/guard.plist" {
+		t.Fatalf("legacy plist path = %q", got)
+	}
+}
+
+func TestBootoutDone(t *testing.T) {
+	if !bootoutDone(nil) {
+		t.Error("a bootout that succeeded is done")
+	}
+	if !bootoutDone(exitStatusErr(t, 36)) {
+		t.Error("a job still exiting (EINPROGRESS) is done")
+	}
+	for _, code := range []int{1, 3, 5, 113} {
+		if bootoutDone(exitStatusErr(t, code)) {
+			t.Errorf("exit %d counted as done; print must decide", code)
+		}
+	}
+	if bootoutDone(errors.New("cannot exec")) {
+		t.Error("a launchctl that could not run is not done")
 	}
 }
 
@@ -50,14 +80,21 @@ func TestGuardPlistExactContent(t *testing.T) {
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
 </dict>
 </plist>
 `
 	if string(got) != want {
 		t.Fatalf("plist mismatch:\n%s", got)
 	}
-	if strings.Contains(string(got), "KeepAlive") {
-		t.Fatal("one-shot plist must not set KeepAlive")
+	if strings.Contains(string(got), "LaunchOnlyOnce") {
+		t.Fatal("the guard plist must not set LaunchOnlyOnce")
 	}
 }
 

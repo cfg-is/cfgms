@@ -17,6 +17,14 @@ const GuardSubcommand = "launcher-guard"
 // an active guard registration.
 var ErrGuardRunning = errors.New("launcherupdate: a launcher guard is already running")
 
+// guardRestartThrottle is the macOS guard job's ThrottleInterval, in seconds
+// (guardPlist): launchd starts a guard that exited unsuccessfully again no
+// sooner than this. While it waits, the job is not "not running", so Spawn
+// reports ErrGuardRunning although no guard holds guard.lock; Place's wait for
+// a running guard covers it on macOS (runningGuardWaitFor). It is defined for
+// every OS so that wait can be computed and tested everywhere.
+const guardRestartThrottle = 60
+
 // ErrFixedPathMayBeEmpty is returned when moving a launcher into the fixed
 // path failed and putting the launcher that was there back failed too. The
 // fixed path may then be empty; the caller keeps pending.json and restores
@@ -34,14 +42,20 @@ type ServiceController interface {
 }
 
 // GuardSpawner starts `<stewardExe> launcher-guard` outside the steward
-// service, through the OS's one-shot facility (ADR-013 Amendment 1, point 6),
-// so that the guard lives through the service restart it performs.
+// service, through a declared OS facility with fixed arguments (ADR-013
+// Amendment 1, point 6), so that the guard lives through the service restart
+// it performs. On Linux (a systemd unit enabled for boot) and macOS (a
+// LaunchDaemon in /Library/LaunchDaemons) the registration also starts the
+// guard at boot while the change is pending, and the guard removes it once no
+// change is pending (GuardRegistration). On Windows it is a scheduled task
+// without a trigger.
 //
 // Preflight reports, without starting or changing anything, whether Spawn can
 // start a guard from stewardExe on this host: ErrUnsupported when the OS
 // mechanism is not built or its facility is missing, another error when
-// stewardExe is not a valid guard executable. Place and EnsureGuard call it
-// before they write anything.
+// stewardExe is not a valid guard executable (on Linux and macOS also one
+// another account could replace, ErrUntrustedDir). Place and EnsureGuard call
+// it before they write anything.
 type GuardSpawner interface {
 	Preflight(stewardExe string) error
 	Spawn(ctx context.Context, stewardExe string) error
