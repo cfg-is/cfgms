@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,13 +101,33 @@ agent operator sees, over a channel other than the one that carried the request.
 existing agent account (it removes the account's passkeys, as 'cfg account update
 --reset-credentials' does).
 
+When the administrator and the agent are on the same host, --enroll-authenticator
+<name> does the whole enrollment in this one process: it builds the request from
+the local authenticator <name> (made with 'cfg authenticator create'), creates the
+account with its key approved, sets the account's software-authenticator flag and
+registers the authenticator. It needs --username and --tenant-id (or --root-scope,
+for a TPM-held authenticator only), and cannot be combined with an enrollment
+request or --reset-credentials. It only creates a new account: an account that
+already exists is refused. Nothing secret is printed, written or passed to another
+process. Before anything is created it asks the controller whether the account
+could hold a software authenticator and whether this session may set the flag (a
+root-scope administrator holding account:set-software-authenticator), checks the
+account does not exist, and checks a TPM-held key can offer its proof; if not, it
+creates nothing and names the missing step. The account create and the flag each
+take their own presence tap. If a later step fails, the account and its approval
+stay, and the message names the command that finishes the enrollment. The agent's
+authenticator and this cfg credential share one OS user profile, the agent's: on
+success the command reminds you to run 'cfg disconnect' and remove any admin bundle
+that user can read before the agent runs.
+
 Examples:
   cfg account create --username alice
   cfg account create --username alice --tenant-id acme-corp
   cfg account create --username alice --root-scope
   cfg account create --username alice --permission account:list --permission account:get
   cfg account create --enrollment-request-file ./agent-1.request --tenant-id acme-corp
-  cfg account create --username agent-1-acme --enrollment-request "$REQUEST" --reset-credentials`,
+  cfg account create --username agent-1-acme --enrollment-request "$REQUEST" --reset-credentials
+  cfg account create --username agent-1-acme --tenant-id acme-corp --enroll-authenticator agent-1`,
 	RunE: runAccountCreate,
 }
 
@@ -245,6 +266,7 @@ func init() {
 	accountCreateCmd.Flags().StringVar(&accountEnrollmentRequest, "enrollment-request", "", "Enrollment request text from 'cfg authenticator request' (approves its key; mints no link)")
 	accountCreateCmd.Flags().StringVar(&accountEnrollmentRequestFile, "enrollment-request-file", "", "File holding the enrollment request ('-' reads standard input)")
 	accountCreateCmd.Flags().BoolVar(&accountResetCredentials, "reset-credentials", false, "Re-approve a key for an existing agent account (only with an enrollment request)")
+	accountCreateCmd.Flags().StringVar(&accountEnrollAuthenticator, "enroll-authenticator", "", "Name of a local software authenticator: create the account with its key approved, set the software-authenticator flag and register it, in one run")
 
 	// list flags
 	accountListCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
@@ -426,33 +448,44 @@ type apiRotateCertRequest struct {
 
 // AccountCreate calls POST /api/v1/accounts.
 func (c *APIClient) AccountCreate(ctx context.Context, req *apiAccountCreateRequest) (*apiAccountCreateResponse, error) {
+	result, _, err := c.AccountCreateStatus(ctx, req)
+	return result, err
+}
+
+// AccountCreateStatus is AccountCreate that also returns the HTTP status the controller
+// answered with: 201 for a new account, 200 for an existing one it updated (the route
+// is an upsert), the error status of a refusal, or 0 when no answer arrived.
+func (c *APIClient) AccountCreateStatus(ctx context.Context, req *apiAccountCreateRequest) (*apiAccountCreateResponse, int, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, 0, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	resp, err := c.doRequest(ctx, "POST", "/api/v1/accounts", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return nil, c.parseError(resp)
+		return nil, resp.StatusCode, c.parseError(resp)
 	}
 
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("failed to decode response: %w", err)
 	}
 	var result apiAccountCreateResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode account data: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("failed to decode account data: %w", err)
 	}
-	return &result, nil
+	return &result, resp.StatusCode, nil
 }
+
+// errAccountNotFound is the error AccountGet wraps when the controller answers 404.
+var errAccountNotFound = errors.New("account not found")
 
 // AccountList calls GET /api/v1/accounts.
 func (c *APIClient) AccountList(ctx context.Context) ([]apiAccountInfo, error) {
@@ -488,7 +521,7 @@ func (c *APIClient) AccountGet(ctx context.Context, username string) (*apiAccoun
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("account not found: %s", username)
+		return nil, fmt.Errorf("%w: %s", errAccountNotFound, username)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, c.parseError(resp)
@@ -708,6 +741,9 @@ func (c *APIClient) AccountRotateCert(ctx context.Context, username, oldSerial s
 // --- command handlers ---
 
 func runAccountCreate(cmd *cobra.Command, args []string) error {
+	if accountEnrollAuthenticator != "" || cmd.Flags().Changed("enroll-authenticator") {
+		return runAccountCreateEnrollAuthenticator(cmd)
+	}
 	req, enroll, err := buildAccountCreateRequest(cmd)
 	if err != nil {
 		return err
@@ -868,6 +904,25 @@ const maxEnrollmentRequestInput = 2 * softauthn.MaxEnrollmentRequestLen
 // prints an enrollment link: the controller mints none for a request, and one that does
 // anyway is an error, not output.
 func printApprovedAccount(cmd *cobra.Command, sent *softauthn.EnrollmentRequest, result *apiAccountCreateResponse) error {
+	if err := checkApprovedAccount(sent, result); err != nil {
+		return err
+	}
+	key := result.EnrollmentKey
+	if accountJSONOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+	}
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintf(out, "Account provisioned: %s\n", result.Username)
+	printAccountInfo(cmd, &result.apiAccountInfo)
+	_, _ = fmt.Fprintf(out, "\n  Approved key fingerprint: %s\n", logging.SanitizeLogValue(key.Fingerprint))
+	_, _ = fmt.Fprintf(out, "  No enrollment link was issued: the agent registers with 'cfg authenticator enroll'.\n")
+	return nil
+}
+
+// checkApprovedAccount checks the controller's answer to a create that sent the
+// enrollment request sent: no link was minted, and the approved key is the one sent.
+// Each refusal names the command that undoes what the controller did.
+func checkApprovedAccount(sent *softauthn.EnrollmentRequest, result *apiAccountCreateResponse) error {
 	if result.EnrollmentMagicLink != "" {
 		return fmt.Errorf("the controller issued an enrollment link for account %s although an enrollment request "+
 			"was sent; the link was not printed. Revoke it with 'cfg account revoke-enrollment-link %s'",
@@ -883,14 +938,6 @@ func printApprovedAccount(cmd *cobra.Command, sent *softauthn.EnrollmentRequest,
 			"'cfg account revoke-enrollment-key %s'", logging.SanitizeLogValue(key.Fingerprint), sent.Fingerprint,
 			logging.SanitizeLogValue(result.Username))
 	}
-	if accountJSONOutput {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
-	}
-	out := cmd.OutOrStdout()
-	_, _ = fmt.Fprintf(out, "Account provisioned: %s\n", result.Username)
-	printAccountInfo(cmd, &result.apiAccountInfo)
-	_, _ = fmt.Fprintf(out, "\n  Approved key fingerprint: %s\n", logging.SanitizeLogValue(key.Fingerprint))
-	_, _ = fmt.Fprintf(out, "  No enrollment link was issued: the agent registers with 'cfg authenticator enroll'.\n")
 	return nil
 }
 

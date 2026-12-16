@@ -139,9 +139,16 @@ func buildAuthenticatorRequest(ctx context.Context, name, account string) (*buil
 	if err != nil {
 		return nil, err
 	}
+	return requestForRecord(store, rec, account)
+}
+
+// requestForRecord refuses a registered record and signs the enrollment request for
+// account with the record's key, whatever its protection. `cfg authenticator request`
+// and `cfg account create --enroll-authenticator` both build their request here.
+func requestForRecord(store *CredentialStore, rec *authenticatorRecord, account string) (*builtAuthenticatorRequest, error) {
 	if rec.Registered {
 		return nil, fmt.Errorf("authenticator %q is already registered with a controller: an enrollment request is for a "+
-			"first registration; create a new authenticator to enroll another", name)
+			"first registration; create a new authenticator to enroll another", rec.Name)
 	}
 	signer, err := rec.signer()
 	if err != nil {
@@ -149,7 +156,7 @@ func buildAuthenticatorRequest(ctx context.Context, name, account string) (*buil
 	}
 	text, req, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, account, rec.CredentialID)
 	if err != nil {
-		return nil, fmt.Errorf("authenticator %q: could not build the enrollment request: %w", name, err)
+		return nil, fmt.Errorf("authenticator %q: could not build the enrollment request: %w", rec.Name, err)
 	}
 	return &builtAuthenticatorRequest{store: store, rec: rec, account: account, text: text, req: req}, nil
 }

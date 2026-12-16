@@ -269,6 +269,7 @@ func saveAccountFlags(t *testing.T) func() {
 	origResetCredentials := accountResetCredentials
 	origEnrollmentRequest := accountEnrollmentRequest
 	origEnrollmentRequestFile := accountEnrollmentRequestFile
+	origEnrollAuthenticator := accountEnrollAuthenticator
 	origJSONOutput := accountJSONOutput
 	origForce := accountForce
 	origCertSerial := accountCertSerial
@@ -288,6 +289,7 @@ func saveAccountFlags(t *testing.T) func() {
 		accountResetCredentials = origResetCredentials
 		accountEnrollmentRequest = origEnrollmentRequest
 		accountEnrollmentRequestFile = origEnrollmentRequestFile
+		accountEnrollAuthenticator = origEnrollAuthenticator
 		accountJSONOutput = origJSONOutput
 		accountForce = origForce
 		accountCertSerial = origCertSerial
@@ -962,7 +964,7 @@ func executeAccountCommand(t *testing.T, stdin string, args ...string) (string, 
 // unreachable from argv.
 func TestAccountSubcommandFlagsAreRegistered(t *testing.T) {
 	cases := map[string][]string{
-		"create":      {"username", "tenant-id", "root-scope", "permission", "json", "enrollment-request", "enrollment-request-file", "reset-credentials"},
+		"create":      {"username", "tenant-id", "root-scope", "permission", "json", "enrollment-request", "enrollment-request-file", "reset-credentials", "enroll-authenticator"},
 		"list":        {"json"},
 		"get":         {"json"},
 		"update":      {"permission", "disabled", "json"},

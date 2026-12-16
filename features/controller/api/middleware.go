@@ -2303,19 +2303,34 @@ func (s *Server) checkPermissionHeld(w http.ResponseWriter, r *http.Request, pr 
 // tenantID (root→leaf), taking the max of all Min values and OR-ing RequireUserPresence
 // (ADR-021, Issue #2839). It writes 503 and reports false when the overrides cannot be read.
 func (s *Server) resolveAssuranceRequirementFor(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
-	req, found, err := s.resolveAssuranceRequirement(r.Context(), pr.tenantID, pr.permissionID)
-	if err != nil {
+	if err := s.loadAssuranceRequirement(r.Context(), pr); err != nil {
 		s.logger.Error("Failed to resolve assurance requirement",
 			"permission_id", logging.SanitizeLogValue(pr.permissionID),
 			"tenant_id", logging.SanitizeLogValue(pr.tenantID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE")
 		return false
 	}
+	return true
+}
+
+// loadAssuranceRequirement sets pr's assurance requirement, and whether a machine
+// principal is allowed past it, from resolveAssuranceRequirement. It writes nothing.
+func (s *Server) loadAssuranceRequirement(ctx context.Context, pr *permissionRequest) error {
+	req, found, err := s.resolveAssuranceRequirement(ctx, pr.tenantID, pr.permissionID)
+	if err != nil {
+		return err
+	}
 	pr.assuranceReq = req
 	pr.assuranceFound = found
 	pr.machineAllowed = found && req.AllowMachine && pr.principal.Assurance == session.AssuranceMachine
 	pr.relayListed = relayListsPermission(pr.principal, pr.permissionID)
-	return true
+	return nil
+}
+
+// assuranceFloorMet reports whether pr's principal passes checkAssuranceFloor without a
+// challenge, once loadAssuranceRequirement has run.
+func assuranceFloorMet(pr *permissionRequest) bool {
+	return !pr.assuranceFound || pr.floorsLifted() || pr.principal.Assurance >= pr.assuranceReq.Min
 }
 
 // checkAssuranceFloor (ADR-021 Decision 2) verifies the principal's assurance level meets
@@ -2324,7 +2339,7 @@ func (s *Server) resolveAssuranceRequirementFor(w http.ResponseWriter, r *http.R
 // caller gets a step-up challenge (ADR-021 Decision 6).
 func (s *Server) checkAssuranceFloor(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
 	req := pr.assuranceReq
-	if !pr.assuranceFound || pr.floorsLifted() || pr.principal.Assurance >= req.Min {
+	if assuranceFloorMet(pr) {
 		return true
 	}
 	decision := s.denyAuthorization(r, pr,

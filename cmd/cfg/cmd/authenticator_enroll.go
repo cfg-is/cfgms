@@ -5,6 +5,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
@@ -123,13 +124,28 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := enrollByApprovedKey(ctx, store, rec); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Authenticator %q enrolled and registered with %s as account %s.\n",
+		name, rec.Origin, rec.EnrollAccount)
+	return nil
+}
+
+// enrollByApprovedKey registers rec, in one live ceremony over the public approved-key
+// routes, as the first passkey of the account stored in the record (EnrollAccount). It
+// refuses a registered record and one with no account. On success the record is saved
+// as registered; on any refusal it is left unregistered. `cfg authenticator enroll` and
+// `cfg account create --enroll-authenticator` both register here.
+func enrollByApprovedKey(ctx context.Context, store *CredentialStore, rec *authenticatorRecord) error {
 	if rec.Registered {
 		return fmt.Errorf("authenticator %q is already registered with a controller: enroll registers an account's "+
-			"first passkey; create a new authenticator to enroll another", name)
+			"first passkey; create a new authenticator to enroll another", rec.Name)
 	}
 	if rec.EnrollAccount == "" {
 		return fmt.Errorf("authenticator %q has no enrollment account: run 'cfg authenticator request %s --account <username>' "+
-			"and give the request to an administrator to approve before enrolling", name, name)
+			"and give the request to an administrator to approve before enrolling", rec.Name, rec.Name)
 	}
 	nonce := make([]byte, enrollCeremonyNonceBytes)
 	if _, err := rand.Read(nonce); err != nil {
@@ -148,9 +164,6 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 		}); err != nil {
 		return explainEnrollRefusal(rec, err)
 	}
-
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Authenticator %q enrolled and registered with %s as account %s.\n",
-		name, rec.Origin, rec.EnrollAccount)
 	return nil
 }
 
@@ -262,28 +275,17 @@ type tpmChallenge struct {
 func beginTPMRegistration(ctx context.Context, rec *authenticatorRecord, selfAttest bool,
 	begin func(context.Context, []byte) (json.RawMessage, error)) (*softauthn.Authenticator, json.RawMessage, func(), error) {
 
-	blobs, err := rec.tpmBlobs()
+	proof, err := openTPMProof(rec)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	signer, err := rec.signer()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	t, err := openAuthenticatorTPM()
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("authenticator %q needs its TPM and it cannot be opened: %w", rec.Name, err)
-	}
+	t, prep, blobs, signer := proof.tpm, proof.prep, proof.blobs, proof.signer
 	done := func() { _ = t.Close() }
 	fail := func(err error) (*softauthn.Authenticator, json.RawMessage, func(), error) {
 		done()
 		return nil, nil, nil, err
 	}
 
-	prep, err := tpmkey.Prepare(t)
-	if err != nil {
-		return fail(fmt.Errorf("authenticator %q cannot offer a TPM proof: %w", rec.Name, err))
-	}
 	reqBody, err := json.Marshal(tpmBeginRequest{TPM: tpmBeginProof{EKCertChain: prep.EKCertChain, AKPublic: prep.AKPublic}})
 	if err != nil {
 		return fail(errors.New("failed to encode the TPM proof"))
@@ -302,6 +304,55 @@ func beginTPMRegistration(ctx context.Context, rec *authenticatorRecord, selfAtt
 		return fail(err)
 	}
 	return auth, options, done, nil
+}
+
+// tpmProof is what a "tpm" record's registration needs before it calls begin: the
+// open TPM, the EK certificate chain and attestation key it offers, the key blobs and
+// the record's signer. The caller closes tpm.
+type tpmProof struct {
+	tpm    transport.TPMCloser
+	prep   *tpmkey.Prepared
+	blobs  tpmkey.Blobs
+	signer crypto.Signer
+}
+
+// openTPMProof loads the record's key blobs and signer, opens the TPM, reads the EK
+// certificate chain and derives the attestation key. Nothing is sent. On error the TPM
+// is closed again.
+func openTPMProof(rec *authenticatorRecord) (*tpmProof, error) {
+	blobs, err := rec.tpmBlobs()
+	if err != nil {
+		return nil, err
+	}
+	signer, err := rec.signer()
+	if err != nil {
+		return nil, err
+	}
+	t, err := openAuthenticatorTPM()
+	if err != nil {
+		return nil, fmt.Errorf("authenticator %q needs its TPM and it cannot be opened: %w", rec.Name, err)
+	}
+	prep, err := tpmkey.Prepare(t)
+	if err != nil {
+		_ = t.Close()
+		return nil, fmt.Errorf("authenticator %q cannot offer a TPM proof: %w", rec.Name, err)
+	}
+	return &tpmProof{tpm: t, prep: prep, blobs: blobs, signer: signer}, nil
+}
+
+// checkTPMProofReady runs openTPMProof for a "tpm" record and closes the TPM again, so
+// a run can refuse before it changes anything when the registration it would end with
+// could not offer its TPM proof. A record of any other protection passes.
+func checkTPMProofReady(rec *authenticatorRecord) error {
+	if rec.Protection != authenticatorProtectionTPM {
+		return nil
+	}
+	proof, err := openTPMProof(rec)
+	if err != nil {
+		return err
+	}
+	_ = proof.tpm.Close()
+	return nil
 }
 
 // tpmAttesterFor activates the controller's cfgmsTpm challenge in the options and

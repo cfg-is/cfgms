@@ -159,6 +159,7 @@ cfg account software-authenticator <username> --enabled=true|false [--json]
 - **Clearing** needs the same tenant scope as `account:update`, so a tenant administrator may clear the flag on an account in their tenant. A caller outside the account's tenant gets 404. Clearing is allowed for every account shape. It does not delete credentials: a software credential already registered stays on the account and is inert while the flag is off.
 - **Audit.** Every change writes `account.software_authenticator_flag_changed` (account, tenant, previous and new value, acting principal) before the flag is written. If the event cannot be recorded the route returns 503 and the flag is unchanged.
 - **No other writer.** `POST /api/v1/accounts` and `PUT /api/v1/accounts/{username}` cannot set the flag and ignore an `allow_software_authenticator` body field. An upsert leaves the flag as it was; `reset_credentials` clears it, and so does an upsert that moves the account to another tenant. After either, the flag has to be set again with the route above.
+- **Pre-check.** `GET /api/v1/software-authenticator/eligibility?tenant_id=<T>` (or `?root_scope=true`) reports, with `account:list` and no tap, whether an account of that shape could hold a software authenticator and whether the caller could set the flag (see the [REST API reference](../api/rest-api.md#get-apiv1software-authenticatoreligibility)). `cfg account create --enroll-authenticator` uses it to refuse before it creates anything.
 
 ## Reboot window
 
