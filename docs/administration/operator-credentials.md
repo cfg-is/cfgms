@@ -178,7 +178,7 @@ message names the entry:
 Older-format entries are not decrypted by a fallback and are not migrated; the entry
 has to be stored again. The messages contain no key material, entropy or platform
 error text. A missing entry is reported separately as a locked credential and
-asks you to store it with `cfg connect` or `cfg credential enroll`.
+asks you to store it with `cfg connect` or `cfg credential enrol`.
 
 ## Enrolment Tokens and the Pending Credential-Request Queue (Issue #3717)
 
