@@ -39,7 +39,7 @@ func TestRealLaunchdOneShotGuard(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("bootstrapping a system LaunchDaemon requires root; run with sudo on macOS")
 	}
-	root := t.TempDir()
+	root := realMechanismRoot(t)
 	// launchd needs the plist and its path to be root-owned and not group/other writable.
 	if err := os.Chmod(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestRealLaunchdFinishedGuardIsReplaced(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("bootstrapping a system LaunchDaemon requires root; run with sudo on macOS")
 	}
-	root := t.TempDir()
+	root := realMechanismRoot(t)
 	if err := os.Chmod(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
