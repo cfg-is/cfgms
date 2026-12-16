@@ -245,6 +245,7 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/runs/{run_id}":                                     {Vars: map[string]string{"run_id": "run-" + sweepMarker}},
 	"/api/v1/runs/{run_id}/jobs":                                {Vars: map[string]string{"run_id": "run-" + sweepMarker}},
 	"/api/v1/rollout/{rollout_id}":                              {Vars: map[string]string{"rollout_id": "roll-" + sweepMarker}},
+	"/api/v1/launcher-rollout":                                  {Query: "tenant_id=" + sweepClient},
 	"/api/v1/stewards/upgrade/{upgrade_id}":                     {Vars: map[string]string{"upgrade_id": "upg-" + sweepMarker}},
 	"/api/v1/rollback/points":                                   {Query: "target_type=device&target_id={id}"},
 	"/api/v1/configs":                                           {Query: "tenant_id=" + sweepClient},

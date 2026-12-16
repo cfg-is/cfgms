@@ -399,7 +399,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `installer:delete` | `DELETE /api/v1/installer/artifacts/{platform}/{arch}` | — | passes |
 | `installer:publish:steward` | `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` | — | passes |
 | `installer:approve:steward` | `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}/approve` | — | `403` |
-| `installer:dispatch:steward` | `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade` | `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` | passes |
+| `installer:dispatch:steward` | `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/launcher-rollout` | `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt`, `POST /api/v1/launcher-rollout/rollback` | passes |
 | `rollout-automation:set` | `PUT /api/v1/rollout-settings/unattended` | — | `403` |
 | `automation-grant:create` | `POST /api/v1/automation/grants` | — | `403` |
 | `content-approval:approve` | `POST /api/v1/automation/approvals/scripts`, `POST /api/v1/automation/approvals/workflows` | — | `403` |

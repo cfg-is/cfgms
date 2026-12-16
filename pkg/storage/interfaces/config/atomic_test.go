@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -258,4 +259,79 @@ func TestAtomicUpdate_NoLockDirRefuses(t *testing.T) {
 	store := &bareStore{newFlatfile(t)}
 	err := cfgconfig.CreateIfAbsent(context.Background(), store, &cfgconfig.ConfigEntry{Key: uniqueKey(t), Data: []byte("x")})
 	assert.ErrorIs(t, err, cfgconfig.ErrNoAtomicLockDir)
+}
+
+func TestAtomicDelete_DeletesOnlyWhatTheCheckAdmits(t *testing.T) {
+	for _, tc := range allStores() {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.new(t)
+			ctx := context.Background()
+			key := uniqueKey(t)
+			refused := errors.New("refused")
+			check := func(cur *cfgconfig.ConfigEntry) error {
+				if cur != nil && string(cur.Data) == "keep" {
+					return refused
+				}
+				return nil
+			}
+
+			assert.ErrorIs(t, cfgconfig.AtomicDelete(ctx, store, key, check), cfgconfig.ErrConfigNotFound,
+				"an absent entry is not found")
+
+			require.NoError(t, store.StoreConfig(ctx, &cfgconfig.ConfigEntry{Key: key, Data: []byte("keep"),
+				Format: cfgconfig.ConfigFormatJSON, CreatedBy: "t", UpdatedBy: "t"}))
+			assert.ErrorIs(t, cfgconfig.AtomicDelete(ctx, store, key, check), refused)
+			_, err := store.GetConfig(ctx, key)
+			require.NoError(t, err, "a refused delete deletes nothing")
+
+			require.NoError(t, store.StoreConfig(ctx, &cfgconfig.ConfigEntry{Key: key, Data: []byte("drop"),
+				Format: cfgconfig.ConfigFormatJSON, CreatedBy: "t", UpdatedBy: "t"}))
+			require.NoError(t, cfgconfig.AtomicDelete(ctx, store, key, check))
+			_, err = store.GetConfig(ctx, key)
+			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound)
+		})
+	}
+}
+
+// A write that lands while the delete's check runs is never deleted unseen: either the
+// write waits for the delete (lock) or the delete re-checks against it (compare and
+// delete). Each round, the check admits the entry it sees and a concurrent atomic
+// update writes "keep", which the check refuses; afterwards "keep" must be stored.
+func TestAtomicDelete_NeverDeletesAWriteItsCheckDidNotSee(t *testing.T) {
+	for _, tc := range allStores() {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.new(t)
+			ctx := context.Background()
+			for round := 0; round < 20; round++ {
+				key := uniqueKey(t)
+				require.NoError(t, store.StoreConfig(ctx, &cfgconfig.ConfigEntry{Key: key, Data: []byte("drop"),
+					Format: cfgconfig.ConfigFormatJSON, CreatedBy: "t", UpdatedBy: "t"}))
+				var once sync.Once
+				writeDone := make(chan error, 1)
+				err := cfgconfig.AtomicDelete(ctx, store, key, func(cur *cfgconfig.ConfigEntry) error {
+					if cur != nil && string(cur.Data) == "keep" {
+						return cfgconfig.ErrAlreadyExists
+					}
+					once.Do(func() {
+						go func() {
+							writeDone <- cfgconfig.AtomicUpdate(ctx, store, key, func(*cfgconfig.ConfigEntry) (*cfgconfig.ConfigEntry, error) {
+								return &cfgconfig.ConfigEntry{Key: key, Data: []byte("keep"),
+									Format: cfgconfig.ConfigFormatJSON, CreatedBy: "t", UpdatedBy: "t"}, nil
+							})
+						}()
+						// Give the write the chance to land before the delete goes on.
+						time.Sleep(5 * time.Millisecond)
+					})
+					return nil
+				})
+				if err != nil {
+					require.ErrorIs(t, err, cfgconfig.ErrAlreadyExists, "round %d", round)
+				}
+				require.NoError(t, <-writeDone, "round %d", round)
+				got, getErr := store.GetConfig(ctx, key)
+				require.NoError(t, getErr, "round %d: the concurrent write must survive", round)
+				assert.Equal(t, "keep", string(got.Data), "round %d", round)
+			}
+		})
+	}
 }

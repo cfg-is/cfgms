@@ -352,13 +352,20 @@ var permissionAssurance = map[string]Requirement{
 	// no machine principal (AllowMachine is not set).
 	"installer:approve:steward": {Min: session.AssuranceStrong, RequireUserPresence: true},
 	// installer:dispatch:steward gates POST /rollout (start), POST /rollout/{rollout_id}/halt,
-	// POST /stewards/upgrade (dispatch) and POST /stewards/upgrade/{upgrade_id}/rollback.
-	// Halt and rollback are stop actions used during an incident and stay fast: no tap.
+	// POST /stewards/upgrade (dispatch), POST /stewards/upgrade/{upgrade_id}/rollback and
+	// the launcher rollout writes: POST /launcher-rollout (start), POST
+	// /launcher-rollout/halt and POST /launcher-rollout/rollback. Halt and rollback are
+	// stop actions used during an incident and stay fast: no tap.
 	"installer:dispatch:steward": {
-		Min:                  session.AssuranceStrong,
-		RequireUserPresence:  true,
-		AllowMachine:         true,
-		PresenceExemptRoutes: []string{"POST /api/v1/rollout/{rollout_id}/halt", "POST /api/v1/stewards/upgrade/{upgrade_id}/rollback"},
+		Min:                 session.AssuranceStrong,
+		RequireUserPresence: true,
+		AllowMachine:        true,
+		PresenceExemptRoutes: []string{
+			"POST /api/v1/rollout/{rollout_id}/halt",
+			"POST /api/v1/stewards/upgrade/{upgrade_id}/rollback",
+			"POST /api/v1/launcher-rollout/halt",
+			"POST /api/v1/launcher-rollout/rollback",
+		},
 	},
 
 	// Automation epic (Issue #5831, Epic #5421). None sets AllowMachine: no API key may

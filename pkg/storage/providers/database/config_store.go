@@ -1018,29 +1018,75 @@ func (s *DatabaseConfigStore) storeConfigInTransaction(ctx context.Context, tx *
 	return nil
 }
 
+// CompareAndDeleteConfig deletes the entry under key only if it is stored at exactly
+// version expectedVersion. An absent entry or one at another version is reported as
+// ok=false with a nil error, like a lost CompareAndSwapConfig race. The DELETE carries
+// the version in its WHERE clause, so under READ COMMITTED a concurrent update that
+// commits first moves the version on and the delete matches nothing.
+func (s *DatabaseConfigStore) CompareAndDeleteConfig(ctx context.Context, key *cfgconfig.ConfigKey, expectedVersion int64) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if expectedVersion <= 0 {
+		return false, fmt.Errorf("expected version must be positive")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	deleted, err := s.deleteConfigVersionInTransaction(ctx, tx, key, expectedVersion)
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) || (err == nil && !deleted) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return true, nil
+}
+
 // deleteConfigInTransaction deletes a config within an existing transaction
 func (s *DatabaseConfigStore) deleteConfigInTransaction(ctx context.Context, tx *sql.Tx, key *cfgconfig.ConfigKey) error {
+	_, err := s.deleteConfigVersionInTransaction(ctx, tx, key, 0)
+	return err
+}
+
+// deleteConfigVersionInTransaction deletes a config within an existing transaction and
+// records the deletion in its history. expectedVersion 0 deletes whatever version is
+// stored; a positive expectedVersion deletes only that version and otherwise reports
+// deleted=false with a nil error. An absent entry is ErrConfigNotFound.
+func (s *DatabaseConfigStore) deleteConfigVersionInTransaction(ctx context.Context, tx *sql.Tx, key *cfgconfig.ConfigKey, expectedVersion int64) (bool, error) {
 	// Get the configuration before deletion for history
 	existingConfig, err := s.getConfigInternal(ctx, tx, key)
 	if err != nil {
-		return err // Will return ErrConfigNotFound if not found
+		return false, err // Will return ErrConfigNotFound if not found
+	}
+	if expectedVersion != 0 && existingConfig.Version != expectedVersion {
+		return false, nil
 	}
 
-	// Delete the configuration
-	query := `DELETE FROM configs WHERE tenant_id = $1 AND namespace = $2 AND name = $3 AND scope = $4`
+	// Delete the configuration (only the expected version, when one is given)
+	query := `DELETE FROM configs WHERE tenant_id = $1 AND namespace = $2 AND name = $3 AND scope = $4 AND ($5 = 0 OR version = $5)`
 
-	result, err := tx.ExecContext(ctx, query, key.TenantID, key.Namespace, key.Name, key.Scope)
+	result, err := tx.ExecContext(ctx, query, key.TenantID, key.Namespace, key.Name, key.Scope, expectedVersion)
 	if err != nil {
-		return fmt.Errorf("failed to delete configuration: %w", err)
+		return false, fmt.Errorf("failed to delete configuration: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
 	}
 
 	if rowsAffected == 0 {
-		return cfgconfig.ErrConfigNotFound
+		if expectedVersion != 0 {
+			return false, nil
+		}
+		return false, cfgconfig.ErrConfigNotFound
 	}
 
 	// Store deletion in history
@@ -1070,10 +1116,10 @@ func (s *DatabaseConfigStore) deleteConfigInTransaction(ctx context.Context, tx 
 	)
 
 	if err != nil {
-		return fmt.Errorf("failed to store deletion history: %w", err)
+		return false, fmt.Errorf("failed to store deletion history: %w", err)
 	}
 
-	return nil
+	return true, nil
 }
 
 // Close closes the database connection

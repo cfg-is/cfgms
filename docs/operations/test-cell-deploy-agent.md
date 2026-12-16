@@ -60,6 +60,10 @@ routes, which are served on the private metrics listener only.
 | Halt a rollout | `POST /rollout/{rollout_id}/halt` | `installer:dispatch:steward` | Rollout credential; not gated by the setting |
 | Dispatch one upgrade | `POST /stewards/upgrade` | `installer:dispatch:steward` | Rollout credential, setting on |
 | Roll back one upgrade | `POST /stewards/upgrade/{upgrade_id}/rollback` | `installer:dispatch:steward` | Rollout credential; not gated by the setting |
+| Start a launcher rollout | `POST /launcher-rollout` | `installer:dispatch:steward` | Rollout credential, setting on |
+| Read a launcher declaration | `GET /launcher-rollout` | `installer:read` | Rollout credential |
+| Halt a launcher rollout | `POST /launcher-rollout/halt` | `installer:dispatch:steward` | Rollout credential; not gated by the setting |
+| Roll back a launcher | `POST /launcher-rollout/rollback` | `installer:dispatch:steward` | Rollout credential; not gated by the setting |
 | Post a deploy marker | `POST /monitoring/markers` | `monitoring:write-markers` | Rollout credential, private listener |
 | List markers | `GET /monitoring/markers` | `monitoring:read-markers` | Private listener |
 
@@ -209,11 +213,15 @@ tenant. Markers are read with `GET /api/v1/monitoring/markers`.
 | `rollout_auto_halted` | The controller halts a rollout (ring health query failure, failure rate exceeded, or no steward counted in any ring; `halt_reason_class` `ring_health_query_failed`, `failure_rate_exceeded` or `no_ring_members`) |
 | `steward_upgrade_dispatched` | An upgrade is dispatched to a steward |
 | `steward_upgrade_rolled_back` | An upgrade is rolled back |
+| `launcher_rollout_started` | A launcher version is declared on a steward or tenant |
+| `launcher_rollout_halted` | A launcher declaration is removed (`removed_version`) |
+| `launcher_rolled_back` | An older launcher version is declared with the launcher downgrade authorized |
 
 Rollout and upgrade events appear as `marker_rollout_started`,
 `marker_rollout_completed`, `marker_rollout_halted`,
-`marker_rollout_auto_halted`, `marker_upgrade_dispatched` and
-`marker_upgrade_rolled_back`. Markers a deploy agent posts appear as
+`marker_rollout_auto_halted`, `marker_upgrade_dispatched`,
+`marker_upgrade_rolled_back`, `marker_launcher_rollout_started`,
+`marker_launcher_rollout_halted` and `marker_launcher_rolled_back`. Markers a deploy agent posts appear as
 `marker_deploy`, `marker_rollback`, `marker_chaos_start` and
 `marker_chaos_end`.
 

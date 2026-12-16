@@ -26,6 +26,12 @@ const (
 	markerKindRolloutAutoHalt  = "rollout_auto_halted"
 	markerKindUpgradeDispatch  = "upgrade_dispatched"
 	markerKindUpgradeRollback  = "upgrade_rolled_back"
+
+	// Launcher rollout writes (ADR-013 Amendment 1, point 4). The audit action and the
+	// marker kind share a name.
+	auditLauncherRolloutStarted = "launcher_rollout_started"
+	auditLauncherRolloutHalted  = "launcher_rollout_halted"
+	auditLauncherRolledBack     = "launcher_rolled_back"
 )
 
 // Halt reason classes recorded on rollout_auto_halted.
@@ -90,10 +96,10 @@ func (s *Server) emitRolloutAudit(ctx context.Context, e rolloutAuditEvent) {
 	s.emitDeployMarker(ctx, e)
 }
 
-// emitDeployMarker is the single writer of the six marker_* rows for rollout and upgrade
-// events. The row is always under the system tenant, regardless of the event's tenant, so
-// the marker reader (system tenant only) sees tenant-bound rollouts. It carries only the
-// revision, the principal id and the rollout or upgrade id.
+// emitDeployMarker is the single writer of the marker_* rows for rollout, upgrade and
+// launcher rollout events. The row is always under the system tenant, regardless of the
+// event's tenant, so the marker reader (system tenant only) sees tenant-bound rollouts. It
+// carries only the revision, the principal id and the event's resource id.
 func (s *Server) emitDeployMarker(ctx context.Context, e rolloutAuditEvent) {
 	if s.auditManager == nil {
 		return

@@ -1315,7 +1315,7 @@ func decodeCrossingData(resp *http.Response, out interface{}) (json.RawMessage, 
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 	if err := json.Unmarshal(envelope.Data, out); err != nil {
-		return nil, fmt.Errorf("failed to decode crossing data: %w", err)
+		return nil, fmt.Errorf("failed to decode response data: %w", err)
 	}
 	return envelope.Data, nil
 }
@@ -1593,6 +1593,78 @@ func (c *APIClient) RollbackUpgrade(ctx context.Context, upgradeID string, req *
 	var result APIUpgradeStatusResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
 		return nil, fmt.Errorf("failed to decode rollback data: %w", err)
+	}
+	return &result, nil
+}
+
+// APILauncherRolloutRequest is the body of POST /api/v1/launcher-rollout, .../halt and
+// .../rollback: exactly one of StewardID and TenantID, and the version (none for halt).
+type APILauncherRolloutRequest struct {
+	StewardID string `json:"steward_id,omitempty"`
+	TenantID  string `json:"tenant_id,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// APILauncherRollout is the launcher declaration stored at one level (a steward's own
+// document or a tenant's policy document), as the launcher rollout routes return it.
+type APILauncherRollout struct {
+	StewardID      string `json:"steward_id,omitempty"`
+	TenantID       string `json:"tenant_id,omitempty"`
+	Version        string `json:"version"`
+	AllowDowngrade bool   `json:"allow_downgrade"`
+	Declared       bool   `json:"declared"`
+}
+
+// GetLauncherRollout calls GET /api/v1/launcher-rollout for one steward or one tenant.
+func (c *APIClient) GetLauncherRollout(ctx context.Context, stewardID, tenantID string) (*APILauncherRollout, error) {
+	q := url.Values{}
+	if stewardID != "" {
+		q.Set("steward_id", stewardID)
+	}
+	if tenantID != "" {
+		q.Set("tenant_id", tenantID)
+	}
+	return c.launcherRolloutCall(ctx, "GET", "/api/v1/launcher-rollout?"+q.Encode(), nil)
+}
+
+// StartLauncherRollout calls POST /api/v1/launcher-rollout. A person confirms it with a
+// passkey tap (the step-up handler answers the controller's presence challenge).
+func (c *APIClient) StartLauncherRollout(ctx context.Context, req *APILauncherRolloutRequest) (*APILauncherRollout, error) {
+	return c.launcherRolloutPost(ctx, "/api/v1/launcher-rollout", req)
+}
+
+// HaltLauncherRollout calls POST /api/v1/launcher-rollout/halt.
+func (c *APIClient) HaltLauncherRollout(ctx context.Context, req *APILauncherRolloutRequest) (*APILauncherRollout, error) {
+	return c.launcherRolloutPost(ctx, "/api/v1/launcher-rollout/halt", req)
+}
+
+// RollbackLauncher calls POST /api/v1/launcher-rollout/rollback.
+func (c *APIClient) RollbackLauncher(ctx context.Context, req *APILauncherRolloutRequest) (*APILauncherRollout, error) {
+	return c.launcherRolloutPost(ctx, "/api/v1/launcher-rollout/rollback", req)
+}
+
+func (c *APIClient) launcherRolloutPost(ctx context.Context, path string, req *APILauncherRolloutRequest) (*APILauncherRollout, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+	return c.launcherRolloutCall(ctx, "POST", path, bytes.NewReader(body))
+}
+
+// launcherRolloutCall sends one launcher rollout request and decodes the declaration
+// from the {"data": ...} envelope.
+func (c *APIClient) launcherRolloutCall(ctx context.Context, method, path string, body io.Reader) (*APILauncherRollout, error) {
+	resp, err := c.doRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, c.parseError(resp)
+	}
+	var result APILauncherRollout
+	if _, err := decodeCrossingData(resp, &result); err != nil {
+		return nil, err
 	}
 	return &result, nil
 }

@@ -257,6 +257,7 @@ type Server struct {
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
+	configDeliveryWG                sync.WaitGroup                           // tracks background config-delivery fan-outs (tenant-level launcher declarations) so Close() can wait for them
 	onCertBindingLastUsedPersisted  func(username, serial string, err error) // Issue #3715: test-only lifecycle hook; nil in production. Fired after each async last-used persist attempt (success or failure).
 	cliLoginLodgeLimiter            *sourceRateLimiter                       // Issue #3721: per-source rate limit on cli-login lodge
 	cliLoginCollectLimiter          *sourceRateLimiter                       // Issue #3721: per-source rate limit on cli-login collect
@@ -1540,6 +1541,10 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 	// this waits only for a run-binding write already under way.
 	errs.enter("grant run bindings")
 	errs.record(waitGroupOrTimeout(ctx, "grant run bindings", s.grantRunEndWG.Wait))
+	// Background config-delivery fan-outs stop on the shutdown context cancelled
+	// above; this waits only for a delivery already under way.
+	errs.enter("config deliveries")
+	errs.record(waitGroupOrTimeout(ctx, "config deliveries", s.configDeliveryWG.Wait))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

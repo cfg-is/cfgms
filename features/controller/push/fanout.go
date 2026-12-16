@@ -27,6 +27,13 @@ var terminalStewardStatuses = map[string]struct{}{
 	"tampered": {},
 }
 
+// Reachable reports whether a steward in status can be sent a config sync: every
+// status but the terminal ones (lost, deregistered, quarantined, tampered).
+func Reachable(status string) bool {
+	_, terminal := terminalStewardStatuses[status]
+	return !terminal
+}
+
 // Fanout sends a CommandSyncConfig to every reachable steward via the command
 // publisher. Stewards in a terminal status (lost/deregistered/quarantined/tampered) are
 // skipped. A failure for one steward does not block delivery to others.
@@ -57,7 +64,7 @@ func FanoutWithCommandIDs(
 	}
 
 	for _, steward := range stewards {
-		if _, terminal := terminalStewardStatuses[steward.Status]; terminal {
+		if !Reachable(steward.Status) {
 			continue
 		}
 

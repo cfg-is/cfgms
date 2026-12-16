@@ -33,6 +33,9 @@ var machineAllowedCases = []machineAllowedCase{
 	{http.MethodPost, "/api/v1/stewards/upgrade", "/api/v1/stewards/upgrade", "installer", "dispatch:steward", "installer:dispatch:steward", true},
 	{http.MethodPost, "/api/v1/rollout/{rollout_id}/halt", "/api/v1/rollout/r1/halt", "installer", "dispatch:steward", "installer:dispatch:steward", false},
 	{http.MethodPost, "/api/v1/stewards/upgrade/{upgrade_id}/rollback", "/api/v1/stewards/upgrade/u1/rollback", "installer", "dispatch:steward", "installer:dispatch:steward", false},
+	{http.MethodPost, "/api/v1/launcher-rollout", "/api/v1/launcher-rollout", "installer", "dispatch:steward", "installer:dispatch:steward", true},
+	{http.MethodPost, "/api/v1/launcher-rollout/halt", "/api/v1/launcher-rollout/halt", "installer", "dispatch:steward", "installer:dispatch:steward", false},
+	{http.MethodPost, "/api/v1/launcher-rollout/rollback", "/api/v1/launcher-rollout/rollback", "installer", "dispatch:steward", "installer:dispatch:steward", false},
 }
 
 func machineAllowedRequest(c machineAllowedCase, p *Principal) *http.Request {
