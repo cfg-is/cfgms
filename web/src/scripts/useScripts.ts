@@ -13,6 +13,10 @@
  *   GET  /api/v1/jobs/{id}                      → useBatchJob (polls while pending or running)
  *   POST /api/v1/jobs/{id}/pause|resume|cancel  → controlBatchJob
  *   DELETE /api/v1/runs/{run_id}                → cancelRun
+ *   GET|POST /api/v1/scripts/{id}/versions/{v}/run-workflow
+ *                                               → useScriptRunWorkflow, publishScriptRunWorkflow
+ *   POST /api/v1/workflows/{id}/execute, GET .../executions/{exec_id}
+ *                                               → startScriptRun, awaitScriptRunId
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data. Every string field is coerced via str(). Callers must
@@ -38,6 +42,10 @@ import {
   type VersionPermissionsCore,
 } from '../permissions/versionPermissions.ts'
 import { apiFetch } from '../api/client.ts'
+import { publishWorkflow } from '../workflow/publishWorkflow.ts'
+import { startWorkflowRun } from '../workflow/runInputs.ts'
+import { parseWorkflowExecution } from '../workflow/useWorkflows.ts'
+import { getWorkflowPermissions, setWorkflowPermissions } from '../workflow/workflowPermissions.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -103,6 +111,9 @@ export interface RunRecord {
   script_version: string
   script_hash: string
   script_version_requested: string
+  /** The workflow execution whose script step started the run; '' on every other run. */
+  workflow_execution_id: string
+  workflow_name: string
 }
 
 export interface JobRecord {
@@ -252,6 +263,8 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     script_version: str(r.script_version),
     script_hash: str(r.script_hash),
     script_version_requested: str(r.script_version_requested),
+    workflow_execution_id: str(r.workflow_execution_id),
+    workflow_name: str(r.workflow_name),
   }
 }
 
@@ -835,4 +848,231 @@ export async function controlBatchJob(jobId: string, action: BatchJobAction): Pr
   const response = await apiFetch(path, { method: 'POST' })
   if (response.ok) return
   throw new Error((await serverErrorMessage(response)) || `POST ${path} — ${response.status}`)
+}
+
+// ── Run now through the one-step workflow (Epic #6900) ────────────────────────
+//
+// Running a library script version now is a trigger of its published one-step
+// workflow script-run.<script id> (numbered as the script version). Reading its
+// state, saving it (a tap), publishing it (the passkey ceremony), setting its
+// permission list (a tap) and running it (a tap) are separate acts.
+
+export type RunWorkflowState = 'missing' | 'saved' | 'published' | 'stale' | 'foreign'
+
+const RUN_WORKFLOW_STATES: ReadonlySet<string> = new Set(['missing', 'saved', 'published', 'stale', 'foreign'])
+
+/** The state of a script version's one-step workflow in the caller's tenant. */
+export interface ScriptRunWorkflow {
+  state: RunWorkflowState
+  workflow_id: string
+  workflow_version: string
+  /** The canonical hash of the workflow version the script version builds now. */
+  content_hash: string
+  /** The caller may publish in the tenant now (workflow:publish). */
+  may_publish: boolean
+}
+
+/** Validates the record; null when any field is malformed. */
+export function parseScriptRunWorkflow(value: unknown): ScriptRunWorkflow | null {
+  if (typeof value !== 'object' || value === null) return null
+  const r = value as Record<string, unknown>
+  if (typeof r.state !== 'string' || !RUN_WORKFLOW_STATES.has(r.state)) return null
+  if (typeof r.workflow_id !== 'string' || typeof r.workflow_version !== 'string') return null
+  if (typeof r.content_hash !== 'string' || typeof r.may_publish !== 'boolean') return null
+  return {
+    state: r.state as RunWorkflowState,
+    workflow_id: r.workflow_id,
+    workflow_version: r.workflow_version,
+    content_hash: r.content_hash,
+    may_publish: r.may_publish,
+  }
+}
+
+/** The name of the one-step workflow of library script scriptId. */
+export function scriptRunWorkflowName(scriptId: string): string {
+  return `script-run.${scriptId}`
+}
+
+async function runWorkflowCall(
+  scriptId: string,
+  version: string,
+  method: 'GET' | 'POST',
+): Promise<ScriptRunWorkflow> {
+  const path = `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/run-workflow`
+  const response = await apiFetch(path, method === 'POST' ? { method: 'POST' } : undefined)
+  if (!response.ok) {
+    if (method === 'POST' && response.status === 401) {
+      throw new Error('Passkey confirmation was cancelled or failed — nothing was saved')
+    }
+    throw new Error((await serverErrorMessage(response)) || `${method} ${path} — ${response.status}`)
+  }
+  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null
+  const wf = parseScriptRunWorkflow(body?.data)
+  if (wf === null) throw new Error('unexpected response shape')
+  // Refuse an answer about any other workflow or version than the one asked for.
+  if (wf.workflow_id !== scriptRunWorkflowName(scriptId) || wf.workflow_version !== version) {
+    throw new Error('The controller answered for another workflow version — nothing was done')
+  }
+  return wf
+}
+
+/** GET .../run-workflow (workflow:read and script:admin, no tap). */
+export function getScriptRunWorkflow(scriptId: string, version: string): Promise<ScriptRunWorkflow> {
+  return runWorkflowCall(scriptId, version, 'GET')
+}
+
+/** POST .../run-workflow saves it in the caller's tenant (workflow:write, a tap). */
+export function saveScriptRunWorkflow(scriptId: string, version: string): Promise<ScriptRunWorkflow> {
+  return runWorkflowCall(scriptId, version, 'POST')
+}
+
+export interface UseScriptRunWorkflowResult {
+  runWorkflow: ScriptRunWorkflow | null
+  loading: boolean
+  error: string | null
+  reload: () => void
+}
+
+/** The run-workflow state of one script version; idle when version is null. */
+export function useScriptRunWorkflow(scriptId: string, version: string | null): UseScriptRunWorkflowResult {
+  const [attempt, setAttempt] = useState(0)
+  const [outcome, setOutcome] = useState<FetchOutcome<ScriptRunWorkflow> | null>(null)
+  const reload = useCallback(() => setAttempt((n) => n + 1), [])
+  const key = `run-workflow:${scriptId}:${version ?? ''}:${attempt}`
+
+  useEffect(() => {
+    if (version === null) return
+    let cancelled = false
+    getScriptRunWorkflow(scriptId, version)
+      .then((wf) => {
+        if (!cancelled) setOutcome({ key, data: wf, fetchedAtMs: Date.now() })
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setOutcome({
+          key,
+          error: cause instanceof Error && cause.message ? cause.message : 'Loading the run workflow failed',
+          fetchedAtMs: Date.now(),
+        })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [key, scriptId, version])
+
+  const current = outcome?.key === key ? outcome : null
+  return {
+    runWorkflow: current?.data ?? null,
+    loading: version !== null && current === null,
+    error: current?.error ?? null,
+    reload,
+  }
+}
+
+function sameItems(a: string[], b: string[]): boolean {
+  const x = new Set(a)
+  const y = new Set(b)
+  return x.size === y.size && [...x].every((v) => y.has(v))
+}
+
+/**
+ * Sets the workflow version's list to the script version's items when the script
+ * version's list holds a permission beyond the script basic set and the workflow
+ * version's list does not already hold exactly them (a tap). Returns whether it set it.
+ */
+async function ensureRunWorkflowPermissions(
+  scriptId: string,
+  version: string,
+  wf: ScriptRunWorkflow,
+): Promise<boolean> {
+  const sp = await getVersionPermissions(scriptId, version)
+  if (!sp.items.some((item) => !sp.basic_set.includes(item))) return false
+  const current = await getWorkflowPermissions(wf.workflow_id, wf.workflow_version)
+  if (current.content_hash !== wf.content_hash) {
+    throw new Error('The workflow version holds other content than was published — its permission list was not changed')
+  }
+  if (current.state === 'edited' && sameItems(current.items, sp.items)) return false
+  await setWorkflowPermissions(wf.workflow_id, wf.workflow_version, {
+    items: [...sp.items],
+    approval_hash: current.approval_hash,
+    revision: current.revision,
+  })
+  return true
+}
+
+/**
+ * Makes the one-step workflow of a script version runnable: saves it when it is
+ * missing or stale (a tap), publishes it through the passkey ceremony when it is not
+ * published (refusing to sign content other than the state named), then sets its
+ * permission list when the script version needs one (a tap). Returns the state after.
+ * Errors of the ceremony (SignCancelledError, NoPasskeyError, ContentMismatchError,
+ * ControlHttpError) are thrown as they are.
+ */
+export async function publishScriptRunWorkflow(scriptId: string, version: string): Promise<ScriptRunWorkflow> {
+  let wf = await getScriptRunWorkflow(scriptId, version)
+  if (wf.state === 'foreign') {
+    throw new Error('An ancestor tenant holds this workflow name — this script cannot be run now here')
+  }
+  if (wf.state === 'missing' || wf.state === 'stale') wf = await saveScriptRunWorkflow(scriptId, version)
+  if (wf.state === 'saved') {
+    if (!wf.may_publish) throw new Error('You may not publish in this tenant (workflow:publish)')
+    await publishWorkflow(wf.workflow_id, wf.workflow_version, wf.content_hash)
+  } else if (wf.state !== 'published') {
+    throw new Error(`The run workflow is ${wf.state} after saving — nothing was published`)
+  }
+  await ensureRunWorkflowPermissions(scriptId, version, wf)
+  return getScriptRunWorkflow(scriptId, version)
+}
+
+/**
+ * Runs the published one-step workflow at its exact version with the targets (a
+ * selector inside the caller's tenant) and each parameter value as run inputs
+ * (workflow:execute, a tap). Returns the execution ID.
+ */
+export async function startScriptRun(
+  wf: ScriptRunWorkflow,
+  targets: string,
+  params: Record<string, string>,
+): Promise<string> {
+  const inputs = Object.fromEntries([
+    ...Object.entries(params).map(([name, value]) => [`param_${name}`, value] as const),
+    ['targets', targets] as const,
+  ])
+  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, undefined, undefined, wf.workflow_version)
+  if (execId === null) throw new Error('The controller accepted the run but named no execution')
+  return execId
+}
+
+export const RUN_ID_POLL_INTERVAL = 1000
+export const RUN_ID_WAIT_LIMIT = 60_000
+
+/**
+ * Reads the execution until its run step names the run (variables.run_id) and
+ * returns the run ID. An execution that ends without one started no run; the wait
+ * is bounded by limitMs.
+ */
+export async function awaitScriptRunId(
+  workflowId: string,
+  execId: string,
+  intervalMs = RUN_ID_POLL_INTERVAL,
+  limitMs = RUN_ID_WAIT_LIMIT,
+): Promise<string> {
+  const path = `/api/v1/workflows/${encodeURIComponent(workflowId)}/executions/${encodeURIComponent(execId)}`
+  const deadline = Date.now() + limitMs
+  for (;;) {
+    const response = await apiFetch(path)
+    if (!response.ok) {
+      throw new Error((await serverErrorMessage(response)) || `GET ${path} — ${response.status}`)
+    }
+    const execution = parseWorkflowExecution(await response.json().catch(() => null))
+    const runId = execution?.variables?.run_id
+    if (typeof runId === 'string' && runId !== '') return runId
+    if (execution !== null && RUN_TERMINAL.has(execution.status)) {
+      throw new Error(`The run did not start: ${execution.error || execution.status}`)
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Execution ${execId} has not started its run yet — check it in the workflow's runs`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
 }

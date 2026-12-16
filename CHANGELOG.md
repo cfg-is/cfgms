@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg` and the web UI run a library script now through its published one-step workflow
+  (Epic #6900). `cfg steward run-script` keeps its flags (`--script`, `--version`, `--target`,
+  `--param`, `--tenant`, `--wait`, `--json`) but reads the workflow's state first: when it is not
+  published it runs nothing and names the command that publishes it; otherwise it executes the
+  workflow at that exact version with `targets` and `param_<name>` inputs (a tap), waits at most a
+  minute for the execution's `run_id`, and prints it, so `run-status`, `run-result` and
+  `run-cancel` work on it unchanged (`run-status` also names the workflow execution).
+  `--target` must select inside the run tenant (a tenant-prefixed selector is refused; use
+  `--tenant`), `--skip-offline` is refused for a library script, and `--json` adds the
+  `execution_id`. The new `cfg script run-workflow publish <id> --version <v> --authenticator
+  <name>` saves the workflow version when missing or stale (a tap), publishes it with the publish
+  ceremony (refusing to sign other content than the state named), and sets the workflow
+  version's list to the script version's items when they go beyond the basic set (a tap). The
+  web script run panel shows the workflow's state, offers Publish (the same three acts) to a
+  person who may publish, and runs only a published workflow (one tap) before showing the run,
+  its per-device results and cancel in RunDetail; the run list and run detail name the workflow
+  of such a run. Neither client calls `POST /api/v1/runs/script` any longer (the route stays);
+  Run command is unchanged.
 - Running a library script now is a trigger of a published one-step workflow (controller,
   Epic #6900). `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state of the
   script version's workflow `script-run.<id>` (`missing`, `saved`, `published`, `stale`,

@@ -161,6 +161,23 @@ describe('RunsView — script runs section', () => {
     expect(screen.getByTestId('run-row')).toBeInTheDocument()
   })
 
+  it('names the workflow of a run a workflow execution started', async () => {
+    fetchMock.mockImplementation((input) => {
+      if (String(input).includes('/api/v1/jobs')) return Promise.resolve(makeJobsResponse([]))
+      return Promise.resolve(
+        makeRunsResponse([
+          makeRunRecord({ run_id: 'run-wf', workflow_name: 'script-run.script-1', workflow_execution_id: 'exec_1' }),
+          makeRunRecord({ run_id: 'run-direct' }),
+        ]),
+      )
+    })
+    renderRunsView()
+    await waitFor(() => expect(screen.getAllByTestId('run-row')).toHaveLength(2))
+    const marks = screen.getAllByTestId('run-row-workflow')
+    expect(marks).toHaveLength(1)
+    expect(marks[0]).toHaveTextContent('via script-run.script-1')
+  })
+
   it('renders run status as a text node (security A9.1)', async () => {
     fetchMock.mockImplementation((input) => {
       if (String(input).includes('/api/v1/jobs')) return Promise.resolve(makeJobsResponse([]))
