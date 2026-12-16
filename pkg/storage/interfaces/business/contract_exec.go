@@ -125,6 +125,7 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	assert.ErrorIs(t, err, ErrExecutionGrantConsumed, "a failed-send end after an EndGrant end does not make it revivable")
 
 	t.Run("grant re-create", func(t *testing.T) { grantRecreateContract(t, store, tenant) })
+	t.Run("grant origin", func(t *testing.T) { grantOriginContract(t, store, tenant, suffix) })
 
 	expiredID := "grant-expired-" + suffix
 	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
@@ -655,4 +656,44 @@ func ExecutionQueueStoreContract(t *testing.T, store ExecutionQueueStore) {
 			assert.Equal(t, 1, n, "entry %s claimed by more than one caller", id)
 		}
 	})
+}
+
+// grantOriginContract: a grant keeps the origin of the run it was first created for;
+// a re-create (a re-send, or a revival after a failed send) never changes it, and a
+// grant created with no origin reads back the zero origin, which is not known.
+func grantOriginContract(t *testing.T, store ScriptRunStore, tenant, suffix string) {
+	ctx := context.Background()
+	origin := RunOrigin{Kind: RunOriginTrigger, ID: "trig-" + suffix, Tenant: tenant, Owner: "owner-" + suffix}
+	execID := "grant-origin-" + suffix
+	create := func(o RunOrigin) {
+		require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+			DeviceID: "steward-0", TenantID: tenant, ExecutionID: execID, Scope: []string{"config:read"},
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour), MaxLifetime: time.Hour, Origin: o,
+		}))
+	}
+	create(origin)
+	g, err := store.LookupGrant(ctx, "steward-0", execID)
+	require.NoError(t, err)
+	assert.Equal(t, origin, g.Origin)
+
+	other := RunOrigin{Kind: RunOriginPerson, ID: "someone-else"}
+	create(other)
+	g, err = store.LookupGrant(ctx, "steward-0", execID)
+	require.NoError(t, err)
+	assert.Equal(t, origin, g.Origin, "a re-send keeps the origin")
+
+	require.NoError(t, store.EndGrantAfterFailedSend(ctx, "steward-0", execID))
+	create(other)
+	g, err = store.LookupGrant(ctx, "steward-0", execID)
+	require.NoError(t, err)
+	assert.Equal(t, origin, g.Origin, "a revival keeps the origin")
+
+	noneID := "grant-no-origin-" + suffix
+	require.NoError(t, store.CreateExecutionGrant(ctx, &ExecutionGrant{
+		DeviceID: "steward-0", TenantID: tenant, ExecutionID: noneID, Scope: []string{"config:read"},
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}))
+	g, err = store.LookupGrant(ctx, "steward-0", noneID)
+	require.NoError(t, err)
+	assert.False(t, g.Origin.Known())
 }

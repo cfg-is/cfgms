@@ -30,6 +30,7 @@ import (
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -1612,7 +1613,7 @@ type grantRecord struct {
 	scope       []string
 }
 
-func (g *testGrantManager) CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error {
+func (g *testGrantManager) CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, _ business.RunOrigin) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.grants = append(g.grants, grantRecord{deviceID: deviceID, tenantID: tenantID, executionID: executionID, scope: scope})

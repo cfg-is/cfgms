@@ -1886,6 +1886,69 @@ script text is never changed); no API key reaches the device. The steward sends 
   (it never widens it), and ends it when that scope is empty. A completion that
   names another execution does not free the device's dispatch slot. Grants are stored
   rows, so a controller restart keeps them.
+- **When a run's access ends (Epic #6900).** A run's access ends when it reports done,
+  when its timeout passes, when the send to the steward fails (each as above), and on
+  any revocation of its origin, also for a run that already fired.
+  - *Origin.* Every run records its origin when it starts (`business.RunOrigin`): the
+    person's account or the API key of a manual run, a run now or a direct script run
+    (`/runs/script` also records that it needs `steward:execute-scripts`; a key with
+    no tenant of its own records the tenant its start admitted, its only reach), the
+    trigger with its tenant, the owner it fired for, its set-up time (`AuthorizedAt`)
+    and, for a run now by someone other than the owner, that person; or the
+    automation grant with its tenant. Each records when the run started: the moment its start check began, so a revocation
+    between the check and the engine start still ends it. A run now by a caller with no
+    account or key record names a run-now person that is not known, so that run is never
+    live. The workflow
+    run record, every queue entry the run queues (the reserved `run_origin` key) and
+    every relay grant (the `origin` column) carry it. The engine stores the record's
+    origin beside it in the execution payload and the approval checkpoint, never in an
+    execution read (it can name a trigger's owner and the tenant holding a trigger or
+    grant).
+  - *Revoked.* The trigger is disabled, deleted, or set up again (claimed, by its owner
+    or anyone else, or its set-up updated, or deleted and created again under the same
+    id: `AuthorizedAt` differs); its owner, the person who ran it now, or the person or
+    key that started the run is disabled, deleted, or no longer holds the permission in
+    the run tenant; the grant is revoked or expires. A revocation is permanent for a
+    run that started before it: the trigger (`LastDisabledAt`) and every account
+    (`last_disabled_at`) record the time whenever they are made inactive and again when
+    they are made active, and a run that started at or before that time is never live
+    again. No run starts while either is inactive, so stamping the re-enable keeps every
+    earlier run revoked whatever the clocks of the nodes involved, and even when a
+    previous-release node erased the field on a write in between.
+    Accepted edges: a permission removed and given back before any check of the run; a
+    run tenant suspended and reactivated before any check; trigger saves are
+    last-writer-wins, so a concurrent update can drop a newer `LastDisabledAt` (the
+    re-enable stamp narrows that window); runs a previous-release node starts during a
+    rolling upgrade record no origin, so upgraded nodes refuse their relay calls and
+    do not check their steps.
+  - *Checked.* `api.Server.RunOriginLive` decides it: the liveness part of the one
+    start check (`originLiveness` and `mayTriggerIn`) plus those generations, read
+    fresh from the durable stores on every call. It is asked on every relay call before
+    the principal is built (not live: `403`, and the grant is ended for good; a store
+    that cannot be read: `503`, the grant is kept); by the dispatcher before an entry is
+    prepared and again right before it is sent, after its grant exists (not live: the
+    grant ends for good, the entry is cancelled, nothing is sent, and a tracked job ends
+    `failed` / `not_delivered`; not decidable: nothing is sent and the entry is left for
+    the next cycle); and by the workflow engine before every step (not live or not
+    decidable: the run ends `cancelled`, the refused step is not recorded as started,
+    and no later step runs). A grant's own restricted run is checked by its run guard
+    (`automationRunGuard`: run open, grant usable, run tenant active and in the grant's
+    reach) before every step, dequeue and dispatch. Readers of a run see only "the
+    run's origin was revoked"; the reason code is logged. Each refusal is kept: the
+    grant ended, the entry cancelled, the run stopped. A steward action records no
+    origin and is not checked: it is one operator-signed action with a short expiry and
+    no API access.
+  - *Not killed.* A script already running on an endpoint keeps running; only its API
+    access ends.
+  - *No origin, upgrades.* A grant with no known origin (stored before this release)
+    and an origin of an unknown kind are refused at the relay; a run whose record names
+    no origin (the registration hook, a credential with no account or key record, a run
+    started before this release) is not checked by the engine, and its entries carry no
+    origin, so the relay serves them nothing. During a rolling upgrade an N-1 node still
+    serves relay calls without the origin check, and a grant created before the upgrade
+    ends at its first relay call on an upgraded node; an N-1 node that disables a trigger
+    does not record `LastDisabledAt`. Grants, queue entries, run records, triggers and
+    accounts are durable, so a controller restart keeps every decision.
 
 ### Steward Auto-Upgrade via `desired_version` (Issue #2260)
 

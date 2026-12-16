@@ -326,6 +326,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	// The fire record is server-set only, never taken from a request body.
 	trigger.LastFire = nil
 	trigger.Stopped = nil
+	trigger.LastDisabledAt = time.Time{}
 
 	// Set default status
 	if trigger.Status == "" {
@@ -428,6 +429,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.Stopped = nil
+	carryLastDisabled(trigger, existingTrigger)
 	// The pinned content hash and the grant tenant are set by the set-up authorizer,
 	// never by the body.
 	trigger.WorkflowHash = ""
@@ -958,6 +960,16 @@ func (tm *TriggerManagerImpl) unregisterTriggerFromHandler(ctx context.Context, 
 	}
 }
 
+// carryLastDisabled keeps next's server-set LastDisabledAt from existing, and records
+// it now (next.UpdatedAt) when the update makes the trigger inactive or active again
+// (Epic #6900): a run started before either stays revoked.
+func carryLastDisabled(next, existing *Trigger) {
+	next.LastDisabledAt = existing.LastDisabledAt
+	if next.Status != existing.Status && (next.Status != TriggerStatusActive || existing.Status != TriggerStatusActive) {
+		next.LastDisabledAt = next.UpdatedAt.UTC()
+	}
+}
+
 func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID string, status TriggerStatus) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
@@ -981,6 +993,12 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 	next := *trigger
 	next.Status = status
 	next.UpdatedAt = time.Now()
+	// Stamped when the trigger is made inactive and again when it is made active
+	// (Epic #6900): no run starts while it is inactive, so every run started before
+	// the re-enable stays revoked, whatever the clocks of the nodes that did either.
+	if status != TriggerStatusActive || oldStatus != TriggerStatusActive {
+		next.LastDisabledAt = next.UpdatedAt.UTC()
+	}
 	next.UpdatedBy = extractPrincipalFromContext(ctx)
 	// Enabling clears a stop (the next fire checks the owner again); an admin's disable
 	// clears it too, since the disable is now why the trigger is inactive, so a later
@@ -1470,6 +1488,7 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		// Fire-time record (fire.go).
 		trigger.LastFire = stored.LastFire
 		trigger.Stopped = stored.Stopped
+		trigger.LastDisabledAt = stored.LastDisabledAt
 		return stored.Webhook, nil
 	}
 	var webhook WebhookConfig

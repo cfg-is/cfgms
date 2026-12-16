@@ -58,6 +58,9 @@ type executionPayload struct {
 	// RunRecord is additive: a payload written before it existed loads with no
 	// record, and a reader that predates it ignores the field.
 	RunRecord *RunRecord `json:"run_record,omitempty"`
+	// RunOrigin is the origin the run record names (RunRecord.Origin), stored beside
+	// it because it is never part of an execution read. Additive like RunRecord.
+	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
 }
 
 // scrubErrorDetails returns a copy of err without variable state or stack frames,
@@ -123,6 +126,7 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		Error:          execution.GetError(),
 		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
 		RunRecord:      execution.Record,
+		RunOrigin:      storedOrigin(execution.Record),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -164,7 +168,7 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		ExecutionTrace: scrubTrace(p.ExecutionTrace),
 		Error:          p.Error,
 		ErrorDetails:   scrubErrorDetails(p.ErrorDetails),
-		Record:         p.RunRecord,
+		Record:         withStoredOrigin(p.RunRecord, p.RunOrigin),
 	}
 	if ex.StepResults == nil {
 		ex.StepResults = make(map[string]StepResult)

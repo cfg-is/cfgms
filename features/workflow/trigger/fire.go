@@ -95,6 +95,12 @@ type FirePlan struct {
 	// grant: a restricted run bound to the grant). Nil means the default engine start
 	// on the owner's authority.
 	Starter RunStarter
+	// RunNowBy is the person (or API key) who ran the trigger now when that is not
+	// its owner; each run's origin names it, so it must stay live too. Nil otherwise.
+	RunNowBy *business.RunOrigin
+	// CheckedAt is when the fire-time check began: the start of each run of the fire,
+	// so a revocation after the check ends a run started after it (Epic #6900).
+	CheckedAt time.Time
 }
 
 // RunStarter starts the run of one target of a fire with vars (a per-run copy) and the
@@ -479,6 +485,16 @@ func (f *Firer) authorize(ctx context.Context, trig *Trigger) (*FirePlan, *FireR
 	return plan, nil
 }
 
+// RunOrigin is the origin of a run trig starts now (Epic #6900): the trigger, in its
+// tenant, owned by the owner it fires for, under the set-up it fires with
+// (AuthorizedAt), and by, the person who ran it now when that is not its owner (nil
+// otherwise). A later set-up (a claim, an update, a delete and re-create) or disable
+// ends the access of the runs it started before, also once enabled again.
+func RunOrigin(trig *Trigger, by *business.RunOrigin, checkedAt time.Time) *business.RunOrigin {
+	return &business.RunOrigin{Kind: business.RunOriginTrigger, ID: trig.ID, Tenant: trig.TenantID, Owner: trig.Owner,
+		AuthorizedAt: trig.AuthorizedAt.UTC(), StartedAt: checkedAt.UTC(), By: by}
+}
+
 // startRun starts plan's version in target on the owner's authority. The run is
 // detached from the caller: it carries neither the caller's cancellation nor the
 // caller's identity, only the target tenant, the version and the run record. The
@@ -511,6 +527,7 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		Version:     version,
 		OwnerTenant: owner,
 		FanoutID:    fanoutID,
+		Origin:      RunOrigin(trig, plan.RunNowBy, plan.CheckedAt),
 	})
 	wf := RunWorkflow(trig, plan.Version)
 	exec, err := f.Engine.ExecuteWorkflow(execCtx, wf, vars)
@@ -708,6 +725,7 @@ func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
 	// one the conditional write replaces; the stop stores a later one so other nodes'
 	// reconcile sees it even within one clock tick.
 	stored.UpdatedAt = business.NextTriggerUpdatedAt(stored.UpdatedAt, time.Now().UTC().Truncate(time.Microsecond))
+	stored.LastDisabledAt = stored.UpdatedAt
 	return true
 }
 
@@ -723,6 +741,7 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 	next.LastFire = stored.LastFire
 	if stopping {
 		next.Stopped, next.Status, next.UpdatedAt = stored.Stopped, stored.Status, stored.UpdatedAt
+		next.LastDisabledAt = stored.LastDisabledAt
 	}
 	tm.triggers[triggerID] = &next
 	if next.Status != existing.Status {

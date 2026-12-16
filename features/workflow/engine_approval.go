@@ -96,6 +96,10 @@ type approvalCheckpoint struct {
 	// RunRecord is the record of the suspended run, restored on resume. A checkpoint
 	// written before the field existed resumes with no record.
 	RunRecord *RunRecord `json:"run_record,omitempty"`
+	// RunOrigin is the origin the run record names, stored beside it (RunRecord.Origin
+	// is never encoded with the record). A checkpoint without it resumes a run whose
+	// record names no origin.
+	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
 	// PermissionSource names the version whose permission list governs the run, so
 	// the resume reads the list again; the list itself is never kept. A checkpoint
 	// without it resumes under the received rule.
@@ -183,6 +187,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
 		RunRecord:        copyRunRecord(execution.Record),
+		RunOrigin:        storedOrigin(execution.Record),
 		RunInputs:        execution.RunInputs,
 		PermissionSource: stepPermsSourceOf(execution),
 	})
@@ -347,13 +352,16 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalCheckpoint) *WorkflowExecution {
 	runCtx, cancel := context.WithCancel(e.baseCtx)
 	runCtx = context.WithValue(runCtx, ctxkeys.TenantID, rec.TenantID)
-	runCtx = withNestedRunRecord(withComposedWorkflowBudget(runCtx), cp.RunRecord)
+	record := withStoredOrigin(cp.RunRecord, cp.RunOrigin)
+	runCtx = withNestedRunRecord(withComposedWorkflowBudget(runCtx), record)
+	// The resumed run checks its stored origin before every step of the tail.
+	runCtx = e.withOriginGate(runCtx, cancel, record, rec.TenantID, false)
 
 	execution := &WorkflowExecution{
 		ID:           rec.ExecutionID,
 		WorkflowName: cp.Workflow.Name,
 		TenantID:     rec.TenantID,
-		Record:       copyRunRecord(cp.RunRecord),
+		Record:       copyRunRecord(record),
 		RunInputs:    cp.RunInputs,
 		Status:       StatusPending,
 		StartTime:    cp.StartTime,

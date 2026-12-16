@@ -143,6 +143,18 @@ func relayWiringTenant(t *testing.T, srv *Server) {
 		&business.TenantData{ID: capWiringTenant, Name: capWiringTenant, Status: business.TenantStatusActive}))
 }
 
+// relayWiringOrigin creates an automation grant of capWiringTenant in the
+// controller's durable grant store and returns it as the origin of a run in that
+// tenant (Epic #6900): live while the grant is neither revoked nor expired.
+func relayWiringOrigin(t *testing.T, srv *Server) business.RunOrigin {
+	t.Helper()
+	grants := srv.httpServer.AutomationGrantStore()
+	require.NotNil(t, grants, "the controller wires the automation grant store")
+	g, _, err := grants.Create(context.Background(), capWiringTenant, "relay-wiring-"+uuid.NewString(), "admin", nil)
+	require.NoError(t, err)
+	return business.RunOrigin{Kind: business.RunOriginGrant, ID: g.ID, Tenant: capWiringTenant}
+}
+
 // relayWiringCall publishes one relay_request for execution exec from the
 // connected steward and returns the relay_response command the controller sends
 // back.
@@ -183,7 +195,7 @@ func TestRelayWiring(t *testing.T) {
 
 	// The restart check's grant is created on the first controller, before it stops.
 	restartSteward := capWiringRegister(t, srv)
-	require.NoError(t, srv.runManager.CreateGrant(restartSteward, capWiringTenant, relayWiringExecRestart, []string{"steward:list"}, time.Hour))
+	require.NoError(t, srv.runManager.CreateGrant(restartSteward, capWiringTenant, relayWiringExecRestart, []string{"steward:list"}, time.Hour, relayWiringOrigin(t, srv)))
 
 	t.Run("StartedAndServesAGrant", func(t *testing.T) { relayWiringServesAGrant(t, srv) })
 	t.Run("RelayResponseCarriesTheCommandSignerChain", func(t *testing.T) { relayWiringCarriesSignerChain(t, srv) })
@@ -216,8 +228,11 @@ func relayWiringServesAGrant(t *testing.T, srv *Server) {
 	id := capWiringRegister(t, srv)
 	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
 
-	// The dispatcher creates the run's grant (SetGrantManager) when it dispatches.
-	require.NoError(t, srv.executionQueue.QueueExecution(id, &scriptmodule.QueuedExecution{
+	// The dispatcher creates the run's grant (SetGrantManager) when it dispatches. The
+	// entry records its run's origin: the dispatcher sends it only when its origin
+	// check is wired (SetRunOriginChecker) and finds the origin live, and the grant
+	// carries the origin the relay checks on each call.
+	require.NoError(t, srv.executionQueue.QueueExecution(id, (&scriptmodule.QueuedExecution{
 		ExecutionID: relayWiringExecDispatch,
 		Shell:       scriptmodule.ShellBash,
 		Timeout:     time.Minute,
@@ -226,7 +241,7 @@ func relayWiringServesAGrant(t *testing.T, srv *Server) {
 			"required_api_scope":    []string{"steward:list"},
 			"tenant_id":             capWiringTenant,
 		},
-	}))
+	}).WithOrigin(relayWiringOrigin(t, srv))))
 	srv.jobDispatcher.OnHeartbeat(id)
 	require.Eventually(t, func() bool {
 		_, err := srv.runManager.LookupGrant(id, relayWiringExecDispatch)
@@ -274,7 +289,7 @@ func relayWiringServesAGrant(t *testing.T, srv *Server) {
 func relayWiringCarriesSignerChain(t *testing.T, srv *Server) {
 	require.NotNil(t, srv.relaySources.chains, "New hands the relay handler the command signer-chain builder")
 	id := capWiringRegister(t, srv)
-	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExecChain, []string{"steward:list"}, time.Minute))
+	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExecChain, []string{"steward:list"}, time.Minute, relayWiringOrigin(t, srv)))
 
 	ctx := context.Background()
 	bus := memory.NewBus()
@@ -341,7 +356,7 @@ func relayWiringServesAfterRestart(t *testing.T, srv2 *Server, id string) {
 // matching 0.
 func relayWiringTakesSharedTermSource(t *testing.T, srv2 *Server) {
 	id := capWiringRegister(t, srv2)
-	require.NoError(t, srv2.runManager.CreateGrant(id, capWiringTenant, relayWiringExecTerm, []string{"steward:list"}, time.Minute))
+	require.NoError(t, srv2.runManager.CreateGrant(id, capWiringTenant, relayWiringExecTerm, []string{"steward:list"}, time.Minute, relayWiringOrigin(t, srv2)))
 	st := capWiringConnect(t, srv2, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
 
 	got := relayWiringCall(t, st, relayWiringExecTerm, 1, "/api/v1/stewards")
@@ -368,7 +383,7 @@ func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(
 	relayWiringTenant(t, srv)
 	id := capWiringRegister(t, srv)
 	exec := "exec-cluster-" + uuid.NewString()
-	require.NoError(t, nodeA.CreateGrant(id, capWiringTenant, exec, []string{"steward:list"}, time.Hour))
+	require.NoError(t, nodeA.CreateGrant(id, capWiringTenant, exec, []string{"steward:list"}, time.Hour, relayWiringOrigin(t, srv)))
 
 	ctx := context.Background()
 	bus := memory.NewBus()
@@ -385,6 +400,7 @@ func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(
 
 	handler := api.NewRelayHandler(cpServer, nodeB, srv.httpServer.GetRouter(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(srv.httpServer)
+	handler.SetRunOriginChecker(srv.httpServer)
 	require.NoError(t, handler.Start(ctx))
 
 	require.NoError(t, steward.PublishEvent(ctx, &controlplaneTypes.Event{

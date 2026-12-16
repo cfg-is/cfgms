@@ -102,6 +102,11 @@ type Dispatcher struct {
 	// (Issue #1675). Set once via SetGrantManager before Start; nil = no grants.
 	grantManager GrantManager
 
+	// origins decides, before an entry that records a run origin is sent, whether
+	// that origin is still live (Epic #6900). Set once via SetRunOriginChecker
+	// before Start; without one such an entry is never sent.
+	origins RunOriginChecker
+
 	// lockdown, when set, tells the dispatcher whether a steward is locked down so
 	// it can refuse before preparing a payload (Issue #5665). The control plane's
 	// own gate remains the authority at send time.
@@ -218,8 +223,10 @@ type ActionAuditSink interface {
 // GrantManager creates and consumes per-execution relay grants (Issue #1675).
 // It is implemented by *run.Manager.
 type GrantManager interface {
-	// CreateGrant records a JIT relay grant at dispatch time.
-	CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error
+	// CreateGrant records a JIT relay grant at dispatch time. origin is the origin
+	// of the run the execution belongs to (the zero origin when it records none);
+	// the relay refuses a grant whose origin is not known or no longer live.
+	CreateGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, origin business.RunOrigin) error
 	// EndGrant ends the grant of the execution held by the device for good: a
 	// later CreateGrant never revives it. It never ends another device's grant.
 	EndGrant(deviceID, executionID string) error
@@ -228,6 +235,18 @@ type GrantManager interface {
 	// may revive it, never past the script timeout cap from its first creation.
 	EndGrantAfterFailedSend(deviceID, executionID string) error
 }
+
+// RunOriginChecker decides whether the origin of a run is still live in the run
+// tenant (Epic #6900): "" when it is, else the reason it is not (a closed code that
+// names no tenant). An error means it could not be decided. The controller's API
+// server implements it with the liveness part of the one start check.
+type RunOriginChecker interface {
+	RunOriginLive(ctx context.Context, origin business.RunOrigin, tenantID string) (reason string, err error)
+}
+
+// RunOriginReasonUnknown is the reason an entry whose stored origin cannot be read is
+// refused: an origin that is not known is never live.
+const RunOriginReasonUnknown = "origin_unknown"
 
 // Config holds Dispatcher configuration.
 // TermSource provides the current fencing term for outbound commands.
@@ -349,6 +368,105 @@ func (d *Dispatcher) SetActionAuditSink(sink ActionAuditSink) {
 // (Issue #1675). Must be called before Start.
 func (d *Dispatcher) SetGrantManager(gm GrantManager) {
 	d.grantManager = gm
+}
+
+// SetRunOriginChecker binds the check that decides, at each dispatch, whether the
+// origin of the run an entry belongs to is still live (Epic #6900). Call before Start.
+func (d *Dispatcher) SetRunOriginChecker(c RunOriginChecker) {
+	d.origins = c
+}
+
+// admitScript applies, before an execute_script is prepared, the origin check
+// (admitOrigin) and then the lockdown gate (applyScriptLockdown).
+func (d *Dispatcher) admitScript(ctx context.Context, deviceID string, exec *script.QueuedExecution) (*script.QueuedExecution, bool) {
+	if !d.admitOrigin(ctx, deviceID, exec) {
+		return nil, false
+	}
+	return d.applyScriptLockdown(ctx, deviceID, exec)
+}
+
+// admitOrigin decides, before anything is prepared or sent, whether an entry that
+// records a run origin may be sent now: its origin is read fresh on every dispatch
+// (no cache). It reports true for an entry that records no origin (an inline command,
+// an entry queued before origins were recorded) and for a live one. A revoked origin
+// (or one that cannot be read) ends the entry: it is cancelled with the reason, its
+// tracked job records why it was not delivered, and the device slot is freed. When the
+// decision cannot be made (no checker, a store read error) nothing is sent: the slot
+// is freed and the dispatched entry is left for maintenance to re-queue.
+func (d *Dispatcher) admitOrigin(ctx context.Context, deviceID string, exec *script.QueuedExecution) bool {
+	reason, err := d.originDecision(ctx, exec)
+	if err != nil {
+		d.logger.Warn("Execution not sent: its run origin could not be checked",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		d.releaseDevice(deviceID)
+		return false
+	}
+	if reason == "" {
+		return true
+	}
+	d.endRevoked(ctx, deviceID, exec, reason)
+	d.releaseDevice(deviceID)
+	return false
+}
+
+// originDecision decides whether the run origin exec records is live now: "" when it
+// is or exec records none, else the reason it is not (RunOriginReasonUnknown for a
+// stored origin that cannot be read). An error means it could not be decided.
+func (d *Dispatcher) originDecision(ctx context.Context, exec *script.QueuedExecution) (string, error) {
+	origin, recorded := exec.RunOrigin()
+	switch {
+	case !recorded:
+		return "", nil
+	case !origin.Known():
+		return RunOriginReasonUnknown, nil
+	case d.origins == nil:
+		return "", errors.New("run origin check is not wired")
+	}
+	tenantID, _ := exec.Metadata["tenant_id"].(string)
+	return d.origins.RunOriginLive(ctx, origin, tenantID)
+}
+
+// endRevoked ends an execution whose run origin is no longer live, before it was
+// sent: the entry is cancelled with a generic reason (the specific code is logged
+// only), and its tracked job records that it was not delivered.
+func (d *Dispatcher) endRevoked(ctx context.Context, deviceID string, exec *script.QueuedExecution, reason string) {
+	d.logger.Warn("Execution cancelled before it was sent: its run origin is no longer live",
+		"event", "execution_origin_revoked",
+		"device_id", logging.SanitizeLogValue(deviceID),
+		"execution_id", logging.SanitizeLogValue(exec.ExecutionID),
+		"reason", logging.SanitizeLogValue(reason))
+	if d.queue.CancelWithReason(deviceID, exec, script.ReasonOriginRevoked) {
+		d.recordNotDelivered(ctx, exec, script.ReasonOriginRevoked)
+	}
+}
+
+// errOriginRevoked reports that the run origin of an execution was revoked between
+// its admission and its send; the execution is not sent and is ended.
+type errOriginRevoked struct{ reason string }
+
+func (e *errOriginRevoked) Error() string { return "run origin revoked before the send: " + e.reason }
+
+// recheckOrigin decides the origin again right before the command is sent, after its
+// grant was created, so a revocation that lands during preparation is never sent. A
+// revoked origin ends the grant for good; one that cannot be decided ends it as not
+// sent (the next send may revive it).
+func (d *Dispatcher) recheckOrigin(ctx context.Context, deviceID string, exec *script.QueuedExecution, grantCreated bool) error {
+	reason, err := d.originDecision(ctx, exec)
+	if err == nil && reason == "" {
+		return nil
+	}
+	how := grantEndFinal
+	if err != nil {
+		how = grantEndSendFailed
+	} else {
+		err = &errOriginRevoked{reason: reason}
+	}
+	if grantCreated {
+		d.endGrant(deviceID, exec.ExecutionID, how)
+	}
+	return err
 }
 
 // Start begins the polling loop and subscribes to script terminal events.
@@ -822,6 +940,12 @@ func (d *Dispatcher) abortScriptSend(ctx context.Context, deviceID string, exec 
 		d.skipScriptStatusUnavailable(deviceID, exec, err)
 		return
 	}
+	var revoked *errOriginRevoked
+	if errors.As(err, &revoked) {
+		d.endRevoked(ctx, deviceID, exec, revoked.reason)
+		d.releaseDeviceIfExecution(deviceID, exec.ExecutionID)
+		return
+	}
 	if errors.Is(err, errExecutionNotDispatched) {
 		d.logger.Info("Execution left the dispatched state before its send (cancelled); not sent",
 			"device_id", logging.SanitizeLogValue(deviceID),
@@ -1022,7 +1146,10 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 	ctx = d.withExecutionOrigin(ctx, exec)
 
 	// A steward action takes its own path: no script is prepared, no relay grant
-	// is created, and the command is steward_action, not execute_script.
+	// is created, and the command is steward_action, not execute_script. It records
+	// no run origin and is not origin-checked (Epic #6900): it is one operator-signed
+	// action with its own short expiry (StewardActionTTL), verified end to end by the
+	// steward, and it never gets API access, which is what the origin check ends.
 	if script.IsStewardAction(exec.Kind) {
 		d.dispatchStewardAction(ctx, deviceID, exec)
 		return
@@ -1032,10 +1159,11 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 	d.setLockExecution(deviceID, exec.ExecutionID, exec.Timeout)
 	d.setLockOperator(deviceID, operatorPrincipalOf(exec))
 
-	// A locked-down steward gets nothing automatic, and nothing the controller
+	// A run whose origin was revoked while it waited is never sent (Epic #6900). A
+	// locked-down steward gets nothing automatic, and nothing the controller
 	// resolves for it: refuse before the payload is prepared, and for an
 	// operator-origin run prepare it without a controller-resolved environment.
-	exec, ok := d.applyScriptLockdown(ctx, deviceID, exec)
+	exec, ok := d.admitScript(ctx, deviceID, exec)
 	if !ok {
 		return
 	}
@@ -1226,6 +1354,9 @@ func (d *Dispatcher) sendCommand(ctx context.Context, deviceID string, exec *scr
 	if err != nil {
 		return err
 	}
+	if err := d.recheckOrigin(ctx, deviceID, exec, grantCreated); err != nil {
+		return err
+	}
 
 	cmd := &controlplaneTypes.Command{
 		ID:        uuid.New().String(),
@@ -1316,7 +1447,8 @@ func (d *Dispatcher) createRunGrant(deviceID string, exec *script.QueuedExecutio
 		return false, fmt.Errorf("create execution grant: missing or invalid tenant_id in script metadata")
 	}
 	ttl := script.EffectiveScriptTimeout(exec.Timeout)
-	if err := d.grantManager.CreateGrant(deviceID, tenantID, exec.ExecutionID, scope, ttl); err != nil {
+	origin, _ := exec.RunOrigin()
+	if err := d.grantManager.CreateGrant(deviceID, tenantID, exec.ExecutionID, scope, ttl, origin); err != nil {
 		return false, fmt.Errorf("create execution grant: %w", err)
 	}
 	// A cancel may have marked the entry between the dequeue and CreateGrant,

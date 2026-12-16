@@ -188,6 +188,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer refuses never-list, held or presence-gated permissions that are on the list: the person
   who set the list held them, with a presence tap. Unknown ids and anything not listed are still
   refused. (Epic #6900).
+- **Breaking:** a run's access ends on any revocation of its origin, also for a run that already
+  fired. Every run records its origin when it starts (the person's account or API key of a manual
+  or direct script run, the trigger with its tenant and the owner it fired for, or the automation
+  grant) on its run record, every command it queues and every relay grant (a new `origin` column on
+  the grant tables). The liveness part of the one start check is read fresh on every relay call
+  (a revoked origin: `403` and the grant ends; a check that cannot be made: `503`), before each
+  queued command is sent (a revoked origin: the command is cancelled, nothing is sent, and its job
+  ends `not_delivered`) and before each workflow step (the run ends `cancelled` and its next step
+  does not run). Revoked means the trigger was disabled, deleted
+  or claimed by someone else, its owner was disabled or deleted, the grant was revoked or expired,
+  or the person or key that started the run was disabled, deleted or lost `workflow:execute`
+  (`steward:execute-scripts` for a direct script run) in the run tenant, or the trigger was set up
+  again (claimed by anyone, or deleted and created again). A revocation is permanent for a started
+  run: triggers and accounts record when they were last disabled, so enabling them again never
+  revives it. Readers see a generic reason; the code is logged. A script already running on an
+  endpoint is not killed. A relay grant stored before this release has no origin and is
+  refused; a run with no origin to check (the registration workflow, a credential with no account
+  or key record) gets no relay access (Epic #6900).
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,

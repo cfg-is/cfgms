@@ -222,7 +222,9 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 	if len(spec.requiredAPIScope) > 0 {
 		meta["required_api_scope"] = spec.requiredAPIScope
 	}
-	qe := &scriptmodule.QueuedExecution{
+	// Every entry records the run's origin (Epic #6900): the dispatcher sends it only
+	// while that origin is live, and its relay grant carries it.
+	qe := (&scriptmodule.QueuedExecution{
 		ExecutionID:   spec.executionID,
 		ScriptRef:     spec.scriptRef,
 		ScriptVersion: spec.pin.Version,
@@ -230,7 +232,7 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		Parameters:    spec.params,
 		Metadata:      meta,
 		Timeout:       spec.timeout,
-	}
+	}).WithOrigin(spec.pin.Origin)
 	switch {
 	case spec.workflow != nil:
 		return qe.WithPinStepScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash, spec.workflow.ListVersion)

@@ -131,6 +131,9 @@ type Engine struct {
 	// contentPerms reads a workflow version's permission list (step_permissions.go).
 	// Without one every run follows the received rule.
 	contentPerms ContentPermissionLookup
+	// originCheck decides before every step whether a run's origin is still live
+	// (run_origin.go, Epic #6900); nil checks nothing. Guarded by mutex.
+	originCheck RunOriginCheck
 
 	// Durable execution history (engine_execution_store.go). A nil store keeps
 	// executions node-local.
@@ -546,6 +549,8 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	// A restricted run carries its bounds and guard in its context, so every step
 	// reaches them. The wall-time timer starts here and stops with the run.
 	execCtx, releaseRestricted := withRestrictedState(execCtx, cancel, restricted != nil, opts)
+	// Every step first checks that the run's origin is still live (Epic #6900).
+	execCtx = e.withOriginGate(execCtx, cancel, record, tenantID, restricted != nil && opts.RunGuard != nil)
 
 	// Merge workflow variables with provided variables
 	mergedVars := make(map[string]interface{})
@@ -709,7 +714,7 @@ func (e *Engine) endEarly(execution *WorkflowExecution, workflow Workflow, err e
 		e.suspendAtApprovalGate(execution, workflow)
 		return true
 	}
-	return e.finishRestrictedStop(execution)
+	return e.finishOriginStop(execution) || e.finishRestrictedStop(execution)
 }
 
 // executeSteps executes a list of steps based on their type
@@ -900,6 +905,12 @@ func (e *Engine) executeStep(ctx context.Context, step Step, execution *Workflow
 
 	// Check for debug sessions and breakpoints
 	e.checkDebugBreakpoints(execution, step.Name)
+
+	// A run whose origin is no longer live starts no step (Epic #6900); the refused
+	// step is not recorded as started.
+	if err := e.admitOrigin(ctx, execution, step); err != nil {
+		return err
+	}
 
 	startTime := time.Now()
 	result := StepResult{

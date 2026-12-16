@@ -9,6 +9,8 @@ import (
 	"maps"
 	"sync"
 	"time"
+
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // ErrJobAlreadyTerminal reports that a result arrived for a job the run store
@@ -82,6 +84,9 @@ type QueuedExecution struct {
 	// copies them into the reserved Metadata keys; entryToQueued reads them back.
 	pin   *executionPin
 	guard *executionGuard
+	// origin is set only by WithOrigin (or read back from the reserved key); nil
+	// when the entry records no run origin.
+	origin *business.RunOrigin
 }
 
 // MetaOperatorPrincipal is the QueuedExecution.Metadata key that records the
@@ -603,6 +608,7 @@ func entryToQueued(entry *QueueEntry) *QueuedExecution {
 			exec.Metadata[k] = v
 		}
 		exec.pin, exec.guard = reservedFromMetadata(entry.Metadata)
+		exec.origin = originFromMetadata(entry.Metadata)
 	}
 
 	return exec

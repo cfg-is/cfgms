@@ -139,7 +139,7 @@ func (a sqliteScriptRunStore) CreateExecutionGrant(_ context.Context, g *busines
 		maxLifetime = g.ExpiresAt.Sub(g.CreatedAt)
 	}
 	return a.s.createExecutionGrantAt(g.CreatedAt.UTC(), g.DeviceID, g.TenantID, g.ExecutionID, g.Scope,
-		g.ExpiresAt.Sub(g.CreatedAt), maxLifetime)
+		g.ExpiresAt.Sub(g.CreatedAt), maxLifetime, g.Origin)
 }
 
 func (a sqliteScriptRunStore) LookupGrant(_ context.Context, deviceID, executionID string) (*business.ExecutionGrant, error) {
@@ -153,7 +153,7 @@ func (a sqliteScriptRunStore) LookupGrant(_ context.Context, deviceID, execution
 		return nil, err
 	}
 	return &business.ExecutionGrant{DeviceID: g.DeviceID, TenantID: g.TenantID, ExecutionID: g.ExecutionID,
-		Scope: g.Scope, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Consumed: g.Consumed}, nil
+		Scope: g.Scope, CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Consumed: g.Consumed, Origin: g.Origin}, nil
 }
 
 func (a sqliteScriptRunStore) EndGrant(_ context.Context, deviceID, executionID string) error {

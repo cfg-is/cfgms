@@ -13,6 +13,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // CommandSignature is the operator signature over inline ad-hoc content. It is
@@ -214,6 +215,9 @@ type ScriptRunPin struct {
 	RequestedVersion string
 	GuardRunID       string
 	GuardGrantID     string
+	// Origin is what started the run (Epic #6900): every queue entry records it, so
+	// the dispatcher and the relay check it is still live. Zero records none.
+	Origin business.RunOrigin
 }
 
 func (p ScriptRunPin) complete() bool {

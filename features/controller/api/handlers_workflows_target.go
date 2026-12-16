@@ -369,7 +369,7 @@ func (m manualRun) foreignOwner() string {
 
 // record is the run record of a manual run by principal: it acts with the caller's own
 // permissions.
-func (m manualRun) record(principal *Principal) workflow.RunRecord {
+func (m manualRun) record(principal *Principal, checkedAt time.Time) workflow.RunRecord {
 	return workflow.RunRecord{
 		StartedBy:   runInitiatorFor(principal),
 		Authority:   workflow.RunAuthorityCaller,
@@ -377,7 +377,31 @@ func (m manualRun) record(principal *Principal) workflow.RunRecord {
 		OwnerTenant: m.foreignOwner(),
 		Shared:      m.share != nil,
 		FanoutID:    m.fanoutID,
+		Origin:      manualRunOrigin(principal, m.scope.tenant, checkedAt),
 	}
+}
+
+// manualRunOrigin is the origin of a person's manual run (Epic #6900): the account of
+// an account-bound principal or the API key, re-checked while the run is live. A
+// credential with neither (an admin certificate with no account) has no durable
+// record to re-check: the run names no origin, and its relay serves nothing. admitted
+// is the run tenant the request's tenant targeting admitted: a key with no tenant of
+// its own records it, and may act only there while the run is live. checkedAt is when
+// the run's start check began: the run's start.
+func manualRunOrigin(p *Principal, admitted string, checkedAt time.Time) *business.RunOrigin {
+	o := &business.RunOrigin{ID: p.ID, StartedAt: checkedAt.UTC()}
+	switch {
+	case p.Channel == AuthChannelAPIKey:
+		o.Kind = business.RunOriginAPIKey
+		if p.TenantID == "" {
+			o.Tenant = admitted
+		}
+	case p.AccountBound:
+		o.Kind = business.RunOriginPerson
+	default:
+		return nil
+	}
+	return o
 }
 
 // runInitiatorFor names the principal that starts a manual run: an API key, or else a
@@ -461,6 +485,9 @@ func (h *WorkflowHandler) checkManualStart(ctx context.Context, principal *Princ
 // engine refused is the failed execution it recorded (or nil), and the error: a
 // *runStartRefusedError for a start the check refused, which never reaches the engine.
 func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Principal, run manualRun, values map[string]interface{}) (*workflow.WorkflowExecution, error) {
+	// The run starts when its start check begins (Epic #6900): a disable that lands
+	// between the check and the engine start then still ends the run.
+	checkedAt := time.Now().UTC()
 	if refused := h.checkManualStart(ctx, principal, run); refused != nil {
 		h.auditManualRun(ctx, principal, run, nil, refused)
 		return nil, refused
@@ -477,7 +504,7 @@ func (h *WorkflowHandler) launchManualRun(ctx context.Context, principal *Princi
 	// runs outside an automation grant only when that version carries a Publication
 	// the engine verifies at start, and a Publication binds the owner tenant.
 	execCtx = workflow.WithExecutingVersionOwnedBy(execCtx, run.vw, run.foreignOwner())
-	execCtx = workflow.WithRunRecord(execCtx, run.record(principal))
+	execCtx = workflow.WithRunRecord(execCtx, run.record(principal, checkedAt))
 
 	execution, err := h.engine.ExecuteWorkflow(execCtx, run.vw.Workflow, values)
 	h.auditManualRun(ctx, principal, run, execution, err)

@@ -174,11 +174,11 @@ func (s *sharedRunStore) UpdateRunCounts(runID string, completedJobs, failedJobs
 	return s.store.UpdateRunCounts(context.Background(), runID, completedJobs, failedJobs)
 }
 
-func (s *sharedRunStore) CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration) error {
+func (s *sharedRunStore) CreateExecutionGrant(deviceID, tenantID, executionID string, scope []string, ttl time.Duration, origin business.RunOrigin) error {
 	now := time.Now().UTC()
 	return s.store.CreateExecutionGrant(context.Background(), &business.ExecutionGrant{
 		DeviceID: deviceID, TenantID: tenantID, ExecutionID: executionID, Scope: scope,
-		CreatedAt: now, ExpiresAt: now.Add(ttl), MaxLifetime: scriptmodule.MaxScriptTimeout,
+		CreatedAt: now, ExpiresAt: now.Add(ttl), MaxLifetime: scriptmodule.MaxScriptTimeout, Origin: origin,
 	})
 }
 
@@ -194,7 +194,7 @@ func (s *sharedRunStore) LookupGrant(deviceID, executionID string) (*ExecutionGr
 	}
 	return &ExecutionGrant{
 		DeviceID: g.DeviceID, TenantID: g.TenantID, ExecutionID: g.ExecutionID, Scope: g.Scope,
-		CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Consumed: g.Consumed,
+		CreatedAt: g.CreatedAt, ExpiresAt: g.ExpiresAt, Consumed: g.Consumed, Origin: g.Origin,
 	}, nil
 }
 

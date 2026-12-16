@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/dispatcher"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/features/workflow/trigger"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+)
+
+// A run's access ends when it reports done, when its timeout passes, when the send to
+// the steward fails, and on any revocation of its origin, also for a run that already
+// fired; a relay call after that is refused (Epic #6900). These tests drive the real
+// server (accounts, API keys, tenant tree, automation grants, triggers), a real SQLite
+// run store, the real execution queue, dispatcher, relay handler and workflow engine.
+// The origin check is the server's RunOriginLive, the liveness part of the one start
+// check, wired into the dispatcher, the relay and the engine as production wires it.
+
+// accessFixture is the trigger fire fixture plus the run's dispatch and relay chain.
+type accessFixture struct {
+	*triggerFireFixture
+	dbPath string
+	qstore script.QueueStore
+	store  *controllerrun.RunStoreSQL
+	runs   *controllerrun.Manager
+	queue  *script.ExecutionQueue
+	cp     *sendSwitch
+	d      *dispatcher.Dispatcher
+	relay  *relayScopeEnv
+	seq    int
+	// stepChecks counts the engine's origin checks: a test waits on it to know a
+	// step's check was made, never on a step's status.
+	stepChecks atomic.Int64
+}
+
+func newAccessFixture(t *testing.T) *accessFixture {
+	t.Helper()
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, approvedVersion("1.0.0"))
+	a := &accessFixture{triggerFireFixture: f, dbPath: filepath.Join(t.TempDir(), "runs.db"), qstore: script.NewInMemoryQueueStore()}
+	// The real check, counted.
+	f.engine.SetRunOriginCheck(func(ctx context.Context, origin business.RunOrigin, tenantID string) (string, error) {
+		defer a.stepChecks.Add(1)
+		return f.server.RunOriginLive(ctx, origin, tenantID)
+	})
+	a.start(t)
+	return a
+}
+
+// start builds the run store, queue, dispatcher and relay handler over the fixture's
+// run database file and queue store. Called again after stop it models a controller
+// restart: nothing of the run survives but what those durable stores and the server's
+// stores (accounts, keys, grants, triggers) hold.
+func (a *accessFixture) start(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := controllerrun.NewRunStoreSQLFromDSN(a.dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.Init(ctx))
+	a.store = store
+	a.queue = script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, a.qstore, nil, time.Hour)
+	t.Cleanup(a.queue.Stop)
+	a.runs = controllerrun.NewManager(store, a.queue)
+
+	a.cp = &sendSwitch{}
+	a.d, err = dispatcher.New(&dispatcher.Config{Queue: a.queue, ControlPlane: a.cp, PollInterval: 24 * time.Hour,
+		Logger: logging.NewNoopLogger()})
+	require.NoError(t, err)
+	a.d.SetGrantManager(a.runs)
+	a.d.SetRunCompletionSink(a.runs)
+	a.d.SetRunOriginChecker(a.server)
+	a.runs.SetDeviceLockReleaser(a.d)
+	require.NoError(t, a.d.Start(ctx))
+	t.Cleanup(a.d.Stop)
+
+	relayCP := &recordingControlPlane{}
+	h := NewRelayHandler(relayCP, a.runs, a.server.GetRouter(), nil, logging.NewNoopLogger())
+	h.SetRunPermissionFilter(a.server)
+	h.SetRunOriginChecker(a.server)
+	a.relay = &relayScopeEnv{srv: a.server, cp: relayCP, runs: a.runs, handler: h}
+}
+
+// restart stops the dispatcher and starts the chain again over the same stores.
+func (a *accessFixture) restart(t *testing.T) {
+	t.Helper()
+	a.d.Stop()
+	a.queue.Stop()
+	a.start(t)
+}
+
+// device registers a steward of tsMSPA. Each run gets its own: a device runs one
+// execution at a time.
+func (a *accessFixture) device(t *testing.T) string {
+	t.Helper()
+	a.seq++
+	return registerStewardInTenant(t, a.server.controllerService, tsMSPA,
+		map[string]string{"hostname": fmt.Sprintf("access-%d", a.seq), "os": "linux"})
+}
+
+// accessRun is one queued execution of a run in tsMSPA, tracked as a run's job.
+type accessRun struct {
+	device, execID, jobID string
+}
+
+// queueRun queues, for origin, one execution on device that needs steward:list on the
+// relay, as a run's script step does (the entry records the run's origin), and records
+// its run and job.
+func (a *accessFixture) queueRun(t *testing.T, device string, origin business.RunOrigin, timeout time.Duration) accessRun {
+	t.Helper()
+	a.seq++
+	r := accessRun{device: device, execID: fmt.Sprintf("acc-exec-%d", a.seq), jobID: fmt.Sprintf("acc-job-%d", a.seq)}
+	runID := fmt.Sprintf("acc-run-%d", a.seq)
+	now := time.Now().UTC()
+	require.NoError(t, a.store.CreateRun(&controllerrun.RunRecord{RunID: runID, TenantID: tsMSPA,
+		Status: controllerrun.RunStatusRunning, JobCount: 1, CreatedAt: now}))
+	require.NoError(t, a.store.CreateJob(&controllerrun.JobRecord{JobID: r.jobID, RunID: runID, DeviceID: device,
+		ExecutionID: r.execID, Status: controllerrun.JobStatusPending, CreatedAt: now}))
+	qe := (&script.QueuedExecution{
+		ExecutionID: r.execID, Shell: script.ShellBash, Timeout: timeout,
+		Parameters: map[string]string{"n": r.execID},
+		Metadata: map[string]interface{}{
+			"inline_script_content": "true",
+			"required_api_scope":    []string{"steward:list"},
+			"tenant_id":             tsMSPA,
+			"workflow_run_id":       runID,
+			"job_id":                r.jobID,
+		},
+	}).WithOrigin(origin)
+	require.NoError(t, a.queue.QueueExecution(device, qe))
+	return r
+}
+
+// dispatchRunning dispatches r and waits until its grant is live: the script runs on
+// the steward and may call the relay.
+func (a *accessFixture) dispatchRunning(t *testing.T, r accessRun) {
+	t.Helper()
+	a.d.OnHeartbeat(r.device)
+	require.Eventually(t, func() bool {
+		_, err := a.runs.LookupGrant(r.device, r.execID)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "the dispatcher created the run's grant")
+	require.Eventually(t, func() bool { return len(a.sentTo(r.device)) > 0 }, 5*time.Second, 10*time.Millisecond,
+		"the dispatcher sent the run")
+}
+
+func (a *accessFixture) relayCall(t *testing.T, r accessRun) int {
+	t.Helper()
+	return a.relay.call(t, r.device, r.execID, http.MethodGet, "/api/v1/stewards", "").status
+}
+
+// sentTo lists the commands the dispatcher sent to device.
+func (a *accessFixture) sentTo(device string) []*cpTypes.SignedCommand {
+	var out []*cpTypes.SignedCommand
+	for _, c := range a.cp.SentCommands() {
+		if c.Command.StewardID == device {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (a *accessFixture) job(t *testing.T, r accessRun) *controllerrun.JobRecord {
+	t.Helper()
+	jobs, err := a.store.ListRunJobs(strings.Replace(r.jobID, "acc-job-", "acc-run-", 1))
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	return jobs[0]
+}
+
+// accessOrigin is one origin kind of a run and the revocations that end it.
+type accessOrigin struct {
+	origin business.RunOrigin
+	revoke func(t *testing.T)
+	reason string
+}
+
+// origins builds, for each origin kind and each way it is revoked, a live origin of a
+// run in tsMSPA and the act that revokes it. Each case has its own person, key,
+// trigger or grant, so the cases share one fixture.
+func (a *accessFixture) origins(t *testing.T) map[string]accessOrigin {
+	t.Helper()
+	ctx := context.Background()
+	out := map[string]accessOrigin{}
+	person := func(name string) (*Principal, business.RunOrigin) {
+		p := a.person(t, "acc-"+name, tsMSPA, false, setupPerms...)
+		return p, business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: time.Now().UTC()}
+	}
+	_, o := person("disabled")
+	out["person disabled"] = accessOrigin{o, func(t *testing.T) {
+		a.mutatePerson(t, "acc-disabled", func(acct *account) { acct.Disabled = true })
+	}, runReasonPersonDisabled}
+	_, o = person("lost")
+	out["person lost workflow:execute"] = accessOrigin{o, func(t *testing.T) {
+		a.mutatePerson(t, "acc-lost", func(acct *account) { acct.Permissions = []string{"workflow:read"} })
+	}, runStartReasonNotPermitted}
+
+	key, err := a.server.generateEphemeralKey("acc-key", []string{"workflow:execute"}, time.Hour, tsMSPA)
+	require.NoError(t, err)
+	out["api key deleted"] = accessOrigin{business.RunOrigin{Kind: business.RunOriginAPIKey, ID: key.ID}, func(t *testing.T) {
+		require.NoError(t, a.server.deleteAPIKeyRecord(ctx, tsMSPA, key.recordRef))
+	}, runReasonKeyRevoked}
+
+	trig := func(name string) (*Principal, business.RunOrigin) {
+		owner, _ := person("owner-" + name)
+		require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-"+name, "1.0.0", nil)))
+		stored := a.stored(t, owner, "acc-"+name)
+		return owner, *trigger.RunOrigin(stored, nil, time.Now())
+	}
+	owner, o := trig("disable")
+	out["trigger disabled"] = accessOrigin{o, func(t *testing.T) {
+		require.NoError(t, a.mgr.DisableTrigger(ctxFor(owner, tsMSPA), "acc-disable"))
+	}, trigger.FireReasonTriggerNotActive}
+	delOwner, o := trig("delete")
+	out["trigger deleted"] = accessOrigin{o, func(t *testing.T) {
+		require.NoError(t, a.mgr.DeleteTrigger(ctxFor(delOwner, tsMSPA), "acc-delete"))
+	}, runReasonTriggerDeleted}
+	_, o = trig("claim")
+	claimer, _ := person("claimer")
+	out["trigger claimed by someone else"] = accessOrigin{o, func(t *testing.T) {
+		_, err := a.mgr.ClaimTrigger(ctxFor(claimer, tsMSPA), "acc-claim", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
+		require.NoError(t, err)
+	}, runReasonTriggerReclaimed}
+	_, o = trig("ownerdis")
+	out["trigger owner disabled"] = accessOrigin{o, func(t *testing.T) {
+		a.mutatePerson(t, "acc-owner-ownerdis", func(acct *account) { acct.Disabled = true })
+	}, trigger.FireReasonOwnerDisabled}
+
+	grantID := a.newGrant(t, tsMSPA, nil)
+	out["grant revoked"] = accessOrigin{business.RunOrigin{Kind: business.RunOriginGrant, ID: grantID, Tenant: tsMSPA}, func(t *testing.T) {
+		_, err := a.grants.Revoke(ctx, tsMSPA, grantID, "admin")
+		require.NoError(t, err)
+	}, trigger.FireReasonGrantRevoked}
+	return out
+}
+
+// TestRunAccessEnds_WhenTheRunReportsDone: the steward's completion ends the grant; a
+// relay call after it is refused.
+func TestRunAccessEnds_WhenTheRunReportsDone(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	origin := a.origins(t)["person disabled"].origin
+	r := a.queueRun(t, a.device(t), origin, 5*time.Minute)
+	a.dispatchRunning(t, r)
+	require.Equal(t, http.StatusOK, a.relayCall(t, r), "a running run is served")
+
+	require.NoError(t, a.cp.TriggerEvent(context.Background(), &cpTypes.Event{
+		Type: cpTypes.EventScriptCompleted, StewardID: r.device, Timestamp: time.Now(),
+		Details: map[string]interface{}{"execution_id": r.execID, "exit_code": float64(0), "stdout": "done"},
+	}))
+	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "a relay call after done is refused")
+	_, err := a.runs.LookupGrant(r.device, r.execID)
+	assert.ErrorIs(t, err, controllerrun.ErrGrantConsumed)
+	assert.Equal(t, controllerrun.JobStatusCompleted, a.job(t, r).Status)
+}
+
+// TestRunAccessEnds_WhenItsTimeoutPasses: the grant lives exactly the execution's
+// timeout; a relay call after it is refused. The device lock sweep, which ends the
+// grant for good, then frees the device.
+func TestRunAccessEnds_WhenItsTimeoutPasses(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	origin := a.origins(t)["person disabled"].origin
+	r := a.queueRun(t, a.device(t), origin, time.Second)
+	a.dispatchRunning(t, r)
+	require.Equal(t, http.StatusOK, a.relayCall(t, r))
+
+	require.Eventually(t, func() bool {
+		_, err := a.runs.LookupGrant(r.device, r.execID)
+		return errors.Is(err, controllerrun.ErrGrantNotFound)
+	}, 5*time.Second, 50*time.Millisecond, "the grant expires with the execution's timeout")
+	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "a relay call after the timeout is refused")
+}
+
+// TestRunAccessEnds_WhenTheSendFails: a command that could not be sent leaves no usable
+// grant; a relay call for it is refused.
+func TestRunAccessEnds_WhenTheSendFails(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	origin := a.origins(t)["person disabled"].origin
+	r := a.queueRun(t, a.device(t), origin, 5*time.Minute)
+	a.cp.fail.Store(true)
+	a.d.OnHeartbeat(r.device)
+	require.Eventually(t, func() bool {
+		_, err := a.runs.LookupGrant(r.device, r.execID)
+		return errors.Is(err, controllerrun.ErrGrantConsumed)
+	}, 5*time.Second, 10*time.Millisecond, "the failed send ended the grant")
+	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "a relay call after a failed send is refused")
+	assert.Empty(t, a.sentTo(r.device))
+}
+
+// TestRunAccessEnds_RevokedWhileQueued: for each origin kind and each revocation, a run
+// whose origin is revoked while its command waits in the queue is never sent: the entry
+// is cancelled, no grant is created, nothing reaches the steward, and the job records
+// why. An entry of a live origin on the same fixture is sent.
+func TestRunAccessEnds_RevokedWhileQueued(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	for name, c := range a.origins(t) {
+		t.Run(name, func(t *testing.T) {
+			r := a.queueRun(t, a.device(t), c.origin, 5*time.Minute)
+			c.revoke(t)
+			a.d.OnHeartbeat(r.device)
+			require.Eventually(t, func() bool {
+				state, err := a.queue.ActiveEntryState(r.device, r.execID)
+				return err == nil && state == ""
+			}, 5*time.Second, 10*time.Millisecond, "the queued entry is cancelled")
+			assert.Empty(t, a.sentTo(r.device), "nothing is sent to the steward")
+			_, err := a.runs.LookupGrant(r.device, r.execID)
+			assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound, "no grant is created")
+			assert.Equal(t, http.StatusForbidden, a.relayCall(t, r))
+			// The entry is removed first, then its job is ended: wait for the job.
+			require.Eventually(t, func() bool { return a.job(t, r).Status == controllerrun.JobStatusFailed },
+				5*time.Second, 10*time.Millisecond, "the job records that it was not delivered")
+			job := a.job(t, r)
+			assert.Equal(t, controllerrun.ResultCodeNotDelivered, job.ResultCode)
+			assert.Equal(t, script.ReasonOriginRevoked, job.Stderr, "a reader sees the generic reason")
+			reason, err := a.server.RunOriginLive(context.Background(), c.origin, tsMSPA)
+			require.NoError(t, err)
+			assert.Equal(t, c.reason, reason, "the check's reason, which is logged")
+			assert.NotContains(t, job.Stderr, tsMSPA, "the reason names no tenant")
+		})
+	}
+	t.Run("a live origin is sent", func(t *testing.T) {
+		p := a.person(t, "acc-live", tsMSPA, false, setupPerms...)
+		r := a.queueRun(t, a.device(t), business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID}, 5*time.Minute)
+		a.dispatchRunning(t, r)
+		require.Eventually(t, func() bool { return len(a.sentTo(r.device)) == 1 }, 5*time.Second, 10*time.Millisecond,
+			"the command is sent")
+	})
+}
+
+// TestRunAccessEnds_RevokedWhileRunning: for each origin kind and each revocation, a run
+// already sent to its steward loses its relay access at once: the next relay call is
+// refused and ends the grant for good. The script on the endpoint is not killed: no
+// command follows the one execute_script, its entry stays dispatched, and the steward's
+// later report is still recorded.
+func TestRunAccessEnds_RevokedWhileRunning(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	for name, c := range a.origins(t) {
+		t.Run(name, func(t *testing.T) {
+			r := a.queueRun(t, a.device(t), c.origin, 5*time.Minute)
+			a.dispatchRunning(t, r)
+			require.Equal(t, http.StatusOK, a.relayCall(t, r), "served while the origin is live")
+
+			c.revoke(t)
+			assert.Equal(t, http.StatusForbidden, a.relayCall(t, r), "refused once the origin is revoked")
+			_, err := a.runs.LookupGrant(r.device, r.execID)
+			assert.ErrorIs(t, err, controllerrun.ErrGrantConsumed, "the refusal ended the grant for good")
+
+			sent := a.sentTo(r.device)
+			require.Len(t, sent, 1, "nothing follows the execute_script: the running script is not killed")
+			assert.Equal(t, cpTypes.CommandExecuteScript, sent[0].Command.Type)
+			state, err := a.queue.ActiveEntryState(r.device, r.execID)
+			require.NoError(t, err)
+			assert.Equal(t, script.QueueStateDispatched, state, "the execution is still running on the steward")
+
+			require.NoError(t, a.cp.TriggerEvent(context.Background(), &cpTypes.Event{
+				Type: cpTypes.EventScriptCompleted, StewardID: r.device, Timestamp: time.Now(),
+				Details: map[string]interface{}{"execution_id": r.execID, "exit_code": float64(0)},
+			}))
+			assert.Equal(t, controllerrun.JobStatusCompleted, a.job(t, r).Status, "the steward's report is recorded")
+		})
+	}
+}
+
+// TestRunAccessEnds_ControllerRestartDuringARun: the run store, the queue and the
+// server's stores are durable; after a restart (a new run store, queue, dispatcher and
+// relay handler over the same files) a revoked origin is still refused and a live one
+// still served, for a running run's relay and for a queued run's dispatch.
+func TestRunAccessEnds_ControllerRestartDuringARun(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	cases := a.origins(t)
+	live := a.person(t, "acc-survivor", tsMSPA, false, setupPerms...)
+	liveOrigin := business.RunOrigin{Kind: business.RunOriginPerson, ID: live.ID}
+	revoked := cases["trigger disabled"]
+
+	runningLive := a.queueRun(t, a.device(t), liveOrigin, 5*time.Minute)
+	runningRevoked := a.queueRun(t, a.device(t), revoked.origin, 5*time.Minute)
+	a.dispatchRunning(t, runningLive)
+	a.dispatchRunning(t, runningRevoked)
+	queuedLive := a.queueRun(t, a.device(t), liveOrigin, 5*time.Minute)
+	queuedRevoked := a.queueRun(t, a.device(t), revoked.origin, 5*time.Minute)
+	revoked.revoke(t)
+
+	a.restart(t)
+
+	assert.Equal(t, http.StatusOK, a.relayCall(t, runningLive), "a live origin is still served after the restart")
+	assert.Equal(t, http.StatusForbidden, a.relayCall(t, runningRevoked), "a revoked origin is still refused after the restart")
+	_, err := a.runs.LookupGrant(runningRevoked.device, runningRevoked.execID)
+	assert.ErrorIs(t, err, controllerrun.ErrGrantConsumed)
+
+	a.dispatchRunning(t, queuedLive)
+	assert.Equal(t, http.StatusOK, a.relayCall(t, queuedLive))
+	a.d.OnHeartbeat(queuedRevoked.device)
+	require.Eventually(t, func() bool {
+		state, err := a.queue.ActiveEntryState(queuedRevoked.device, queuedRevoked.execID)
+		return err == nil && state == ""
+	}, 5*time.Second, 10*time.Millisecond, "the revoked run's queued entry is cancelled after the restart")
+	assert.Empty(t, a.sentTo(queuedRevoked.device))
+}
+
+// TestRunAccessEnds_RelayFailsClosed: a grant with no known origin (stored before
+// origins were recorded) is refused and ended; an origin check that cannot be made
+// answers 503 and keeps the grant; an unwired check answers 503.
+func TestRunAccessEnds_RelayFailsClosed(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	device := a.device(t)
+	require.NoError(t, a.runs.CreateGrant(device, tsMSPA, "acc-no-origin", []string{"steward:list"}, time.Hour, business.RunOrigin{}))
+	r := accessRun{device: device, execID: "acc-no-origin"}
+	assert.Equal(t, http.StatusForbidden, a.relayCall(t, r))
+	_, err := a.runs.LookupGrant(device, r.execID)
+	assert.ErrorIs(t, err, controllerrun.ErrGrantConsumed, "a grant with no known origin is ended")
+
+	p := a.person(t, "acc-outage", tsMSPA, false, setupPerms...)
+	origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID}
+	require.NoError(t, a.runs.CreateGrant(device, tsMSPA, "acc-outage", []string{"steward:list"}, time.Hour, origin))
+	r = accessRun{device: device, execID: "acc-outage"}
+	store := a.server.secretStore
+	a.server.secretStore = nil // the account store cannot be read
+	assert.Equal(t, http.StatusServiceUnavailable, a.relayCall(t, r), "an origin that cannot be checked is not served")
+	a.server.secretStore = store
+	_, err = a.runs.LookupGrant(device, r.execID)
+	assert.NoError(t, err, "an outage does not end the grant")
+	assert.Equal(t, http.StatusOK, a.relayCall(t, r))
+
+	a.relay.handler.SetRunOriginChecker(nil)
+	assert.Equal(t, http.StatusServiceUnavailable, a.relayCall(t, r), "no origin check wired, nothing served")
+}
+
+// twoStepVersion is a version of the fixture workflow whose first step runs for a
+// while and whose second step marks that it ran.
+func twoStepVersion(version string) *workflow.VersionedWorkflow {
+	vw := publishTestWorkflow(version)
+	vw.Steps = []workflow.Step{
+		{Name: "first", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: 400 * time.Millisecond, Message: "first"}},
+		{Name: "second", Type: workflow.StepTypeDelay, Delay: &workflow.DelayConfig{Duration: time.Millisecond, Message: "second"}},
+	}
+	return vw
+}
+
+// waitStepChecked waits until the engine made an origin check after before (a count
+// read before the run started): the run's first step was admitted, and its next check
+// is the one a revocation made now reaches.
+func (a *accessFixture) waitStepChecked(t *testing.T, before int64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return a.stepChecks.Load() > before }, 5*time.Second, time.Millisecond,
+		"the first step's origin check was made")
+}
+
+// TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep: a workflow run whose origin is
+// revoked while a step runs does not run its next step, for a trigger's run (fired
+// through the real fire path), a person's run and a grant's run. The run ends cancelled
+// with the reason, which names no tenant.
+func TestRunAccessEnds_RevokedRunStopsBeforeItsNextStep(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	a.publishVersion(t, twoStepVersion("2.0.0"))
+	vw := a.loadVersion(t, "2.0.0")
+	start := func(t *testing.T, origin business.RunOrigin) *workflow.WorkflowExecution {
+		ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tsMSPA)
+		ctx = workflow.WithRunRecord(ctx, workflow.RunRecord{StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: origin.ID},
+			Authority: workflow.RunAuthorityCaller, Version: "2.0.0", Origin: &origin})
+		exec, err := a.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)
+		require.NoError(t, err)
+		return exec
+	}
+	check := func(t *testing.T, exec *workflow.WorkflowExecution, reason string) {
+		done := waitDone(t, a.engine, exec.ID)
+		assert.Equal(t, workflow.StatusCancelled, done.Status)
+		assert.Equal(t, []string{"first"}, firedSteps(done), "the step running at the revocation finished; the next did not run")
+		assert.Contains(t, done.Error, workflow.ErrRunOriginRevoked.Error(), "a reader sees the generic reason")
+		assert.NotContains(t, done.Error, reason, "the code is logged, not shown")
+		assert.NotContains(t, done.Error, tsMSPA)
+		origin, named := exec.Record.RunOrigin()
+		require.True(t, named)
+		got, err := a.server.RunOriginLive(context.Background(), origin, tsMSPA)
+		require.NoError(t, err)
+		assert.Equal(t, reason, got, "the check's reason")
+	}
+
+	t.Run("trigger", func(t *testing.T) {
+		owner := a.person(t, "acc-step-owner", tsMSPA, false, setupPerms...)
+		require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-step", "2.0.0", nil)))
+		before := a.stepChecks.Load()
+		reason, exec := a.fire(t, owner, "acc-step", nil)
+		require.Empty(t, reason)
+		origin, named := exec.Record.RunOrigin()
+		require.True(t, named, "a trigger's run records its origin")
+		stored := a.stored(t, owner, "acc-step")
+		assert.Equal(t, business.RunOrigin{Kind: business.RunOriginTrigger, ID: "acc-step", Tenant: tsMSPA, Owner: owner.ID,
+			AuthorizedAt: stored.AuthorizedAt.UTC(), StartedAt: origin.StartedAt}, origin)
+		assert.False(t, origin.StartedAt.IsZero())
+		assert.False(t, origin.StartedAt.After(exec.StartTime), "the run starts when its fire-time check began, before the engine start")
+		a.waitStepChecked(t, before)
+		require.NoError(t, a.mgr.DisableTrigger(ctxFor(owner, tsMSPA), "acc-step"))
+		check(t, exec, trigger.FireReasonTriggerNotActive)
+	})
+	t.Run("person", func(t *testing.T) {
+		p := a.person(t, "acc-step-person", tsMSPA, false, setupPerms...)
+		before := a.stepChecks.Load()
+		exec := start(t, business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: time.Now().UTC()})
+		a.waitStepChecked(t, before)
+		a.mutatePerson(t, "acc-step-person", func(acct *account) { acct.Disabled = true })
+		check(t, exec, runReasonPersonDisabled)
+	})
+	t.Run("grant", func(t *testing.T) {
+		id := a.newGrant(t, tsMSPA, nil)
+		before := a.stepChecks.Load()
+		exec := start(t, business.RunOrigin{Kind: business.RunOriginGrant, ID: id, Tenant: tsMSPA})
+		a.waitStepChecked(t, before)
+		_, err := a.grants.Revoke(context.Background(), tsMSPA, id, "admin")
+		require.NoError(t, err)
+		check(t, exec, trigger.FireReasonGrantRevoked)
+	})
+	t.Run("live origin runs every step", func(t *testing.T) {
+		p := a.person(t, "acc-step-live", tsMSPA, false, setupPerms...)
+		done := waitDone(t, a.engine, start(t, business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID}).ID)
+		assert.Equal(t, workflow.StatusCompleted, done.Status, done.Error)
+		assert.ElementsMatch(t, []string{"first", "second"}, firedSteps(done))
+	})
+}
+
+// TestRunAccessEnds_SetWorkflowHandlerWiresTheStepCheck: the server wires its origin
+// check into the engine of the workflow handler it is given, as the composition root
+// does: a run whose person no longer exists stops before its first step.
+func TestRunAccessEnds_SetWorkflowHandlerWiresTheStepCheck(t *testing.T) {
+	ciReportOnFailure(t)
+	srv := setupTestServer(t)
+	h, configStore := newTestWorkflowHandler(t)
+	srv.SetWorkflowHandler(h)
+	vw := delayVersion("1.0.0", "only")
+	require.NoError(t, workflow.NewWorkflowStore(configStore, testRootTenantID).StoreWorkflow(context.Background(), vw))
+	origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "no-such-account"}
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, testRootTenantID)
+	ctx = workflow.WithRunRecord(ctx, workflow.RunRecord{StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: origin.ID},
+		Authority: workflow.RunAuthorityCaller, Origin: &origin})
+	exec, err := h.engine.ExecuteWorkflow(workflow.WithPermissionListOf(ctx, vw, testRootTenantID), vw.Workflow, nil)
+	require.NoError(t, err)
+	<-exec.Done
+	assert.Equal(t, workflow.StatusCancelled, exec.GetStatus())
+	assert.Contains(t, exec.GetError(), workflow.ErrRunOriginRevoked.Error())
+	assert.Empty(t, firedSteps(exec))
+}
+
+// TestRunAccessEnds_RunNowOfAScriptRevoked: a person's run now of a published one-step
+// script-run workflow records the person as the origin of every command its script
+// step queues (StartScriptStep). Once the person is disabled, the command already
+// running on one steward is refused on the relay (its grant ends) and the command
+// still queued for the other steward is cancelled and never sent.
+func TestRunAccessEnds_RunNowOfAScriptRevoked(t *testing.T) {
+	ciReportOnFailure(t)
+	f := newRunWorkflowFixture(t)
+	f.published(t)
+	vs, err := f.f.library.GetForTenant(publishTenant, rwScriptID, "1.0.0")
+	require.NoError(t, err)
+	setScriptPerms(t, f.cs, publishTenant, vs, "steward:list")
+
+	exec := f.finished(t, f.execute(t, f.person, "1.0.0", rwInputs("all")))
+	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+	want := business.RunOrigin{Kind: business.RunOriginPerson, ID: f.person.ID}
+	entries := map[string]string{}
+	for device := range rwDevices {
+		queued := f.queue.PeekForDevice(device)
+		require.Len(t, queued, 1, device)
+		origin, recorded := queued[0].RunOrigin()
+		require.True(t, recorded, "the run step's entry records the run's origin")
+		assert.False(t, origin.StartedAt.IsZero())
+		want.StartedAt = origin.StartedAt
+		assert.Equal(t, want, origin)
+		entries[device] = queued[0].ExecutionID
+	}
+
+	running, waiting := "rw-dev-a", "rw-dev-b"
+	f.d.OnHeartbeat(running)
+	var g *controllerrun.ExecutionGrant
+	require.Eventually(t, func() bool {
+		var err error
+		g, err = f.runs.LookupGrant(running, entries[running])
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "the dispatcher sent the command and created its grant")
+	assert.Equal(t, want, g.Origin, "the relay grant carries the origin")
+	require.Equal(t, http.StatusOK, f.relay.call(t, running, entries[running], http.MethodGet, "/api/v1/stewards", "").status)
+
+	f.f.mutateAccount(t, func(a *account) { a.Disabled = true })
+
+	assert.Equal(t, http.StatusForbidden, f.relay.call(t, running, entries[running], http.MethodGet, "/api/v1/stewards", "").status,
+		"the running command's relay is refused once the person is disabled")
+	_, err = f.runs.LookupGrant(running, entries[running])
+	assert.ErrorIs(t, err, controllerrun.ErrGrantConsumed)
+
+	sentBefore := len(f.cp.SentCommands())
+	f.d.OnHeartbeat(waiting)
+	require.Eventually(t, func() bool {
+		state, err := f.queue.ActiveEntryState(waiting, entries[waiting])
+		return err == nil && state == ""
+	}, 5*time.Second, 10*time.Millisecond, "the queued command is cancelled")
+	assert.Len(t, f.cp.SentCommands(), sentBefore, "nothing is sent for the revoked run")
+	_, err = f.runs.LookupGrant(waiting, entries[waiting])
+	assert.ErrorIs(t, err, controllerrun.ErrGrantNotFound)
+}
+
+// TestRunAccessEnds_RevocationIsPermanent: a revocation ends a started run's access for
+// good. Undoing it (enabling the trigger, its owner or the person again, creating the
+// trigger again under the same id, its owner claiming it again) never revives the run:
+// a command that was running stays refused on the relay, and one that was queued is
+// cancelled when it is dispatched, even when no check ran while it was revoked.
+func TestRunAccessEnds_RevocationIsPermanent(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	ctx := context.Background()
+	trig := func(name string) (*Principal, business.RunOrigin) {
+		owner := a.person(t, "acc-perm-"+name, tsMSPA, false, setupPerms...)
+		require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-perm-"+name, "1.0.0", nil)))
+		return owner, *trigger.RunOrigin(a.stored(t, owner, "acc-perm-"+name), nil, time.Now())
+	}
+	cases := map[string]struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{}
+	owner, o := trig("reenable")
+	cases["trigger disabled, then enabled again"] = struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{o, func(t *testing.T) {
+		require.NoError(t, a.mgr.DisableTrigger(ctxFor(owner, tsMSPA), "acc-perm-reenable"))
+		require.NoError(t, a.mgr.EnableTrigger(ctxFor(owner, tsMSPA), "acc-perm-reenable"))
+	}, trigger.FireReasonTriggerNotActive}
+	recreator, o := trig("recreate")
+	cases["trigger deleted, then created again under the same id"] = struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{o, func(t *testing.T) {
+		require.NoError(t, a.mgr.DeleteTrigger(ctxFor(recreator, tsMSPA), "acc-perm-recreate"))
+		require.NoError(t, a.mgr.CreateTrigger(ctxFor(recreator, tsMSPA), setupTrigger("acc-perm-recreate", "1.0.0", nil)))
+	}, runReasonTriggerSetUpAgain}
+	claimer, o := trig("reclaim")
+	cases["trigger claimed again by its own owner"] = struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{o, func(t *testing.T) {
+		_, err := a.mgr.ClaimTrigger(ctxFor(claimer, tsMSPA), "acc-perm-reclaim", &trigger.ClaimRequest{WorkflowVersion: "1.0.0"})
+		require.NoError(t, err)
+	}, runReasonTriggerSetUpAgain}
+	_, o = trig("ownerback")
+	cases["trigger owner disabled, then enabled again"] = struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{o, func(t *testing.T) {
+		a.mutatePerson(t, "acc-perm-ownerback", func(acct *account) { acct.Disabled = true })
+		a.mutatePerson(t, "acc-perm-ownerback", func(acct *account) { acct.Disabled = false })
+	}, trigger.FireReasonOwnerDisabled}
+	p := a.person(t, "acc-perm-person", tsMSPA, false, setupPerms...)
+	cases["person disabled, then enabled again"] = struct {
+		origin       business.RunOrigin
+		revokeUndone func(t *testing.T)
+		reason       string
+	}{business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: time.Now().UTC()}, func(t *testing.T) {
+		a.mutatePerson(t, "acc-perm-person", func(acct *account) { acct.Disabled = true })
+		a.mutatePerson(t, "acc-perm-person", func(acct *account) { acct.Disabled = false })
+	}, runReasonPersonDisabled}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			running := a.queueRun(t, a.device(t), c.origin, 5*time.Minute)
+			a.dispatchRunning(t, running)
+			require.Equal(t, http.StatusOK, a.relayCall(t, running))
+			queued := a.queueRun(t, a.device(t), c.origin, 5*time.Minute)
+
+			c.revokeUndone(t)
+
+			reason, err := a.server.RunOriginLive(ctx, c.origin, tsMSPA)
+			require.NoError(t, err)
+			assert.Equal(t, c.reason, reason, "undoing the revocation does not revive the run")
+			assert.Equal(t, http.StatusForbidden, a.relayCall(t, running), "the running command stays refused")
+			a.d.OnHeartbeat(queued.device)
+			require.Eventually(t, func() bool {
+				state, err := a.queue.ActiveEntryState(queued.device, queued.execID)
+				return err == nil && state == ""
+			}, 5*time.Second, 10*time.Millisecond, "the queued command is cancelled")
+			assert.Empty(t, a.sentTo(queued.device), "nothing is sent")
+		})
+	}
+
+	t.Run("a run started after the revocation was undone is live", func(t *testing.T) {
+		later := business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: tickAfter(t, time.Now().UTC())}
+		r := a.queueRun(t, a.device(t), later, 5*time.Minute)
+		a.dispatchRunning(t, r)
+		assert.Equal(t, http.StatusOK, a.relayCall(t, r))
+	})
+}
+
+// TestRunAccessEnds_RunNowByAnotherPersonAndATenantlessKey: a trigger's run now by a
+// person who is not its owner records that person in the origin, and the run stays
+// live only while that person does; a key with no tenant of its own records the run
+// tenant its start admitted and reaches only that tenant while the run is live.
+func TestRunAccessEnds_RunNowByAnotherPersonAndATenantlessKey(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	ctx := context.Background()
+	owner := a.person(t, "acc-rn-owner", tsMSPA, false, setupPerms...)
+	caller := a.person(t, "acc-rn-caller", tsMSPA, false, setupPerms...)
+	require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-rn", "1.0.0", nil)))
+	reason, exec := a.fire(t, caller, "acc-rn", nil)
+	require.Empty(t, reason)
+	origin, named := exec.Record.RunOrigin()
+	require.True(t, named)
+	require.NotNil(t, origin.By, "the run-now person is recorded")
+	assert.Equal(t, caller.ID, origin.By.ID)
+	live, err := a.server.RunOriginLive(ctx, origin, tsMSPA)
+	require.NoError(t, err)
+	assert.Empty(t, live)
+	a.mutatePerson(t, "acc-rn-caller", func(acct *account) { acct.Disabled = true })
+	live, err = a.server.RunOriginLive(ctx, origin, tsMSPA)
+	require.NoError(t, err)
+	assert.Equal(t, runReasonPersonDisabled, live, "the run-now person disabled ends the run")
+
+	// A key with no tenant is a local-only key (no durable record): the only kind
+	// that can have none.
+	key := &APIKey{ID: "acc-tenantless", Key: "acc-tenantless-secret", Permissions: []string{"workflow:execute"}}
+	a.server.mu.Lock()
+	a.server.keyCache[key.Key] = key
+	a.server.mu.Unlock()
+	keyOrigin := manualRunOrigin(apiKeyPrincipal(key), tsClient1, time.Now())
+	require.NotNil(t, keyOrigin)
+	assert.Equal(t, tsClient1, keyOrigin.Tenant, "the admitted tenant is recorded")
+	live, err = a.server.RunOriginLive(ctx, *keyOrigin, tsClient1)
+	require.NoError(t, err)
+	assert.Empty(t, live)
+	live, err = a.server.RunOriginLive(ctx, *keyOrigin, tsMSPA)
+	require.NoError(t, err)
+	assert.Equal(t, runStartReasonNotPermitted, live, "outside the admitted tenant the key reaches nothing")
+}
+
+// TestRunAccessEnds_ReEnableIsStampedAndAnUnrecordedRunNowCallerFailsClosed: enabling a
+// trigger or an account again records the time too, so a run that started at any
+// time before the re-enable stays revoked (whatever the clocks of the nodes that
+// disabled it); a run now by a caller with no account or key record names a run-now
+// person that is not known, so the run is never live.
+func TestRunAccessEnds_ReEnableIsStampedAndAnUnrecordedRunNowCallerFailsClosed(t *testing.T) {
+	ciReportOnFailure(t)
+	a := newAccessFixture(t)
+	ctx := context.Background()
+
+	owner := a.person(t, "acc-stamp-owner", tsMSPA, false, setupPerms...)
+	require.NoError(t, a.mgr.CreateTrigger(ctxFor(owner, tsMSPA), setupTrigger("acc-stamp", "1.0.0", nil)))
+	require.NoError(t, a.mgr.DisableTrigger(ctxFor(owner, tsMSPA), "acc-stamp"))
+	// A run that a node with a slow clock started after the disable, by its own time.
+	// tickAfter keeps each instant strictly after the one before: Windows' clock
+	// advances in coarse ticks, and an equal start time counts as revoked.
+	between := tickAfter(t, time.Now().UTC())
+	tickAfter(t, between)
+	require.NoError(t, a.mgr.EnableTrigger(ctxFor(owner, tsMSPA), "acc-stamp"))
+	stored := a.stored(t, owner, "acc-stamp")
+	assert.True(t, stored.LastDisabledAt.After(between), "the re-enable is stamped")
+	reason, err := a.server.RunOriginLive(ctx, *trigger.RunOrigin(stored, nil, between), tsMSPA)
+	require.NoError(t, err)
+	assert.Equal(t, trigger.FireReasonTriggerNotActive, reason, "a run started before the re-enable stays revoked")
+	reason, err = a.server.RunOriginLive(ctx, *trigger.RunOrigin(stored, nil, tickAfter(t, stored.LastDisabledAt)), tsMSPA)
+	require.NoError(t, err)
+	assert.Empty(t, reason, "a run started after the re-enable is live")
+
+	p := a.person(t, "acc-stamp-person", tsMSPA, false, setupPerms...)
+	a.mutatePerson(t, "acc-stamp-person", func(acct *account) { acct.Disabled = true })
+	between = tickAfter(t, time.Now().UTC())
+	tickAfter(t, between)
+	a.mutatePerson(t, "acc-stamp-person", func(acct *account) { acct.Disabled = false })
+	acct, err := a.server.loadAccountByIDFresh(ctx, p.ID)
+	require.NoError(t, err)
+	assert.True(t, acct.LastDisabledAt.After(between), "the re-enable is stamped in the store")
+	reason, err = a.server.RunOriginLive(ctx, business.RunOrigin{Kind: business.RunOriginPerson, ID: p.ID, StartedAt: between}, tsMSPA)
+	require.NoError(t, err)
+	assert.Equal(t, runReasonPersonDisabled, reason)
+
+	// A run now by a principal with no account or key record.
+	unrecorded := &Principal{ID: "acc-cookie-only", Name: "acc-cookie-only", Channel: AuthChannelWebCookie,
+		TenantID: tsMSPA, Permissions: setupPerms}
+	by := runNowByOrigin(unrecorded, stored)
+	require.NotNil(t, by)
+	assert.False(t, by.Known())
+	origin := trigger.RunOrigin(stored, by, time.Now())
+	reason, err = a.server.RunOriginLive(ctx, *origin, tsMSPA)
+	require.NoError(t, err)
+	assert.Equal(t, runReasonOriginUnknown, reason, "a run-now caller that cannot be re-checked fails closed")
+	assert.Nil(t, runNowByOrigin(owner, stored), "the owner's own run now names no one else")
+}
+
+// tickAfter waits until the wall clock reads strictly after ts and returns that
+// reading. Windows advances the clock in coarse ticks, so two readings taken in a
+// row can be equal; the access rule treats a start time equal to a disable time as
+// revoked.
+func tickAfter(t *testing.T, ts time.Time) time.Time {
+	t.Helper()
+	var now time.Time
+	require.Eventually(t, func() bool {
+		now = time.Now().UTC()
+		return now.After(ts)
+	}, 5*time.Second, time.Millisecond)
+	return now
+}

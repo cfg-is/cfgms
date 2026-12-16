@@ -11,6 +11,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // triggerEventSource is the event source of a grant run a trigger opens.
@@ -27,6 +28,8 @@ type grantFireStarter struct {
 	trig    *trigger.Trigger
 	version *workflow.VersionedWorkflow
 	firedAt time.Time
+	// runNowBy is the person who ran the trigger now when that is not its owner.
+	runNowBy *business.RunOrigin
 }
 
 // StartRun implements trigger.RunStarter.
@@ -57,6 +60,7 @@ func (g *grantFireStarter) StartRun(ctx context.Context, target string, vars map
 		OwnerTenant: owner,
 		FanoutID:    fanoutID,
 		GrantID:     g.grant.ID,
+		Origin:      trigger.RunOrigin(g.trig, g.runNowBy, g.firedAt),
 	}, vars)
 	if err != nil || exec == nil {
 		g.endRun(context.WithoutCancel(ctx), store, run)
