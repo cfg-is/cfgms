@@ -3612,10 +3612,14 @@ Before any step of a run starts, the engine walks every step, nested steps, `try
 |---|---|
 | `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` (control flow) | always |
 | `script` | always; its relay serves (script version items ∩ workflow version items) ∪ the script basic set, read when its command is dispatched |
-| `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
+| `set_ha_role` | `steward:write-config` is on the list |
+| `move_resource_to_cluster` | `steward:write-config` (the device half) and `cluster:write-policy` (the cluster-policies write) are on the list |
 | `workflow`, `composite`, `error_workflow` (and a workflow-level `error_workflows` entry) | `workflow:execute` is on the list; the child workflow runs under its own version's list |
 | `query_ring_health` | `steward:list` is on the list |
-| `task`, `http`, `api`, `webhook`, `notify`, `approval` | a person set a list on the version (any list, an empty one too). Which permission these need is an open decision |
+| `task` | `workflow:run-module` is on the list |
+| `http`, `api`, `webhook` | `workflow:call-external` is on the list |
+| `notify` | `workflow:notify` is on the list |
+| `approval` | `workflow:create-approval` is on the list |
 | any other step type | never |
 
 A version whose list no person set is **received**: it came from git sync, an MSP share-down or an import, was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A run that names no stored version follows the same rule, as does a run whose definition is not exactly the stored version's.
@@ -3668,7 +3672,7 @@ A refused `?tenant=` answers as on the other workflow read routes.
 
 Replaces the list of one version in the caller's own tenant's workflow library, as the script `PUT`: `?tenant=` is not read, because the editor's permissions are held in its own tenant. The body, the checks and their order, the audit (`content_permissions.set`, resource type `workflow_permissions`, detail `kind` `workflow`, with the version's `content_hash`) and the answers are those of the [script `PUT`](#put-apiv1scriptsidversionsversionpermissions): every item added must be held by the editor, items already on the list may stay, the request carries the `approval_hash` and `revision` of the last `GET`, and an edit made against another body of the version is refused with `409` `VERSION_CHANGED`. A version shared down from an ancestor is not in the caller's library and answers `404` `NOT_FOUND`. A version that is not a semantic version answers `404`.
 
-CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
+CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` and `cluster:write-policy` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
 
 ### Validate a Workflow
 

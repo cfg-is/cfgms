@@ -472,8 +472,9 @@ func runWorkflowPromoteHVRole(cmd *cobra.Command, args []string) error {
 }
 
 // promoteHVRolePermissions is what the promote-hv-role version's permission list must
-// hold: its set_ha_role and move_resource_to_cluster steps write steward config.
-var promoteHVRolePermissions = []string{"steward:write-config"}
+// hold: its set_ha_role and move_resource_to_cluster steps write steward config, and the
+// move also writes the cluster's policies.
+var promoteHVRolePermissions = []string{"cluster:write-policy", "steward:write-config"}
 
 // prepareSavedVersion makes the version cfg saved for def hold needed on its
 // permission list, prints what it added, and refuses unless def's name resolves to

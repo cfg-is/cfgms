@@ -45,13 +45,16 @@ than its list. Before any step runs, the controller checks every step against it
   script                             always runs; its relay gets the items on
                                      both the script version's list and this
                                      version's list, plus the script basic set
-  set_ha_role, move_resource_to_cluster   need steward:write-config
+  set_ha_role                        needs steward:write-config
+  move_resource_to_cluster           needs steward:write-config and
+                                     cluster:write-policy
   workflow, composite, error_workflow     need workflow:execute (the child
                                           workflow runs under its own list)
   query_ring_health                  needs steward:list
-  task, http, api, webhook, notify, approval
-                                     run only when a person set a list on the
-                                     version (any list, even an empty one)
+  task                               needs workflow:run-module
+  http, api, webhook                 need workflow:call-external
+  notify                             needs workflow:notify
+  approval                           needs workflow:create-approval
 
 A version whose list nobody set ("received": library sync, MSP share-down,
 import, or never edited) has no list: it runs script steps and control flow,
@@ -87,7 +90,7 @@ of that version may stay. Without --permission the list is set empty, which
 still marks the version as edited. Setting the list needs a presence check.
 
 Examples:
-  cfg workflow permissions set promote-hv-role --version 1.0.0 --permission steward:write-config
+  cfg workflow permissions set promote-hv-role --version 1.0.0 --permission steward:write-config --permission cluster:write-policy
   cfg workflow permissions set nightly --version 2.1.0 --content-hash 3f9a... --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowPermissionsSet,

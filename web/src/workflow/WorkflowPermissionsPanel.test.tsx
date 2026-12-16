@@ -98,9 +98,13 @@ describe('WorkflowPermissionsPanel', () => {
     )
     expect(screen.getByTestId('permissions-content-hash')).toHaveTextContent('content-A')
     expect(screen.getByTestId('permissions-items')).toHaveTextContent('None')
-    expect(screen.getByTestId('permissions-step-rules')).toHaveTextContent(
-      'set_ha_role, move_resource_to_cluster: steward:write-config',
-    )
+    const rules = screen.getByTestId('permissions-step-rules')
+    expect(rules).toHaveTextContent('set_ha_role: steward:write-config')
+    expect(rules).toHaveTextContent('move_resource_to_cluster: steward:write-config and cluster:write-policy')
+    expect(rules).toHaveTextContent('task: workflow:run-module')
+    expect(rules).toHaveTextContent('http, api, webhook: workflow:call-external')
+    expect(rules).toHaveTextContent('notify: workflow:notify')
+    expect(rules).toHaveTextContent('approval: workflow:create-approval')
     expect(screen.queryByTestId('permissions-version')).toBeNull()
   })
 

@@ -94,7 +94,7 @@ func TestWorkflowHandler_ExecutionReads_CarryNoStackTrace(t *testing.T) {
 	rec := serveWorkflowJSON(t, h, http.MethodPost, "/workflows", tenant, map[string]any{"name": wf.Name, "variables": wf.Variables, "steps": wf.Steps})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	// A task step runs only in a version a person set a list on.
-	setWorkflowPerms(t, storage.GetConfigStore(), tenant, storedWorkflow(t, storage.GetConfigStore(), tenant, "fails", "1.0.0"))
+	setWorkflowPerms(t, storage.GetConfigStore(), tenant, storedWorkflow(t, storage.GetConfigStore(), tenant, "fails", "1.0.0"), "workflow:run-module")
 	rec = serveWorkflowJSON(t, h, http.MethodPost, "/workflows/fails/execute", tenant, map[string]any{})
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	assertNoStackLeak(t, rec.Body.String(), "execute 202 body")
@@ -199,7 +199,7 @@ func TestWorkflowHandler_ExecutionRead_FanOutErrorsCarryNoStackTrace(t *testing.
 		}}},
 	}
 	require.Equal(t, http.StatusCreated, serveWorkflowJSON(t, h, http.MethodPost, "/workflows", tenant, body).Code)
-	setWorkflowPerms(t, configStore, tenant, storedWorkflow(t, configStore, tenant, "fan", "1.0.0"))
+	setWorkflowPerms(t, configStore, tenant, storedWorkflow(t, configStore, tenant, "fan", "1.0.0"), "workflow:run-module")
 	rec := serveWorkflowJSON(t, h, http.MethodPost, "/workflows/fan/execute", tenant, map[string]any{})
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	var started struct {

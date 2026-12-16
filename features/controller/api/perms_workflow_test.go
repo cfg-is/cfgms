@@ -365,3 +365,32 @@ func TestWorkflowVersionPermissions_EditableAndAuditedContent(t *testing.T) {
 	}
 	assert.True(t, found)
 }
+
+// The five step permissions of Epic #6900 are permissions of the RBAC registry: an
+// editor who holds them puts them on a version's list, and one who does not is refused.
+func TestWorkflowVersionPermissions_NewStepPermissions(t *testing.T) {
+	ids := []string{"workflow:run-module", "workflow:call-external", "workflow:notify",
+		"workflow:create-approval", "cluster:write-policy"}
+	for _, id := range ids {
+		assert.True(t, isKnownPermission(id), "%s is not in the RBAC registry", id)
+	}
+	assert.Subset(t, workflow.StepPermissionIDs(), ids, "the step table names all five")
+
+	f := newManualRunFixture(t)
+	f.store(t, mrMSP, "promote", "1.0.0", haRoleStep("promote-vm"))
+	hash := wfPermsView(t, f.permsGet(t, wfEditor("reader", mrMSP), "promote", "1.0.0")).ApprovalHash
+
+	// An editor who lacks them is refused, whichever of the five is added.
+	for _, id := range ids {
+		rec := f.permsPut(t, wfEditor("plain", mrMSP, permWriteCfg), "promote", "1.0.0", permsBody(t, hash, 0, id))
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", id, rec.Body.String())
+		assert.Equal(t, "INSUFFICIENT_PERMISSIONS", codeOf(t, rec))
+	}
+	assert.Nil(t, f.storedPerms(t, mrMSP, "promote", "1.0.0"), "nothing is stored")
+
+	// One who holds them sets the list.
+	editor := wfEditor("editor", mrMSP, append([]string{permWriteCfg}, ids...)...)
+	v := wfPermsView(t, f.permsPut(t, editor, "promote", "1.0.0", permsBody(t, hash, 0, append([]string{permWriteCfg}, ids...)...)))
+	assert.Equal(t, permsStateEdited, v.State)
+	assert.ElementsMatch(t, append([]string{permWriteCfg}, ids...), v.Items)
+}

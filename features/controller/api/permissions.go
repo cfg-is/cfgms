@@ -192,6 +192,13 @@ var knownPermissions = map[string]bool{
 	"workflow:execute": true,
 	"workflow:cancel":  true,
 	"workflow:approve": true, // Issue #4610: decide a pending approval gate
+	// Step permissions (Epic #6900): held by a workflow version's permission list for the
+	// step kinds that had none. They gate no route; a list edit is already presence-gated.
+	"workflow:run-module":      true, // task step: run a cloud workflow module
+	"workflow:call-external":   true, // http, api and webhook steps: an outbound call
+	"workflow:notify":          true, // notify step: send a notification
+	"workflow:create-approval": true, // approval step: create an approval gate
+	"cluster:write-policy":     true, // move_resource_to_cluster: the cluster-policies write
 	// Trigger management (Issue #2725)
 	"trigger:manage": true,
 	// Module bundle approval management (Issue #2728)
