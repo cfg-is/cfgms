@@ -69,11 +69,16 @@ The file may be flat (name, steps, ... at the top level) or nested under a
 top-level "workflow:" key. Durations are duration strings (2s, 5m); version,
 when present, must be MAJOR.MINOR.PATCH. Unknown fields are rejected.
 
-Examples:
-  # Run a workflow against a local controller
-  cfg workflow run example-workflow.yaml --url=http://localhost:9080
+Without --url the controller comes from --authenticator, the saved session
+(cfg connect / cfg login) or the admin bundle. --url (or CFGMS_API_URL) names
+it instead: the command then signs in with the admin bundle, or, with
+--authenticator, the URL must equal the authenticator's controller.
 
-  # Run against a remote controller using an admin mTLS bundle
+Examples:
+  # Run a workflow on the controller of the saved session or the admin bundle
+  cfg workflow run example-workflow.yaml
+
+  # Run against a named controller using an admin mTLS bundle
   cfg workflow run example-workflow.yaml --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runWorkflow,
 }
@@ -93,9 +98,12 @@ read-only" (this tenant runs exactly that version and cannot change it). An entr
 it shares with its descendants shows "shared: <version>".
 --tenant lists a client tenant below yours; --output json prints the controller's response unchanged.
 
+Without --url the controller comes from --authenticator, the saved session or the admin bundle; a URL
+(--url or CFGMS_API_URL) names it instead and signs in with the admin bundle.
+
 Examples:
-  cfg workflow list --tenant client-1 --url=https://controller.example.com
-  cfg workflow list --url=https://controller.example.com
+  cfg workflow list
+  cfg workflow list --tenant client-1
   cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runWorkflowList,
 }
@@ -113,7 +121,7 @@ execution in a client tenant pass --tenant; --origin names the holder when the w
 several tenants.
 
 Examples:
-  cfg workflow status exec_1234_1 --workflow my-workflow --tenant client-1 --url=https://controller.example.com
+  cfg workflow status exec_1234_1 --workflow my-workflow --tenant client-1
   cfg workflow status exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowStatus,
@@ -129,7 +137,7 @@ The execution ID is returned by 'cfg workflow run' and 'cfg workflow execute'. -
 select the tenant and the holder as for 'cfg workflow status'.
 
 Examples:
-  cfg workflow cancel exec_1234_1 --workflow my-workflow --tenant client-1 --url=https://controller.example.com
+  cfg workflow cancel exec_1234_1 --workflow my-workflow --tenant client-1
   cfg workflow cancel exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowCancel,
@@ -163,10 +171,10 @@ The command prints the execution ID, which can be observed with:
 
 Examples:
   # Unambiguous single-tenant host with one cluster:
-  cfg workflow promote-hv-role MyVM hv01 --url=https://controller.example.com
+  cfg workflow promote-hv-role MyVM hv01
 
   # Multi-tenant environment — use tenant path to disambiguate:
-  cfg workflow promote-hv-role MyVM acme-corp/hv01 --url=https://controller.example.com
+  cfg workflow promote-hv-role MyVM acme-corp/hv01
 
   # Host in multiple clusters — specify which cluster:
   cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controller.example.com`,
@@ -175,12 +183,12 @@ Examples:
 }
 
 func init() {
-	// Every verb takes the same connection flags and needs --url.
+	// Every verb takes the same connection flags. --url is an optional override: without
+	// it the controller comes from the authenticator, the stored session or the bundle.
 	for _, c := range []*cobra.Command{workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd} {
-		c.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
+		c.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 		c.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 		c.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
-		_ = c.MarkFlagRequired("url")
 	}
 
 	workflowStatusCmd.Flags().StringVar(&workflowStatusWorkflow, "workflow", "", "Workflow name (required)")
