@@ -1351,6 +1351,38 @@ resources:
 		"DriftMode must be cleared after loading from local file (security invariant)")
 }
 
+// TestStewardConfig_LocalLauncherDeclarationCleared asserts the launcher
+// declaration and its downgrade authorization, like drift_mode, come from
+// controller-delivered config only: a local file cannot declare a launcher
+// version or authorize a launcher downgrade.
+func TestStewardConfig_LocalLauncherDeclarationCleared(t *testing.T) {
+	tempDir := t.TempDir()
+	configFile := filepath.Join(tempDir, "test.cfg")
+
+	configData := `steward:
+  id: test-steward
+  upgrade:
+    desired_version: v0.9.1
+    desired_launcher_version: v1.2.0
+    allow_launcher_downgrade: true
+
+resources:
+  - name: test-resource
+    module: test-module
+    config:
+      key: value
+`
+	require.NoError(t, os.WriteFile(configFile, []byte(configData), 0644))
+
+	cfg, err := LoadConfiguration(configFile)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Steward.Upgrade.DesiredLauncherVersion,
+		"desired_launcher_version must be cleared after loading from a local file")
+	assert.False(t, cfg.Steward.Upgrade.AllowLauncherDowngrade,
+		"allow_launcher_downgrade must be cleared after loading from a local file")
+	assert.Equal(t, "v0.9.1", cfg.Steward.Upgrade.DesiredVersion, "other upgrade settings are kept")
+}
+
 // TestStewardConfig_LocalModuleDriftModesCleared asserts module_drift_modes, like
 // drift_mode, is never honoured from a local file, even when its value is one
 // validation would reject.

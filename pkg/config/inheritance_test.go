@@ -488,6 +488,88 @@ func TestApplyConfigurationWithSource_AllowDowngrade_MorePermissiveWins(t *testi
 		"source must remain the parent that set the permissive value")
 }
 
+// TestResolveConfiguration_PropagatesDesiredLauncherVersionFromParent verifies
+// that a launcher version declared at a parent tenant reaches a descendant
+// steward whose own levels declare none (ADR-013 Amendment 1).
+func TestResolveConfiguration_PropagatesDesiredLauncherVersionFromParent(t *testing.T) {
+	sm := pkgtesting.SetupTestStorage(t)
+
+	ctx := context.Background()
+	seedThreeLevelTenants(t, ctx, sm)
+
+	cs := sm.GetConfigStore()
+	require.NotNil(t, cs)
+
+	require.NoError(t, cs.StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key: &cfgconfig.ConfigKey{TenantID: "root", Namespace: "msp-policies", Name: "global"},
+		Data: marshalStewardConfig(t, stewardconfig.StewardConfig{
+			Steward: stewardconfig.StewardSettings{
+				Upgrade: stewardconfig.UpgradeConfig{DesiredLauncherVersion: "1.2.0", AllowLauncherDowngrade: true},
+			},
+		}),
+	}))
+
+	ir := NewInheritanceResolverWithStorageManager(sm)
+	effective, err := ir.ResolveConfiguration(ctx, "client", "steward-1")
+	require.NoError(t, err)
+
+	assert.Equal(t, "1.2.0", effective.Config.Steward.Upgrade.DesiredLauncherVersion)
+	assert.True(t, effective.Config.Steward.Upgrade.AllowLauncherDowngrade)
+	assert.NotNil(t, effective.Sources["steward.upgrade.desired_launcher_version"])
+	assert.NotNil(t, effective.Sources["steward.upgrade.allow_launcher_downgrade"])
+}
+
+// TestApplyConfigurationWithSource_LauncherVersion_AuthorizationBelongsToDeclaration
+// pins the launcher inheritance rule: a level that declares a launcher version
+// sets the effective version and the effective allow_launcher_downgrade to its
+// own values; a level that declares no launcher version changes neither.
+func TestApplyConfigurationWithSource_LauncherVersion_AuthorizationBelongsToDeclaration(t *testing.T) {
+	type level struct {
+		version string
+		allow   bool
+	}
+	cases := []struct {
+		name        string
+		parent      level
+		child       level
+		wantVersion string
+		wantAllow   bool
+		wantSource  string
+	}{
+		{name: "parent declares, child declares nothing", parent: level{"1.2.0", false}, child: level{}, wantVersion: "1.2.0", wantAllow: false, wantSource: "parent"},
+		{name: "parent declares with allow, child declares nothing", parent: level{"1.2.0", true}, child: level{}, wantVersion: "1.2.0", wantAllow: true, wantSource: "parent"},
+		{name: "child overrides parent allow with its own false", parent: level{"1.3.0", true}, child: level{"1.2.5", false}, wantVersion: "1.2.5", wantAllow: false, wantSource: "child"},
+		{name: "child declares with allow over parent without", parent: level{"1.3.0", false}, child: level{"1.2.5", true}, wantVersion: "1.2.5", wantAllow: true, wantSource: "child"},
+		{name: "child allow without a version changes nothing", parent: level{"1.3.0", false}, child: level{"", true}, wantVersion: "1.3.0", wantAllow: false, wantSource: "parent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ir := &InheritanceResolver{}
+			effective := &EffectiveConfiguration{Sources: make(map[string]*InheritanceSource)}
+			sources := map[string]*InheritanceSource{
+				"parent": {Source: "parent", TenantID: "root"},
+				"child":  {Source: "child", TenantID: "client"},
+			}
+			for _, step := range []struct {
+				name string
+				lv   level
+			}{{"parent", tc.parent}, {"child", tc.child}} {
+				cfg := &stewardconfig.StewardConfig{Steward: stewardconfig.StewardSettings{
+					Upgrade: stewardconfig.UpgradeConfig{DesiredLauncherVersion: step.lv.version, AllowLauncherDowngrade: step.lv.allow},
+				}}
+				ir.applyConfigurationWithSource(context.Background(), effective, cfg, sources[step.name])
+			}
+
+			up := effective.Config.Steward.Upgrade
+			assert.Equal(t, tc.wantVersion, up.DesiredLauncherVersion)
+			assert.Equal(t, tc.wantAllow, up.AllowLauncherDowngrade)
+			assert.False(t, up.AllowDowngrade, "launcher authorization must not set the binary's allow_downgrade")
+			assert.Equal(t, sources[tc.wantSource], effective.Sources["steward.upgrade.desired_launcher_version"])
+			assert.Equal(t, sources[tc.wantSource], effective.Sources["steward.upgrade.allow_launcher_downgrade"])
+		})
+	}
+}
+
 // TestWithLogger_InstallsRealLogger verifies WithLogger installs the provided
 // logger as the resolver's diagnostic sink: after the call, both the unexported
 // logger field and the log() accessor return the exact logger that was passed in.

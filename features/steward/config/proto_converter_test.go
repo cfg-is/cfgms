@@ -110,6 +110,32 @@ func TestToProtoFromProto_DesiredVersion(t *testing.T) {
 		"FromProto must restore desired_version so delivered config drives version convergence")
 }
 
+// TestToProtoFromProto_LauncherVersion verifies the steward-side converter
+// carries the declared launcher version and allow_launcher_downgrade both ways,
+// so a delivered config drives launcher convergence (ADR-013 Amendment 1).
+func TestToProtoFromProto_LauncherVersion(t *testing.T) {
+	original := &StewardConfig{
+		Steward: StewardSettings{
+			ID:            "launcher-steward",
+			Upgrade:       UpgradeConfig{DesiredLauncherVersion: "1.3.0", AllowLauncherDowngrade: true},
+			Logging:       LoggingConfig{Level: "info"},
+			ErrorHandling: ErrorHandlingConfig{ModuleLoadFailure: ActionContinue, ResourceFailure: ActionWarn, ConfigurationError: ActionFail},
+		},
+	}
+
+	proto, err := ToProto(original)
+	require.NoError(t, err)
+	assert.Equal(t, "1.3.0", proto.Steward.DesiredLauncherVersion)
+	assert.True(t, proto.Steward.AllowLauncherDowngrade)
+
+	restored, err := FromProto(proto)
+	require.NoError(t, err)
+	assert.Equal(t, "1.3.0", restored.Steward.Upgrade.DesiredLauncherVersion)
+	assert.True(t, restored.Steward.Upgrade.AllowLauncherDowngrade)
+	assert.False(t, restored.Steward.Upgrade.AllowDowngrade,
+		"allow_launcher_downgrade must not set the binary's allow_downgrade")
+}
+
 // TestToProtoFromProto_ConvergeInterval verifies ConvergeInterval survives a round-trip.
 func TestToProtoFromProto_ConvergeInterval(t *testing.T) {
 	original := &StewardConfig{

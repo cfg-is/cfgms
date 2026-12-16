@@ -243,6 +243,10 @@ func loadFromPath(configPath string) (StewardConfig, error) {
 	// controller-connected steward into monitor mode.
 	config.Steward.DriftMode = ""
 	config.Steward.ModuleDriftModes = nil
+	// The launcher declaration and its downgrade authorization likewise come
+	// from controller-delivered cfg only (ADR-013 Amendment 1).
+	config.Steward.Upgrade.DesiredLauncherVersion = ""
+	config.Steward.Upgrade.AllowLauncherDowngrade = false
 
 	// Apply defaults
 	applyDefaults(&config)

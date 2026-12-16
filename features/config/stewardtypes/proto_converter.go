@@ -48,6 +48,8 @@ func ToProto(config *StewardConfig) (*controller.StewardConfig, error) {
 	}
 
 	stewardSettings.DesiredVersion = config.Steward.Upgrade.DesiredVersion
+	stewardSettings.DesiredLauncherVersion = config.Steward.Upgrade.DesiredLauncherVersion
+	stewardSettings.AllowLauncherDowngrade = config.Steward.Upgrade.AllowLauncherDowngrade
 
 	stewardSettings.DriftMode = string(config.Steward.DriftMode)
 	if len(config.Steward.ModuleDriftModes) > 0 {
@@ -103,7 +105,9 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 			ID:          proto.Steward.Id,
 			ModulePaths: proto.Steward.ModulePaths,
 			Upgrade: UpgradeConfig{
-				DesiredVersion: proto.Steward.DesiredVersion,
+				DesiredVersion:         proto.Steward.DesiredVersion,
+				DesiredLauncherVersion: proto.Steward.DesiredLauncherVersion,
+				AllowLauncherDowngrade: proto.Steward.AllowLauncherDowngrade,
 			},
 		},
 		Modules: proto.Modules,
@@ -143,22 +147,7 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 		config.Steward.ConvergeInterval = d.String()
 	}
 
-	if proto.Steward.ScriptSigning != nil {
-		ps := proto.Steward.ScriptSigning
-		sc := ScriptSigningConfig{
-			Policy:        ScriptSigningPolicy(ps.Policy),
-			TrustMode:     ScriptTrustMode(ps.TrustMode),
-			AllowPublicCA: ps.AllowPublicCa,
-		}
-		for _, key := range ps.TrustedKeys {
-			sc.TrustedKeys = append(sc.TrustedKeys, TrustedKeyRef{
-				Name:         key.Name,
-				Thumbprint:   key.Thumbprint,
-				PublicKeyRef: key.PublicKeyRef,
-			})
-		}
-		config.Steward.ScriptSigning = sc
-	}
+	config.Steward.ScriptSigning = ScriptSigningFromProto(proto.Steward.ScriptSigning)
 
 	config.Resources = make([]ResourceConfig, len(proto.Resources))
 	for i, res := range proto.Resources {
@@ -170,4 +159,25 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 	}
 
 	return config, nil
+}
+
+// ScriptSigningFromProto converts the proto script-signing block; a nil block
+// is the zero value. Both FromProto converters use it.
+func ScriptSigningFromProto(ps *controller.ScriptSigningConfig) ScriptSigningConfig {
+	if ps == nil {
+		return ScriptSigningConfig{}
+	}
+	sc := ScriptSigningConfig{
+		Policy:        ScriptSigningPolicy(ps.Policy),
+		TrustMode:     ScriptTrustMode(ps.TrustMode),
+		AllowPublicCA: ps.AllowPublicCa,
+	}
+	for _, key := range ps.TrustedKeys {
+		sc.TrustedKeys = append(sc.TrustedKeys, TrustedKeyRef{
+			Name:         key.Name,
+			Thumbprint:   key.Thumbprint,
+			PublicKeyRef: key.PublicKeyRef,
+		})
+	}
+	return sc
 }

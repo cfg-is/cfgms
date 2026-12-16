@@ -96,6 +96,43 @@ func TestToProtoFromProto_DesiredVersion_WireRoundTrip(t *testing.T) {
 	assert.Equal(t, "v0.5.21", restored.Steward.Upgrade.DesiredVersion)
 }
 
+// TestToProtoFromProto_LauncherVersion_WireRoundTrip verifies the declared
+// launcher version and its own downgrade authorization survive a full gRPC wire
+// round-trip in both directions (ADR-013 Amendment 1), and that the launcher's
+// authorization is independent of the steward binary's.
+func TestToProtoFromProto_LauncherVersion_WireRoundTrip(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		original := &StewardConfig{
+			Steward: StewardSettings{
+				ID: "launcher-steward",
+				Upgrade: UpgradeConfig{
+					DesiredVersion:         "v0.9.1",
+					DesiredLauncherVersion: "1.2.5",
+					AllowLauncherDowngrade: allow,
+				},
+			},
+		}
+
+		msg, err := ToProto(original)
+		require.NoError(t, err)
+		require.Equal(t, "1.2.5", msg.Steward.GetDesiredLauncherVersion())
+		require.Equal(t, allow, msg.Steward.GetAllowLauncherDowngrade())
+
+		wire, err := protobuf.Marshal(msg)
+		require.NoError(t, err)
+		decoded := &controller.StewardConfig{}
+		require.NoError(t, protobuf.Unmarshal(wire, decoded))
+
+		restored, err := FromProto(decoded)
+		require.NoError(t, err)
+		assert.Equal(t, "1.2.5", restored.Steward.Upgrade.DesiredLauncherVersion)
+		assert.Equal(t, allow, restored.Steward.Upgrade.AllowLauncherDowngrade)
+		assert.Equal(t, "v0.9.1", restored.Steward.Upgrade.DesiredVersion)
+		assert.False(t, restored.Steward.Upgrade.AllowDowngrade,
+			"the launcher's authorization must not leak into the binary's allow_downgrade")
+	}
+}
+
 // TestToProtoFromProto_Secrets verifies the Secrets field survives a round-trip.
 func TestToProtoFromProto_Secrets(t *testing.T) {
 	original := &StewardConfig{
@@ -147,6 +184,12 @@ func TestToProtoFromProto_ConvergeInterval(t *testing.T) {
 	restoredDur, err := time.ParseDuration(restored.Steward.ConvergeInterval)
 	require.NoError(t, err)
 	assert.Equal(t, originalDur, restoredDur)
+}
+
+// TestScriptSigningFromProto_NilIsZero verifies a config without a
+// script-signing block converts to the zero value.
+func TestScriptSigningFromProto_NilIsZero(t *testing.T) {
+	assert.Equal(t, ScriptSigningConfig{}, ScriptSigningFromProto(nil))
 }
 
 // TestToProtoFromProto_ScriptSigning verifies ScriptSigning survives a round-trip.

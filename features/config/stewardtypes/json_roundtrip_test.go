@@ -29,7 +29,7 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 			SignedCommandReplayWindow:   5 * time.Minute,
 			SignedCommandMaxParamsBytes: 4096,
 			DriftMode:                   DriftModeApply,
-			Upgrade:                     UpgradeConfig{DesiredVersion: "v0.9.7"},
+			Upgrade:                     UpgradeConfig{DesiredVersion: "v0.9.7", DesiredLauncherVersion: "v1.2.0", AllowLauncherDowngrade: true},
 			RegistrationPollTimeout:     time.Hour,
 			DNARefreshInterval:          "30m",
 			ObserveSweepN:               intPtr(10),
@@ -51,7 +51,7 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 		`"script_signing"`, `"policy"`, `"trust_mode"`, `"trusted_keys"`, `"public_key_ref"`,
 		`"allow_public_ca"`, `"require_signed_adhoc"`, `"module_trust"`, `"additional_publishers"`,
 		`"signed_command_replay_window"`, `"signed_command_max_params_bytes"`, `"drift_mode"`,
-		`"upgrade"`, `"desired_version"`, `"registration_poll_timeout"`, `"dna_refresh_interval"`,
+		`"upgrade"`, `"desired_version"`, `"desired_launcher_version"`, `"allow_launcher_downgrade"`, `"registration_poll_timeout"`, `"dna_refresh_interval"`,
 		`"observe_sweep_n"`,
 	}
 	for _, k := range wantKeys {
@@ -64,7 +64,7 @@ func TestStewardConfig_JSONKeysAreSnakeCase(t *testing.T) {
 	leaked := []string{
 		`"ConvergeInterval"`, `"DriftMode"`, `"Mode"`, `"ModulePaths"`, `"ErrorHandling"`,
 		`"ModuleLoadFailure"`, `"ResourceFailure"`, `"ConfigurationError"`, `"ScriptSigning"`,
-		`"ModuleTrust"`, `"SecretsDir"`, `"DesiredVersion"`, `"RegistrationPollTimeout"`,
+		`"ModuleTrust"`, `"SecretsDir"`, `"DesiredVersion"`, `"DesiredLauncherVersion"`, `"AllowLauncherDowngrade"`, `"RegistrationPollTimeout"`,
 		`"DNARefreshInterval"`, `"AllowPublicCA"`, `"TrustMode"`, `"PublicKeyRef"`,
 		`"ObserveSweepN"`,
 	}
