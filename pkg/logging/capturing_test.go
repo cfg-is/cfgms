@@ -155,3 +155,38 @@ func TestCapturingLogger_InfoAndWarnDoNotPopulateDebug(t *testing.T) {
 	assert.Empty(t, l.DebugEntries)
 	assert.Equal(t, 0, l.DebugCount())
 }
+
+func TestCapturingLogger_RecordsErrorEntries(t *testing.T) {
+	l := NewCapturingLogger()
+
+	l.Error("first error", "k1", "v1")
+	l.ErrorCtx(context.Background(), "second error", "k2", 7)
+
+	require.Len(t, l.ErrorEntries, 2, "must record one entry per Error/ErrorCtx call")
+	assert.Equal(t, []string{"first error", "second error"}, l.ErrorMessages)
+	assert.Equal(t, "v1", l.ErrorEntries[0]["k1"])
+	assert.Equal(t, 7, l.ErrorEntries[1]["k2"])
+	assert.Equal(t, 2, l.ErrorCount())
+
+	entry, ok := l.FindError("second error")
+	require.True(t, ok, "FindError must locate a recorded Error call by message")
+	assert.Equal(t, 7, entry["k2"])
+
+	assert.Empty(t, l.WarnEntries, "Error must not populate WarnEntries")
+	assert.Empty(t, l.InfoEntries, "Error must not populate InfoEntries")
+	assert.Empty(t, l.DebugEntries, "Error must not populate DebugEntries")
+	_, ok = l.FindWarn("first error")
+	assert.False(t, ok, "FindWarn must not match an Error-level message")
+}
+
+func TestCapturingLogger_OtherLevelsDoNotPopulateError(t *testing.T) {
+	l := NewCapturingLogger()
+
+	l.Debug("debug")
+	l.Info("info")
+	l.Warn("warn")
+	l.WarnCtx(context.Background(), "warn ctx")
+
+	assert.Empty(t, l.ErrorEntries)
+	assert.Equal(t, 0, l.ErrorCount())
+}

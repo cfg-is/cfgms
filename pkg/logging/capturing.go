@@ -19,8 +19,11 @@ type InfoEntry = LogEntry
 // DebugEntry is the key-value record of a single Debug or DebugCtx call.
 type DebugEntry = LogEntry
 
-// CapturingLogger is a Logger that records Warn/WarnCtx, Info/InfoCtx and
-// Debug/DebugCtx calls for inspection in tests. Other log levels are silently discarded.
+// ErrorEntry is the key-value record of a single Error or ErrorCtx call.
+type ErrorEntry = LogEntry
+
+// CapturingLogger is a Logger that records Error/ErrorCtx, Warn/WarnCtx, Info/InfoCtx and
+// Debug/DebugCtx calls for inspection in tests. Fatal calls are silently discarded.
 // Thread-safe; safe to share across goroutines in parallel tests.
 type CapturingLogger struct {
 	mu           sync.Mutex
@@ -31,10 +34,13 @@ type CapturingLogger struct {
 
 	DebugEntries  []DebugEntry // KV fields per Debug call
 	DebugMessages []string     // message text per Debug call (parallel slice to DebugEntries)
+
+	ErrorEntries  []ErrorEntry // KV fields per Error call
+	ErrorMessages []string     // message text per Error call (parallel slice to ErrorEntries)
 }
 
-// NewCapturingLogger returns a Logger that records Warn/WarnCtx, Info/InfoCtx and
-// Debug/DebugCtx calls.
+// NewCapturingLogger returns a Logger that records Error/ErrorCtx, Warn/WarnCtx,
+// Info/InfoCtx and Debug/DebugCtx calls.
 func NewCapturingLogger() *CapturingLogger {
 	return &CapturingLogger{}
 }
@@ -73,6 +79,29 @@ func (l *CapturingLogger) recordDebug(msg string, kv []interface{}) {
 	l.DebugEntries = append(l.DebugEntries, entry)
 	l.DebugMessages = append(l.DebugMessages, msg)
 	l.mu.Unlock()
+}
+
+func (l *CapturingLogger) recordError(msg string, kv []interface{}) {
+	entry := toEntry(kv)
+	l.mu.Lock()
+	l.ErrorEntries = append(l.ErrorEntries, entry)
+	l.ErrorMessages = append(l.ErrorMessages, msg)
+	l.mu.Unlock()
+}
+
+// FindError returns the fields of the first Error/ErrorCtx call whose message
+// equals msg (case-sensitive), and whether such a call was recorded.
+func (l *CapturingLogger) FindError(msg string) (LogEntry, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return findEntry(l.ErrorMessages, l.ErrorEntries, msg)
+}
+
+// ErrorCount returns the number of Error/ErrorCtx calls recorded so far.
+func (l *CapturingLogger) ErrorCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.ErrorMessages)
 }
 
 // FindWarn returns the fields of the first Warn/WarnCtx call whose message
@@ -133,7 +162,7 @@ func findEntry(messages []string, entries []LogEntry, msg string) (LogEntry, boo
 func (l *CapturingLogger) Debug(msg string, kv ...interface{}) { l.recordDebug(msg, kv) }
 func (l *CapturingLogger) Info(msg string, kv ...interface{})  { l.recordInfo(msg, kv) }
 func (l *CapturingLogger) Warn(msg string, kv ...interface{})  { l.record(msg, kv) }
-func (l *CapturingLogger) Error(_ string, _ ...interface{})    {}
+func (l *CapturingLogger) Error(msg string, kv ...interface{}) { l.recordError(msg, kv) }
 func (l *CapturingLogger) Fatal(_ string, _ ...interface{})    {}
 func (l *CapturingLogger) DebugCtx(_ context.Context, msg string, kv ...interface{}) {
 	l.recordDebug(msg, kv)
@@ -144,5 +173,7 @@ func (l *CapturingLogger) InfoCtx(_ context.Context, msg string, kv ...interface
 func (l *CapturingLogger) WarnCtx(_ context.Context, msg string, kv ...interface{}) {
 	l.record(msg, kv)
 }
-func (l *CapturingLogger) ErrorCtx(_ context.Context, _ string, _ ...interface{}) {}
+func (l *CapturingLogger) ErrorCtx(_ context.Context, msg string, kv ...interface{}) {
+	l.recordError(msg, kv)
+}
 func (l *CapturingLogger) FatalCtx(_ context.Context, _ string, _ ...interface{}) {}
