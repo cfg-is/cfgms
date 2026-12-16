@@ -40,6 +40,9 @@ type selfFetchServerConfig struct {
 	routeOKTenants map[string]map[string]bool
 	// routeStatus forces a status code for every request on a route prefix.
 	routeStatus map[string]int
+	// routeHold, when it has a channel for a route prefix, holds every request
+	// on that route until the channel is closed (or the request is cancelled).
+	routeHold map[string]chan struct{}
 }
 
 // selfFetchRequest is one request the fake controller saw.
@@ -82,6 +85,13 @@ func newRecordingSelfFetchServer(t *testing.T, cfg selfFetchServerConfig) (*http
 		tenant := r.URL.Query().Get("tenant")
 		rec.add(selfFetchRequest{path: r.URL.Path, tenant: tenant})
 		route := path.Dir(path.Dir(path.Dir(r.URL.Path)))
+		if hold, ok := cfg.routeHold[route]; ok {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if code, ok := cfg.routeStatus[route]; ok {
 			w.WriteHeader(code)
 			return

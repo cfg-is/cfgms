@@ -50,6 +50,11 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 
 	c.launcherPlaceMu.Lock()
 	defer c.launcherPlaceMu.Unlock()
+	placing, err := c.launcherPlacementStarted()
+	if err != nil {
+		return err
+	}
+	defer placing()
 
 	// Place checks this again; asking first avoids a download on a host where
 	// no guard can run (an OS whose mechanism is not built, a host without
@@ -65,18 +70,27 @@ func (c *TransportClient) PlaceLauncher(ctx context.Context, launcherVersion str
 	}
 	defer func() { _ = os.Remove(src) }()
 
-	req := launcherupdate.PlaceRequest{
+	return c.placeVerifiedLauncher(ctx, paths, spawner, launcherupdate.PlaceRequest{
 		Version:             launcherVersion,
 		SHA256:              sha,
 		SourcePath:          src,
 		RunningVersion:      launcherVersionFromEnv(),
 		StewardExe:          exe,
 		DowngradeAuthorized: downgradeAuthorized,
+	})
+}
+
+// placeVerifiedLauncher hands a downloaded and verified launcher to
+// launcherupdate.Place. It checks again, right before Place, that no
+// steward-binary upgrade started during the download.
+func (c *TransportClient) placeVerifiedLauncher(ctx context.Context, paths launcherupdate.Paths, spawner launcherupdate.GuardSpawner, req launcherupdate.PlaceRequest) error {
+	if c.stewardBinaryUpgradeBusy() {
+		return errStewardBinaryUpgradeInProgress
 	}
-	err = launcherupdate.Place(ctx, paths, req, spawner, time.Now)
+	err := launcherupdate.Place(ctx, paths, req, spawner, time.Now)
 	if errors.Is(err, launcherupdate.ErrAlreadyCurrent) {
 		c.logger.Info("Launcher already current; nothing placed",
-			"version", logging.SanitizeLogValue(launcherVersion))
+			"version", logging.SanitizeLogValue(req.Version))
 		return nil
 	}
 	if err != nil {

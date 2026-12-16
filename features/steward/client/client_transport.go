@@ -476,6 +476,15 @@ type TransportClient struct {
 	// at a time per steward process.
 	launcherPlaceMu sync.Mutex
 
+	// upgradeExclusion keeps steward-binary upgrades and launcher placements
+	// in this process from starting beside each other.
+	upgradeExclusion upgradeExclusionState
+
+	// launcherConverge keeps the convergence tick and the config-apply path
+	// from fetching a declared launcher at the same time, and remembers which
+	// launcher-convergence warnings were already logged.
+	launcherConverge launcherConvergeState
+
 	// launcherIdentityMu guards launcherSHA256 and launcherSHA256Done. The
 	// launcher binary is hashed at most once successfully per process (it cannot
 	// change without a service restart); a failed read is not cached, so a later
@@ -1802,9 +1811,7 @@ func (c *TransportClient) setupCommandHandler(ctx context.Context, stewardID str
 
 	// Register push_steward_binary handler — controller pushes a new steward binary.
 	// The handler downloads, verifies, and stages the binary via the launcher. (Issue #1943)
-	handler.RegisterHandler(cpTypes.CommandPushStewardBinary, func(ctx context.Context, cmd *cpTypes.Command) error {
-		return c.handlePushStewardBinary(ctx, cmd)
-	})
+	handler.RegisterHandler(cpTypes.CommandPushStewardBinary, c.runPushStewardBinary)
 
 	// Register observe_modules handler — controller pushes the resolved Tier-2
 	// observe-module set. The handler loads each module, runs Get read-only, and
@@ -2269,26 +2276,7 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 		"version", version,
 		"status", report.Status)
 
-	// Publish DNA update carrying the config hash so the controller can verify
-	// delivery via heartbeats (Issue #1316). A config apply IS a convergence, so
-	// re-collect the full composite DNA (hardware facts plus the module state the
-	// apply just captured) and store the fragments as the current host set before
-	// publishing: the event then carries the post-apply fragments, and the
-	// aggregate root the next heartbeat reports covers that same set. Same order
-	// as runDNARefreshTick.
-	c.mu.RLock()
-	collector := c.dnaCollector
-	c.mu.RUnlock()
-	currentDNA := c.dnaAttrsAfterApply(applyCtx, collector)
-	if collector != nil {
-		if frags := collector.CollectFragments(applyCtx); len(frags) > 0 {
-			c.setCurrentHostDNAFragments(frags)
-		}
-	}
-	currentDNA["config_hash"] = configHash
-	if pubErr := c.PublishDNAUpdate(applyCtx, currentDNA, configHash, ""); pubErr != nil {
-		c.logger.Info("DNA update after config apply skipped", "error", pubErr)
-	}
+	c.publishDNAAfterApply(applyCtx, configHash)
 
 	// Version auto-convergence on config delivery. syncConfigNow is the config-change
 	// entry point (on-connect pull + the sync_config command); the scheduled loop's
@@ -2299,8 +2287,35 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
 	// the running version, or is already staged. (Issue #2833)
 	c.triggerVersionConvergence(applyCtx, goConfig.Steward.Upgrade.DesiredVersion, goConfig.Steward.Upgrade.AllowDowngrade)
+	// Launcher convergence on config delivery (ADR-013 Amendment 1): the
+	// steward places the declared launcher itself, in the background, so the
+	// apply neither waits for nor fails because of the launcher.
+	c.startLauncherConvergence(goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
 	return nil
+}
+
+// publishDNAAfterApply publishes a DNA update carrying the config hash so the
+// controller can verify delivery via heartbeats (Issue #1316). A config apply
+// IS a convergence, so it re-collects the full composite DNA (hardware facts
+// plus the module state the apply just captured) and stores the fragments as
+// the current host set before publishing: the event then carries the
+// post-apply fragments, and the aggregate root the next heartbeat reports
+// covers that same set. Same order as runDNARefreshTick.
+func (c *TransportClient) publishDNAAfterApply(ctx context.Context, configHash string) {
+	c.mu.RLock()
+	collector := c.dnaCollector
+	c.mu.RUnlock()
+	currentDNA := c.dnaAttrsAfterApply(ctx, collector)
+	if collector != nil {
+		if frags := collector.CollectFragments(ctx); len(frags) > 0 {
+			c.setCurrentHostDNAFragments(frags)
+		}
+	}
+	currentDNA["config_hash"] = configHash
+	if pubErr := c.PublishDNAUpdate(ctx, currentDNA, configHash, ""); pubErr != nil {
+		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(pubErr.Error()))
+	}
 }
 
 // GetConfiguration retrieves configuration from the controller via gRPC data plane.
@@ -2710,9 +2725,45 @@ func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 	var parsedCfg stewardconfig.StewardConfig
 	if unmarshalErr := yaml.Unmarshal(lastCfg, &parsedCfg); unmarshalErr == nil {
 		c.triggerVersionConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredVersion, parsedCfg.Steward.Upgrade.AllowDowngrade)
+		// Launcher convergence on each tick, so a steward that was offline
+		// when the launcher version was declared converges when it is back.
+		c.triggerLauncherConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredLauncherVersion, parsedCfg.Steward.Upgrade.AllowLauncherDowngrade)
 	}
 
 	return nil
+}
+
+// logSelfFetchFailure logs why version convergence could not self-fetch the
+// desired binary; every case is retried on the next tick.
+func (c *TransportClient) logSelfFetchFailure(desiredVersion, runningVersion, stagedVersion string, err error) {
+	kv := []interface{}{
+		"desired_version", logging.SanitizeLogValue(desiredVersion),
+		"running_version", runningVersion,
+	}
+	switch {
+	case errors.Is(err, errSelfFetchNotConfigured):
+		c.logger.Info("Version convergence: desired_version differs from running; self-fetch not configured, awaiting controller binary push",
+			append(kv, "staged_version", logging.SanitizeLogValue(stagedVersion))...)
+	case errors.Is(err, errLauncherChangeInProgress):
+		c.logger.Info("Version convergence: self-fetch waits for the launcher change; retrying on the next tick",
+			append(kv, "reason", logging.SanitizeLogValue(err.Error()))...)
+	default:
+		c.logger.Warn("Version convergence: self-fetch failed; awaiting controller binary push or next retry",
+			append(kv, "error", logging.SanitizeLogValue(err.Error()))...)
+	}
+}
+
+// logSwapRetryFailure logs a failed launcher swap retry; the next tick retries.
+func (c *TransportClient) logSwapRetryFailure(desiredVersion string, err error) {
+	if errors.Is(err, errLauncherChangeInProgress) {
+		c.logger.Info("Version convergence: launcher swap waits for the launcher change; retrying on the next tick",
+			"desired_version", logging.SanitizeLogValue(desiredVersion),
+			"reason", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	c.logger.Warn("Version convergence: launcher swap failed",
+		"desired_version", logging.SanitizeLogValue(desiredVersion),
+		"error", logging.SanitizeLogValue(err.Error()))
 }
 
 // triggerVersionConvergence checks whether the running binary version matches
@@ -2759,17 +2810,7 @@ func (c *TransportClient) triggerVersionConvergence(ctx context.Context, desired
 		// with no controller push required. selfFetchDesiredVersion verifies, stages,
 		// and swaps on success; on any failure it degrades safe and we retry next cycle.
 		if err := c.selfFetchDesiredVersion(ctx, desiredVersion); err != nil {
-			if errors.Is(err, errSelfFetchNotConfigured) {
-				c.logger.Info("Version convergence: desired_version differs from running; self-fetch not configured, awaiting controller binary push",
-					"desired_version", logging.SanitizeLogValue(desiredVersion),
-					"running_version", runningVersion,
-					"staged_version", logging.SanitizeLogValue(stagedVersion))
-			} else {
-				c.logger.Warn("Version convergence: self-fetch failed; awaiting controller binary push or next retry",
-					"desired_version", logging.SanitizeLogValue(desiredVersion),
-					"running_version", runningVersion,
-					"error", err.Error())
-			}
+			c.logSelfFetchFailure(desiredVersion, runningVersion, stagedVersion, err)
 		}
 		return
 	}
@@ -2784,9 +2825,7 @@ func (c *TransportClient) triggerVersionConvergence(ctx context.Context, desired
 		"running_version", runningVersion)
 
 	if err := c.execLauncherSwap(ctx, lPath, desiredVersion, stagedPath, allowDowngrade); err != nil {
-		c.logger.Warn("Version convergence: launcher swap failed",
-			"desired_version", logging.SanitizeLogValue(desiredVersion),
-			"error", err)
+		c.logSwapRetryFailure(desiredVersion, err)
 		return
 	}
 

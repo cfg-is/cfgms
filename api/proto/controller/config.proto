@@ -117,6 +117,19 @@ message StewardSettings {
   // (the part of a module reference before the first '.'), e.g. {"activedirectory": "monitor"}.
   map<string, string> module_drift_modes = 11;
 
+  // desired_launcher_version is the declared launcher (cfgms-steward-launcher)
+  // version this steward should run (ADR-013 Amendment 1). When it is set and
+  // differs from the running launcher, the steward fetches, verifies and places
+  // that launcher itself, when config arrives and on each convergence tick.
+  // Empty means no launcher change.
+  string desired_launcher_version = 12;
+
+  // allow_launcher_downgrade authorizes placing a desired_launcher_version older
+  // than the running launcher. It is the launcher's own setting, separate from
+  // the steward binary's allow_downgrade, and it comes from the same inheritance
+  // level as desired_launcher_version.
+  bool allow_launcher_downgrade = 13;
+
   reserved 2;
   reserved "mode";
 }

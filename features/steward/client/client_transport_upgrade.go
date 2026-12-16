@@ -130,6 +130,22 @@ func parsePushStewardBinaryParams(raw map[string]interface{}) (*pushStewardBinar
 	return &p, nil
 }
 
+// runPushStewardBinary is the push_steward_binary command handler. It refuses
+// while a launcher change is in progress and otherwise marks a steward-binary
+// upgrade in progress for the whole run, so no launcher placement starts
+// beside it.
+func (c *TransportClient) runPushStewardBinary(ctx context.Context, cmd *cpTypes.Command) error {
+	done, err := c.beginStewardBinaryUpgrade()
+	if err != nil {
+		c.logger.Info("push_steward_binary refused while a launcher change is in progress",
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"reason", logging.SanitizeLogValue(err.Error()))
+		return fmt.Errorf("push_steward_binary: %w", err)
+	}
+	defer done()
+	return c.handlePushStewardBinary(ctx, cmd)
+}
+
 // handlePushStewardBinary processes a push_steward_binary command from the controller.
 //
 // Algorithm:
@@ -373,6 +389,9 @@ func (c *TransportClient) finalizeStewardBinaryUpgrade(ctx context.Context, tmpP
 // shutdownFunc (runCancel in production) is idempotent — context cancel funcs are
 // safe to call multiple times and only the first has effect.
 func (c *TransportClient) scheduleGracefulShutdownAfterSwap() {
+	// From here the swapped binary takes over only at the restart; until then
+	// no launcher placement may start (its guard restarts the service too).
+	c.upgradeExclusion.binaryRestartPending.Store(true)
 	c.mu.RLock()
 	shutdown := c.shutdownFunc
 	schedule := c.shutdownScheduleFunc
@@ -452,6 +471,11 @@ func (c *TransportClient) scheduleGracefulShutdownAfterSwap() {
 // Any failure degrades safe: the temp file is removed, the steward stays on its current
 // version, and the next convergence cycle retries.
 func (c *TransportClient) selfFetchDesiredVersion(ctx context.Context, desiredVersion string) error {
+	done, err := c.beginStewardBinaryUpgrade()
+	if err != nil {
+		return fmt.Errorf("self-fetch: %w", err)
+	}
+	defer done()
 	target, err := c.prepareSelfFetch()
 	if err != nil {
 		return err
@@ -896,6 +920,11 @@ func (c *TransportClient) isVersionRevoked(v string) bool {
 // Uses c.launcherSwapFunc when set (injectable for tests); otherwise uses
 // exec.CommandContext with a 60-second timeout.
 func (c *TransportClient) execLauncherSwap(ctx context.Context, lPath, ver, binaryPath string, allowDowngrade bool) error {
+	done, err := c.beginStewardBinaryUpgrade()
+	if err != nil {
+		return err
+	}
+	defer done()
 	c.mu.RLock()
 	swapFn := c.launcherSwapFunc
 	c.mu.RUnlock()

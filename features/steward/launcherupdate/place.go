@@ -153,6 +153,14 @@ func checkPlaceable(p Paths, req PlaceRequest) error {
 	return checkAlreadyCurrent(p, req)
 }
 
+// CheckDowngrade applies Place's downgrade rule to a candidate version before
+// anything is downloaded: it returns ErrDowngradeRefused for a candidate older
+// than running (or one that cannot be compared with it) unless authorized, and
+// ErrInvalidVersion for a candidate that is not a semantic version.
+func CheckDowngrade(candidate, running string, authorized bool) error {
+	return checkDowngrade(PlaceRequest{Version: candidate, RunningVersion: running, DowngradeAuthorized: authorized})
+}
+
 // checkDowngrade applies ADR-013 Amendment 1, point 3. An empty running
 // version (a launcher that predates version reporting) admits any semantic
 // candidate. A running version that is not semantic cannot be compared, so it

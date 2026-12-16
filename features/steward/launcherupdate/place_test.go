@@ -233,6 +233,34 @@ func TestPlace_DowngradeRule(t *testing.T) {
 	})
 }
 
+// TestCheckDowngrade pins that the pre-download check applies the same rule
+// Place does.
+func TestCheckDowngrade(t *testing.T) {
+	cases := []struct {
+		candidate, running string
+		authorized         bool
+		want               error
+	}{
+		{"v1.1.0", "v1.0.0", false, nil},
+		{"v1.0.0", "v1.0.0", false, nil},
+		{"v0.9.0", "v1.0.0", false, ErrDowngradeRefused},
+		{"v0.9.0", "v1.0.0", true, nil},
+		{"v1.0.0-rc1", "v1.0.0", false, ErrDowngradeRefused},
+		{"v0.1.0", "", false, nil},
+		{"v1.1.0", "dev", false, ErrDowngradeRefused},
+		{"v1.1.0", "dev", true, nil},
+		{"latest", "v1.0.0", true, ErrInvalidVersion},
+	}
+	for _, tc := range cases {
+		err := CheckDowngrade(tc.candidate, tc.running, tc.authorized)
+		if tc.want == nil {
+			assert.NoError(t, err, "%s over %q authorized=%v", tc.candidate, tc.running, tc.authorized)
+			continue
+		}
+		assert.ErrorIs(t, err, tc.want, "%s over %q authorized=%v", tc.candidate, tc.running, tc.authorized)
+	}
+}
+
 func TestPlace_NonSemanticCandidateRefused(t *testing.T) {
 	for _, v := range []string{"latest", "", "1.2", "../v1.2.3", "v1.2.3/../../x"} {
 		t.Run(v, func(t *testing.T) {

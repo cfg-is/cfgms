@@ -104,6 +104,19 @@ type UpgradeConfig struct {
 	// Empty string disables version-convergence auto-upgrade (back-compat no-op).
 	// (Issue #2260)
 	DesiredVersion string `yaml:"desired_version,omitempty" json:"desired_version,omitempty"`
+
+	// DesiredLauncherVersion is the controller-declared launcher version
+	// (cfgms-steward-launcher) this steward should run (ADR-013 Amendment 1,
+	// point 4). When set and different from the running launcher, the steward
+	// fetches, verifies and places that launcher itself, when config arrives
+	// and on each convergence tick. Empty means no launcher rollout.
+	DesiredLauncherVersion string `yaml:"desired_launcher_version,omitempty" json:"desired_launcher_version,omitempty"`
+
+	// AllowLauncherDowngrade authorizes placing a DesiredLauncherVersion older
+	// than the running launcher (a launcher rollback). It is the launcher's own
+	// setting, separate from AllowDowngrade, and it belongs to the declaration:
+	// inheritance takes it from the same level as DesiredLauncherVersion.
+	AllowLauncherDowngrade bool `yaml:"allow_launcher_downgrade,omitempty" json:"allow_launcher_downgrade,omitempty"`
 }
 
 // SecretsConfig defines configuration for steward-side secret storage.

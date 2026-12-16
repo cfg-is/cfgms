@@ -604,21 +604,7 @@ func (ir *InheritanceResolver) applyConfigurationWithSource(ctx context.Context,
 		effective.Sources["steward.module_drift_modes."+module] = source
 	}
 
-	// Upgrade settings — carry desired_version and allow_downgrade through the
-	// tenant hierarchy so MSP-level upgrade policy propagates to child stewards.
-	if config.Steward.Upgrade.DesiredVersion != "" {
-		effective.Config.Steward.Upgrade.DesiredVersion = config.Steward.Upgrade.DesiredVersion
-		effective.Sources["steward.upgrade.desired_version"] = source
-	}
-	// allow_downgrade uses "more-permissive-wins" semantics (a child cannot
-	// revoke a parent-granted permission within a single inheritance pass).
-	// This matches the existing bool-inheritance pattern in this function and
-	// is intentional: MSPs opt tenants into downgrade by setting it true;
-	// steward-level override is not supported for this field.
-	if config.Steward.Upgrade.AllowDowngrade {
-		effective.Config.Steward.Upgrade.AllowDowngrade = true
-		effective.Sources["steward.upgrade.allow_downgrade"] = source
-	}
+	applyUpgradeSettings(effective, config.Steward.Upgrade, source)
 
 	// Apply logging settings
 	if config.Steward.Logging.Level != "" {
@@ -741,6 +727,36 @@ func (ir *InheritanceResolver) applyConfigurationWithSource(ctx context.Context,
 			effective.Config.RequiredModules = append(effective.Config.RequiredModules, req)
 		}
 		effective.Sources[fmt.Sprintf("required_modules.%s", req.Name)] = source
+	}
+}
+
+// applyUpgradeSettings carries the steward upgrade settings of one inheritance
+// level into the effective configuration, so MSP-level upgrade policy
+// propagates to child stewards.
+func applyUpgradeSettings(effective *EffectiveConfiguration, upgrade stewardconfig.UpgradeConfig, source *InheritanceSource) {
+	if upgrade.DesiredVersion != "" {
+		effective.Config.Steward.Upgrade.DesiredVersion = upgrade.DesiredVersion
+		effective.Sources["steward.upgrade.desired_version"] = source
+	}
+	// allow_downgrade uses "more-permissive-wins" semantics (a child cannot
+	// revoke a parent-granted permission within a single inheritance pass).
+	// This matches the existing bool-inheritance pattern in this function and
+	// is intentional: MSPs opt tenants into downgrade by setting it true;
+	// steward-level override is not supported for this field.
+	if upgrade.AllowDowngrade {
+		effective.Config.Steward.Upgrade.AllowDowngrade = true
+		effective.Sources["steward.upgrade.allow_downgrade"] = source
+	}
+	// The launcher's downgrade authorization belongs to the declaration
+	// (ADR-013 Amendment 1): a level that declares a launcher version sets both
+	// the version and the effective authorization to its own value, so a parent's
+	// allow_launcher_downgrade never authorizes a child's declared version. A
+	// level that declares no launcher version changes neither.
+	if upgrade.DesiredLauncherVersion != "" {
+		effective.Config.Steward.Upgrade.DesiredLauncherVersion = upgrade.DesiredLauncherVersion
+		effective.Config.Steward.Upgrade.AllowLauncherDowngrade = upgrade.AllowLauncherDowngrade
+		effective.Sources["steward.upgrade.desired_launcher_version"] = source
+		effective.Sources["steward.upgrade.allow_launcher_downgrade"] = source
 	}
 }
 

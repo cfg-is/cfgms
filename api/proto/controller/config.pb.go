@@ -780,8 +780,19 @@ type StewardSettings struct {
 	// module_drift_modes overrides drift_mode per module bundle name
 	// (the part of a module reference before the first '.'), e.g. {"activedirectory": "monitor"}.
 	ModuleDriftModes map[string]string `protobuf:"bytes,11,rep,name=module_drift_modes,json=moduleDriftModes,proto3" json:"module_drift_modes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// desired_launcher_version is the declared launcher (cfgms-steward-launcher)
+	// version this steward should run (ADR-013 Amendment 1). When it is set and
+	// differs from the running launcher, the steward fetches, verifies and places
+	// that launcher itself, when config arrives and on each convergence tick.
+	// Empty means no launcher change.
+	DesiredLauncherVersion string `protobuf:"bytes,12,opt,name=desired_launcher_version,json=desiredLauncherVersion,proto3" json:"desired_launcher_version,omitempty"`
+	// allow_launcher_downgrade authorizes placing a desired_launcher_version older
+	// than the running launcher. It is the launcher's own setting, separate from
+	// the steward binary's allow_downgrade, and it comes from the same inheritance
+	// level as desired_launcher_version.
+	AllowLauncherDowngrade bool `protobuf:"varint,13,opt,name=allow_launcher_downgrade,json=allowLauncherDowngrade,proto3" json:"allow_launcher_downgrade,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *StewardSettings) Reset() {
@@ -870,7 +881,6 @@ func (x *StewardSettings) GetDesiredVersion() string {
 	return ""
 }
 
-// ScriptSigningConfig defines the steward-level script signing policy and trust configuration.
 func (x *StewardSettings) GetDriftMode() string {
 	if x != nil {
 		return x.DriftMode
@@ -885,6 +895,21 @@ func (x *StewardSettings) GetModuleDriftModes() map[string]string {
 	return nil
 }
 
+func (x *StewardSettings) GetDesiredLauncherVersion() string {
+	if x != nil {
+		return x.DesiredLauncherVersion
+	}
+	return ""
+}
+
+func (x *StewardSettings) GetAllowLauncherDowngrade() bool {
+	if x != nil {
+		return x.AllowLauncherDowngrade
+	}
+	return false
+}
+
+// ScriptSigningConfig defines the steward-level script signing policy and trust configuration.
 type ScriptSigningConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// policy sets the enforcement level: none, optional, or required.
@@ -1383,7 +1408,7 @@ const file_controller_config_proto_rawDesc = "" +
 	"\amodules\x18\x03 \x03(\v20.cfgms.api.controller.StewardConfig.ModulesEntryR\amodules\x1a:\n" +
 	"\fModulesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfd\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf1\x06\n" +
 	"\x0fStewardSettings\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
 	"\fmodule_paths\x18\x03 \x03(\tR\vmodulePaths\x12=\n" +
@@ -1396,7 +1421,9 @@ const file_controller_config_proto_rawDesc = "" +
 	"\n" +
 	"drift_mode\x18\n" +
 	" \x01(\tR\tdriftMode\x12i\n" +
-	"\x12module_drift_modes\x18\v \x03(\v2;.cfgms.api.controller.StewardSettings.ModuleDriftModesEntryR\x10moduleDriftModes\x1a:\n" +
+	"\x12module_drift_modes\x18\v \x03(\v2;.cfgms.api.controller.StewardSettings.ModuleDriftModesEntryR\x10moduleDriftModes\x128\n" +
+	"\x18desired_launcher_version\x18\f \x01(\tR\x16desiredLauncherVersion\x128\n" +
+	"\x18allow_launcher_downgrade\x18\r \x01(\bR\x16allowLauncherDowngrade\x1a:\n" +
 	"\fSecretsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +

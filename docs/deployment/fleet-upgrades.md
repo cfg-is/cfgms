@@ -452,6 +452,29 @@ per node). An unapproved launcher returns 404. There is no anonymous launcher ro
 
 ### How a steward replaces its launcher
 
+A steward acts on the launcher version its config declares in
+`steward.upgrade.desired_launcher_version`, which follows config inheritance. It checks the
+declaration when config arrives and on each convergence tick, so a steward that was offline
+converges when it is back. When the steward is launcher-managed and its running launcher is
+not the declared version, it downloads that launcher from the steward-authenticated route,
+verifies its signature and places it. A declared version older than the running launcher is
+placed only when the same config level also sets `steward.upgrade.allow_launcher_downgrade:
+true`; the steward binary's `allow_downgrade` does not apply to launchers. A steward whose
+launcher predates version reporting has no running launcher version to compare, so it places
+any approved declared version without downgrade authorization; the launcher its first
+committed change places reports its version.
+
+The steward does nothing while a launcher change is pending or while a steward binary
+download, swap or the restart after a swap is in progress; a steward binary upgrade likewise
+does not start while a launcher placement runs or a launcher change is pending, and is tried
+again on the next tick (a pushed binary is refused with an error). The steward does not place
+the declared version again when its last change committed that version and those bytes are
+still at the fixed path, even if the running launcher reports another version or none. It
+does not retry a version whose last change rolled back until it has seen the declaration
+change (to another version, or to none) and name that version again. To retry the same
+version on a steward where it rolled back, halt the rollout and roll it out again. A failed
+download or placement is logged and tried again on the next tick.
+
 A steward places a new launcher itself; nothing is asked of the running launcher. The files
 live under the launcher root (`/opt/cfgms` on Linux and macOS, `C:\Program Files\CFGMS` on
 Windows):

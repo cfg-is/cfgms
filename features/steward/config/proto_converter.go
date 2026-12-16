@@ -8,6 +8,7 @@ import (
 	"time"
 
 	controller "github.com/cfgis/cfgms/api/proto/controller"
+	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -70,6 +71,10 @@ func ToProto(config *StewardConfig) (*controller.StewardConfig, error) {
 	// controller-side stewardtypes.ToProto so a config round-trips desired_version.
 	// The proto has no allow_downgrade field, so AllowDowngrade is not serialised here.
 	stewardSettings.DesiredVersion = config.Steward.Upgrade.DesiredVersion
+	// The declared launcher version and its own downgrade authorization ride the
+	// wire together (ADR-013 Amendment 1): the steward places that launcher itself.
+	stewardSettings.DesiredLauncherVersion = config.Steward.Upgrade.DesiredLauncherVersion
+	stewardSettings.AllowLauncherDowngrade = config.Steward.Upgrade.AllowLauncherDowngrade
 
 	// Drift mode and per-module overrides ride the wire so a controller-delivered
 	// cfg can put a steward (or one module) in monitor mode.
@@ -120,9 +125,13 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 			// dropped desired_version here on the steward and convergence never fired.
 			// Mirrors the controller-side stewardtypes.FromProto. The proto has no
 			// allow_downgrade field, so AllowDowngrade is sourced from the local
-			// steward.cfg, not from the delivered config.
+			// steward.cfg, not from the delivered config. The launcher's
+			// declared version and its own downgrade authorization do come
+			// from the delivered config (ADR-013 Amendment 1).
 			Upgrade: UpgradeConfig{
-				DesiredVersion: proto.Steward.DesiredVersion,
+				DesiredVersion:         proto.Steward.DesiredVersion,
+				DesiredLauncherVersion: proto.Steward.DesiredLauncherVersion,
+				AllowLauncherDowngrade: proto.Steward.AllowLauncherDowngrade,
 			},
 		},
 		Modules: proto.Modules,
@@ -167,22 +176,7 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 	}
 
 	// ScriptSigning
-	if proto.Steward.ScriptSigning != nil {
-		ps := proto.Steward.ScriptSigning
-		sc := ScriptSigningConfig{
-			Policy:        ScriptSigningPolicy(ps.Policy),
-			TrustMode:     ScriptTrustMode(ps.TrustMode),
-			AllowPublicCA: ps.AllowPublicCa,
-		}
-		for _, key := range ps.TrustedKeys {
-			sc.TrustedKeys = append(sc.TrustedKeys, TrustedKeyRef{
-				Name:         key.Name,
-				Thumbprint:   key.Thumbprint,
-				PublicKeyRef: key.PublicKeyRef,
-			})
-		}
-		config.Steward.ScriptSigning = sc
-	}
+	config.Steward.ScriptSigning = stewardtypes.ScriptSigningFromProto(proto.Steward.ScriptSigning)
 
 	// Convert resources
 	config.Resources = make([]ResourceConfig, len(proto.Resources))
