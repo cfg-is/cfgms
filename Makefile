@@ -2433,6 +2433,12 @@ LINT_TOOLS_BIN := $(HOME)/.cache/cfgms/tools/bin
 # the Windows build configuration, `//go:build windows` files included. Empty
 # lints the host platform. lint-windows sets it to windows.
 LINT_GOOS ?=
+# Memory bound (Issue #7048): the validator, owner and agent containers run
+# with a 4 GiB memory limit, and an unbounded golangci-lint run peaks near it
+# and is killed by the kernel. GOMEMLIMIT (default 3GiB) makes the Go runtime
+# collect harder near the bound, and --concurrency (default 2) caps parallel
+# analysis. A GOMEMLIMIT or CFGMS_LINT_CONCURRENCY value in the environment
+# overrides each default.
 
 lint:
 	@LINTER=""; \
@@ -2462,7 +2468,7 @@ lint:
 		fi; \
 	fi; \
 	echo "🔍 $$("$$LINTER" --version)"; \
-	$(if $(LINT_GOOS),echo "   GOOS=$(LINT_GOOS) GOARCH=amd64"; GOOS=$(LINT_GOOS) GOARCH=amd64 )"$$LINTER" run --timeout 15m
+	$(if $(LINT_GOOS),echo "   GOOS=$(LINT_GOOS) GOARCH=amd64"; GOOS=$(LINT_GOOS) GOARCH=amd64 )GOMEMLIMIT="$${GOMEMLIMIT:-3GiB}" "$$LINTER" run --timeout 15m --concurrency "$${CFGMS_LINT_CONCURRENCY:-2}"
 
 # Windows-GOOS lint: the same golangci-lint run over the Windows build
 # configuration, as the golangci-lint (windows) CI leg runs it. Any non-zero

@@ -3385,16 +3385,16 @@ test_validator_gate_makefile_contract() {
     local lw ln
     lw=$(make --no-print-directory -n lint-windows 2>&1)
     ln=$(make --no-print-directory -n lint 2>&1)
-    if ! grep -qF 'GOOS=windows GOARCH=amd64 "$LINTER" run --timeout 15m' <<< "$lw"; then
-        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64 and --timeout 15m"
+    if ! grep -qF 'GOOS=windows GOARCH=amd64 GOMEMLIMIT="${GOMEMLIMIT:-3GiB}" "$LINTER" run --timeout 15m --concurrency "${CFGMS_LINT_CONCURRENCY:-2}"' <<< "$lw"; then
+        log_fail "lint-windows does not run golangci-lint with GOOS=windows GOARCH=amd64, --timeout 15m and the memory and concurrency bounds"
         return
     fi
     if grep -qF 'GOOS=' <<< "$ln"; then
         log_fail "plain make lint sets GOOS; it must lint the host platform"
         return
     fi
-    if ! grep -qE '^[[:space:]]*"\$LINTER" run --timeout 15m$' <<< "$ln"; then
-        log_fail "make lint does not pass --timeout 15m to golangci-lint (the CI lint step does)"
+    if ! grep -qE '^[[:space:]]*GOMEMLIMIT="\$\{GOMEMLIMIT:-3GiB\}" "\$LINTER" run --timeout 15m --concurrency "\$\{CFGMS_LINT_CONCURRENCY:-2\}"$' <<< "$ln"; then
+        log_fail "make lint does not pass --timeout 15m (the CI lint step does) or the memory and concurrency bounds to golangci-lint"
         return
     fi
 
