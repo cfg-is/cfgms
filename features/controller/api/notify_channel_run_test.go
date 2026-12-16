@@ -84,7 +84,7 @@ func stageNotifyWorkflow(t *testing.T, f *workflowRunFixture, url string) string
 	t.Helper()
 	stored := f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, notifyRunStep(url)))
 	// A notify step runs only in a version a person set a list on (Epic #6900).
-	setWorkflowPerms(t, f.raw, runMSP, stored)
+	setWorkflowPerms(t, f.raw, runMSP, stored, "workflow:notify")
 	return f.beginOK(t, f.cred, runClient1, "ticket-1")
 }
 

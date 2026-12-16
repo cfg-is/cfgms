@@ -528,7 +528,7 @@ func TestTriggerGrantFire_NotifyOnlyToRegisteredChannels(t *testing.T) {
 	f.publishVersion(t, vw)
 	// A notify step runs only in a version a person set a list on (Epic #6900).
 	cs := f.server.workflowHandler.configStore
-	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, vw.Name, "1.0.0"))
+	setWorkflowPerms(t, cs, tsMSPA, storedWorkflow(t, cs, tsMSPA, vw.Name, "1.0.0"), "workflow:notify")
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
 	grantID := f.newGrant(t, tsMSPA, nil)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), grantTrigger("n", "1.0.0", grantID, tenantsScope(scClient1))))

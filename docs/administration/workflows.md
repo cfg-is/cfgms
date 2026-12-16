@@ -29,10 +29,14 @@ Each workflow version carries a permission list: existing permission ids a perso
 |---|---|
 | Control flow: `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` | always |
 | `script` | always; its relay serves the items on both the script version's list and the workflow version's list (plus the script basic set) |
-| `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
+| `set_ha_role` | `steward:write-config` is on the list |
+| `move_resource_to_cluster` | `steward:write-config` (the device half) and `cluster:write-policy` (the cluster-policies write) are on the list |
 | `workflow`, `composite`, `error_workflow` | `workflow:execute` is on the list; the child workflow runs under its own version's list |
 | `query_ring_health` | `steward:list` is on the list |
-| `task`, `http`, `api`, `webhook`, `notify`, `approval` | a person set a list on the version (any list, an empty one too) |
+| `task` | `workflow:run-module` is on the list |
+| `http`, `api`, `webhook` | `workflow:call-external` is on the list |
+| `notify` | `workflow:notify` is on the list |
+| `approval` | `workflow:create-approval` is on the list |
 
 A version whose list nobody set is **received**: it came from git sync, an MSP share-down or an import, or was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A version an MSP shares down runs under the list the MSP set on it; only the owner tenant sets the list, and a client tenant can read it. Every permission you add must be one you hold; items already on the list may stay. Setting the list needs a presence tap.
 
@@ -338,7 +342,7 @@ When the resolved host belongs to exactly one cluster, `--cluster` is optional.
 When it belongs to more than one cluster, `--cluster` is required to name which
 cluster the VM should be promoted into.
 
-The template's `set_ha_role` and `move_resource_to_cluster` steps need `steward:write-config`. After it saves the template version, `cfg workflow promote-hv-role` puts `steward:write-config` on that version's [permission list](#workflow-version-permissions) (keeping any items already on it) before it starts the run, so you need `steward:write-config` yourself and confirm a presence tap. When the list already holds it, nothing changes; otherwise cfg prints the items it added. cfg refuses, and runs nothing, when the stored version does not hold exactly the template content it saved (another change to the same version) or when the workflow name no longer resolves to that version.
+The template's `set_ha_role` step needs `steward:write-config`, and its `move_resource_to_cluster` step needs `steward:write-config` and `cluster:write-policy`. After it saves the template version, `cfg workflow promote-hv-role` puts both on that version's [permission list](#workflow-version-permissions) (keeping any items already on it) before it starts the run, so you need both permissions yourself and confirm a presence tap. When the list already holds them, nothing changes; otherwise cfg prints the items it added. cfg refuses, and runs nothing, when the stored version does not hold exactly the template content it saved (another change to the same version) or when the workflow name no longer resolves to that version.
 
 On success, prints the execution ID and status, which can be observed with:
 

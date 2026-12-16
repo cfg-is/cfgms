@@ -128,6 +128,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--clear-grant`, the SETUP GRANT column) and the web console. A create, update or claim body that
   still sends `setup_grant` is refused `400` `removed_field`; a trigger stored with one loads with
   the field ignored (Epic #6900).
+- The six workflow step kinds that had no permission now need one on the workflow version's
+  permission list, replacing the open row (refused when received, allowed when edited): `task`
+  needs `workflow:run-module`; `http`, `api` and `webhook` need `workflow:call-external`; `notify`
+  needs `workflow:notify`; `approval` needs `workflow:create-approval`; and
+  `move_resource_to_cluster` needs `cluster:write-policy` as well as `steward:write-config`. The
+  five ids are registry permissions an editor must hold to put them on a list. An edited version
+  that ran these steps under an empty or narrow list is now refused until a person adds them; no
+  default role in the stored role catalog held any workflow permission, so none changes, and
+  accounts and API keys gain the ids only when granted. `cfg workflow promote-hv-role` now puts
+  `cluster:write-policy` on its version's list too.
 - A script run's relay serves exactly its content's permission list, decided when its command is
   dispatched: a run outside a workflow (a direct library run, an automation grant's script run)
   gets the script version's list; every workflow script step (plain, published or grant-started)

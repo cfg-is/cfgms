@@ -100,3 +100,18 @@ func findDefaultRole(id string) *common.Role {
 	}
 	return nil
 }
+
+// The workflow step permissions (workflow:run-module and the other four of Epic #6900)
+// are ids of the controller's permission registry, held by accounts and API keys. The
+// stored role catalog (DefaultRoles) names none of them and never named workflow:write
+// or workflow:execute either, so no default role needs them added.
+func TestDefaultRolesHoldNoWorkflowStepPermission(t *testing.T) {
+	step := map[string]bool{"workflow:run-module": true, "workflow:call-external": true,
+		"workflow:notify": true, "workflow:create-approval": true, "cluster:write-policy": true,
+		"workflow:write": true, "workflow:execute": true}
+	for _, role := range DefaultRoles {
+		for _, id := range role.PermissionIds {
+			assert.False(t, step[id], "role %s holds %s", role.Id, id)
+		}
+	}
+}

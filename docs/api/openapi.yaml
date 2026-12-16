@@ -4244,12 +4244,13 @@ paths:
         ancestors share down; a shared version is the pinned version only). set_by
         and set_at are present only for state edited and not for a version held
         through a share. A run of the version never does more than its list: control
-        flow and script steps always run; set_ha_role and move_resource_to_cluster
-        need steward:write-config; workflow, composite and error_workflow need
-        workflow:execute (the child runs under its own list); query_ring_health needs
-        steward:list; task, http, api, webhook, notify and approval run only when a
-        person set a list (state edited). A received version runs script steps and
-        control flow only.
+        flow and script steps always run; set_ha_role needs steward:write-config;
+        move_resource_to_cluster needs steward:write-config and cluster:write-policy;
+        workflow, composite and error_workflow need workflow:execute (the child runs
+        under its own list); query_ring_health needs steward:list; task needs
+        workflow:run-module; http, api and webhook need workflow:call-external; notify
+        needs workflow:notify; approval needs workflow:create-approval. A received
+        version runs script steps and control flow only.
       operationId: getWorkflowVersionPermissions
       tags:
         - Workflows

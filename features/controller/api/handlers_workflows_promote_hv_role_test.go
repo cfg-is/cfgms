@@ -76,11 +76,11 @@ func TestPromoteHVRoleTemplate_CreateAndExecute_AgainstRealController(t *testing
 			"(pre-fix: 400 from validateGenericRequest on description charset): %s", createRec.Body.String())
 
 	// As `cfg workflow promote-hv-role` does after the create: a person in the tenant
-	// who holds steward:write-config puts it on the saved version's list (presence
+	// who holds steward:write-config and cluster:write-policy puts them on the saved version's list (presence
 	// tap), since its set_ha_role and move_resource_to_cluster steps need it.
 	person := &Principal{ID: "hv-admin", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
 		TenantID: "test-tenant", AccountBound: true,
-		Permissions: []string{"workflow:read", "workflow:write", "steward:write-config"}}
+		Permissions: []string{"workflow:read", "workflow:write", "steward:write-config", "cluster:write-policy"}}
 	permsPath := "/api/v1/workflows/" + wf.Name + "/versions/" + wf.Version + "/permissions"
 	getReq := withPrincipal(httptest.NewRequest(http.MethodGet, permsPath, nil), person)
 	current := wfPermsView(t, serveOnRoute(server, http.MethodGet, wfPermsRoute, "workflow", "read",
@@ -94,13 +94,13 @@ func TestPromoteHVRoleTemplate_CreateAndExecute_AgainstRealController(t *testing
 	require.NoError(t, err)
 	require.Equal(t, postedHash, current.ContentHash, "the stored version holds exactly what was posted")
 	putReq := httptest.NewRequest(http.MethodPut, permsPath,
-		strings.NewReader(permsBody(t, current.ApprovalHash, current.Revision, "steward:write-config")))
+		strings.NewReader(permsBody(t, current.ApprovalHash, current.Revision, "cluster:write-policy", "steward:write-config")))
 	putReq.Header.Set("Content-Type", "application/json")
 	putReq = withPrincipal(putReq, person)
 	putReq.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, person.ID, putReq, "workflow:write"))
 	set := wfPermsView(t, serveOnRoute(server, http.MethodPut, wfPermsRoute, "workflow", "write",
 		http.HandlerFunc(server.handlePutWorkflowVersionPermissions), putReq))
-	require.Equal(t, []string{"steward:write-config"}, set.Items)
+	require.Equal(t, []string{"cluster:write-policy", "steward:write-config"}, set.Items)
 
 	variables := map[string]interface{}{
 		"vm_name":      "test-vm",

@@ -183,21 +183,89 @@ func TestStepPermissionTable_Rows(t *testing.T) {
 		assert.Equal(t, stepRuleControlFlow, stepPermissionTable[st].kind, "%s is control flow", st)
 	}
 	assert.Equal(t, stepRuleScript, stepPermissionTable[StepTypeScript].kind)
-	want := map[StepType]string{
-		StepTypeSetHARole:             "steward:write-config",
-		StepTypeMoveResourceToCluster: "steward:write-config",
-		StepTypeWorkflow:              "workflow:execute",
-		StepTypeComposite:             "workflow:execute",
-		StepTypeErrorWorkflow:         "workflow:execute",
-		StepTypeQueryRingHealth:       "steward:list",
+	want := map[StepType][]string{
+		StepTypeSetHARole:             {"steward:write-config"},
+		StepTypeMoveResourceToCluster: {"steward:write-config", "cluster:write-policy"},
+		StepTypeWorkflow:              {"workflow:execute"},
+		StepTypeComposite:             {"workflow:execute"},
+		StepTypeErrorWorkflow:         {"workflow:execute"},
+		StepTypeQueryRingHealth:       {"steward:list"},
+		StepTypeTask:                  {"workflow:run-module"},
+		StepTypeHTTP:                  {"workflow:call-external"},
+		StepTypeAPI:                   {"workflow:call-external"},
+		StepTypeWebhook:               {"workflow:call-external"},
+		StepTypeNotify:                {"workflow:notify"},
+		StepTypeApproval:              {"workflow:create-approval"},
 	}
-	for st, perm := range want {
-		assert.Equal(t, stepPermissionRule{kind: stepRulePermission, permission: perm}, stepPermissionTable[st], "%s", st)
+	for st, perms := range want {
+		assert.Equal(t, stepPermissionRule{kind: stepRulePermission, permissions: perms}, stepPermissionTable[st], "%s", st)
 	}
-	for _, st := range []StepType{StepTypeTask, StepTypeHTTP, StepTypeAPI, StepTypeWebhook, StepTypeNotify, StepTypeApproval} {
-		assert.Equal(t, stepRuleOpen, stepPermissionTable[st].kind, "%s is an open row", st)
+	// Every step kind is control flow, the script step or a permission row: no open row.
+	for st, rule := range stepPermissionTable {
+		assert.Contains(t, []stepRuleKind{stepRuleControlFlow, stepRuleScript, stepRulePermission}, rule.kind, "%s", st)
+		if rule.kind == stepRulePermission {
+			assert.NotEmpty(t, rule.permissions, "%s names no permission", st)
+		}
 	}
-	assert.Equal(t, []string{"steward:list", "steward:write-config", "workflow:execute"}, StepPermissionIDs())
+	assert.Equal(t, []string{"cluster:write-policy", "steward:list", "steward:write-config", "workflow:call-external",
+		"workflow:create-approval", "workflow:execute", "workflow:notify", "workflow:run-module"}, StepPermissionIDs())
+}
+
+// Every newly mapped step kind is refused when its permission is not on the edited
+// version's list (a list holding every other permission) and admitted when it is.
+// move_resource_to_cluster needs both of its permissions.
+func TestStepPermissions_NewPermissionsGateTheirStepKinds(t *testing.T) {
+	cases := []struct {
+		name string
+		step StepType
+		need []string
+	}{
+		{"task", StepTypeTask, []string{"workflow:run-module"}},
+		{"http", StepTypeHTTP, []string{"workflow:call-external"}},
+		{"api", StepTypeAPI, []string{"workflow:call-external"}},
+		{"webhook", StepTypeWebhook, []string{"workflow:call-external"}},
+		{"notify", StepTypeNotify, []string{"workflow:notify"}},
+		{"approval", StepTypeApproval, []string{"workflow:create-approval"}},
+		{"move", StepTypeMoveResourceToCluster, []string{"steward:write-config", "cluster:write-policy"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lists := newPermsLists()
+			e, _ := newPermsEngine(t, lists)
+			wf := Workflow{Name: "w-" + tc.name, Steps: []Step{{Name: "act", Type: tc.step}}}
+
+			// A received version refuses it.
+			_, err := runVersion(e, storedVersion(wf))
+			assert.ErrorIs(t, err, ErrStepNotPermitted)
+
+			// An edited list holding everything but one required permission refuses it,
+			// naming that permission.
+			for _, missing := range tc.need {
+				var items []string
+				for _, id := range StepPermissionIDs() {
+					if id != missing {
+						items = append(items, id)
+					}
+				}
+				lists.set(permsTestTenant, wf.Name, "1.0.0", items...)
+				_, err = runVersion(e, storedVersion(wf))
+				var refusal *StepPermissionError
+				require.ErrorAs(t, err, &refusal, "without %s", missing)
+				assert.Equal(t, missing, refusal.Permission)
+			}
+
+			// An empty list a person set no longer lets it through.
+			lists.set(permsTestTenant, wf.Name, "1.0.0")
+			_, err = runVersion(e, storedVersion(wf))
+			assert.ErrorIs(t, err, ErrStepNotPermitted)
+
+			// With exactly the required permissions it is admitted.
+			lists.set(permsTestTenant, wf.Name, "1.0.0", tc.need...)
+			exec, err := runVersion(e, storedVersion(wf))
+			require.NoError(t, err)
+			waitForTerminal(t, e, exec.ID)
+		})
+	}
 }
 
 func TestStepPermissions_ReceivedRunsOnlyScriptAndControlFlow(t *testing.T) {
@@ -252,23 +320,6 @@ func TestStepPermissions_EditedListDecides(t *testing.T) {
 	hash, err := CanonicalWorkflowHash(vw)
 	require.NoError(t, err)
 	assert.Contains(t, lists.hashes, hash)
-}
-
-func TestStepPermissions_OpenRowRunsOnlyWhenEdited(t *testing.T) {
-	lists := newPermsLists()
-	e, _ := newPermsEngine(t, lists)
-	wf := Workflow{Name: "fetch", Steps: []Step{{Name: "call", Type: StepTypeHTTP, HTTP: &HTTPConfig{URL: "https://203.0.113.1/x", Method: "GET"}}}}
-
-	_, err := runVersion(e, storedVersion(wf))
-	var refusal *StepPermissionError
-	require.ErrorAs(t, err, &refusal, "a received version refuses an http step")
-	assert.Equal(t, StepTypeHTTP, refusal.Type)
-	assert.Empty(t, refusal.Permission)
-
-	// An empty list a person set is an edited version: the open row runs as before.
-	lists.set(permsTestTenant, "fetch", "1.0.0")
-	_, err = runVersion(e, storedVersion(wf))
-	assert.NoError(t, err)
 }
 
 func TestStepPermissions_NestedStepsAreWalked(t *testing.T) {
@@ -424,7 +475,7 @@ func TestStepPermissions_ResumeReadsTheListAgain(t *testing.T) {
 		gateStep("gate", time.Hour),
 		haRoleStep("after"),
 	}})
-	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config")
+	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config", "workflow:create-approval")
 
 	// The run is admitted with the list; the person narrows it while the run waits.
 	exec, err := e.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
@@ -452,7 +503,7 @@ func TestStepPermissions_ResumeWithListCompletes(t *testing.T) {
 		WithApprovalStore(h.store), WithContentPermissionLookup(lists.lookup))
 	t.Cleanup(e.Shutdown)
 	vw := storedVersion(Workflow{Name: "gated", Steps: []Step{gateStep("gate", time.Hour), haRoleStep("after")}})
-	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config")
+	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config", "workflow:create-approval")
 
 	exec, err := e.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
 	require.NoError(t, err)
@@ -555,7 +606,7 @@ func TestStepPermissions_ResumeRefusesAChangedCheckpoint(t *testing.T) {
 		WithApprovalStore(h.store), WithContentPermissionLookup(lists.lookup))
 	t.Cleanup(e.Shutdown)
 	vw := storedVersion(Workflow{Name: "gated", Steps: []Step{gateStep("gate", time.Hour), haRoleStep("after")}})
-	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config")
+	lists.set(approvalTestTenant, "gated", "1.0.0", "steward:write-config", "workflow:create-approval")
 
 	exec, err := e.ExecuteWorkflow(WithExecutingVersion(tenantCtx(), vw), vw.Workflow, nil)
 	require.NoError(t, err)
