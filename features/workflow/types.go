@@ -423,6 +423,12 @@ type WorkflowExecution struct {
 	// from the verified version, never from Variables or a step's Config.
 	PublishedScripts []ScriptBinding `json:"-"`
 
+	// RunInputs are the admitted values of the run inputs the execution's script steps
+	// read (RunInputSnapshot), taken at start and restored on approval resume. A run
+	// step reads its targets and parameter values only from here, never from the
+	// variables, which any step can set. Nil when no script step reads run inputs.
+	RunInputs map[string]interface{} `json:"-"`
+
 	// stepPerms is the permission list of the version the run is, resolved by the
 	// engine at start and again at resume (step_permissions.go). It is never
 	// persisted; nil follows the received rule.

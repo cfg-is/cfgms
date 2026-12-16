@@ -218,7 +218,8 @@ var permissionAssurance = map[string]Requirement{
 		Min:                 session.AssuranceStrong,
 		RequireUserPresence: true,
 		PresenceExemptRoutes: []string{"GET /api/v1/scripts", "GET /api/v1/scripts/{id}",
-			"GET /api/v1/scripts/{id}/versions/{version}/permissions"},
+			"GET /api/v1/scripts/{id}/versions/{version}/permissions",
+			"GET /api/v1/scripts/{id}/versions/{version}/run-workflow"},
 	},
 	// script:publish: POST /scripts and POST /scripts/{id}/versions add a version to
 	// the caller's tenant library. Every route under it takes a tap, none is exempt.
@@ -315,8 +316,11 @@ var permissionAssurance = map[string]Requirement{
 	// principals are never asked for presence, as with installer:upload). A script step runs
 	// outside an automation grant only from a version a human published (workflow:publish).
 	// workflow:read is unchanged.
-	"workflow:write":   {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true},
-	"workflow:execute": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true},
+	"workflow:write": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true},
+	// DELETE /runs/{run_id} cancels the run a workflow execution started (Epic #6900):
+	// it stops work rather than starting it, as under steward:execute-scripts.
+	"workflow:execute": {Min: session.AssuranceStrong, RequireUserPresence: true, AllowMachine: true,
+		PresenceExemptRoutes: []string{"DELETE /api/v1/runs/{run_id}"}},
 
 	// A trigger is a persistent way to run a workflow later without the person present, so
 	// creating, re-targeting, re-scheduling, enabling or manually running one takes the same

@@ -52,6 +52,10 @@ type ScriptRun struct {
 	ScriptHash    string
 	// ScriptVersionRequested is the version the caller named; empty means the caller asked for the latest.
 	ScriptVersionRequested string
+	// WorkflowExecutionID and WorkflowName name the workflow execution whose script
+	// step started the run; both are empty for any other run.
+	WorkflowExecutionID string
+	WorkflowName        string
 }
 
 // ScriptRunJob tracks one steward's share of a ScriptRun.

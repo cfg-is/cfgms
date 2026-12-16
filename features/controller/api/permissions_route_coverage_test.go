@@ -29,6 +29,9 @@ import (
 var unresolvedPermissionSites = map[string][]string{
 	// guard(resource, action, h) in registerDirectoryCredentialRoutes.
 	"routes_directory_credentials.go": {"directory:credential-list", "directory:credential-reveal"},
+	// requireRunPermission(scriptAction, workflowAction) in handlers_runs.go: the one-run
+	// routes of routes_runs.go.
+	"handlers_runs.go": {"steward:read-scripts", "steward:execute-scripts", "workflow:read", "workflow:execute"},
 }
 
 // routePermissionIDs returns every permission ID checked through requirePermission in the

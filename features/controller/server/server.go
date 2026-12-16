@@ -2727,6 +2727,7 @@ func (w *apiWiring) wireWorkflow() error {
 		ParamBindings:     s.httpServer.ScriptParamBindings,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
+		Runs:               s.runManager,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -3270,6 +3271,9 @@ type workflowScriptDeps struct {
 	// resume and runs a step only when its permission is on the list. When nil every
 	// run follows the received rule: script steps and control flow only.
 	ContentPermissions workflow.ContentPermissionLookup
+	// Runs records the run a script's one-step workflow starts (its run step), the
+	// run manager a direct run uses. When nil such a step refuses to run.
+	Runs *controllerrun.Manager
 }
 
 // restrictedRunEngineOptions are the engine options that serve restricted
@@ -3290,6 +3294,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	executor.SetParamBindingLookup(deps.ParamBindings)
+	executor.SetRunManager(deps.Runs)
 	return executor
 }
 

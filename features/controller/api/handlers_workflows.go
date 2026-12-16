@@ -68,9 +68,14 @@ type WorkflowHandler struct {
 	// wired from the Server in SetWorkflowHandler; while unset a fan-out is refused.
 	// runStartFn is the one start check of a run (Server.authorizeRunStart), wired from
 	// the Server in SetWorkflowHandler. While unset, no manual run starts (fail closed).
-	runStartFn      func(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal)
-	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
-	fanoutRecheckFn func(r *http.Request, own, target string) bool
+	runStartFn func(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal)
+	// scriptRunContentFn checks that a version saved under the reserved name prefix
+	// workflow.ScriptRunWorkflowPrefix is exactly the one-step workflow of the script
+	// version it names (Server.checkScriptRunContent). While unset, every such save is
+	// refused.
+	scriptRunContentFn func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error
+	fanoutTargetsFn    func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
+	fanoutRecheckFn    func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
 	// process (claimFanoutSlot); it bounds work and holds no data.
 	fanoutsStarting sync.Map
@@ -453,7 +458,41 @@ func (h *WorkflowHandler) refuseScriptAPIKey(w http.ResponseWriter, wf *workflow
 // a stored definition may not carry: a filesystem workflow reference, or a script
 // step that sets an API key field. Create and update call it before storing.
 func (h *WorkflowHandler) refuseUnsupportedDefinition(w http.ResponseWriter, wf *workflow.Workflow) bool {
-	return h.refuseFilesystemWorkflowReference(w, wf) && h.refuseScriptAPIKey(w, wf)
+	return h.refuseFilesystemWorkflowReference(w, wf) && h.refuseScriptAPIKey(w, wf) && h.refuseUndeclaredRunInputs(w, wf)
+}
+
+// refuseUndeclaredRunInputs refuses a definition whose script step reads a run input
+// (target_input, parameter_inputs) that is not a declared input of the workflow
+// (workflow.CheckRunInputSteps), with 400 and the input names in fields.
+func (h *WorkflowHandler) refuseUndeclaredRunInputs(w http.ResponseWriter, wf *workflow.Workflow) bool {
+	inputErr, refused := workflow.AsInputsError(workflow.CheckRunInputSteps(*wf))
+	if refused {
+		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid workflow inputs", "fields": inputErr.Fields})
+	}
+	return !refused
+}
+
+// SetScriptRunContentCheck wires the check of a version saved under the reserved
+// name prefix of a script's one-step workflow (Server.checkScriptRunContent).
+func (h *WorkflowHandler) SetScriptRunContentCheck(check func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error) {
+	h.scriptRunContentFn = check
+}
+
+// admitScriptRunContent refuses a save of a workflow named with the reserved prefix
+// workflow.ScriptRunWorkflowPrefix unless its content is exactly the one-step workflow
+// the named script version builds in the tenant (409 SCRIPT_RUN_WORKFLOW_RESERVED). It
+// writes the response and returns false on refusal.
+func (h *WorkflowHandler) admitScriptRunContent(w http.ResponseWriter, r *http.Request, store *workflow.WorkflowStore, vw *workflow.VersionedWorkflow) bool {
+	if !strings.HasPrefix(vw.Name, workflow.ScriptRunWorkflowPrefix) {
+		return true
+	}
+	if h.scriptRunContentFn != nil && h.scriptRunContentFn(r.Context(), store.TenantID(), vw) == nil {
+		return true
+	}
+	h.sendJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "a workflow named " + workflow.ScriptRunWorkflowPrefix + "<script id> holds only the one-step workflow of that script version; save it with POST /api/v1/scripts/{id}/versions/{version}/run-workflow",
+		"code":  "SCRIPT_RUN_WORKFLOW_RESERVED"})
+	return false
 }
 
 // workflowLastExecution is the most recent run of a workflow in the list summary.
@@ -698,7 +737,7 @@ func (h *WorkflowHandler) handleCreateWorkflow(w http.ResponseWriter, r *http.Re
 	}
 
 	store, ok := h.workflowStoreForRequest(w, r)
-	if !ok {
+	if !ok || !h.admitScriptRunContent(w, r, store, vw) {
 		return
 	}
 	nameForLog := logging.SanitizeLogValue(req.Name)
@@ -891,7 +930,7 @@ func (h *WorkflowHandler) handleUpdateWorkflow(w http.ResponseWriter, r *http.Re
 
 	nameForLog := logging.SanitizeLogValue(name)
 	store, ok := h.workflowStoreForRequest(w, r)
-	if !ok {
+	if !ok || !h.admitScriptRunContent(w, r, store, vw) {
 		return
 	}
 	if err := store.StoreWorkflow(r.Context(), vw); err != nil {
@@ -955,6 +994,10 @@ type ExecuteWorkflowRequest struct {
 	// Inputs are values for the workflow's declared inputs. They are merged
 	// with Variables (an input wins on a name clash) and validated by the engine.
 	Inputs map[string]interface{} `json:"inputs,omitempty"`
+	// Version, when set, is the exact version the caller checked: the run is refused
+	// unless it is the version the request resolves (the latest) and it carries a
+	// Publication, so a client runs exactly the published version it checked.
+	Version string `json:"version,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1007,11 +1050,62 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 		h.sendResolveError(w, name, err)
 		return
 	}
+	if !h.admitRunRequest(w, r, found, &req) {
+		return
+	}
 	run := manualRun{scope: rs, vw: found.Workflow, owner: found.OwnerTenant, share: found.Share}
 	if !h.admitSharedRun(w, r, principal, run) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
+}
+
+// reservedRunInput is the execution variable a run step sets to the run it starts;
+// a caller never supplies it, so a client reading it always reads the step's value.
+const reservedRunInput = "run_id"
+
+// admitRunRequest refuses a request that supplies the reserved run_id as an input or
+// variable (400, as an invalid input), then a version that is not admitted
+// (admitRequestedVersion). It writes the response and returns false on refusal.
+func (h *WorkflowHandler) admitRunRequest(w http.ResponseWriter, r *http.Request, found *workflow.InheritedWorkflow, req *ExecuteWorkflowRequest) bool {
+	if _, supplied := req.suppliedValues()[reservedRunInput]; supplied {
+		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid workflow inputs",
+			"fields": []workflow.InputFieldError{{Field: reservedRunInput, Message: "is reserved"}}})
+		return false
+	}
+	return h.admitRequestedVersion(w, r, found, req.Version)
+}
+
+// admitRequestedVersion refuses a run that names an exact version (version != "")
+// other than the resolved one: 400 INVALID_VERSION for a version that does not
+// parse, 404 VERSION_NOT_FOUND for one the owner does not hold, 409
+// VERSION_NOT_LATEST for one that is not the latest, and 409 VERSION_NOT_PUBLISHED
+// when the latest carries no Publication (the engine verifies the Publication it
+// carries at start). It writes the response and returns false on refusal.
+func (h *WorkflowHandler) admitRequestedVersion(w http.ResponseWriter, r *http.Request, found *workflow.InheritedWorkflow, version string) bool {
+	if version == "" {
+		return true
+	}
+	sv, err := workflow.ParseSemanticVersion(version)
+	switch {
+	case err != nil:
+		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "version is not a semantic version", "code": "INVALID_VERSION"})
+	case found.Workflow.SemanticVersion.String() == sv.String() && found.Workflow.Publication == nil:
+		h.sendJSON(w, http.StatusConflict, map[string]interface{}{"error": "the version is not published", "code": "VERSION_NOT_PUBLISHED"})
+	case found.Workflow.SemanticVersion.String() == sv.String():
+		return true
+	case !h.ownerHoldsVersion(r.Context(), found, *sv):
+		h.sendJSON(w, http.StatusNotFound, map[string]interface{}{"error": "the version is not present", "code": "VERSION_NOT_FOUND"})
+	default:
+		h.sendJSON(w, http.StatusConflict, map[string]interface{}{"error": "the version is not the latest version", "code": "VERSION_NOT_LATEST"})
+	}
+	return false
+}
+
+// ownerHoldsVersion reports whether the tenant that owns found holds version sv of it.
+func (h *WorkflowHandler) ownerHoldsVersion(ctx context.Context, found *workflow.InheritedWorkflow, sv workflow.SemanticVersion) bool {
+	vw, err := workflow.NewWorkflowStore(h.configStore, found.OwnerTenant).GetWorkflow(ctx, found.Workflow.Name, sv)
+	return err == nil && vw != nil
 }
 
 // handleGetWorkflowExecutions handles GET /api/v1/workflows/{id}/executions

@@ -30,6 +30,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -610,4 +611,195 @@ func (s *Server) auditWorkflowPublish(ctx context.Context, tenantID string, sign
 		}).
 		Details(softwareAuthenticatorAuditDetails(signer, signingCredential))
 	return s.auditManager.RecordEvent(ctx, b)
+}
+
+// Run now of a library script is a trigger of its published one-step workflow (Epic
+// #6900): workflow.BuildScriptRunWorkflow builds the workflow version of one script
+// version, POST /scripts/{id}/versions/{version}/run-workflow saves it, a person who
+// may publish publishes it through the publish ceremony above, its permission list is
+// set through PUT /workflows/{id}/versions/{version}/permissions, and a run is POST
+// /workflows/{id}/execute with the exact version and the run inputs.
+
+// Run-workflow states of GET /scripts/{id}/versions/{version}/run-workflow.
+const (
+	runWorkflowMissing   = "missing"   // no version of the one-step workflow is saved
+	runWorkflowSaved     = "saved"     // saved, not published (or its Publication no longer verifies)
+	runWorkflowPublished = "published" // saved, published, and its Publication binds the script version as it is now
+	runWorkflowStale     = "stale"     // saved, but the script version changed since it was built or published
+	runWorkflowForeign   = "foreign"   // the workflow name is held by an ancestor tenant (not named)
+)
+
+// ScriptRunWorkflowResponse is the state of a script version's one-step workflow.
+type ScriptRunWorkflowResponse struct {
+	State           string `json:"state"`
+	WorkflowID      string `json:"workflow_id"`
+	WorkflowVersion string `json:"workflow_version"`
+	// ContentHash is the canonical hash of the workflow version built from the script
+	// version now; a saved version with another hash is stale.
+	ContentHash string `json:"content_hash"`
+	// MayPublish is whether the caller may publish in the tenant right now.
+	MayPublish bool `json:"may_publish"`
+}
+
+// scriptRunWorkflow is a script version and the one-step workflow built from it, in
+// the tenant whose library holds the script.
+type scriptRunWorkflow struct {
+	h      *WorkflowHandler
+	rs     workflowRunScope
+	vs     *script.VersionedScript
+	built  *workflow.VersionedWorkflow
+	hash   string
+	stored *workflow.VersionedWorkflow
+}
+
+// loadScriptRunWorkflow reads the script version the URL names from the library of
+// the tenant the request acts in and builds its one-step workflow. It writes the
+// response and returns false when the request is refused.
+func (s *Server) loadScriptRunWorkflow(w http.ResponseWriter, r *http.Request) (*scriptRunWorkflow, bool) {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	if h == nil || h.engine == nil || h.configStore == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "workflow engine not available", "WORKFLOW_UNAVAILABLE")
+		return nil, false
+	}
+	req := postRunScriptRequest{ScriptID: mux.Vars(r)["id"], ScriptVersion: mux.Vars(r)["version"]}
+	if !isExactScriptVersion(req.ScriptVersion) {
+		s.writeInvalidRunScriptVersion(w, req.ScriptID, req.ScriptVersion)
+		return nil, false
+	}
+	rs, ok := h.runScopeForRequest(w, r, workflowTargetRefusedAuditAction)
+	if !ok {
+		return nil, false
+	}
+	vs, ok := s.readRunScript(w, rs.tenant, &req)
+	if !ok {
+		return nil, false
+	}
+	return s.buildScriptRunWorkflow(w, r, h, rs, vs)
+}
+
+// buildScriptRunWorkflow builds vs's one-step workflow and reads the version of it the
+// tenant holds, if any.
+func (s *Server) buildScriptRunWorkflow(w http.ResponseWriter, r *http.Request, h *WorkflowHandler, rs workflowRunScope, vs *script.VersionedScript) (*scriptRunWorkflow, bool) {
+	built, err := workflow.BuildScriptRunWorkflow(vs)
+	if err != nil {
+		s.logger.Warn("Script run workflow refused", "script_id", logging.SanitizeLogValue(vs.Metadata.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusUnprocessableEntity, "the script version cannot be run as a workflow", "SCRIPT_NOT_RUNNABLE")
+		return nil, false
+	}
+	hash, err := workflow.CanonicalWorkflowHash(built)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusUnprocessableEntity, "the script version cannot be run as a workflow", "SCRIPT_NOT_RUNNABLE")
+		return nil, false
+	}
+	rw := &scriptRunWorkflow{h: h, rs: rs, vs: vs, built: built, hash: hash}
+	rw.stored, _ = workflow.NewWorkflowStore(h.configStore, rs.tenant).GetWorkflow(r.Context(), built.Name, built.SemanticVersion)
+	return rw, true
+}
+
+// runWorkflowState decides the state of the one-step workflow (see the runWorkflow*
+// states). A foreign state does not name the ancestor that holds the name.
+func (s *Server) runWorkflowState(ctx context.Context, rw *scriptRunWorkflow) string {
+	if rw.stored == nil {
+		found, err := rw.h.resolveWorkflow(ctx, rw.rs, rw.built.Name)
+		if err == nil && found.OwnerTenant != rw.rs.tenant {
+			return runWorkflowForeign
+		}
+		return runWorkflowMissing
+	}
+	if storedHash, err := workflow.CanonicalWorkflowHash(rw.stored); err != nil || storedHash != rw.hash {
+		return runWorkflowStale
+	}
+	if _, err := s.publishedContentHash(ctx, rw.rs.tenant, rw.stored); err != nil {
+		return runWorkflowSaved
+	}
+	b, bound := workflow.FindScriptBinding(rw.stored.Publication.ScriptBindings, rw.vs.Metadata.ID, rw.built.Version)
+	if !bound || b.ApprovalHash != script.ScriptApprovalHash(rw.rs.tenant, rw.vs) {
+		return runWorkflowStale
+	}
+	return runWorkflowPublished
+}
+
+// runWorkflowResponse is the state of rw for the caller.
+func (s *Server) runWorkflowResponse(r *http.Request, rw *scriptRunWorkflow) ScriptRunWorkflowResponse {
+	resp := ScriptRunWorkflowResponse{State: s.runWorkflowState(r.Context(), rw), WorkflowID: rw.built.Name,
+		WorkflowVersion: rw.built.Version, ContentHash: rw.hash}
+	if p, ok := r.Context().Value(principalContextKey).(*Principal); ok && p.AccountBound {
+		acct, err := s.getAccountByID(r.Context(), p.ID)
+		resp.MayPublish = err == nil && s.accountHoldsWorkflowPublish(r.Context(), acct, rw.rs.tenant)
+	}
+	return resp
+}
+
+// handleGetScriptRunWorkflow handles GET /api/v1/scripts/{id}/versions/{version}/run-workflow:
+// the state of the script version's one-step workflow in the tenant the request acts in.
+func (s *Server) handleGetScriptRunWorkflow(w http.ResponseWriter, r *http.Request) {
+	rw, ok := s.loadScriptRunWorkflow(w, r)
+	if !ok {
+		return
+	}
+	s.writeSuccessResponse(w, s.runWorkflowResponse(r, rw))
+}
+
+// handlePostScriptRunWorkflow handles POST /api/v1/scripts/{id}/versions/{version}/run-workflow:
+// it saves the one-step workflow version built from the script version in the
+// caller's own tenant (workflow:write). A version already saved with the same content
+// is kept as it is, Publication included; a stale one is replaced and must be
+// published again. A name an ancestor holds is not saved (409 RUN_WORKFLOW_FOREIGN).
+// Saving never publishes.
+func (s *Server) handlePostScriptRunWorkflow(w http.ResponseWriter, r *http.Request) {
+	rw, ok := s.loadScriptRunWorkflow(w, r)
+	if !ok {
+		return
+	}
+	switch s.runWorkflowState(r.Context(), rw) {
+	case runWorkflowForeign:
+		s.writeErrorResponse(w, http.StatusConflict, "an ancestor tenant holds this workflow name", "RUN_WORKFLOW_FOREIGN")
+		return
+	case runWorkflowMissing, runWorkflowStale:
+		if rw.rs.targeted {
+			s.writeErrorResponse(w, http.StatusForbidden, "the one-step workflow is saved in the caller's own tenant only", "FORBIDDEN")
+			return
+		}
+		if err := workflow.NewWorkflowStore(rw.h.configStore, rw.rs.tenant).StoreWorkflow(r.Context(), rw.built); err != nil {
+			s.logger.Error("Failed to save script run workflow", "script_id", logging.SanitizeLogValue(rw.vs.Metadata.ID),
+				"error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "failed to save the workflow", "INTERNAL_ERROR")
+			return
+		}
+		rw.stored = rw.built
+	}
+	s.writeSuccessResponse(w, s.runWorkflowResponse(r, rw))
+}
+
+// checkScriptRunContent reports whether vw, saved in tenantID under a name with the
+// reserved prefix workflow.ScriptRunWorkflowPrefix, is exactly the one-step workflow
+// the script version it names (script id from the name, version from vw) builds in
+// that tenant's library: same canonical content hash. Anything else (another step,
+// another script, an edited input) is an error.
+func (s *Server) checkScriptRunContent(_ context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+	id := strings.TrimPrefix(vw.Name, workflow.ScriptRunWorkflowPrefix)
+	version := vw.SemanticVersion.String()
+	resolver, ok := s.scriptRepo.(script.TenantScriptResolver)
+	if !ok || !scriptRefCanExist(id, version) {
+		return errors.New("the named script version cannot be read")
+	}
+	vs, err := resolver.GetForTenant(tenantID, id, version)
+	if err != nil {
+		return err
+	}
+	built, err := workflow.BuildScriptRunWorkflow(vs)
+	if err != nil {
+		return err
+	}
+	want, err := workflow.CanonicalWorkflowHash(built)
+	if err != nil {
+		return err
+	}
+	if got, err := workflow.CanonicalWorkflowHash(vw); err != nil || got != want {
+		return errors.New("the content is not the script version's one-step workflow")
+	}
+	return nil
 }

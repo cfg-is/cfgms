@@ -98,12 +98,18 @@ func (f *publishFixture) principal(t *testing.T, tenant string) *Principal {
 // call invokes publish/begin or publish/finish as the fixture account.
 func (f *publishFixture) call(t *testing.T, step, version, sessID, tenant string, body *bytes.Reader) *httptest.ResponseRecorder {
 	t.Helper()
+	return f.callNamed(t, "publish-wf", step, version, sessID, tenant, body)
+}
+
+// callNamed is call for the workflow named name.
+func (f *publishFixture) callNamed(t *testing.T, name, step, version, sessID, tenant string, body *bytes.Reader) *httptest.ResponseRecorder {
+	t.Helper()
 	if body == nil {
 		body = bytes.NewReader(nil)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/workflows/publish-wf/versions/"+version+"/publish/"+step, body)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/workflows/"+name+"/versions/"+version+"/publish/"+step, body)
 	req = withPrincipal(req, f.principal(t, tenant))
-	req = mux.SetURLVars(req, map[string]string{"id": "publish-wf", "version": version})
+	req = mux.SetURLVars(req, map[string]string{"id": name, "version": version})
 	req = req.WithContext(context.WithValue(req.Context(), webSessionIDContextKey, sessID))
 	rec := httptest.NewRecorder()
 	if step == "begin" {
@@ -116,7 +122,12 @@ func (f *publishFixture) call(t *testing.T, step, version, sessID, tenant string
 
 func (f *publishFixture) begin(t *testing.T, version, sessID string) string {
 	t.Helper()
-	rec := f.call(t, "begin", version, sessID, publishTenant, nil)
+	return f.beginNamed(t, "publish-wf", version, sessID)
+}
+
+func (f *publishFixture) beginNamed(t *testing.T, name, version, sessID string) string {
+	t.Helper()
+	rec := f.callNamed(t, name, "begin", version, sessID, publishTenant, nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp struct {
 		Data WorkflowPublishBeginResponse `json:"data"`
@@ -134,10 +145,16 @@ func (f *publishFixture) assertion(t *testing.T, challenge string, flags byte) *
 // publish runs a full begin and finish and returns the finish response.
 func (f *publishFixture) publish(t *testing.T, version string) *httptest.ResponseRecorder {
 	t.Helper()
+	return f.publishNamed(t, "publish-wf", version)
+}
+
+// publishNamed runs a full begin and finish of the workflow named name.
+func (f *publishFixture) publishNamed(t *testing.T, name, version string) *httptest.ResponseRecorder {
+	t.Helper()
 	f.nextSess++
 	sess := "publish-sess-" + string(rune('a'+f.nextSess))
-	challenge := f.begin(t, version, sess)
-	return f.call(t, "finish", version, sess, publishTenant, f.assertion(t, challenge, 0x05))
+	challenge := f.beginNamed(t, name, version, sess)
+	return f.callNamed(t, name, "finish", version, sess, publishTenant, f.assertion(t, challenge, 0x05))
 }
 
 func (f *publishFixture) stored(t *testing.T, version string) *workflow.VersionedWorkflow {

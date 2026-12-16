@@ -100,6 +100,8 @@ type approvalCheckpoint struct {
 	// the resume reads the list again; the list itself is never kept. A checkpoint
 	// without it resumes under the received rule.
 	PermissionSource *stepPermsSource `json:"permission_source,omitempty"`
+	// RunInputs is the execution's admitted run-input snapshot, restored on resume.
+	RunInputs map[string]interface{} `json:"run_inputs,omitempty"`
 }
 
 func approvalID(executionID, stepID string) string {
@@ -181,6 +183,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		CompletedStepIDs: completed,
 		StartTime:        execution.StartTime,
 		RunRecord:        copyRunRecord(execution.Record),
+		RunInputs:        execution.RunInputs,
 		PermissionSource: stepPermsSourceOf(execution),
 	})
 	if err != nil {
@@ -351,6 +354,7 @@ func (e *Engine) restoredExecution(rec *business.WorkflowApproval, cp *approvalC
 		WorkflowName: cp.Workflow.Name,
 		TenantID:     rec.TenantID,
 		Record:       copyRunRecord(cp.RunRecord),
+		RunInputs:    cp.RunInputs,
 		Status:       StatusPending,
 		StartTime:    cp.StartTime,
 		StepResults:  cp.StepResults,
