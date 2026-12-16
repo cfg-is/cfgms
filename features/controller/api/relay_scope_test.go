@@ -44,6 +44,9 @@ type relayScopeEnv struct {
 	handler  *RelayHandler
 	routed   atomic.Int64
 	stewards map[string]string // tenant ID -> steward ID
+	// origins is, per run tenant, the origin of the runs whose grants the env
+	// records: a person who may run workflows there (Epic #6900).
+	origins map[string]business.RunOrigin
 }
 
 func newRelayScopeEnv(t *testing.T) *relayScopeEnv {
@@ -52,7 +55,8 @@ func newRelayScopeEnv(t *testing.T) *relayScopeEnv {
 	seedTenantTree(t, srv)
 	srv.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
 
-	env := &relayScopeEnv{srv: srv, cp: &recordingControlPlane{}, runs: newRelayRunManager(t), stewards: map[string]string{}}
+	env := &relayScopeEnv{srv: srv, cp: &recordingControlPlane{}, runs: newRelayRunManager(t), stewards: map[string]string{},
+		origins: map[string]business.RunOrigin{}}
 	for _, tenantID := range []string{testRootTenantID, "msp-a", "client-1", "msp-b", "msp-ab"} {
 		env.stewards[tenantID] = registerStewardInTenant(t, srv.controllerService, tenantID,
 			map[string]string{"hostname": "relay-scope-" + tenantID, "os": "linux"})
@@ -65,7 +69,25 @@ func newRelayScopeEnv(t *testing.T) *relayScopeEnv {
 	})
 	env.handler = NewRelayHandler(env.cp, env.runs, counting, nil, logging.NewNoopLogger())
 	env.handler.SetRunPermissionFilter(srv)
+	env.handler.SetRunOriginChecker(srv)
 	return env
+}
+
+// originIn is the origin of a run in tenantID: a person of tenantID who may run
+// workflows there, created on first use.
+func (e *relayScopeEnv) originIn(t *testing.T, tenantID string) business.RunOrigin {
+	t.Helper()
+	if o, ok := e.origins[tenantID]; ok {
+		return o
+	}
+	username := "relay-runner-" + strings.ReplaceAll(tenantID, "/", "-")
+	rec := postAccount(t, e.srv, testAdminPrincipal(), AccountRequest{
+		Username: username, TenantID: tenantID, Permissions: []string{"workflow:execute"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	o := business.RunOrigin{Kind: business.RunOriginPerson, ID: testAccountID(t, e.srv, username)}
+	e.origins[tenantID] = o
+	return o
 }
 
 // wireLikeProduction hands the tenant manager's own ancestry method to the
@@ -100,7 +122,7 @@ func (e *relayScopeEnv) wireLikeProduction(t *testing.T) {
 
 func (e *relayScopeEnv) grant(t *testing.T, device, tenantID, exec string, scope []string) {
 	t.Helper()
-	require.NoError(t, e.runs.CreateGrant(device, tenantID, exec, scope, time.Hour))
+	require.NoError(t, e.runs.CreateGrant(device, tenantID, exec, scope, time.Hour, e.originIn(t, tenantID)))
 }
 
 // relayResult is the relay_response the handler sent for one relay_request.

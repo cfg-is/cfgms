@@ -281,8 +281,9 @@ func rootTenantCallers() []*Principal {
 func (f *manualRunFixture) rootTenantRunners(t *testing.T) []*Principal {
 	t.Helper()
 	callers := rootTenantCallers()
-	for _, p := range callers {
+	for i, p := range callers {
 		if !p.AccountBound {
+			callers[i] = f.mintedKey(t, p)
 			continue
 		}
 		rec := postAccount(t, f.srv, testAdminPrincipal(), AccountRequest{
@@ -292,6 +293,18 @@ func (f *manualRunFixture) rootTenantRunners(t *testing.T) []*Principal {
 		p.ID = testAccountID(t, f.srv, p.Name)
 	}
 	return callers
+}
+
+// mintedKey is p, an API key principal, backed by a stored key with p's tenant and
+// permissions: a running run re-reads the key that started it (Epic #6900), so a run
+// started by a key with no record stops at its first step.
+func (f *manualRunFixture) mintedKey(t *testing.T, p *Principal) *Principal {
+	t.Helper()
+	key, err := f.srv.generateEphemeralKey(p.Name, p.Permissions, time.Hour, p.TenantID)
+	require.NoError(t, err)
+	c := *p
+	c.ID = key.ID
+	return &c
 }
 
 // sixRoutes are the read and run routes for workflow "slow" and execution execID.
@@ -428,6 +441,11 @@ func TestManualRun_MSPOperatorRunsMSPWorkflowInClientTenant(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newManualRunFixture(t)
+			var origin *business.RunOrigin
+			if caller.Channel == AuthChannelAPIKey {
+				caller = f.mintedKey(t, caller)
+				origin = &business.RunOrigin{Kind: business.RunOriginAPIKey, ID: caller.ID}
+			}
 			f.store(t, mrMSP, "patch", "1.0.0")
 			f.store(t, mrMSP, "patch", "1.2.0")
 
@@ -441,9 +459,13 @@ func TestManualRun_MSPOperatorRunsMSPWorkflowInClientTenant(t *testing.T) {
 				wantKind = workflow.RunInitiatorAPIKey
 			}
 			require.NotNil(t, ex.Record)
+			if origin != nil && ex.Record.Origin != nil {
+				assert.False(t, ex.Record.Origin.StartedAt.IsZero(), "the origin records when the run started")
+				origin.StartedAt = ex.Record.Origin.StartedAt
+			}
 			assert.Equal(t, workflow.RunRecord{
 				StartedBy: workflow.RunInitiator{Kind: wantKind, ID: caller.ID},
-				Authority: workflow.RunAuthorityCaller, Version: "1.2.0", OwnerTenant: mrMSP,
+				Authority: workflow.RunAuthorityCaller, Version: "1.2.0", OwnerTenant: mrMSP, Origin: origin,
 			}, *ex.Record)
 
 			_, err := f.engine.GetExecution(context.Background(), mrMSP, id)
@@ -816,6 +838,7 @@ func TestAutomationWorkflowRun_RunRecordNamesTheGrant(t *testing.T) {
 	assert.Equal(t, workflow.RunRecord{
 		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorAutomationGrant, ID: f.grant.ID},
 		Authority: workflow.RunAuthorityGrant, Version: "1.0.0", OwnerTenant: runMSP,
+		Origin: &business.RunOrigin{Kind: business.RunOriginGrant, ID: f.grant.ID, Tenant: runMSP},
 	}, *ex.Record)
 
 	got := f.get(f.runPath(runID, "/executions/"+resp.ExecutionID), f.cred)

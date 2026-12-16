@@ -505,6 +505,47 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// localAPIKeyByID is the local-only key (no durable record, recordRef == "") cached
+// under keyID, or nil.
+func (s *Server) localAPIKeyByID(keyID string) *APIKey {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, key := range s.keyCache {
+		if key.recordRef == "" && key.ID == keyID {
+			return key
+		}
+	}
+	return nil
+}
+
+// apiKeyByIDFresh is the API key keyID as its record holds it now, read from the
+// secret store (never this node's cache), or nil when it is deleted or expired. A
+// local-only key (no durable record) is the cached one while it is cached and not
+// expired. A store read error is returned; it is never "deleted". A running run
+// started by the key checks it is still live with it (RunOriginLive).
+func (s *Server) apiKeyByIDFresh(ctx context.Context, keyID string) (*APIKey, error) {
+	keyHash, entry, found, err := s.locateKeyEntryByID(ctx, keyID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		local := s.localAPIKeyByID(keyID)
+		if local == nil || local.ExpiresAt != nil && s.apiKeyNow().After(*local.ExpiresAt) {
+			return nil, nil
+		}
+		return local, nil
+	}
+	rec, err := s.readAPIKeyRecord(ctx, entry.TenantID, keyHash)
+	if err != nil || rec == nil {
+		return nil, err
+	}
+	key := keyFromRecord("", rec, s.apiKeyNow())
+	if key.ID != keyID {
+		return nil, nil
+	}
+	return key, nil
+}
+
 // findAPIKeyInScope locates the API key with the given ID for a caller holding scope
 // (Issue #4574). The secret store is authoritative: the API-key index names the
 // record's tenant, and the record is then read from that tenant alone. The local cache
@@ -551,15 +592,7 @@ func (s *Server) findAPIKeyInScope(ctx context.Context, keyID string, scope ctxk
 		return nil, nil, nil
 	}
 
-	s.mu.RLock()
-	var local *APIKey
-	for _, key := range s.keyCache {
-		if key.recordRef == "" && key.ID == keyID {
-			local = key
-			break
-		}
-	}
-	s.mu.RUnlock()
+	local := s.localAPIKeyByID(keyID)
 	if local == nil {
 		return nil, nil, nil
 	}

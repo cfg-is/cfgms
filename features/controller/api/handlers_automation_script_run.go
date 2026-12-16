@@ -140,8 +140,11 @@ func (s *Server) registerAutomationQueueGuards() {
 	q.SetPrivilegeScopeLookup(s.automationScopeLookup)
 }
 
-// automationRunGuard fails unless the run is the grant's, is open, and the grant is
-// neither revoked nor expired.
+// automationRunGuard fails unless the run is the grant's, is open, the grant is
+// neither revoked nor expired, and the run tenant may still be reached by it (it
+// exists, is active and lies in the grant's reach: the reach part of the one start
+// check, mayTriggerIn, Epic #6900). It is the origin check of a grant's own run: the
+// engine calls it before every step and the queue at dequeue and before dispatch.
 func (s *Server) automationRunGuard(ctx context.Context, runID, grantID string) error {
 	grantStore, runStore := s.grantStoreOrNil(), s.automationRunStore()
 	if grantStore == nil || runStore == nil {
@@ -163,6 +166,13 @@ func (s *Server) automationRunGuard(ctx context.Context, runID, grantID string) 
 	}
 	if reason := grantRefusalReason(grant, grantStore.now()); reason != "" {
 		return errors.New("the automation grant is no longer valid")
+	}
+	reason, err := s.mayTriggerIn(ctx, runStart{origin: runOriginGrant, tenant: run.TenantID}, &runStartPlan{grant: grant}, run.TenantID)
+	switch {
+	case err != nil:
+		return errors.New("the run tenant could not be checked")
+	case reason != "":
+		return errors.New("the run tenant is no longer reachable by the grant")
 	}
 	return nil
 }
@@ -564,6 +574,7 @@ func (s *Server) startGrantScriptRun(w http.ResponseWriter, r *http.Request, pri
 		controllerrun.ScriptRunPin{
 			OwnerTenant: res.owner, Version: res.version, ApprovalHash: d.ApprovalHash, ContentHash: res.vs.Hash,
 			GuardRunID: run.ID, GuardGrantID: run.GrantID,
+			Origin: business.RunOrigin{Kind: business.RunOriginGrant, ID: run.GrantID, Tenant: run.GrantTenantID},
 		})
 	if err != nil {
 		s.logger.Error("Automation script run: synthesis failed", "error", logging.SanitizeLogValue(err.Error()))

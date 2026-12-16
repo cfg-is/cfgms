@@ -28,6 +28,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // relayPrincipalKey is a private context key used by the relay handler to inject
@@ -67,6 +68,9 @@ type RelayHandler struct {
 	// terms stamps every relay_response with the current fencing term, exactly as
 	// the dispatcher stamps its commands. Nil stamps term 0.
 	terms RelayTermSource
+	// liveness decides on every relay call whether the origin of the grant's run is
+	// still live (Epic #6900). Nil refuses every relay request.
+	liveness RunOriginChecker
 	// requestTimeout bounds each relayed request; the steward stops waiting for an
 	// answer after relayRequestTimeout.
 	requestTimeout time.Duration
@@ -100,6 +104,18 @@ type RelayOriginSource interface {
 type RelayTermSource interface {
 	GetTerm() uint64
 }
+
+// RunOriginChecker decides whether the origin of a run is still live in the run
+// tenant: "" when it is, else the reason it is not; an error means it could not be
+// decided. (*Server).RunOriginLive implements it.
+type RunOriginChecker interface {
+	RunOriginLive(ctx context.Context, origin business.RunOrigin, tenantID string) (string, error)
+}
+
+// SetRunOriginChecker binds the check made on every relay call that the origin of the
+// grant's run is still live (the controller's *Server). Unset, every relay request is
+// refused.
+func (h *RelayHandler) SetRunOriginChecker(c RunOriginChecker) { h.liveness = c }
 
 // SetTermSource binds the source of the fencing term stamped on each relay_response.
 func (h *RelayHandler) SetTermSource(src RelayTermSource) { h.terms = src }
@@ -320,8 +336,8 @@ func relayPathAllowed(path string) bool {
 
 // relayPrincipal looks up the grant for (deviceID, executionID) and builds the
 // relay principal from it. On refusal it returns nil and the status to answer:
-// 403 for a missing, consumed or expired grant, 503 when the run permission rule
-// is not wired or fails.
+// 403 for a missing, consumed or expired grant and for a run whose origin is no longer
+// live, 503 when the origin check or the run permission rule is not wired or fails.
 func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*Principal, int) {
 	grant, err := h.runManager.LookupGrant(rr.deviceID, rr.executionID)
 	if err != nil {
@@ -330,6 +346,9 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 			"execution_id", logging.SanitizeLogValue(rr.executionID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, http.StatusForbidden
+	}
+	if status := h.originRefusal(ctx, rr, grant); status != 0 {
+		return nil, status
 	}
 	if h.permissions == nil {
 		h.logger.Error("relay: run permission rule not wired; refusing relay request",
@@ -363,6 +382,43 @@ func (h *RelayHandler) relayPrincipal(ctx context.Context, rr *relayRequest) (*P
 		Permissions: perms,
 		TenantID:    grant.TenantID,
 	}, 0
+}
+
+// originRefusal decides, before the principal is built, whether the origin of the
+// grant's run is still live (Epic #6900), read fresh on every call. It returns 0 when
+// it is; 403 when it is not, or the grant names no known origin (one stored before
+// origins were recorded), after ending the grant for good so no later call is served;
+// 503 when the check is not wired or could not be made (the grant is kept: the
+// decision is made again on the next call).
+func (h *RelayHandler) originRefusal(ctx context.Context, rr *relayRequest, grant *controllerrun.ExecutionGrant) int {
+	if h.liveness == nil {
+		h.logger.Error("relay: run origin check not wired; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID))
+		return http.StatusServiceUnavailable
+	}
+	reason, err := h.liveness.RunOriginLive(ctx, grant.Origin, grant.TenantID)
+	if err != nil {
+		h.logger.Error("relay: run origin could not be checked; refusing relay request",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return http.StatusServiceUnavailable
+	}
+	if reason == "" {
+		return 0
+	}
+	h.logger.Warn("relay: the run's origin is no longer live; grant ended",
+		"event", "relay_origin_revoked",
+		"device_id", logging.SanitizeLogValue(rr.deviceID),
+		"execution_id", logging.SanitizeLogValue(rr.executionID),
+		"reason", logging.SanitizeLogValue(reason))
+	if endErr := h.runManager.EndGrant(rr.deviceID, rr.executionID); endErr != nil {
+		h.logger.Error("relay: ending the grant of a revoked run failed",
+			"device_id", logging.SanitizeLogValue(rr.deviceID),
+			"execution_id", logging.SanitizeLogValue(rr.executionID),
+			"error", logging.SanitizeLogValue(endErr.Error()))
+	}
+	return http.StatusForbidden
 }
 
 // relaySafeHeaders are the only request headers copied from a relay event. Auth

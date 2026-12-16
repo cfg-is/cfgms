@@ -949,11 +949,30 @@ func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *postRunScript
 	return true
 }
 
+// directRunPermission is what a direct script run's person or key needs in the run
+// tenant, then and while the run is live: the route's permission.
+const directRunPermission = "steward:execute-scripts"
+
+// directRunOrigin is the origin of a direct script run principal starts (Epic #6900),
+// as for a manual run (manualRunOrigin): the person's account or the API key, which
+// must keep steward:execute-scripts in the run tenant for the run's queued commands to
+// be sent and its relay to serve. A credential with neither names no origin.
+func directRunOrigin(principal *Principal, tenantID string, checkedAt time.Time) business.RunOrigin {
+	o := manualRunOrigin(principal, tenantID, checkedAt)
+	if o == nil {
+		return business.RunOrigin{}
+	}
+	o.Permission = directRunPermission
+	return *o
+}
+
 // handlePostRunScript handles POST /api/v1/runs/script.
 // The request must name the exact script version (script_version is required and
 // never resolved to latest). Reads that version from the caller tenant's library once, pins
 // the run to it and fans out one QueuedExecution per matched steward.
 func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
+	// The run starts when its checks begin (Epic #6900).
+	checkedAt := time.Now().UTC()
 	if s.runManager == nil || s.runExecutionQueue == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE")
 		return
@@ -1003,6 +1022,7 @@ func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
 			ApprovalHash:     scriptmodule.ScriptApprovalHash(tenantID, vs),
 			ContentHash:      vs.Hash,
 			RequestedVersion: req.ScriptVersion,
+			Origin:           directRunOrigin(principal, tenantID, checkedAt),
 		},
 		scriptmodule.ShellType(req.Shell),
 		req.Params,

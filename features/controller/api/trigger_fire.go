@@ -105,6 +105,31 @@ const (
 	runStartReasonNotPermitted = "not_permitted"
 )
 
+// Reasons a running run's origin is no longer live that the start check never gives
+// (RunOriginLive). Like every reason, they name no tenant.
+const (
+	// runReasonPersonDeleted: the account that started the run no longer exists.
+	runReasonPersonDeleted = "person_deleted"
+	// runReasonPersonDisabled: the account that started the run is disabled.
+	runReasonPersonDisabled = "person_disabled"
+	// runReasonKeyRevoked: the API key that started the run is deleted or expired.
+	runReasonKeyRevoked = "api_key_revoked"
+	// runReasonTriggerDeleted: the trigger that started the run no longer exists.
+	runReasonTriggerDeleted = "trigger_deleted"
+	// runReasonTriggerReclaimed: the trigger was claimed by someone else since it
+	// fired: a new set-up, whose owner did not start this run.
+	runReasonTriggerReclaimed = "trigger_reclaimed"
+	// runReasonTriggerSetUpAgain: the trigger was set up again since the run started
+	// (claimed by its owner, its set-up updated, or deleted and created again under
+	// the same id): a new set-up, which did not start this run.
+	runReasonTriggerSetUpAgain = "trigger_set_up_again"
+	// runReasonOriginUnknown: the stored origin is not a known origin.
+	runReasonOriginUnknown = "origin_unknown"
+)
+
+// errRunOriginUnavailable: whether a running run's origin is live could not be decided.
+var errRunOriginUnavailable = errors.New("run origin liveness could not be decided")
+
 // runStart is one start authorizeRunStart decides.
 type runStart struct {
 	origin runOrigin
@@ -123,6 +148,18 @@ type runStart struct {
 	content runContent // env is the workflow environment a caller already checked (the grant route); nil
 	// reads it when it is needed.
 	env *automationWorkflowEnv
+	// permission is what a person's start needs in the run tenant; "" is
+	// workflow:execute. Only a running direct script run names another
+	// (steward:execute-scripts), from its stored origin.
+	permission string
+}
+
+// personPermission is the permission a person's start needs in the run tenant.
+func (st runStart) personPermission() string {
+	if st.permission == "" {
+		return triggerSetupPermission
+	}
+	return st.permission
 }
 
 // runContent is the content of a person or grant start.
@@ -199,18 +236,29 @@ func (s *Server) authorizeRunStart(ctx context.Context, start runStart) (*runSta
 	return plan, nil
 }
 
-// runStartOrigin checks that the origin is live and returns the plan it starts: the
-// trigger's owner account and, under a grant, the grant read now.
+// runStartOrigin checks that a start names its content and that the origin is live
+// (originLiveness), and returns the plan it starts.
 func (s *Server) runStartOrigin(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal) {
+	if start.origin != runOriginTrigger && start.content.vw == nil ||
+		start.origin == runOriginGrant && start.content.owner == "" {
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return s.originLiveness(ctx, start)
+}
+
+// originLiveness is the liveness part of the start check, the one both a start and a
+// running run decide (RunOriginLive): the origin is live and the plan it acts under
+// is returned (the trigger's owner account and, under a grant, the grant read now).
+func (s *Server) originLiveness(ctx context.Context, start runStart) (*runStartPlan, *trigger.FireRefusal) {
 	plan := &runStartPlan{}
 	switch start.origin {
 	case runOriginPerson:
-		if start.person == nil || start.tenant == "" || start.content.vw == nil {
+		if start.person == nil || start.tenant == "" {
 			return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 		}
 		return plan, nil
 	case runOriginGrant:
-		if start.tenant == "" || start.content.vw == nil || start.content.owner == "" {
+		if start.tenant == "" {
 			return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 		}
 		grant, refusal := s.readGrant(ctx, start.grantTenant, start.grantID, nil)
@@ -263,7 +311,7 @@ func (s *Server) runStartCandidates(ctx context.Context, start runStart, plan *r
 func (s *Server) mayTriggerIn(ctx context.Context, start runStart, plan *runStartPlan, tenantID string) (string, error) {
 	switch start.origin {
 	case runOriginPerson:
-		ok, err := s.personMayTriggerIn(ctx, start.person, tenantID, start.tenant)
+		ok, err := s.personMayActIn(ctx, start.person, start.personPermission(), tenantID, start.tenant)
 		if err != nil || ok {
 			return "", err
 		}
@@ -354,7 +402,12 @@ func (s *Server) personMayTriggerInScope(ctx context.Context, p *Principal, trig
 // unbound admin credential) may act only in admitted, the run tenant the request's tenant
 // targeting already decided for it ("" for none). An error is a failed read.
 func (s *Server) personMayTriggerIn(ctx context.Context, p *Principal, tenantID, admitted string) (bool, error) {
-	if p == nil || tenantID == "" || !s.hasPermission(p, triggerSetupPermission) {
+	return s.personMayActIn(ctx, p, triggerSetupPermission, tenantID, admitted)
+}
+
+// personMayActIn is personMayTriggerIn for any permission.
+func (s *Server) personMayActIn(ctx context.Context, p *Principal, permission, tenantID, admitted string) (bool, error) {
+	if p == nil || tenantID == "" || !s.hasPermission(p, permission) {
 		return false, nil
 	}
 	if p.AccountBound {
@@ -362,9 +415,179 @@ func (s *Server) personMayTriggerIn(ctx context.Context, p *Principal, tenantID,
 		if err != nil || acct == nil {
 			return false, err
 		}
-		return s.ownerMayRunIn(ctx, acct, tenantID)
+		return s.accountMayActIn(ctx, acct, permission, tenantID)
 	}
 	return s.unboundMayTriggerIn(ctx, p, tenantID, admitted)
+}
+
+// RunOriginLive decides whether origin, the stored origin of a run that already
+// started, is still live for that run in tenantID (Epic #6900): "" when it is, else the
+// reason it is not. An error means it could not be decided (a store read failed); the
+// caller fails closed. It is the liveness part of the one start check, read fresh on
+// every call (no cache): the origin is rebuilt from the durable stores (runningStart),
+// decided by originLiveness, and must still be one that may trigger in tenantID
+// (mayTriggerIn). Content is not decided again: the run keeps the content it started.
+// The relay calls it on every relay call, the dispatcher before each send and the
+// engine before each workflow step.
+func (s *Server) RunOriginLive(ctx context.Context, origin business.RunOrigin, tenantID string) (string, error) {
+	if !origin.Known() {
+		return runReasonOriginUnknown, nil
+	}
+	refusal := s.runningRefusal(ctx, origin, tenantID)
+	if refusal == nil && origin.By != nil {
+		// A trigger run now by someone other than its owner stays live only while that
+		// person does too, decided from the run's start like the trigger itself.
+		by := *origin.By
+		by.StartedAt, by.By = origin.StartedAt, nil
+		return s.RunOriginLive(ctx, by, tenantID)
+	}
+	switch {
+	case refusal == nil:
+		return "", nil
+	case refusal.Reason == trigger.FireReasonAuthorizationUnavailable:
+		return "", errRunOriginUnavailable
+	}
+	return refusal.Reason, nil
+}
+
+// runningRefusal is RunOriginLive's decision for origin itself: the origin rebuilt
+// from the stores (runningStart), its liveness (originLiveness), no revocation since
+// the run started (revokedSinceStart) and its reach in tenantID (mayTriggerIn).
+func (s *Server) runningRefusal(ctx context.Context, origin business.RunOrigin, tenantID string) *trigger.FireRefusal {
+	start, refusal := s.runningStart(ctx, origin, tenantID)
+	if refusal != nil {
+		return refusal
+	}
+	plan, refusal := s.originLiveness(ctx, start)
+	if refusal != nil {
+		return refusal
+	}
+	if refusal := revokedSinceStart(origin, plan); refusal != nil {
+		return refusal
+	}
+	reason, err := s.mayTriggerIn(ctx, start, plan, tenantID)
+	if err != nil {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return fireRefusedIf(reason)
+}
+
+// revokedSinceStart refuses a trigger run whose owner was disabled at or after the run
+// started: a revocation is permanent for a run that already started, so the owner
+// enabled again does not revive it. (A person's own account and the trigger itself
+// are decided in runningStart.)
+func revokedSinceStart(origin business.RunOrigin, plan *runStartPlan) *trigger.FireRefusal {
+	if origin.Kind == business.RunOriginTrigger && plan.owner != nil && disabledSince(plan.owner.LastDisabledAt, origin.StartedAt) {
+		return fireRefused(trigger.FireReasonOwnerDisabled)
+	}
+	return nil
+}
+
+// disabledSince reports whether something last disabled at disabledAt was disabled at
+// or after startedAt, the start of a run: that revocation ended the run for good.
+func disabledSince(disabledAt, startedAt time.Time) bool {
+	return !disabledAt.IsZero() && !disabledAt.Before(startedAt)
+}
+
+// fireRefusedIf is the refusal with reason, or nil for "".
+func fireRefusedIf(reason string) *trigger.FireRefusal {
+	if reason == "" {
+		return nil
+	}
+	return fireRefused(reason)
+}
+
+// runningStart rebuilds the start a running run's origin made, read fresh from the
+// durable stores: a person's account or an API key as a principal, the trigger as
+// stored now (it must still be owned by the owner it fired for), a grant by its
+// tenant and ID. A gone person, key or trigger refuses with its reason.
+func (s *Server) runningStart(ctx context.Context, origin business.RunOrigin, tenantID string) (runStart, *trigger.FireRefusal) {
+	switch origin.Kind {
+	case business.RunOriginPerson, business.RunOriginAPIKey:
+		p, refusal := s.runningPerson(ctx, origin)
+		// A key with no tenant may act only in the tenant its start admitted.
+		admitted := origin.Tenant
+		if admitted == "" {
+			admitted = tenantID
+		}
+		return runStart{origin: runOriginPerson, person: p, tenant: admitted, permission: origin.Permission}, refusal
+	case business.RunOriginGrant:
+		return runStart{origin: runOriginGrant, grantTenant: origin.Tenant, grantID: origin.ID, tenant: tenantID}, nil
+	}
+	trig, refusal := s.runningTrigger(ctx, origin)
+	return runStart{origin: runOriginTrigger, trig: trig}, refusal
+}
+
+// runningPerson is the principal of a running run's person or API key origin, read
+// fresh: the account (deleted or disabled refuses) or the key record (deleted or
+// expired refuses).
+func (s *Server) runningPerson(ctx context.Context, origin business.RunOrigin) (*Principal, *trigger.FireRefusal) {
+	if origin.Kind == business.RunOriginAPIKey {
+		key, err := s.apiKeyByIDFresh(ctx, origin.ID)
+		switch {
+		case err != nil:
+			return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+		case key == nil:
+			return nil, fireRefused(runReasonKeyRevoked)
+		}
+		return apiKeyPrincipal(key), nil
+	}
+	acct, err := s.loadAccountByIDFresh(ctx, origin.ID)
+	switch {
+	case err != nil:
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	case acct == nil:
+		return nil, fireRefused(runReasonPersonDeleted)
+	case acct.Disabled || disabledSince(acct.LastDisabledAt, origin.StartedAt):
+		return nil, fireRefused(runReasonPersonDisabled)
+	}
+	rootAgent := rootAgentSession(acct)
+	perms, admin := accountPrincipalBreadth(acct, rootAgent)
+	return &Principal{ID: acct.ID, AccountBound: true, TenantID: acct.TenantID, Permissions: perms,
+		ImplicitAdmin: admin, RootAgent: rootAgent}, nil
+}
+
+// runningTrigger is the trigger of a running run's trigger origin as stored now. A
+// trigger that is gone, has moved tenant or is owned by someone other than the owner
+// it fired for is no longer the origin of the run.
+func (s *Server) runningTrigger(ctx context.Context, origin business.RunOrigin) (*trigger.Trigger, *trigger.FireRefusal) {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	var loader trigger.FireLoader
+	if h != nil {
+		loader, _ = h.triggerManager.(trigger.FireLoader)
+	}
+	if loader == nil {
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	trig, err := loader.LoadTriggerForFire(ctx, origin.ID)
+	switch {
+	case errors.Is(err, trigger.ErrTriggerGone) || err == nil && (trig == nil || trig.TenantID != origin.Tenant):
+		return nil, fireRefused(runReasonTriggerDeleted)
+	case err != nil:
+		return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	if refusal := triggerGenerationRefusal(trig, origin); refusal != nil {
+		return nil, refusal
+	}
+	return trig, nil
+}
+
+// triggerGenerationRefusal refuses a trigger that is no longer the set-up that started
+// the run: owned by someone else, set up again since (AuthorizedAt differs: a claim,
+// an updated set-up, a delete and re-create under the same id), or made inactive at or
+// after the run started, even when enabled again since.
+func triggerGenerationRefusal(trig *trigger.Trigger, origin business.RunOrigin) *trigger.FireRefusal {
+	switch {
+	case trig.Owner != origin.Owner:
+		return fireRefused(runReasonTriggerReclaimed)
+	case !trig.AuthorizedAt.Equal(origin.AuthorizedAt):
+		return fireRefused(runReasonTriggerSetUpAgain)
+	case disabledSince(trig.LastDisabledAt, origin.StartedAt):
+		return fireRefused(trigger.FireReasonTriggerNotActive)
+	}
+	return nil
 }
 
 // unboundMayTriggerIn is personMayTriggerIn's reach rule for a principal without an
@@ -449,6 +672,9 @@ func (s *Server) approvedForAutomation(ctx context.Context, env *automationWorkf
 // store, never from this node's cache. Under grant authority every target runs as a
 // restricted grant run bound to the grant (grantFireStarter).
 func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger) (*trigger.FirePlan, *trigger.FireRefusal) {
+	// The fire's runs start when this check begins (Epic #6900): a disable that lands
+	// between the check and a run's start then still ends that run.
+	checkedAt := time.Now().UTC()
 	start := runStart{origin: runOriginTrigger, trig: trig}
 	if trigger.IsRunNow(ctx) {
 		start.person, _ = ctx.Value(principalContextKey).(*Principal)
@@ -462,10 +688,28 @@ func (s *Server) AuthorizeTriggerFire(ctx context.Context, trig *trigger.Trigger
 		return plan, refusal
 	}
 	plan.Version = rp.version
+	plan.RunNowBy = runNowByOrigin(start.person, trig)
+	plan.CheckedAt = checkedAt
 	if rp.grant != nil {
-		plan.Starter = &grantFireStarter{s: s, engine: s.workflowEngineOrNil(), grant: rp.grant, trig: trig, version: rp.version, firedAt: time.Now()}
+		plan.Starter = &grantFireStarter{s: s, engine: s.workflowEngineOrNil(), grant: rp.grant, trig: trig, version: rp.version,
+			firedAt: checkedAt, runNowBy: plan.RunNowBy}
 	}
 	return plan, nil
+}
+
+// runNowByOrigin is the origin of the person (or API key) who ran trig now when that
+// is not its owner, recorded on each run's origin so the run stays live only while
+// that person does too; nil for a fire or the owner's run now. A caller with no
+// account or key record to re-check is recorded as an origin that is not known, so
+// the run fails closed: its relay is refused and its next step does not run.
+func runNowByOrigin(p *Principal, trig *trigger.Trigger) *business.RunOrigin {
+	if p == nil || p.ID == trig.Owner && p.ID != "" {
+		return nil
+	}
+	if o := manualRunOrigin(p, "", time.Time{}); o != nil {
+		return o
+	}
+	return &business.RunOrigin{Kind: business.RunOriginPerson}
 }
 
 // workflowEngineOrNil is the workflow engine of the wired workflow handler, or nil.

@@ -593,6 +593,9 @@ func newScriptTriggerFixture(t *testing.T) *scriptTriggerFixture {
 	mgr := trigger.NewControllerTriggerManager(nil, firerTrigger{f: firer})
 	mgr.SetPersistence(ts, f.srv.secretStore)
 	firer.Recorder = mgr
+	// As in the composition root, the trigger manager that fires is the workflow
+	// handler's: a running trigger run re-reads its trigger through it (Epic #6900).
+	f.srv.workflowHandler.triggerManager = mgr
 	now := time.Now().UTC()
 	payload := fmt.Sprintf(`{"v":2,"trigger":{"id":"s","name":"s","type":"manual","workflow_name":"publish-wf","owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}}}`,
 		owner, hash, runClient1, f.grant.ID, runMSP)

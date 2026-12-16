@@ -153,6 +153,11 @@ type Trigger struct {
 	// or version, and when. Server-set only.
 	AuthorizedBy string    `json:"authorized_by,omitempty" yaml:"authorized_by,omitempty"`
 	AuthorizedAt time.Time `json:"authorized_at,omitempty" yaml:"authorized_at,omitempty"`
+	// LastDisabledAt is when the trigger was last made inactive (disabled, or
+	// stopped by the fire-time check). A run the trigger started before it stays
+	// revoked when the trigger is enabled again (Epic #6900). Zero when it never was;
+	// a trigger stored before the field existed reads zero.
+	LastDisabledAt time.Time `json:"last_disabled_at,omitempty" yaml:"-"`
 
 	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped).
 	// It is computed on returned copies and never persisted.

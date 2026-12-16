@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/health"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
@@ -31,6 +33,7 @@ import (
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 	_ "modernc.org/sqlite"
 )
@@ -120,6 +123,25 @@ func relayRuleServer() *Server {
 	return &Server{logger: logging.NewNoopLogger()}
 }
 
+// relayLiveOrigin creates, on a real server, tenant tenantID and a person who may run
+// workflows there, and returns the server (the run origin check, RunOriginLive) and
+// the origin of a run that person started (Epic #6900).
+func relayLiveOrigin(t *testing.T, tenantID string) (*Server, business.RunOrigin) {
+	t.Helper()
+	srv := setupTestServer(t)
+	ctx := context.Background()
+	require.NoError(t, ensureTestRootTenant(ctx, srv.tenantManager))
+	if _, err := srv.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: tenantID, ParentID: testRootTenantID}); err != nil &&
+		!errors.Is(err, tenant.ErrTenantExists) {
+		require.NoError(t, err)
+	}
+	rec := postAccount(t, srv, testAdminPrincipal(), AccountRequest{
+		Username: "relay-runner", TenantID: tenantID, Permissions: []string{"workflow:execute"},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	return srv, business.RunOrigin{Kind: business.RunOriginPerson, ID: testAccountID(t, srv, "relay-runner")}
+}
+
 // newRelayTestHandler returns an http.Handler that records the received
 // Principal and returns a 200 response with the principal's permissions as JSON.
 func newRelayTestHandler() http.Handler {
@@ -192,13 +214,15 @@ func TestRelayHandler_NoGrant_Returns403(t *testing.T) {
 func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	// Create and immediately consume a grant.
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-consumed", []string{"runs:read"}, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-consumed", []string{"runs:read"}, time.Hour, origin))
 	require.NoError(t, manager.EndGrant("device-1", "exec-consumed"))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
@@ -228,12 +252,14 @@ func TestRelayHandler_ConsumedGrant_Returns403(t *testing.T) {
 func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	// Grant issued to device-B.
-	require.NoError(t, manager.CreateGrant("device-B", "tenant-1", "exec-B", []string{"runs:read"}, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-B", "tenant-1", "exec-B", []string{"runs:read"}, time.Hour, origin))
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -263,14 +289,16 @@ func TestRelayHandler_WrongDevice_Returns403(t *testing.T) {
 func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	// Grant includes only "runs:read"; handler requires "runs:write".
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-scope", []string{"runs:read"}, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-scope", []string{"runs:read"}, time.Hour, origin))
 
 	// Use a handler that enforces "runs:write" permission.
 	apiHandler := newRelayForbiddenHandler("runs:write")
 	handler := NewRelayHandler(cp, manager, apiHandler, nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -299,13 +327,15 @@ func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	scope := []string{"runs:read", "scripts:execute"}
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-valid", scope, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-valid", scope, time.Hour, origin))
 
 	// Use the test handler that returns the principal's permissions.
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -336,9 +366,10 @@ func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	// Even if the grant scope includes something like "admin", IsAdmin stays false.
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-admin-test", []string{"*"}, time.Hour))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-admin-test", []string{"*"}, time.Hour, origin))
 
 	var capturedPrincipal *Principal
 	captureHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -348,6 +379,7 @@ func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 
 	handler := NewRelayHandler(cp, manager, captureHandler, nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -374,13 +406,15 @@ func TestRelayHandler_AdminPrincipal_NeverConstructed(t *testing.T) {
 func TestRelayHandler_ExpiredGrant_Returns403(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
+	live, origin := relayLiveOrigin(t, "tenant-1")
 
 	// Grant with a 1 nanosecond TTL — effectively already expired.
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-expired", []string{"runs:read"}, time.Nanosecond))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-expired", []string{"runs:read"}, time.Nanosecond, origin))
 	time.Sleep(10 * time.Millisecond) // ensure TTL has elapsed
 
 	handler := NewRelayHandler(cp, manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -421,10 +455,12 @@ func TestRelayHandler_AuthMiddlewareBypass(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-bypass", []string{"runs:read"}, time.Hour))
+	live, origin := relayLiveOrigin(t, "tenant-1")
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-bypass", []string{"runs:read"}, time.Hour, origin))
 
 	handler := NewRelayHandler(cp, manager, wrapped, nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	ctx := context.Background()
 	require.NoError(t, handler.Start(ctx))
 
@@ -478,7 +514,7 @@ func TestRunStore_GrantLifecycle(t *testing.T) {
 	require.NoError(t, store.Init(context.Background()))
 
 	// Create grant.
-	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-1", []string{"runs:read"}, time.Hour))
+	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-1", []string{"runs:read"}, time.Hour, business.RunOrigin{}))
 
 	// LookupGrant — should succeed.
 	g, err := store.LookupGrant("dev-1", "exec-1")
@@ -509,7 +545,7 @@ func TestRunStore_GrantExpiry(t *testing.T) {
 	store := controllerrun.NewRunStoreSQL(db)
 	require.NoError(t, store.Init(context.Background()))
 
-	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-exp", []string{"runs:read"}, time.Nanosecond))
+	require.NoError(t, store.CreateExecutionGrant("dev-1", "tenant-1", "exec-exp", []string{"runs:read"}, time.Nanosecond, business.RunOrigin{}))
 	time.Sleep(10 * time.Millisecond)
 
 	_, err = store.LookupGrant("dev-1", "exec-exp")
@@ -737,9 +773,11 @@ func newRelaySignalsEnv(t *testing.T, stewardID string) *relaySignalsEnv {
 	tracker.SetSignals(sig)
 
 	manager := newRelayRunManager(t)
-	require.NoError(t, manager.CreateGrant(stewardID, "tenant-1", "exec-relay-signals", []string{"runs:read"}, time.Hour))
+	live, origin := relayLiveOrigin(t, "tenant-1")
+	require.NoError(t, manager.CreateGrant(stewardID, "tenant-1", "exec-relay-signals", []string{"runs:read"}, time.Hour, origin))
 	handler := NewRelayHandler(tracker.Track(server), manager, newRelayTestHandler(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	require.NoError(t, handler.Start(ctx))
 
 	return &relaySignalsEnv{client: client, handler: handler, tracker: tracker, reg: reg, received: received}
@@ -805,7 +843,8 @@ func TestRelayHandler_RequestHasDeadline(t *testing.T) {
 
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-deadline", []string{"steward:list"}, time.Hour))
+	live, origin := relayLiveOrigin(t, "tenant-1")
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-deadline", []string{"steward:list"}, time.Hour, origin))
 
 	var deadline time.Time
 	var hasDeadline bool
@@ -818,6 +857,7 @@ func TestRelayHandler_RequestHasDeadline(t *testing.T) {
 	})
 	handler := NewRelayHandler(cp, manager, slow, nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 	handler.requestTimeout = 50 * time.Millisecond
 
 	start := time.Now()
@@ -843,8 +883,9 @@ func TestRelayHandler_RequestHasDeadline(t *testing.T) {
 func TestRelayHandler_SecondConcurrentRequestForSameExecutionRefused(t *testing.T) {
 	cp := &recordingControlPlane{}
 	manager := newRelayRunManager(t)
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-busy", []string{"steward:list"}, time.Hour))
-	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-other", []string{"steward:list"}, time.Hour))
+	live, origin := relayLiveOrigin(t, "tenant-1")
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-busy", []string{"steward:list"}, time.Hour, origin))
+	require.NoError(t, manager.CreateGrant("device-1", "tenant-1", "exec-other", []string{"steward:list"}, time.Hour, origin))
 
 	entered := make(chan string, 4)
 	release := make(chan struct{})
@@ -859,6 +900,7 @@ func TestRelayHandler_SecondConcurrentRequestForSameExecutionRefused(t *testing.
 	})
 	handler := NewRelayHandler(cp, manager, blocking, nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(relayRuleServer())
+	handler.SetRunOriginChecker(live)
 
 	event := func(exec, path string) *cpTypes.Event {
 		return &cpTypes.Event{Type: cpTypes.EventRelayRequest, StewardID: "device-1", Timestamp: time.Now(),

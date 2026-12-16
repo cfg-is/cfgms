@@ -16,6 +16,7 @@ import (
 
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -817,4 +818,48 @@ func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
 		require.Len(t, entries, 1)
 		assert.Equal(t, script.ComputeParamHash("dup", pinDevice, params, qe.Kind, qe.Action), entries[0].ParamHash)
 	})
+}
+
+// TestQueueOrigin_SurvivesRestartAndCannotBeForged: the run origin an entry is queued
+// with (WithOrigin, Epic #6900) is stored under a reserved key, read back after a
+// restart over the same store, kept by a retry copy, and never taken from raw Metadata.
+func TestQueueOrigin_SurvivesRestartAndCannotBeForged(t *testing.T) {
+	f := newPinFixture(t)
+	vs := f.put(t, "msp", "clean", "echo ok\n")
+	origin := business.RunOrigin{Kind: business.RunOriginTrigger, ID: "trig-1", Tenant: "msp", Owner: "alice"}
+	q1 := f.queue(t)
+	require.NoError(t, q1.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithOrigin(origin)))
+	require.NoError(t, q1.QueueExecution(pinDevice, &script.QueuedExecution{
+		ExecutionID: "e2", ScriptRef: "inline", Shell: script.ShellBash}))
+
+	q2 := f.queue(t)
+	got := map[string]*script.QueuedExecution{}
+	for _, qe := range q2.PeekForDevice(pinDevice) {
+		got[qe.ExecutionID] = qe
+	}
+	require.Len(t, got, 2)
+	o, recorded := got["e1"].RunOrigin()
+	assert.True(t, recorded)
+	assert.Equal(t, origin, o)
+	o, recorded = got["e2"].RunOrigin()
+	assert.False(t, recorded, "an entry queued without an origin records none")
+	assert.False(t, o.Known())
+
+	o, recorded = got["e1"].RetryCopy("e1-retry").RunOrigin()
+	assert.True(t, recorded)
+	assert.Equal(t, origin, o, "a retry keeps the run's origin")
+
+	forged := &script.QueuedExecution{ExecutionID: "e3", ScriptRef: "clean", Shell: script.ShellBash,
+		Metadata: map[string]interface{}{script.MetaRunOrigin: business.EncodeRunOrigin(origin)}}
+	require.ErrorIs(t, q2.QueueExecution(pinDevice, forged), script.ErrReservedMetadataKey)
+
+	// WithOrigin records only a known origin.
+	damaged := &script.QueuedExecution{ExecutionID: "e4", ScriptRef: "clean", Shell: script.ShellBash}
+	require.NoError(t, q2.QueueExecution(pinDevice, damaged.WithOrigin(business.RunOrigin{Kind: business.RunOriginGrant, ID: "g"})))
+	for _, qe := range q2.PeekForDevice(pinDevice) {
+		if qe.ExecutionID == "e4" {
+			_, recorded := qe.RunOrigin()
+			assert.False(t, recorded, "an origin that is not known is not recorded")
+		}
+	}
 }

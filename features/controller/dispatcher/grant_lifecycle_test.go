@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
@@ -251,7 +252,7 @@ func TestGrantLifecycle_CancelEndsGrant(t *testing.T) {
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "cancelling the run ends its grants")
 
 	// A later re-send of the entry never revives it.
-	require.NoError(t, e.mgr.CreateGrant("device-1", "root/tenant-a", "exec-cancel", []string{"runs:read"}, time.Minute))
+	require.NoError(t, e.mgr.CreateGrant("device-1", "root/tenant-a", "exec-cancel", []string{"runs:read"}, time.Minute, business.RunOrigin{}))
 	_, err = e.mgr.LookupGrant("device-1", "exec-cancel")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed)
 }
@@ -281,7 +282,7 @@ func TestGrantLifecycle_CancelBetweenDequeueAndSendSendsNothing(t *testing.T) {
 	}
 
 	// It stays ended for good.
-	require.NoError(t, e.mgr.CreateGrant("device-1", "root/tenant-a", "exec-race", []string{"runs:read"}, time.Minute))
+	require.NoError(t, e.mgr.CreateGrant("device-1", "root/tenant-a", "exec-race", []string{"runs:read"}, time.Minute, business.RunOrigin{}))
 	_, err = e.mgr.LookupGrant("device-1", "exec-race")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed)
 }

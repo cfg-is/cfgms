@@ -74,6 +74,7 @@ func newRelayChain(t *testing.T, execID string, terms RelayTermSource) *relayCha
 
 	handler := NewRelayHandler(server, env.runs, env.srv.GetRouter(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(env.srv)
+	handler.SetRunOriginChecker(env.srv)
 	if terms != nil {
 		handler.SetTermSource(terms)
 	}
@@ -116,7 +117,7 @@ func (c *relayChain) received() []*cpTypes.Command {
 // grant records the run's grant for device chainDevice in tenant chainTenant.
 func (c *relayChain) grant(t *testing.T, scope ...string) {
 	t.Helper()
-	require.NoError(t, c.env.runs.CreateGrant(c.device, chainTenant, c.execID, scope, time.Hour))
+	require.NoError(t, c.env.runs.CreateGrant(c.device, chainTenant, c.execID, scope, time.Hour, c.env.originIn(t, chainTenant)))
 }
 
 // endGrant ends the run's grant the way run completion does.

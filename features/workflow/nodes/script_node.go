@@ -15,6 +15,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 var scriptNodeLogger = logging.NewLogger("warn")
@@ -146,6 +147,10 @@ type ScriptNode struct {
 	// paramBindings reads the admin DNA bindings of a library script's parameters in
 	// a tenant. Nil means no bindings.
 	paramBindings ParamBindingLookup
+	// runOrigin is the origin of the run (its run record, Epic #6900), set by the
+	// engine through the step executor. Every entry the step queues records it, so the
+	// dispatcher and the relay check it is still live.
+	runOrigin business.RunOrigin
 	// runs records the run a run step starts (controllerrun.StartScriptStep); a run
 	// step without it refuses to run. origin names the execution that starts it.
 	runs   *controllerrun.Manager
@@ -365,7 +370,7 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			owner, version, approvalHash := n.stepPin(vs)
 			qe.WithPinStepScope(owner, version, approvalHash, n.listVersion)
 		}
-		if err := n.executionQueue.QueueExecution(deviceID, qe); err != nil {
+		if err := n.executionQueue.QueueExecution(deviceID, qe.WithOrigin(n.runOrigin)); err != nil {
 			if err == script.ErrDuplicateExecution {
 				// Dedup: identical script+device+params already queued.
 				// Cancel the orphaned monitor entry to prevent leaks.
@@ -892,7 +897,7 @@ func (n *ScriptNode) queueCommands(ctx context.Context, input workflow.NodeInput
 			n.cancelRestricted(runs)
 			return nil, nil, fmt.Errorf("failed to start execution monitoring: %w", startErr)
 		}
-		queueErr := n.executionQueue.QueueExecution(deviceID, build(deviceID, execution.ID, meta))
+		queueErr := n.executionQueue.QueueExecution(deviceID, build(deviceID, execution.ID, meta).WithOrigin(n.runOrigin))
 		if queueErr == script.ErrDuplicateExecution {
 			// Identical script+device+params already queued: drop the orphaned
 			// monitor entry and do not wait on a run this step does not own.
@@ -1381,6 +1386,7 @@ func checkRestrictedStep(step workflow.Step, execution *workflow.WorkflowExecuti
 // execution, never from step.Config.
 func (e *ScriptStepExecutor) configureRestricted(node *ScriptNode, execution *workflow.WorkflowExecution) {
 	node.SetWorkflowListVersion(execution.PermissionListVersion())
+	node.runOrigin, _ = execution.Record.RunOrigin()
 	node.runs, node.origin, node.runInputs = e.runs, runStepOriginOf(execution), execution.RunInputs
 	if execution.Restricted == nil {
 		if execution.PublicationVerified {

@@ -488,8 +488,9 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next.Attention = nil
 	if existing.Stopped != nil {
 		// The fire-time check stopped it; the claimant's full set-up re-arms it. Missed
-		// runs are never replayed.
+		// runs are never replayed. The re-activation is stamped like any (Epic #6900).
 		next.Status = TriggerStatusActive
+		next.LastDisabledAt = now.UTC()
 	}
 	next.Stopped = nil
 	return &next

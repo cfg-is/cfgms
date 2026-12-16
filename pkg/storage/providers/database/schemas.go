@@ -976,12 +976,17 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
 			expires_at   TIMESTAMP WITH TIME ZONE NOT NULL,
 			consumed     BOOLEAN NOT NULL DEFAULT false,
-			end_reason   TEXT NOT NULL DEFAULT ''
+			end_reason   TEXT NOT NULL DEFAULT '',
+			origin       TEXT NOT NULL DEFAULT ''
 		);`,
 		// end_reason records why a consumed grant ended: 'send_failed' (the command
 		// was not sent; a re-send may revive it) or anything else (ended for good).
 		// Rows written before the column read '' and stay ended for good.
 		"ALTER TABLE cfgms_execution_grants ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';",
+		// origin is the stored origin of the run the grant serves (Epic #6900),
+		// business.EncodeRunOrigin. Rows written before the column read '' (no known
+		// origin), which the relay refuses; N-1 code never selects it.
+		"ALTER TABLE cfgms_execution_grants ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_execution_grants_device ON cfgms_execution_grants(device_id, execution_id);",
 	}
 	for _, stmt := range stmts {

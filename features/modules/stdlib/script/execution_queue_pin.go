@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
@@ -53,6 +54,11 @@ const (
 
 	reservedPinPrefix   = "pin_"
 	reservedGuardPrefix = "guard_"
+
+	// MetaRunOrigin is the reserved key that stores the run origin set by
+	// WithOrigin (business.EncodeRunOrigin, Epic #6900). Raw Metadata that holds it
+	// is rejected, so an origin is never taken from a caller's values.
+	MetaRunOrigin = "run_origin"
 )
 
 var (
@@ -292,7 +298,52 @@ func (e *QueuedExecution) WithGuard(runID, grantID string) *QueuedExecution {
 }
 
 func isReservedKey(k string) bool {
-	return strings.HasPrefix(k, reservedPinPrefix) || strings.HasPrefix(k, reservedGuardPrefix)
+	return strings.HasPrefix(k, reservedPinPrefix) || strings.HasPrefix(k, reservedGuardPrefix) || k == MetaRunOrigin
+}
+
+// WithOrigin records the origin of the run the execution belongs to (Epic #6900).
+// QueueExecution stores it under MetaRunOrigin; the dispatcher checks it is still live
+// before the entry is sent, and the relay grant created at dispatch carries it. An
+// origin that is not known is not recorded.
+func (e *QueuedExecution) WithOrigin(o business.RunOrigin) *QueuedExecution {
+	if o.Known() {
+		e.origin = &o
+	}
+	return e
+}
+
+// RunOrigin returns the run origin the entry records and whether it records one. A
+// stored origin that cannot be read is recorded but not known (never live).
+func (e *QueuedExecution) RunOrigin() (business.RunOrigin, bool) {
+	if e.origin == nil {
+		return business.RunOrigin{}, false
+	}
+	return *e.origin, true
+}
+
+// hasReserved reports whether the entry carries a pin, a guard or an origin: what
+// QueueExecution stores under reserved Metadata keys.
+func (e *QueuedExecution) hasReserved() bool {
+	return e.pin != nil || e.guard != nil || e.origin != nil
+}
+
+// putOrigin writes the recorded origin, if any, under MetaRunOrigin.
+func (e *QueuedExecution) putOrigin(m map[string]interface{}) {
+	if e.origin != nil {
+		m[MetaRunOrigin] = business.EncodeRunOrigin(*e.origin)
+	}
+}
+
+// originFromMetadata reads the origin a stored entry records: nil when the reserved
+// key is absent, the zero origin when its value cannot be read.
+func originFromMetadata(m map[string]interface{}) *business.RunOrigin {
+	v, present := m[MetaRunOrigin]
+	if !present {
+		return nil
+	}
+	s, _ := v.(string)
+	o := business.DecodeRunOrigin(s)
+	return &o
 }
 
 func hasReservedKey(m map[string]interface{}) bool {
@@ -339,7 +390,7 @@ func (e *QueuedExecution) metadataWithReserved() (map[string]interface{}, error)
 	if hasReservedKey(e.Metadata) {
 		return nil, ErrReservedMetadataKey
 	}
-	if e.pin == nil && e.guard == nil {
+	if !e.hasReserved() {
 		return e.Metadata, nil
 	}
 	if len(e.Metadata) > maxQueueMetadataEntries {
@@ -355,6 +406,7 @@ func (e *QueuedExecution) metadataWithReserved() (map[string]interface{}, error)
 	if err := e.guard.putReserved(m); err != nil {
 		return nil, err
 	}
+	e.putOrigin(m)
 	if e.guard != nil {
 		delete(m, MetaPinAPIAccess)
 	}
@@ -546,9 +598,22 @@ func (q *ExecutionQueue) checkGuard(ctx context.Context, e *QueuedExecution) err
 // cancelGuarded cancels a command whose guard failed and records the reason in
 // the durable execution tracker when one is set.
 func (q *ExecutionQueue) cancelGuarded(deviceID string, e *QueuedExecution, reason error) {
-	_ = q.CancelExecution(deviceID, e.ExecutionID) //nolint:errcheck // the entry may already be terminal
+	q.CancelWithReason(deviceID, e, reason.Error())
+}
+
+// ReasonOriginRevoked is the text of a command cancelled before it was sent because
+// the origin of its run was revoked (Epic #6900). It is the same for every revocation:
+// the specific reason is logged, never shown to a reader of the run.
+const ReasonOriginRevoked = notDeliveredPrefix + "the run's origin was revoked"
+
+// CancelWithReason cancels the command e of deviceID and records reason in the durable
+// execution tracker when one is set. It reports whether the entry is gone: cancelled
+// now, or already gone; any other cancel failure leaves it in the queue.
+func (q *ExecutionQueue) CancelWithReason(deviceID string, e *QueuedExecution, reason string) bool {
+	err := q.CancelExecution(deviceID, e.ExecutionID)
+	gone := err == nil || errors.Is(err, business.ErrExecutionQueueEntryNotFound)
 	if q.tracker == nil {
-		return
+		return gone
 	}
 	ref := e.ScriptRef
 	if ref == "" {
@@ -560,10 +625,11 @@ func (q *ExecutionQueue) cancelGuarded(deviceID string, e *QueuedExecution, reas
 		ScriptRef:   ref,
 		Shell:       string(e.Shell),
 		State:       string(QueueStateCancelled),
-		Stderr:      reason.Error(),
+		Stderr:      reason,
 		QueuedAt:    e.QueuedAt,
 		CompletedAt: time.Now(),
 	})
+	return gone
 }
 
 // resolvePinned reads the pinned owner's exact version once and verifies it

@@ -363,6 +363,7 @@ func (s *Server) startGrantWorkflow(w http.ResponseWriter, r *http.Request, run 
 		Authority:   workflow.RunAuthorityGrant,
 		Version:     res.vw.SemanticVersion.String(),
 		OwnerTenant: res.owner,
+		Origin:      &business.RunOrigin{Kind: business.RunOriginGrant, ID: run.GrantID, Tenant: run.GrantTenantID},
 	}, inputs)
 	if errors.Is(err, errGrantArtifactRecord) {
 		s.refuseWorkflowRun(w, r, run, ev, http.StatusInternalServerError, "Failed to start workflow", "INTERNAL_ERROR", "artifact_record_failed")
