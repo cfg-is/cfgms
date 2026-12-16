@@ -2111,7 +2111,16 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	// Retrieve configuration via gRPC data plane.
 	configData, version, err := c.GetConfiguration(ctx, modules)
 	if err != nil {
-		c.logger.Error("Failed to retrieve configuration", "command_id", commandID, "error", err)
+		// The controller answers a steward with no configuration assigned yet with
+		// codes.NotFound: a normal state for a newly enrolled steward, not a fault.
+		if status.Code(err) == codes.NotFound {
+			c.logger.Info("No configuration assigned to this steward yet",
+				"command_id", logging.SanitizeLogValue(commandID))
+			return nil
+		}
+		c.logger.Error("Failed to retrieve configuration",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("config retrieval failed: %w", err)
 	}
 
@@ -2123,50 +2132,9 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	// Compute SHA-256 of the raw wire bytes for DNA delivery verification (Issue #1316).
 	configHash := fmt.Sprintf("%x", sha256.Sum256(configData))
 
-	// Unmarshal protobuf SignedConfig.
-	var signedProtoConfig controller.SignedConfig
-	if err := proto.Unmarshal(configData, &signedProtoConfig); err != nil {
-		c.logger.Error("Failed to unmarshal protobuf configuration",
-			"command_id", commandID,
-			"version", version,
-			"error", err)
-		return fmt.Errorf("failed to unmarshal protobuf config: %w", err)
-	}
-
-	// Verify configuration signature — verifier obtained on demand (Issue #920).
-	verifier := c.buildVerifierOnDemand()
-
-	if verifier == nil {
-		return fmt.Errorf("configuration signature verification failed: verifier unavailable")
-	}
-	if signedProtoConfig.Signature == nil {
-		c.logger.Error("Configuration is not signed",
-			"command_id", commandID,
-			"version", version)
-		return fmt.Errorf("configuration signature verification failed: missing signature")
-	}
-
-	unsignedProtoConfig, err := signature.VerifyProtoConfig(verifier, &signedProtoConfig)
+	goConfig, err := c.decodeVerifiedConfig(commandID, version, configData)
 	if err != nil {
-		c.logger.Error("Configuration signature verification failed",
-			"command_id", commandID,
-			"version", version,
-			"error", err)
-		return fmt.Errorf("configuration signature verification failed: %w", err)
-	}
-
-	c.logger.Info("Configuration signature verified",
-		"command_id", commandID,
-		"version", version)
-
-	// Convert protobuf to Go struct.
-	goConfig, err := stewardconfig.FromProto(unsignedProtoConfig)
-	if err != nil {
-		c.logger.Error("Failed to convert protobuf to Go struct",
-			"command_id", commandID,
-			"version", version,
-			"error", err)
-		return fmt.Errorf("failed to convert protobuf config: %w", err)
+		return err
 	}
 
 	// Apply configuration using executor.
@@ -2293,6 +2261,59 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	c.startLauncherConvergence(goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
 	return nil
+}
+
+// decodeVerifiedConfig decodes the SignedConfig wire bytes of a config sync,
+// verifies its signature against the controller's signing key and converts it to
+// the steward's Go config. Every failure is logged and returned; nothing from an
+// unverified config is used.
+func (c *TransportClient) decodeVerifiedConfig(commandID, version string, configData []byte) (*stewardconfig.StewardConfig, error) {
+	// Unmarshal protobuf SignedConfig.
+	var signedProtoConfig controller.SignedConfig
+	if err := proto.Unmarshal(configData, &signedProtoConfig); err != nil {
+		c.logger.Error("Failed to unmarshal protobuf configuration",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", version,
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("failed to unmarshal protobuf config: %w", err)
+	}
+
+	// Verify configuration signature — verifier obtained on demand (Issue #920).
+	verifier := c.buildVerifierOnDemand()
+
+	if verifier == nil {
+		return nil, fmt.Errorf("configuration signature verification failed: verifier unavailable")
+	}
+	if signedProtoConfig.Signature == nil {
+		c.logger.Error("Configuration is not signed",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", version)
+		return nil, fmt.Errorf("configuration signature verification failed: missing signature")
+	}
+
+	unsignedProtoConfig, err := signature.VerifyProtoConfig(verifier, &signedProtoConfig)
+	if err != nil {
+		c.logger.Error("Configuration signature verification failed",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", version,
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("configuration signature verification failed: %w", err)
+	}
+
+	c.logger.Info("Configuration signature verified",
+		"command_id", logging.SanitizeLogValue(commandID),
+		"version", version)
+
+	// Convert protobuf to Go struct.
+	goConfig, err := stewardconfig.FromProto(unsignedProtoConfig)
+	if err != nil {
+		c.logger.Error("Failed to convert protobuf to Go struct",
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", version,
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, fmt.Errorf("failed to convert protobuf config: %w", err)
+	}
+	return goConfig, nil
 }
 
 // publishDNAAfterApply publishes a DNA update carrying the config hash so the

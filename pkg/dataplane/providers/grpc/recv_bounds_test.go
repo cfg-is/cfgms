@@ -45,7 +45,9 @@ func (f *floodTransport) BulkTransfer(stream grpc.BidiStreamingServer[transportp
 	}
 }
 
-func floodSession(t *testing.T, srv *floodTransport) *Session {
+// serverSession starts a real gRPC server for srv and returns a client Session
+// connected to it.
+func serverSession(t *testing.T, srv transportpb.StewardTransportServer) *Session {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -77,7 +79,7 @@ func TestClientReceiveConfig_RejectsChunkFlood(t *testing.T) {
 		// TotalChunks at the cap boundary, but the stream keeps going past it.
 		return &transportpb.ConfigChunk{Data: []byte{'x'}, ChunkIndex: int32(i % maxRecvChunks), TotalChunks: maxRecvChunks, ConfigId: "c"}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -92,7 +94,7 @@ func TestClientReceiveConfig_RejectsByteFlood(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextConfig: func(i int) *transportpb.ConfigChunk {
 		return &transportpb.ConfigChunk{Data: big, ChunkIndex: int32(i), TotalChunks: 200, ConfigId: "c"}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -106,7 +108,7 @@ func TestClientReceiveConfig_RejectsInconsistentTotalChunks(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextConfig: func(i int) *transportpb.ConfigChunk {
 		return &transportpb.ConfigChunk{Data: []byte{'x'}, ChunkIndex: int32(i), TotalChunks: int32(10 + i), ConfigId: "c"}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	_, err := s.ReceiveConfig(context.Background())
 	require.Error(t, err)
@@ -118,7 +120,7 @@ func TestClientReceiveConfig_RejectsHugeTotalChunks(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextConfig: func(i int) *transportpb.ConfigChunk {
 		return &transportpb.ConfigChunk{Data: []byte{'x'}, ChunkIndex: int32(i), TotalChunks: 1 << 30, ConfigId: "c"}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	_, err := s.ReceiveConfig(context.Background())
 	require.Error(t, err)
@@ -130,7 +132,7 @@ func TestClientReceiveBulk_RejectsChunkFlood(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextBulk: func(i int) *transportpb.BulkChunk {
 		return &transportpb.BulkChunk{TransferId: "t", Data: []byte{'x'}, Offset: int64(i), TotalSize: 1 << 20}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -145,7 +147,7 @@ func TestClientReceiveBulk_RejectsByteFlood(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextBulk: func(i int) *transportpb.BulkChunk {
 		return &transportpb.BulkChunk{TransferId: "t", Data: big, Offset: int64(i) * int64(len(big)), TotalSize: 1 << 40}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -159,7 +161,7 @@ func TestClientReceiveBulk_RejectsInconsistentTotalSize(t *testing.T) {
 	srv := &floodTransport{done: make(chan struct{}), nextBulk: func(i int) *transportpb.BulkChunk {
 		return &transportpb.BulkChunk{TransferId: "t", Data: []byte{'x'}, Offset: int64(i), TotalSize: int64(1000 + i)}
 	}}
-	s := floodSession(t, srv)
+	s := serverSession(t, srv)
 
 	_, err := s.ReceiveBulk(context.Background())
 	require.Error(t, err)

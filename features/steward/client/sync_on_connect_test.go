@@ -9,9 +9,14 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
@@ -19,17 +24,21 @@ import (
 	"github.com/cfgis/cfgms/features/steward/execution"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	dpTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // configReturnSession overrides ReceiveConfig to return a real signed-config payload.
 type configReturnSession struct {
 	testDataPlaneSession
 	transfer *dpTypes.ConfigTransfer
+	// err, when set, is returned by ReceiveConfig instead of transfer.
+	err error
 }
 
 func (s *configReturnSession) ReceiveConfig(_ context.Context) (*dpTypes.ConfigTransfer, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	return s.transfer, nil
 }
 
@@ -157,4 +166,54 @@ func TestSyncConfigNow_NilExecutor_ReturnsError(t *testing.T) {
 	require.Error(t, err, "syncConfigNow must return error when executor is not initialized")
 	assert.Contains(t, err.Error(), "executor",
 		"error message should mention the missing executor")
+}
+
+// newErrorSyncClient builds a client without an executor whose data-plane
+// session fails ReceiveConfig with recvErr, logging to a CapturingLogger.
+func newErrorSyncClient(recvErr error) (*TransportClient, *logging.CapturingLogger) {
+	capLog := logging.NewCapturingLogger()
+	sess := &configReturnSession{testDataPlaneSession: *newTestSession(), err: recvErr}
+	c := &TransportClient{
+		stewardID:        "steward-recv-err",
+		tenantID:         "tenant-recv-err",
+		heartbeatStop:    make(chan struct{}),
+		convergenceStop:  make(chan struct{}),
+		convergeInterval: 30 * time.Minute,
+		logger:           capLog,
+	}
+	c.mu.Lock()
+	c.dataPlaneSession = sess
+	c.mu.Unlock()
+	return c, capLog
+}
+
+// TestSyncConfigNow_NoConfigurationIsInfoNotError verifies that a NotFound from
+// the controller (no configuration assigned yet) is a normal state: syncConfigNow
+// returns nil and logs an Info entry, never an Error.
+func TestSyncConfigNow_NoConfigurationIsInfoNotError(t *testing.T) {
+	recvErr := fmt.Errorf("sync config stream: %w", status.Error(codes.NotFound, "No configuration found for steward"))
+	c, capLog := newErrorSyncClient(recvErr)
+
+	err := c.syncConfigNow(context.Background(), "cmd-no-config", nil)
+	require.NoError(t, err)
+
+	entry, found := capLog.FindInfo("No configuration assigned to this steward yet")
+	require.True(t, found, "an Info entry must record the no-configuration state")
+	assert.Equal(t, "cmd-no-config", entry["command_id"])
+	assert.Equal(t, 0, capLog.ErrorCount(), "no Error may be logged for the no-configuration state")
+}
+
+// TestSyncConfigNow_OtherRetrievalErrorStillLogsError verifies that a
+// non-NotFound retrieval failure is still reported as an error and logged.
+func TestSyncConfigNow_OtherRetrievalErrorStillLogsError(t *testing.T) {
+	recvErr := fmt.Errorf("sync config stream: %w", status.Error(codes.Internal, "controller fault"))
+	c, capLog := newErrorSyncClient(recvErr)
+
+	err := c.syncConfigNow(context.Background(), "cmd-other-err", nil)
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, err.Error(), "config retrieval failed")
+
+	_, found := capLog.FindError("Failed to retrieve configuration")
+	assert.True(t, found, "an Error entry must record the retrieval failure")
 }
