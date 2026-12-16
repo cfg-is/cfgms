@@ -965,7 +965,7 @@ software authenticator itself (see [Agent software
 authenticator](#agent-software-authenticator)).
 
 ```
-cfg account create [--username <u>] [--tenant-id <t> | --root-scope] [--permission <p>]... [--enrollment-request <text> | --enrollment-request-file <path>] [--reset-credentials] [--json]
+cfg account create [--username <u>] [--tenant-id <t> | --root-scope] [--permission <p>]... [--enrollment-request <text> | --enrollment-request-file <path> | --enroll-authenticator <name>] [--reset-credentials] [--json]
 ```
 
 Example:
@@ -990,6 +990,7 @@ cfg account create --username alice --tenant-id acme-corp
 | `--permission` | — | Permission to grant (repeatable) |
 | `--enrollment-request` | — | An agent's enrollment request (`CFGMS-ENROLL-1....`, from `cfg authenticator request`). Approves its public key on the account instead of issuing an enrollment link |
 | `--enrollment-request-file` | — | Read the enrollment request from this file (`-` for standard input); not combined with `--enrollment-request` |
+| `--enroll-authenticator` | — | Same host as the agent: the name of a local software authenticator (`cfg authenticator create`). In one process `cfg` builds its enrollment request in memory, creates the account with the key approved, sets the account's software-authenticator flag and registers the authenticator. Needs `--username` and `--tenant-id` (or `--root-scope`, for a TPM-held authenticator only); not combined with an enrollment request or `--reset-credentials`. See [Admin and agent on the same host](agent-onboarding.md#admin-and-agent-on-the-same-host) |
 | `--reset-credentials` | false | Valid only with an enrollment request (`--enrollment-request` or `--enrollment-request-file`): re-approves a key for an existing agent account that holds passkeys, removing them. Without a request it is refused; reset a person account with `cfg account update <username> --reset-credentials` |
 | `--json` | false | Output as JSON (includes the enrollment link for a person account; for an agent account, the approved key's fingerprint as `enrollment_key`) |
 | `--url` | env/bundle | Override controller URL |
@@ -999,6 +1000,23 @@ anything; compare it with the fingerprint `cfg authenticator request` showed on 
 agent host, which guards against a key swapped in transit. The output shows the
 approved key's fingerprint (`enrollment_key`). `cfg account get <username>` shows a
 pending approved key with its fingerprint and expiry.
+
+With `--enroll-authenticator`, `cfg` first checks the local record and asks the
+controller's read-only pre-check
+(`GET /api/v1/software-authenticator/eligibility`, `account:list`, no tap) whether the
+tenant allows software authenticators and whether the session may set the flag (a
+root-scope caller holding `account:set-software-authenticator` at its assurance level),
+reads the account to make sure it does not exist yet (`--enroll-authenticator` only
+creates a new account), and for a TPM-held key checks that the TPM can offer its proof.
+If any check fails, it creates nothing and names the missing step. Otherwise it takes
+two presence taps, one for the create and one for the flag, then registers the
+authenticator. If a step after the create fails, the account and its approved key stay,
+and the error names the command that finishes the enrollment (`cfg account
+software-authenticator <username> --enabled=true` and/or `cfg authenticator enroll
+<name>`). The authenticator and the operator's `cfg` credential must be in the same OS
+user profile, the agent's, so end the operator's session there with `cfg disconnect`
+and remove any admin bundle that user can read before the agent runs; see
+[Admin and agent on the same host](agent-onboarding.md#admin-and-agent-on-the-same-host).
 
 The endpoint is gated by the `account:create` permission at `AssuranceStrong` plus a
 fresh proof of presence for each request. Only a root-scope identity can give that

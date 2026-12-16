@@ -49,6 +49,7 @@ var apiRouteClassAllowlist = []string{
 	"installer", "jobs", "launcher-rollout", "modules", "monitoring", "notifications", "operator-payload",
 	"osquery", "public", "rbac", "ready", "register", "registration", "reports",
 	"rollback", "roles", "rollout", "rollout-credentials", "rollout-settings", "runs", "scripts", "sessions", "signing-credential",
+	"software-authenticator",
 	"stewards", "tenant-crossings", "tenants", "terminal", "triggers", "web",
 	"webauthn", "webhooks", "workflows",
 }

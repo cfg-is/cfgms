@@ -173,6 +173,7 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/scripts/{id}/versions/{version}/permissions":            {rootReadOwnScope, ""},
 	"/api/v1/scripts/{id}/versions/{version}/run-workflow":           {rootReadCrossing, ""},
 	"/api/v1/sessions":                                               {rootReadCrossing, ""},
+	"/api/v1/software-authenticator/eligibility":                     {rootReadCrossing, ""},
 	"/api/v1/stewards":                                               {rootReadCrossing, ""},
 	"/api/v1/stewards/connections/all":                               {rootReadCrossing, ""},
 	"/api/v1/stewards/identity-clones":                               {rootReadCrossing, ""},

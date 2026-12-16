@@ -14,7 +14,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gorilla/mux"
 
@@ -93,12 +95,19 @@ func (s *Server) resolveSoftwareAuthenticatorFlagRequest(w http.ResponseWriter, 
 	return principal, acct, enabled, true
 }
 
+// callerMayEnableSoftwareAuthenticator reports whether the caller has the scope that
+// enabling the flag needs: root scope. Holding account:set-software-authenticator is
+// checked separately (by requirePermission on the PUT route).
+func callerMayEnableSoftwareAuthenticator(r *http.Request) bool {
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	return scope.IsRoot() //architecture:allow-root-scope -- narrows: only root may enable; the tenant decision for the account (including a boundary-subject root caller's crossing) is made by tenantAccessForScope in each caller
+}
+
 // authorizeSoftwareAuthenticatorEnable applies the extra rules for setting the flag:
 // a root-scope caller, and an account that is not one of the refused root shapes. It
 // writes the response and returns false when the flag may not be set.
 func (s *Server) authorizeSoftwareAuthenticatorEnable(w http.ResponseWriter, r *http.Request, acct *account) bool {
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if !scope.IsRoot() { //architecture:allow-root-scope -- narrows: only root may enable; the tenant decision for this account (including a boundary-subject root caller's crossing) was made by tenantAccessForScope in resolveSoftwareAuthenticatorFlagRequest
+	if !callerMayEnableSoftwareAuthenticator(r) {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Only a root-scope administrator may enable a software authenticator", "ROOT_SCOPE_REQUIRED")
 		return false
@@ -238,4 +247,171 @@ func (s *Server) recordSoftwareAuthenticatorFlagAudit(r *http.Request, principal
 	auditCtx, cancel := detachedAuditContext(r.Context())
 	defer cancel()
 	return s.auditManager.RecordEvent(auditCtx, b)
+}
+
+// SoftwareAuthenticatorEligibilityResponse is the GET /software-authenticator/eligibility
+// result (Epic #6825): whether a new agent account of one shape could hold a CFGMS
+// software authenticator, and whether this caller could set its flag. It describes
+// policy and the caller only; it names no account.
+type SoftwareAuthenticatorEligibilityResponse struct {
+	// TenantID is the tenant asked about, or the root tenant for root_scope.
+	TenantID  string `json:"tenant_id"`
+	RootScope bool   `json:"root_scope"`
+	// SoftwareAuthenticatorAllowed is the controller.cfg half of the policy: the tenant
+	// is listed, or for root scope the root agent setting is on.
+	SoftwareAuthenticatorAllowed bool `json:"software_authenticator_allowed"`
+	// CallerMaySetFlag: the caller is root scope, holds account:set-software-authenticator
+	// and meets that permission's assurance floor now (the floor requirePermission
+	// applies to the PUT route; the presence tap is not asked for here).
+	CallerMaySetFlag bool `json:"caller_may_set_flag"`
+	// FlagRefusalCode is the code PUT /accounts/{username}/software-authenticator would
+	// refuse a new account of this shape with, or "".
+	FlagRefusalCode string `json:"flag_refusal_code"`
+	// TPMRequired: the account would be a root agent account, which registers only a
+	// TPM-held key.
+	TPMRequired bool `json:"tpm_required"`
+}
+
+// handleGetSoftwareAuthenticatorEligibility handles
+// GET /api/v1/software-authenticator/eligibility?tenant_id=<T> or ?root_scope=true.
+//
+// It lets one cfg run refuse before it creates anything when the account it would
+// create could not be given a software authenticator. It is a read (account:list, no
+// tap) and it decides nothing the write routes do not decide again. The answer comes
+// from the same functions those routes use, applied to a transient account of the
+// asked-for shape with the flag set. The tenant gets the decision account create
+// applies to it: for a tenant-scoped caller a tenant out of its reach answers 404
+// exactly as an unknown tenant does, and a root-scope caller at the ADR-025 boundary
+// gets the crossing challenge for an existing client tenant, as ADR-025 intends.
+func (s *Server) handleGetSoftwareAuthenticatorEligibility(w http.ResponseWriter, r *http.Request) {
+	tenantID, rootScope, ok := s.parseSoftwareAuthenticatorEligibilityQuery(w, r)
+	if !ok {
+		return
+	}
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if principal == nil || principal.ID == "" {
+		s.writeErrorResponse(w, http.StatusUnauthorized, "Authentication required", "AUTHENTICATION_REQUIRED")
+		return
+	}
+	if !s.authorizeSoftwareAuthenticatorEligibilityScope(w, r, tenantID, rootScope) {
+		return
+	}
+
+	shape := &account{TenantID: tenantID, RootScope: rootScope, AllowSoftwareAuthenticator: true}
+	allowed, _, err := s.softwareAuthenticatorDecision(r.Context(), shape)
+	status, code, _ := s.softwareAuthenticatorFlagRefusal(r.Context(), shape)
+	if err != nil || status == http.StatusServiceUnavailable {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"Software authenticator policy cannot be evaluated", "SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE")
+		return
+	}
+	maySet, err := s.callerMaySetSoftwareAuthenticatorFlag(r, principal)
+	if err != nil {
+		s.logger.Error("Failed to resolve assurance requirement for the software authenticator pre-check",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE")
+		return
+	}
+	s.writeSuccessResponse(w, SoftwareAuthenticatorEligibilityResponse{
+		TenantID:                     s.accountPrincipalTenant(r.Context(), shape),
+		RootScope:                    rootScope,
+		SoftwareAuthenticatorAllowed: allowed,
+		CallerMaySetFlag:             maySet,
+		FlagRefusalCode:              code,
+		TPMRequired:                  rootAgentSession(shape),
+	})
+}
+
+// callerMaySetSoftwareAuthenticatorFlag reports whether the caller would get past
+// everything but the presence tap of PUT /accounts/{username}/software-authenticator
+// with {"enabled": true}: root scope, account:set-software-authenticator, and that
+// permission's assurance floor as requirePermission resolves it for the caller's tenant
+// (assuranceFloorMet). A caller below the floor would be challenged to step up, which a
+// cfg run cannot answer, so it is reported as unable.
+func (s *Server) callerMaySetSoftwareAuthenticatorFlag(r *http.Request, principal *Principal) (bool, error) {
+	permissionID := s.buildPermissionID("account", "set-software-authenticator")
+	if !callerMayEnableSoftwareAuthenticator(r) || !s.hasPermission(principal, permissionID) {
+		return false, nil
+	}
+	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	pr := &permissionRequest{principal: principal, tenantID: tenantID, permissionID: permissionID}
+	if err := s.loadAssuranceRequirement(r.Context(), pr); err != nil {
+		return false, err
+	}
+	return assuranceFloorMet(pr), nil
+}
+
+// parseSoftwareAuthenticatorEligibilityQuery reads exactly one of tenant_id=<T> and
+// root_scope=true, each at most once. It writes 400 and returns false otherwise. The
+// tenant ID comes back with CR/LF stripped, as account create strips it.
+func (s *Server) parseSoftwareAuthenticatorEligibilityQuery(w http.ResponseWriter, r *http.Request) (tenantID string, rootScope, ok bool) {
+	q := r.URL.Query()
+	tenants, roots := q["tenant_id"], q["root_scope"]
+	switch {
+	case len(tenants) > 1 || len(roots) > 1:
+		s.writeErrorResponse(w, http.StatusBadRequest, "tenant_id and root_scope may each be given once", "INVALID_SCOPE")
+		return "", false, false
+	case len(tenants) == len(roots):
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"Exactly one of tenant_id and root_scope=true is required", "INVALID_SCOPE")
+		return "", false, false
+	case len(roots) == 1:
+		if roots[0] != "true" {
+			s.writeErrorResponse(w, http.StatusBadRequest, "root_scope must be true when given", "INVALID_SCOPE")
+			return "", false, false
+		}
+		return "", true, true
+	case tenants[0] == "":
+		s.writeErrorResponse(w, http.StatusBadRequest, "tenant_id must not be empty", "INVALID_SCOPE")
+		return "", false, false
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(tenants[0], "\n", ""), "\r", ""), false, true
+}
+
+// authorizeSoftwareAuthenticatorEligibilityScope applies account create's tenant decision
+// to the asked-for scope. For a tenant-scoped caller, a tenant out of its reach and an
+// unknown tenant both answer the same 404, so the route is no existence oracle for it.
+// A root-scope caller at the ADR-025 boundary gets the crossing challenge for a client
+// tenant, as every boundary route answers it. A tenant store that cannot be read answers
+// 503, not 404. For root scope a denial answers 403, as account create does. It writes
+// the response and returns false when the request cannot proceed.
+func (s *Server) authorizeSoftwareAuthenticatorEligibilityScope(w http.ResponseWriter, r *http.Request, tenantID string, rootScope bool) bool {
+	const route = "GET /api/v1/software-authenticator/eligibility"
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	access := s.tenantAccessForScope(r.Context(), scope, tenantID, route)
+	if rootScope {
+		if access != tenantAuthAllowed {
+			s.writeErrorResponse(w, http.StatusForbidden, "Access to this scope is not permitted", "FORBIDDEN")
+			return false
+		}
+		return true
+	}
+	if access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, tenantID) {
+			s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+		}
+		return false
+	}
+	return s.eligibilityTenantExists(w, r, tenantID)
+}
+
+// eligibilityTenantExists writes 404 for a tenant that does not exist and 503 when the
+// tenant store is missing or cannot be read, and returns false in both cases.
+func (s *Server) eligibilityTenantExists(w http.ResponseWriter, r *http.Request, tenantID string) bool {
+	if s.tenantManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Tenant store not available", "SERVICE_UNAVAILABLE")
+		return false
+	}
+	stored, err := s.tenantManager.GetTenant(r.Context(), tenantID)
+	if err != nil && !errors.Is(err, business.ErrTenantDoesNotExist) {
+		s.logger.Error("Failed to look up tenant for the software authenticator pre-check",
+			"tenant_id", logging.SanitizeLogValue(tenantID), "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Tenant store not available", "SERVICE_UNAVAILABLE")
+		return false
+	}
+	if err != nil || stored == nil || stored.ID == "" {
+		s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
+		return false
+	}
+	return true
 }

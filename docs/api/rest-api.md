@@ -5908,6 +5908,73 @@ Audit: `account.passkey_enrolled` with `delivery_channel: approved_key` and
 | 503 | `WEBAUTHN_CEREMONY_STORE_UNAVAILABLE` | In a cluster, the shared ceremony or counter store is unavailable |
 | 503 | `SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE` | The policy cannot be evaluated (root tenant unresolved) |
 
+#### GET /api/v1/software-authenticator/eligibility
+
+A read-only pre-check for creating an agent account that will hold a CFGMS software
+authenticator. It reports whether an account of the given shape could hold one and
+whether the caller could set its software-authenticator flag. It writes nothing and
+names no account; `POST /api/v1/accounts`, the flag route
+(`PUT /api/v1/accounts/{username}/software-authenticator`, see
+[Software authenticator flag](../administration/tenant-management.md#software-authenticator-flag))
+and the registration routes still decide everything themselves. `cfg account create
+--enroll-authenticator` calls it before it creates anything.
+
+**Authentication:** Required  
+**Required permission:** `account:list`, the permission of `GET /api/v1/accounts`. No
+presence tap, and no assurance floor beyond the permission.
+
+**Query:** exactly one of
+
+| Parameter | Description |
+|-----------|-------------|
+| `tenant_id=<T>` | An account in tenant `T`. |
+| `root_scope=true` | A root-scope (root agent) account. |
+
+Both, neither, an empty `tenant_id`, a `root_scope` value other than `true`, or a
+parameter given twice is `400 INVALID_SCOPE`.
+
+**Tenant scope:** the tenant decision of `POST /api/v1/accounts`. For a tenant-scoped
+caller, a tenant outside its subtree returns `404 TENANT_NOT_FOUND`, the same response
+as an unknown tenant, so such a caller cannot use the route to probe for tenants. A
+root-scoped caller at the tenant-crossing boundary gets the crossing challenge for a
+client tenant it has no active crossing into, as every route at that boundary answers
+it (see [Tenant Scope](#tenant-scope)). `root_scope=true` from a tenant-scoped caller is
+`403 FORBIDDEN`.
+
+**Response (200 OK):**
+
+```json
+{
+  "data": {
+    "tenant_id": "acme-corp",
+    "root_scope": false,
+    "software_authenticator_allowed": true,
+    "caller_may_set_flag": true,
+    "flag_refusal_code": "",
+    "tpm_required": false
+  },
+  "timestamp": "2026-01-12T10:30:00Z"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `tenant_id` | The tenant asked about; for `root_scope=true`, the root tenant. |
+| `root_scope` | Whether the answer is for a root-scope account. |
+| `software_authenticator_allowed` | The `controller.cfg` half of the policy: the tenant is in `webauthn.allow_software_authenticators.tenants`, or for root scope `root_agent_accounts` is on. Always `false` for the root tenant. |
+| `caller_may_set_flag` | The caller is root scope, holds `account:set-software-authenticator` and meets that permission's assurance floor (`AssuranceStrong`, with any per-tenant override) with its current session. A caller below the floor would be asked to step up, which a `cfg` run cannot do, so it is reported `false`. Setting the flag still needs its own presence tap. |
+| `flag_refusal_code` | The code the flag route would refuse a new account of this shape with (`SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`), or `""`. |
+| `tpm_required` | The account would be a root agent account, which registers only a TPM-held key. |
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 400 | `INVALID_SCOPE` | The query is not exactly one of the two forms. |
+| 403 | `INSUFFICIENT_PERMISSIONS` | The caller does not hold `account:list` (a root agent account does not). |
+| 403 | `FORBIDDEN` | `root_scope=true` from a tenant-scoped caller. |
+| 404 | `TENANT_NOT_FOUND` | Unknown tenant, or one outside a tenant-scoped caller's subtree. |
+| 503 | `SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE` | The root tenant cannot be resolved, so the tenant policy cannot be evaluated. |
+| 503 | `SERVICE_UNAVAILABLE` | No tenant store, the tenant store cannot be read, or the assurance requirement of `account:set-software-authenticator` cannot be resolved. |
+
 #### GET /api/v1/accounts
 
 List all web admin accounts. No credential material (registered passkey public keys) is included.

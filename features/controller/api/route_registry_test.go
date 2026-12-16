@@ -248,6 +248,7 @@ var goldenRouteTable = []string{
 	"GET /api/v1/scripts/{id}/versions/{version}/permissions",
 	"GET /api/v1/scripts/{id}/versions/{version}/run-workflow",
 	"GET /api/v1/sessions",
+	"GET /api/v1/software-authenticator/eligibility",
 	"GET /api/v1/stewards",
 	"GET /api/v1/stewards/connections/all",
 	"GET /api/v1/stewards/identity-clones",

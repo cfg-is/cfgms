@@ -359,9 +359,7 @@ func (c *journeyController) adminCall(method, path string, body any, want int) [
 // account flag variable reset first, so one run's flags never carry into the next.
 func (c *journeyController) runAdmin(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	accountAPIURL, accountUsername, accountTenantID, accountRootScope, accountPermissions = "", "", "", false, nil
-	accountEnrollmentRequest, accountEnrollmentRequestFile = "", ""
-	accountResetCredentials, accountJSONOutput = false, false
+	resetJourneyAccountFlags()
 	c.mu.Lock()
 	c.running = t
 	c.mu.Unlock()
@@ -373,6 +371,14 @@ func (c *journeyController) runAdmin(t *testing.T, args ...string) (stdout, stde
 	}()
 	argv := append([]string{"--bundle", c.bundlePath}, args...)
 	return executeAccountCommandSplit(t, append(argv, "--url", c.base)...)
+}
+
+// resetJourneyAccountFlags resets every account flag variable, so one cfg run's flags
+// never carry into the next.
+func resetJourneyAccountFlags() {
+	accountAPIURL, accountUsername, accountTenantID, accountRootScope, accountPermissions = "", "", "", false, nil
+	accountEnrollmentRequest, accountEnrollmentRequestFile, accountEnrollAuthenticator = "", "", ""
+	accountResetCredentials, accountJSONOutput = false, false
 }
 
 // runAgent runs `cfg authenticator <args...>` on the agent host.
@@ -455,8 +461,14 @@ func noLinkOrToken(t *testing.T, what, out string) {
 	}
 }
 
-func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
-	c := startJourneyController(t)
+// setupJourney prepares cfg and the controller for an agent enrollment journey: cfg's
+// environment and flags restored after the test, the administrator's browser answering
+// the presence relay, the agent host's credential store in a temporary directory, and
+// on the controller the tenant tree (the root tenant the way deployment bootstrap makes
+// it), the administrator's crossing into the agent's tenant, a workflow there for the
+// agent to read, and the controller.cfg tenant list.
+func (c *journeyController) setupJourney(t *testing.T) {
+	t.Helper()
 	restoreAccountFlags := saveAccountFlags(t)
 	origSelection := authenticatorSelection
 	t.Cleanup(func() { restoreAccountFlags(); authenticatorSelection = origSelection })
@@ -472,9 +484,6 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	c.useBrowser(t)
 	authTestStore(t) // the agent host's credential store, in a temporary directory
 
-	// Setup on cfg's admin client: the tenant tree (the root tenant the way deployment
-	// bootstrap makes it), the administrator's crossing into the agent's tenant, a
-	// workflow there for the agent to read, and the controller.cfg tenant list.
 	_, err := c.ctrl.GetTenantManager().CreateTenant(context.Background(),
 		&tenant.TenantRequest{ID: journeyRootTenant, Name: "root"})
 	require.NoError(t, err)
@@ -487,6 +496,11 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 		"name": journeyWorkflow, "version": "1.0.0", "steps": []map[string]string{{"name": "step1", "type": "task"}},
 	}, http.StatusCreated)
 	c.api.SetSoftwareAuthenticatorTenants([]string{journeyTenant})
+}
+
+func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
+	c := startJourneyController(t)
+	c.setupJourney(t)
 
 	// 1-2. Agent host: a local key, and the public enrollment request.
 	c.createAgentAuthenticator(t, journeyAgent)

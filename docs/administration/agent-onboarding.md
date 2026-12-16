@@ -297,6 +297,108 @@ cfg --authenticator root-agent-1 account create --username ops-user-1 --tenant-i
 Review the `SIGNATURES` column of `cfg module list` before approving. See
 [Module publishing](../operations/module-publishing.md).
 
+## Admin and agent on the same host
+
+When the root-scope operator works on the agent host itself, one `cfg account create`
+run replaces steps 2, 4, 5 and 8. It runs in one process under the operator's own
+`cfg` session (not `--authenticator`). It builds the enrollment request from the local
+authenticator in memory and creates the account with that key approved. It then sets
+the account's software-authenticator flag and registers the authenticator. Nothing
+secret is printed, written or passed to another process, and no enrollment request
+file is made.
+
+**The operator's session ends up in the agent's profile.** The command reads the
+authenticator record from the credential store of the OS user that runs it, so it works
+only when the agent's authenticator and the operator's `cfg` credential are in the
+**same OS user profile**: the profile the agent runs as. After the run, that profile
+still holds the root-scope operator's stored `cfg` session, and anything running as the
+agent's user can use it. Before the agent runs anything:
+
+- End the operator's session in that profile with `cfg disconnect` (no
+  `--authenticator`). It revokes the session on the controller and removes it from the
+  OS secret store. Check with `cfg connections current`, which prints
+  `no active session` when none is stored.
+- Leave no admin bundle file the agent's user can read. That includes a bundle passed
+  with `--bundle` or `CFGMS_ADMIN_BUNDLE` and one at a path `cfg` finds without them:
+  `<user config dir>/cfgms/admin.bundle.yaml`, or the system path
+  (`/etc/cfgms/admin.bundle.yaml` on Linux and macOS). Remove it from the host.
+- Remove an imported bundle. A connection made with `cfg connect --bundle` keeps the
+  bundle in the profile's credential store
+  (`<user config dir>/cfgms/credentials/<connection>.enc`). It decrypts for that user
+  without a passphrase, so `cfg connect <connection>` opens a new session from it, and
+  `cfg disconnect` does not remove it. No `cfg` command removes it: delete that file.
+  Do the same for a signing key stored there (`signing-key.<connection>.enc`). Keep the
+  agent's own record, `authenticator.<name>.enc`.
+
+On success the command prints this reminder to standard error. The agent's key is
+protected only as well as its user's profile; see [Limits](#limits).
+
+The other steps still apply, in this order: create the authenticator (step 1), list
+the tenant in `controller.cfg` and restart the controller (step 6), cross into the
+tenant (step 3), run the command, and end the crossing (step 7). The tenant must be
+listed **before** the command runs.
+
+```bash
+cfg authenticator create agent-1 --url <controller-url> --ca-cert ./controller-ca.pem --label acme-corp-agent
+cfg tenant break-glass acme-corp --reason account_recovery --justification "First agent account for the tenant, ticket INC-1234"
+cfg account create --username agent-1 --tenant-id acme-corp --enroll-authenticator agent-1 \
+  --permission steward:list \
+  --permission workflow:list
+```
+
+`--enroll-authenticator <name>` names the local authenticator. It needs `--username` and
+`--tenant-id` (`--root-scope` instead is for a root agent account, whose authenticator
+must be a TPM key). It cannot be combined with `--enrollment-request`,
+`--enrollment-request-file` or `--reset-credentials`.
+
+Before it creates anything, `cfg` checks the local record, asks the controller whether
+the account could hold a software authenticator and whether this session may set the
+flag, reads the account to make sure it does not exist yet, and for a TPM-held key
+checks that the TPM can offer its proof. These checks are read-only and take no tap.
+The command creates nothing, and says what is missing, when (among others, such as a
+controller that cannot be reached or answers with an error):
+
+- the authenticator does not exist on this host, is already registered, or is bound to
+  a controller other than the one the command calls;
+- `--root-scope` is given and the authenticator is not TPM-held: a root agent account
+  registers only a TPM key;
+- the tenant is not in `webauthn.allow_software_authenticators.tenants` (or, for
+  `--root-scope`, `root_agent_accounts` is off), or the tenant is the root tenant;
+- the session cannot set the flag. Only a root-scope administrator holding
+  `account:set-software-authenticator`, at that permission's assurance level, can, so a
+  tenant-scoped account is refused here. The message gives the step-by-step
+  alternative: `cfg authenticator request`, `cfg account create
+  --enrollment-request-file`, a root-scope operator's `cfg account
+  software-authenticator`, then `cfg authenticator enroll`;
+- the session does not hold `account:list` (the pre-check's permission), as the root
+  agent account does not, or `account:get` (the check that the account is new);
+- the account already exists. `--enroll-authenticator` only creates a new account. For
+  an existing agent account use `cfg authenticator request` and
+  `cfg account create --enrollment-request-file <file> --reset-credentials`;
+- the authenticator's key cannot be used: its TPM cannot be opened or has no endorsement
+  key certificate, or the key in its store cannot be read.
+
+The run then takes two presence taps, one for the account create and one for the flag,
+and registers the authenticator with a live ceremony. It prints the key fingerprint
+before the create, then one line for each completed step. With `--json` those lines go
+to standard error, and standard output is one object: `account` (read back after the
+registration), `authenticator`, `fingerprint`, `flag_set` and `registered`.
+
+The account name is written to the local record only after the controller has created
+the account. If the controller refuses the create (a 4xx answer), nothing was
+created. If no answer arrives (a network error or a timeout) or the answer is a server
+error (5xx), the account may or may not exist: the message says so and
+names `cfg account get <username>`. The command accepts only `201 Created`: if the
+account appeared between the check and the create, the controller updates it instead
+and approves the key on it, so the command stops there and names
+`cfg account revoke-enrollment-key <username>`. It does the same if the controller
+approved a key other than the local one.
+
+If the flag or the registration fails after the account was created, the command stops
+and names the step that failed. The account and its approved key stay. Finish with the
+command it names: `cfg account software-authenticator <username> --enabled=true`, then
+`cfg authenticator enroll <name>`, or only the enroll.
+
 ## Limits
 
 State these to whoever approves the setting. The policy governs the CFGMS-shipped
