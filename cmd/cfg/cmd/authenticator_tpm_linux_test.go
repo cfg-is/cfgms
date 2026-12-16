@@ -191,8 +191,9 @@ func TestAuthenticatorEnroll_TPMRecordProvesTheKeyIsInTheTPM(t *testing.T) {
 	es := newEnrollTestServer(t)
 	es.tpm = &tpmPolicy{require: true, ca: sim.CA}
 	store := createTPMAuthenticator(t, es, "agent-1")
+	requestAndApprove(t, es, "agent-1", testEnrollAccount)
 
-	out, err := runEnroll(t, "", "agent-1", "--link-file", writeLinkFile(t, enrollLink(es)))
+	out, err := runEnroll(t, "agent-1")
 	require.NoError(t, err, out)
 
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
@@ -225,20 +226,22 @@ func TestAuthenticatorEnroll_TPMRecordProvesTheKeyIsInTheTPM(t *testing.T) {
 	assert.Equal(t, rec.CredentialID, es.registered.ID)
 }
 
-// A controller that sends no cfgmsTpm gets the begin body but registers with none.
+// A controller that sends no cfgmsTpm gets the begin body and registers by self attestation,
+// signed by the TPM key (the approved-key route requires proof of possession).
 func TestAuthenticatorEnroll_TPMRecordWithoutChallengeRegistersWithNone(t *testing.T) {
 	sim := startSimTPM(t, tpmkeytest.Options{})
 	es := newEnrollTestServer(t)
 	es.tpm = &tpmPolicy{noChallenge: true, ca: sim.CA}
 	store := createTPMAuthenticator(t, es, "agent-1")
+	requestAndApprove(t, es, "agent-1", testEnrollAccount)
 
-	out, err := runEnroll(t, "", "agent-1", "--link-file", writeLinkFile(t, enrollLink(es)))
+	out, err := runEnroll(t, "agent-1")
 	require.NoError(t, err, out)
 
 	assert.Len(t, es.tpm.beginBodies(), 1)
 	assert.NotEmpty(t, es.tpm.beginBodies()[0], "a tpm record always offers its proof")
 	format, activation, _, _ := es.tpm.finishResult()
-	assert.Equal(t, "none", format)
+	assert.Equal(t, "packed", format, "a TPM record the controller sent no challenge to registers by self attestation")
 	assert.Empty(t, activation)
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
 	require.NoError(t, err)
@@ -251,9 +254,10 @@ func TestAuthenticatorEnroll_TPMRecordOnTPMWithoutEKCertificateRefusedBeforeNetw
 	es := newEnrollTestServer(t)
 	es.tpm = &tpmPolicy{require: true, ca: sim.CA}
 	store := createTPMAuthenticator(t, es, "agent-1")
+	requestAndApprove(t, es, "agent-1", testEnrollAccount)
 	sim.UndefineEKCertificate(t)
 
-	_, err := runEnroll(t, "", "agent-1", "--link-file", writeLinkFile(t, enrollLink(es)))
+	_, err := runEnroll(t, "agent-1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "endorsement key certificate")
 	assert.Zero(t, es.requestCount(), "no request may reach the server")
@@ -272,8 +276,9 @@ func TestAuthenticatorEnroll_TPMRecordRejectsChallengeForAnotherTPM(t *testing.T
 
 	// The controller makes its challenge for a different AK name.
 	es.tpm.corruptChallenge = true
+	requestAndApprove(t, es, "agent-1", testEnrollAccount)
 
-	_, err := runEnroll(t, "", "agent-1", "--link-file", writeLinkFile(t, enrollLink(es)))
+	_, err := runEnroll(t, "agent-1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not activate")
 	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
@@ -361,4 +366,29 @@ func TestTPMAuthenticatorSignsAssertions(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ecdsa.VerifyASN1(signer.Public().(*ecdsa.PublicKey), signed[:], sig),
 		"the assertion was signed by the TPM key in the record")
+}
+
+// The enrollment request of a "tpm" record is signed by the TPM key, which is only ever
+// asked to sign: the request names the public key in the record.
+func TestAuthenticatorRequest_TPMKeySignsTheRequest(t *testing.T) {
+	startSimTPM(t, tpmkeytest.Options{})
+	_, store := authTestStore(t)
+	out, err := runAuthenticator(t, "", "create", "agent-1", "--url", testAuthURL, "--key-provider", "tpm")
+	require.NoError(t, err, out)
+
+	out, err = runRequest(t, "agent-1", "--account", testEnrollAccount)
+	require.NoError(t, err, out)
+	req, err := softauthn.ParseEnrollmentRequest(requestLines(out)[0])
+	require.NoError(t, err)
+
+	rec, err := loadAuthenticatorRecord(context.Background(), store, "agent-1")
+	require.NoError(t, err)
+	assert.Equal(t, authenticatorProtectionTPM, rec.Protection)
+	assert.Equal(t, testEnrollAccount, rec.EnrollAccount)
+	signer, err := rec.signer()
+	require.NoError(t, err)
+	_, want, err := softauthn.NewEnrollmentRequest(signer, rec.RPID, testEnrollAccount, rec.CredentialID)
+	require.NoError(t, err)
+	assert.Equal(t, want.Fingerprint, req.Fingerprint)
+	assert.NotContains(t, out, string(rec.KeyPrivateBlob))
 }

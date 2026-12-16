@@ -48,9 +48,17 @@ which has no API writer, so a phished administrator cannot enable it. Read
 
 ## The sequence
 
-Order matters. The account flag (step 4) and the tenant list (step 5) must both be in
-place **before** the enrollment link is redeemed (step 7); otherwise registration is
+Order matters. The account flag (step 5) and the tenant list (step 6) must both be in
+place **before** the authenticator registers (step 8); otherwise registration is
 refused.
+
+No secret leaves the agent host. The agent's key is made on the host and stays there.
+What travels to the administrator is an *enrollment request*: the authenticator's
+public key and credential ID, signed by that key. It holds nothing secret and may
+travel by any channel (a file, chat, a ticket, an assistant's context). The
+administrator approves the key on the account, and the agent then registers in a live
+ceremony with a fresh controller challenge. The controller issues no enrollment link
+for an agent account.
 
 ### 1. Create the authenticator on the agent host
 
@@ -73,12 +81,30 @@ each record: `tpm`, `keychain`, `store` (the file store) or `platform`. On Windo
 default is a per-user CNG key (see [Limits](#limits)). A root agent account needs
 `--key-provider tpm`.
 
-### 2. Cross into the client tenant once (root break-glass)
+### 2. Make the enrollment request on the agent host
+
+Name the account the authenticator is for. The command prints the request and a
+fingerprint (`XXXX-XXXX-XXXX-XXXX`) of the key in it.
+
+```bash
+cfg authenticator request agent-1 --account agent-1 --output ./agent-1.enroll-request
+```
+
+`--account` must be a controller account username (3-64 characters: alphanumerics,
+`.`, `_`, `-`, starting with an alphanumeric). `--output <path>` writes the request to
+a file and prints only the fingerprint and the path; without it the request
+(`CFGMS-ENROLL-1....`) is printed. `--json` prints one object with the request text and
+its fingerprint, also when `--output` is given (the object then names the file). Note
+the fingerprint: the administrator compares it in step 4. The request is public, so the
+file needs no special permissions, but it is only good for the account it names and
+the controller it was made for.
+
+### 3. Cross into the client tenant once (root break-glass)
 
 A root-scope operator cannot act inside a client tenant without a crossing. Break-glass
 is the audited, time-boxed way in. The window is fixed at 30 minutes, the tenant is
 notified, and the controller may require a second root-scope operator to approve it
-(`cfg tenant approve-break-glass`). Run steps 3 and 4 inside the window.
+(`cfg tenant approve-break-glass`). Run steps 4 and 5 inside the window.
 
 Pick the reason category that fits (`account_recovery`, `security_incident`,
 `legal_request` or `billing_dispute`); the justification is recorded in the audit trail.
@@ -87,7 +113,7 @@ Pick the reason category that fits (`account_recovery`, `security_incident`,
 cfg tenant break-glass acme-corp --reason account_recovery --justification "First agent account for the tenant, ticket INC-1234"
 ```
 
-### 3. Create the agent's account
+### 4. Create the agent's account with the enrollment request
 
 Create it as a tenant-scoped account in the client tenant, holding only the permissions
 the agent needs. A root-scope account is never the agent's identity here: see
@@ -95,6 +121,7 @@ the agent needs. A root-scope account is never the agent's identity here: see
 
 ```bash
 cfg account create --username agent-1 --tenant-id acme-corp \
+  --enrollment-request-file ./agent-1.enroll-request \
   --permission steward:list \
   --permission steward:execute-scripts \
   --permission operator-payload:sign \
@@ -104,25 +131,51 @@ cfg account create --username agent-1 --tenant-id acme-corp \
   --json
 ```
 
-The command prints a single-use **enrollment link** once. The link is a
-[bearer secret](#the-enrollment-link-is-a-bearer-secret): whoever holds it can register
-a passkey on the account. Take it from the `--json` output into a file that only the
-agent's user can read (`umask 077` first) and do not leave it in terminal scrollback,
-shell history, chat or a log.
+Use `--enrollment-request <text>` to pass the request inline, or
+`--enrollment-request-file -` to read it from standard input. `--username` may be left
+out; it is then taken from the request, and a username that differs from the one in the
+request is refused.
 
-### 4. Set the account's software-authenticator flag
+Before it sends anything, `cfg` shows the request's fingerprint. **Compare it with the
+fingerprint the agent host showed in step 2.** The comparison guards against a key
+swapped in transit: the request is signed, but a signature made by a substituted key
+verifies against that same substituted key. Stop if they differ.
+
+Account creation needs the same presence tap as any other account creation. The
+controller stores the approved public key on the account and issues **no enrollment
+link**. The output, plain and `--json`, shows the approved key's fingerprint
+(`enrollment_key`). To approve a new key for an agent account that already holds a
+passkey (a lost key, a new host), run the same command with `--reset-credentials`; the
+account's existing passkeys are removed. An account that holds no passkey (its approval
+was revoked or expired before it was used) takes a new approval without
+`--reset-credentials`.
+
+The approval is single use and expires after the controller's enrollment link TTL
+(`registration.enrollment_link_ttl`, default 72 hours). `cfg account get agent-1` shows
+a pending approved key with its fingerprint and expiry. If the request was made for the
+wrong account or leaked to the wrong place, revoke the approval before it is used:
+
+```bash
+cfg account revoke-enrollment-key agent-1
+```
+
+The revocation is audited as `account.enrollment_key.revoked`. To approve another key,
+run the `cfg account create` command above with the new request; `--reset-credentials`
+is not needed, because the account holds no passkey while its key is pending.
+
+### 5. Set the account's software-authenticator flag
 
 The flag is the account half of the policy. Setting it needs a root-scope caller, a
-presence tap, and the crossing from step 2.
+presence tap, and the crossing from step 3.
 
 ```bash
 cfg account software-authenticator agent-1 --enabled=true
 ```
 
 This only sets the flag. It has no effect until the tenant is listed in
-`controller.cfg` (step 5).
+`controller.cfg` (step 6).
 
-### 5. List the tenant in `controller.cfg` and restart the controller
+### 6. List the tenant in `controller.cfg` and restart the controller
 
 On the controller host, add the client tenant to `webauthn.allow_software_authenticators.tenants`:
 
@@ -141,7 +194,7 @@ webauthn:
   each one.
 - An entry that is empty or has leading or trailing whitespace fails controller startup.
 
-### 6. End the crossing
+### 7. End the crossing
 
 Nothing below needs it. List the crossing and end it early:
 
@@ -150,27 +203,26 @@ cfg tenant crossings acme-corp
 cfg tenant end-crossing acme-corp <crossing-id>
 ```
 
-### 7. Enroll the agent authenticator
+### 8. Enroll the agent authenticator
 
-Redeem the link on the agent host. Give it by file or standard input; there is no flag
-that takes the link as a value.
+On the agent host, register the authenticator. No link, file or token is needed: the
+command runs a live WebAuthn ceremony with a fresh controller challenge.
 
 ```bash
-cfg authenticator enroll agent-1 --link-file <link-file>
-<secret-reader-command> | cfg authenticator enroll agent-1 --link-stdin
+cfg authenticator enroll agent-1
 ```
 
-Use one of the two. `CFGMS_ENROLLMENT_LINK` is also read when neither flag is given,
-but a file or standard input keeps the link out of the process environment. The link's
-scheme and host must match the authenticator's origin. On success `cfg authenticator
-list` shows the record as registered; delete the link file.
+The controller accepts only the approved key. A different key is refused, and a refused
+attempt does not use up the approval. A successful registration consumes it. On success
+`cfg authenticator list` shows the record as registered.
 
 If the controller refuses (`403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`), the record stays
-unregistered and the link is not consumed. The cause is one of: the tenant is not in the
-list or the controller was not restarted, the flag is not set, or the account is one of
-the excluded shapes. Fix it and run `enroll` again.
+unregistered and the approval stays in place. The cause is one of: the tenant is not in
+the list or the controller was not restarted, the flag is not set, or the account is one
+of the excluded shapes. Fix it and run `enroll` again. If the approval has expired,
+repeat steps 2 and 4.
 
-### 8. Run as the agent
+### 9. Run as the agent
 
 Every `cfg` command takes `--authenticator <name>` (or `CFGMS_AUTHENTICATOR`). `cfg`
 uses the authenticator's stored web session, which lives in the OS keychain under
@@ -202,7 +254,7 @@ cfg disconnect --authenticator agent-1
   (`workflow:write`) needs a presence tap from a passkey session, which the agent's
   account cannot give (see
   [Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)),
-  so step 3 does not grant it. A root-scope operator with a passkey saves the version
+  so step 4 does not grant it. A root-scope operator with a passkey saves the version
   in the tenant, inside a crossing into it, or an API key of the tenant that holds
   `workflow:write` saves it through the REST API; an API key is not asked for a tap.
 
@@ -220,7 +272,7 @@ the error details name `webauthn:assert-presence` as the missing permission
 Two identities can make these requests:
 
 - **A root-scope operator with a passkey**, in the web console or with `cfg`, which
-  prints a confirmation URL for the passkey tap. Step 3 creates the agent's account
+  prints a confirmation URL for the passkey tap. Step 4 creates the agent's account
   this way.
 - **The root agent account**, a separate and more tightly limited
   [root-scope agent account](operator-credentials.md#agent-software-authenticator) with
@@ -230,7 +282,7 @@ Two identities can make these requests:
 
 Both are root-scope, so creating an account in a client tenant needs an active
 [tenant crossing](tenant-management.md#tenant-crossings) into that tenant. The
-break-glass of step 2 is the operator's crossing: it admits only the operator who
+break-glass of step 3 is the operator's crossing: it admits only the operator who
 started it. A root agent account cannot start a crossing, so it creates an account in a
 client tenant only while a grant given by the tenant's MSP administrator is active
 (`cfg tenant grant`).
@@ -256,7 +308,7 @@ has enrollment rights.
   the exception: its key must be TPM-attested, see
   [TPM attestation of the key](../security/SECURITY_CONFIGURATION.md#tpm-attestation-of-the-key-required).) A credential that reports another AAGUID registers
   on the ordinary passkey path and receives no different trust, assurance or exemption.
-  Anyone who can redeem an enrollment link can enroll any authenticator; the policy only
+  Anyone who can approve an enrollment key can enroll any authenticator; the policy only
   controls where the CFGMS software authenticator is accepted and labels its use in the
   [audit trail](../security/SECURITY_CONFIGURATION.md#audit-trail-for-software-authenticators).
 - **Only a TPM key stops code running as the agent's user from extracting the key.** A
@@ -279,17 +331,18 @@ has enrollment rights.
 - **The signature counter is always 0.** A software authenticator keeps no counter, so
   the controller cannot use counter regression to detect a cloned key.
 
-### The enrollment link is a bearer secret
+### The enrollment request is public; the approval is the control
 
-The link registers a passkey on the account without any other proof. Hand it over by
-file or standard input, never argv, chat or logs. `cfg authenticator enroll` never
-prints, logs or stores it. It is single-use and a refused registration does not consume
-it, so a leaked link that has not been redeemed is a live credential. Revoke it with
-`cfg account revoke-enrollment-link <username>` (it calls
-`POST /api/v1/accounts/<username>/enrollment-link/revoke`, permission
-`account:revoke-enrollment-link`), then issue a new one with
-`cfg account update <username> --reset-credentials` (a full credential reset: it also
-removes the account's passkeys).
+The request holds no secret, so a leaked request lets nobody register: only the holder
+of the private key can complete the ceremony, and the approval is single use, bound to
+the account and expires. What needs care is the approval itself. Compare the
+fingerprint in step 4, and revoke an approval that was made in error with
+`cfg account revoke-enrollment-key <username>`.
+
+A person's account is different: it enrolls a browser passkey through the enrollment
+link that `cfg account create` prints when it is given no request. That link is a
+bearer secret, handled by the person it is for and never argv, chat or logs. It is the
+person path, not the agent path; do not use it for an agent account.
 
 ### Root-scope accounts are excluded
 
@@ -317,11 +370,11 @@ Clearing the flag needs a presence tap, as setting it does, and a tenant-scoped 
 cannot give one (see
 [Account creation and module approval need a root-scope identity](#account-creation-and-module-approval-need-a-root-scope-identity)).
 A root-scope operator clears it inside a crossing into the tenant, such as a break-glass
-as in step 2.
+as in step 3.
 
 ## Verify
 
-After step 7, check that the agent can log in and that the policy is enforced:
+After step 8, check that the agent can log in and that the policy is enforced:
 
 ```bash
 cfg authenticator list

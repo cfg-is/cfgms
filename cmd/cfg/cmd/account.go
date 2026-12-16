@@ -18,12 +18,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/softauthn"
 )
 
 var (
@@ -37,7 +41,11 @@ var (
 	accountDisabled         string // "true" or "false"; empty means not set
 	accountResetCredentials bool
 	accountJSONOutput       bool
-	accountForce            bool
+
+	// Agent account enrollment by an approved key (cfg account create).
+	accountEnrollmentRequest     string
+	accountEnrollmentRequestFile string
+	accountForce                 bool
 
 	// Cert-binding verb flags
 	accountCertSerial      string
@@ -66,7 +74,8 @@ Subcommands:
   certs       List bound mTLS certificates for an account
   revoke-cert Revoke and unbind an mTLS certificate from an account
   rotate-cert Atomically swap old certificate for a new one
-  revoke-enrollment-link Revoke an account's outstanding enrollment link`,
+  revoke-enrollment-link Revoke an account's outstanding enrollment link
+  revoke-enrollment-key  Revoke an account's approved, not yet registered authenticator key`,
 }
 
 // accountCreateCmd implements cfg account create.
@@ -79,11 +88,25 @@ On creation a single-use enrollment magic link is printed. The link lets the
 account's holder register their first passkey via the controller web UI.
 The link is shown once and not stored in plaintext.
 
+For an agent account whose software authenticator enrolls by an approved key,
+pass the enrollment request the agent built with 'cfg authenticator request'
+(--enrollment-request <text>, or --enrollment-request-file <path>, "-" for
+standard input). No link is minted: the request's public key is approved for the
+account, and the agent registers it with 'cfg authenticator enroll'. The request
+names the account, so --username may be omitted; if given it must match. The
+key fingerprint is printed before anything is sent: compare it with the one the
+agent operator sees, over a channel other than the one that carried the request.
+--reset-credentials, allowed only with a request, re-approves a key for an
+existing agent account (it removes the account's passkeys, as 'cfg account update
+--reset-credentials' does).
+
 Examples:
   cfg account create --username alice
   cfg account create --username alice --tenant-id acme-corp
   cfg account create --username alice --root-scope
-  cfg account create --username alice --permission account:list --permission account:get`,
+  cfg account create --username alice --permission account:list --permission account:get
+  cfg account create --enrollment-request-file ./agent-1.request --tenant-id acme-corp
+  cfg account create --username agent-1-acme --enrollment-request "$REQUEST" --reset-credentials`,
 	RunE: runAccountCreate,
 }
 
@@ -214,12 +237,14 @@ func init() {
 	accountCmd.PersistentFlags().StringVar(&accountAPIURL, "url", "", "Controller REST API URL (env: CFGMS_API_URL)")
 
 	// create flags
-	accountCreateCmd.Flags().StringVar(&accountUsername, "username", "", "Account username (required)")
+	accountCreateCmd.Flags().StringVar(&accountUsername, "username", "", "Account username (required unless an enrollment request names it)")
 	accountCreateCmd.Flags().StringVar(&accountTenantID, "tenant-id", "", "Tenant ID for the new account")
 	accountCreateCmd.Flags().BoolVar(&accountRootScope, "root-scope", false, "Grant cross-tenant root scope (mutually exclusive with --tenant-id)")
 	accountCreateCmd.Flags().StringArrayVar(&accountPermissions, "permission", nil, "Permission to grant (repeatable)")
 	accountCreateCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
-	_ = accountCreateCmd.MarkFlagRequired("username")
+	accountCreateCmd.Flags().StringVar(&accountEnrollmentRequest, "enrollment-request", "", "Enrollment request text from 'cfg authenticator request' (approves its key; mints no link)")
+	accountCreateCmd.Flags().StringVar(&accountEnrollmentRequestFile, "enrollment-request-file", "", "File holding the enrollment request ('-' reads standard input)")
+	accountCreateCmd.Flags().BoolVar(&accountResetCredentials, "reset-credentials", false, "Re-approve a key for an existing agent account (only with an enrollment request)")
 
 	// list flags
 	accountListCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
@@ -264,6 +289,7 @@ func init() {
 	accountCmd.AddCommand(accountRevokeCertCmd)
 	accountCmd.AddCommand(accountRotateCertCmd)
 	accountCmd.AddCommand(accountRevokeEnrollmentLinkCmd)
+	accountCmd.AddCommand(accountRevokeEnrollmentKeyCmd)
 }
 
 // getAccountClient returns an APIClient for account commands.
@@ -309,6 +335,11 @@ type apiAccountCreateRequest struct {
 	TenantID    string   `json:"tenant_id,omitempty"`
 	RootScope   bool     `json:"root_scope,omitempty"`
 	Permissions []string `json:"permissions,omitempty"`
+	// EnrollmentRequest is the text form of an agent's enrollment request. When set,
+	// the controller approves its key and mints no enrollment link.
+	EnrollmentRequest string `json:"enrollment_request,omitempty"`
+	// ResetCredentials re-approves an existing agent account; sent only with a request.
+	ResetCredentials bool `json:"reset_credentials,omitempty"`
 }
 
 // apiAccountUpdateRequest mirrors api.AccountUpdateRequest.
@@ -329,6 +360,26 @@ type apiAccountInfo struct {
 	Disabled                     bool     `json:"disabled"`
 	CreatedAt                    string   `json:"created_at"`
 	HasOutstandingEnrollmentLink bool     `json:"has_outstanding_enrollment_link"`
+	// EnrollmentKey is the approved, not yet registered authenticator key, when one is
+	// pending. Public material only.
+	EnrollmentKey *apiEnrollmentKeyInfo `json:"enrollment_key,omitempty"`
+}
+
+// apiEnrollmentKeyInfo mirrors api.EnrollmentKeyInfo.
+type apiEnrollmentKeyInfo struct {
+	Fingerprint  string `json:"fingerprint"`
+	CredentialID string `json:"credential_id"`
+	ApprovedAt   string `json:"approved_at"`
+	ExpiresAt    string `json:"expires_at"`
+}
+
+// enrollmentKeyLine is the one-line account state for an approved key.
+func enrollmentKeyLine(k *apiEnrollmentKeyInfo) string {
+	line := "key approved, fingerprint " + logging.SanitizeLogValue(k.Fingerprint)
+	if k.ExpiresAt != "" {
+		line += " (expires " + logging.SanitizeLogValue(k.ExpiresAt) + ")"
+	}
+	return line
 }
 
 // apiAccountCreateResponse mirrors api.AccountCreateResponse.
@@ -607,6 +658,30 @@ func (c *APIClient) AccountRevokeEnrollmentLink(ctx context.Context, username st
 	return c.parseError(resp)
 }
 
+// AccountRevokeEnrollmentKey calls POST /api/v1/accounts/{username}/enrollment-key/revoke.
+// As for the link route, the refusals are told apart by the error envelope's code.
+func (c *APIClient) AccountRevokeEnrollmentKey(ctx context.Context, username string) error {
+	path := "/api/v1/accounts/" + url.PathEscape(username) + "/enrollment-key/revoke"
+	resp, err := c.doRequest(ctx, "POST", path, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	switch code := peekAPIErrorCode(resp); {
+	case resp.StatusCode == http.StatusNotFound && code == "ACCOUNT_NOT_FOUND":
+		return fmt.Errorf("account %q not found", username)
+	case resp.StatusCode == http.StatusConflict && code == "NO_PENDING_ENROLLMENT_KEY":
+		return fmt.Errorf("account %q has no pending approved enrollment key", username)
+	case resp.StatusCode == http.StatusConflict && code == "ACCOUNT_MODIFIED":
+		return fmt.Errorf("account %q was modified concurrently; run the command again", username)
+	}
+	return c.parseError(resp)
+}
+
 // AccountRotateCert calls POST /api/v1/accounts/{username}/certs/rotate/{old_serial}.
 func (c *APIClient) AccountRotateCert(ctx context.Context, username, oldSerial string, req *apiRotateCertRequest) error {
 	body, err := json.Marshal(req)
@@ -633,30 +708,23 @@ func (c *APIClient) AccountRotateCert(ctx context.Context, username, oldSerial s
 // --- command handlers ---
 
 func runAccountCreate(cmd *cobra.Command, args []string) error {
-	if accountUsername == "" {
-		return fmt.Errorf("--username is required")
+	req, enroll, err := buildAccountCreateRequest(cmd)
+	if err != nil {
+		return err
 	}
-	if accountRootScope && accountTenantID != "" {
-		return fmt.Errorf("--root-scope and --tenant-id are mutually exclusive")
-	}
-
 	client, err := getAccountClient()
 	if err != nil {
 		return err
 	}
-
-	req := &apiAccountCreateRequest{
-		Username:    accountUsername,
-		TenantID:    accountTenantID,
-		RootScope:   accountRootScope,
-		Permissions: accountPermissions,
-	}
+	announceEnrollmentRequest(cmd, enroll, req.Username)
 
 	result, err := client.AccountCreate(context.Background(), req)
 	if err != nil {
 		return fmt.Errorf("failed to create account: %w", err)
 	}
-
+	if enroll != nil {
+		return printApprovedAccount(cmd, enroll.parsed, result)
+	}
 	if accountJSONOutput {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 	}
@@ -670,6 +738,159 @@ func runAccountCreate(cmd *cobra.Command, args []string) error {
 			"\n  No enrollment link issued (account already exists). To issue a new one run:\n    cfg account update %s --reset-credentials\n",
 			result.Username)
 	}
+	return nil
+}
+
+// buildAccountCreateRequest checks the create flags and returns the request body, and
+// the parsed enrollment request when one was given. Every refusal happens here, before
+// any controller is contacted.
+func buildAccountCreateRequest(cmd *cobra.Command) (*apiAccountCreateRequest, *accountEnrollment, error) {
+	enroll, err := readAccountEnrollmentRequest(cmd)
+	if err != nil {
+		return nil, nil, err
+	}
+	username, err := resolveAccountCreateUsername(enroll)
+	if err != nil {
+		return nil, nil, err
+	}
+	if accountResetCredentials && enroll == nil {
+		return nil, nil, fmt.Errorf("--reset-credentials on create needs an enrollment request (--enrollment-request or " +
+			"--enrollment-request-file); to reset a person account use 'cfg account update --reset-credentials'")
+	}
+	if accountRootScope && accountTenantID != "" {
+		return nil, nil, fmt.Errorf("--root-scope and --tenant-id are mutually exclusive")
+	}
+	req := &apiAccountCreateRequest{
+		Username:    username,
+		TenantID:    accountTenantID,
+		RootScope:   accountRootScope,
+		Permissions: accountPermissions,
+	}
+	if enroll != nil {
+		req.EnrollmentRequest = enroll.text
+		req.ResetCredentials = accountResetCredentials
+	}
+	return req, enroll, nil
+}
+
+// resolveAccountCreateUsername returns the account to create: --username, or the account
+// the enrollment request names. A --username that differs from the request's account is
+// refused, so a request made for one account is never approved for another.
+func resolveAccountCreateUsername(enroll *accountEnrollment) (string, error) {
+	username := accountUsername
+	if enroll != nil {
+		if username == "" {
+			return enroll.parsed.Account, nil
+		}
+		if username != enroll.parsed.Account {
+			return "", fmt.Errorf("--username %q is not the account the enrollment request was made for (%q); nothing was sent",
+				logging.SanitizeLogValue(username), logging.SanitizeLogValue(enroll.parsed.Account))
+		}
+	}
+	if username == "" {
+		return "", fmt.Errorf("--username is required (an enrollment request names its account, so it may be omitted with one)")
+	}
+	return username, nil
+}
+
+// announceEnrollmentRequest shows the fingerprint of the key about to be approved. It
+// runs before the request is sent, so the fingerprint can be compared with the agent
+// operator's before the administrator's presence tap approves the key. It is on stderr
+// in --json mode so stdout stays one JSON document. It does nothing without a request.
+func announceEnrollmentRequest(cmd *cobra.Command, enroll *accountEnrollment, username string) {
+	if enroll == nil {
+		return
+	}
+	notice := cmd.OutOrStdout()
+	if accountJSONOutput {
+		notice = cmd.ErrOrStderr()
+	}
+	_, _ = fmt.Fprintf(notice, "Enrollment request for account %s, key fingerprint: %s\n"+
+		"Compare it with the fingerprint the agent operator sees before approving.\n",
+		logging.SanitizeLogValue(username), enroll.parsed.Fingerprint)
+}
+
+// accountEnrollment is a parsed enrollment request and the text that was parsed.
+type accountEnrollment struct {
+	text   string
+	parsed *softauthn.EnrollmentRequest
+}
+
+// readAccountEnrollmentRequest reads and verifies the enrollment request given by
+// --enrollment-request or --enrollment-request-file, or returns nil when neither is
+// given. The request is parsed locally, so a malformed or forged one is refused
+// before anything is sent. Errors never echo the request.
+func readAccountEnrollmentRequest(cmd *cobra.Command) (*accountEnrollment, error) {
+	text, file := accountEnrollmentRequest, accountEnrollmentRequestFile
+	if text != "" && file != "" {
+		return nil, fmt.Errorf("--enrollment-request and --enrollment-request-file are mutually exclusive")
+	}
+	if file != "" {
+		var err error
+		if text, err = readEnrollmentRequestFile(cmd, file); err != nil {
+			return nil, err
+		}
+	}
+	if text == "" {
+		return nil, nil
+	}
+	if len(text) > maxEnrollmentRequestInput {
+		return nil, fmt.Errorf("the enrollment request is longer than %d bytes", maxEnrollmentRequestInput)
+	}
+	parsed, err := softauthn.ParseEnrollmentRequest(text)
+	if err != nil {
+		return nil, fmt.Errorf("the enrollment request is not valid: it must be the %s... text that "+
+			"'cfg authenticator request' printed, complete and unchanged; nothing was sent", softauthn.EnrollmentRequestPrefix)
+	}
+	return &accountEnrollment{text: strings.TrimSpace(text), parsed: parsed}, nil
+}
+
+// readEnrollmentRequestFile reads the request from file, or from standard input for "-".
+func readEnrollmentRequestFile(cmd *cobra.Command, file string) (string, error) {
+	if file != "-" {
+		raw, err := readBoundedFile("--enrollment-request-file", file, maxEnrollmentRequestInput)
+		return string(raw), err
+	}
+	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), maxEnrollmentRequestInput+1))
+	if err != nil {
+		return "", fmt.Errorf("--enrollment-request-file -: failed to read standard input")
+	}
+	if len(raw) > maxEnrollmentRequestInput {
+		return "", fmt.Errorf("the enrollment request is longer than %d bytes", maxEnrollmentRequestInput)
+	}
+	return string(raw), nil
+}
+
+// maxEnrollmentRequestInput bounds the request text read from a flag, a file or stdin.
+const maxEnrollmentRequestInput = 2 * softauthn.MaxEnrollmentRequestLen
+
+// printApprovedAccount reports an account created from an enrollment request. It never
+// prints an enrollment link: the controller mints none for a request, and one that does
+// anyway is an error, not output.
+func printApprovedAccount(cmd *cobra.Command, sent *softauthn.EnrollmentRequest, result *apiAccountCreateResponse) error {
+	if result.EnrollmentMagicLink != "" {
+		return fmt.Errorf("the controller issued an enrollment link for account %s although an enrollment request "+
+			"was sent; the link was not printed. Revoke it with 'cfg account revoke-enrollment-link %s'",
+			logging.SanitizeLogValue(result.Username), logging.SanitizeLogValue(result.Username))
+	}
+	key := result.EnrollmentKey
+	if key == nil {
+		return fmt.Errorf("the controller did not report an approved key for account %s; check it with 'cfg account get %s'",
+			logging.SanitizeLogValue(result.Username), logging.SanitizeLogValue(result.Username))
+	}
+	if key.Fingerprint != sent.Fingerprint {
+		return fmt.Errorf("the controller approved a key with fingerprint %s, not the requested %s; revoke it with "+
+			"'cfg account revoke-enrollment-key %s'", logging.SanitizeLogValue(key.Fingerprint), sent.Fingerprint,
+			logging.SanitizeLogValue(result.Username))
+	}
+	if accountJSONOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+	}
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintf(out, "Account provisioned: %s\n", result.Username)
+	printAccountInfo(cmd, &result.apiAccountInfo)
+	_, _ = fmt.Fprintf(out, "\n  Approved key fingerprint: %s\n", logging.SanitizeLogValue(key.Fingerprint))
+	_, _ = fmt.Fprintf(out, "  No enrollment link was issued: the agent registers with 'cfg authenticator enroll'.\n")
 	return nil
 }
 
@@ -702,25 +923,33 @@ func runAccountList(cmd *cobra.Command, args []string) error {
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Accounts (%d):\n\n", len(accounts))
 	for i, a := range accounts {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  [%d] %s\n", i+1, a.Username)
-		if a.RootScope {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      Scope:       root\n")
-		}
-		if a.TenantID != "" {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      Tenant:      %s\n", a.TenantID)
-		}
-		if a.Disabled {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      Disabled:    true\n")
-		}
-		if len(a.Permissions) > 0 {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      Permissions: %s\n", strings.Join(a.Permissions, ", "))
-		}
-		if a.HasOutstandingEnrollmentLink {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      Enrollment:  link outstanding\n")
-		}
-		_, _ = fmt.Fprintln(cmd.OutOrStdout())
+		printAccountListEntry(cmd.OutOrStdout(), i+1, a)
 	}
 	return nil
+}
+
+// printAccountListEntry prints one account of the list.
+func printAccountListEntry(out io.Writer, n int, a apiAccountInfo) {
+	_, _ = fmt.Fprintf(out, "  [%d] %s\n", n, a.Username)
+	if a.RootScope {
+		_, _ = fmt.Fprintf(out, "      Scope:       root\n")
+	}
+	if a.TenantID != "" {
+		_, _ = fmt.Fprintf(out, "      Tenant:      %s\n", a.TenantID)
+	}
+	if a.Disabled {
+		_, _ = fmt.Fprintf(out, "      Disabled:    true\n")
+	}
+	if len(a.Permissions) > 0 {
+		_, _ = fmt.Fprintf(out, "      Permissions: %s\n", strings.Join(a.Permissions, ", "))
+	}
+	if a.HasOutstandingEnrollmentLink {
+		_, _ = fmt.Fprintf(out, "      Enrollment:  link outstanding\n")
+	}
+	if a.EnrollmentKey != nil {
+		_, _ = fmt.Fprintf(out, "      Enrollment:  %s\n", enrollmentKeyLine(a.EnrollmentKey))
+	}
+	_, _ = fmt.Fprintln(out)
 }
 
 func runAccountGet(cmd *cobra.Command, args []string) error {
@@ -938,6 +1167,39 @@ func runAccountRevokeEnrollmentLink(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// accountRevokeEnrollmentKeyCmd implements cfg account revoke-enrollment-key.
+var accountRevokeEnrollmentKeyCmd = &cobra.Command{
+	Use:   "revoke-enrollment-key <username>",
+	Short: "Revoke an account's approved, not yet registered authenticator key",
+	Long: `Revoke the authenticator key an administrator approved for an agent account, so the
+agent can no longer enroll with it. The revocation is audited.
+
+It applies only while the key is not registered. Revoking touches nothing else: the
+account's passkeys, bound certificates and sessions keep working. A new key is
+approved by 'cfg account create --enrollment-request-file <file>'.
+
+Examples:
+  cfg account revoke-enrollment-key agent-1-acme`,
+	Args: cobra.ExactArgs(1),
+	RunE: runAccountRevokeEnrollmentKey,
+}
+
+func runAccountRevokeEnrollmentKey(cmd *cobra.Command, args []string) error {
+	username := args[0]
+
+	client, err := getAccountClient()
+	if err != nil {
+		return err
+	}
+
+	if err := client.AccountRevokeEnrollmentKey(context.Background(), username); err != nil {
+		return fmt.Errorf("failed to revoke enrollment key: %w", err)
+	}
+
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Approved enrollment key revoked (account: %s)\n", username)
+	return nil
+}
+
 func runAccountRotateCert(cmd *cobra.Command, args []string) error {
 	username := args[0]
 	oldSerial := args[1]
@@ -987,5 +1249,8 @@ func printAccountInfo(cmd *cobra.Command, a *apiAccountInfo) {
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Created:     %s\n", a.CreatedAt)
 	if a.HasOutstandingEnrollmentLink {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Enrollment:  link outstanding\n")
+	}
+	if a.EnrollmentKey != nil {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Enrollment:  %s\n", enrollmentKeyLine(a.EnrollmentKey))
 	}
 }
