@@ -5,6 +5,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -29,29 +30,26 @@ import (
 )
 
 const (
-	// enrollmentLinkEnv names the environment variable that can carry the
-	// enrollment link. The link is a bearer secret and is never an argv value.
-	enrollmentLinkEnv = "CFGMS_ENROLLMENT_LINK"
+	// The headers and routes of the controller's approved-key enrollment
+	// (features/controller/api/enroll_key.go). The approved public key on the account
+	// replaces a bearer token: nothing here is a secret.
+	enrollmentAccountHeaderName    = "X-Enrollment-Account"
+	enrollmentCredentialHeaderName = "X-Enrollment-Credential" // #nosec G101 -- HTTP header name, not a credential
+	enrollmentCeremonyHeaderName   = "X-Enrollment-Ceremony"
 
-	// enrollmentTokenHeaderName is the header the controller reads the
-	// single-use enrollment token from (handlers_webauthn.go enrollmentTokenHeader).
-	enrollmentTokenHeaderName = "X-Enrollment-Token"
+	enrollBeginPath  = "/api/v1/web/passkey/enroll-key/begin"
+	enrollFinishPath = "/api/v1/web/passkey/enroll-key/finish"
 
-	enrollBeginPath  = "/api/v1/web/passkey/enroll/begin"
-	enrollFinishPath = "/api/v1/web/passkey/enroll/finish"
-
-	// maxEnrollmentLinkBytes bounds the link read from a file or stdin.
-	maxEnrollmentLinkBytes = 4096
+	// enrollCeremonyNonceBytes is the size of the random nonce one enroll run sends on
+	// begin and finish. The controller stores the ceremony under a hash of it, so a
+	// third party who holds only the public enrollment request cannot consume it.
+	enrollCeremonyNonceBytes = 32
 
 	// maxEnrollResponseBytes bounds a controller response body.
 	maxEnrollResponseBytes = 1 << 20
 
 	enrollRequestTimeout = 30 * time.Second
 )
-
-// enrollmentTokenRE bounds the token parsed from the link path to URL-safe
-// characters, so it is always a valid header value.
-var enrollmentTokenRE = regexp.MustCompile(`^[A-Za-z0-9_-]{16,256}$`)
 
 // serverErrorCodeRE bounds a controller error code before it is printed.
 var serverErrorCodeRE = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
@@ -60,75 +58,38 @@ func init() {
 	authenticatorCmd.AddCommand(newAuthenticatorEnrollCmd())
 }
 
-// newAuthenticatorEnrollCmd builds `cfg authenticator enroll`. It has no flag that
-// takes the link or the token as a value: a value flag would put the bearer secret
-// in argv.
+// newAuthenticatorEnrollCmd builds `cfg authenticator enroll`. It takes no flag: the
+// account comes from the record, where `cfg authenticator request` stored it, and the
+// authorization is the key an administrator approved, which is public.
 func newAuthenticatorEnrollCmd() *cobra.Command {
-	c := &cobra.Command{
+	return &cobra.Command{
 		Use:   "enroll <name>",
 		Short: "Enroll a software authenticator as an account's first passkey",
-		Long: `Completes first-passkey enrollment for the account an enrollment link was issued
-for (cfg account create), using the named software authenticator. The authenticator
-must already exist (cfg authenticator create) and be bound to the controller that
-issued the link. On success the stored record shows registered.
+		Long: `Registers the named software authenticator as the first passkey of the account an
+administrator approved its public key for. There is no enrollment link or token.
 
-The enrollment link is a single-use bearer secret, so it is never accepted as a
-command-line value. Provide it by exactly one of:
-  --link-file <path>   read the link from a file
-  --link-stdin         read the link from standard input
-  CFGMS_ENROLLMENT_LINK  environment variable (used when neither flag is given)
+The sequence is:
+  1. cfg authenticator request <name> --account <username>   (on the agent host)
+  2. an administrator runs cfg account create --enrollment-request-file <file>
+     after comparing the key fingerprint
+  3. cfg authenticator enroll <name>                          (on the agent host)
 
-The link's scheme and host must match the authenticator's origin; otherwise the
-command refuses before contacting any server. The token is never printed or stored.
+The authenticator must already exist (cfg authenticator create), must not be
+registered (a registered one is refused before anything is sent), and must have
+had a request built (that step stores the account name in the record). The controller registers it only if the administrator's approval
+names this authenticator's key and credential ID; the registration also proves
+the agent holds the private key. On success the stored record shows registered.
+
 The controller policy may refuse software authenticators (for example HTTP 403); the
-record then stays unregistered and the server's code is shown.
+record then stays unregistered and the server's code is shown. A root agent account
+needs an authenticator created with --key-provider tpm: any other is refused
+(TPM_ATTESTATION_REQUIRED or ENROLLMENT_PROOF_REQUIRED) with that remedy.
 
 Examples:
-  cfg authenticator enroll agent-1 --link-file ./enroll-link.txt
-  printf '%s' "$LINK" | cfg authenticator enroll agent-1 --link-stdin`,
+  cfg authenticator enroll agent-1`,
 		Args: cobra.ExactArgs(1),
 		RunE: runAuthenticatorEnroll,
 	}
-	c.Flags().String("link-file", "", "file containing the enrollment link")
-	c.Flags().Bool("link-stdin", false, "read the enrollment link from standard input")
-	return c
-}
-
-// readEnrollmentLink returns the link from the one source the operator chose.
-func readEnrollmentLink(cmd *cobra.Command) (string, error) {
-	file, _ := cmd.Flags().GetString("link-file")
-	fromStdin, _ := cmd.Flags().GetBool("link-stdin")
-
-	var raw []byte
-	var err error
-	switch {
-	case file != "" && fromStdin:
-		return "", errors.New("use only one of --link-file and --link-stdin")
-	case file != "":
-		raw, err = readBoundedFile("--link-file", file, maxEnrollmentLinkBytes)
-	case fromStdin:
-		raw, err = io.ReadAll(io.LimitReader(cmd.InOrStdin(), maxEnrollmentLinkBytes+1))
-		if err != nil {
-			err = errors.New("--link-stdin: failed to read standard input")
-		}
-	default:
-		raw = []byte(os.Getenv(enrollmentLinkEnv))
-		if len(raw) > maxEnrollmentLinkBytes {
-			err = fmt.Errorf("%s is longer than %d bytes", enrollmentLinkEnv, maxEnrollmentLinkBytes)
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-	if len(raw) > maxEnrollmentLinkBytes {
-		return "", fmt.Errorf("enrollment link is longer than %d bytes", maxEnrollmentLinkBytes)
-	}
-	link := strings.TrimSpace(string(raw))
-	if link == "" {
-		return "", fmt.Errorf("no enrollment link: pass --link-file <path> or --link-stdin, or set %s "+
-			"(the link is a secret and is never accepted as a command-line value)", enrollmentLinkEnv)
-	}
-	return link, nil
 }
 
 // readBoundedFile reads a regular file of at most max bytes. Errors name the flag
@@ -141,43 +102,11 @@ func readBoundedFile(flag, path string, max int64) ([]byte, error) {
 	if !fi.Mode().IsRegular() || fi.Size() > max {
 		return nil, fmt.Errorf("%s %s is not a regular file of at most %d bytes", flag, path, max)
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- operator-supplied path to their own link file
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-supplied path to their own file
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", flag, err)
 	}
 	return data, nil
-}
-
-// normalizeOrigin returns scheme://host[:port] for u, lower-cased, without a
-// default https port.
-func normalizeOrigin(u *url.URL) string {
-	host := strings.ToLower(u.Host)
-	host = strings.TrimSuffix(host, ":443")
-	return strings.ToLower(u.Scheme) + "://" + host
-}
-
-// parseEnrollmentLink validates link (<controller_url>/enroll/<token>) and returns
-// its origin and token. Errors never include the link or token.
-func parseEnrollmentLink(link string) (origin, token string, err error) {
-	u, perr := url.Parse(link)
-	if perr != nil || u.Host == "" {
-		return "", "", errors.New("the enrollment link is not a valid https URL")
-	}
-	if u.Scheme != "https" {
-		return "", "", errors.New("the enrollment link must be an https URL")
-	}
-	if u.User != nil {
-		return "", "", errors.New("the enrollment link must not contain credentials")
-	}
-	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(segs) < 2 || segs[len(segs)-2] != "enroll" {
-		return "", "", errors.New("the enrollment link must end in /enroll/<token>")
-	}
-	token = segs[len(segs)-1]
-	if !enrollmentTokenRE.MatchString(token) {
-		return "", "", errors.New("the enrollment link carries a malformed token")
-	}
-	return normalizeOrigin(u), token, nil
 }
 
 func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
@@ -185,15 +114,6 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 	if err := validateAuthenticatorName(name); err != nil {
 		return err
 	}
-	link, err := readEnrollmentLink(cmd)
-	if err != nil {
-		return err
-	}
-	linkOrigin, token, err := parseEnrollmentLink(link)
-	if err != nil {
-		return err
-	}
-
 	ctx := context.Background()
 	store, err := newCredentialStore()
 	if err != nil {
@@ -203,27 +123,34 @@ func runAuthenticatorEnroll(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	recOrigin, err := url.Parse(rec.Origin)
-	if err != nil || normalizeOrigin(recOrigin) != linkOrigin {
-		return fmt.Errorf("the enrollment link is for a different controller than authenticator %q is bound to (%s); "+
-			"nothing was sent", name, rec.Origin)
+	if rec.Registered {
+		return fmt.Errorf("authenticator %q is already registered with a controller: enroll registers an account's "+
+			"first passkey; create a new authenticator to enroll another", name)
 	}
-
-	client, err := newEnrollClient(rec)
+	if rec.EnrollAccount == "" {
+		return fmt.Errorf("authenticator %q has no enrollment account: run 'cfg authenticator request %s --account <username>' "+
+			"and give the request to an administrator to approve before enrolling", name, name)
+	}
+	nonce := make([]byte, enrollCeremonyNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return errors.New("failed to generate the enrollment ceremony nonce")
+	}
+	client, err := newEnrollClient(rec, rec.EnrollAccount, base64.RawURLEncoding.EncodeToString(nonce))
 	if err != nil {
 		return err
 	}
-	if err := registerAuthenticator(ctx, store, rec,
+	if err := registerAuthenticatorWith(ctx, store, rec, true,
 		func(ctx context.Context, body []byte) (json.RawMessage, error) {
-			return client.begin(ctx, token, body)
+			return client.begin(ctx, body)
 		},
 		func(ctx context.Context, body []byte) error {
-			return client.finish(ctx, token, rec.Label, body)
+			return client.finish(ctx, rec.Label, body)
 		}); err != nil {
-		return err
+		return explainEnrollRefusal(rec, err)
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Authenticator %q enrolled and registered with %s.\n", name, rec.Origin)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Authenticator %q enrolled and registered with %s as account %s.\n",
+		name, rec.Origin, rec.EnrollAccount)
 	return nil
 }
 
@@ -241,10 +168,21 @@ const tpmAttestationRequiredCode = "TPM_ATTESTATION_REQUIRED"
 func registerAuthenticator(ctx context.Context, store *CredentialStore, rec *authenticatorRecord,
 	begin func(context.Context, []byte) (json.RawMessage, error),
 	finish func(context.Context, []byte) error) error {
+	return explainTPMRefusal(rec, registerAuthenticatorWith(ctx, store, rec, false, begin, finish))
+}
 
-	auth, options, done, err := beginRegistration(ctx, rec, begin)
+// registerAuthenticatorWith is registerAuthenticator with the choice of "packed" self
+// attestation for the registration. The approved-key route requires it of every
+// authenticator that has no TPM attestation; no other route is given it. Controller
+// refusals are returned as they are: each caller explains them for its own route
+// (explainTPMRefusal, explainEnrollRefusal).
+func registerAuthenticatorWith(ctx context.Context, store *CredentialStore, rec *authenticatorRecord, selfAttest bool,
+	begin func(context.Context, []byte) (json.RawMessage, error),
+	finish func(context.Context, []byte) error) error {
+
+	auth, options, done, err := beginRegistration(ctx, rec, selfAttest, begin)
 	if err != nil {
-		return explainTPMRefusal(rec, err)
+		return err
 	}
 	defer done()
 
@@ -261,7 +199,7 @@ func registerAuthenticator(ctx context.Context, store *CredentialStore, rec *aut
 		return fmt.Errorf("authenticator %q refused the registration options: %w", rec.Name, err)
 	}
 	if err := finish(ctx, body); err != nil {
-		return explainTPMRefusal(rec, err)
+		return err
 	}
 
 	rec.UserHandle = userHandle
@@ -275,13 +213,17 @@ func registerAuthenticator(ctx context.Context, store *CredentialStore, rec *aut
 // beginRegistration builds the authenticator for one ceremony and fetches the
 // controller's options. done releases anything the authenticator needs until
 // Register returns (the TPM, for a "tpm" record).
-func beginRegistration(ctx context.Context, rec *authenticatorRecord,
+func beginRegistration(ctx context.Context, rec *authenticatorRecord, selfAttest bool,
 	begin func(context.Context, []byte) (json.RawMessage, error)) (auth *softauthn.Authenticator, options json.RawMessage, done func(), err error) {
 
 	if rec.Protection == authenticatorProtectionTPM {
-		return beginTPMRegistration(ctx, rec, begin)
+		return beginTPMRegistration(ctx, rec, selfAttest, begin)
 	}
-	auth, err = rec.authenticator()
+	signer, err := rec.signer()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	auth, err = rec.authenticatorWithAttestation(signer, nil, selfAttest)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -315,8 +257,9 @@ type tpmChallenge struct {
 // reads the EK certificate and derives the attestation key, calls begin with
 // them, and, when the controller answers with a cfgmsTpm challenge, activates
 // it and builds an authenticator whose registration is a TPM attestation. A
-// controller that sends no challenge gets the usual attestation "none".
-func beginTPMRegistration(ctx context.Context, rec *authenticatorRecord,
+// controller that sends no challenge gets the usual attestation "none", or "packed"
+// self attestation when selfAttest is set.
+func beginTPMRegistration(ctx context.Context, rec *authenticatorRecord, selfAttest bool,
 	begin func(context.Context, []byte) (json.RawMessage, error)) (*softauthn.Authenticator, json.RawMessage, func(), error) {
 
 	blobs, err := rec.tpmBlobs()
@@ -354,7 +297,7 @@ func beginTPMRegistration(ctx context.Context, rec *authenticatorRecord,
 	if err != nil {
 		return fail(err)
 	}
-	auth, err := rec.authenticatorWith(signer, attester)
+	auth, err := rec.authenticatorWithAttestation(signer, attester, selfAttest)
 	if err != nil {
 		return fail(err)
 	}
@@ -409,6 +352,38 @@ func explainTPMRefusal(rec *authenticatorRecord, err error) error {
 		"--key-provider tpm' and register that instead (%s): %w", rec.Name, tpmAttestationRequiredCode, err)
 }
 
+// explainEnrollRefusal is explainTPMRefusal for the approved-key routes, which also
+// answer ENROLLMENT_PROOF_REQUIRED at finish when the registration does not carry the
+// proof the account needs. The CFGMS client always sends "packed" self attestation
+// from a non-TPM key, which is that proof for every account except a root agent
+// account, which needs a TPM attestation; begin refuses such an account's non-TPM
+// record with TPM_ATTESTATION_REQUIRED. For a non-TPM record either code gets the one
+// remedy: a TPM-held authenticator, with its own request approved. A "tpm" record is
+// explained as explainTPMRefusal explains it. Other errors pass through unchanged.
+func explainEnrollRefusal(rec *authenticatorRecord, err error) error {
+	if err == nil {
+		return nil
+	}
+	code := ""
+	for _, c := range []string{tpmAttestationRequiredCode, enrollmentProofRequiredCode} {
+		if strings.Contains(err.Error(), c) {
+			code = c
+			break
+		}
+	}
+	if code == "" {
+		return err
+	}
+	if rec.Protection == authenticatorProtectionTPM {
+		return fmt.Errorf("the controller did not accept the TPM attestation of authenticator %q (%s): %w",
+			rec.Name, code, err)
+	}
+	return fmt.Errorf("this account requires a TPM-held key, as a root agent account does, and authenticator %q is "+
+		"not one: on a host with a TPM, create a new authenticator with 'cfg authenticator create <name> --url "+
+		"<controller URL> --key-provider tpm', build its request with 'cfg authenticator request <name> --account %s', "+
+		"have an administrator approve it and enroll that one instead (%s): %w", rec.Name, rec.EnrollAccount, code, err)
+}
+
 // registrationUserHandle returns the account user handle from the begin options.
 func registrationUserHandle(creation protocol.CredentialCreation) ([]byte, error) {
 	enc, ok := creation.Response.User.ID.(string)
@@ -422,15 +397,17 @@ func registrationUserHandle(creation protocol.CredentialCreation) ([]byte, error
 	return handle, nil
 }
 
-// enrollClient calls the controller's public enrollment routes with the
-// enrollment token header. The controller URL and trust anchor come from the
-// authenticator record; TLS verification is always on.
+// enrollClient calls the controller's public approved-key enrollment routes. The
+// controller URL and trust anchor come from the authenticator record; TLS
+// verification is always on.
 type enrollClient struct {
 	baseURL string
 	http    *http.Client
+	// headers are the three enrollment headers, the same on begin and finish.
+	headers http.Header
 }
 
-func newEnrollClient(rec *authenticatorRecord) (*enrollClient, error) {
+func newEnrollClient(rec *authenticatorRecord, account, nonce string) (*enrollClient, error) {
 	base, err := parseAuthenticatorHTTPSURL("url", rec.ControllerURL)
 	if err != nil {
 		return nil, fmt.Errorf("authenticator %q: stored controller URL is not usable: %w", rec.Name, err)
@@ -443,21 +420,26 @@ func newEnrollClient(rec *authenticatorRecord) (*enrollClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("authenticator %q: stored CA certificate is not usable", rec.Name)
 	}
+	headers := http.Header{}
+	headers.Set(enrollmentAccountHeaderName, account)
+	headers.Set(enrollmentCredentialHeaderName, base64.RawURLEncoding.EncodeToString(rec.CredentialID))
+	headers.Set(enrollmentCeremonyHeaderName, nonce)
 	return &enrollClient{
 		baseURL: strings.TrimRight(base.String(), "/"),
 		http: &http.Client{
 			Timeout:   enrollRequestTimeout,
 			Transport: &http.Transport{TLSClientConfig: tlsCfg},
-			// Never follow a redirect: the token header would travel with it.
+			// Never follow a redirect: the enrollment headers would travel with it.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+		headers: headers,
 	}, nil
 }
 
 // begin starts the registration. body is the optional JSON request body (the TPM
 // proof of a "tpm" authenticator); nil sends no body.
-func (c *enrollClient) begin(ctx context.Context, token string, body []byte) (json.RawMessage, error) {
-	resp, err := c.do(ctx, enrollBeginPath, token, body)
+func (c *enrollClient) begin(ctx context.Context, body []byte) (json.RawMessage, error) {
+	resp, err := c.do(ctx, enrollBeginPath, body)
 	if err != nil {
 		return nil, err
 	}
@@ -473,12 +455,12 @@ func (c *enrollClient) begin(ctx context.Context, token string, body []byte) (js
 	return envelope.Data, nil
 }
 
-func (c *enrollClient) finish(ctx context.Context, token, label string, body []byte) error {
+func (c *enrollClient) finish(ctx context.Context, label string, body []byte) error {
 	path := enrollFinishPath
 	if label != "" {
 		path += "?label=" + url.QueryEscape(label)
 	}
-	resp, err := c.do(ctx, path, token, body)
+	resp, err := c.do(ctx, path, body)
 	if err != nil {
 		return err
 	}
@@ -493,7 +475,7 @@ type enrollResponse struct {
 	body   []byte
 }
 
-func (c *enrollClient) do(ctx context.Context, path, token string, body []byte) (*enrollResponse, error) {
+func (c *enrollClient) do(ctx context.Context, path string, body []byte) (*enrollResponse, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -507,12 +489,12 @@ func (c *enrollClient) do(ctx context.Context, path, token string, body []byte) 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set(enrollmentTokenHeaderName, token)
+	for k, v := range c.headers {
+		req.Header[k] = v
+	}
 
 	resp, err := c.http.Do(req) // #nosec G704 -- see above
 	if err != nil {
-		// A transport error names the request URL, which carries no token (the
-		// token is a header), but keep the message to the failing step.
 		return nil, fmt.Errorf("could not reach the controller at %s: %w", c.baseURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -523,8 +505,20 @@ func (c *enrollClient) do(ctx context.Context, path, token string, body []byte) 
 	return &enrollResponse{status: resp.StatusCode, body: data}, nil
 }
 
+// enrollNotApprovedCode is the controller's one answer when it has no usable approval
+// for the account and credential: no approval, an expired or revoked one, an account
+// that already holds a passkey, a disabled or unknown account. The routes do not say
+// which, so neither does this message.
+const enrollNotApprovedCode = "ENROLLMENT_KEY_NOT_APPROVED"
+
+// enrollmentProofRequiredCode is the finish route's code for a registration that does
+// not carry the proof of possession the account needs: a TPM attestation for a root
+// agent account, "packed" self attestation for any other.
+const enrollmentProofRequiredCode = "ENROLLMENT_PROOF_REQUIRED"
+
 // enrollRefusal describes a non-success controller response from its status and
-// error code. The record is left untouched by the caller.
+// error code. The record is left untouched by the caller. The server's message is
+// quoted and bounded so control characters cannot reach the terminal.
 func enrollRefusal(step string, resp *enrollResponse) error {
 	var env struct {
 		Error struct {
@@ -549,8 +543,12 @@ func enrollRefusal(step string, resp *enrollResponse) error {
 	}
 	out += ")"
 	if msg != "" {
-		// Quoted so control characters in a server message cannot reach the terminal.
 		out += ": " + strconv.Quote(msg)
+	}
+	if code == enrollNotApprovedCode {
+		out += "; the controller has no usable approval for this authenticator's key on this account " +
+			"(it was never approved, the approval expired or was revoked, or the account already has a passkey): " +
+			"ask an administrator to approve a request from 'cfg authenticator request <name> --account <username>'"
 	}
 	return errors.New(out + "; the authenticator stays unregistered")
 }

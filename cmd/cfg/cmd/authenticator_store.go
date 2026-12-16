@@ -103,6 +103,10 @@ type authenticatorRecord struct {
 	UserHandle []byte `json:"user_handle"`
 	Registered bool   `json:"registered"`
 	Protection string `json:"protection"`
+	// EnrollAccount is the username `cfg authenticator request` built the enrollment
+	// request for; `cfg authenticator enroll` registers on that account. Additive and
+	// omitted when empty, so a cfg that does not know it still reads the record.
+	EnrollAccount string `json:"enroll_account,omitempty"`
 }
 
 // authenticatorSummary is what list prints. It has no field that can carry key bytes.
@@ -494,6 +498,13 @@ func (r *authenticatorRecord) authenticator() (*softauthn.Authenticator, error) 
 // authenticatorWith builds the authenticator over signer. A non-nil attester
 // makes its registration a TPM attestation; every other caller passes nil.
 func (r *authenticatorRecord) authenticatorWith(signer crypto.Signer, attester softauthn.Attester) (*softauthn.Authenticator, error) {
+	return r.authenticatorWithAttestation(signer, attester, false)
+}
+
+// authenticatorWithAttestation is authenticatorWith with the choice of "packed" self
+// attestation, which the approved-key enrollment route requires of every
+// authenticator that has no TPM attestation. It is ignored when attester is set.
+func (r *authenticatorRecord) authenticatorWithAttestation(signer crypto.Signer, attester softauthn.Attester, selfAttest bool) (*softauthn.Authenticator, error) {
 	a, err := softauthn.New(softauthn.Config{
 		Signer:       signer,
 		RPID:         r.RPID,
@@ -501,6 +512,7 @@ func (r *authenticatorRecord) authenticatorWith(signer crypto.Signer, attester s
 		CredentialID: r.CredentialID,
 		UserHandle:   r.UserHandle,
 		Attester:     attester,
+		SelfAttest:   selfAttest,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("authenticator %q: %w", r.Name, err)

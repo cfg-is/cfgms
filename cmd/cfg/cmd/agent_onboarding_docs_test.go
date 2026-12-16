@@ -657,13 +657,13 @@ func TestAgentOnboardingGuide_StatesTheContract(t *testing.T) {
 	require.GreaterOrEqual(t, enrollAt, 0)
 	assert.Less(t, flagAt, enrollAt, "the account flag must be set before the enrollment link is redeemed")
 
-	// No command line carries the enrollment link as an argument.
+	// Enrollment is by the approved key: enroll takes the authenticator name and nothing
+	// else, so no command line carries a link, a token or any other input.
 	invocations, err := cfgInvocations(codeBlockLines(doc))
 	require.NoError(t, err)
 	for _, inv := range invocations {
 		if len(inv) >= 2 && inv[0] == "authenticator" && inv[1] == "enroll" {
-			assert.True(t, containsAny(inv, "--link-file", "--link-stdin"),
-				"enroll must read the link from a file or stdin: %v", inv)
+			assert.Len(t, inv, 3, "enroll takes only the authenticator name: %v", inv)
 		}
 	}
 }
@@ -775,17 +775,6 @@ func cutSection(t *testing.T, doc, heading, until string) string {
 	length := strings.Index(doc[start+1:], "\n"+until)
 	require.GreaterOrEqual(t, length, 0, "no %q line after %q", until, heading)
 	return doc[:start+1] + doc[start+1+length+1:]
-}
-
-func containsAny(words []string, wanted ...string) bool {
-	for _, w := range words {
-		for _, x := range wanted {
-			if w == x {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // TestAgentOnboardingDocChecks_RejectBadInput proves the checkers fail on what

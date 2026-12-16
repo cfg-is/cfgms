@@ -30,6 +30,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ import (
 	"testing"
 
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/softauthn"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -60,6 +62,11 @@ type accountServerConfig struct {
 	revokeLinkStatus int
 	revokeLinkBody   string
 	revokeLinkSeen   *revokeLinkRequest
+
+	// createHook, when set, sees the POST /accounts request and may change the response
+	// the server is about to send (it runs after the server's own handling of an
+	// enrollment request).
+	createHook func(req *apiAccountCreateRequest, resp *apiAccountCreateResponse)
 }
 
 // revokeLinkRequest is the revoke request the account test server received.
@@ -80,8 +87,8 @@ func newAccountTestServer(t *testing.T, cfg accountServerConfig) *httptest.Serve
 		path := r.URL.Path
 
 		switch {
-		// POST /api/v1/accounts/{username}/enrollment-link/revoke
-		case r.Method == http.MethodPost && strings.HasSuffix(path, "/enrollment-link/revoke"):
+		// POST /api/v1/accounts/{username}/enrollment-link/revoke and .../enrollment-key/revoke
+		case r.Method == http.MethodPost && (strings.HasSuffix(path, "/enrollment-link/revoke") || strings.HasSuffix(path, "/enrollment-key/revoke")):
 			answerRevokeEnrollmentLink(w, r, cfg)
 
 		// POST /api/v1/accounts/{username}/certs/bind
@@ -165,6 +172,12 @@ func newAccountTestServer(t *testing.T, cfg accountServerConfig) *httptest.Serve
 			if created.Permissions == nil {
 				created.Permissions = []string{}
 			}
+			if req.EnrollmentRequest != "" {
+				approveEnrollmentRequestInResponse(&req, &created)
+			}
+			if cfg.createHook != nil {
+				cfg.createHook(&req, &created)
+			}
 			w.WriteHeader(http.StatusCreated)
 			writeEnvelope(w, created)
 
@@ -179,6 +192,22 @@ func newAccountTestServer(t *testing.T, cfg accountServerConfig) *httptest.Serve
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// approveEnrollmentRequestInResponse answers a create that carries an enrollment request
+// as the controller does: the request's key is approved, and no link is minted.
+func approveEnrollmentRequestInResponse(req *apiAccountCreateRequest, created *apiAccountCreateResponse) {
+	created.EnrollmentMagicLink = ""
+	parsed, err := softauthn.ParseEnrollmentRequest(req.EnrollmentRequest)
+	if err != nil {
+		return
+	}
+	created.EnrollmentKey = &apiEnrollmentKeyInfo{
+		Fingerprint:  parsed.Fingerprint,
+		CredentialID: base64.RawURLEncoding.EncodeToString(parsed.CredentialID),
+		ApprovedAt:   "2026-08-01T00:00:00Z",
+		ExpiresAt:    "2026-08-02T00:00:00Z",
+	}
 }
 
 // answerRevokeEnrollmentLink answers the revoke route as handleRevokeEnrollmentLink
@@ -238,6 +267,8 @@ func saveAccountFlags(t *testing.T) func() {
 	origPermissions := accountPermissions
 	origDisabled := accountDisabled
 	origResetCredentials := accountResetCredentials
+	origEnrollmentRequest := accountEnrollmentRequest
+	origEnrollmentRequestFile := accountEnrollmentRequestFile
 	origJSONOutput := accountJSONOutput
 	origForce := accountForce
 	origCertSerial := accountCertSerial
@@ -255,6 +286,8 @@ func saveAccountFlags(t *testing.T) func() {
 		accountPermissions = origPermissions
 		accountDisabled = origDisabled
 		accountResetCredentials = origResetCredentials
+		accountEnrollmentRequest = origEnrollmentRequest
+		accountEnrollmentRequestFile = origEnrollmentRequestFile
 		accountJSONOutput = origJSONOutput
 		accountForce = origForce
 		accountCertSerial = origCertSerial
@@ -929,7 +962,7 @@ func executeAccountCommand(t *testing.T, stdin string, args ...string) (string, 
 // unreachable from argv.
 func TestAccountSubcommandFlagsAreRegistered(t *testing.T) {
 	cases := map[string][]string{
-		"create":      {"username", "tenant-id", "root-scope", "permission", "json"},
+		"create":      {"username", "tenant-id", "root-scope", "permission", "json", "enrollment-request", "enrollment-request-file", "reset-credentials"},
 		"list":        {"json"},
 		"get":         {"json"},
 		"update":      {"permission", "disabled", "json"},
@@ -940,6 +973,7 @@ func TestAccountSubcommandFlagsAreRegistered(t *testing.T) {
 		"rotate-cert": {"new-serial", "fingerprint", "force"},
 
 		"revoke-enrollment-link": {},
+		"revoke-enrollment-key":  {},
 	}
 
 	subcommands := make(map[string]*cobra.Command)
@@ -956,11 +990,11 @@ func TestAccountSubcommandFlagsAreRegistered(t *testing.T) {
 		}
 	}
 
-	// --username is mandatory: cobra, not just the handler's empty-string guard, rejects it.
+	// --username is not marked required to cobra: an enrollment request names the
+	// account, so the handler decides (see TestAccountCreateWithoutUsernameFlagIsRejected).
 	usernameFlag := subcommands["create"].Flags().Lookup("username")
 	require.NotNil(t, usernameFlag)
-	assert.Equal(t, []string{"true"}, usernameFlag.Annotations[cobra.BashCompOneRequiredFlag],
-		"--username must be marked required on cfg account create")
+	assert.Empty(t, usernameFlag.Annotations[cobra.BashCompOneRequiredFlag])
 }
 
 func TestAccountCreateUsernameFlagReachesHandler(t *testing.T) {
@@ -984,7 +1018,7 @@ func TestAccountCreateWithoutUsernameFlagIsRejected(t *testing.T) {
 
 	_, err := executeAccountCommand(t, "", "account", "create", "--url", srv.URL)
 	require.Error(t, err, "cfg account create must fail when --username is omitted")
-	assert.Contains(t, err.Error(), "username")
+	assert.Contains(t, err.Error(), "--username is required")
 }
 
 func TestAccountRotateCertFlagsReachHandler(t *testing.T) {
@@ -1058,14 +1092,13 @@ func executeAccountCommandSplit(t *testing.T, args ...string) (stdout, stderr st
 	return got.stdout, stderr + cobraErr.String() + got.warn, err
 }
 
-// TestAccountRevokeEnrollmentLink_RealControllerRoute runs the command through the
-// stored-session client path against the controller's real router, with a root-scoped
-// session raised to Strong. The controller answers ACCOUNT_NOT_FOUND only from
-// handleRevokeEnrollmentLink, past the route's method, path, permission and assurance
-// checks; a wrong method or path gets the router's answer, which has no such code.
-func TestAccountRevokeEnrollmentLink_RealControllerRoute(t *testing.T) {
+// useRealControllerStrongSession points the account commands at the controller's real
+// router through a stored, root-scoped session raised to Strong, and restores the
+// account flags after the test.
+func useRealControllerStrongSession(t *testing.T, principal string) {
+	t.Helper()
 	restore := saveAccountFlags(t)
-	defer restore()
+	t.Cleanup(restore)
 	accountAPIURL, bundlePath, noBundle = "", "", false
 	origSelection := authenticatorSelection
 	authenticatorSelection = ""
@@ -1079,11 +1112,11 @@ func TestAccountRevokeEnrollmentLink_RealControllerRoute(t *testing.T) {
 	key := newTestDeviceKey(t)
 	ctx := context.Background()
 	sess, _, err := c.mgr.IssueWith(ctx, session.IssueParams{
-		PrincipalID: "revoke-link-test", ConnectionName: "test", TenantID: dirTestTenant, RootScoped: true,
+		PrincipalID: principal, ConnectionName: "test", TenantID: dirTestTenant, RootScoped: true,
 		Key: &session.KeyBinding{Thumbprint: key.thumbprint, Algorithm: key.algorithm},
 	})
 	require.NoError(t, err)
-	strong, token, err := c.mgr.Elevate(ctx, sess.ID, []byte("revoke-link-test-credential"), "127.0.0.1")
+	strong, token, err := c.mgr.Elevate(ctx, sess.ID, []byte(principal+"-credential"), "127.0.0.1")
 	require.NoError(t, err)
 	require.Equal(t, session.AssuranceStrong, strong.Assurance)
 	require.NoError(t, storeBoundSession(sessionTokenKey, &sessionRecord{
@@ -1093,8 +1126,29 @@ func TestAccountRevokeEnrollmentLink_RealControllerRoute(t *testing.T) {
 		ConnectionName: "test",
 		AbsoluteExpiry: strong.AbsoluteExpiresAt,
 	}, key))
+}
+
+// TestAccountRevokeEnrollmentLink_RealControllerRoute runs the command through the
+// stored-session client path against the controller's real router, with a root-scoped
+// session raised to Strong. The controller answers ACCOUNT_NOT_FOUND only from
+// handleRevokeEnrollmentLink, past the route's method, path, permission and assurance
+// checks; a wrong method or path gets the router's answer, which has no such code.
+func TestAccountRevokeEnrollmentLink_RealControllerRoute(t *testing.T) {
+	useRealControllerStrongSession(t, "revoke-link-test")
 
 	stdout, _, err := executeAccountCommandSplit(t, "account", "revoke-enrollment-link", "no-such-account")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `account "no-such-account" not found`)
+	assert.Empty(t, stdout, "a refused revoke prints nothing on stdout")
+}
+
+// TestAccountRevokeEnrollmentKey_RealControllerRoute is the same for the key route:
+// ACCOUNT_NOT_FOUND comes only from handleRevokeEnrollmentKey, so the request reached it
+// through the real router, permission and assurance checks.
+func TestAccountRevokeEnrollmentKey_RealControllerRoute(t *testing.T) {
+	useRealControllerStrongSession(t, "revoke-key-test")
+
+	stdout, _, err := executeAccountCommandSplit(t, "account", "revoke-enrollment-key", "no-such-account")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `account "no-such-account" not found`)
 	assert.Empty(t, stdout, "a refused revoke prints nothing on stdout")
@@ -1183,5 +1237,53 @@ func TestAccountRevokeEnrollmentLink_PrintsNoLink(t *testing.T) {
 		assert.NotContains(t, stream, link, "%s must not carry the link", name)
 		assert.NotContains(t, stream, "c0ffee5eed0123456789abcdef", "%s must not carry the link token", name)
 		assert.NotContains(t, stream, "/enroll/", "%s must not carry an enroll path", name)
+	}
+}
+
+func TestAccountRevokeEnrollmentKey_SendsPOSTAndPrintsOneLine(t *testing.T) {
+	var seen revokeLinkRequest
+	srv, restore := setupAccountTest(t, accountServerConfig{revokeLinkSeen: &seen})
+	defer restore()
+
+	stdout, _, err := executeAccountCommandSplit(t, "account", "revoke-enrollment-key", "agent-1", "--url", srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.MethodPost, seen.method)
+	assert.Equal(t, "/api/v1/accounts/agent-1/enrollment-key/revoke", seen.requestURI)
+	assert.Empty(t, seen.body, "the revoke request has no body")
+	assert.Equal(t, "Approved enrollment key revoked (account: agent-1)\n", stdout)
+
+	seen = revokeLinkRequest{}
+	_, _, err = executeAccountCommandSplit(t, "account", "revoke-enrollment-key", "a/b", "--url", srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, "/api/v1/accounts/a%2Fb/enrollment-key/revoke", seen.requestURI,
+		"the username is one escaped path segment")
+}
+
+func TestAccountRevokeEnrollmentKey_Refusals(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		contains string
+	}{
+		{"no pending key", http.StatusConflict,
+			`{"error":{"code":"NO_PENDING_ENROLLMENT_KEY","message":"No pending enrollment key to revoke"}}`,
+			"no pending approved enrollment key"},
+		{"account not found", http.StatusNotFound,
+			`{"error":{"code":"ACCOUNT_NOT_FOUND","message":"Account not found"}}`, `account "agent-1" not found`},
+		{"concurrently modified", http.StatusConflict,
+			`{"error":{"code":"ACCOUNT_MODIFIED","message":"Account was concurrently modified; retry the revocation"}}`,
+			"run the command again"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, restore := setupAccountTest(t, accountServerConfig{revokeLinkStatus: tc.status, revokeLinkBody: tc.body})
+			defer restore()
+
+			stdout, _, err := executeAccountCommandSplit(t, "account", "revoke-enrollment-key", "agent-1", "--url", srv.URL)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.contains)
+			assert.Empty(t, stdout, "a refused revoke prints nothing on stdout")
+		})
 	}
 }
