@@ -340,11 +340,12 @@ form the parser reads:
   - Each entry under `## Protected Paths` is one list item with an exact
     repository-relative file path in backticks (a ` — reason` after it is
     allowed): no glob, no directory, no `.` or `..`.
-  - The section unlocks nothing until the founder approves it on the host:
-    the founder checks `pipeline-helper.sh protected-status <N>`, then runs
-    `pipeline-helper.sh approve-protected <N> <sha256>`. It needs a new
-    approval after any change to the section. You never run
-    `approve-protected`. Say in your explanation that the issue needs it.
+  - The section unlocks nothing until this host holds an approval record.
+    Orc runs an independent judge (`pipeline-helper.sh protected-judge <N>`)
+    before it starts the owner; the judge writes the record. Any change to
+    the section needs a new verdict. You never run `approve-protected` or
+    `protected-judge`. Say in your explanation that the issue waits for the
+    judge.
   - Leave `## Protected Paths` out when the work changes no protected path.
 - **Use only `##` headings.** A `###` inside `## Dependencies` or
   `## Files In Scope` is read as part of that section.
@@ -473,13 +474,10 @@ no epic. Add `## Protected Paths` when needed.
    without the section, and prints `PROTECTED_PATHS:#<N>:<path>` for each
    path after the `CREATED_ISSUE` line. An approved pin body is filed this way too.
    `file-fix-protected` does not take `--pin`, so that issue does not get
-   the `dependencies` label; say so in your explanation. Outside a Reeve session it asks a
-   person for permission. That prompt shows only the command line, not the
-   paths, so before you run it, show the person the exact path list from
-   the body; their yes approves that list. Reeve runs in a
-   container, so the approval record it writes does not reach the host: the
-   founder then runs `protected-status <N>` and
-   `approve-protected <N> <sha256>` on the host. Say so in your explanation.
+   the `dependencies` label; say so in your explanation. It writes no
+   approval record and prints `PROTECTED_APPROVAL:#<N>:pending`. Orc runs
+   the judge before it starts the owner (check 5). Say so in your
+   explanation.
 
 2. Set the item to `Ready`:
 
