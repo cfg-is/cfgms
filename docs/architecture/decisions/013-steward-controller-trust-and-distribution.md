@@ -148,9 +148,11 @@ Both the launcher and the steward run with full privilege on every OS:
    - if the marker does not appear in time, puts `<root>/launchers/previous/` back at the fixed path and restarts the service again.
 
    Then the steward reports which launcher it runs. The mechanisms by OS:
-   - **Linux:** the guard runs as a transient systemd unit (`systemd-run`). Renaming over a running executable is allowed.
-   - **macOS:** the guard runs as a one-shot LaunchDaemon. Renaming over a running executable is allowed.
-   - **Windows:** the guard runs as a one-time scheduled task as SYSTEM, outside the service's job object. Windows refuses to overwrite a running executable but allows renaming it. So the running launcher is first renamed aside, then the new one is renamed into the fixed path. The service's binary path in the service control manager does not change.
+   - **Linux:** the guard runs as a systemd unit with a fixed name, enabled for boot while the change is pending, and restarted if it fails. Renaming over a running executable is allowed.
+   - **macOS:** the guard runs as a LaunchDaemon with a fixed label and path and `RunAtLoad`, kept while the change is pending. Renaming over a running executable is allowed.
+   - **Windows:** the guard runs as a scheduled task as SYSTEM with a fixed name, outside the service's job object, with a boot trigger while the change is pending. Windows refuses to overwrite a running executable but allows renaming it. So the running launcher is first renamed aside, then the new one is renamed into the fixed path. The service's binary path in the service control manager does not change.
+
+   The guard's registration is kept until the change commits or rolls back, and then the guard removes it. When the guard starts, also at boot, it acts only if a pending-change marker exists. If no marker exists, it removes its registration and exits. Only one guard runs for a pending change, however it was started. The registration's name and path are fixed and declared, so endpoint security tools can allow them.
 
    Each mechanism is a declared OS facility used with fixed arguments, as for all code that runs on a steward. If one of these OS facilities proves unusable on a supported OS version, the owner brings that back to the founder instead of choosing another mechanism.
 
