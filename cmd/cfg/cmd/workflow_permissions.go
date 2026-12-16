@@ -98,7 +98,7 @@ Examples:
 
 func init() {
 	for _, c := range []*cobra.Command{workflowPermissionsShowCmd, workflowPermissionsSetCmd} {
-		c.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (required)")
+		c.Flags().StringVar(&workflowURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 		c.Flags().BoolVar(&workflowTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 		c.Flags().StringVar(&workflowServerName, "server-name", "", "Override TLS server name for certificate verification")
 		c.Flags().StringVar(&workflowPermsVersion, "version", "", "Workflow version (required)")

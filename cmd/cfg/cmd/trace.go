@@ -36,9 +36,14 @@ var traceCmd = &cobra.Command{
 
 Request IDs are included in controller logs and API responses for debugging.
 
+Without --url the controller comes from --authenticator, the saved session
+(cfg connect / cfg login) or the admin bundle. --url (or CFGMS_API_URL) names
+it instead: the command then signs in with the admin bundle, or, with
+--authenticator, the URL must equal the authenticator's controller.
+
 Examples:
   # View trace for a specific request
-  cfg trace abc123def456 --url=https://controller.example.com
+  cfg trace abc123def456
 
   # Export trace as JSON
   cfg trace abc123def456 --url=https://controller.example.com --format=json`,
@@ -47,12 +52,10 @@ Examples:
 }
 
 func init() {
-	traceCmd.Flags().StringVar(&traceURL, "url", "", "Controller API URL (required)")
+	traceCmd.Flags().StringVar(&traceURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 	traceCmd.Flags().StringVar(&traceFormat, "format", "text", "Output format (text, json)")
 	traceCmd.Flags().BoolVar(&traceTLSInsecure, "tls-insecure", false, "Skip TLS verification (development only, env: CFGMS_TLS_INSECURE)")
 	traceCmd.Flags().StringVar(&traceServerName, "server-name", "", "Override TLS server name for certificate verification")
-
-	_ = traceCmd.MarkFlagRequired("url")
 }
 
 // getTraceClient creates an API client using an active session or an admin mTLS bundle.

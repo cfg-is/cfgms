@@ -14,7 +14,7 @@ contract; an example selector is not an access grant.
 Submits a workflow definition file to the controller and starts an execution, printing the execution ID.
 
 ```bash
-cfg workflow run features/workflow/examples/simple-file-deployment.yaml --url=https://controller.example.com
+cfg workflow run features/workflow/examples/simple-file-deployment.yaml
 ```
 
 The file is decoded into the workflow engine's own definition type, in either of two forms: flat (`name`, `steps`, … at the top level) or nested under a top-level `workflow:` key. Durations are duration strings (`2s`, `5m`, `1h30m`). `version`, when present, must be a semantic version (`MAJOR.MINOR.PATCH`); the controller defaults it to `1.0.0`. Unknown fields are rejected rather than dropped. A file may set `preapproved_for_automation: true` to request that [automation grants](../security/automation-grants.md#how-a-workflow-opts-in) may run the saved version; the flag is sent to the controller with the definition and stored on the version. The files in `features/workflow/examples/` are valid inputs.
@@ -54,7 +54,7 @@ cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission st
 List all workflow definitions registered on the controller.
 
 ```bash
-cfg workflow list --url=https://controller.example.com
+cfg workflow list
 cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml
 ```
 
@@ -85,16 +85,19 @@ No workflows registered.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--tenant` | own tenant | List this tenant below yours (a client tenant) |
-| `--url` | — | Controller API URL (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
-`cfg` takes the controller CA from the sign-in: the admin bundle; the saved session
-(`cfg connect` / `cfg login`) when neither a URL nor a bundle is named; or the
-authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
+Every `cfg workflow` verb finds the controller the way the other `cfg` commands do. Without
+`--url` it comes from `--authenticator`, the saved session (`cfg connect` / `cfg login`) or
+the admin bundle's controller URL. `--url` (or `CFGMS_API_URL`) names the controller
+instead: the command then signs in with the admin bundle, or, with `--authenticator`, the
+URL must equal the authenticator's controller. `cfg` takes the controller CA from the
+sign-in: the admin bundle; the saved session when neither a URL nor a bundle is named; or
+the authenticator record with `--authenticator`. `cfg connect` saves the bundle's CA with
 the session. A `cfg login` session holds no CA and is checked against the system trust
-store. The `cfg workflow` verbs that require `--url` name a URL, so the saved session does
-not apply to them. `execute`, `share`, `unshare`, `fanout`, `fanout-status`, `fanout-list` and the `trigger` verbs do not require it.
+store.
 
 `--tenant` and `--origin` values are sent URL-escaped as query parameters. An error that quotes text from the controller prints it with control characters and invisible formatting characters shown as escapes (`\x1b`, `\u202e`).
 
@@ -159,7 +162,7 @@ Refusals map to one sentence each: `TENANT_NOT_FOUND` (the tenant does not exist
 Show the status of a single workflow execution.
 
 ```bash
-cfg workflow status <execution-id> --workflow <name> --url=https://controller.example.com
+cfg workflow status <execution-id> --workflow <name>
 ```
 
 The `<execution-id>` is returned by `cfg workflow run` and `cfg workflow execute`. For an execution in a client tenant, pass `--tenant`; `--origin` names the holder when the workflow name is held by several tenants.
@@ -190,7 +193,7 @@ shared:        yes (runs exactly the version its owner shares)
 | `--workflow` | — | Workflow name (required) |
 | `--tenant` | own tenant | Read the execution in this tenant below yours |
 | `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
-| `--url` | — | Controller API URL (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
@@ -199,7 +202,7 @@ shared:        yes (runs exactly the version its owner shares)
 Cancel a running workflow execution.
 
 ```bash
-cfg workflow cancel <execution-id> --workflow <name> [--tenant <id>] [--origin <id>] --url=https://controller.example.com
+cfg workflow cancel <execution-id> --workflow <name> [--tenant <id>] [--origin <id>]
 ```
 
 Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
@@ -217,7 +220,7 @@ Cancelled execution exec_1782879897336049056_1
 | `--workflow` | — | Workflow name (required) |
 | `--tenant` | own tenant | Cancel the execution in this tenant below yours (the cancel acts there) |
 | `--origin` | — | Tenant whose workflow is meant, when the name is held by several tenants |
-| `--url` | — | Controller API URL (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 
@@ -364,7 +367,7 @@ Promote a Hyper-V VM from standalone to Failover Cluster role by submitting the
 embedded `promote-hv-role` workflow template with the resolved steward and cluster.
 
 ```bash
-cfg workflow promote-hv-role <vmname> <host-selector> [--cluster <name>] --url=https://controller.example.com
+cfg workflow promote-hv-role <vmname> <host-selector> [--cluster <name>]
 ```
 
 `<host-selector>` uses the same grammar as `cfg steward` commands — see
@@ -382,7 +385,7 @@ The template's `set_ha_role` step needs `steward:write-config`, and its `move_re
 On success, prints the execution ID and status, which can be observed with:
 
 ```bash
-cfg workflow status <execution-id> --workflow promote-hv-role --url=https://controller.example.com
+cfg workflow status <execution-id> --workflow promote-hv-role
 ```
 
 Example output:
@@ -397,10 +400,10 @@ Status: running
 
 ```bash
 # Unambiguous single-tenant host with one cluster:
-cfg workflow promote-hv-role MyVM hv01 --url=https://controller.example.com
+cfg workflow promote-hv-role MyVM hv01
 
 # Multi-tenant environment — use tenant path to pin the correct steward:
-cfg workflow promote-hv-role MyVM acme-corp/hv01 --url=https://controller.example.com
+cfg workflow promote-hv-role MyVM acme-corp/hv01
 
 # Host in multiple clusters — specify which cluster:
 cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controller.example.com
@@ -411,7 +414,7 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--cluster` | — | Cluster name (required only when the host belongs to more than one cluster) |
-| `--url` | — | Controller API URL (required) |
+| `--url` | — | Controller API URL (env: CFGMS_API_URL) |
 | `--tls-insecure` | false | Skip TLS verification (development only, env: CFGMS_TLS_INSECURE) |
 | `--server-name` | — | Override TLS server name for certificate verification |
 

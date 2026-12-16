@@ -1107,17 +1107,72 @@ func TestRunWorkflowPromoteHVRole_ExecuteBodyContainsAllVariables(t *testing.T) 
 }
 
 // TestWorkflowVerbs_ConnectionFlags asserts every cfg workflow verb registered in
-// workflow.go takes the shared connection flags and refuses to run without --url.
+// workflow.go takes the shared connection flags and that --url is optional, so the
+// controller can come from the authenticator, the stored session or the bundle.
 func TestWorkflowVerbs_ConnectionFlags(t *testing.T) {
 	for _, c := range []*cobra.Command{workflowRunCmd, workflowListCmd, workflowStatusCmd, workflowCancelCmd, workflowPromoteHVRoleCmd} {
 		t.Run(c.Name(), func(t *testing.T) {
 			url := c.Flags().Lookup("url")
 			require.NotNil(t, url, "--url must be registered")
-			assert.Equal(t, []string{"true"}, url.Annotations[cobra.BashCompOneRequiredFlag], "--url must be required")
+			assert.NotContains(t, url.Annotations, cobra.BashCompOneRequiredFlag, "--url must not be required")
+			assert.Equal(t, "Controller API URL (env: CFGMS_API_URL)", url.Usage)
 			assert.NotNil(t, c.Flags().Lookup("tls-insecure"), "--tls-insecure must be registered")
 			assert.NotNil(t, c.Flags().Lookup("server-name"), "--server-name must be registered")
 		})
 	}
+}
+
+// useDefaultBundleController leaves cfg with no --url, no CFGMS_API_URL, no
+// authenticator and no stored session (the package TestMain has no keychain), and
+// writes a generated admin bundle whose controller URL is controllerURL at the
+// default user-config lookup path: the only place a command can find a controller.
+func useDefaultBundleController(t *testing.T, controllerURL string) {
+	t.Helper()
+	generateTestBundleFile(t, isolateBundleLookup(t), controllerURL)
+	t.Setenv("CFGMS_API_URL", "")
+	t.Setenv(authenticatorEnvVar, "")
+	origSelection := authenticatorSelection
+	authenticatorSelection = ""
+	t.Cleanup(func() { authenticatorSelection = origSelection })
+}
+
+// workflowListBody is a list response with one workflow, for the controller tests below.
+var workflowListBody = map[string]any{
+	"workflows": []map[string]any{
+		{"name": "nightly-patch", "version": "1.2.0", "steps": []map[string]string{{"name": "s1"}}},
+	},
+	"count": 1,
+}
+
+// TestWorkflowList_NoURLFlag_UsesBundleController runs `cfg workflow list` through the
+// root command (cobra's required-flag check included) with no --url and no
+// CFGMS_API_URL: the controller comes from the bundle.
+func TestWorkflowList_NoURLFlag_UsesBundleController(t *testing.T) {
+	srv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, workflowListBody))
+	useDefaultBundleController(t, srv.URL)
+
+	out, err := runWorkflowStored(t, "workflow", "list")
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/workflows"}}, srv.requests())
+	assert.Contains(t, out, "NAME")
+	assert.Contains(t, out, "nightly-patch")
+	assert.Contains(t, out, "1.2.0")
+}
+
+// TestWorkflowList_URLFlagOverridesBundleController proves --url still wins over the
+// bundle's controller URL.
+func TestWorkflowList_URLFlagOverridesBundleController(t *testing.T) {
+	bundleSrv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, workflowListBody))
+	flagSrv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, workflowListBody))
+	useDefaultBundleController(t, bundleSrv.URL)
+
+	out, err := runWorkflowStored(t, "workflow", "list", "--url", flagSrv.URL)
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/workflows"}}, flagSrv.requests())
+	assert.Empty(t, bundleSrv.requests(), "the bundle's controller must not be called when --url is given")
+	assert.Contains(t, out, "nightly-patch")
 }
 
 func TestWorkflowPromoteHVRoleCmd_FlagsRegistered(t *testing.T) {

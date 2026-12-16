@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -366,4 +368,51 @@ func TestRunTrace_WithSpans(t *testing.T) {
 	assert.Contains(t, output, "fetch")
 	assert.Contains(t, output, "db-query")
 	assert.Contains(t, output, "table: configs")
+}
+
+// TestTraceCmd_URLNotRequired asserts --url is registered on cfg trace and is optional,
+// so the controller can come from the authenticator, the stored session or the bundle.
+func TestTraceCmd_URLNotRequired(t *testing.T) {
+	url := traceCmd.Flags().Lookup("url")
+	require.NotNil(t, url, "--url must be registered")
+	assert.NotContains(t, url.Annotations, cobra.BashCompOneRequiredFlag, "--url must not be required")
+	assert.Equal(t, "Controller API URL (env: CFGMS_API_URL)", url.Usage)
+}
+
+// resetTraceFlags puts cfg trace's flags back to their defaults with Changed cleared; the
+// command is a package singleton that keeps flag state between Execute calls.
+func resetTraceFlags() {
+	traceCmd.Flags().VisitAll(func(f *pflag.Flag) {
+		_ = f.Value.Set(f.DefValue)
+		f.Changed = false
+	})
+}
+
+// TestTrace_NoURLFlag_UsesBundleController runs `cfg trace <request-id>` through the root
+// command (cobra's required-flag check included) with no --url and no CFGMS_API_URL:
+// the controller comes from the bundle.
+func TestTrace_NoURLFlag_UsesBundleController(t *testing.T) {
+	srv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{
+		"request_id": "req-abc123",
+		"operation":  "GET /api/v1/workflows",
+		"component":  "controller",
+		"status":     "success",
+		"start_time": time.Now().UTC().Format(time.RFC3339),
+	}))
+	useDefaultBundleController(t, srv.URL)
+	resetTraceFlags()
+	t.Cleanup(func() {
+		resetTraceFlags()
+		rootCmd.SetArgs(nil)
+	})
+
+	var err error
+	output := captureStdout(t, func() {
+		rootCmd.SetArgs([]string{"trace", "req-abc123"})
+		err = rootCmd.Execute()
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/trace/req-abc123"}}, srv.requests())
+	assert.Contains(t, output, "req-abc123")
 }
