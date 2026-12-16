@@ -23,8 +23,20 @@
 // The steward verifies a launcher, then Place stages it, keeps a copy of the
 // running launcher as previous, writes pending.json (the intent, before
 // anything at the fixed path changes), moves the new launcher to the fixed
-// path with a hash check (putAtFixedPath) and starts the guard through the
-// OS's one-shot facility (GuardSpawner).
+// path with a hash check (putAtFixedPath) and registers and starts the guard
+// through an OS facility (GuardSpawner): on Linux the systemd unit
+// cfgms-launcher-guard.service (/etc/systemd/system, enabled for boot,
+// Restart=on-failure), on macOS the LaunchDaemon com.cfgms.launcher-guard
+// (/Library/LaunchDaemons, RunAtLoad, restarted on an unsuccessful exit), on Windows the scheduled task
+// \CFGMS\LauncherGuard.
+//
+// On Linux and macOS the registration is kept until the change commits or
+// rolls back, so after a reboot during the change the OS starts the guard
+// again, and it restores the previous launcher when the new one cannot start.
+// A guard that starts with no pending.json removes its registration and exits;
+// a guard that ends the change removes it as its last step (GuardRegistration).
+// Only one guard acts on a change, however it was started: the one holding
+// guard.lock.
 //
 // The guard (Guard, RunGuard) is the steward binary from its versioned path,
 // run as `cfgms-steward launcher-guard`. It restarts the steward service

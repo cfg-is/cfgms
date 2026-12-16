@@ -393,7 +393,9 @@ Two further jobs, neither a unit-test leg, run them: `linux-launcher-guard-live`
 (trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`, real launchd). Each job has `timeout-minutes: 15` and
 `permissions: contents: read`. Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
 runner-owned) and runs only that binary under `sudo` with `-test.run` restricted to its pattern, from the package directory
-because the tests `go build` their helper programs from `./testdata`. `build-gate-pr-stub` judges each job with its own
+because the tests `go build` their helper programs from `./testdata`. Both set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a
+skip of a real-mechanism test (no root, no systemd as PID 1) into a failure, so the job cannot pass on skipped tests.
+`build-gate-pr-stub` judges each job with its own
 `scripts/macos-gate-rule.sh` call (Linux with `$CODE_CHANGES` and the label `Linux`, macOS with `$MACOS_CHANGES`), never in the
 unit-leg loop.
 

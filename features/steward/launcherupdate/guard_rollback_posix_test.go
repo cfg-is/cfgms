@@ -48,14 +48,17 @@ func TestGuard_UntrustedDirectories_Refuses(t *testing.T) {
 			f := newChangeFixture(t, time.Time{})
 			breakDir(t, f)
 			svc := &testService{}
-			log := &lockedBuffer{}
-			state, err := f.guard(svc, 50*time.Millisecond, log).Run(context.Background())
-			if state != "" || !errors.Is(err, ErrUntrustedDir) {
+			reg := &testRegistration{}
+			g, log := f.registeredGuard(svc, 50*time.Millisecond, reg)
+			state, err := g.Run(context.Background())
+			if state != "" || !errors.Is(err, ErrUntrustedDir) || !errors.Is(err, ErrGuardCannotRetry) {
 				t.Fatalf("Run = %q, %v; want \"\", ErrUntrustedDir; log:\n%s", state, err, log)
 			}
 			if svc.count() != 0 {
 				t.Fatalf("restarts = %d, want 0", svc.count())
 			}
+			// The change stays pending, so its registration stays too.
+			requireRemoves(t, reg, 0, log)
 			if got := requirePending(t, f.p); !got.RestartedAt.IsZero() {
 				t.Fatal("the guard changed pending.json")
 			}
@@ -64,6 +67,24 @@ func TestGuard_UntrustedDirectories_Refuses(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGuard_LockOpenErrorCannotRetry: guard.lock that cannot be opened (here
+// a directory in its place) is not "another guard runs" and not "no change":
+// the guard fails with ErrGuardCannotRetry and keeps its registration.
+func TestGuard_LockOpenErrorCannotRetry(t *testing.T) {
+	f := newChangeFixture(t, time.Time{})
+	if err := os.Mkdir(f.p.GuardLockPath(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := &testRegistration{}
+	g, log := f.registeredGuard(&testService{}, time.Hour, reg)
+	state, err := g.Run(context.Background())
+	if state != "" || !errors.Is(err, ErrGuardCannotRetry) {
+		t.Fatalf("Run = %q, %v; want ErrGuardCannotRetry", state, err)
+	}
+	requireRemoves(t, reg, 0, log)
+	requirePending(t, f.p)
 }
 
 func chmod(t *testing.T, path string, mode os.FileMode) {

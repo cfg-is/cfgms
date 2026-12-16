@@ -14,12 +14,15 @@ import (
 )
 
 // buildLauncherGuardCommand returns the hidden `cfgms-steward launcher-guard`
-// subcommand (ADR-013 Amendment 1, point 6). The steward starts it outside the
-// steward service through the OS one-shot facility after it placed a new
-// launcher; it takes no flags and no arguments, and works only on the fixed
-// launcher paths. It restarts the service, waits for the new launcher's
+// subcommand (ADR-013 Amendment 1, point 6). The steward registers and starts
+// it outside the steward service through the OS facility (a systemd unit on
+// Linux, a LaunchDaemon on macOS, a scheduled task on Windows) after it placed
+// a new launcher; on Linux and macOS the OS also starts it at boot while the
+// change is pending. It takes no flags and no arguments, and works only on the
+// fixed launcher paths. It restarts the service, waits for the new launcher's
 // commit marker and restores the previous launcher when the marker does not
-// come.
+// come. With no change pending it removes its Linux or macOS registration and
+// exits.
 func buildLauncherGuardCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:    launcherupdate.GuardSubcommand,
@@ -35,3 +38,10 @@ func buildLauncherGuardCommand() *cobra.Command {
 		},
 	}
 }
+
+// commandExitStatus is the process exit status for a non-nil error returned by
+// the root command: launcherupdate.GuardExitCannotRetry for a launcher guard
+// error that carries launcherupdate.ErrGuardCannotRetry (the Linux guard unit
+// does not restart on it; on macOS, where launchd has no such exception, 0 so
+// that the guard job is not restarted), 1 for every other error.
+func commandExitStatus(err error) int { return launcherupdate.GuardExitStatus(err) }

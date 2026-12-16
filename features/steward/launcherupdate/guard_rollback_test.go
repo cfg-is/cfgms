@@ -187,3 +187,43 @@ func TestGuard_RollBack_RemovesPendingLast(t *testing.T) {
 	state, err := f.guard(svc, 100*time.Millisecond, log).Run(context.Background())
 	requireRolledBack(t, f, svc, 2, state, err, log)
 }
+
+// TestGuard_RespawnedGuard_WaitsRespawnCommitTimeout: a re-spawned guard (for
+// example one the boot registration started before the service is up) waits
+// RespawnCommitTimeout, not the first guard's CommitTimeout, before it rolls
+// back.
+func TestGuard_RespawnedGuard_WaitsRespawnCommitTimeout(t *testing.T) {
+	f := newChangeFixture(t, time.Now().Add(-time.Hour))
+	svc := &testService{}
+	log := &lockedBuffer{}
+	g := &Guard{Paths: f.p, Service: svc, CommitTimeout: 50 * time.Millisecond, RespawnCommitTimeout: 600 * time.Millisecond,
+		PollInterval: 10 * time.Millisecond, Log: log}
+	start := time.Now()
+	state, err := g.Run(context.Background())
+	if waited := time.Since(start); waited < 600*time.Millisecond {
+		t.Fatalf("re-spawned guard waited %s, want at least RespawnCommitTimeout (600ms)", waited)
+	}
+	requireRolledBack(t, f, svc, 1, state, err, log)
+	if r := requireResult(t, f.p, StateRolledBack, "1.1.0"); !strings.Contains(r.Reason, "within 600ms") {
+		t.Fatalf("reason = %q, want the re-spawn window", r.Reason)
+	}
+}
+
+// TestGuard_FirstGuard_WaitsCommitTimeout: the first guard of a change keeps
+// CommitTimeout; RespawnCommitTimeout does not lengthen its wait.
+func TestGuard_FirstGuard_WaitsCommitTimeout(t *testing.T) {
+	f := newChangeFixture(t, time.Time{})
+	svc := &testService{}
+	log := &lockedBuffer{}
+	g := &Guard{Paths: f.p, Service: svc, CommitTimeout: 100 * time.Millisecond, RespawnCommitTimeout: time.Minute,
+		PollInterval: 10 * time.Millisecond, Log: log}
+	start := time.Now()
+	state, err := g.Run(context.Background())
+	if waited := time.Since(start); waited > 30*time.Second {
+		t.Fatalf("first guard waited %s, want about CommitTimeout (100ms)", waited)
+	}
+	requireRolledBack(t, f, svc, 2, state, err, log)
+	if r := requireResult(t, f.p, StateRolledBack, "1.1.0"); !strings.Contains(r.Reason, "within 100ms") {
+		t.Fatalf("reason = %q, want the first guard's window", r.Reason)
+	}
+}

@@ -603,7 +603,12 @@ Windows):
 
 On Linux and macOS the steward refuses to place a launcher, or to start a guard, when the
 launcher root, `versions/`, `launchers/` or `launchers/previous/` is not a directory owned by
-root, or is writable by group or other; the guard makes the same check before it acts.
+root, or is writable by group or other; the guard makes the same check before it acts. The
+steward also refuses (as an untrusted directory) a guard executable that is a symlink, is not
+owned by root or is writable by group or other, or any directory from `versions/` down to it
+that is: before it places a launcher or starts a guard, so such a host writes no
+`pending.json` and keeps its running launcher, and again right before it writes the guard's
+systemd unit or LaunchDaemon plist.
 
 On Windows the same four directories must be plain directories (no reparse point) owned by
 SYSTEM or BUILTIN\Administrators. The launcher root and `versions\` may grant read access to
@@ -627,11 +632,68 @@ marker comes, the change is committed. When it does not, the guard puts
 returns under the launcher that worked before.
 
 Only one guard runs per change. A steward that starts while a change is pending starts a
-guard again; that guard does not restart the service and waits a full window of its own.
+guard again, as does the guard's registration at boot on Linux and macOS. Such a re-spawned
+guard does not restart the service and waits up to 10 minutes from its own start, longer than
+the first guard, because a booting host may take a while to start the service and bring the
+steward up.
 
-On Linux the guard runs as the transient systemd unit `cfgms-launcher-guard`
-(`systemd-run --collect`), which ends with the guard. A Linux steward without
-`systemd-run` and `systemctl` at their fixed paths refuses to place a launcher.
+On Linux and macOS the guard's registration stays while the change is pending and starts the
+guard again at boot, so a reboot during the change, or a lost guard, does not leave a new
+launcher that cannot start in place: the guard comes back and restores the previous one. A
+guard that starts, also at boot, with no `launchers/pending.json` removes its registration and
+exits; a guard that commits or rolls back the change removes it as its last step. When a
+placement created `launchers/` while such a guard was removing its registration, the guard
+does not act on that change, because it no longer has a registration that would bring it back
+after a reboot: it exits successfully without taking `guard.lock`, and the placement starts a
+registered guard (below). A guard whose change stays pending (for example because the restore
+failed) keeps its registration. Whichever way guards are started, only the one holding
+`guard.lock` acts. When the steward places a launcher while an earlier guard still runs, it
+waits up to 30 seconds (90 seconds on macOS, where launchd may hold a guard job back for its
+60-second `ThrottleInterval` while no guard holds `guard.lock`): when that guard records that
+it restarted the service for the new change, the change is left to it; when `guard.lock` is
+free, the steward starts the guard again, which registers it, and keeps polling while the OS
+still reports a guard running. A steward that starts with a change pending and finds a guard
+running waits the same way, and starts the guard again once `guard.lock` is free.
+
+The steward puts the previous launcher back after a guard did not start only while it holds
+`guard.lock` itself, so no guard can act on the change at the same time; holding it, it reads
+`pending.json` again and leaves a change that a guard took meanwhile to that guard. When a guard
+holds `guard.lock`, the steward does not restore: it leaves the change pending, with the new
+launcher and `launchers/previous/` in place, for that registered guard to commit or roll back,
+and reports the placement as failed. A guard that finds `pending.json` withdrawn or replaced
+before it records its restart writes nothing and restarts nothing. The registration's name and
+path are fixed, so endpoint security tools can allow them.
+
+On Linux the guard runs as the systemd unit `cfgms-launcher-guard.service`, defined by the unit
+file `/etc/systemd/system/cfgms-launcher-guard.service` (root-owned, mode 0644, written from a
+fixed template whose only variable is the steward binary's versioned path in `ExecStart`). When
+a guard holds `guard.lock` or the unit is active, activating or deactivating, the steward
+writes nothing and leaves the change to that guard. Otherwise it writes the unit file, runs `systemctl daemon-reload`, `systemctl enable` (for
+`multi-user.target`), `systemctl reset-failed` (so an earlier start limit does not block the
+new guard) and `systemctl start`. The unit is ordered after `cfgms-steward.service` and has
+`Restart=on-failure` with `RestartSec=10`, so systemd starts a guard that failed again; a guard
+that ends the change exits 0 and is not restarted. A failure that a restart cannot fix does not
+loop: the unit is skipped when the steward binary is no longer executable
+(`ConditionFileIsExecutable`), a guard that cannot read `pending.json`, finds the launcher
+directories untrusted or cannot open `guard.lock` exits with status 78, which
+`RestartPreventExitStatus` excludes from restarts, and a start limit of 10 starts in 600 seconds
+ends any other quick crash loop. The registration stays in these cases, so the guard tries
+again at the next boot or steward start. Removing the registration runs
+`systemctl disable`, deletes the unit file and runs `systemctl daemon-reload`. The steward then
+waits up to 30 seconds for the guard to take `guard.lock` (or record that it restarted the
+service); when it does not, the steward stops the unit, removes its registration, puts the
+previous launcher back and ends the change. When the unit cannot be stopped or its registration
+cannot be removed, a guard may still run, so the steward leaves the change pending, with the new
+launcher and `launchers/previous/` in place, for that guard (or the one its registration or the
+next steward start brings back) to finish. A
+Linux steward runs `systemctl` only from `/usr/bin/systemctl` or, when that does not exist,
+`/bin/systemctl`, never through `PATH`; without `systemctl` at one of these paths, or without
+`/etc/systemd/system`, it refuses to place a launcher. `cfgms-steward install` and `uninstall` stop the steward service, then stop the guard
+unit, remove its registration and reset its failed state, stop the steward service again (the
+guard may have restarted it) and only then cancel the change, so `pending.json` keeps a running
+steward from placing a launcher until the service is down for good. When a step fails during an
+install, the steward service is started again if it was active, activating (a steward that
+crash-loops) or reloading, or a change was pending.
 
 On Windows the guard runs as the scheduled task `\CFGMS\LauncherGuard` as SYSTEM. The
 steward writes the task definition to `launchers\guard-task.xml`, registers it with
@@ -657,12 +719,48 @@ no process runs any more are deleted at the next placement. The guard restarts t
 `CFGMSSteward` service through the service control manager. A finished task stays registered
 until the next change replaces it; `cfgms-steward install` and `uninstall` end and delete it.
 
-On macOS the guard runs as the one-shot LaunchDaemon `com.cfgms.launcher-guard`. Its job
-file is written to `launchers/guard.plist` under the launcher root, not to
-`/Library/LaunchDaemons`, and loaded with `launchctl bootstrap system`, so it runs once and is
-not loaded again at boot. A finished guard job is booted out before the next one is loaded.
-The guard restarts the steward with `launchctl kickstart -k system/com.cfgms.steward`.
-Renaming over a running executable is allowed on macOS, as on Linux.
+On macOS the guard runs as the LaunchDaemon `com.cfgms.launcher-guard`. Its job file is
+written to `/Library/LaunchDaemons/com.cfgms.launcher-guard.plist` (root:wheel, mode 0644)
+with `RunAtLoad`, `KeepAlive` `SuccessfulExit` false and a `ThrottleInterval` of 60 seconds, and
+loaded with `launchctl bootstrap system`, so launchd also starts the guard at boot while the file
+is there and starts it again, at most once a minute, when it exits unsuccessfully. launchd has no
+equivalent of `RestartPreventExitStatus=`, so on macOS a failure that a restart cannot fix exits
+0 instead of 78: launchd leaves the guard alone and its registration stays for the next boot. A finished guard job that is still
+loaded is booted out before the next one is loaded, and the steward waits up to 10 seconds
+until `launchctl print` reports the job as not loaded; a bootstrap that fails with status 5
+(the label still going away) is tried up to 4 times, half a second apart. Removing the registration deletes the plist
+(and `launchers/guard.plist`, where earlier stewards wrote it) and then runs
+`launchctl bootout system/com.cfgms.launcher-guard` as the last step, which also ends the
+guard that runs it. When the guard does not start, the steward removes the registration before
+it puts the previous launcher back; when that removal fails, it leaves the change pending for
+the guard, as on Linux. The guard restarts the steward with
+`launchctl kickstart -k system/com.cfgms.steward`. `cfgms-steward install` and `uninstall`
+remove the registration and wait, up to 10 seconds, until the job is no longer loaded. Renaming over a running executable is allowed on macOS, as on Linux.
+
+On every OS, `cfgms-steward install` and `uninstall` cancel a pending change only after the
+guard is stopped and its registration removed: they put `launchers/previous/` back at the fixed
+path, after checking its SHA-256 against `pending.json`, and then remove `pending.json`, so an
+install that fails afterwards and starts the service again never starts it on a launcher that
+was not committed. Like the guard, they first refuse a launcher root that fails the directory
+check above, because an account that could write it could forge `pending.json` and
+`launchers/previous/` together; then `pending.json` stays and the install or uninstall fails.
+
+On Linux and macOS a missing or changed `launchers/previous/` does not block either, because
+install and uninstall are the repair path (on Windows `pending.json` stays and the install or
+uninstall fails). Only a missing `launchers/previous/` or one whose SHA-256 is not the recorded
+one counts as broken; any other failure to put it back (for example an I/O error next to the
+fixed path) keeps `pending.json` and fails the install or uninstall, so a change that the
+previous launcher could still end is never dropped. An install goes on with the change still pending,
+writes its own launcher to the fixed path, and removes `pending.json` only after that write
+succeeded. When the install fails before that write, it starts the steward service again and
+then starts the guard again for the change (running
+`<root>/versions/<current>/cfgms-steward launcher-guard`, `<current>` read from `state.json`),
+which watches that service and commits or rolls back. The install starts the service itself
+because the guard may not: a guard that finds the change's restart already recorded restarts
+nothing, and on macOS the install has unloaded the steward job. A guard that cannot be started
+is reported with the install's error. When a step after the launcher write fails (removing
+`pending.json`, staging the steward), the service is started again too, as for the steps before
+the write. An uninstall drops the change (removes `pending.json`) and goes on.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
 launcher root.

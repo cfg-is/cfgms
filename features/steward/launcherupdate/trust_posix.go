@@ -7,6 +7,7 @@ package launcherupdate
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"syscall"
 )
@@ -26,22 +27,34 @@ func checkTrustedDirs(p Paths) error {
 }
 
 func checkTrustedDir(dir string) error {
-	info, err := os.Lstat(dir)
+	return checkTrustedPath(dir, fs.FileInfo.IsDir, "a directory")
+}
+
+// checkTrustedFile is checkTrustedDir for a regular file.
+func checkTrustedFile(path string) error {
+	return checkTrustedPath(path, func(i fs.FileInfo) bool { return i.Mode().IsRegular() }, "a regular file")
+}
+
+// checkTrustedPath refuses path (not followed if it is a symlink) unless it
+// is what isKind accepts, is owned by the effective uid and is not writable
+// by group or other.
+func checkTrustedPath(path string, isKind func(fs.FileInfo) bool, kind string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, dir, err)
+		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, path, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a directory (mode %s)", ErrUntrustedDir, dir, info.Mode())
+	if !isKind(info) {
+		return fmt.Errorf("%w: %s is not %s (mode %s)", ErrUntrustedDir, path, kind, info.Mode())
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("%w: %s: no owner information", ErrUntrustedDir, dir)
+		return fmt.Errorf("%w: %s: no owner information", ErrUntrustedDir, path)
 	}
 	if euid := os.Geteuid(); int64(st.Uid) != int64(euid) {
-		return fmt.Errorf("%w: %s is owned by uid %d, not %d", ErrUntrustedDir, dir, st.Uid, euid)
+		return fmt.Errorf("%w: %s is owned by uid %d, not %d", ErrUntrustedDir, path, st.Uid, euid)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: %s is writable by group or other (mode %s)", ErrUntrustedDir, dir, info.Mode().Perm())
+		return fmt.Errorf("%w: %s is writable by group or other (mode %s)", ErrUntrustedDir, path, info.Mode().Perm())
 	}
 	return nil
 }

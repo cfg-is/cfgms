@@ -6,7 +6,6 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -37,10 +35,7 @@ const (
 	linuxInstallPath = "/usr/local/bin/cfgms-steward"
 	linuxSystemdUnit = "/etc/systemd/system/cfgms-steward.service"
 	linuxServiceName = "cfgms-steward"
-	// linuxLauncherGuardUnit is the transient unit the launcher guard runs as
-	// (guardServiceUnit in features/steward/launcherupdate/mechanism_linux.go).
-	linuxLauncherGuardUnit = "cfgms-launcher-guard.service"
-	linuxCACertPath        = "/etc/cfgms/controller-ca.crt"
+	linuxCACertPath  = "/etc/cfgms/controller-ca.crt"
 	// linuxLogDir is the platform-conventional log directory for the CFGMS steward.
 	// CFGMS_INSTALL_PREFIX is respected for test isolation (see platformLogDir).
 	linuxLogDir = "/var/log/cfgms"
@@ -136,27 +131,15 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 		return fmt.Errorf("install requires root privileges: re-run with sudo")
 	}
 
-	launcherSrc, err := m.prepareInstall()
+	launcherSrc, change, err := m.prepareInstall()
 	if err != nil {
 		return err
 	}
 
 	ver := version.Short()
 
-	fmt.Printf("Installing launcher to %s...\n", linuxLauncherPath)
-	if err := copyBinary(launcherSrc, linuxLauncherPath); err != nil {
-		return fmt.Errorf("failed to install launcher: %w", err)
-	}
-
-	// Bootstrap the launcher layout: stage the steward binary as the current
-	// version under /opt/cfgms/versions/<ver>/ and record it in state.json. This
-	// reuses the launcher's own "swap" surface, so the on-disk layout is identical
-	// to what a subsequent push-upgrade produces.
-	fmt.Printf("Staging steward %s under %s...\n", ver, linuxLauncherRoot)
-	// #nosec G204 -- launcher path/root are fixed constants, version is parsed
-	// semver, binary path is manager-owned, and no shell interprets arguments.
-	if out, err := exec.Command(linuxLauncherPath, "swap", "--root", linuxLauncherRoot, ver, m.binaryPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to stage steward binary via launcher: %w\n%s", err, out)
+	if err := installLauncherAndStage(change, launcherSrc, ver, m.binaryPath); err != nil {
+		return err
 	}
 
 	// Create the log directory before registering the service. The systemd unit
@@ -204,9 +187,9 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 	return nil
 }
 
-// prepareInstall finds the launcher in the install bundle, cancels an
-// in-flight launcher change and stops the running service, before the
-// installer writes anything.
+// prepareInstall finds the launcher in the install bundle, stops the running
+// service and cancels an in-flight launcher change (in that order, see
+// launcherInstall.prepare), before the installer writes anything.
 //
 // A launcher-managed install (steward supervised by cfgms-launcher, staged
 // under /opt/cfgms/versions/) is what makes the steward upgradeable via the
@@ -214,49 +197,71 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 // requires the launcher at linuxLauncherPath. A bare direct-service steward
 // cannot be push-upgraded. The launcher binary ships alongside the steward
 // binary in the install bundle.
-func (m *linuxManager) prepareInstall() (string, error) {
+func (m *linuxManager) prepareInstall() (string, *launcherInstall, error) {
 	launcherSrc := filepath.Join(filepath.Dir(m.binaryPath), linuxLauncherBinaryName)
 	if _, err := os.Stat(launcherSrc); err != nil {
-		return "", fmt.Errorf("launcher binary %q not found next to the steward binary: %w\n"+
+		return "", nil, fmt.Errorf("launcher binary %q not found next to the steward binary: %w\n"+
 			"  a launcher-managed install requires %s in the install bundle",
 			launcherSrc, err, linuxLauncherBinaryName)
 	}
-	if err := cancelLauncherChange(linuxLauncherChangePaths(), stopLinuxLauncherGuard); err != nil {
-		return "", err
+	p := linuxLauncherChangePaths()
+	change := &launcherInstall{
+		Paths:        p,
+		WasRunning:   linuxServiceRunning(),
+		StopService:  stopLinuxService,
+		StartService: startLinuxService,
+		StopGuard:    launcherupdate.StopGuard,
+		EnsureGuard:  func() error { return ensureLauncherGuard(p) },
 	}
-	// Stop existing service if running (idempotent: ignore failure if not running).
+	if err := change.prepare(); err != nil {
+		return "", nil, err
+	}
+	return launcherSrc, change, nil
+}
+
+// stopLinuxService stops the steward service; a failure (a service that is not
+// running or not installed) is ignored.
+func stopLinuxService() {
 	_ = exec.Command("systemctl", "stop", linuxServiceName).Run()
-	return launcherSrc, nil
+}
+
+// startLinuxService starts the steward service.
+func startLinuxService() error {
+	if out, err := exec.Command("systemctl", "start", linuxServiceName).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl start %s failed: %w\n%s", linuxServiceName, err, out)
+	}
+	return nil
+}
+
+// linuxServiceActive reports whether the steward service is active
+// (`systemctl is-active` prints "active").
+func linuxServiceActive() bool {
+	out, err := exec.Command("systemctl", "is-active", linuxServiceName).Output()
+	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
+// linuxServiceRunning reports whether the steward service runs or is being
+// (re)started (`systemctl is-active`, linuxServiceStateRunning).
+func linuxServiceRunning() bool {
+	out, _ := exec.Command("systemctl", "is-active", linuxServiceName).Output()
+	return linuxServiceStateRunning(string(out))
+}
+
+// linuxServiceStateRunning reports whether a `systemctl is-active` state is
+// active, activating or reloading. A steward that crash-loops (systemd
+// restarting it) reports activating and counts as running.
+func linuxServiceStateRunning(state string) bool {
+	switch strings.TrimSpace(state) {
+	case "active", "activating", "reloading":
+		return true
+	}
+	return false
 }
 
 // linuxLauncherChangePaths are the launcher change files of this install
 // (features/steward/launcherupdate, rooted at linuxLauncherRoot).
 func linuxLauncherChangePaths() launcherupdate.Paths {
-	return launcherupdate.Paths{Root: linuxLauncherRoot, LauncherPath: linuxLauncherPath}
-}
-
-// stopLinuxLauncherGuard stops the launcher guard's transient unit; a unit
-// that is not loaded is already stopped.
-func stopLinuxLauncherGuard() error {
-	out, err := exec.Command("systemctl", "stop", linuxLauncherGuardUnit).CombinedOutput()
-	if err := guardStopResult(out, err); err != nil {
-		return err
-	}
-	// systemctl stop returns once the unit is stopped; the guard's lock is
-	// released with its process, so wait for it before the change is cancelled.
-	ctx, cancel := context.WithTimeout(context.Background(), linuxGuardStopWait)
-	defer cancel()
-	return launcherupdate.WaitGuardStopped(ctx, linuxLauncherChangePaths())
-}
-
-// linuxGuardStopWait bounds the wait for the guard to release its lock.
-const linuxGuardStopWait = 30 * time.Second
-
-func guardStopResult(out []byte, err error) error {
-	if err == nil || strings.Contains(string(out), "not loaded") {
-		return nil
-	}
-	return fmt.Errorf("systemctl stop %s: %w: %s", linuxLauncherGuardUnit, err, strings.TrimSpace(string(out)))
+	return launcherupdate.Paths{Root: linuxLauncherRoot, LauncherPath: linuxLauncherPath, LauncherName: linuxLauncherBinaryName}
 }
 
 // Uninstall stops and removes the systemd service. If purge is true the
@@ -266,13 +271,12 @@ func (m *linuxManager) Uninstall(purge bool) error {
 		return fmt.Errorf("uninstall requires root privileges: re-run with sudo")
 	}
 
-	if err := cancelLauncherChange(linuxLauncherChangePaths(), stopLinuxLauncherGuard); err != nil {
+	fmt.Println("Stopping service...")
+	// Stop errors are ignored — the service may already be stopped.
+	// Uninstall may leave the service stopped when the cancel fails.
+	if err := uninstallLauncherChange(stopLinuxService, linuxLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
 		return err
 	}
-
-	fmt.Println("Stopping service...")
-	// Ignore stop error — service may already be stopped.
-	_ = exec.Command("systemctl", "stop", linuxServiceName).Run()
 
 	fmt.Println("Disabling service...")
 	// Ignore disable error — service may not be enabled.
@@ -358,11 +362,7 @@ func (m *linuxManager) Status() (*ServiceStatus, error) {
 		status.Installed = true
 	}
 
-	// Check if active via systemctl is-active (exit 0 = active).
-	out, err := exec.Command("systemctl", "is-active", linuxServiceName).Output()
-	if err == nil && strings.TrimSpace(string(out)) == "active" {
-		status.Running = true
-	}
+	status.Running = linuxServiceActive()
 
 	return status, nil
 }

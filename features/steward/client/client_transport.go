@@ -468,7 +468,7 @@ type TransportClient struct {
 	// launcherUpdatePathsOverride and launcherGuardSpawnerOverride, when set,
 	// replace launcherupdate.DefaultPaths() and launcherupdate.NewGuardSpawner()
 	// for PlaceLauncher. Injectable for testing (temp dirs, a recording spawner
-	// in place of the OS one-shot facility). Protected by mu.
+	// in place of the OS guard facility). Protected by mu.
 	launcherUpdatePathsOverride  *launcherupdate.Paths
 	launcherGuardSpawnerOverride launcherupdate.GuardSpawner
 
