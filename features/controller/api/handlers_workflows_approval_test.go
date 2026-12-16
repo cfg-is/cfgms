@@ -94,7 +94,7 @@ func (f *approvalFixture) startGatedRun(approverPermission string) (*workflow.Wo
 		},
 	}
 	// A stored version with a list a person set: an approval step runs only then.
-	vw := storeEditedVersion(f.t, f.handler.configStore, approvalTenant, wf)
+	vw := storeEditedVersion(f.t, f.handler.configStore, approvalTenant, wf, "workflow:create-approval")
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, approvalTenant)
 	ctx = context.WithValue(ctx, ctxkeys.UserIDKey, approvalStarter)
 	exec, err := f.engine.ExecuteWorkflow(workflow.WithExecutingVersion(ctx, vw), vw.Workflow, nil)

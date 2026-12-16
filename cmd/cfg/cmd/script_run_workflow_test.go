@@ -302,6 +302,7 @@ func runRWPublish(t *testing.T, args ...string) (string, error) {
 }
 
 func TestScriptRunWorkflowPublishCmd_Registered(t *testing.T) {
+	ciReportOnFailure(t)
 	sub, _, err := scriptCmd.Find([]string{"run-workflow", "publish"})
 	require.NoError(t, err)
 	assert.Same(t, scriptRunWorkflowPublishCmd, sub)
@@ -314,6 +315,7 @@ func TestScriptRunWorkflowPublishCmd_Registered(t *testing.T) {
 // ceremony with the script version bound (one passkey assertion), and its list set
 // to the script version's items (one tap); each tap is bound to its own request.
 func TestScriptRunWorkflowPublish_SavesPublishesAndSetsTheList(t *testing.T) {
+	ciReportOnFailure(t)
 	s := newRWPublishServer(t)
 	s.scriptItems = []string{"steward:read-dna"}
 
@@ -349,6 +351,7 @@ func TestScriptRunWorkflowPublish_SavesPublishesAndSetsTheList(t *testing.T) {
 }
 
 func TestScriptRunWorkflowPublish_AlreadyPublishedDoesNothingAgain(t *testing.T) {
+	ciReportOnFailure(t)
 	s := newRWPublishServer(t)
 	s.scriptItems = []string{"steward:read-dna"}
 	out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
@@ -368,6 +371,7 @@ func TestScriptRunWorkflowPublish_AlreadyPublishedDoesNothingAgain(t *testing.T)
 }
 
 func TestScriptRunWorkflowPublish_BasicSetOnlySetsNoList(t *testing.T) {
+	ciReportOnFailure(t)
 	s := newRWPublishServer(t)
 	s.scriptItems = []string{"steward:report"}
 	s.basicSet = []string{"steward:report"}
@@ -385,6 +389,7 @@ func TestScriptRunWorkflowPublish_BasicSetOnlySetsNoList(t *testing.T) {
 
 // After the script version changes, its workflow is stale: it is saved and published again.
 func TestScriptRunWorkflowPublish_StaleIsSavedAndPublishedAgain(t *testing.T) {
+	ciReportOnFailure(t)
 	s := newRWPublishServer(t)
 	out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
 	require.NoError(t, err, out)
@@ -407,7 +412,9 @@ func TestScriptRunWorkflowPublish_StaleIsSavedAndPublishedAgain(t *testing.T) {
 }
 
 func TestScriptRunWorkflowPublish_Refusals(t *testing.T) {
+	ciReportOnFailure(t)
 	t.Run("foreign", func(t *testing.T) {
+		ciReportOnFailure(t)
 		s := newRWPublishServer(t)
 		s.foreign = true
 		out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
@@ -417,6 +424,7 @@ func TestScriptRunWorkflowPublish_Refusals(t *testing.T) {
 		assert.Zero(t, saves)
 	})
 	t.Run("may not publish", func(t *testing.T) {
+		ciReportOnFailure(t)
 		s := newRWPublishServer(t)
 		s.mayPublish = false
 		out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
@@ -426,6 +434,7 @@ func TestScriptRunWorkflowPublish_Refusals(t *testing.T) {
 		assert.Zero(t, begins, "no ceremony is begun")
 	})
 	t.Run("begin names other content", func(t *testing.T) {
+		ciReportOnFailure(t)
 		s := newRWPublishServer(t)
 		s.stateHash = "not-the-built-hash"
 		out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
@@ -439,6 +448,7 @@ func TestScriptRunWorkflowPublish_Refusals(t *testing.T) {
 
 // Required: without --authenticator the command fails before any network call.
 func TestScriptRunWorkflowPublish_RequiresAuthenticatorBeforeAnyNetworkCall(t *testing.T) {
+	ciReportOnFailure(t)
 	s := newRWPublishServer(t)
 	authenticatorSelection = ""
 	t.Setenv(authenticatorEnvVar, "")

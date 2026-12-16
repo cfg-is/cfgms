@@ -53,6 +53,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import ErrorCard from '../shell/ErrorCard.tsx'
+import LauncherRolloutSection from './LauncherRolloutSection.tsx'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { isTerminalRolloutStatus, useRollout } from './useRollout.ts'
 import { useArtifacts, normalizeSha256, type BinaryKind, type UseArtifacts } from './useArtifacts.ts'
@@ -1216,6 +1217,8 @@ export default function InstallerPage() {
         <UpgradeSection />
 
         <RolloutSection />
+
+        <LauncherRolloutSection />
       </div>
     </>
   )

@@ -785,6 +785,13 @@ func (s *Server) handleGetStewardDNA(w http.ResponseWriter, r *http.Request) {
 // caller cannot use response shape to distinguish "does not exist" from "exists in
 // another tenant".
 func (s *Server) authorizeStewardScope(w http.ResponseWriter, r *http.Request, stewardID, route string) bool {
+	_, ok := s.authorizeStewardScopeTenant(w, r, stewardID, route)
+	return ok
+}
+
+// authorizeStewardScopeTenant is authorizeStewardScope returning the steward's owning
+// tenant for handlers that write under it after the decision.
+func (s *Server) authorizeStewardScopeTenant(w http.ResponseWriter, r *http.Request, stewardID, route string) (string, bool) {
 	stewardTenant, exists := "", false
 	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok {
 		stewardTenant, exists = info.TenantID, true
@@ -793,7 +800,7 @@ func (s *Server) authorizeStewardScope(w http.ResponseWriter, r *http.Request, s
 	}
 	if !exists {
 		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		return false
+		return "", false
 	}
 
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
@@ -801,9 +808,9 @@ func (s *Server) authorizeStewardScope(w http.ResponseWriter, r *http.Request, s
 		if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
 			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
 		}
-		return false
+		return "", false
 	}
-	return true
+	return stewardTenant, true
 }
 
 // authorizeStewardRead decides a by-ID read of a steward-keyed resource. It
@@ -1177,6 +1184,9 @@ func (s *Server) storeStewardConfig(w http.ResponseWriter, r *http.Request, tena
 	if err == nil {
 		return true
 	}
+	if s.refuseLauncherDeclarationWrite(w, err, stewardIDForLog) {
+		return false
+	}
 	var ve *service.ValidationFailedError
 	if errors.As(err, &ve) {
 		s.logger.Warn("Configuration validation failed",
@@ -1199,8 +1209,21 @@ func (s *Server) storeStewardConfig(w http.ResponseWriter, r *http.Request, tena
 // delivery_status to resp. It leaves resp untouched when no command store is
 // configured or the row fails to persist.
 func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principal, stewardID, tenantID, stewardIDForLog string, resp map[string]any) {
-	if s.commandStore == nil {
+	id, status, ok := s.recordAndDeliverConfigUpdate(r.Context(), principal.ID, stewardID, tenantID, stewardIDForLog)
+	if !ok {
 		return
+	}
+	resp["command_id"] = id
+	resp["delivery_status"] = string(status)
+}
+
+// recordAndDeliverConfigUpdate records a durable sync_config outbox row for a stored
+// config update, issued by issuedBy, and attempts delivery. It returns the record ID and
+// the delivery status written back to it; ok is false when no command store is
+// configured or the row fails to persist (logged).
+func (s *Server) recordAndDeliverConfigUpdate(ctx context.Context, issuedBy, stewardID, tenantID, stewardIDForLog string) (string, business.DeliveryStatus, bool) {
+	if s.commandStore == nil {
+		return "", "", false
 	}
 	rec := &business.CommandRecord{
 		ID:             "cfg-update-" + stewardID + "-" + uuid.NewString(),
@@ -1208,16 +1231,15 @@ func (s *Server) recordConfigUpdateDelivery(r *http.Request, principal *Principa
 		StewardID:      stewardID,
 		TenantID:       tenantID,
 		IssuedAt:       time.Now().UTC(),
-		IssuedBy:       principal.ID,
+		IssuedBy:       issuedBy,
 		DeliveryStatus: business.DeliveryStatusPending,
 	}
-	if err := s.commandStore.CreateCommandRecord(r.Context(), rec); err != nil {
+	if err := s.commandStore.CreateCommandRecord(ctx, rec); err != nil {
 		s.logger.Warn("Failed to durably record config update delivery",
 			"steward_id", stewardIDForLog, "error", logging.SanitizeLogValue(err.Error()))
-		return
+		return "", "", false
 	}
-	resp["command_id"] = rec.ID
-	resp["delivery_status"] = string(s.deliverConfigUpdate(r.Context(), rec, stewardID, stewardIDForLog))
+	return rec.ID, s.deliverConfigUpdate(ctx, rec, stewardID, stewardIDForLog), true
 }
 
 // deliverConfigUpdate triggers the config sync for a recorded config update and
@@ -1347,6 +1369,9 @@ func (s *Server) handleDeleteStewardConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	err := s.configService.DeleteConfiguration(r.Context(), tenantID, stewardID)
+	if s.refuseLauncherDeclarationWrite(w, err, stewardIDForLog) {
+		return
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			s.logger.Debug("Configuration not found for deletion", "steward_id", stewardIDForLog)

@@ -98,6 +98,27 @@ func (s *Server) resolveRoleTenant(w http.ResponseWriter, r *http.Request) (stri
 	return tenantID, true
 }
 
+// refuseRoleFragment writes the refusal and returns true when fragment may not be a
+// role fragment. A role fragment is inherited by every steward its selector matches, so
+// it is not a device-level document: directory declarations and credential fields are
+// rejected exactly as on the device save paths. A launcher declaration is written only
+// through the launcher rollout API, so a fragment that sets one is refused too.
+func (s *Server) refuseRoleFragment(w http.ResponseWriter, fragment *stewardtypes.StewardConfig) bool {
+	if errs := service.CheckDirectoryDeclarations(pkgconfig.LevelGroup, fragment); len(errs) > 0 {
+		msgs := make([]string, len(errs))
+		for i, e := range errs {
+			msgs[i] = e.Field + ": " + e.Message
+		}
+		s.writeErrorResponse(w, http.StatusBadRequest, "configuration validation failed: "+strings.Join(msgs, "; "), "VALIDATION_ERROR")
+		return true
+	}
+	if service.LauncherDeclarationSet(fragment) {
+		s.writeLauncherDeclarationManaged(w)
+		return true
+	}
+	return false
+}
+
 // handleCreateRoleConfig implements POST /api/v1/roles.
 func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) {
 	if s.roleConfigStore == nil {
@@ -132,15 +153,7 @@ func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// A role fragment is inherited by every steward its selector matches, so it is
-	// not a device-level document: directory declarations and credential fields are
-	// rejected exactly as on the device save paths.
-	if errs := service.CheckDirectoryDeclarations(pkgconfig.LevelGroup, &req.Fragment); len(errs) > 0 {
-		msgs := make([]string, len(errs))
-		for i, e := range errs {
-			msgs[i] = e.Field + ": " + e.Message
-		}
-		s.writeErrorResponse(w, http.StatusBadRequest, "configuration validation failed: "+strings.Join(msgs, "; "), "VALIDATION_ERROR")
+	if s.refuseRoleFragment(w, &req.Fragment) {
 		return
 	}
 

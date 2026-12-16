@@ -4,12 +4,14 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // removeLauncherChangeFiles removes what a launcher change
@@ -58,17 +60,72 @@ func incomingFiles(p launcherupdate.Paths) []string {
 
 // cancelLauncherChange ends an in-flight launcher change before an install or
 // uninstall writes or removes the launcher or stops the service: it stops the
-// guard (stopGuard; nil where the OS has no guard to stop yet) and removes
-// pending.json. A guard that still runs then finds the change gone and leaves
-// the fixed path alone.
+// guard and removes its OS registration (stopGuard, launcherupdate.StopGuard
+// in production; nil skips it), then puts the previous launcher back at the
+// fixed path and removes pending.json (launcherupdate.CancelPending), so an
+// install that fails later and starts the service again never starts it on
+// an uncommitted new launcher. On a launcher root another account could
+// change, CancelPending restores nothing (the error wraps
+// launcherupdate.ErrUntrustedDir). When the previous launcher cannot be put
+// back, or the root is refused, the change stays pending and the error is
+// returned.
 func cancelLauncherChange(p launcherupdate.Paths, stopGuard func() error) error {
 	if stopGuard != nil {
 		if err := stopGuard(); err != nil {
 			return fmt.Errorf("failed to stop the launcher guard: %w", err)
 		}
 	}
-	if err := launcherupdate.RemovePending(p); err != nil {
+	if err := launcherupdate.CancelPending(p); err != nil {
 		return fmt.Errorf("failed to cancel the pending launcher change: %w", err)
 	}
 	return nil
+}
+
+// stopServiceThenCancelLauncherChange is the order install and uninstall use:
+// stop the steward service (stopService), stop the guard and remove its OS
+// registration (stopGuard), stop the service again (the guard may have
+// restarted it before it was stopped itself), and only then cancel the change
+// (launcherupdate.CancelPending). pending.json stays in place until the
+// service is down for good, so a steward that was still running cannot place
+// a new launcher between the cancel and the second stop.
+//
+// When a step fails, restartService (install passes one, uninstall nil)
+// starts the service again, best effort, so a failed install never leaves the
+// endpoint without its steward; a failed start is printed (sanitized) and
+// returned with the step's error. Without restartService the service stays
+// stopped. A cancel that could not put the previous launcher back (the error
+// wraps launcherupdate.ErrPreviousNotRestored) starts nothing: install and
+// uninstall go on with the change still pending (launcherInstall,
+// uninstallLauncherChange).
+func stopServiceThenCancelLauncherChange(stopService func(), restartService func() error, p launcherupdate.Paths, stopGuard func() error) error {
+	stopService()
+	if stopGuard != nil {
+		if err := stopGuard(); err != nil {
+			return startServiceAgain(restartService, fmt.Errorf("failed to stop the launcher guard: %w", err))
+		}
+	}
+	stopService()
+	if err := launcherupdate.CancelPending(p); err != nil {
+		err = fmt.Errorf("failed to cancel the pending launcher change: %w", err)
+		if errors.Is(err, launcherupdate.ErrPreviousNotRestored) {
+			return err
+		}
+		return startServiceAgain(restartService, err)
+	}
+	return nil
+}
+
+// startServiceAgain starts the steward service again after a failed step
+// (restartService nil: it stays stopped) and returns cause, joined with the
+// start error when the start fails too.
+func startServiceAgain(restartService func() error, cause error) error {
+	if restartService == nil {
+		return cause
+	}
+	if startErr := restartService(); startErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: could not start the steward service again: %s\n",
+			logging.SanitizeLogValue(startErr.Error()))
+		return errors.Join(cause, fmt.Errorf("failed to start the steward service again: %w", startErr))
+	}
+	return cause
 }

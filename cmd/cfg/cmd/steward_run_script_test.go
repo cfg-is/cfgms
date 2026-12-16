@@ -148,6 +148,7 @@ func useRunWorkflowController(t *testing.T, c *runWorkflowController) {
 }
 
 func TestStewardRunScript_RunsThePublishedWorkflowAndPrintsTheRunID(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.pendingReads = 2
 	useRunWorkflowController(t, c)
@@ -174,6 +175,7 @@ func TestStewardRunScript_RunsThePublishedWorkflowAndPrintsTheRunID(t *testing.T
 }
 
 func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	useRunWorkflowController(t, c)
 	stewardRunTenant = "msp a&x=1"
@@ -190,12 +192,14 @@ func TestStewardRunScript_TenantNamedOnEveryWorkflowRequest(t *testing.T) {
 }
 
 func TestStewardRunScript_NotPublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
+	ciReportOnFailure(t)
 	for state, want := range map[string]string{
 		"missing": "has no saved run workflow",
 		"saved":   "saved but not published",
 		"stale":   "(stale)",
 	} {
 		t.Run(state, func(t *testing.T) {
+			ciReportOnFailure(t)
 			c := newRunWorkflowController(t)
 			c.state = state
 			c.mayPublish = false
@@ -213,6 +217,7 @@ func TestStewardRunScript_NotPublishedSaysWhatToDoAndRunsNothing(t *testing.T) {
 }
 
 func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.state = "foreign"
 	useRunWorkflowController(t, c)
@@ -225,6 +230,7 @@ func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
 }
 
 func TestStewardRunScript_RefusedBeforeAnyRequest(t *testing.T) {
+	ciReportOnFailure(t)
 	cases := map[string]func(){
 		"no version":      func() { stewardRunVersion = " " },
 		"no script":       func() { stewardRunScript = "" },
@@ -235,6 +241,7 @@ func TestStewardRunScript_RefusedBeforeAnyRequest(t *testing.T) {
 	}
 	for name, set := range cases {
 		t.Run(name, func(t *testing.T) {
+			ciReportOnFailure(t)
 			c := newRunWorkflowController(t)
 			useRunWorkflowController(t, c)
 			set()
@@ -247,6 +254,7 @@ func TestStewardRunScript_RefusedBeforeAnyRequest(t *testing.T) {
 }
 
 func TestStewardRunScript_TargetTenantErrorNamesTheFlag(t *testing.T) {
+	ciReportOnFailure(t)
 	saveStewardRunGlobals(t)
 	stewardRunScript, stewardRunTarget = rwScript, "acme-corp/web-01"
 	err := runRunScript(stewardRunScriptCmd, nil)
@@ -255,6 +263,7 @@ func TestStewardRunScript_TargetTenantErrorNamesTheFlag(t *testing.T) {
 }
 
 func TestStewardRunScript_ConfirmGateResolvesInsideTheRunTenant(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.matches = []map[string]any{{"id": "s1"}, {"id": "s2"}}
 	useRunWorkflowController(t, c)
@@ -283,6 +292,7 @@ func TestStewardRunScript_ConfirmGateResolvesInsideTheRunTenant(t *testing.T) {
 }
 
 func TestStewardRunScript_ExecuteRefusalIsReturned(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.executeStatus = http.StatusConflict
 	c.executeBody = map[string]any{"error": "version is not published", "code": "VERSION_NOT_PUBLISHED"}
@@ -295,6 +305,7 @@ func TestStewardRunScript_ExecuteRefusalIsReturned(t *testing.T) {
 }
 
 func TestStewardRunScript_ExecutionThatEndsWithoutARunIsAnError(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.execFailure = "the targets matched no device in the run tenant; nothing was queued\x1b[2J"
 	useRunWorkflowController(t, c)
@@ -307,6 +318,7 @@ func TestStewardRunScript_ExecutionThatEndsWithoutARunIsAnError(t *testing.T) {
 }
 
 func TestStewardRunScript_WaitForTheRunIDIsBounded(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.pendingReads = 1 << 20
 	useRunWorkflowController(t, c)
@@ -319,6 +331,7 @@ func TestStewardRunScript_WaitForTheRunIDIsBounded(t *testing.T) {
 }
 
 func TestStewardRunScript_WaitFollowsTheRun(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.runStatuses = []string{"running", "completed"}
 	useRunWorkflowController(t, c)
@@ -334,6 +347,7 @@ func TestStewardRunScript_WaitFollowsTheRun(t *testing.T) {
 }
 
 func TestStewardRunScript_WaitTimesOut(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.runStatuses = []string{"running"}
 	useRunWorkflowController(t, c)
@@ -349,6 +363,7 @@ func TestStewardRunScript_WaitTimesOut(t *testing.T) {
 }
 
 func TestStewardRunScript_JSONOutputKeyedBySteward(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	c.matches = []map[string]any{
 		{"id": "s1", "dna": map[string]any{"hostname": "host-one"}},
@@ -376,6 +391,7 @@ func TestStewardRunScript_JSONOutputKeyedBySteward(t *testing.T) {
 // run-status reads a run a workflow execution started exactly as any other run and
 // names the execution.
 func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
+	ciReportOnFailure(t)
 	c := newRunWorkflowController(t)
 	useRunWorkflowController(t, c)
 
@@ -386,6 +402,7 @@ func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
 }
 
 func TestStewardRunScript_HelpAndFlags(t *testing.T) {
+	ciReportOnFailure(t)
 	assert.Contains(t, stewardRunScriptCmd.Long, "cfg script run-workflow publish")
 	assert.Contains(t, stewardRunScriptCmd.Long, "--tenant acme-corp --target web-01")
 	for _, flag := range []string{"target", "script", "version", "param", "wait", "wait-timeout", "tenant", "json"} {
@@ -397,6 +414,7 @@ func TestStewardRunScript_HelpAndFlags(t *testing.T) {
 // Required: the execute of the run workflow takes its own presence tap (workflow:execute)
 // bound to the exact request, and the run is read through the same session.
 func TestStewardRunScript_ExecuteAnswersPresenceChallenge(t *testing.T) {
+	ciReportOnFailure(t)
 	wfID := wfpkg.ScriptRunWorkflowName(rwScript)
 	path := "/api/v1/workflows/" + wfID + "/execute"
 	saveStewardRunGlobals(t) // before the fixture: it replaces the credential and session stores

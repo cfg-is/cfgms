@@ -966,16 +966,16 @@ func TestRunWorkflowPromoteHVRole_HappyPath_SingleCluster(t *testing.T) {
 	assert.Equal(t, "fc-prod", vars["cluster_name"])
 	assert.Equal(t, "acme/prod", vars["tenant_id"])
 
-	// The saved version's permission list is set to hold steward:write-config before
+	// The saved version's permission list is set to hold cluster:write-policy and steward:write-config before
 	// the run starts, bound to the version and list revision cfg read.
 	assert.Equal(t, []string{"create", "GET permissions", "PUT permissions", "GET workflow", "execute"}, cap.order)
-	assert.Contains(t, output, "Permission list of promote-hv-role 1.0.0 changed: added steward:write-config")
-	assert.Equal(t, []interface{}{"steward:write-config"}, cap.permsPut["items"])
+	assert.Contains(t, output, "Permission list of promote-hv-role 1.0.0 changed: added cluster:write-policy, steward:write-config")
+	assert.Equal(t, []interface{}{"cluster:write-policy", "steward:write-config"}, cap.permsPut["items"])
 	assert.Equal(t, "approval-1", cap.permsPut["approval_hash"])
 	assert.Equal(t, float64(3), cap.permsPut["revision"])
 }
 
-// A version whose list already holds steward:write-config is run without a change to
+// A version whose list already holds both permissions is run without a change to
 // the list; items a person put on it are kept when cfg adds the permission.
 func TestRunWorkflowPromoteHVRole_PermissionList(t *testing.T) {
 	steward := map[string]interface{}{
@@ -995,13 +995,13 @@ func TestRunWorkflowPromoteHVRole_PermissionList(t *testing.T) {
 		return err
 	}
 
-	held := promoteTestCapture{permsState: "edited", permsItems: []string{"steward:list", "steward:write-config"}}
+	held := promoteTestCapture{permsState: "edited", permsItems: []string{"cluster:write-policy", "steward:list", "steward:write-config"}}
 	require.NoError(t, run(&held))
 	assert.Equal(t, []string{"create", "GET permissions", "GET workflow", "execute"}, held.order)
 
 	kept := promoteTestCapture{permsState: "edited", permsItems: []string{"steward:list"}}
 	require.NoError(t, run(&kept))
-	assert.Equal(t, []interface{}{"steward:list", "steward:write-config"}, kept.permsPut["items"])
+	assert.Equal(t, []interface{}{"steward:list", "cluster:write-policy", "steward:write-config"}, kept.permsPut["items"])
 
 	// The stored version holds other content than cfg posted: no list is set, nothing runs.
 	other := promoteTestCapture{contentHash: "someone-elses-content"}

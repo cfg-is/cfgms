@@ -36,24 +36,37 @@ const (
 	stepRuleScript
 	// stepRulePermission steps need permission on the version's list.
 	stepRulePermission
-	// stepRuleOpen steps wait on a pending founder decision (see the table).
-	stepRuleOpen
 )
 
-// stepPermissionRule is one row of the step permission table.
+// stepPermissionRule is one row of the step permission table. A stepRulePermission
+// row holds every permission in permissions: the version's list must hold all of them.
 type stepPermissionRule struct {
-	kind       stepRuleKind
-	permission string
+	kind        stepRuleKind
+	permissions []string
 }
 
 func controlFlowStep() stepPermissionRule { return stepPermissionRule{kind: stepRuleControlFlow} }
 
-func needsPermission(id string) stepPermissionRule {
-	return stepPermissionRule{kind: stepRulePermission, permission: id}
+// needsPermission is a row whose step needs every permission in ids on the list.
+func needsPermission(ids ...string) stepPermissionRule {
+	return stepPermissionRule{kind: stepRulePermission, permissions: ids}
 }
 
-// openStepRow marks a step kind whose permission is not decided yet.
-func openStepRow() stepPermissionRule { return stepPermissionRule{kind: stepRuleOpen} }
+// Permissions the step kinds of the table need that no other route gates. They are
+// permissions of the controller's RBAC registry (features/controller/api/permissions.go)
+// and go on a version's list like any other.
+const (
+	// PermissionRunModule is running a cloud workflow module (a task step).
+	PermissionRunModule = "workflow:run-module"
+	// PermissionCallExternal is an outbound HTTP, SaaS API or webhook call.
+	PermissionCallExternal = "workflow:call-external"
+	// PermissionNotify is sending a notification.
+	PermissionNotify = "workflow:notify"
+	// PermissionCreateApproval is creating an approval gate.
+	PermissionCreateApproval = "workflow:create-approval"
+	// PermissionWriteClusterPolicy is the cluster-policies write of a resource move.
+	PermissionWriteClusterPolicy = "cluster:write-policy"
+)
 
 // stepPermissionTable is the one table of step kind -> required permission. Every
 // step kind the engine can run has a row (step_permissions_test.go enumerates the
@@ -83,8 +96,9 @@ var stepPermissionTable = map[StepType]stepPermissionRule{
 	StepTypeScript: {kind: stepRuleScript},
 
 	// Device configuration writes.
-	StepTypeSetHARole:             needsPermission("steward:write-config"),
-	StepTypeMoveResourceToCluster: needsPermission("steward:write-config"),
+	StepTypeSetHARole: needsPermission("steward:write-config"),
+	// A resource move writes the device half (steward config) and the cluster-policies half.
+	StepTypeMoveResourceToCluster: needsPermission("steward:write-config", PermissionWriteClusterPolicy),
 	// A child workflow runs under its own version's list; starting it needs this.
 	StepTypeWorkflow:      needsPermission("workflow:execute"),
 	StepTypeComposite:     needsPermission("workflow:execute"),
@@ -92,16 +106,13 @@ var stepPermissionTable = map[StepType]stepPermissionRule{
 	// Reads steward state.
 	StepTypeQueryRingHealth: needsPermission("steward:list"),
 
-	// OPEN ROW: pending founder decision on which permission (if any) a task, http,
-	// api, webhook, notify or approval step needs. Until it is answered here: refused
-	// in a received workflow; in an edited workflow (a person set a list on the
-	// version) they run as before, whatever the list holds.
-	StepTypeTask:     openStepRow(),
-	StepTypeHTTP:     openStepRow(),
-	StepTypeAPI:      openStepRow(),
-	StepTypeWebhook:  openStepRow(),
-	StepTypeNotify:   openStepRow(),
-	StepTypeApproval: openStepRow(),
+	// Steps that reach beyond the controller or other people.
+	StepTypeTask:     needsPermission(PermissionRunModule),
+	StepTypeHTTP:     needsPermission(PermissionCallExternal),
+	StepTypeAPI:      needsPermission(PermissionCallExternal),
+	StepTypeWebhook:  needsPermission(PermissionCallExternal),
+	StepTypeNotify:   needsPermission(PermissionNotify),
+	StepTypeApproval: needsPermission(PermissionCreateApproval),
 }
 
 // workflowErrorWorkflowsPermission is what a workflow-level error_workflows entry
@@ -113,8 +124,8 @@ const workflowErrorWorkflowsPermission = "workflow:execute"
 func StepPermissionIDs() []string {
 	seen := map[string]bool{workflowErrorWorkflowsPermission: true}
 	for _, rule := range stepPermissionTable {
-		if rule.permission != "" {
-			seen[rule.permission] = true
+		for _, id := range rule.permissions {
+			seen[id] = true
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -200,17 +211,21 @@ func (g *stepGrant) decide(path string, t StepType) *StepPermissionError {
 	switch rule.kind {
 	case stepRuleControlFlow, stepRuleScript:
 		return nil
-	case stepRuleOpen:
-		if edited {
+	}
+	missing := rule.permissions[0]
+	if edited {
+		missing = ""
+		for _, id := range rule.permissions {
+			if !g.items[id] {
+				missing = id
+				break
+			}
+		}
+		if missing == "" {
 			return nil
 		}
-		return &StepPermissionError{Path: path, Type: t,
-			Reason: "a workflow version whose permission list no person set runs only script steps and control flow"}
 	}
-	if edited && g.items[rule.permission] {
-		return nil
-	}
-	return &StepPermissionError{Path: path, Type: t, Permission: rule.permission}
+	return &StepPermissionError{Path: path, Type: t, Permission: missing}
 }
 
 // checkWorkflow walks every step of workflow, nested steps and fan-out worker
@@ -343,7 +358,7 @@ func (e *Engine) lookupStepGrant(ctx context.Context, source *stepPermsSource) (
 }
 
 // checkDispatchedStep checks one step again as it is dispatched. A step that needs a
-// permission (a permission row or an open row) is checked against the version's list
+// permission is checked against the version's list
 // read again now, so a list narrowed while the run goes on stops the later steps; a
 // read error refuses the step. Control flow and script steps are checked against the
 // grant the run resolved at start or resume.
@@ -367,7 +382,7 @@ func (g *stepGrant) needsFreshList(t StepType) bool {
 		return false
 	}
 	rule, ok := stepPermissionTable[t]
-	return ok && (rule.kind == stepRulePermission || rule.kind == stepRuleOpen)
+	return ok && rule.kind == stepRulePermission
 }
 
 // ErrResumedDefinitionChanged is returned when a suspended run's checkpoint does not

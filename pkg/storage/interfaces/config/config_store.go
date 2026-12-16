@@ -62,6 +62,17 @@ type ConditionalConfigStore interface {
 	CompareAndSwapConfig(ctx context.Context, config *ConfigEntry, expectedVersion int64) (newVersion int64, ok bool, err error)
 }
 
+// ConditionalDeleteConfigStore is a ConditionalConfigStore that can also delete an entry
+// conditionally, which AtomicDelete needs to check and delete as one step across nodes.
+type ConditionalDeleteConfigStore interface {
+	ConditionalConfigStore
+
+	// CompareAndDeleteConfig deletes the entry under key only if it is stored at
+	// exactly version expectedVersion (> 0). An absent entry or another version is
+	// reported as ok=false with a nil error.
+	CompareAndDeleteConfig(ctx context.Context, key *ConfigKey, expectedVersion int64) (ok bool, err error)
+}
+
 // ConfigKey uniquely identifies a configuration entry
 type ConfigKey struct {
 	TenantID  string `json:"tenant_id"`       // Multi-tenant isolation

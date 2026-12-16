@@ -75,12 +75,16 @@ export async function setWorkflowPermissions(
 
 /** What each step kind needs, as the controller enforces it (features/workflow/step_permissions.go). */
 export const STEP_PERMISSION_RULES: ReadonlyArray<{ steps: string; needs: string }> = [
-  { steps: 'set_ha_role, move_resource_to_cluster', needs: 'steward:write-config' },
+  { steps: 'set_ha_role', needs: 'steward:write-config' },
+  { steps: 'move_resource_to_cluster', needs: 'steward:write-config and cluster:write-policy' },
   {
     steps: 'workflow, composite, error_workflow',
     needs: 'workflow:execute (the child runs under its own list)',
   },
   { steps: 'query_ring_health', needs: 'steward:list' },
-  { steps: 'task, http, api, webhook, notify, approval', needs: 'a list a person set (any list)' },
+  { steps: 'task', needs: 'workflow:run-module' },
+  { steps: 'http, api, webhook', needs: 'workflow:call-external' },
+  { steps: 'notify', needs: 'workflow:notify' },
+  { steps: 'approval', needs: 'workflow:create-approval' },
   { steps: 'script and control flow', needs: 'nothing' },
 ]

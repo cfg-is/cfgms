@@ -357,6 +357,13 @@ func systemDirectory() string {
 // schtasksPath is <system directory>\schtasks.exe.
 func schtasksPath() string { return filepath.Join(systemDirectory(), "schtasks.exe") }
 
+// defaultGuardRegistration is nil on Windows: the guard leaves its
+// \CFGMS\LauncherGuard task registered when it ends, as before, and the next
+// Spawn replaces it (deleting it from inside the task would end the guard
+// itself through /End). StopGuard still ends and deletes it for install and
+// uninstall.
+func defaultGuardRegistration() GuardRegistration { return nil }
+
 // stopGuardTimeout bounds StopGuard's schtasks calls.
 const stopGuardTimeout = 30 * time.Second
 

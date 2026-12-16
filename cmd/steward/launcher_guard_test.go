@@ -4,7 +4,10 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,4 +45,19 @@ func TestLauncherGuardCommand_RefusesArgs(t *testing.T) {
 	err := root.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown command")
+}
+
+// TestCommandExitStatus: a guard error a restart cannot fix leaves the process
+// with launcherupdate.GuardExitCannotRetry, which the Linux guard unit lists
+// in RestartPreventExitStatus=, and with 0 on macOS, whose guard job launchd
+// restarts on any unsuccessful exit; every other error exits 1.
+func TestCommandExitStatus(t *testing.T) {
+	assert.Equal(t, 1, commandExitStatus(errors.New("unknown command")))
+	cannot := fmt.Errorf("%w: read pending change: bad json", launcherupdate.ErrGuardCannotRetry)
+	want := launcherupdate.GuardExitCannotRetry
+	if runtime.GOOS == "darwin" {
+		want = 0
+	}
+	assert.Equal(t, want, commandExitStatus(cannot))
+	assert.Equal(t, 1, commandExitStatus(fmt.Errorf("restore previous launcher: %w", errors.New("missing"))))
 }

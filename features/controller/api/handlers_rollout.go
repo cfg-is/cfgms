@@ -410,17 +410,22 @@ func stewardBinaryPlatform(st fleet.StewardResult) (platform, arch string) {
 // version, platform and arch exists and has an approval record for its recomputed
 // SHA-256. A missing blob is not approved and is not an error.
 func (s *Server) stewardBinaryBlobApproved(ctx context.Context, blobTenant, version, platform, arch string) (bool, error) {
+	return s.binaryBlobApproved(ctx, stewardBinaryKind, blobTenant, version, platform, arch)
+}
+
+// binaryBlobApproved is stewardBinaryBlobApproved for any binary artifact kind.
+func (s *Server) binaryBlobApproved(ctx context.Context, k binaryArtifactKind, blobTenant, version, platform, arch string) (bool, error) {
 	if !validPlatforms[platform] || !validArchs[arch] {
 		return false, nil
 	}
-	sum, err := s.storedStewardBinarySHA256(ctx, stewardBinaryBlobKey(blobTenant, version, platform, arch))
+	sum, err := s.storedStewardBinarySHA256(ctx, k.blobKey(blobTenant, version, platform, arch))
 	if err != nil {
 		if errors.Is(err, blob.ErrBlobNotFound) {
 			return false, nil
 		}
 		return false, fmt.Errorf("%w: %v", errStewardBinaryApprovalRead, err)
 	}
-	return s.stewardBinaryApproved(ctx, blobTenant, version, platform, arch, sum)
+	return s.binaryApproved(ctx, k, blobTenant, version, platform, arch, sum)
 }
 
 // resolveRolloutTenant returns the tenant a rollout targets, or false after writing

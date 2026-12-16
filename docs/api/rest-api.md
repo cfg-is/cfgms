@@ -474,6 +474,21 @@ the same way.
 
 **Request Body:** Same structure as the GET response `data` field.
 
+**Launcher declaration:** `steward.upgrade.desired_launcher_version` and
+`steward.upgrade.allow_launcher_downgrade` are written only through the
+[launcher rollout routes](#launcher-rollout). This write keeps the declaration
+stored on the steward's document: a body that leaves both fields out (or repeats
+the stored values) is stored with the stored declaration carried forward, and a
+body that sets either field to anything else is refused with `403`
+`LAUNCHER_DECLARATION_MANAGED` and stores nothing. `GET /api/v1/stewards/{id}/config`
+returns the effective configuration, so it can carry a declaration inherited from
+a tenant: when nothing is declared on the steward's own document, a body that
+repeats the effective declaration is accepted and the declaration is not stored on
+the steward's document. The stored document is read and
+written in one atomic update. `DELETE /api/v1/stewards/{id}/config` is refused
+the same way while the document declares a launcher (halt the launcher rollout
+first), and `POST /api/v1/roles` refuses a fragment that sets either field.
+
 #### GET /api/v1/stewards/{id}/config/effective
 
 Get the effective (merged/inherited) configuration for a specific steward, resolving tenant hierarchy inheritance.
@@ -3599,10 +3614,14 @@ Before any step of a run starts, the engine walks every step, nested steps, `try
 |---|---|
 | `sequential`, `parallel`, `conditional`, `delay`, `for`, `while`, `foreach`, `switch`, `try`, `break`, `continue`, `barrier`, `semaphore`, `lock`, `waitgroup`, `fanout`, `fanin`, `transform` (control flow) | always |
 | `script` | always; its relay serves (script version items ∩ workflow version items) ∪ the script basic set, read when its command is dispatched |
-| `set_ha_role`, `move_resource_to_cluster` | `steward:write-config` is on the list |
+| `set_ha_role` | `steward:write-config` is on the list |
+| `move_resource_to_cluster` | `steward:write-config` (the device half) and `cluster:write-policy` (the cluster-policies write) are on the list |
 | `workflow`, `composite`, `error_workflow` (and a workflow-level `error_workflows` entry) | `workflow:execute` is on the list; the child workflow runs under its own version's list |
 | `query_ring_health` | `steward:list` is on the list |
-| `task`, `http`, `api`, `webhook`, `notify`, `approval` | a person set a list on the version (any list, an empty one too). Which permission these need is an open decision |
+| `task` | `workflow:run-module` is on the list |
+| `http`, `api`, `webhook` | `workflow:call-external` is on the list |
+| `notify` | `workflow:notify` is on the list |
+| `approval` | `workflow:create-approval` is on the list |
 | any other step type | never |
 
 A version whose list no person set is **received**: it came from git sync, an MSP share-down or an import, was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A run that names no stored version follows the same rule, as does a run whose definition is not exactly the stored version's.
@@ -3655,7 +3674,7 @@ A refused `?tenant=` answers as on the other workflow read routes.
 
 Replaces the list of one version in the caller's own tenant's workflow library, as the script `PUT`: `?tenant=` is not read, because the editor's permissions are held in its own tenant. The body, the checks and their order, the audit (`content_permissions.set`, resource type `workflow_permissions`, detail `kind` `workflow`, with the version's `content_hash`) and the answers are those of the [script `PUT`](#put-apiv1scriptsidversionsversionpermissions): every item added must be held by the editor, items already on the list may stay, the request carries the `approval_hash` and `revision` of the last `GET`, and an edit made against another body of the version is refused with `409` `VERSION_CHANGED`. A version shared down from an ancestor is not in the caller's library and answers `404` `NOT_FOUND`. A version that is not a semantic version answers `404`.
 
-CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
+CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` and `cluster:write-policy` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
 
 ### Validate a Workflow
 
@@ -4537,7 +4556,7 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 
 One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
 
-While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}` and `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
+While the setting is off, a rollout credential is refused on `POST /api/v1/rollout`, `POST /api/v1/stewards/upgrade`, `POST /api/v1/installer/steward-binaries/{version}/{platform}/{arch}`, `POST /api/v1/installer/launchers/{version}/{platform}/{arch}` and `POST /api/v1/launcher-rollout` (see [Start a rollout](#start-a-rollout) for the refusals). The setting is read on every gated request, with no cache, so a change takes effect on the next request. `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt` and `POST /api/v1/launcher-rollout/rollback` are not gated: the credential can halt and roll back with the setting off. Every other principal is not affected by the setting. For the rollout credential and the deploy-agent flow, see [Test cell deploy agent](../operations/test-cell-deploy-agent.md).
 
 #### Start a rollout
 
@@ -4548,7 +4567,7 @@ While the setting is off, a rollout credential is refused on `POST /api/v1/rollo
 **Required permission:** `installer:dispatch:steward`  
 **Assurance:** Strong session and a presence tap from a human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap and no Strong session.
 
-**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="installer:dispatch:steward"` in the challenge. `POST /api/v1/rollout/{rollout_id}/halt` and `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` share the permission but take no tap.
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="installer:dispatch:steward"` in the challenge. `POST /api/v1/rollout/{rollout_id}/halt`, `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback`, `POST /api/v1/launcher-rollout/halt` and `POST /api/v1/launcher-rollout/rollback` share the permission but take no tap.
 
 The start is refused, and no rollout record is created, in these cases:
 
@@ -4569,6 +4588,51 @@ The `403` `UNATTENDED_ROLLOUTS_DISABLED` and `503` `UNATTENDED_ROLLOUTS_UNAVAILA
 The approved-binary check (`NOT_APPROVED` and the three `503` refusals after it) runs after the unattended-rollouts check and before the ring checks. It queries the fleet first; when the tenant scope matches no steward, or no matched steward has reported its platform and arch, there is nothing to check and the start goes on to the ring checks. The check fails closed: an unavailable fleet query, binary store or approval store, or a failed read of a stored binary or its approval record, refuses with `503` and is never read as approved.
 
 A rollout that starts with members and then finds no steward in any ring by its final ring ends `halted` with an error, not `completed`. It is audited as `rollout_auto_halted` with `halt_reason_class` `no_ring_members`, and no `rollout_completed` event or marker is written. A single empty ring among rings that have members still passes its health gate.
+
+#### Launcher rollout
+
+A launcher rollout declares which launcher stewards run (ADR-013 Amendment 1): the controller stores `steward.upgrade.desired_launcher_version` and the launcher's own downgrade authorization `steward.upgrade.allow_launcher_downgrade` on one steward's config document or on one tenant's policy document. Each steward places the declared launcher itself; there is no push command and no dispatch record. The operator workflow is in [Fleet Upgrades](../deployment/fleet-upgrades.md#roll-out-a-launcher).
+
+| Method and path | Permission | Assurance |
+|---|---|---|
+| `GET /api/v1/launcher-rollout?steward_id=<id>` or `?tenant_id=<tenant>` | `installer:read` | none beyond the permission |
+| `POST /api/v1/launcher-rollout` | `installer:dispatch:steward` | strong, presence tap; an API key needs no tap; the rollout credential only while [unattended rollouts](#unattended-rollout-setting) are on |
+| `POST /api/v1/launcher-rollout/halt` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
+| `POST /api/v1/launcher-rollout/rollback` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
+
+The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id": "<tenant>"}`, plus `"version"` for start and rollback; unknown fields are refused. Every route answers `200` with the declaration stored at that level after the request, never the value a steward inherits:
+
+```json
+{"steward_id": "steward-abc123", "version": "v0.5.12", "allow_downgrade": false, "declared": true}
+```
+
+`tenant_id` replaces `steward_id` for a tenant. With no declaration at that level, `version` is `""` and `allow_downgrade` and `declared` are `false`.
+
+- **Start** stores the version with `allow_launcher_downgrade: false`. **Rollback** stores the version with `allow_launcher_downgrade: true`; it requires a declaration at that level and a version strictly older (semantic version precedence) than the declared one, so it can never move a level forward without the start route's tap and gate. Neither changes `allow_downgrade`, `desired_version` or any other field at that level. **Halt** removes the version and the downgrade authorization; stewards keep the launcher they run. Halting a level with no declaration writes nothing.
+- Start and rollback require a launcher of the version that is published and approved (the approval covering the SHA-256 recomputed from the stored bytes) for at least one supported platform and arch, where every steward the write reaches can fetch it: for a steward, in its tenant's blob namespace or in `default`; for a tenant, in `default`, or else in the blob namespace of the tenant and of every descendant tenant with a registered steward. The `403` `NOT_APPROVED` refusal names no tenant or namespace.
+- A write that changes the stored declaration is audited first, then delivered. A write on a steward records a `sync_config` delivery and triggers it before the response, as `PUT /api/v1/stewards/{id}/config` does. A write on a tenant does the same in the background, after the response, for every registered steward in that tenant or a descendant tenant, skipping stewards that are lost, deregistered, quarantined or tampered; an offline steward receives its config when it connects. A failed delivery never fails the write.
+- A write that changes nothing stored (declaring the version and downgrade setting a level already holds, or a halt with nothing declared) is a no-op: `200` with the current declaration, and no store, audit or delivery.
+- Audit events (with a marker row of the same kind): `launcher_rollout_started`, `launcher_rollout_halted` (with `removed_version`) and `launcher_rolled_back` (with `allow_launcher_downgrade: true`). Start and rollback also record `previous_version`, the version declared before the write. Each names the principal, the target (`target_kind`, `steward_id` or `tenant_id`) and the version.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `INVALID_BODY` | The body is not a JSON object of the expected fields |
+| 400 | `INVALID_TARGET` | Not exactly one of `steward_id` and `tenant_id` |
+| 400 | `INVALID_STEWARD_ID` | The steward ID has an invalid format |
+| 400 | `INVALID_TENANT_ID` | The tenant ID is not a tenant path (`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`) |
+| 400 | `MISSING_VERSION`, `INVALID_VERSION` | Start or rollback without a version, or one that does not match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$` |
+| 403 | `NOT_APPROVED` | No approved launcher of the version |
+| 403 | `CROSS_TENANT` | The tenant is outside the caller's subtree (writes) |
+| 403 | `UNATTENDED_ROLLOUTS_DISABLED` | Start by the rollout credential while unattended rollouts are off (audited as `unattended_rollout_refused`) |
+| 404 | `STEWARD_NOT_FOUND` | Unknown steward, or one outside the caller's scope |
+| 404 | `TENANT_NOT_FOUND` | Unknown tenant, or (reads) one outside the caller's scope |
+| 409 | `NO_LAUNCHER_DECLARATION` | Rollback on a level that declares no launcher; use start |
+| 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
+| 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
+| 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
+| 503 | `SERVICE_UNAVAILABLE` | The config store is not available |
+
+A root caller subject to the tenant-crossing boundary gets the crossing challenge for a client tenant's steward or tenant with no active crossing.
 
 #### Workflow publication
 

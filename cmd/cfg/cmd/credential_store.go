@@ -117,7 +117,7 @@ func (s *CredentialStore) Store(_ context.Context, name string, bundleBytes []by
 func (s *CredentialStore) Load(ctx context.Context, name string) ([]byte, error) {
 	plain, err := s.unlocker.Unlock(ctx, name)
 	if errors.Is(err, credential.ErrLocked) && !credential.IsStoreFormatError(err) {
-		return nil, fmt.Errorf("credential store: load %q: %w (store the credential again with 'cfg connect' or 'cfg credential enroll')", name, err)
+		return nil, fmt.Errorf("credential store: load %q: %w (store the credential again with 'cfg connect' or 'cfg credential enrol')", name, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("credential store: load %q: %w", name, err)

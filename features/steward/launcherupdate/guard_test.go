@@ -140,7 +140,8 @@ func readFile(t *testing.T, path string) []byte {
 }
 
 func (f *changeFixture) guard(svc ServiceController, timeout time.Duration, log *lockedBuffer) *Guard {
-	return &Guard{Paths: f.p, Service: svc, CommitTimeout: timeout, PollInterval: 10 * time.Millisecond, Log: log}
+	return &Guard{Paths: f.p, Service: svc, CommitTimeout: timeout, RespawnCommitTimeout: timeout,
+		PollInterval: 10 * time.Millisecond, Log: log}
 }
 
 func requirePending(t *testing.T, p Paths) *Pending {
@@ -393,7 +394,8 @@ func TestGuard_RespawnedGuard_CommitsOnEarlierMarker(t *testing.T) {
 func TestGuard_Defaults(t *testing.T) {
 	g := &Guard{}
 	g.defaults()
-	if g.CommitTimeout != 3*time.Minute || g.PollInterval != time.Second || g.Now == nil || g.Log == nil {
+	if g.CommitTimeout != 3*time.Minute || g.RespawnCommitTimeout != 10*time.Minute ||
+		g.PollInterval != time.Second || g.Now == nil || g.Log == nil {
 		t.Fatalf("defaults = %+v", g)
 	}
 }

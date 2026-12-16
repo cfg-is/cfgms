@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 )
 
 func TestDarwinManagerInstallPath(t *testing.T) {
@@ -259,4 +261,7 @@ func TestDarwinLauncherChangePaths(t *testing.T) {
 	p := darwinLauncherChangePaths()
 	assert.Equal(t, "/opt/cfgms/launchers/pending.json", p.PendingPath())
 	assert.Equal(t, "/usr/local/bin/.cfgms-launcher.incoming", p.IncomingPath())
+	assert.Equal(t, "/opt/cfgms/launchers/previous/cfgms-steward-launcher", p.PreviousPath(),
+		"a cancel restores the previous launcher file, not the launchers/previous directory")
+	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
 }
