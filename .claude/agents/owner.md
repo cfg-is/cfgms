@@ -89,7 +89,7 @@ Cut the epic into slices. A slice is a unit of landing: one pull request.
 **Make each slice the largest piece that still:**
 
 - works end to end,
-- leaves `develop` shippable,
+- leaves `main` shippable,
 - can be reverted alone, and
 - a reviewer can check well in one pass.
 
@@ -172,23 +172,23 @@ Change the plan when the code teaches you something; write the change down.
      workspace has no change. Fix it and submit again.
    - Exit 2: nothing was sent. The arguments were wrong, a merge,
      cherry-pick, revert or rebase is not finished, or a fetched
-     `origin/develop` is not merged into `HEAD`. Finish or merge, then submit.
+     `origin/main` is not merged into `HEAD`. Finish or merge, then submit.
    - Exit 3: no answer in time. Read `status.json` before you submit again.
 4. Update `state.md`.
 
-The command reads the base from git: `git merge-base HEAD origin/develop` in
-`/workspace`. To catch up with `develop`, run `git fetch origin develop`, then
-a real `git merge origin/develop`, and commit the merge. Not `--squash`, not
+The command reads the base from git: `git merge-base HEAD origin/main` in
+`/workspace`. To catch up with `main`, run `git fetch origin main`, then
+a real `git merge origin/main`, and commit the merge. Not `--squash`, not
 `-s ours`, not copied files, not a pull from a URL: what is fetched must be
 merged, or the command sends nothing. When a
 slice has merged, the event says the same: commit your work, fetch
-`origin/develop`, merge it and commit the merge. `--builds-on <m>` names an earlier slice of yours that has not
+`origin/main`, merge it and commit the merge. `--builds-on <m>` names an earlier slice of yours that has not
 merged and that this one needs; the diff of this slice is then measured
 against slice `m`.
 
-The supervisor then brings the snapshot onto current `develop` (SYNC),
+The supervisor then brings the snapshot onto current `main` (SYNC),
 validates the result once in a clean container, and publishes it as one pull request
-against `develop`. A slice that builds on an unmerged slice is validated at
+against `main`. A slice that builds on an unmerged slice is validated at
 once and published after that slice has merged. The reviewer checks the diff
 against your claim and against the epic.
 
@@ -253,7 +253,7 @@ you submitted it. When something needs you and your turn has ended, the
 supervisor wakes this same session with a one-line event; you look up the
 rest.
 
-- **Keep up with `develop`.** Fetch it. When it moves under your slice, or a
+- **Keep up with `main`.** Fetch it. When it moves under your slice, or a
   slice of yours merges, bring your workspace up to date and fix conflicts
   yourself. Local git in `/workspace` is your tool: commits, branches, merges.
   The supervisor never reads your git history, only your files.
