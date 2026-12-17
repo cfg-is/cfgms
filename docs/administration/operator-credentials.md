@@ -991,7 +991,7 @@ cfg account create --username alice --tenant-id acme-corp
 | `--enrollment-request` | — | An agent's enrollment request (`CFGMS-ENROLL-1....`, from `cfg authenticator request`). Approves its public key on the account instead of issuing an enrollment link |
 | `--enrollment-request-file` | — | Read the enrollment request from this file (`-` for standard input); not combined with `--enrollment-request` |
 | `--enroll-authenticator` | — | Same host as the agent: the name of a local software authenticator (`cfg authenticator create`). In one process `cfg` builds its enrollment request in memory, creates the account with the key approved, sets the account's software-authenticator flag and registers the authenticator. Needs `--username` and `--tenant-id` (or `--root-scope`, for a TPM-held authenticator only); not combined with an enrollment request or `--reset-credentials`. See [Admin and agent on the same host](agent-onboarding.md#admin-and-agent-on-the-same-host) |
-| `--reset-credentials` | false | Valid only with an enrollment request (`--enrollment-request` or `--enrollment-request-file`): re-approves a key for an existing agent account that holds passkeys, removing them. Without a request it is refused; reset a person account with `cfg account update <username> --reset-credentials` |
+| `--reset-credentials` | false | Valid only with an enrollment request (`--enrollment-request` or `--enrollment-request-file`): re-keys an existing agent account. It approves the request's key, removes the account's passkeys, ends its web sessions and clears its software-authenticator flag, so the full re-key is `cfg authenticator request` on the agent host, this command, `cfg account software-authenticator <username> --enabled=true` by a root-scope operator (presence tap), then `cfg authenticator enroll` on the agent host. Without a request it is refused; reset a person account with `cfg account update <username> --reset-credentials` |
 | `--json` | false | Output as JSON (includes the enrollment link for a person account; for an agent account, the approved key's fingerprint as `enrollment_key`) |
 | `--url` | env/bundle | Override controller URL |
 
@@ -999,7 +999,15 @@ With an enrollment request, `cfg` shows the request's fingerprint before it send
 anything; compare it with the fingerprint `cfg authenticator request` showed on the
 agent host, which guards against a key swapped in transit. The output shows the
 approved key's fingerprint (`enrollment_key`). `cfg account get <username>` shows a
-pending approved key with its fingerprint and expiry.
+pending approved key with its fingerprint and expiry. With `--reset-credentials` the
+request must come from a new authenticator: a request for a passkey the account holds
+is refused with `409 ENROLLMENT_REQUEST_CURRENT_CREDENTIAL`. The output ends with a
+reminder that a credential reset clears the account's software-authenticator flag and,
+if it was set, the `cfg account software-authenticator <username> --enabled=true`
+command that sets it again; with `--json` the reminder goes to standard error and standard
+output is the controller's response unchanged. Until the flag is set again,
+`cfg authenticator enroll` is refused with `403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`. See
+[Re-key an enrolled agent](agent-onboarding.md#re-key-an-enrolled-agent).
 
 With `--enroll-authenticator`, `cfg` first checks the local record and asks the
 controller's read-only pre-check
@@ -1074,8 +1082,8 @@ cfg account get <username> [--json]
 
 ### cfg account update
 
-Updates account permissions and/or disabled state, or resets its passkeys. All flags are optional —
-omitted flags retain existing values.
+Updates account permissions and/or disabled state, or resets a person account's
+passkeys. All flags are optional — omitted flags retain existing values.
 
 ```
 cfg account update <username> [--permission <p>]... [--disabled=true|false] [--reset-credentials] [--json]
@@ -1095,9 +1103,34 @@ cfg account update alice --reset-credentials
 |------|---------|-------------|
 | `--permission` | — | Permissions to set (repeatable; replaces the full existing set) |
 | `--disabled` | — | Set disabled state: `true` or `false` |
-| `--reset-credentials` | false | Revoke the account's existing passkeys and issue a new enrollment link |
+| `--reset-credentials` | false | Person account: revoke the account's existing passkeys, end its web sessions and issue a new enrollment link. Refused for an agent account (see below), and refused with `403 PERMISSION_ESCALATION` when the account holds a permission you do not hold |
 | `--json` | false | Output as JSON |
 | `--url` | env/bundle | Override controller URL |
+
+A reset hands out a credential for the account, so the controller refuses it with
+`403 PERMISSION_ESCALATION` when the account holds a permission you do not hold, or
+when it is a root-scope account and you are not a root-scope administrator; nothing is
+changed. Ask an administrator who holds those permissions to reset it. The same
+applies to `cfg account create --reset-credentials`.
+
+`--reset-credentials` is for a person account. An agent account enrolls by an
+enrollment request and never gets an enrollment link: when the account's
+software-authenticator flag is set, it has an approved key pending, or it holds a CFGMS
+software-authenticator credential, the controller refuses the reset with
+`409 ENROLLMENT_REQUEST_REQUIRED`. `cfg` then exits non-zero and prints the re-key
+steps, in this order:
+
+1. on the agent host, a new authenticator and its request:
+   `cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>` and
+   `cfg authenticator request <new-name> --account <username> --output <file>`;
+2. `cfg account create --username <username> --enrollment-request-file <file> --reset-credentials`
+   (presence tap), which removes the account's passkeys and clears its
+   software-authenticator flag;
+3. a root-scope operator sets the flag again:
+   `cfg account software-authenticator <username> --enabled=true` (presence tap);
+4. on the agent host, `cfg authenticator enroll <new-name>`.
+
+See [Re-key an enrolled agent](agent-onboarding.md#re-key-an-enrolled-agent).
 
 ### cfg account delete
 
@@ -1200,10 +1233,13 @@ cfg account revoke-cert <username> <serial> [--force]
 
 Revokes the account's outstanding enrollment link, so a leaked link can no
 longer register a passkey. Nothing else changes: the account's passkeys, bound
-certificates and sessions keep working. A new link is issued with
+certificates and sessions keep working. For a person account a new link is issued with
 `cfg account update <username> --reset-credentials`, which is a full credential
 reset: it also removes the account's passkeys and ends its web sessions (see
-[cfg account update](#cfg-account-update)). There is no confirmation
+[cfg account update](#cfg-account-update)). An agent account gets no link: it is
+re-keyed with a new enrollment request (see
+[Re-key an enrolled agent](agent-onboarding.md#re-key-an-enrolled-agent)), and setting
+its software-authenticator flag revokes any link still outstanding. There is no confirmation
 prompt: revoking a link is a containment action. On success it prints one line,
 `Enrollment link revoked (account: <username>)`, and never prints a link.
 
@@ -1234,7 +1270,11 @@ so the approval can no longer be used. The account and its other credentials are
 unchanged. The revocation is audited as `account.enrollment_key.revoked`. A new key is
 approved with `cfg account create --username <username> --enrollment-request-file <path>`;
 `--reset-credentials` is not needed, because the account holds no passkey while its key
-is pending.
+is pending, and without a reset the software-authenticator flag stays as it was. To
+replace the key of an agent that has already registered, use the full re-key sequence
+in [Re-key an enrolled agent](agent-onboarding.md#re-key-an-enrolled-agent): request,
+`cfg account create --enrollment-request-file <path> --reset-credentials`, the flag set
+again, then `cfg authenticator enroll`.
 
 ```
 cfg account revoke-enrollment-key <username>

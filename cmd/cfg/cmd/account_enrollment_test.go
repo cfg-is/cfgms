@@ -238,6 +238,44 @@ func TestAccountCreate_ResetCredentialsNeedsAnEnrollmentRequest(t *testing.T) {
 	assert.False(t, rec.seen[0].ResetCredentials)
 }
 
+// A re-key (a request with --reset-credentials) clears the account's
+// software-authenticator flag on the controller, so cfg says it must be set again
+// before the agent enrolls. Plain output carries the reminder after the result; in
+// --json mode stdout keeps the response shape unchanged and the reminder goes to
+// stderr. A create with a request and no reset prints no reminder.
+func TestAccountCreate_ResetWithRequestRemindsTheFlagIsCleared(t *testing.T) {
+	text, _ := enrollRequestFor(t, testEnrollAccount)
+	srv, restore := setupAccountTest(t, accountServerConfig{})
+	defer restore()
+	setAgain := "cfg account software-authenticator " + testEnrollAccount + " --enabled=true"
+
+	stdout, stderr, err := runAccountCreateFlags(t, "", "--enrollment-request", text, "--reset-credentials", "--url", srv.URL)
+	require.NoError(t, err, stderr)
+	approved := strings.Index(stdout, "Approved key fingerprint: ")
+	reminder := strings.Index(stdout, "A credential reset clears the account's software-authenticator flag; if it was set,")
+	require.GreaterOrEqual(t, approved, 0, stdout)
+	require.GreaterOrEqual(t, reminder, 0, "the reminder is printed: %s", stdout)
+	assert.Less(t, approved, reminder, "the reminder follows the result")
+	assert.Contains(t, stdout, setAgain)
+	assert.Contains(t, stdout, "root-scope operator")
+	assert.Contains(t, stdout, "before the agent runs 'cfg authenticator enroll'")
+
+	plain, _, err := runAccountCreateFlags(t, "", "--enrollment-request", text, "--json", "--url", srv.URL)
+	require.NoError(t, err)
+	stdout, stderr, err = runAccountCreateFlags(t, "", "--enrollment-request", text, "--reset-credentials", "--json", "--url", srv.URL)
+	require.NoError(t, err, stderr)
+	var withReset, withoutReset map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &withReset), "stdout is one JSON document: %s", stdout)
+	require.NoError(t, json.Unmarshal([]byte(plain), &withoutReset))
+	assert.Equal(t, withoutReset, withReset, "--json keeps the response shape")
+	assert.NotContains(t, stdout, "software-authenticator flag")
+	assert.Contains(t, stderr, setAgain, "in --json mode the reminder goes to stderr")
+
+	stdout, stderr, err = runAccountCreateFlags(t, "", "--enrollment-request", text, "--url", srv.URL)
+	require.NoError(t, err, stderr)
+	assert.NotContains(t, stdout+stderr, "software-authenticator flag", "no reset, no reminder")
+}
+
 // A create without a request is as it was: it mints and prints a link, sends no request
 // field, and still needs --username.
 func TestAccountCreate_WithoutRequestIsUnchanged(t *testing.T) {

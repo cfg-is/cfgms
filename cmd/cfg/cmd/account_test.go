@@ -56,6 +56,11 @@ type accountServerConfig struct {
 	noCreateLink bool    // when true, POST /accounts returns no enrollment_magic_link
 	updateLink   string  // enrollment_magic_link returned by PUT /accounts/{username}
 
+	// PUT /accounts/{username}: when updateStatus is set, the server answers with it and
+	// updateBody instead of the updated account.
+	updateStatus int
+	updateBody   string
+
 	// POST /accounts/{username}/enrollment-link/revoke: the status and body the server
 	// answers (zero values: 200 with the controller's success body), and where the
 	// request it received is recorded when non-nil.
@@ -131,6 +136,11 @@ func newAccountTestServer(t *testing.T, cfg accountServerConfig) *httptest.Serve
 			if cfg.capturedBody != nil {
 				body, _ := io.ReadAll(r.Body)
 				*cfg.capturedBody = body
+			}
+			if cfg.updateStatus != 0 {
+				w.WriteHeader(cfg.updateStatus)
+				_, _ = w.Write([]byte(cfg.updateBody))
+				return
 			}
 			var acct apiAccountInfo
 			if len(cfg.accounts) > 0 {
@@ -373,6 +383,8 @@ func TestAccountCreateNoLinkNotice(t *testing.T) {
 	assert.NotContains(t, out.String(), "Enrollment link:")
 	assert.Contains(t, out.String(), "No enrollment link issued")
 	assert.Contains(t, out.String(), "cfg account update alice --reset-credentials")
+	assert.Contains(t, out.String(), "an agent account is re-keyed with an enrollment request",
+		"the update reset is refused for an agent account, so the notice names its path")
 }
 
 func TestAccountUpdateResetCredentials(t *testing.T) {
@@ -414,6 +426,71 @@ func TestAccountUpdateOmitsResetCredentialsByDefault(t *testing.T) {
 	require.NoError(t, runAccountUpdate(accountUpdateCmd, []string{"alice"}))
 	assert.NotContains(t, string(captured), "reset_credentials")
 	assert.NotContains(t, out.String(), "Enrollment link:")
+}
+
+// enrollmentRequestRequiredBody is the controller's refusal of a credential reset
+// without a request on an agent account.
+const enrollmentRequestRequiredBody = `{"error":{"code":"ENROLLMENT_REQUEST_REQUIRED",` +
+	`"message":"This account enrolls by an enrollment request; reset it with one"}}`
+
+// An agent account's credentials are not reset with a link: the controller refuses the
+// reset with 409 ENROLLMENT_REQUEST_REQUIRED, and cfg names the re-key steps in order.
+func TestAccountUpdateResetCredentials_AgentAccountNamesReKeySteps(t *testing.T) {
+	srv, restore := setupAccountTest(t, accountServerConfig{
+		updateStatus: http.StatusConflict,
+		updateBody:   enrollmentRequestRequiredBody,
+	})
+	defer restore()
+
+	stdout, stderr, err := executeAccountCommandSplit(t, "account", "update", "agent-1", "--reset-credentials", "--url", srv.URL)
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "ENROLLMENT_REQUEST_REQUIRED")
+	assert.Contains(t, msg, `account "agent-1" enrolls its software authenticator by an enrollment request`)
+	steps := []string{
+		"cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>",
+		"cfg authenticator request <new-name> --account agent-1 --output <file>",
+		"cfg account create --username agent-1 --enrollment-request-file <file> --reset-credentials",
+		"cfg account software-authenticator agent-1 --enabled=true",
+		"cfg authenticator enroll <new-name>",
+	}
+	last := -1
+	for _, step := range steps {
+		at := strings.Index(msg, step)
+		require.GreaterOrEqual(t, at, 0, "the error names %q: %s", step, msg)
+		assert.Greater(t, at, last, "%q comes after the step before it", step)
+		last = at
+	}
+	assert.Contains(t, msg, "root-scope operator")
+	assert.Contains(t, msg, "clears")
+	assert.Empty(t, stdout, "a refused update prints nothing on stdout")
+	for name, stream := range map[string]string{"stdout": stdout, "stderr": stderr, "error": msg} {
+		assert.NotContains(t, stream, "/enroll/", name)
+	}
+}
+
+// Another 409 is not the agent refusal: it is reported as the controller sent it.
+func TestAccountUpdateResetCredentials_OtherConflictIsNotReKey(t *testing.T) {
+	srv, restore := setupAccountTest(t, accountServerConfig{
+		updateStatus: http.StatusConflict,
+		updateBody:   `{"error":{"code":"ACCOUNT_MODIFIED","message":"Account was concurrently modified"}}`,
+	})
+	defer restore()
+
+	_, _, err := executeAccountCommandSplit(t, "account", "update", "alice", "--reset-credentials", "--url", srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ACCOUNT_MODIFIED")
+	assert.NotContains(t, err.Error(), "enrollment request")
+}
+
+// The flag help of update says an agent account is refused and where its re-key is.
+func TestAccountUpdateResetCredentials_FlagHelpNamesAgentRefusal(t *testing.T) {
+	f := accountUpdateCmd.Flags().Lookup("reset-credentials")
+	require.NotNil(t, f)
+	assert.Contains(t, f.Usage, "person account")
+	assert.Contains(t, f.Usage, "refused for an agent account")
+	assert.Contains(t, f.Usage, "cfg account create --enrollment-request-file <file> --reset-credentials")
+	assert.Contains(t, accountUpdateCmd.Long, "ENROLLMENT_REQUEST_REQUIRED")
 }
 
 func TestAccountCreateNoBundle(t *testing.T) {
