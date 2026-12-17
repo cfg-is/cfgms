@@ -435,7 +435,7 @@ For a slice PR the preflight gives only the actions below.
 | `ENQUEUE_REFUSED:<PR>:no_story_files_unknown` or `:tooling_pointer_unknown` | 3 | GitHub did not answer. The next cycle tries again. |
 | `ENQUEUE_REFUSED:<PR>:no_story_product_code (<path>)`, `:no_story_bad_mode (<path>)`, `:tooling_pointer_not_on_main`, `:tooling_pointer_not_forward` or `:no_story_pr_needs_reviewed_head (…)` | 3 | Nothing changed. `Needs a person`, with the line. |
 | `ENQUEUE_REFUSED:…:slice_pr_not_queued` or `:no_story_pr_not_queued` | 3 | The merge call left the PR armed and not queued, and `enqueue` disarmed it. **If the line says that the disarm failed, run `po-act.sh dequeue <PR>` now.** |
-| `ENQUEUE_REFUSED:…:<other>` | 3 | Nothing changed. `Needs a person`, with the line (`slice_pr_closes_an_issue`, `slice_pr_needs_reviewed_head`, `external_author`, `head_unknown`, `branch_unknown`, `base_not_develop_<base>`, `bad_head_argument`, and others). |
+| `ENQUEUE_REFUSED:…:<other>` | 3 | Nothing changed. `Needs a person`, with the line (`slice_pr_closes_an_issue`, `slice_pr_needs_reviewed_head`, `external_author`, `head_unknown`, `branch_unknown`, `base_not_main_<base>`, `bad_head_argument`, and others). |
 | `ENQUEUE_FAILED…` | 1 | The PR is not in the queue. `Needs a person`, with the line. |
 
 A `skip` needs a person in these cases:
@@ -569,7 +569,7 @@ delete a lease that another host took.
 | `REBASE_NOOP:<PR>` | 0 | The branch was current. After `rebase_then_investigate`: repair (a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`). After `rebase` or `ci_stuck`: `Needs a person` (this repeats each cycle until a person acts). |
 | `REBASE_CONFLICT:<PR>` | 2 | Repair: a story PR goes under `Needs a person` as a legacy story item; a PR with no story goes under `Needs a person`. |
 | `REBASE_REFUSED:<PR>:pr_state_<S>` or `:pr_not_found` | 3 | Nothing. The PR is closed or gone. |
-| `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_develop_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
+| `REBASE_REFUSED:<PR>:<other>` (`fork_branch_<owner>`, `base_not_main_<base>`, `invalid_branch_name`, `push_failed`, `slice_pr_owner_repairs`) | 3, or 1 for `push_failed` | `Needs a person`, with the line. |
 | no `REBASE_` line, exit not 0 | — | `Needs a person`: "rebase-pr.sh failed for PR #<PR>", with its last line. |
 
 **PR validator.** The host runs the firewalled validator on internal PR

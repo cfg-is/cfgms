@@ -21,7 +21,7 @@ Fetch PR details and validate workflow (uses helper to avoid approval prompts):
 ```
 
 **Validate git workflow FIRST (BLOCKING)**. Read the repository's default branch
-(`main`) with
+(now `main`) with
 `gh repo view cfg-is/cfgms --json defaultBranchRef --jq .defaultBranchRef.name`:
 - any head → the default branch = VALID
 - any other base = **BLOCKED** (for example any PR to the retired `develop`) — stop review, report workflow violation

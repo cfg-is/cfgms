@@ -10,7 +10,7 @@ allowed-tools: Bash
 
 ## Required Checks (ALL must pass)
 
-Ten contexts are required by the `Develop Branch Protection` ruleset. The
+Ten contexts are required by the `Main Branch Protection` ruleset. The
 authority is the ruleset, never this list — re-read it with:
 
 ```bash
