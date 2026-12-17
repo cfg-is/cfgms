@@ -144,8 +144,8 @@ jobs:
     - name: Install Trivy
       env:
         # The same pinned release and archive SHA-256 as trivy-scan below.
-        TRIVY_VERSION: 'v0.76.2'
-        TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+        TRIVY_VERSION: 'v0.77.0'
+        TRIVY_SHA256: 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'
       run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
 
     # A canary: the scan below must be able to find a secret. A token of the
@@ -219,12 +219,12 @@ jobs:
 
     - name: Install Trivy
       env:
-        # Trivy v0.69.4-v0.69.6 are compromised (CVE-2026-33634); v0.76.2 is
-        # the post-incident clean release. The install helper verifies the
+        # Trivy v0.69.4-v0.69.6 are compromised (CVE-2026-33634); v0.77.0 is
+        # the pinned clean release. The install helper verifies the
         # archive SHA-256 against this pinned value before extraction. See
         # docs/runbooks/trivy-rollback.md for rollback procedure.
-        TRIVY_VERSION: 'v0.76.2'
-        TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+        TRIVY_VERSION: 'v0.77.0'
+        TRIVY_SHA256: 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'
       run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
 
     - name: Run Trivy Scan
@@ -700,10 +700,10 @@ jobs:
         make install-nancy
         
         # Install Trivy — v0.69.4-v0.69.6 are compromised (CVE-2026-33634);
-        # v0.76.2 is the post-incident clean release. The install helper
+        # v0.77.0 is the pinned clean release. The install helper
         # verifies the archive SHA-256 against the pinned value before
         # extraction. See docs/runbooks/trivy-rollback.md for rollback.
-        sudo .github/scripts/install-trivy.sh 'v0.76.2' 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+        sudo .github/scripts/install-trivy.sh 'v0.77.0' 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'
 
         # Install gosec and staticcheck
         GOTOOLCHAIN="go${GO_VERSION}" scripts/install-go-analyzers.sh
