@@ -2202,7 +2202,7 @@ test-docker: test-integration-status
 #
 # staticcheck is not a prerequisite: `make lint` runs golangci-lint, whose
 # staticcheck linter covers the SA* checks staticcheck.conf enables (SA1019
-# excluded in both). The pinned golangci-lint (GOLANGCI_LINT_VERSION v2.15.0)
+# excluded in both). The pinned golangci-lint (GOLANGCI_LINT_VERSION v2.16.0)
 # bundles honnef.co/go/tools v0.8.2, the same commit as the standalone pin
 # 2026.2.2. Run `make security-staticcheck` for the standalone tool; when
 # GOLANGCI_LINT_VERSION changes, check its bundled honnef.co/go/tools version is
@@ -2425,7 +2425,7 @@ security-remediation-report:
 # GOLANGCI_LINT_VERSION must match .github/workflows/dependency-pin-check.yml,
 # .github/workflows/golangci-lint.yml, .claude/tooling/devcontainer/Dockerfile and
 # windows-setup.ps1.
-GOLANGCI_LINT_VERSION ?= v2.15.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
 GO_TOOLCHAIN_VERSION := $(shell awk '$$1 == "toolchain" { print $$2 }' go.mod)
 LINT_TOOLS_BIN := $(HOME)/.cache/cfgms/tools/bin
 # LINT_GOOS, when set, is the GOOS golangci-lint analyses (GOARCH amd64): the
