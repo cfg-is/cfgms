@@ -143,19 +143,34 @@ session and its device key automatically. A command that is given `--bundle`, or
 runs with a non-empty `CFGMS_ADMIN_BUNDLE` in its environment, authenticates with that
 bundle instead of the session (see [§10](#10-one-shot-use-without-a-session)).
 
-A stored `cfg connect` / `cfg login` session is Basic, and `cfg` cannot raise it. A
-command whose request needs Strong assurance (the permissions in the two tables of
-[Auth-Tier Policy](../security/architecture.md#auth-tier-policy)) fails under the
-stored session with an error that says so: "step-up required: strong assurance needed
-for this action; a stored cfg session is Basic and cfg cannot raise it: re-run this
-command with --bundle <path> (or CFGMS_ADMIN_BUNDLE) naming an admin bundle bound to
-your account". Run such a command with `--bundle <path>` or `CFGMS_ADMIN_BUNDLE`
-naming an admin bundle bound to your account; its admin certificate is Strong. These
-commands need it: `cfg steward decommission`, `cfg steward move`,
-`cfg steward run-script`, `cfg steward run-command`, `cfg steward exec` and
-`cfg module approve`, and `cfg credential request-signing-cert`, whose request also
-needs a presence proof (see
-[cfg credential request-signing-cert](../administration/operator-credentials.md#cfg-credential-request-signing-cert-issue-3693)).
+A stored `cfg connect` / `cfg login` session is Basic, and `cfg` cannot raise it. The
+rule is: every command whose request needs Strong assurance fails under the stored
+session, and must be run with `--bundle <path>` or `CFGMS_ADMIN_BUNDLE` naming an
+admin bundle bound to your account; its admin certificate is Strong. The controller
+decides which permissions need Strong assurance: the two tables of
+[Auth-Tier Policy](../security/architecture.md#auth-tier-policy) show the built-in
+requirements, and a tenant's assurance policy can add more for that tenant. A command
+whose request reaches such a permission under the stored session fails with an error
+that says so: "step-up required: strong assurance needed for this action; a
+stored cfg session is Basic and cfg cannot raise it: re-run this command with --bundle
+<path> (or CFGMS_ADMIN_BUNDLE) naming an admin bundle bound to your account".
+
+The rule covers most commands that change stewards, tenants, accounts, credentials,
+scripts, workflows, installers and registration, and some reads of protected data.
+The commands below are examples, not a complete list; the error above is what tells
+you that a command needs a bundle:
+
+- stewards: `cfg steward decommission`, `cfg steward move`, `cfg steward run-script`,
+  `cfg steward run-command`, `cfg steward exec`, `cfg steward rotate-credentials`,
+  `cfg steward tamper restore` and `cfg steward refresh approve`;
+- modules: `cfg module approve`;
+- tenants: `cfg tenant create`, `cfg tenant grant`, `cfg tenant end-crossing`,
+  `cfg tenant break-glass` and `cfg tenant approve-break-glass`;
+- accounts and credentials: `cfg account create`, `cfg account revoke-enrollment-link`,
+  `cfg api-key create` and `cfg credential request-signing-cert`, which fails with its
+  own error naming `--bundle`, because its request also needs a presence proof (see
+  [cfg credential request-signing-cert](../administration/operator-credentials.md#cfg-credential-request-signing-cert-issue-3693));
+- reads: `cfg script list` and `cfg workflow trigger list`.
 
 ### Custom connection name
 
