@@ -112,7 +112,9 @@
     ],
     "ask": [
       "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start)",
-      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)"
+      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)",
+      "Bash(./.claude/tooling/scripts/pipeline-helper.sh approve-protected *)",
+      "Bash(.claude/tooling/scripts/pipeline-helper.sh approve-protected *)"
     ]
   },
   "hooks": {
