@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
@@ -862,7 +864,13 @@ func promoteTemplateHash(t *testing.T) string {
 
 func makePromoteServer(t *testing.T, cap *promoteTestCapture, stewards []map[string]interface{}) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(promoteHandler(t, cap, stewards))
+}
+
+// promoteHandler answers the routes `cfg workflow promote-hv-role` sends: the selector
+// resolves to stewards, and any workflow is saved and started.
+func promoteHandler(t *testing.T, cap *promoteTestCapture, stewards []map[string]interface{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
@@ -919,7 +927,7 @@ func makePromoteServer(t *testing.T, cap *promoteTestCapture, stewards []map[str
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
+	}
 }
 
 func TestRunWorkflowPromoteHVRole_HappyPath_SingleCluster(t *testing.T) {
@@ -1122,18 +1130,111 @@ func TestWorkflowVerbs_ConnectionFlags(t *testing.T) {
 	}
 }
 
+// useNoControllerSource leaves cfg with no --url, no CFGMS_API_URL, no authenticator and
+// no bundle anywhere (isolateBundleLookup), and returns the default user-config bundle
+// path, which it does not create.
+func useNoControllerSource(t *testing.T) string {
+	t.Helper()
+	t.Setenv("CFGMS_API_URL", "")
+	t.Setenv(authenticatorEnvVar, "")
+	origSelection := authenticatorSelection
+	authenticatorSelection = ""
+	t.Cleanup(func() { authenticatorSelection = origSelection })
+	return isolateBundleLookup(t)
+}
+
 // useDefaultBundleController leaves cfg with no --url, no CFGMS_API_URL, no
 // authenticator and no stored session (the package TestMain has no keychain), and
 // writes a generated admin bundle whose controller URL is controllerURL at the
 // default user-config lookup path: the only place a command can find a controller.
 func useDefaultBundleController(t *testing.T, controllerURL string) {
 	t.Helper()
-	generateTestBundleFile(t, isolateBundleLookup(t), controllerURL)
-	t.Setenv("CFGMS_API_URL", "")
-	t.Setenv(authenticatorEnvVar, "")
-	origSelection := authenticatorSelection
-	authenticatorSelection = ""
-	t.Cleanup(func() { authenticatorSelection = origSelection })
+	generateTestBundleFile(t, useNoControllerSource(t), controllerURL)
+}
+
+// useStoredSessionController leaves cfg with no --url, no CFGMS_API_URL, no
+// authenticator and no bundle anywhere, and stores a device-bound person session (as
+// `cfg connect` / `cfg login` do) whose controller is a test server: the only place a
+// command can find a controller. The server passes to serve only a request carrying
+// the session's token in the DPoP scheme with a valid proof of the session's key, and
+// 401 to any other (the session client's bundle fallback then finds no bundle).
+// accepted returns the requests it passed to serve.
+func useStoredSessionController(t *testing.T, serve http.HandlerFunc) (srv *triggerServer, accepted func() []triggerRequest) {
+	t.Helper()
+	useNoControllerSource(t)
+	overrideSessionStore(t, newTestSessionStore())
+
+	key := newTestDeviceKey(t)
+	verifier := newProofVerifier()
+	var mu sync.Mutex
+	var passed []triggerRequest
+	srv = newTriggerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		thumbprint, _, err := verifier.check(r)
+		if err != nil || thumbprint != key.thumbprint || r.Header.Get("Authorization") != "DPoP "+storedSessionToken {
+			writeTriggerJSON(t, w, http.StatusUnauthorized,
+				map[string]any{"error": map[string]string{"code": "INVALID_SESSION_TOKEN", "message": "Invalid session"}})
+			return
+		}
+		mu.Lock()
+		passed = append(passed, triggerRequest{r.Method, r.URL.EscapedPath(), r.URL.RawQuery})
+		mu.Unlock()
+		serve(w, r)
+	})
+	require.NoError(t, storeBoundSession(sessionTokenKey, &sessionRecord{
+		Token:          storedSessionToken,
+		SessionID:      "sess-no-url",
+		ControllerURL:  srv.URL,
+		ConnectionName: "no-url",
+		AbsoluteExpiry: time.Now().Add(time.Hour),
+	}, key))
+	return srv, func() []triggerRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]triggerRequest(nil), passed...)
+	}
+}
+
+// useAuthenticatorController registers the software authenticator agent-1 against a
+// test controller (newWebLoginFixture) and leaves no CFGMS_API_URL, no
+// CFGMS_AUTHENTICATOR, no selected authenticator and no bundle anywhere
+// (useNoControllerSource): only --authenticator can name it. The controller also
+// answers GET path with body, only to a request of a live web session carrying a proof
+// of the key that session is bound to.
+func useAuthenticatorController(t *testing.T, path string, body any) *webLoginFixture {
+	t.Helper()
+	f := newWebLoginFixture(t, nil)
+	useNoControllerSource(t)
+	inner := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != path {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.requests++
+		f.paths[r.URL.Path]++
+		if _, ok := f.authenticate(w, r); !ok {
+			f.sessionUnauthorized(w, r)
+			return
+		}
+		f.reply(w, http.StatusOK, body)
+	})
+	return f
+}
+
+// assertServedByAuthenticator checks that the command logged in with f's authenticator
+// once and sent exactly one request to path, accepted with a proof of the key of the
+// session that login stored.
+func assertServedByAuthenticator(t *testing.T, f *webLoginFixture, path string) {
+	t.Helper()
+	_, finishes, _ := f.stats()
+	assert.Equal(t, 1, finishes, "the authenticator must log in once")
+	assert.Equal(t, 1, f.count(path), "exactly one request to %s", path)
+	entry := f.storedEntry(t)
+	require.NotNil(t, entry, "the authenticator's session must be stored")
+	assert.Equal(t, []string{entry.KeyThumbprint}, f.thumbprintsOf(path),
+		"%s must be accepted with a proof of the authenticator session's key", path)
 }
 
 // workflowListBody is a list response with one workflow, for the controller tests below.
@@ -1158,6 +1259,96 @@ func TestWorkflowList_NoURLFlag_UsesBundleController(t *testing.T) {
 	assert.Contains(t, out, "NAME")
 	assert.Contains(t, out, "nightly-patch")
 	assert.Contains(t, out, "1.2.0")
+}
+
+// TestWorkflowList_NoURLFlag_UsesStoredSession runs `cfg workflow list` through the root
+// command (cobra's required-flag check included) with no --url, no CFGMS_API_URL and no
+// bundle: the controller and the credential come from the stored session.
+func TestWorkflowList_NoURLFlag_UsesStoredSession(t *testing.T) {
+	srv, accepted := useStoredSessionController(t, respondTriggerJSON(t, http.StatusOK, workflowListBody))
+
+	out, err := runWorkflowStored(t, "workflow", "list")
+	require.NoError(t, err)
+
+	want := []triggerRequest{{method: http.MethodGet, path: "/api/v1/workflows"}}
+	assert.Equal(t, want, srv.requests())
+	assert.Equal(t, want, accepted(), "the request must carry the stored session's token and proof")
+	assert.Contains(t, out, "nightly-patch")
+	assert.Contains(t, out, "1.2.0")
+}
+
+// TestWorkflowList_NoURLFlag_UsesAuthenticator runs `cfg --authenticator agent-1
+// workflow list` through the root command with no --url, no CFGMS_API_URL and no
+// bundle: the controller and the credential come from the authenticator's record.
+func TestWorkflowList_NoURLFlag_UsesAuthenticator(t *testing.T) {
+	f := useAuthenticatorController(t, "/api/v1/workflows", workflowListBody)
+
+	out, err := runWorkflowStored(t, "--authenticator", f.name, "workflow", "list")
+	require.NoError(t, err)
+
+	assertServedByAuthenticator(t, f, "/api/v1/workflows")
+	assert.Contains(t, out, "nightly-patch")
+	assert.Contains(t, out, "1.2.0")
+}
+
+// workflowVerbsHandler answers what cfg workflow run, status, cancel and promote-hv-role
+// send: the routes of execution exec_1_1 of workflow wf, else promoteHandler (one
+// steward hv01 in cluster fc-prod; any workflow is saved and started).
+func workflowVerbsHandler(t *testing.T) http.HandlerFunc {
+	promote := promoteHandler(t, &promoteTestCapture{}, []map[string]interface{}{{
+		"id": "steward-hv01", "tenant_id": "acme/prod", "status": "online", "last_seen": "2026-07-01T00:00:00Z",
+		"dna": map[string]interface{}{"hostname": "hv01", "fragments": []map[string]interface{}{{"fragment_id": "cluster:fc-prod"}}},
+	}})
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/workflows/wf/executions/exec_1_1":
+			writeTriggerJSON(t, w, http.StatusOK, map[string]any{"id": "exec_1_1", "workflow_name": "wf", "status": "running"})
+		case "/api/v1/workflows/wf/executions/exec_1_1/cancel":
+			writeTriggerJSON(t, w, http.StatusOK, map[string]any{"cancelled": "exec_1_1"})
+		default:
+			promote(w, r)
+		}
+	}
+}
+
+// TestWorkflowVerbs_NoURLFlag_UseStoredSession runs workflow run, status, cancel and
+// promote-hv-role through the root command (cobra's required-flag check included) with
+// no --url, no CFGMS_API_URL and no bundle: every request each verb sends goes to the
+// stored session's controller with the session's token and proof.
+func TestWorkflowVerbs_NoURLFlag_UseStoredSession(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "wf.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("name: wf\nversion: \"1.0.0\"\nsteps:\n  - name: s\n    type: delay\n    delay:\n      duration: 1s\n"), 0600))
+	const promotePerms = "/api/v1/workflows/promote-hv-role/versions/1.0.0/permissions"
+	post, get := http.MethodPost, http.MethodGet
+	cases := []struct {
+		name string
+		args []string
+		want []triggerRequest
+	}{
+		{"run", []string{"run", file}, []triggerRequest{
+			{method: post, path: "/api/v1/workflows"}, {method: post, path: "/api/v1/workflows/wf/execute"}}},
+		{"status", []string{"status", "exec_1_1", "--workflow", "wf"}, []triggerRequest{
+			{method: get, path: "/api/v1/workflows/wf/executions/exec_1_1"}}},
+		{"cancel", []string{"cancel", "exec_1_1", "--workflow", "wf"}, []triggerRequest{
+			{method: post, path: "/api/v1/workflows/wf/executions/exec_1_1/cancel"}}},
+		{"promote-hv-role", []string{"promote-hv-role", "MyVM", "hv01"}, []triggerRequest{
+			{method: post, path: "/api/v1/fleet/resolve"}, {method: post, path: "/api/v1/workflows"},
+			{method: get, path: promotePerms}, {method: http.MethodPut, path: promotePerms},
+			{method: get, path: "/api/v1/workflows/promote-hv-role"},
+			{method: post, path: "/api/v1/workflows/promote-hv-role/execute"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, accepted := useStoredSessionController(t, workflowVerbsHandler(t))
+
+			var err error
+			captureStdout(t, func() { _, err = runWorkflowStored(t, append([]string{"workflow"}, tc.args...)...) })
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.want, srv.requests())
+			assert.Equal(t, tc.want, accepted(), "every request must carry the stored session's token and proof")
+		})
+	}
 }
 
 // TestWorkflowList_URLFlagOverridesBundleController proves --url still wins over the
