@@ -91,6 +91,7 @@ var triggerCodeSentences = map[string]string{
 	"scope_tenant_unavailable": "one of the named tenants is not available to you",
 	"grant_unavailable":        "that automation grant is not available to you",
 	"audit_failed":             "the controller could not record the change, so nothing changed; try again",
+	"inputs_invalid":           "the pinned version does not take the trigger's stored inputs",
 	// Fire-time codes.
 	"trigger_not_active":         "the trigger is not active",
 	"owner_unknown":              "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
@@ -139,6 +140,10 @@ func triggerRefusal(action, id string, res *workflowResult) error {
 	text := triggerCodeSentence(e.code, e.message)
 	if text == "" {
 		return fmt.Errorf("%s: controller returned status %d", action, e.status)
+	}
+	if e.code == "inputs_invalid" && e.message != "" {
+		// The controller names each refused input: the operator needs that list to fix the flags.
+		text += ": " + triggerText(e.message)
 	}
 	if _, known := triggerCodeSentences[e.code]; known {
 		return fmt.Errorf("%s: %s (%s)", action, text, e.code)

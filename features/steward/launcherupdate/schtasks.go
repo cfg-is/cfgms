@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf16"
 )
@@ -30,15 +31,26 @@ const systemSID = "S-1-5-18"
 // change the registered task.
 const guardTaskSecurityDescriptor = "D:(A;;FA;;;SY)(A;;FA;;;BA)"
 
+// guardTaskSDPattern is guardTaskSecurityDescriptor as an export may print
+// it: an owner and a group may be named, each SYSTEM or Administrators (by
+// alias or SID), and the DACL may be protected (P). The DACL itself must be
+// exactly the guard's: full access for SYSTEM and Administrators, nothing
+// else, and no SACL.
+var guardTaskSDPattern = regexp.MustCompile(`^(O:(SY|BA|S-1-5-18|S-1-5-32-544))?(G:(SY|BA|S-1-5-18|S-1-5-32-544))?D:P?\(A;;FA;;;SY\)\(A;;FA;;;BA\)$`)
+
 const taskSchemaNS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 // taskDefinition is the subset of the Task Scheduler 1.2 schema the guard task
-// uses. It has no trigger: the task runs only when /Run starts it.
+// uses. Its one trigger is a boot trigger: Spawn starts the task with /Run,
+// and Task Scheduler starts it again at boot for as long as the task stays
+// registered, which is while a launcher change is pending. The elements are in
+// the order `schtasks /Query /XML` exports them.
 type taskDefinition struct {
 	XMLName          xml.Name             `xml:"Task"`
 	Version          string               `xml:"version,attr"`
 	Xmlns            string               `xml:"xmlns,attr,omitempty"`
 	RegistrationInfo taskRegistrationInfo `xml:"RegistrationInfo"`
+	Triggers         taskTriggers         `xml:"Triggers"`
 	Principals       taskPrincipals       `xml:"Principals"`
 	Settings         taskSettings         `xml:"Settings"`
 	Actions          taskActions          `xml:"Actions"`
@@ -47,6 +59,15 @@ type taskDefinition struct {
 type taskRegistrationInfo struct {
 	Description        string `xml:"Description"`
 	SecurityDescriptor string `xml:"SecurityDescriptor"`
+}
+
+type taskTriggers struct {
+	Boot taskBootTrigger `xml:"BootTrigger"`
+}
+
+// taskBootTrigger starts the task when the system boots, without a delay.
+type taskBootTrigger struct {
+	Enabled string `xml:"Enabled"`
 }
 
 type taskPrincipals struct {
@@ -82,8 +103,12 @@ type taskExec struct {
 
 // guardTaskXML returns the guard task definition as UTF-16 LE with a byte
 // order mark, the encoding schtasks /Create /XML reads. It runs
-// `<stewardExe> launcher-guard` as SYSTEM at the highest run level, on battery
-// too, for at most 30 minutes, and never starts a second instance.
+// `<stewardExe> launcher-guard` as SYSTEM at the highest run level, on demand
+// and at boot, on battery too, for at most 30 minutes, and never starts a
+// second instance. It has no RestartOnFailure setting, so Task Scheduler never
+// starts a guard again because it failed: a guard that exits with
+// GuardExitCannotRetry does not loop, and runs again only at the next boot or
+// steward start.
 func guardTaskXML(stewardExe string) ([]byte, error) {
 	task := taskDefinition{
 		Version: "1.2",
@@ -92,6 +117,7 @@ func guardTaskXML(stewardExe string) ([]byte, error) {
 			Description:        "CFGMS launcher guard (ADR-013 Amendment 1)",
 			SecurityDescriptor: guardTaskSecurityDescriptor,
 		},
+		Triggers:   taskTriggers{Boot: taskBootTrigger{Enabled: "true"}},
 		Principals: taskPrincipals{Principal: taskPrincipal{ID: "Author", UserID: systemSID, RunLevel: "HighestAvailable"}},
 		Settings: taskSettings{
 			MultipleInstancesPolicy:    "IgnoreNew",
@@ -126,12 +152,21 @@ type xmlElem struct {
 
 // taskReadBack is the registered task as `schtasks /Query /XML` prints it,
 // decoded so that anything besides the guard's own definition shows up:
-// every principal, every action, every trigger and every unknown element.
+// the security descriptor, every principal, every action, every trigger, the
+// instance policy, a restart setting and every unknown element.
 type taskReadBack struct {
 	XMLName          xml.Name
-	RegistrationInfo *xmlElem `xml:"RegistrationInfo"`
-	Settings         *xmlElem `xml:"Settings"`
-	Triggers         *struct {
+	RegistrationInfo *struct {
+		SecurityDescriptor []string `xml:"SecurityDescriptor"`
+	} `xml:"RegistrationInfo"`
+	Settings *struct {
+		MultipleInstancesPolicy string   `xml:"MultipleInstancesPolicy"`
+		RestartOnFailure        *xmlElem `xml:"RestartOnFailure"`
+	} `xml:"Settings"`
+	Triggers *struct {
+		Boot []struct {
+			Enabled string `xml:"Enabled"`
+		} `xml:"BootTrigger"`
 		Any []xmlElem `xml:",any"`
 	} `xml:"Triggers"`
 	Principals struct {
@@ -153,8 +188,10 @@ type taskReadBack struct {
 // verifyGuardTask checks the `schtasks /Query /TN <task> /XML` output. The
 // task must be a Task Scheduler task with exactly one principal, SYSTEM, one
 // action, an Exec of exactly `<stewardExe> launcher-guard` in that
-// principal's context, no trigger, no unknown element and nothing after the
-// document.
+// principal's context, one enabled boot trigger and no other trigger, the
+// IgnoreNew instance policy, no RestartOnFailure setting, the guard's
+// security descriptor (checkTaskSecurityDescriptor), no unknown element and
+// nothing after the document.
 func verifyGuardTask(out []byte, stewardExe string) error {
 	var task taskReadBack
 	if err := decodeTaskReadBack(decodeSchtasksText(out), &task); err != nil {
@@ -191,22 +228,85 @@ func sameGuardCommand(command, stewardExe string) bool {
 }
 
 // checkTaskShape refuses a document that is not exactly one Task in the Task
-// Scheduler namespace with one principal, one Exec action, no trigger and no
-// unknown element.
+// Scheduler namespace with one principal, one Exec action, one enabled boot
+// trigger, the IgnoreNew instance policy (checkTaskSettings) and no unknown
+// element.
 func checkTaskShape(task *taskReadBack) error {
 	switch {
 	case task.XMLName.Space != taskSchemaNS || task.XMLName.Local != "Task":
 		return fmt.Errorf("root element %q in namespace %q", task.XMLName.Local, task.XMLName.Space)
 	case len(task.Any) != 0:
 		return fmt.Errorf("unexpected element %q", task.Any[0].XMLName.Local)
-	case task.Triggers != nil && len(task.Triggers.Any) != 0:
-		return fmt.Errorf("unexpected trigger %q", task.Triggers.Any[0].XMLName.Local)
 	case len(task.Principals.Principal) != 1 || len(task.Principals.Any) != 0:
 		return errors.New("not exactly one principal")
 	case len(task.Actions.Exec) != 1 || len(task.Actions.Any) != 0:
 		return errors.New("not exactly one Exec action")
 	}
+	if err := checkTaskSettings(task); err != nil {
+		return err
+	}
+	if err := checkTaskSecurityDescriptor(task); err != nil {
+		return err
+	}
+	return checkTaskTriggers(task)
+}
+
+// checkTaskSecurityDescriptor requires exactly one RegistrationInfo
+// SecurityDescriptor, and that it is guardTaskSecurityDescriptor
+// (guardTaskSDPattern): a registration that anyone else may read or change is
+// refused.
+func checkTaskSecurityDescriptor(task *taskReadBack) error {
+	if task.RegistrationInfo == nil || len(task.RegistrationInfo.SecurityDescriptor) != 1 {
+		return errors.New("not exactly one security descriptor")
+	}
+	sd := strings.TrimSpace(task.RegistrationInfo.SecurityDescriptor[0])
+	if !guardTaskSDPattern.MatchString(sd) {
+		return fmt.Errorf("security descriptor %q, not %q", sd, guardTaskSecurityDescriptor)
+	}
 	return nil
+}
+
+// checkTaskSettings refuses a RestartOnFailure setting, which would start a
+// failed guard again, and any instance policy but IgnoreNew (an export may
+// leave it out, as it is the default): Spawn runs a registration that
+// verifies while a guard may run from it already, and only IgnoreNew makes
+// that run a no-op. StopExisting would end that guard, Parallel and Queue
+// would run a second one.
+func checkTaskSettings(task *taskReadBack) error {
+	if task.Settings == nil {
+		return nil
+	}
+	if task.Settings.RestartOnFailure != nil {
+		return errors.New("a RestartOnFailure setting would restart a failed guard")
+	}
+	if policy := strings.TrimSpace(task.Settings.MultipleInstancesPolicy); policy != "" && policy != "IgnoreNew" {
+		return fmt.Errorf("instance policy %q, not IgnoreNew", policy)
+	}
+	return nil
+}
+
+// checkTaskTriggers requires exactly one boot trigger, not disabled (an
+// export may leave out Enabled, which then defaults to true), and no other
+// trigger.
+func checkTaskTriggers(task *taskReadBack) error {
+	tr := task.Triggers
+	switch {
+	case tr == nil || len(tr.Boot) == 0:
+		return errors.New("no boot trigger")
+	case len(tr.Any) != 0:
+		return fmt.Errorf("unexpected trigger %q", tr.Any[0].XMLName.Local)
+	case len(tr.Boot) != 1:
+		return errors.New("more than one boot trigger")
+	case isXMLFalse(tr.Boot[0].Enabled):
+		return errors.New("the boot trigger is disabled")
+	}
+	return nil
+}
+
+// isXMLFalse reports whether v is an xs:boolean false.
+func isXMLFalse(v string) bool {
+	v = strings.TrimSpace(v)
+	return v == "false" || v == "0"
 }
 
 // decodeTaskReadBack decodes one document from doc and refuses anything but
@@ -283,9 +383,13 @@ func schtasksQueryXMLArgs(taskName string) []string {
 	return []string{"/Query", "/TN", taskName, "/XML"}
 }
 
-// schtasksRunArgs starts the task now; /I ignores any task condition.
+// schtasksRunArgs starts the task now. It has no /I: /I runs the task
+// ignoring its constraints, and with it Task Scheduler starts a second guard
+// beside one it already runs instead of keeping to the task's IgnoreNew
+// instance policy. The task has no condition that /I would be needed for (it
+// runs on battery and allows a start on demand).
 func schtasksRunArgs(taskName string) []string {
-	return []string{"/Run", "/I", "/TN", taskName}
+	return []string{"/Run", "/TN", taskName}
 }
 
 // schtasksEndArgs ends a running instance of the task.

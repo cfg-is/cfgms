@@ -270,7 +270,8 @@ func leaveToGuard(cause, err error) error {
 }
 
 // GuardWithdrawer is implemented by a GuardSpawner whose OS registration
-// outlives a failed Spawn (the Linux unit, the macOS LaunchDaemon). Withdraw
+// outlives a failed Spawn (the Linux unit, the macOS LaunchDaemon, the Windows
+// scheduled task). Withdraw
 // stops a guard the failed Spawn may still have started and removes the
 // registration, as StopGuard does.
 type GuardWithdrawer interface {

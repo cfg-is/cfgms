@@ -15,10 +15,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The launchd part of the end-to-end launcher rollout tests, whose shared
-// flow is in rollout_e2e_posix_test.go. The service is a throwaway LaunchDaemon in
+// flow is in rollout_e2e_test.go. The service is a throwaway LaunchDaemon in
 // the system domain, bootstrapped from a root-owned plist in a temp dir and
 // defined like the production com.cfgms.steward
 // (cmd/steward/service/manager_darwin.go): RunAtLoad and KeepAlive. The
@@ -145,7 +146,7 @@ func (s *launchdTestService) mainPID(*testing.T) int {
 // requireExecutes checks that the fixed path holds want and that the
 // process's text file is the fixed path's inode (lsof -Fi): a process still
 // running the old launcher executes the inode that a rename replaced.
-func (s *launchdTestService) requireExecutes(t *testing.T, pid int, fixedPath, want string) {
+func (s *launchdTestService) requireExecutes(t *testing.T, pid int, fixedPath, want string, _ time.Time) {
 	t.Helper()
 	if got, err := FileSHA256(fixedPath); err != nil || got != want {
 		t.Fatalf("fixed path SHA-256 = %s, %v; want %s", got, err, want)

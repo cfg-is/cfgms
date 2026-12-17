@@ -28,7 +28,7 @@ func TestSchtasksArgs_ExactArgv(t *testing.T) {
 	assert.Equal(t, []string{"/Delete", "/TN", testTask, "/F"}, schtasksDeleteArgs(testTask))
 	assert.Equal(t, []string{"/Create", "/XML", xmlPath, "/TN", testTask, "/F"}, schtasksCreateArgs(testTask, xmlPath))
 	assert.Equal(t, []string{"/Query", "/TN", testTask, "/XML"}, schtasksQueryXMLArgs(testTask))
-	assert.Equal(t, []string{"/Run", "/I", "/TN", testTask}, schtasksRunArgs(testTask))
+	assert.Equal(t, []string{"/Run", "/TN", testTask}, schtasksRunArgs(testTask), "no /I, so the IgnoreNew instance policy holds")
 	assert.Equal(t, []string{"/End", "/TN", testTask}, schtasksEndArgs(testTask))
 }
 
@@ -66,7 +66,13 @@ func TestGuardTaskXML_Content(t *testing.T) {
 	assert.Equal(t, "PT30M", s.ExecutionTimeLimit)
 	assert.Equal(t, testGuardExe, task.Actions.Exec.Command)
 	assert.Equal(t, GuardSubcommand, task.Actions.Exec.Arguments)
-	assert.NotContains(t, doc, "<Triggers>", "the task has no trigger: only /Run starts it")
+	assert.Equal(t, "true", task.Triggers.Boot.Enabled, "a boot trigger starts the guard again after a reboot while the change is pending")
+	assert.Equal(t, 1, strings.Count(doc, "<BootTrigger>"), "the boot trigger is the only trigger")
+	for _, other := range []string{"<LogonTrigger", "<TimeTrigger", "<CalendarTrigger", "<EventTrigger", "<IdleTrigger", "<RegistrationTrigger", "<SessionStateChangeTrigger"} {
+		assert.NotContains(t, doc, other)
+	}
+	assert.NotContains(t, doc, "RestartOnFailure", "Task Scheduler never restarts a guard that failed: exit status 78 must not loop")
+	assert.NotContains(t, doc, "<Delay>", "the boot trigger starts the guard at once")
 }
 
 func TestGuardTaskXML_EscapesCommand(t *testing.T) {
@@ -93,8 +99,22 @@ func TestVerifyGuardTask(t *testing.T) {
 	assert.Error(t, verifyGuardTask(nil, testGuardExe))
 }
 
+// The guard task's trigger and instance policy as xml.MarshalIndent writes
+// them in guardTaskXML.
+const (
+	bootEnabled   = "<BootTrigger>\n      <Enabled>true</Enabled>"
+	triggersBlock = "<Triggers>\n    " + bootEnabled + "\n    </BootTrigger>\n  </Triggers>"
+	ignoreNew     = "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+	guardSD       = "<SecurityDescriptor>" + guardTaskSecurityDescriptor + "</SecurityDescriptor>"
+)
+
 // TestVerifyGuardTask_RejectsBypasses: a registration that would run anything
-// besides the guard, as anyone but SYSTEM, or at any other time is refused.
+// besides the guard, as anyone but SYSTEM, at any other time than at boot and
+// on demand, without its boot trigger, that Task Scheduler would restart after
+// a failure, that would end a running guard or run a second one when it is
+// started again (any instance policy but IgnoreNew), or whose security
+// descriptor lets anyone but SYSTEM and Administrators read or change it is
+// refused.
 func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
 	raw, err := guardTaskXML(testGuardExe)
 	require.NoError(t, err)
@@ -108,7 +128,26 @@ func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
 		"two execs":          mutate("</Exec>", `</Exec><Exec><Command>C:\evil.exe</Command></Exec>`),
 		"com handler":        mutate("</Exec>", `</Exec><ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler>`),
 		"exec extra element": mutate("</Arguments>", `</Arguments><WorkingDirectory>C:\x</WorkingDirectory>`),
-		"boot trigger":       mutate("<Principals>", `<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers><Principals>`),
+		"logon trigger":      mutate("</BootTrigger>", `</BootTrigger><LogonTrigger><Enabled>true</Enabled></LogonTrigger>`),
+		"two boot triggers":  mutate("</BootTrigger>", `</BootTrigger><BootTrigger><Enabled>true</Enabled></BootTrigger>`),
+		"disabled boot":      mutate(bootEnabled, strings.Replace(bootEnabled, "true", "false", 1)),
+		"no trigger":         mutate(triggersBlock, ""),
+		"empty triggers":     mutate(triggersBlock, "<Triggers />"),
+		"restart on failure": mutate("</Settings>", `<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>`),
+		"stop existing":      mutate(ignoreNew, strings.Replace(ignoreNew, "IgnoreNew", "StopExisting", 1)),
+		"parallel instances": mutate(ignoreNew, strings.Replace(ignoreNew, "IgnoreNew", "Parallel", 1)),
+		"queued instances":   mutate(ignoreNew, strings.Replace(ignoreNew, "IgnoreNew", "Queue", 1)),
+		"no descriptor":      mutate(guardSD, ""),
+		"empty descriptor":   mutate(guardSD, "<SecurityDescriptor></SecurityDescriptor>"),
+		"two descriptors":    mutate(guardSD, guardSD+guardSD),
+		"users may read":     mutate(guardSD, sdElem(guardTaskSecurityDescriptor+"(A;;FR;;;BU)")),
+		"everyone":           mutate(guardSD, sdElem("D:(A;;FA;;;WD)")),
+		"no dacl":            mutate(guardSD, sdElem("O:BAG:SY")),
+		"null dacl":          mutate(guardSD, sdElem("D:NO_ACCESS_CONTROL")),
+		"owner users":        mutate(guardSD, sdElem("O:BU"+guardTaskSecurityDescriptor)),
+		"sacl":               mutate(guardSD, sdElem(guardTaskSecurityDescriptor+"S:(AU;FA;FA;;;WD)")),
+		"inheriting dacl":    mutate(guardSD, sdElem("D:AI(A;;FA;;;SY)(A;;FA;;;BA)")),
+		"no registration":    mutate("<RegistrationInfo>", "<RegistrationInfo2>"),
 		"second principal":   mutate("</Principal>", `</Principal><Principal id="Other"><UserId>S-1-5-18</UserId></Principal>`),
 		"context mismatch":   mutate(`Context="Author"`, `Context="Other"`),
 		"wrong namespace":    mutate(taskSchemaNS, "urn:other"),
@@ -122,14 +161,16 @@ func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
 		})
 	}
 
-	empty := mutate("<Principals>", `<Triggers /><Principals>`)
-	assert.NoError(t, verifyGuardTask(empty, testGuardExe), "an empty Triggers element is no trigger")
 	assert.NoError(t, verifyGuardTask([]byte(doc+"\r\n"), testGuardExe), "trailing whitespace is fine")
 }
 
+// sdElem is a RegistrationInfo SecurityDescriptor element holding sddl.
+func sdElem(sddl string) string { return "<SecurityDescriptor>" + sddl + "</SecurityDescriptor>" }
+
 // TestVerifyGuardTask_ToleratesExportForms: the export may quote the
-// command or change its case, and may name SYSTEM by account name (resolved
-// to S-1-5-18 on Windows only).
+// command or change its case, may name SYSTEM by account name (resolved to
+// S-1-5-18 on Windows only), and may print the security descriptor with
+// SYSTEM or Administrators as owner and group and a protected DACL.
 func TestVerifyGuardTask_ToleratesExportForms(t *testing.T) {
 	raw, err := guardTaskXML(testGuardExe)
 	require.NoError(t, err)
@@ -147,6 +188,25 @@ func TestVerifyGuardTask_ToleratesExportForms(t *testing.T) {
 	} else {
 		assert.Error(t, verifyGuardTask([]byte(named), testGuardExe), "only the SID is accepted off Windows")
 	}
+	implicit := strings.Replace(doc, bootEnabled, "<BootTrigger>", 1)
+	require.NotEqual(t, doc, implicit)
+	assert.NoError(t, verifyGuardTask([]byte(implicit), testGuardExe), "a boot trigger without Enabled is enabled")
+	selfClosing := strings.Replace(doc, triggersBlock, "<Triggers>\r\r\n    <BootTrigger />\r\r\n  </Triggers>", 1)
+	require.NotEqual(t, doc, selfClosing)
+	assert.NoError(t, verifyGuardTask([]byte(selfClosing), testGuardExe), "Windows exports an empty boot trigger as <BootTrigger />")
+	for _, sd := range []string{
+		"O:BAG:SY" + guardTaskSecurityDescriptor,
+		"O:SYG:S-1-5-18" + guardTaskSecurityDescriptor,
+		"D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+		" " + guardTaskSecurityDescriptor + "\n",
+	} {
+		exported := strings.Replace(doc, guardSD, sdElem(sd), 1)
+		require.NotEqual(t, doc, exported)
+		assert.NoError(t, verifyGuardTask([]byte(exported), testGuardExe), "descriptor %q", sd)
+	}
+	defaultPolicy := strings.Replace(doc, ignoreNew, "", 1)
+	require.NotEqual(t, doc, defaultPolicy)
+	assert.NoError(t, verifyGuardTask([]byte(defaultPolicy), testGuardExe), "no MultipleInstancesPolicy is IgnoreNew, the default")
 	users := strings.Replace(doc, "<UserId>S-1-5-18</UserId>", "<UserId>BUILTIN\\Users</UserId>", 1)
 	assert.Error(t, verifyGuardTask([]byte(users), testGuardExe), "another account")
 	other := strings.Replace(doc, "<Command>"+testGuardExe+"</Command>",

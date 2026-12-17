@@ -350,6 +350,16 @@ func rootOwnerIsUntrusted(path string) bool {
 // to pass ACEs on to.
 const adminOnlyFileDACLSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 
+// programDirDACLSDDL is the protected DACL of a directory of programs the
+// SYSTEM steward runs (AdoptProgramDir): full control for SYSTEM and
+// BUILTIN\Administrators and read and execute for BUILTIN\Users, inherited by
+// files and directories. It is the %ProgramFiles% grant without the CREATOR
+// OWNER entry that gives whoever creates an entry full control of it.
+const programDirDACLSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+
+// programFileDACLSDDL is programDirDACLSDDL for a file.
+const programFileDACLSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
+
 // adopter takes over the Administrators-owned entries of one tree. members
 // caches the Administrators-membership answer per owner SID, since a tree is
 // usually owned by one or two accounts.
@@ -358,6 +368,75 @@ type adopter struct {
 	adopted []string
 	// except is a path that is never adopted (AdoptStewardDataDir).
 	except string
+	// dirDACL and fileDACL are the DACLs (SDDL) a taken-over directory and
+	// file get; empty means adminOnlyDACLSDDL and adminOnlyFileDACLSDDL.
+	dirDACL, fileDACL string
+}
+
+// daclSDDL is the DACL adoptEntry gives a taken-over directory (isDir) or
+// file.
+func (a *adopter) daclSDDL(isDir bool) string {
+	dir, file := a.dirDACL, a.fileDACL
+	if dir == "" {
+		dir, file = adminOnlyDACLSDDL, adminOnlyFileDACLSDDL
+	}
+	if isDir {
+		return dir
+	}
+	return file
+}
+
+// programDirAdopter is the adopter of AdoptProgramDir and AdoptProgramDirEntry.
+func programDirAdopter() *adopter {
+	return &adopter{members: map[string]bool{}, dirDACL: programDirDACLSDDL, fileDACL: programFileDACLSDDL}
+}
+
+// AdoptProgramDir is AdoptAdminOnlyDir for an existing directory of programs
+// the SYSTEM steward runs, such as the launcher's versions directory under
+// %ProgramFiles%\CFGMS, which an install creates as the installing account.
+// An account whose token makes itself the owner of what it creates (the
+// built-in Administrator, an administrator with UAC off) leaves entries that
+// it owns and, through the inherited %ProgramFiles% CREATOR OWNER entry, may
+// change; the SYSTEM launcher guard refuses to run a program from them.
+//
+// Every entry an Administrators member owns (path itself and everything below
+// it, never following reparse points) is handed to BUILTIN\Administrators with
+// the protected programDirDACLSDDL (a directory) or programFileDACLSDDL (a
+// file). Then path gets programDirDACLSDDL, which the entries below that
+// inherit take on, and every entry below must be owned by SYSTEM or
+// Administrators, must not be a reparse point and may grant another principal
+// read and execute at most. An entry owned by any other principal is refused
+// with ErrUntrustedDirOwner before anything below it changes; a grant beyond
+// read and execute wraps ErrUntrustedDirEntry. path must exist.
+//
+// It returns the paths it took over, for the caller to log.
+func AdoptProgramDir(path string) (adopted []string, err error) {
+	path = filepath.Clean(path)
+	a := programDirAdopter()
+	if err := a.adoptTree(path); err != nil {
+		return a.adopted, err
+	}
+	dacl, err := daclFromSDDL(programDirDACLSDDL)
+	if err != nil {
+		return a.adopted, err
+	}
+	return a.adopted, secureExistingOrCreated(path, false, dacl, daclLimitsOthersToReadExecute, "")
+}
+
+// AdoptProgramDirEntry is AdoptProgramDir for path alone, such as the install
+// root %ProgramFiles%\CFGMS, which holds directories with their own protected
+// DACL: when an Administrators member owns path, it is handed to
+// BUILTIN\Administrators with programDirDACLSDDL (a directory) or
+// programFileDACLSDDL (a file), which the entries below it that inherit take
+// on. A path SYSTEM or Administrators owns is left as it is; one any other
+// principal owns, and a reparse point, are refused. It reports whether it
+// took path over.
+func AdoptProgramDirEntry(path string) (adopted bool, err error) {
+	a := programDirAdopter()
+	if _, err := a.adoptEntry(filepath.Clean(path)); err != nil {
+		return false, err
+	}
+	return len(a.adopted) > 0, nil
 }
 
 // adoptTree walks path and everything below it without following reparse
@@ -386,8 +465,9 @@ func (a *adopter) adoptTree(path string) error {
 }
 
 // adoptEntry inspects one entry, and if an Administrators member owns it sets
-// its owner to BUILTIN\Administrators and its DACL to the protected admin-only
-// DACL, reading and writing on one handle that does not follow reparse points.
+// its owner to BUILTIN\Administrators and its DACL to the adopter's protected
+// DACL (daclSDDL, the admin-only DACL unless the adopter names another),
+// reading and writing on one handle that does not follow reparse points.
 // It reports whether the entry is a plain directory to descend into.
 func (a *adopter) adoptEntry(path string) (isDir bool, err error) {
 	writable := true
@@ -435,11 +515,7 @@ func (a *adopter) adoptEntry(path string) (isDir bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("build Administrators SID: %w", err)
 	}
-	daclSDDL := adminOnlyFileDACLSDDL
-	if isDir {
-		daclSDDL = adminOnlyDACLSDDL
-	}
-	dacl, err := daclFromSDDL(daclSDDL)
+	dacl, err := daclFromSDDL(a.daclSDDL(isDir))
 	if err != nil {
 		return false, err
 	}

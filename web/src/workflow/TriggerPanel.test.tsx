@@ -295,6 +295,7 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     expect(postCall).toBeDefined()
     const body = JSON.parse((postCall![1] as RequestInit).body as string) as Record<string, unknown>
     expect((body.schedule as Record<string, unknown>)?.cron_expression).toBe('0 * * * *')
+    expect((body.schedule as Record<string, unknown>)?.enabled).toBe(true)
   })
 
   it('includes webhook path in create POST body', async () => {
@@ -345,10 +346,68 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     expect(postCall).toBeDefined()
     const body = JSON.parse((postCall![1] as RequestInit).body as string) as Record<string, unknown>
     expect((body.webhook as Record<string, unknown>)?.path).toBe('/hooks/deploy')
+    expect((body.webhook as Record<string, unknown>)?.enabled).toBe(true)
+    expect((body.webhook as Record<string, unknown>)?.authentication).toBeUndefined()
   })
 })
 
 describe('TriggerPanel — edit', () => {
+  it('sends the stored webhook back whole with an edit: authentication, limits and enabled as stored', async () => {
+    const webhook = {
+      path: '/hooks/a', enabled: false, method: ['POST'], allowed_ips: ['10.0.0.0/8'],
+      authentication: { type: 'hmac', secret: 'stored-secret', signature_header: 'X-Sig' },
+      payload_validation: { required_fields: ['id'] }, rate_limit: { requests_per_minute: 5 },
+    }
+    const stored = makeTrigger({ type: 'webhook', webhook, variables: { targets: 'all' } })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    fireEvent.change(screen.getByTestId('trigger-webhook-path-input'), { target: { value: '/hooks/b' } })
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const putCall = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === 'PUT')
+    const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body.webhook).toEqual({ ...webhook, path: '/hooks/b' })
+    expect(body.variables).toEqual({ targets: 'all' })
+  })
+
+  it('sends the stored inputs and schedule back with an edit, enabled as stored', async () => {
+    const stored = makeTrigger({
+      type: 'schedule',
+      schedule: { cron_expression: '0 2 * * *', timezone: 'Europe/Berlin', enabled: false },
+      variables: { targets: 'tag:web', param_zone: 'eu' },
+    })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    fireEvent.change(screen.getByTestId('trigger-schedule-expression-input'), { target: { value: '0 3 * * *' } })
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const putCall = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === 'PUT')
+    expect(putCall).toBeDefined()
+    const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body.variables).toEqual({ targets: 'tag:web', param_zone: 'eu' })
+    expect(body.schedule).toEqual({ cron_expression: '0 3 * * *', timezone: 'Europe/Berlin', enabled: false })
+  })
+
   it('shows edit form pre-filled when edit button is clicked', async () => {
     fetchMock.mockResolvedValueOnce(
       makeTriggersResponse([

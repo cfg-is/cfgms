@@ -617,7 +617,16 @@ TrustedInstaller and CREATOR OWNER. `launchers\` and `launchers\previous\` are p
 steward gives both owner Administrators and a protected ACL that grants full control to SYSTEM
 and Administrators only, which everything below them inherits (`guard.lock`, the markers,
 `guard-task.xml`, `guard.log`). Any grant there to another account, read included, is
-refused, so no standard user can hold `guard.lock` open.
+refused, so no standard user can hold `guard.lock` open. Before it places a launcher (before it
+writes `launchers\pending.json`), and again before it writes or registers the guard task, the
+steward also refuses (as an untrusted directory) a guard executable that is not a plain file
+owned by SYSTEM or BUILTIN\Administrators or that grants write access to anyone but SYSTEM,
+Administrators, TrustedInstaller and CREATOR OWNER, or any directory from `versions\` down to
+it that fails the check for `versions\`. The MSI installs as SYSTEM. A `cfgms-steward install`
+run by an account that owns what it creates (the built-in Administrator, or an administrator
+with UAC off) would leave the launcher root, `versions\` and the staged steward owned by that
+account, so after staging the install hands them to Administrators with a protected ACL: full
+control for SYSTEM and Administrators, read and execute for Users.
 
 The steward writes `launchers/pending.json` first. Then it moves the new launcher to the fixed
 path (`/usr/local/bin/cfgms-launcher`, or `C:\Program Files\CFGMS\cfgms-steward-launcher.exe`)
@@ -632,14 +641,14 @@ marker comes, the change is committed. When it does not, the guard puts
 returns under the launcher that worked before.
 
 Only one guard runs per change. A steward that starts while a change is pending starts a
-guard again, as does the guard's registration at boot on Linux and macOS. Such a re-spawned
+guard again, as does the guard's registration at boot. Such a re-spawned
 guard does not restart the service and waits up to 10 minutes from its own start, longer than
 the first guard, because a booting host may take a while to start the service and bring the
 steward up.
 
-On Linux and macOS the guard's registration stays while the change is pending and starts the
-guard again at boot, so a reboot during the change, or a lost guard, does not leave a new
-launcher that cannot start in place: the guard comes back and restores the previous one. A
+The guard's registration stays while the change is pending and starts the guard again at
+boot, so a reboot during the change, or a lost guard, does not leave a new launcher that cannot
+start in place: the guard comes back and restores the previous one. A
 guard that starts, also at boot, with no `launchers/pending.json` removes its registration and
 exits; a guard that commits or rolls back the change removes it as its last step. When a
 placement created `launchers/` while such a guard was removing its registration, the guard
@@ -697,16 +706,36 @@ crash-loops) or reloading, or a change was pending.
 
 On Windows the guard runs as the scheduled task `\CFGMS\LauncherGuard` as SYSTEM. The
 steward writes the task definition to `launchers\guard-task.xml`, registers it with
-`schtasks.exe` from the Windows system directory (`/Create /XML`, after deleting any earlier
-registration), reads the registration back to check that it runs the guard as SYSTEM, and
-starts it with `/Run`. The task has no trigger, runs on battery power, never starts a second
-instance and is ended after 30 minutes. The read-back must show exactly one principal (SYSTEM),
-one Exec action of exactly the guard and no trigger; otherwise the steward deletes the task.
-Task Scheduler starts it outside the steward service's job object, so it lives through the
-service stop. The steward then waits up to 30 seconds for the guard to take
-`launchers\guard.lock` (or record that it restarted the service); when it does not, the steward
-puts the previous launcher back and ends the change. A guard is running only while it holds
-`guard.lock`; the task's own status is not consulted.
+`schtasks.exe` from the Windows system directory (`/Create /XML`), reads the registration back
+to check that it runs the guard as SYSTEM, and starts it with `/Run`. A registration that
+already reads back as the guard of the same steward executable is kept and only run again,
+and not even that while Task Scheduler runs the guard already, for example one it started at
+boot that has not taken `launchers\guard.lock` yet. `/Run` is used without `/I`, so the task's
+instance policy also keeps a run that races such a start from starting a second guard. Any other
+registration is deleted and created again, but never while Task Scheduler runs it: the steward
+then waits up to 15 seconds for that guard to take `guard.lock` and leaves it running, as a
+guard that is already running. Starting a guard never ends a running guard task. The task has
+one trigger, a boot trigger, so Task Scheduler also starts the guard at boot while the task is
+registered. It runs on battery power, never starts a second instance, is ended after 30 minutes and has no restart-on-failure setting, so Task
+Scheduler never starts a guard again because it failed: a guard that exits with status 78
+(the failures a restart cannot fix, as on Linux) or 1 runs again only at the next boot or
+steward start. The read-back must show exactly one principal (SYSTEM), one Exec action of
+exactly the guard, exactly one enabled boot trigger and no other trigger, the instance policy
+that ignores a new start while an instance runs (`IgnoreNew`, also when the export leaves it
+out as the default), no restart-on-failure setting and the task's security descriptor, which
+lets only SYSTEM and Administrators read or change the task; otherwise the steward deletes the
+task. Task Scheduler starts the
+guard outside the steward service's job object, so it lives through the service stop. The
+steward then waits up to 30 seconds for the guard to take `launchers\guard.lock` (or record
+that it restarted the service); when it does not, the steward ends the task (`/End`), deletes
+it, puts the previous launcher back and ends the change. When the task cannot be ended or
+deleted, a guard may still run, so the steward leaves the change pending for it, as on Linux. A guard is running only while it
+holds `guard.lock`. The task's state, read through the Task Scheduler API rather than from
+localized `schtasks` output, only keeps the steward from replacing a registration that Task
+Scheduler runs. Removing the registration deletes
+`launchers\guard-task.xml` and then the task (`schtasks /Delete /F`, never `/End`); the guard
+does it as its last step, after the change's result is recorded, because Task Scheduler may end
+the running instance of a task that is deleted.
 
 Windows does not let a running executable be overwritten, but it can be renamed: the running
 launcher is first renamed into `launchers\aside\`, then the new one is renamed into the fixed
@@ -716,8 +745,14 @@ cannot be moved back either, the steward copies `launchers\previous\` to the fix
 that fails too, the change stays pending and the steward starts a guard, whose rollback
 retries the restore and restarts the service. Files in `launchers\aside\` that
 no process runs any more are deleted at the next placement. The guard restarts the
-`CFGMSSteward` service through the service control manager. A finished task stays registered
-until the next change replaces it; `cfgms-steward install` and `uninstall` end and delete it.
+`CFGMSSteward` service through the service control manager. `cfgms-steward install` stops the
+steward service, then ends the guard task and removes its registration, stops the service again
+(a guard may have started it in between) and only then cancels the change; when the install
+fails after the service was stopped, the service is started again, once, if it ran before or a
+change was pending (its guard may have stopped the service in the middle of a restart), also
+when the install hands a change it could not cancel to its guard again (see below): the service
+is started before that guard. `cfgms-steward uninstall` stops and deletes the steward service, then ends the
+guard task, removes its registration and cancels the change.
 
 On macOS the guard runs as the LaunchDaemon `com.cfgms.launcher-guard`. Its job file is
 written to `/Library/LaunchDaemons/com.cfgms.launcher-guard.plist` (root:wheel, mode 0644)
@@ -745,22 +780,22 @@ was not committed. Like the guard, they first refuse a launcher root that fails 
 check above, because an account that could write it could forge `pending.json` and
 `launchers/previous/` together; then `pending.json` stays and the install or uninstall fails.
 
-On Linux and macOS a missing or changed `launchers/previous/` does not block either, because
-install and uninstall are the repair path (on Windows `pending.json` stays and the install or
-uninstall fails). Only a missing `launchers/previous/` or one whose SHA-256 is not the recorded
-one counts as broken; any other failure to put it back (for example an I/O error next to the
-fixed path) keeps `pending.json` and fails the install or uninstall, so a change that the
-previous launcher could still end is never dropped. An install goes on with the change still pending,
-writes its own launcher to the fixed path, and removes `pending.json` only after that write
-succeeded. When the install fails before that write, it starts the steward service again and
-then starts the guard again for the change (running
-`<root>/versions/<current>/cfgms-steward launcher-guard`, `<current>` read from `state.json`),
-which watches that service and commits or rolls back. The install starts the service itself
-because the guard may not: a guard that finds the change's restart already recorded restarts
-nothing, and on macOS the install has unloaded the steward job. A guard that cannot be started
-is reported with the install's error. When a step after the launcher write fails (removing
-`pending.json`, staging the steward), the service is started again too, as for the steps before
-the write. An uninstall drops the change (removes `pending.json`) and goes on.
+On every OS a missing or changed `launchers/previous/` does not block either, because install
+and uninstall are the repair path. Only a missing `launchers/previous/` or one whose SHA-256 is
+not the recorded one counts as broken; any other failure to put it back (for example an I/O
+error next to the fixed path) keeps `pending.json` and fails the install or uninstall, so a
+change that the previous launcher could still end is never dropped. An install goes on with the
+change still pending, writes its own launcher to the fixed path, and removes `pending.json` only
+after that write succeeded. When the install fails before that write, it starts the steward
+service again and then starts the guard again for the change (running
+`<root>/versions/<current>/cfgms-steward launcher-guard`, `cfgms-steward.exe` on Windows,
+`<current>` read from `state.json`), which watches that service and commits or rolls back. The
+install starts the service itself because the guard may not: a guard that finds the change's
+restart already recorded restarts nothing, and on macOS the install has unloaded the steward
+job. A guard that cannot be started is reported with the install's error. When a step after the
+launcher write fails (removing `pending.json`, staging the steward), the service is started
+again too, as for the steps before the write. An uninstall drops the change (removes
+`pending.json`) and goes on.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
 launcher root.

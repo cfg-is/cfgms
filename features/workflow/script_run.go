@@ -162,6 +162,45 @@ func CheckRunInputSteps(w Workflow) error {
 	return inputsError(bad)
 }
 
+// RunTargetInputs returns the names of the run inputs w's script steps read their device
+// selector from (target_input), sorted; nil when none does.
+func RunTargetInputs(w Workflow) []string {
+	targets, params := map[string]bool{}, map[string]bool{}
+	runInputSteps(w.Steps, 0, targets, params)
+	if len(targets) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(targets))
+	for name := range targets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// CheckMappedRunInputs refuses parameter mappings of a calling workflow (a workflow
+// step, an error workflow or a component) that would set a run input of the called
+// workflow's script steps from the caller's variables: every input such a step reads,
+// and every param_<name>. A run input is admitted from the start of a run only (a
+// person's, or a trigger's stored variables), never taken from variables, which event
+// data and any earlier step can set; a calling workflow passes a run input as a literal
+// parameter of its own content. A called workflow whose script steps read no run inputs
+// is not checked. A violation is an *InputsError naming every such mapping.
+func CheckMappedRunInputs(called Workflow, mappings map[string]string) error {
+	targets, params := map[string]bool{}, map[string]bool{}
+	if len(mappings) == 0 || !runInputSteps(called.Steps, 0, targets, params) {
+		return nil
+	}
+	var bad []InputFieldError
+	for name := range mappings {
+		if targets[name] || params[name] || strings.HasPrefix(name, ScriptRunParamInputPrefix) {
+			bad = append(bad, InputFieldError{Field: name,
+				Message: "is a run input of the called workflow; it is never mapped from a variable"})
+		}
+	}
+	return inputsError(bad)
+}
+
 // inputsError is nil for no violations, else an *InputsError naming them in order.
 func inputsError(bad []InputFieldError) error {
 	if len(bad) == 0 {

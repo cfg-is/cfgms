@@ -27,12 +27,13 @@
 // through an OS facility (GuardSpawner): on Linux the systemd unit
 // cfgms-launcher-guard.service (/etc/systemd/system, enabled for boot,
 // Restart=on-failure), on macOS the LaunchDaemon com.cfgms.launcher-guard
-// (/Library/LaunchDaemons, RunAtLoad, restarted on an unsuccessful exit), on Windows the scheduled task
-// \CFGMS\LauncherGuard.
+// (/Library/LaunchDaemons, RunAtLoad, restarted on an unsuccessful exit), on
+// Windows the scheduled task \CFGMS\LauncherGuard (SYSTEM, boot trigger,
+// started at once with /Run).
 //
-// On Linux and macOS the registration is kept until the change commits or
-// rolls back, so after a reboot during the change the OS starts the guard
-// again, and it restores the previous launcher when the new one cannot start.
+// The registration is kept until the change commits or rolls back, so after a
+// reboot during the change the OS starts the guard again, and it restores the
+// previous launcher when the new one cannot start.
 // A guard that starts with no pending.json removes its registration and exits;
 // a guard that ends the change removes it as its last step (GuardRegistration).
 // Only one guard acts on a change, however it was started: the one holding
@@ -47,6 +48,9 @@
 // names the change it started with, so an install or uninstall can cancel a
 // change by removing pending.json.
 //
-// This package imports only the standard library and small pkg/ helpers so
-// that the launcher binary can write its commit marker through it.
+// The launcher binary writes its commit marker through this package, so it
+// links everything the package imports: the standard library, golang.org/x/sys
+// and the pkg/ helpers atomicfile and version, and on Windows also
+// github.com/go-ole/go-ole, through which the guard spawner reads the guard
+// task's state from Task Scheduler (mechanism_windows.go).
 package launcherupdate

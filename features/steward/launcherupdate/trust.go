@@ -3,11 +3,65 @@
 
 package launcherupdate
 
-import "path/filepath"
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
 
 // trustedDirList is every directory checkTrustedDirs checks: the launcher
 // root, versions/ (the guard executable lives there), launchers/ and
 // launchers/previous (the guard copies previous to the fixed path).
 func trustedDirList(p Paths) []string {
 	return []string{p.Root, filepath.Join(p.Root, "versions"), p.Dir(), filepath.Dir(p.PreviousPath())}
+}
+
+// checkGuardExeTrusted refuses a guard executable another account could
+// replace: the OS starts it as root (Linux, macOS) or SYSTEM (Windows) from
+// its path, also at boot. Every directory from <root>/versions/ down to it
+// must pass checkTrustedDir and the executable checkTrustedFile (POSIX: no
+// symlink, owned by the effective uid, not writable by group or other;
+// Windows: no reparse point, owned by SYSTEM or Administrators, no write
+// grant to another principal); otherwise the error wraps ErrUntrustedDir.
+// stewardExe must have passed the OS's guard path rules (validateGuardExe,
+// validateWindowsGuardExe), which put it below <root>/versions/.
+func checkGuardExeTrusted(root, stewardExe string) error {
+	dir := filepath.Join(root, "versions")
+	rel, err := filepath.Rel(dir, filepath.Dir(stewardExe))
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, stewardExe, err)
+	}
+	if err := checkTrustedDir(dir); err != nil {
+		return err
+	}
+	if rel != "." {
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			dir = filepath.Join(dir, part)
+			if err := checkTrustedDir(dir); err != nil {
+				return err
+			}
+		}
+	}
+	return checkTrustedFile(stewardExe)
+}
+
+// guardPaths are the launcher change paths a spawner rooted at root checks
+// and reads on every OS: the production launcher name (DefaultPaths), so that
+// launchers/previous/ resolves to its own directory and the trust check
+// covers it. Without the name, PreviousPath's directory would be launchers/
+// itself and launchers/previous/ would never be checked.
+func guardPaths(root string) Paths {
+	return Paths{Root: root, LauncherName: DefaultPaths().LauncherName}
+}
+
+// checkGuardRegistrationTrusted is what Spawn checks on every OS before it
+// writes or registers the guard (systemd unit, LaunchDaemon plist, scheduled
+// task): the launcher root's directories (checkTrustedDirs) and the guard
+// executable with every directory from <root>/versions/ down to it
+// (checkGuardExeTrusted).
+func checkGuardRegistrationTrusted(p Paths, stewardExe string) error {
+	if err := checkTrustedDirs(p); err != nil {
+		return err
+	}
+	return checkGuardExeTrusted(p.Root, stewardExe)
 }

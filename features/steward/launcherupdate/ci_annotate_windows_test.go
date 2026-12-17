@@ -20,12 +20,25 @@ import (
 
 // ciAnnotate prints msg as a workflow error command on GitHub Actions and does
 // nothing elsewhere.
-func ciAnnotate(t testing.TB, msg string) {
+func ciAnnotate(t testing.TB, msg string) { ciCommand(t, "error", msg) }
+
+// ciNotice prints msg as a workflow notice command on GitHub Actions, so an
+// observation a passing test makes is readable from the check run's
+// annotations.
+func ciNotice(t testing.TB, msg string) { ciCommand(t, "notice", msg) }
+
+func ciCommand(t testing.TB, level, msg string) {
+	ciCommandLine(level, t.Name(), t.Name()+": "+msg)
+}
+
+// ciCommandLine prints a workflow command of level (error, notice) with
+// title and msg on GitHub Actions and does nothing elsewhere.
+func ciCommandLine(level, title, msg string) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		return
 	}
 	escape := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
-	fmt.Printf("::error title=%s::%s\n", escape.Replace(strings.NewReplacer(":", "%3A", ",", "%2C").Replace(t.Name())), escape.Replace(t.Name()+": "+msg))
+	fmt.Printf("::%s title=%s::%s\n", level, escape.Replace(strings.NewReplacer(":", "%3A", ",", "%2C").Replace(title)), escape.Replace(msg))
 }
 
 // ciReported holds the tests ciReportOnFailure already registered.
