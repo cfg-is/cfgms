@@ -143,12 +143,12 @@ func ScriptRunStoreContract(t *testing.T, store ScriptRunStore) {
 	require.NoError(t, store.CreateRun(ctx, &ScriptRun{
 		RunID: verRunID, TenantID: verTenant, CreatedAt: verNow, Status: "pending", Kind: ScriptRunKindScript, JobCount: 1,
 		ScriptVersion: "1.2.0", ScriptHash: verHash, ScriptVersionRequested: "1.x",
-		WorkflowExecutionID: "exec-" + suffix, WorkflowName: "script-run.probe",
+		WorkflowExecutionID: "exec-" + suffix, WorkflowName: "script-run-probe",
 	}))
 	verGot, err := store.GetRun(ctx, verRunID)
 	require.NoError(t, err)
 	assert.Equal(t, "exec-"+suffix, verGot.WorkflowExecutionID, "the workflow execution that started the run reads back")
-	assert.Equal(t, "script-run.probe", verGot.WorkflowName)
+	assert.Equal(t, "script-run-probe", verGot.WorkflowName)
 	assert.Equal(t, "1.2.0", verGot.ScriptVersion)
 	assert.Equal(t, verHash, verGot.ScriptHash)
 	assert.Equal(t, "1.x", verGot.ScriptVersionRequested)

@@ -1211,7 +1211,7 @@ paths:
       summary: State of a script version's one-step workflow
       description: >-
         Run now of a library script is a trigger of its published one-step workflow
-        script-run.<id>, version = the script version, whose one script step reads the
+        script-run-<id>, version = the script version, whose one script step reads the
         run inputs targets and param_<name>. Requires workflow:read and script:admin
         (the script library read permission); no tap. The tenant is resolved as on the workflow read routes. state
         is missing, saved, published, stale (the script version changed since the
@@ -1277,7 +1277,9 @@ paths:
       summary: Run a library script on matched stewards
       description: >-
         Creates a run and queues one execution per steward the target selector
-        matches. Requires steward:execute-scripts at strong assurance. The
+        matches. The route is still served, but cfg and the web UI no longer use
+        it: they run a library script now by triggering its one-step workflow
+        script-run-<script id> (POST /workflows/{id}/execute). Requires steward:execute-scripts at strong assurance. The
         optional shell must be one of bash, sh, powershell, pwsh or cmd; any other
         value is rejected with 400 UNSUPPORTED_SHELL. The error message lists the
         allowed shells and never echoes control characters from the submitted
@@ -5571,7 +5573,7 @@ components:
             state:
               type: string
               enum: [missing, saved, published, stale, foreign]
-            workflow_id: {type: string, description: 'script-run.<script id>'}
+            workflow_id: {type: string, description: 'script-run-<script id>'}
             workflow_version: {type: string, description: The script version}
             content_hash: {type: string, description: Canonical hash of the workflow version built from the script version now}
             may_publish: {type: boolean}

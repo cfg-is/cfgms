@@ -34,7 +34,7 @@ func TestBuildScriptRunWorkflow_OneScriptStepReadingTheRunInputs(t *testing.T) {
 	vw, err := BuildScriptRunWorkflow(vs)
 	require.NoError(t, err)
 
-	assert.Equal(t, "script-run.probe", vw.Name)
+	assert.Equal(t, "script-run-probe", vw.Name)
 	assert.Equal(t, ScriptRunWorkflowName("probe"), vw.Name)
 	assert.Equal(t, "1.2.0", vw.Version)
 	assert.Equal(t, "1.2.0", vw.SemanticVersion.String())

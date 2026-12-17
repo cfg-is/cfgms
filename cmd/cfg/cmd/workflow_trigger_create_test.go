@@ -72,7 +72,7 @@ func TestWorkflowTriggerCreate_ScriptSchedule(t *testing.T) {
 	got := c.decoded(t)
 	assert.Equal(t, "nightly-probe", got.Name)
 	assert.Equal(t, trigger.TriggerTypeSchedule, got.Type)
-	assert.Equal(t, "script-run.patch-probe", got.WorkflowName)
+	assert.Equal(t, "script-run-patch-probe", got.WorkflowName)
 	assert.Equal(t, "1.2.0", got.WorkflowVersion)
 	assert.Equal(t, map[string]interface{}{"targets": "tag:web", "param_zone": "eu", "param_note": "a=b"}, got.Variables)
 	require.NotNil(t, got.Schedule)
@@ -81,7 +81,7 @@ func TestWorkflowTriggerCreate_ScriptSchedule(t *testing.T) {
 	assert.Nil(t, got.Scope, "the default scope is the trigger's own tenant")
 
 	for _, want := range []string{`(?m)^Trigger created$`, `(?m)^id:\s+trigger_1$`, `(?m)^type:\s+schedule$`,
-		`(?m)^workflow:\s+script-run\.patch-probe$`, `(?m)^version:\s+1\.2\.0$`, `(?m)^content_hash:\s+sha256:5e1f$`,
+		`(?m)^workflow:\s+script-run-patch-probe$`, `(?m)^version:\s+1\.2\.0$`, `(?m)^content_hash:\s+sha256:5e1f$`,
 		`(?m)^cron:\s+0 2 \* \* \* \(Europe/Berlin\)$`, `(?m)^input:\s+param_note=a=b$`, `(?m)^input:\s+param_zone=eu$`,
 		`(?m)^input:\s+targets=tag:web$`, `(?m)^owner:\s+acct-alice$`, `(?m)^runs_in:\s+own$`, `(?m)^runs_as:\s+owner$`} {
 		assert.Regexp(t, want, out)
@@ -169,8 +169,8 @@ func TestWorkflowTriggerCreate_LocalRefusals(t *testing.T) {
 		{"neither schedule nor event", []string{"--script", "s", "--target", "all"}, "at least one of the flags"},
 		{"workflow and script", []string{"--script", "s", "--workflow", "w", "--cron", "0 2 * * *"}, "none of the others"},
 		{"input with script", []string{"--script", "s", "--target", "all", "--input", "a=1", "--cron", "0 2 * * *"}, "none of the others"},
-		{"one-step workflow targets a tenant", []string{"--workflow", "script-run.x", "--input", "targets=acme-corp/web-01", "--cron", "0 2 * * *"}, "names a tenant"},
-		{"one-step workflow without targets", []string{"--workflow", "script-run.x", "--cron", "0 2 * * *"}, "--target is required"},
+		{"one-step workflow targets a tenant", []string{"--workflow", "script-run-x", "--input", "targets=acme-corp/web-01", "--cron", "0 2 * * *"}, "names a tenant"},
+		{"one-step workflow without targets", []string{"--workflow", "script-run-x", "--cron", "0 2 * * *"}, "--target is required"},
 		{"target with workflow", []string{"--workflow", "w", "--target", "all", "--cron", "0 2 * * *"}, "none of the others"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

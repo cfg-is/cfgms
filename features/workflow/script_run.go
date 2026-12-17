@@ -20,7 +20,7 @@ import (
 // ScriptRunParamInputPrefix + the parameter's name.
 const (
 	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow.
-	ScriptRunWorkflowPrefix = "script-run."
+	ScriptRunWorkflowPrefix = "script-run-"
 	// ScriptRunTargetsInput is the run input holding the device selector, which
 	// selects devices inside the run tenant only.
 	ScriptRunTargetsInput = "targets"

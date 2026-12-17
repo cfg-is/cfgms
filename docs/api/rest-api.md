@@ -915,7 +915,7 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 #### POST /api/v1/runs/script
 
-Runs a library script on the stewards the `target` selector matches. For a tenant-scoped caller the selector matches stewards in the caller's tenant and its descendant tenants; `POST /api/v1/runs/command` resolves its `target` the same way. A selector that matches no steward is refused with `400` `NO_TARGETS_MATCHED` on both routes, and no run is created.
+Runs a library script on the stewards the `target` selector matches. The route is still served, together with `POST /api/v1/automation/runs/{run_id}/scripts` and the retry route `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry`, but neither `cfg` nor the web UI uses `POST /api/v1/runs/script` any more: both run a library script now as a trigger of its one-step workflow (see [Run now of a library script](#run-now-of-a-library-script)). Whether the direct routes are removed is a pending product decision. For a tenant-scoped caller the selector matches stewards in the caller's tenant and its descendant tenants; `POST /api/v1/runs/command` resolves its `target` the same way. A selector that matches no steward is refused with `400` `NO_TARGETS_MATCHED` on both routes, and no run is created.
 
 **Required permission:** `steward:execute-scripts`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
@@ -970,22 +970,22 @@ A run started by the script step of a workflow execution ([Run now of a library 
 
 ### Run now of a library script
 
-Running a library script now is a trigger of a published one-step workflow. The workflow is content: one workflow per library script, named `script-run.<script id>`, with one version per script version, numbered as the script version. Its one `script` step pins that script version and reads the run inputs: `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
+Running a library script now is a trigger of a published one-step workflow. The workflow is content: one workflow per library script, named `script-run-<script id>`, with one version per script version, numbered as the script version. Its one `script` step pins that script version and reads the run inputs: `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
 
 1. Read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
 2. Save the workflow version with `POST` on the same path (a tap).
 3. A person who may publish publishes it with the [publish ceremony](#post-apiv1workflowsidversionsversionpublishbegin) (a passkey tap). The Publication binds the script version and its approval hash.
 4. Set its [permission list](#put-apiv1workflowsidversionsversionpermissions) (a tap, checked against the person setting it).
-5. Run it with [`POST /api/v1/workflows/script-run.<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
-6. Poll `GET /api/v1/workflows/script-run.<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+5. Run it with [`POST /api/v1/workflows/script-run-<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
+6. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
 
 `cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
 
-**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run.<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
-The name prefix `script-run.` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
+The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
 
 The step creates one run record and one job per targeted device through the same code as `POST /api/v1/runs/script`. Every queued command is pinned to the script version and to the workflow version whose list bounds its relay scope: (script version list ∩ workflow version list) ∪ the script basic set, decided at each dispatch. The run is not operator-origin. Parameters with no input value are filled per device as on a direct run: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included, as on a direct run: send no `param_<name>` to let a DNA binding fill it.
 
@@ -1003,7 +1003,7 @@ The step creates one run record and one job per targeted device through the same
 {
   "data": {
     "state": "published",
-    "workflow_id": "script-run.patch-probe",
+    "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
     "content_hash": "<canonical hash of the version built from the script version now>",
     "may_publish": true

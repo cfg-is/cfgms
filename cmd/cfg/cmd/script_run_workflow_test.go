@@ -322,7 +322,7 @@ func TestScriptRunWorkflowPublish_SavesPublishesAndSetsTheList(t *testing.T) {
 	out, err := runRWPublish(t, rwpScript, "--version", rwpVersion, "--authenticator", s.name)
 	require.NoError(t, err, out)
 
-	assert.Contains(t, out, "Saved script-run."+rwpScript+" "+rwpVersion)
+	assert.Contains(t, out, "Saved script-run-"+rwpScript+" "+rwpVersion)
 	assert.Contains(t, out, "Workflow published")
 	assert.Contains(t, out, "Permission list set: steward:read-dna")
 
@@ -346,7 +346,7 @@ func TestScriptRunWorkflowPublish_SavesPublishesAndSetsTheList(t *testing.T) {
 	assert.Equal(t, 2, presenceFinishes)
 	assert.Equal(t, "/api/v1/scripts/"+rwpScript+"/versions/"+rwpVersion+"/run-workflow", presence[0].action.Path)
 	assert.Equal(t, "workflow:write", presence[0].action.PermissionID)
-	assert.Equal(t, "/api/v1/workflows/script-run."+rwpScript+"/versions/"+rwpVersion+"/permissions", presence[1].action.Path)
+	assert.Equal(t, "/api/v1/workflows/script-run-"+rwpScript+"/versions/"+rwpVersion+"/permissions", presence[1].action.Path)
 	assert.Equal(t, http.MethodPut, presence[1].action.Method)
 }
 

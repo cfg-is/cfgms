@@ -22,7 +22,7 @@ import { versionTriggerBody } from '../workflow/useTriggers.ts'
 import { withSessionProbe } from '../test/sessionProbe.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
-const WF_ID = 'script-run.script-1'
+const WF_ID = 'script-run-script-1'
 
 beforeEach(() => {
   vi.stubGlobal('fetch', withSessionProbe(fetchMock))
