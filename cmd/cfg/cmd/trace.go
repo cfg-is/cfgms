@@ -46,7 +46,10 @@ Examples:
   cfg trace abc123def456
 
   # Export trace as JSON
-  cfg trace abc123def456 --url=https://controller.example.com --format=json`,
+  cfg trace abc123def456 --format=json
+
+  # Optional override: name the controller; the command then signs in with the admin bundle
+  cfg trace abc123def456 --url=https://controller.example.com`,
 	Args: cobra.ExactArgs(1),
 	RunE: runTrace,
 }

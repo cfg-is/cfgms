@@ -615,11 +615,13 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	})
 
 	// 6. Agent host: sign in with the software authenticator and run a permitted command.
-	// workflow list requires --url; with --authenticator it must equal the bound URL.
+	// No --url: the controller comes from the authenticator the agent signs in with.
 	bundlePath, noBundle = "", false
 	origWorkflowURL := workflowURL
+	workflowURL = ""
 	t.Cleanup(func() { workflowURL = origWorkflowURL })
-	ran, err := runRoot(t, "--authenticator", journeyAgent, "workflow", "list", "--url", c.base)
+	t.Setenv("CFGMS_API_URL", "")
+	ran, err := runRoot(t, "--authenticator", journeyAgent, "workflow", "list")
 	authenticatorSelection = ""
 	require.NoError(t, err, "cfg --authenticator workflow list: %s", ran.all())
 	assert.Contains(t, ran.stdout, "NAME")
