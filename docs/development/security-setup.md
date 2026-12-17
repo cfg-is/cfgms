@@ -15,8 +15,8 @@ CFGMS uses a multi-layered security scanning approach with four primary tools:
 
 ```bash
 # 1. Install security tools
-./.github/scripts/install-trivy.sh v0.76.2 \
-    bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+./.github/scripts/install-trivy.sh v0.77.0 \
+    c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
 GOTOOLCHAIN="$(go env GOVERSION)" go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
 make install-nancy     # Auto-install Nancy for your platform
@@ -40,14 +40,14 @@ make security-check    # Same as security-scan but optimized for development
 
 Trivy scans for vulnerabilities, secrets, and misconfigurations in the filesystem.
 
-**Pin v0.76.2 (post-CVE-2026-33634 clean release).** NEVER use v0.69.4-v0.69.6 (compromised) and NEVER use `@latest`. The `go install` route is unsupported by Trivy upstream since v0.29.0 and must not be used.
+**Pin v0.77.0 (a clean release after CVE-2026-33634).** NEVER use v0.69.4-v0.69.6 (compromised) and NEVER use `@latest`. The `go install` route is unsupported by Trivy upstream since v0.29.0 and must not be used.
 
 #### Linux / macOS (x86_64 + arm64)
 
 ```bash
 # Recommended: verified install via project helper (SHA-256 pinned)
-./.github/scripts/install-trivy.sh v0.76.2 \
-    bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+./.github/scripts/install-trivy.sh v0.77.0 \
+    c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 ```
 
 The helper refuses any version in the v0.69.4-v0.69.6 compromised range and verifies the SHA-256 of the release archive before extraction. See `docs/runbooks/trivy-rollback.md` for rollback procedure.
@@ -55,7 +55,7 @@ The helper refuses any version in the v0.69.4-v0.69.6 compromised range and veri
 #### macOS (alternative)
 
 ```bash
-# Homebrew (verify version after install matches v0.76.2: trivy --version)
+# Homebrew (verify version after install matches v0.77.0: trivy --version)
 brew install trivy
 ```
 
@@ -63,8 +63,8 @@ brew install trivy
 
 ```powershell
 # Binary download with hash verification
-$version = "v0.76.2"
-$expectedHash = "691f737a7e5566a673c3a74dab9160552ec32101e953b659e5c77443d16dddb6"
+$version = "v0.77.0"
+$expectedHash = "a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb"
 Invoke-WebRequest -Uri "https://github.com/aquasecurity/trivy/releases/download/$version/trivy_$($version.TrimStart('v'))_windows-64bit.zip" -OutFile "trivy.zip"
 $actual = (Get-FileHash trivy.zip -Algorithm SHA256).Hash.ToLower()
 if ($actual -ne $expectedHash) { throw "SHA-256 mismatch: expected $expectedHash, got $actual" }
@@ -425,7 +425,7 @@ make security-check      # Quick security validation for development
 
 Current tool versions (as of v0.3.1):
 
-- **Trivy**: v0.76.2 (pinned — v0.69.4-v0.69.6 compromised per CVE-2026-33634; v0.76.2 is the post-incident clean release. Install via `./.github/scripts/install-trivy.sh`. NEVER use @latest, NEVER use `go install`.)
+- **Trivy**: v0.77.0 (pinned — v0.69.4-v0.69.6 compromised per CVE-2026-33634; v0.77.0 is the pinned clean release. Install via `./.github/scripts/install-trivy.sh`. NEVER use @latest, NEVER use `go install`.)
 - **Nancy**: v2.1.1
 - **gosec**: v2.28.0 (pinned — avoid @latest)
 - **staticcheck**: 2026.2.2 (pinned — avoid @latest)
