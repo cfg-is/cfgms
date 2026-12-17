@@ -143,8 +143,8 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
                   onChange={(e) => patch({ webhookPath: e.target.value })} data-testid="script-trigger-webhook-path" />
               </div>
               <span className="mut" data-testid="script-trigger-webhook-note">
-                A webhook trigger fires only through the controller&apos;s internal webhook handler, which has
-                no external route yet.
+                A webhook trigger can be set up and is tested in-process. Delivering events from outside the
+                controller is a separate epic.
               </span>
             </>
           )}

@@ -62,8 +62,6 @@ var rootReadClassification = map[string]rootReadEntry{
 	"/api/v1/automation/notify-channels":                             {rootReadOwnScope, ""},
 	"/api/v1/automation/runs/{run_id}/executions":                    {rootReadOwnScope, ""},
 	"/api/v1/automation/runs/{run_id}/executions/{exec_id}":          {rootReadOwnScope, ""},
-	"/api/v1/automation/runs/{run_id}/results/{result_run_id}":       {rootReadOwnScope, ""},
-	"/api/v1/automation/runs/{run_id}/results/{result_run_id}/jobs":  {rootReadOwnScope, ""},
 	"/api/v1/automation/runs/{run_id}/scripts":                       {rootReadOwnScope, ""},
 	"/api/v1/automation/runs/{run_id}/stewards":                      {rootReadOwnScope, ""},
 	"/api/v1/automation/runs/{run_id}/stewards/{id}":                 {rootReadOwnScope, ""},

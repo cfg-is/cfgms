@@ -122,7 +122,7 @@ func TestExecutionQueueBasics(t *testing.T) {
 
 	execution := newQueuedExec("exec-001", "script-123")
 
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	depth := queue.GetQueueDepth("device-001")
@@ -163,7 +163,7 @@ func TestExecutionQueueMultipleDevices(t *testing.T) {
 				ScriptRef:   fmt.Sprintf("script-%d-%d", i, j),
 				Shell:       ShellBash,
 			}
-			err := queue.QueueExecution(fmt.Sprintf("device-%03d", i), execution)
+			err := queue.QueueStepExecution(NewStepCapability(), fmt.Sprintf("device-%03d", i), execution)
 			require.NoError(t, err)
 		}
 	}
@@ -208,7 +208,7 @@ func TestExecutionQueueExpiration(t *testing.T) {
 		ExpiresAt:   time.Now().Add(-1 * time.Hour), // already expired
 	}
 
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	// Dequeue should return empty (entry is expired)
@@ -225,7 +225,7 @@ func TestExecutionQueueCancellation(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		// Distinct scripts to avoid dedup
 		execution := newQueuedExec(fmt.Sprintf("exec-%03d", i), fmt.Sprintf("script-%03d", i))
-		err := queue.QueueExecution("device-001", execution)
+		err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 		require.NoError(t, err)
 	}
 
@@ -250,8 +250,8 @@ func TestExecutionQueueActiveEntryState(t *testing.T) {
 	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
 	defer queue.Stop()
 
-	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-a", "script-a")))
-	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-b", "script-b")))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", newQueuedExec("exec-a", "script-a")))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", newQueuedExec("exec-b", "script-b")))
 
 	state, err := queue.ActiveEntryState("device-001", "exec-a")
 	require.NoError(t, err)
@@ -283,7 +283,7 @@ func TestExecutionQueueCancelNonExistent(t *testing.T) {
 	assert.Contains(t, err.Error(), "no queued executions")
 
 	execution := newQueuedExec("exec-001", "script-123")
-	err = queue.QueueExecution("device-001", execution)
+	err = queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	err = queue.CancelExecution("device-001", "exec-999")
@@ -301,7 +301,7 @@ func TestPrepareExecutionForDevice_EnvironmentNeverCarriesAPIKey(t *testing.T) {
 
 	execution := newQueuedExec("exec-001", "script-123")
 	execution.Environment = map[string]string{"TEST_VAR": "test_value"}
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	dequeued, err := queue.DequeueForDevice("device-001")
 	require.NoError(t, err)
@@ -323,13 +323,13 @@ func TestQueueStatistics(t *testing.T) {
 
 	for i := 1; i <= 3; i++ {
 		execution := newQueuedExec(fmt.Sprintf("exec-%03d", i), fmt.Sprintf("script-%03d", i))
-		err := queue.QueueExecution(fmt.Sprintf("device-%03d", i), execution)
+		err := queue.QueueStepExecution(NewStepCapability(), fmt.Sprintf("device-%03d", i), execution)
 		require.NoError(t, err)
 	}
 
 	// Add a second execution to device-001 with a different script
 	execution := newQueuedExec("exec-004", "script-004")
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	stats := queue.GetStatistics()
@@ -363,7 +363,7 @@ func TestListQueuedExecutions(t *testing.T) {
 		for j := 1; j <= 2; j++ {
 			// Distinct scripts to avoid dedup
 			execution := newQueuedExec(fmt.Sprintf("exec-%d-%d", i, j), fmt.Sprintf("script-%d-%d", i, j))
-			err := queue.QueueExecution(fmt.Sprintf("device-%03d", i), execution)
+			err := queue.QueueStepExecution(NewStepCapability(), fmt.Sprintf("device-%03d", i), execution)
 			require.NoError(t, err)
 		}
 	}
@@ -387,7 +387,7 @@ func TestCleanupExpired(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		// Distinct scripts to avoid dedup
 		execution := newQueuedExec(fmt.Sprintf("exec-%03d", i), fmt.Sprintf("script-%03d", i))
-		err := queue.QueueExecution("device-001", execution)
+		err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 		require.NoError(t, err)
 	}
 
@@ -427,7 +427,7 @@ func TestDequeuePartialExpiration(t *testing.T) {
 			execution.ExpiresAt = time.Now().Add(1 * time.Hour)
 		}
 
-		err := queue.QueueExecution("device-001", execution)
+		err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 		require.NoError(t, err)
 	}
 
@@ -449,7 +449,7 @@ func TestQueueExecutionAutoTimestamps(t *testing.T) {
 	execution := newQueuedExec("exec-001", "script-123")
 
 	before := time.Now()
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 	after := time.Now()
 
@@ -471,7 +471,7 @@ func TestPeekReturnsDeepCopy(t *testing.T) {
 
 	execution := newQueuedExec("exec-001", "script-123")
 
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	peeked := queue.PeekForDevice("device-001")
@@ -499,7 +499,7 @@ func TestDurablePersistenceAcrossRestart(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		// Distinct scripts to avoid dedup
 		execution := newQueuedExec(fmt.Sprintf("exec-%03d", i), fmt.Sprintf("script-abc-%03d", i))
-		err := queue1.QueueExecution("device-001", execution)
+		err := queue1.QueueStepExecution(NewStepCapability(), "device-001", execution)
 		require.NoError(t, err)
 	}
 
@@ -535,7 +535,7 @@ func TestDedup(t *testing.T) {
 	}
 
 	// First enqueue succeeds
-	err := queue.QueueExecution("device-001", base)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", base)
 	require.NoError(t, err)
 	assert.Equal(t, 1, queue.GetQueueDepth("device-001"))
 
@@ -547,7 +547,7 @@ func TestDedup(t *testing.T) {
 		Shell:       ShellBash,
 		Parameters:  map[string]string{"key": "value"},
 	}
-	err = queue.QueueExecution("device-001", dup)
+	err = queue.QueueStepExecution(NewStepCapability(), "device-001", dup)
 	require.ErrorIs(t, err, ErrDuplicateExecution, "duplicate enqueue must return ErrDuplicateExecution")
 	assert.Equal(t, 1, queue.GetQueueDepth("device-001"), "duplicate must not add a second entry")
 
@@ -559,7 +559,7 @@ func TestDedup(t *testing.T) {
 		Shell:       ShellBash,
 		Parameters:  map[string]string{"key": "other-value"},
 	}
-	err = queue.QueueExecution("device-001", differentParams)
+	err = queue.QueueStepExecution(NewStepCapability(), "device-001", differentParams)
 	require.NoError(t, err)
 	assert.Equal(t, 2, queue.GetQueueDepth("device-001"), "different params must create distinct execution")
 }
@@ -595,7 +595,7 @@ func TestLatestVersionResolution(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-abc")
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	// Update script to a new version in the repo (simulates script update before device reconnects)
@@ -623,7 +623,7 @@ func TestDispatchedRequeuedOnTimeout(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-xyz")
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	// Dispatch the execution
@@ -660,7 +660,7 @@ func TestRedispatchOnStewardReconnect(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-reconnect")
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	// First connect: dispatch the execution
@@ -686,7 +686,7 @@ func TestCompletionAcknowledgment(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-ack")
-	err := queue.QueueExecution("device-001", execution)
+	err := queue.QueueStepExecution(NewStepCapability(), "device-001", execution)
 	require.NoError(t, err)
 
 	// Dispatch
@@ -720,7 +720,7 @@ func TestFailedCompletionRetained(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-fail")
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	dequeued, err := queue.DequeueForDevice("device-001")
 	require.NoError(t, err)
@@ -746,7 +746,7 @@ func TestAcknowledgeCompletionErrors(t *testing.T) {
 
 	// Queue an execution but don't dispatch it — can't acknowledge a queued entry
 	execution := newQueuedExec("exec-001", "script-err")
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	err = queue.AcknowledgeCompletion("exec-001", "device-001", QueueStateCompleted, nil)
 	assert.Error(t, err, "acknowledging a queued (not dispatched) entry must fail")
@@ -761,7 +761,7 @@ func TestAcknowledgeCompletionInvalidState(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-invalid-state")
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	// Dispatch first
 	_, err := queue.DequeueForDevice("device-001")
@@ -784,7 +784,7 @@ func TestCancelDispatchedEntry(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-cancel-dispatched")
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	// Dispatch the execution
 	dequeued, err := queue.DequeueForDevice("device-001")
@@ -809,7 +809,7 @@ func TestCancelTerminalStateEntry(t *testing.T) {
 	defer queue.Stop()
 
 	execution := newQueuedExec("exec-001", "script-terminal-cancel")
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	// Dispatch and complete
 	_, err := queue.DequeueForDevice("device-001")
@@ -841,7 +841,7 @@ func TestPrepareExecutionForDevice_InlineContentFromMetadata(t *testing.T) {
 			"inline_script_content": inlineBody,
 		},
 	}
-	require.NoError(t, queue.QueueExecution("device-001", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", execution))
 
 	dequeued, err := queue.DequeueForDevice("device-001")
 	require.NoError(t, err)
@@ -869,7 +869,7 @@ func TestPrepareExecutionForDevice_LibraryScriptUnchanged(t *testing.T) {
 	execution.Metadata = map[string]interface{}{
 		"inline_script_content": "echo SHOULD-NOT-BE-USED",
 	}
-	require.NoError(t, queue.QueueExecution("device-002", execution))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-002", execution))
 
 	dequeued, err := queue.DequeueForDevice("device-002")
 	require.NoError(t, err)
@@ -893,7 +893,7 @@ func TestStewardActionEntryRoundTrip(t *testing.T) {
 			Parameters: map[string]string{"grace": "5"}}
 	}
 	enqueue := func(id, verb string) error {
-		return queue.QueueExecution("device-001", &QueuedExecution{
+		return queue.QueueStepExecution(NewStepCapability(), "device-001", &QueuedExecution{
 			ExecutionID: id,
 			Kind:        QueueKindStewardAction,
 			Action:      action(verb),
@@ -954,13 +954,13 @@ func TestInMemoryQueueStoreCancel_NotFoundSentinel(t *testing.T) {
 	assert.True(t, errors.Is(err, business.ErrExecutionQueueEntryNotFound))
 
 	// Device has an active entry but the execution is unknown.
-	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-001", "script-sentinel")))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", newQueuedExec("exec-001", "script-sentinel")))
 	err = queue.CancelExecution("device-001", "exec-unknown")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, business.ErrExecutionQueueEntryNotFound))
 
 	// Completed execution (device also has another active entry, so the entry is found but not cancellable).
-	require.NoError(t, queue.QueueExecution("device-001", newQueuedExec("exec-002", "script-sentinel-2")))
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), "device-001", newQueuedExec("exec-002", "script-sentinel-2")))
 	_, err = queue.DequeueForDevice("device-001")
 	require.NoError(t, err)
 	require.NoError(t, queue.AcknowledgeCompletion("exec-001", "device-001", QueueStateCompleted, nil))

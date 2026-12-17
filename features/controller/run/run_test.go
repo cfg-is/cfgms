@@ -797,7 +797,7 @@ func TestManager_CancelRun_QueueCancelFailureIsReturned(t *testing.T) {
 	job.Status = JobStatusRunning
 	job.ExecutionID = "exec-qfail"
 	require.NoError(t, store.CreateJob(job))
-	require.NoError(t, queue.QueueExecution("dev-alpha", queuedExec("exec-qfail")))
+	require.NoError(t, queue.QueueStepExecution(scriptmodule.NewStepCapability(), "dev-alpha", queuedExec("exec-qfail")))
 
 	err := manager.CancelRun(context.Background(), "run-qfail")
 	require.Error(t, err)
@@ -824,7 +824,7 @@ func TestManager_CancelRun_RetryAfterQueueFailureCompletes(t *testing.T) {
 	j1.Status = JobStatusRunning
 	j1.ExecutionID = "exec-r1"
 	require.NoError(t, store.CreateJob(j1))
-	require.NoError(t, queue.QueueExecution("dev-alpha", queuedExec("exec-r1")))
+	require.NoError(t, queue.QueueStepExecution(scriptmodule.NewStepCapability(), "dev-alpha", queuedExec("exec-r1")))
 
 	require.Error(t, manager.CancelRun(context.Background(), "run-retry"))
 

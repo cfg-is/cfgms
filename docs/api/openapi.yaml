@@ -1272,120 +1272,6 @@ paths:
         '503':
           description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
 
-  /runs/script:
-    post:
-      summary: Run a library script on matched stewards
-      description: >-
-        Creates a run and queues one execution per steward the target selector
-        matches. The route is still served, but cfg and the web UI no longer use
-        it: they run a library script now by triggering its one-step workflow
-        script-run-<script id> (POST /workflows/{id}/execute). Requires steward:execute-scripts at strong assurance. The
-        optional shell must be one of bash, sh, powershell, pwsh or cmd; any other
-        value is rejected with 400 UNSUPPORTED_SHELL. The error message lists the
-        allowed shells and never echoes control characters from the submitted
-        value. A missing script_id is 400 MISSING_SCRIPT_ID. script_version is
-        required and names the exact version to run; there is no latest. An
-        empty or missing script_version is 400 MISSING_SCRIPT_VERSION, and one
-        that is not a single exact version (latest, a leading v, a range, a
-        missing part or build metadata) is 400 INVALID_SCRIPT_VERSION; both are
-        refused after the script_id check and before the shell, target, tenant
-        and library are checked, and nothing is created. The script is read
-        once from the caller's tenant library before the run is created, and the
-        run is pinned to the version read: every matched steward receives exactly
-        that version or nothing. A tenant-scoped caller runs in its own tenant
-        and the tenant query parameter is not read for it. A root-scoped caller
-        names the tenant to run in with the tenant query parameter, through the
-        ADR-025 tenant crossing: the root tenant needs none, a tenant below the
-        root needs an active crossing (otherwise 401 with a WWW-Authenticate
-        tenant-crossing challenge) and an unknown tenant, or one the caller may not act in, is 404
-        TENANT_NOT_FOUND.
-        The run then acts in that tenant: script, privilege metadata, pin and run
-        record, and the selector matches only its devices; an explicit id target
-        outside the tenant's subtree is 403 FORBIDDEN. A root-scoped caller that
-        names no tenant is 400 TENANT_REQUIRED. The run is authorized when it is queued: a crossing that ends before an
-        offline device connects does not withdraw an execution already queued. A script or script_version that
-        does not exist, a stored record that reads back with no metadata or no
-        version, a stored record whose own version is not the one named, or a
-        script_id that cannot name a stored script, is 404 SCRIPT_NOT_FOUND and
-        creates no run. A controller with no script library configured answers
-        503 SERVICE_UNAVAILABLE. So does a library that could not be read: its
-        store failed the read, or a stored version does not parse or fails its
-        integrity check. The message is the generic Script library not
-        available, the cause is logged on the controller only, and no run is
-        created. A run that could not be created after the script was read is
-        500 INTERNAL_ERROR with the generic message Failed to create run.
-      operationId: postRunScript
-      tags:
-        - Steward Actions
-      parameters:
-        - name: tenant
-          in: query
-          required: false
-          description: >-
-            Tenant to run in. Read only for a root-scoped caller; ignored for a
-            tenant-scoped caller. A tenant below the root needs an active tenant
-            crossing.
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [script_id, script_version]
-              properties:
-                target:
-                  type: string
-                  description: Fleet selector
-                script_id:
-                  type: string
-                script_version:
-                  type: string
-                  pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-                  example: 1.2.0
-                  description: >-
-                    Required. The exact library version to run, major.minor.patch
-                    or major.minor.patch-prerelease. Empty or missing is 400
-                    MISSING_SCRIPT_VERSION; any other form (latest, a leading v,
-                    a range, build metadata) is 400 INVALID_SCRIPT_VERSION.
-                shell:
-                  type: string
-                  enum: [bash, sh, powershell, pwsh, cmd]
-                  description: Optional shell override; other values return 400 UNSUPPORTED_SHELL
-                params:
-                  type: object
-                  additionalProperties:
-                    type: string
-      responses:
-        '200':
-          description: Run created; data.run_id identifies it
-        '400':
-          description: >-
-            Refused before anything is created: MISSING_SCRIPT_ID,
-            MISSING_SCRIPT_VERSION (script_version empty or missing),
-            INVALID_SCRIPT_VERSION (script_version is not one exact version),
-            UNSUPPORTED_SHELL, INVALID_TARGET or TENANT_REQUIRED
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: FORBIDDEN; an explicit id target is outside the caller's tenant subtree
-        '404':
-          description: >-
-            SCRIPT_NOT_FOUND (the script or the named version does not exist in
-            the tenant library, the id or version cannot name a stored script, or
-            the stored version reads back with no metadata or no version)
-            or TENANT_NOT_FOUND (the tenant named by a root-scoped caller does not
-            exist or the caller may not act in it)
-        '500':
-          description: INTERNAL_ERROR; the run could not be created after the script was read. The message is the generic Failed to create run
-        '503':
-          description: SERVICE_UNAVAILABLE; the run service or the fleet query is not available, no script library is configured, or the library could not be read (its store failed the read, or a stored version does not parse or fails its integrity check). The message for a library that is missing or could not be read is the generic Script library not available
-
   /runs/{runId}:
     get:
       summary: Get a run
@@ -1395,10 +1281,8 @@ paths:
         tenant scope is a 404. A run of a library script also returns
         script_version (the library version the run is pinned to), script_hash
         (the library's content hash of that version) and
-        script_version_requested (the version the caller of POST /runs/script
-        named; absent on a run under an automation grant and on a run created
-        before the route required a version). A run started by the script step of
-        a workflow execution (run now of a library script) also returns
+        script_version_requested (the version the workflow step names). A library
+        script runs only as a step of a workflow run, so a run of one also returns
         workflow_execution_id and workflow_name. Requires steward:read-scripts; a
         caller without it that holds workflow:read reaches only a run a workflow
         execution started (any other run is a 404).
@@ -3612,60 +3496,6 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /automation/runs/{run_id}/results/{result_run_id}:
-    get:
-      summary: Get a script run this run started
-      description: >-
-        Unknown, another run's and out-of-tenant runs all answer the same 404. Reachable only by an automation grant principal within an open run.
-      operationId: getAutomationRunResult
-      tags:
-        - Automation
-      security:
-        - AutomationGrantAuth: []
-      parameters:
-        - $ref: '#/components/parameters/automationRunId'
-        - name: result_run_id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: The read result, in the standard data envelope
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-
-  /automation/runs/{run_id}/results/{result_run_id}/jobs:
-    get:
-      summary: List the jobs of a script run this run started
-      description: >-
-        Jobs on devices outside exactly the run tenant, and jobs whose device cannot be resolved, are dropped. Unknown, another run's and out-of-tenant runs all answer the same 404. Reachable only by an automation grant principal within an open run.
-      operationId: getAutomationRunResultJobs
-      tags:
-        - Automation
-      security:
-        - AutomationGrantAuth: []
-      parameters:
-        - $ref: '#/components/parameters/automationRunId'
-        - name: result_run_id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: The read result, in the standard data envelope
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-
   /automation/runs/{run_id}/executions:
     get:
       summary: List the workflow executions this run started
@@ -3722,7 +3552,9 @@ paths:
         Lists the scripts the run tenant sees through its library chain (the run
         tenant, then each ancestor up to and including the grant tenant), each
         with its owner tenant and the evaluator's state for its latest version.
-        It never returns script text. Audited as automation.script.list.
+        It never returns script text. Audited as automation.script.list. A grant
+        does not start a script through its run: a library script runs only as a
+        step of a workflow run (POST /automation/runs/{run_id}/workflows/{name}).
       operationId: listAutomationRunScripts
       tags:
         - Automation
@@ -3751,61 +3583,6 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '503':
           description: Authorization data is temporarily unavailable
-    post:
-      summary: Start a pre-approved library script under a run
-      description: >-
-        Starts one library script on devices of the run tenant. The script is
-        resolved once through the run tenant's library chain; that exact version
-        is evaluated, pinned and audited. A pending version (no approval, or no
-        cfgms-preapproved header declaration) is 409 APPROVAL_PENDING and an
-        earlier approved version is never used instead; a denied version is 403
-        CONTENT_NOT_APPROVED. params accepts literal strings for declared
-        parameters only. A target that reaches a device outside the run tenant
-        refuses the whole request (403 TARGET_OUT_OF_TENANT). Every queued command
-        carries a guard reference to the run and grant and is cancelled when the
-        run ends or the grant is revoked or expires. The steward verifies the
-        library script signature against its own trusted keys. Audited as
-        automation.script.run.
-      operationId: startAutomationRunScript
-      tags:
-        - Automation
-      security:
-        - AutomationGrantAuth: []
-      parameters:
-        - $ref: '#/components/parameters/automationRunId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AutomationScriptRunRequest'
-      responses:
-        '201':
-          description: Script run queued
-          content:
-            application/json:
-                schema:
-                  type: object
-                  properties:
-                    data:
-                      $ref: '#/components/schemas/AutomationScriptRun'
-                    timestamp:
-                      type: string
-                      format: date-time
-        '400':
-          description: MISSING_SCRIPT_ID, INVALID_REQUEST, INVALID_VERSION, INVALID_TARGET or PARAM_REFUSED
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: CONTENT_NOT_APPROVED, TARGET_OUT_OF_TENANT or AUTOMATION_RUN_DENIED
-        '404':
-          description: SCRIPT_NOT_FOUND or NO_TARGETS
-        '409':
-          description: APPROVAL_PENDING
-        '422':
-          description: 'TOO_MANY_TARGETS: the target matches more devices than the tenant''s limit'
-        '503':
-          description: A dependency is not wired or authorization data is unavailable
 
   /automation/runs/{run_id}/workflows/{name}:
     post:
@@ -5730,34 +5507,6 @@ components:
           enum: [approved, pending, denied]
         reason: {type: string}
         approval_hash: {type: string}
-    AutomationScriptRunRequest:
-      type: object
-      required: [script_id]
-      properties:
-        target:
-          type: string
-          description: Fleet selector; empty or all means every device of the run tenant
-        script_id: {type: string}
-        version:
-          type: string
-          description: Optional; when empty the latest is resolved once and pinned
-        params:
-          type: object
-          description: Literal string values for declared parameters only
-          additionalProperties:
-            type: string
-    AutomationScriptRun:
-      type: object
-      properties:
-        run_id:
-          type: string
-          description: The result run, readable under /automation/runs/{run_id}/results/{run_id}
-        tenant_id: {type: string}
-        owner_tenant: {type: string}
-        script_id: {type: string}
-        version: {type: string}
-        approval_hash: {type: string}
-        device_count: {type: integer}
     AutomationWorkflowRunRequest:
       type: object
       required: [version]

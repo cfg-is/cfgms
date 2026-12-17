@@ -54,7 +54,7 @@ func dispatchercompletionCharSetup(t *testing.T, execID string, idempotent bool)
 	if idempotent {
 		qe.Metadata["idempotent"] = true
 	}
-	require.NoError(t, q.QueueExecution("device-1", qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", qe))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
 	return &dispatchercompletionCharRun{cp: cp, q: q, manager: manager, runID: runID}

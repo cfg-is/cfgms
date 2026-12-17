@@ -496,8 +496,9 @@ func TestScriptPublish_ContentLimitThroughRouter(t *testing.T) {
 }
 
 // [REQUIRED TEST] A signed script with the automation header, published into the MSP
-// tenant whose policy trusts the key (library mode signed), runs from a grant run.
-func TestScriptPublish_SignedScriptRunsFromGrantRun(t *testing.T) {
+// tenant whose policy trusts the key (library mode signed), is approved for a grant
+// run: its run's script list shows the published version approved.
+func TestScriptPublish_SignedScriptApprovedForGrantRun(t *testing.T) {
 	f := newScriptPublishFixture(t)
 	signer := newEvalSigner(t)
 	f.trustKeys(t, runMSP, signer)
@@ -514,17 +515,6 @@ func TestScriptPublish_SignedScriptRunsFromGrantRun(t *testing.T) {
 	events := f.publishAudit(t, runMSP)
 	require.Len(t, events, 1)
 	assert.Equal(t, true, events[0].Details["signed"])
-
-	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
-	run := f.post(runID, f.runBody("s1", map[string]any{"params": map[string]any{"mode": "a"}}))
-	require.Equal(t, http.StatusCreated, run.Code, run.Body.String())
-	resp := dataOf[AutomationScriptRunResponse](t, run)
-	assert.Equal(t, "1.0.0", resp.Version)
-	assert.Equal(t, pub.ApprovalHash, resp.ApprovalHash)
-	queued := f.queued(f.c1Steward)
-	require.Len(t, queued, 1)
-	assert.Equal(t, "1.0.0", queued[0].Metadata[script.MetaPinVersion])
-	assert.Equal(t, pub.ApprovalHash, queued[0].Metadata[script.MetaPinApprovalHash])
 
 	// Listed in the script library, the approval list and the run's script list.
 	admin := f.operator(runMSP, "script:admin", "automation-approval:read")
@@ -544,31 +534,23 @@ func TestScriptPublish_SignedScriptRunsFromGrantRun(t *testing.T) {
 	}
 	assert.True(t, found, "the published version is in the content-approval list")
 
-	runScripts := f.get(f.runPath(runID, "/scripts"), f.cred)
-	require.Equal(t, http.StatusOK, runScripts.Code, runScripts.Body.String())
-	found = false
-	for _, e := range dataOf[[]AutomationScriptEntry](t, runScripts) {
-		if e.ScriptID == "s1" {
-			found = true
-			assert.Equal(t, ContentDecisionApproved, e.State)
-			assert.Equal(t, runMSP, e.OwnerTenant)
-		}
-	}
-	assert.True(t, found, "the published version is in the run's script list")
+	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
+	entry := f.runScriptEntry(t, runID, "s1")
+	assert.Equal(t, ContentDecisionApproved, entry.State)
+	assert.Equal(t, runMSP, entry.OwnerTenant)
+	assert.Equal(t, "1.0.0", entry.Version)
+	assert.Equal(t, pub.ApprovalHash, entry.ApprovalHash)
 }
 
-// Publishing approves nothing: approve mode still answers APPROVAL_PENDING and signed
-// mode with an untrusted key still refuses.
+// Publishing approves nothing: in approve mode the run's script list shows the
+// published version pending, and in signed mode with an untrusted key not approved.
 func TestScriptPublish_ApprovesNothing(t *testing.T) {
 	t.Run("approve mode", func(t *testing.T) {
 		f := newScriptPublishFixture(t)
 		f.setMode(t, runMSP, ApprovalModeApprove)
 		require.Equal(t, http.StatusCreated, f.publishIn(t, runMSP, publishInput("s1", "1.0.0", requestedBody)).Code)
 		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
-		rec := f.post(runID, f.runBody("s1", nil))
-		assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-		assert.Equal(t, "APPROVAL_PENDING", codeOf(t, rec))
-		f.assertNothingStarted(t)
+		assert.Equal(t, ContentDecisionPending, f.runScriptEntry(t, runID, "s1").State)
 	})
 	t.Run("signed mode, untrusted key", func(t *testing.T) {
 		f := newScriptPublishFixture(t)
@@ -576,11 +558,22 @@ func TestScriptPublish_ApprovesNothing(t *testing.T) {
 		f.setMode(t, runMSP, ApprovalModeSigned)
 		require.Equal(t, http.StatusCreated, f.publishIn(t, runMSP, signedPublishInput(t, newEvalSigner(t), "s1", "1.0.0", requestedBody)).Code)
 		runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
-		rec := f.post(runID, f.runBody("s1", nil))
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-		assert.Equal(t, "CONTENT_NOT_APPROVED", codeOf(t, rec))
-		f.assertNothingStarted(t)
+		assert.NotEqual(t, ContentDecisionApproved, f.runScriptEntry(t, runID, "s1").State)
 	})
+}
+
+// runScriptEntry is the entry for scriptID in the script list of the grant run runID.
+func (f *scriptPublishFixture) runScriptEntry(t *testing.T, runID, scriptID string) AutomationScriptEntry {
+	t.Helper()
+	rec := f.get(f.runPath(runID, "/scripts"), f.cred)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, e := range dataOf[[]AutomationScriptEntry](t, rec) {
+		if e.ScriptID == scriptID {
+			return e
+		}
+	}
+	t.Fatalf("script %q is not in the run's script list", scriptID)
+	return AutomationScriptEntry{}
 }
 
 // writeFailStore is fault injection over the real flat-file config store: every

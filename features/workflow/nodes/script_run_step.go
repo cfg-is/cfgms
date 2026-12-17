@@ -12,14 +12,14 @@ import (
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // A run step is the script step of a script's one-step workflow
 // (workflow.BuildScriptRunWorkflow): its targets and parameter values are run
 // inputs, never content. It starts one script run (RunRecord plus one JobRecord per
-// device) through controllerrun.StartScriptStep, the function a direct run uses, so
-// the run's status, per-device results and cancel are read and acted on through
-// /api/v1/runs/{id} like a direct run's.
+// device) through controllerrun.StartScriptStep, so the run's status, per-device
+// results and cancel are read and acted on through /api/v1/runs/{id}.
 
 // readsRunInputs reports whether the step is a run step.
 func (c *ScriptStepConfig) readsRunInputs() bool {
@@ -67,7 +67,9 @@ func runStepOriginOf(execution *workflow.WorkflowExecution) runStepOrigin {
 	o := runStepOrigin{executionID: execution.ID, workflowName: execution.WorkflowName}
 	if execution.Record != nil {
 		o.startedBy = execution.Record.StartedBy.ID
+		o.recordVersion = execution.Record.Version
 	}
+	o.publishedHash, o.publishedVersion = execution.PublishedContentHash, execution.PublishedVersion
 	return o
 }
 
@@ -207,12 +209,53 @@ func (n *ScriptNode) runStepSpec(vs *script.VersionedScript, devices []fleet.Ste
 	params, bindings map[string]string) controllerrun.ScriptStep {
 	owner, version, approvalHash := n.stepPin(vs)
 	return controllerrun.ScriptStep{
+		Step:    script.NewStepCapability(),
 		Devices: devices, TenantID: n.tenantID, CreatedBy: n.origin.startedBy, Filter: filter,
 		ScriptRef: n.config.ScriptID, Shell: vs.Metadata.Shell,
 		Params: params, ScriptMeta: vs.Metadata, ParamBindings: bindings,
 		Pin: controllerrun.ScriptRunPin{OwnerTenant: owner, Version: version, ApprovalHash: approvalHash,
 			ContentHash: vs.Hash, RequestedVersion: n.config.ScriptVersion, Origin: n.runOrigin},
+		OperatorPrincipal: n.runStepOperatorPrincipal(vs),
 		Workflow: &controllerrun.WorkflowOrigin{ExecutionID: n.origin.executionID, Name: n.origin.workflowName,
 			ListVersion: n.listVersion},
 	}
+}
+
+// runStepOperatorPrincipal is the person a run step records on its queue entries as
+// the operator principal, which the dispatcher sends as the operator-origin marker
+// a locked-down steward accepts. Only a person's run now, started by the caller, of
+// the script's own one-step workflow has one: the run's origin is a person with an
+// account ID, the run is not nested (its record names the version the caller ran,
+// so a parent workflow's call of script-run-X never qualifies), the workflow is
+// named workflow.ScriptRunWorkflowName(script id), and the executing stored version
+// (the version the engine admitted and verified, whether or not a person set a
+// permission list on it) is exactly what workflow.BuildScriptRunWorkflow
+// builds for the pinned script version, compared by canonical hash. A trigger run
+// (a schedule, an event or a trigger's run now), a grant, an API key and every other
+// workflow have none. It is read from the run's recorded origin, never from the run
+// inputs.
+func (n *ScriptNode) runStepOperatorPrincipal(vs *script.VersionedScript) string {
+	origin := n.runOrigin
+	if origin.Kind != business.RunOriginPerson || origin.ID == "" || !n.isTopLevelScriptRunWorkflow(vs) {
+		return ""
+	}
+	return origin.ID
+}
+
+// isTopLevelScriptRunWorkflow reports whether the run is a caller-started run of
+// exactly the stored script-run workflow of the pinned script version.
+func (n *ScriptNode) isTopLevelScriptRunWorkflow(vs *script.VersionedScript) bool {
+	scriptID := n.config.ScriptID
+	switch {
+	case scriptID == "" || n.origin.workflowName != workflow.ScriptRunWorkflowName(scriptID),
+		n.origin.recordVersion == "", n.origin.publishedHash == "", vs == nil || vs.Metadata == nil:
+		return false
+	}
+	built, err := workflow.BuildScriptRunWorkflow(vs)
+	if err != nil || vs.Metadata.ID != scriptID {
+		return false
+	}
+	hash, err := workflow.CanonicalWorkflowHash(built)
+	return err == nil && n.origin.publishedHash == hash &&
+		n.origin.publishedVersion == built.Version && n.origin.recordVersion == built.Version
 }

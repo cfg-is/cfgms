@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
@@ -232,12 +231,6 @@ func TestScriptVersionPermissions_DamagedRecordFailsClosed(t *testing.T) {
 		assert.True(t, final)
 		assert.Equal(t, script.ReasonScopeDamaged, reason)
 	}
-
-	rr := httptest.NewRecorder()
-	req := withPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/runs/script", nil), runPrincipal("op", nil, permsMSP))
-	_, ok := f.srv.runScriptPermissions(rr, req, permsMSP, vs)
-	assert.False(t, ok)
-	assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
 
 	rec = f.put(t, person("admin-m", permsMSP, permRead), "s1", "1.0.0", permsBody(t, hash, 0, permRead))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())

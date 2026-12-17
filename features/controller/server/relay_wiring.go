@@ -41,6 +41,5 @@ func (s *Server) newRelayHandler(runManager *controllerrun.Manager) *api.RelayHa
 	h.SetTermSource(s.relaySources.terms)
 	h.SetRunPermissionFilter(s.httpServer)
 	h.SetRunOriginChecker(s.httpServer)
-	h.SetRelayOriginSource(s.jobDispatcher)
 	return h
 }

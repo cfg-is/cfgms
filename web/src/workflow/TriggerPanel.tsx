@@ -711,8 +711,8 @@ export default function TriggerPanel({
             )}
             {form.type === 'webhook' && (
               <span className="mut" data-testid="trigger-webhook-note">
-                A webhook trigger fires only through the controller&apos;s internal webhook handler, which has
-                no external route yet.
+                A webhook trigger can be set up and is tested in-process. Delivering events from outside the
+                controller is a separate epic.
               </span>
             )}
           </div>

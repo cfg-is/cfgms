@@ -4,6 +4,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +17,7 @@ import (
 // workflowStep is a complete script step of a workflow execution on rollbackDevices.
 func workflowStep() ScriptStep {
 	return ScriptStep{
+		Step:      scriptmodule.NewStepCapability(),
 		Devices:   rollbackDevices(),
 		TenantID:  "t",
 		CreatedBy: "alice",
@@ -31,10 +33,9 @@ func workflowStep() ScriptStep {
 	}
 }
 
-// A workflow script step creates one run record and one job per device through the
-// same code path as a direct run: each queue entry carries the run and job ids, the
-// script version pin and the workflow version whose list bounds the relay scope. It
-// is not an operator run.
+// A workflow script step creates one run record and one job per device: each queue
+// entry carries the run and job ids, the script version pin and the workflow
+// version whose list bounds the relay scope. It is not an operator run.
 func TestStartScriptStep_WorkflowStepCreatesRunAndJobsPinnedToTheStep(t *testing.T) {
 	ctx := context.Background()
 	manager := newTestSynthesisManager(t)
@@ -79,13 +80,18 @@ func TestStartScriptStep_WorkflowStepCreatesRunAndJobsPinnedToTheStep(t *testing
 	}
 }
 
+// A step without the step capability or a workflow execution is refused with
+// ErrLibraryScriptNeedsStep (one way in, Epic #6900); an incomplete pin is refused
+// too. Nothing is created or queued.
 func TestStartScriptStep_RefusesAMalformedStepWithNothingCreated(t *testing.T) {
-	for name, mutate := range map[string]func(*ScriptStep){
-		"no execution id":         func(s *ScriptStep) { s.Workflow.ExecutionID = "" },
-		"guarded":                 func(s *ScriptStep) { s.Pin.GuardRunID, s.Pin.GuardGrantID = "r", "g" },
-		"queued api scope":        func(s *ScriptStep) { s.RequiredAPIScope = []string{"steward:list"} },
-		"incomplete pin":          func(s *ScriptStep) { s.Pin.ApprovalHash = "" },
-		"half guard, no workflow": func(s *ScriptStep) { s.Workflow = nil; s.Pin.GuardRunID = "r" },
+	for name, tc := range map[string]struct {
+		mutate    func(*ScriptStep)
+		needsStep bool
+	}{
+		"no step capability": {func(s *ScriptStep) { s.Step = scriptmodule.StepCapability{} }, true},
+		"no workflow":        {func(s *ScriptStep) { s.Workflow = nil }, true},
+		"no execution id":    {func(s *ScriptStep) { s.Workflow.ExecutionID = "" }, true},
+		"incomplete pin":     {func(s *ScriptStep) { s.Pin.ApprovalHash = "" }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			manager := newTestSynthesisManager(t)
@@ -93,9 +99,10 @@ func TestStartScriptStep_RefusesAMalformedStepWithNothingCreated(t *testing.T) {
 			step := workflowStep()
 			wf := *step.Workflow
 			step.Workflow = &wf
-			mutate(&step)
+			tc.mutate(&step)
 			_, err := StartScriptStep(context.Background(), manager, queue, step)
 			require.Error(t, err)
+			assert.Equal(t, tc.needsStep, errors.Is(err, scriptmodule.ErrLibraryScriptNeedsStep), "%v", err)
 			runs, lerr := manager.store.ListRuns("t", 10, 0)
 			require.NoError(t, lerr)
 			assert.Empty(t, runs)
@@ -120,4 +127,108 @@ func TestRunStore_WorkflowOriginRoundTrips(t *testing.T) {
 	back := fromBusinessRun(b)
 	assert.Equal(t, "exec-9", back.WorkflowExecutionID)
 	assert.Equal(t, "script-run-s9", back.WorkflowName)
+}
+
+// Each device's parameters resolve from its own DNA, with the step's literal values
+// taking priority, and an idempotent script's entries say so.
+func TestStartScriptStep_ResolvesParamsPerDeviceAndMarksIdempotent(t *testing.T) {
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	step := workflowStep()
+	step.Devices = []fleet.StewardResult{
+		{ID: "device-linux", TenantID: "t", DNAAttributes: map[string]string{"device.os": "linux"}},
+		{ID: "device-windows", TenantID: "t", DNAAttributes: map[string]string{"device.os": "windows"}},
+	}
+	step.Params = map[string]string{"env": "prod"}
+	step.ScriptMeta = &scriptmodule.ScriptMetadata{
+		ID: "s1", Name: "s1", Version: &scriptmodule.Version{Major: 1}, Shell: scriptmodule.ShellBash,
+		Platform: []string{"linux", "windows"}, Idempotent: true,
+		Parameters: []scriptmodule.ScriptParameter{
+			{Name: "os", Type: "string", DNAPath: "device.os"},
+			{Name: "env", Type: "string", Required: true},
+		},
+	}
+
+	_, err := StartScriptStep(context.Background(), manager, queue, step)
+	require.NoError(t, err)
+
+	for dev, os := range map[string]string{"device-linux": "linux", "device-windows": "windows"} {
+		queued := queue.PeekForDevice(dev)
+		require.Len(t, queued, 1)
+		assert.Equal(t, os, queued[0].Parameters["os"])
+		assert.Equal(t, "prod", queued[0].Parameters["env"])
+		assert.Equal(t, true, queued[0].Metadata["idempotent"])
+	}
+}
+
+// A device whose parameters cannot be resolved refuses the step before anything is
+// created or queued.
+func TestStartScriptStep_ResolveFailureCreatesNothing(t *testing.T) {
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	step := workflowStep()
+	step.Params = nil
+	step.ScriptMeta = &scriptmodule.ScriptMetadata{Parameters: []scriptmodule.ScriptParameter{
+		{Name: "os", Required: true, DNAPath: "os.name"},
+	}}
+
+	_, err := StartScriptStep(context.Background(), manager, queue, step)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "device-002")
+
+	runs, lerr := manager.store.ListRuns("t", 10, 0)
+	require.NoError(t, lerr)
+	assert.Empty(t, runs, "no run may be created")
+	assert.Empty(t, queue.PeekForDevice("device-001"), "nothing may be queued for the first device")
+	assert.Empty(t, queue.PeekForDevice("device-002"))
+}
+
+func TestStartScriptStep_EnqueueFailureRollsBack(t *testing.T) {
+	manager := newTestSynthesisManager(t)
+	queue := newFailingQueue(2)
+
+	_, err := StartScriptStep(context.Background(), manager, queue, workflowStep())
+	assertRolledBack(t, manager, queue, err)
+}
+
+// Two runs of the same script and parameters for one device, pinned to different
+// versions, are separate executions: both stay queued and each job record names
+// the version its own queue entry delivers. The identical pin is de-duplicated.
+func TestStartScriptStep_DifferentPinnedVersionsAreNotDeduplicated(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	stepFor := func(pin ScriptRunPin) ScriptStep {
+		step := workflowStep()
+		step.Devices = []fleet.StewardResult{{ID: "device-001", TenantID: "t"}}
+		step.Pin = pin
+		return step
+	}
+	pinV1 := ScriptRunPin{OwnerTenant: "t", Version: "1.0.0", ApprovalHash: "approval-v1", ContentHash: "content-v1"}
+	pinV2 := ScriptRunPin{OwnerTenant: "t", Version: "1.1.0", ApprovalHash: "approval-v2", ContentHash: "content-v2"}
+
+	runs := map[string]ScriptRunPin{}
+	for _, pin := range []ScriptRunPin{pinV1, pinV2} {
+		runID, err := StartScriptStep(ctx, manager, queue, stepFor(pin))
+		require.NoError(t, err)
+		runs[runID] = pin
+	}
+	require.Equal(t, 2, queue.GetQueueDepth("device-001"))
+
+	byExecution := map[string]string{}
+	for _, e := range queue.PeekForDevice("device-001") {
+		byExecution[e.ExecutionID], _ = e.Metadata[scriptmodule.MetaPinVersion].(string)
+	}
+	for runID, pin := range runs {
+		jobs, err := manager.ListRunJobs(ctx, runID)
+		require.NoError(t, err)
+		require.Len(t, jobs, 1)
+		assert.Equal(t, pin.Version, jobs[0].ScriptVersion)
+		assert.Equal(t, pin.ContentHash, jobs[0].ScriptHash)
+		assert.Equal(t, pin.Version, byExecution[jobs[0].ExecutionID], "the entry of this job delivers the version the job names")
+	}
+
+	_, err := StartScriptStep(ctx, manager, queue, stepFor(pinV1))
+	require.NoError(t, err)
+	assert.Equal(t, 2, queue.GetQueueDepth("device-001"))
 }

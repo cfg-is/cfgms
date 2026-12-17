@@ -51,7 +51,7 @@ type configPushRequest struct {
 // fan-out to matched stewards via commandPublisher, and returns 202 Accepted.
 func (s *Server) handleConfigPush(w http.ResponseWriter, r *http.Request) {
 	// Require an authenticated principal, routed through the same assurance and
-	// empty-tenant guard as handleGetJob/handleCreateJob/handlePostRunScript/
+	// empty-tenant guard as handleGetJob/handleCreateJob/
 	// handlePostRunCommand (Issue #4335), rather than a separate ad hoc check: a
 	// machine principal with no tenant is rejected here too.
 	principal, tenantID, ok := s.authRunAccess(w, r)
@@ -449,7 +449,7 @@ func (s *Server) handleGetConfigPush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Routed through the same assurance and empty-tenant guard as
-	// handleGetJob/handleCreateJob/handlePostRunScript/handlePostRunCommand
+	// handleGetJob/handleCreateJob/handlePostRunCommand
 	// (Issue #4335), rather than a separate ad hoc check.
 	_, _, ok := s.authRunAccess(w, r)
 	if !ok {

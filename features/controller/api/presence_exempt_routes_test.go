@@ -41,7 +41,6 @@ type exemptCase struct {
 }
 
 var exemptCases = []exemptCase{
-	{http.MethodPost, "/api/v1/runs/script", "/api/v1/runs/script", "steward:execute-scripts", "steward", "execute-scripts", true},
 	{http.MethodPut, "/api/v1/scripts/{id}/privilege", "/api/v1/scripts/s1/privilege", "script:admin", "script", "admin", true},
 	{http.MethodDelete, "/api/v1/runs/{run_id}", "/api/v1/runs/r1", "steward:execute-scripts", "steward", "execute-scripts", false},
 	{http.MethodPost, "/api/v1/runs/command", "/api/v1/runs/command", "steward:execute-scripts", "steward", "execute-scripts", false},
@@ -135,12 +134,13 @@ func TestPresenceExemptRoutes_BoundTokensPass(t *testing.T) {
 
 func TestPresenceExemptRoutes_BoundTokenForOtherRouteRefused(t *testing.T) {
 	server := setupTestServer(t)
-	other := newExemptRequest(exemptCases[0])
-	token := mintPresenceTokenFor(t, server, "presence-admin", other, "steward:execute-scripts")
+	gated, other := exemptCases[0], exemptCases[1]
+	require.True(t, gated.gated)
+	token := mintPresenceTokenFor(t, server, "presence-admin", newExemptRequest(other), other.permission)
 
-	req := newExemptRequest(exemptCases[1])
+	req := newExemptRequest(gated)
 	req.Header.Set(presenceTokenHeader, token)
-	rec := serveOnRoute(server, exemptCases[1].method, exemptCases[1].template, "script", "admin", presenceOK, req)
+	rec := serveOnRoute(server, gated.method, gated.template, gated.resource, gated.action, presenceOK, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }
 

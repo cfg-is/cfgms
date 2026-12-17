@@ -10,12 +10,10 @@ import (
 
 	"github.com/gorilla/mux"
 
-	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
-// The automation read routes (ADR-036 section 3) let a grant read stewards, DNA and
-// the runs and jobs its own run started. Each is a thin wrapper that runs behind
+// The automation read routes (ADR-036 section 3) let a grant read stewards and DNA. Each is a thin wrapper that runs behind
 // requireAutomationRun, which has already fixed the tenant, and then calls the
 // existing read handler, so no query logic is copied here.
 //
@@ -23,10 +21,6 @@ import (
 // to exactly one tenant, so each wrapper adds the exact-tenant decision (runTenantOnly)
 // around the handler: a device in a descendant tenant is refused before a by-ID read
 // and dropped from a list. Nothing here widens what the handlers return.
-
-// automationArtifactKindRun is the artifact kind under which a run records the runs
-// it started.
-const automationArtifactKindRun = "run"
 
 // bufferedResponse captures what a handler writes so the wrapper can narrow it
 // before it reaches the client.
@@ -178,85 +172,4 @@ func (s *Server) handleAutomationGetStewardDNA(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.handleGetStewardDNA(w, r)
-}
-
-// admitAutomationResultRun admits a read of the result run named in the path only when
-// this run started it and the run record sits in exactly the run tenant. Unknown, other
-// runs' and out-of-tenant runs all answer the same 404, so the response is no existence
-// oracle. On success it returns the request with {run_id} set to the result run id, the
-// variable the existing run handlers read.
-func (s *Server) admitAutomationResultRun(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
-	run := automationRunFromContext(r.Context())
-	runStore := s.automationRunStore()
-	if run == nil || runStore == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"Authorization data is temporarily unavailable", "SERVICE_UNAVAILABLE")
-		return nil, false
-	}
-	resultRunID := mux.Vars(r)["result_run_id"]
-	notFound := func() { s.writeErrorResponse(w, http.StatusNotFound, "Run not found", "NOT_FOUND") }
-	started, err := runStore.HasArtifact(r.Context(), run.ID, automationArtifactKindRun, resultRunID)
-	if err != nil {
-		s.writeAutomationUnavailable(w, "Automation artifact lookup failed", err)
-		return nil, false
-	}
-	if !started {
-		notFound()
-		return nil, false
-	}
-	if s.runManager != nil {
-		if rec, err := s.runManager.GetRun(r.Context(), resultRunID); err == nil && !runTenantOnly(run.TenantID, rec.TenantID) {
-			notFound()
-			return nil, false
-		}
-	}
-	vars := map[string]string{}
-	for k, v := range mux.Vars(r) {
-		vars[k] = v
-	}
-	vars["run_id"] = resultRunID
-	return mux.SetURLVars(r, vars), true
-}
-
-// handleAutomationGetResultRun serves GET .../results/{result_run_id}: handleGetRun
-// for a run this run started.
-func (s *Server) handleAutomationGetResultRun(w http.ResponseWriter, r *http.Request) {
-	inner, ok := s.admitAutomationResultRun(w, r)
-	if !ok {
-		return
-	}
-	s.handleGetRun(w, inner)
-}
-
-// handleAutomationGetResultRunJobs serves GET .../results/{result_run_id}/jobs:
-// handleGetRunJobs for a run this run started, with every job whose device is not in
-// exactly the run tenant dropped (an unresolvable device is dropped too).
-func (s *Server) handleAutomationGetResultRunJobs(w http.ResponseWriter, r *http.Request) {
-	inner, ok := s.admitAutomationResultRun(w, r)
-	if !ok {
-		return
-	}
-	run := automationRunFromContext(r.Context())
-	buf := newBufferedResponse()
-	s.handleGetRunJobs(buf, inner)
-	if !buf.ok() {
-		buf.replay(w)
-		return
-	}
-	var rows []json.RawMessage
-	if err := buf.data(&rows); err != nil {
-		s.writeAutomationReadFailure(w, "Automation job list could not be decoded", err)
-		return
-	}
-	kept := make([]json.RawMessage, 0, len(rows))
-	for _, row := range rows {
-		var job controllerrun.JobRecord
-		if json.Unmarshal(row, &job) != nil {
-			continue
-		}
-		if tenant, found := s.automationStewardTenant(r.Context(), job.DeviceID); found && runTenantOnly(run.TenantID, tenant) {
-			kept = append(kept, row)
-		}
-	}
-	s.writeSuccessResponse(w, kept)
 }

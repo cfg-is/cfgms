@@ -8,6 +8,7 @@ import (
 	"github.com/gorilla/mux"
 )
 
+//duplication:justified features/controller/api/routes_registration_tokens.go -- sanctioned RegisterRoutes seam, one file per resource
 func init() { RegisterRoutes(registerStewardRoutes) }
 
 // registerStewardRoutes registers all routes on the /stewards subrouter.
@@ -40,7 +41,6 @@ func registerStewardRoutes(s *Server, api *mux.Router) {
 	// Script management endpoints
 	stewards.Handle("/{id}/scripts/executions", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptExecutions))).Methods("GET")
 	stewards.Handle("/{id}/scripts/executions/{execution_id}", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptExecution))).Methods("GET")
-	stewards.Handle("/{id}/scripts/executions/{execution_id}/retry", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handlePostScriptRetry))).Methods("POST")
 	stewards.Handle("/{id}/scripts/metrics", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptMetrics))).Methods("GET")
 	stewards.Handle("/{id}/scripts/status", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptStatus))).Methods("GET")
 

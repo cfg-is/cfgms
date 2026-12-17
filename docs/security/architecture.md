@@ -384,7 +384,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `module:reject` | `POST /api/v1/modules/approvals/{address}/reject` | — | `403` |
 | `publisher-trust:add` | _(no route is registered for this permission)_ | — | `403` |
 | `osquery:execute` | `POST /api/v1/osquery/query` | — | `403` |
-| `steward:execute-scripts` | `POST /api/v1/runs/script`, `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` | `POST /api/v1/runs/command`, `DELETE /api/v1/runs/{run_id}` | `403` |
+| `steward:execute-scripts` | _(none: a library script runs only as a workflow step, Epic #6900)_ | `POST /api/v1/runs/command`, `DELETE /api/v1/runs/{run_id}` | `403` |
 | `script:admin` | `PUT /api/v1/scripts/{id}/privilege`, `PUT /api/v1/scripts/{id}/versions/{version}/permissions` | `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}`, `GET /api/v1/scripts/{id}/versions/{version}/permissions`, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` | `403` |
 | `script:publish` | `POST /api/v1/scripts`, `POST /api/v1/scripts/{id}/versions` | — | `403` |
 | `hyperv-profile:create` | `POST /api/v1/hyperv/profiles` | — | `403` |

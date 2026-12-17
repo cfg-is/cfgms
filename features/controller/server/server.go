@@ -3268,7 +3268,7 @@ type workflowScriptDeps struct {
 	// FireAuditor records trigger.fire for every fire (api.Server.AuditTriggerFire).
 	FireAuditor workflowtrigger.FireAuditor
 	// ParamBindings reads the admin DNA bindings of a library script's parameters
-	// (api.Server.ScriptParamBindings), the same record a direct run reads. When nil
+	// (api.Server.ScriptParamBindings). When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
 	// ContentPermissions reads the permission list a person set on a workflow version
@@ -3276,8 +3276,8 @@ type workflowScriptDeps struct {
 	// resume and runs a step only when its permission is on the list. When nil every
 	// run follows the received rule: script steps and control flow only.
 	ContentPermissions workflow.ContentPermissionLookup
-	// Runs records the run a script's one-step workflow starts (its run step), the
-	// run manager a direct run uses. When nil such a step refuses to run.
+	// Runs records the run a script's one-step workflow starts (its run step). When
+	// nil such a step refuses to run.
 	Runs *controllerrun.Manager
 }
 

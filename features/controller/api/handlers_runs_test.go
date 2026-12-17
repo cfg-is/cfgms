@@ -323,7 +323,7 @@ func withEnvelopeFields(body map[string]interface{}, envelopeFields map[string]i
 // runPrincipal returns a Strong-assurance principal holding exactly the given
 // permissions, for the given tenant. steward:execute-scripts requires
 // AssuranceStrong as of Issue #3687, so a Machine-assurance API-key principal can
-// no longer reach POST/DELETE /runs/* — postRunScript, postRunCommand and deleteRun
+// no longer reach POST/DELETE /runs/* — postRunCommand and deleteRun
 // present this principal through requirePermission directly instead of X-API-Key.
 // Strong assurance is safe to use unconditionally here even for negative-permission
 // tests: hasPermission is checked before the assurance floor, so a principal missing
@@ -332,17 +332,41 @@ func runPrincipal(id string, perms []string, tenantID string) *Principal {
 	return &Principal{ID: id, Assurance: session.AssuranceStrong, Permissions: perms, TenantID: tenantID, AccountBound: true}
 }
 
-// postRunScript sends POST /api/v1/runs/script through the same
-// requirePermission("steward","execute-scripts") gate routes_runs.go registers.
-func postRunScript(t *testing.T, server *Server, principal *Principal, body interface{}) *httptest.ResponseRecorder {
+// startStepRun starts a run of version 1.0.0 of the stored script scriptID on every
+// steward the server's fleet query returns, in tenantID, as the script step of a
+// workflow execution does: the one way a library script is queued (Epic #6900). It
+// returns the run id.
+func startStepRun(t *testing.T, server *Server, tenantID, createdBy, scriptID string) string {
 	t.Helper()
-	b, err := json.Marshal(body)
+	resolver, ok := server.scriptRepo.(scriptmodule.TenantScriptResolver)
+	require.True(t, ok)
+	vs, err := resolver.GetForTenant(tenantID, scriptID, "1.0.0")
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/runs/script", bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	req = withPrincipal(req, principal)
-	req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, principal.ID, req, "steward:execute-scripts"))
-	return serveOnRoute(server, http.MethodPost, "/api/v1/runs/script", "steward", "execute-scripts", http.HandlerFunc(server.handlePostRunScript), req)
+	devices, err := server.fleetQuery.Search(context.Background(), fleet.Filter{TenantID: tenantID})
+	require.NoError(t, err)
+	runID, err := controllerrun.StartScriptStep(context.Background(), server.runManager, server.runExecutionQueue, controllerrun.ScriptStep{
+		Step: scriptmodule.NewStepCapability(), Devices: devices, TenantID: tenantID, CreatedBy: createdBy,
+		ScriptRef: scriptID, Shell: vs.Metadata.Shell,
+		Pin: controllerrun.ScriptRunPin{OwnerTenant: tenantID, Version: "1.0.0",
+			ApprovalHash: scriptmodule.ScriptApprovalHash(tenantID, vs), ContentHash: vs.Hash},
+		Workflow: &controllerrun.WorkflowOrigin{ExecutionID: "exec-" + scriptID, Name: "script-run-" + scriptID},
+	})
+	require.NoError(t, err)
+	return runID
+}
+
+// readRunScriptAs reads the version body names (script_id, script_version) from
+// pinTenant's library through readRunScript, as a script's run-workflow route does.
+// The recorder holds the refusal, or 200 when the version was read.
+func readRunScriptAs(t *testing.T, server *Server, body map[string]interface{}) *httptest.ResponseRecorder {
+	t.Helper()
+	id, _ := body["script_id"].(string)
+	version, _ := body["script_version"].(string)
+	rec := httptest.NewRecorder()
+	if _, ok := server.readRunScript(rec, pinTenant, &runScriptRef{ScriptID: id, ScriptVersion: version}); ok {
+		rec.WriteHeader(http.StatusOK)
+	}
+	return rec
 }
 
 // postRunCommand sends POST /api/v1/runs/command through the same
@@ -390,79 +414,6 @@ func deleteRun(t *testing.T, server *Server, principal *Principal, runID string)
 }
 
 // ---- [REQUIRED TEST] POST /api/v1/runs/script fan-out ----------------------
-
-// TestPostRunScript_TwoStewardFanout verifies that POST /api/v1/runs/script with
-// two matching stewards creates exactly two JobRecords and two QueuedExecutions,
-// each carrying workflow_run_id in metadata. This is the primary AC test.
-func TestPostRunScript_TwoStewardFanout(t *testing.T) {
-	stewards := []fleet.StewardResult{
-		{ID: "steward-001", TenantID: "test-tenant"},
-		{ID: "steward-002", TenantID: "test-tenant"},
-	}
-	server, manager, queue := setupRunServer(t, stewards)
-	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
-	storeRunScript(t, server, "test-tenant", "deploy", "1.0.0", "echo deploy\n", scriptmodule.ScriptParameter{Name: "env", Type: "string"})
-
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "deploy",
-		"script_version": "1.0.0",
-		"params":         map[string]string{"env": "prod"},
-	})
-	require.Equal(t, http.StatusOK, rec.Code, "expected 200 OK, body: %s", rec.Body.String())
-
-	var resp APIResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	data, ok := resp.Data.(map[string]interface{})
-	require.True(t, ok, "response data must be an object")
-	runID, ok := data["run_id"].(string)
-	require.True(t, ok && runID != "", "response must contain a non-empty run_id")
-
-	// Two JobRecords must exist, one per steward
-	jobs, err := manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	require.Len(t, jobs, 2, "must have two job records — one per matched steward")
-
-	deviceIDs := map[string]bool{}
-	for _, j := range jobs {
-		assert.Equal(t, runID, j.RunID)
-		assert.NotEmpty(t, j.ExecutionID, "each job must have a pre-assigned execution_id")
-		deviceIDs[j.DeviceID] = true
-	}
-	assert.True(t, deviceIDs["steward-001"], "job for steward-001 must exist")
-	assert.True(t, deviceIDs["steward-002"], "job for steward-002 must exist")
-
-	// Two QueuedExecutions must exist, each with workflow_run_id in metadata
-	exec1 := queue.PeekForDevice("steward-001")
-	exec2 := queue.PeekForDevice("steward-002")
-	require.Len(t, exec1, 1, "steward-001 must have one queued execution")
-	require.Len(t, exec2, 1, "steward-002 must have one queued execution")
-
-	for _, e := range []*scriptmodule.QueuedExecution{exec1[0], exec2[0]} {
-		assert.Equal(t, runID, e.Metadata["workflow_run_id"],
-			"queued execution must carry workflow_run_id")
-		assert.NotEmpty(t, e.Metadata["job_id"], "queued execution must carry job_id")
-	}
-}
-
-// TestPostRunScript_CrossTenantExplicitID_Forbidden is the [REQUIRED TEST] for
-// Issue #4335: a tenant A caller cannot re-run a script against a tenant B
-// steward by naming it explicitly via an id: selector.
-func TestPostRunScript_CrossTenantExplicitID_Forbidden(t *testing.T) {
-	stewards := []fleet.StewardResult{
-		{ID: "steward-tenant-b", TenantID: "tenant-b"},
-	}
-	server, _, _ := setupRunServer(t, stewards)
-	execPrincipal := runPrincipal("exec-caller-a", []string{"steward:execute-scripts"}, "tenant-a")
-
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "id:steward-tenant-b",
-		"script_id":      "scripts/deploy.sh",
-		"script_version": "1.0.0",
-	})
-	assert.Equal(t, http.StatusForbidden, rec.Code,
-		"tenant-a caller must not be able to run a script against tenant-b's steward: %s", rec.Body.String())
-}
 
 // ---- [REQUIRED TEST] admin mTLS (empty-tenant) run dispatch (Issue #1990) ---
 
@@ -532,21 +483,6 @@ func TestRunCommandRequiresAndPreservesOperatorSignature(t *testing.T) {
 		"nonce must be forwarded to the steward unmodified")
 	assert.Equal(t, envelopeFields["expires_at"], queued[0].Metadata["expires_at"],
 		"expires_at must be forwarded to the steward unmodified")
-}
-
-// TestRunScript_AdminMTLSEmptyTenant_NotUnauthorized is the same guard for run-script.
-func TestRunScript_AdminMTLSEmptyTenant_NotUnauthorized(t *testing.T) {
-	stewards := []fleet.StewardResult{{ID: "steward-1", TenantID: "infra-hyperv"}}
-	server, _, _ := setupRunServer(t, stewards)
-
-	body := map[string]interface{}{"target": "all", "script_id": "scripts/check.sh", "script_version": "1.0.0"}
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		signingAdminPrincipal(), body)
-
-	require.NotEqual(t, http.StatusUnauthorized, rec.Code,
-		"admin mTLS principal (empty tenant) must not be rejected; body: %s", rec.Body.String())
-	assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
-	assert.Equal(t, "TENANT_REQUIRED", codeOf(t, rec))
 }
 
 // TestRunCommand_NonAdminEmptyTenant_StillUnauthorized guards against regression:
@@ -706,16 +642,7 @@ func TestGetRunJobs_ReturnsCorrectDeviceAndExecutionIDs(t *testing.T) {
 	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
 
 	// Create the run
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "check",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
 
 	// Query the jobs
 	jobsRec := getRunJobs(t, server, readKey, runID)
@@ -761,15 +688,7 @@ func TestGetRunJobs_RejectedJobNamesTheStewardReason(t *testing.T) {
 	storeRunScript(t, server, "test-tenant", "check", "1.0.0", "echo check\n")
 	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
 
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "check",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
 
 	jobs, err := manager.ListRunJobs(context.Background(), runID)
 	require.NoError(t, err)
@@ -804,16 +723,8 @@ func TestRunEndpoints_PermissionGates(t *testing.T) {
 	execOnlyKey := NewTestKey(t, server, []string{"steward:execute-scripts"})
 	storeRunScript(t, server, "test-tenant", "perm-test", "1.0.0", "echo perm\n")
 
-	// POST /runs/script requires execute-scripts
-	rec := postRunScript(t, server, readOnlyPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "perm-test",
-		"script_version": "1.0.0",
-	})
-	assert.Equal(t, http.StatusForbidden, rec.Code, "POST /runs/script must require execute-scripts")
-
 	// POST /runs/command requires execute-scripts
-	rec = postRunCommand(t, server, readOnlyPrincipal, map[string]interface{}{
+	rec := postRunCommand(t, server, readOnlyPrincipal, map[string]interface{}{
 		"target":  "all",
 		"content": base64.StdEncoding.EncodeToString([]byte("echo hi")),
 		"shell":   "bash",
@@ -822,15 +733,7 @@ func TestRunEndpoints_PermissionGates(t *testing.T) {
 
 	// GET /runs/{run_id} requires read-scripts
 	// Create a run first with exec key
-	createRec := postRunScript(t, server, execOnlyPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "perm-test",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, createRec.Code)
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execOnlyPrincipal.ID, "perm-test")
 
 	rec = getRun(t, server, execOnlyKey, runID)
 	assert.Equal(t, http.StatusForbidden, rec.Code, "GET /runs/{id} must require read-scripts")
@@ -855,15 +758,7 @@ func TestDeleteRun_Success(t *testing.T) {
 	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
 
 	// Create a run
-	createRec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "cleanup",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, createRec.Code)
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "cleanup")
 
 	// Cancel it
 	delRec := deleteRun(t, server, execPrincipal, runID)
@@ -907,15 +802,7 @@ func TestDeleteRun_AlreadyTerminal(t *testing.T) {
 	storeRunScript(t, server, "test-tenant", "term-test", "1.0.0", "echo term-test\n")
 
 	// Create and cancel a run (so it's in a terminal state)
-	createRec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "term-test",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, createRec.Code)
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "term-test")
 
 	// Cancel it once
 	require.Equal(t, http.StatusOK, deleteRun(t, server, execPrincipal, runID).Code)
@@ -939,15 +826,7 @@ func TestGetRun_Found(t *testing.T) {
 	storeRunScript(t, server, "test-tenant", "get-test", "1.0.0", "echo get-test\n")
 	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
 
-	createRec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "get-test",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, createRec.Code)
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "get-test")
 
 	rec := getRun(t, server, readKey, runID)
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -967,120 +846,18 @@ func TestGetRun_NotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
-func TestPostRunScript_UnsupportedShell_ReturnsBadRequest(t *testing.T) {
-	server, _, _ := setupRunServer(t, nil)
-	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
-
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "s1",
-		"script_version": "1.0.0",
-		"shell":          "evil\nforged=1",
-	})
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	var resp ErrorResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.NotNil(t, resp.Error)
-	assert.Equal(t, "UNSUPPORTED_SHELL", resp.Error.Code)
-	assert.NotContains(t, resp.Error.Message, "\n")
-}
-
 // ---- POST /api/v1/runs/command ----------------------------------------------
 
-func TestPostRunScript_MissingScriptID_ReturnsBadRequest(t *testing.T) {
-	server, _, _ := setupRunServer(t, nil)
-	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
-
-	rec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target": "all",
-		// script_id intentionally omitted
-	})
-	assert.Equal(t, http.StatusBadRequest, rec.Code, "POST /runs/script without script_id must return 400")
-
-	var resp ErrorResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.NotNil(t, resp.Error)
-	assert.Equal(t, "MISSING_SCRIPT_ID", resp.Error.Code)
-}
-
-// TestPostRunScript_MissingScriptVersion_RefusedAndNothingCreated [REQUIRED TEST]:
-// a library run names the exact version; an absent, empty or blank script_version
-// is refused before any run or queued execution exists, although the script is in
-// the library and the request would otherwise succeed.
-func TestPostRunScript_MissingScriptVersion_RefusedAndNothingCreated(t *testing.T) {
-	for name, body := range map[string]map[string]interface{}{
-		"key absent": {"target": "id:steward-pin", "script_id": "deploy"},
-		"empty":      {"target": "id:steward-pin", "script_id": "deploy", "script_version": ""},
-		"whitespace": {"target": "id:steward-pin", "script_id": "deploy", "script_version": "   "},
-	} {
-		t.Run(name, func(t *testing.T) {
-			server, manager, queue := setupRunServer(t, pinStewards())
-			storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-
-			rec := postRunScript(t, server, pinCaller(), body)
-			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-			assert.Equal(t, "MISSING_SCRIPT_VERSION", codeOf(t, rec))
-			assertNoRunCreated(t, manager)
-			assertQueueEmpty(t, queue, "steward-pin")
-		})
+// TestIsExactScriptVersion [REQUIRED TEST]: only one exact canonical version names
+// a script version a run-workflow route reads; "latest", a range, a "v" prefix, a
+// padded number, build metadata or a path never does. An exact prerelease does.
+func TestIsExactScriptVersion(t *testing.T) {
+	for _, version := range []string{"latest", "v1.0.0", "1.0", "^1.0.0", "1.0.0+build", "../1.0.0", "01.0.0", "1/0", "1.0\x00", "1.0.", " 1.0.0", "1.0:0", ""} {
+		assert.False(t, isExactScriptVersion(version), "%q", version)
 	}
-}
-
-// TestPostRunScript_NonExactVersion_Refused [REQUIRED TEST]: a script_version that
-// is not one exact canonical version is refused with 400 before anything is created,
-// even though the script is in the library and "latest" would otherwise resolve.
-func TestPostRunScript_NonExactVersion_Refused(t *testing.T) {
-	for _, version := range []string{"latest", "v1.0.0", "1.0", "^1.0.0", "1.0.0+build", "../1.0.0", "01.0.0", "1/0", "1.0\x00", "1.0.", " 1.0.0"} {
-		t.Run(version, func(t *testing.T) {
-			server, manager, queue := setupRunServer(t, pinStewards())
-			storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-
-			rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
-				"target": "id:steward-pin", "script_id": "deploy", "script_version": version,
-			})
-			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-			assert.Equal(t, "INVALID_SCRIPT_VERSION", codeOf(t, rec))
-			assertNoRunCreated(t, manager)
-			assertQueueEmpty(t, queue, "steward-pin")
-		})
+	for _, version := range []string{"1.0.0", "1.0.0-rc.1", "2.10.3"} {
+		assert.True(t, isExactScriptVersion(version), "%q", version)
 	}
-}
-
-// TestPostRunScript_PrereleaseVersionAcceptedWhenStored: an exact prerelease version
-// is a valid pin.
-func TestPostRunScript_PrereleaseVersionAcceptedWhenStored(t *testing.T) {
-	server, _, _ := setupRunServer(t, pinStewards())
-	storeRunScript(t, server, pinTenant, "deploy", "1.0.0-rc.1", "echo rc\n")
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
-		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0-rc.1",
-	})
-	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-}
-
-// TestPostRunScript_ExactVersionRunsThatVersionWhenNewerExists [REQUIRED TEST]: the
-// run is pinned to the version the operator named, not to the newer latest.
-func TestPostRunScript_ExactVersionRunsThatVersionWhenNewerExists(t *testing.T) {
-	server, _, queue := setupRunServer(t, pinStewards())
-	v1 := storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-	v2 := storeRunScript(t, server, pinTenant, "deploy", "1.1.0", "echo two\n")
-	require.NotEqual(t, v1.Hash, v2.Hash)
-
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
-		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	runID := runIDOf(t, rec)
-
-	run := dataOf[map[string]interface{}](t, getRun(t, server, NewTestKey(t, server, []string{"steward:read-scripts"}), runID))
-	assert.Equal(t, "1.0.0", run["script_version"])
-	assert.Equal(t, "1.0.0", run["script_version_requested"])
-	assert.Equal(t, v1.Hash, run["script_hash"])
-
-	queued := queue.PeekForDevice("steward-pin")
-	require.NotEmpty(t, queued)
-	prepared := deliverRunScript(t, queue, "steward-pin")
-	assert.Equal(t, "1.0.0", prepared.ScriptVersion)
-	assert.Equal(t, "echo one\n", prepared.ScriptContent)
 }
 
 func TestPostRunCommand_TwoStewardFanout(t *testing.T) {
@@ -1302,15 +1079,7 @@ func TestRunEndpoints_TenantIsolation(t *testing.T) {
 	// Create a run as the default test-tenant (tenantID = "test-tenant")
 	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
 	storeRunScript(t, server, "test-tenant", "iso-test", "1.0.0", "echo iso\n")
-	createRec := postRunScript(t, server, execPrincipal, map[string]interface{}{
-		"target":         "all",
-		"script_id":      "iso-test",
-		"script_version": "1.0.0",
-	})
-	require.Equal(t, http.StatusOK, createRec.Code)
-	var createResp APIResponse
-	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &createResp))
-	runID := createResp.Data.(map[string]interface{})["run_id"].(string)
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "iso-test")
 
 	// A second tenant's API key (different tenantID) must not be able to read the run.
 	// NewEphemeralTestKey allows specifying a tenantID.
@@ -1849,10 +1618,6 @@ func TestRunEndpoints_ServiceUnavailable_WhenManagerNotWired(t *testing.T) {
 	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
 	readKey := NewTestKey(t, server, []string{"steward:read-scripts"})
 
-	t.Run("POST /api/v1/runs/script", func(t *testing.T) {
-		rec := postRunScript(t, server, execPrincipal, map[string]interface{}{"script_id": "s.sh", "script_version": "1.0.0"})
-		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	})
 	t.Run("POST /api/v1/runs/command", func(t *testing.T) {
 		rec := postRunCommand(t, server, execPrincipal, map[string]interface{}{"content": "X", "shell": "bash"})
 		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
@@ -1996,15 +1761,9 @@ func TestHandleListRuns_CrossTenantIsolation(t *testing.T) {
 	storeRunScript(t, server, "tenant-a", "script-a", "1.0.0", "echo a\n")
 	storeRunScript(t, server, "tenant-b", "script-b", "1.0.0", "echo b\n")
 
-	// Create a run under tenant-a.
-	recA := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script", principalA,
-		map[string]interface{}{"target": "all", "script_id": "script-a", "script_version": "1.0.0"})
-	require.Equal(t, http.StatusOK, recA.Code, "create run for tenant-a: %s", recA.Body.String())
-
-	// Create a run under tenant-b.
-	recB := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script", principalB,
-		map[string]interface{}{"target": "all", "script_id": "script-b", "script_version": "1.0.0"})
-	require.Equal(t, http.StatusOK, recB.Code, "create run for tenant-b: %s", recB.Body.String())
+	// Create a run under tenant-a and one under tenant-b.
+	startStepRun(t, server, "tenant-a", principalA.ID, "script-a")
+	startStepRun(t, server, "tenant-b", principalB.ID, "script-b")
 
 	// List as tenant-a: must see exactly 1 run belonging to tenant-a.
 	recList := listRunsAs(server, principalA, "")
@@ -2069,9 +1828,7 @@ func TestHandleListRuns_PaginationOffsetLimit(t *testing.T) {
 
 	// Create 3 runs.
 	for i := 0; i < 3; i++ {
-		rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script", p,
-			map[string]interface{}{"target": "all", "script_id": "script-pg", "script_version": "1.0.0"})
-		require.Equal(t, http.StatusOK, rec.Code)
+		startStepRun(t, server, "tenant-pg", p.ID, "script-pg")
 	}
 
 	// Fetch all 3 with a generous limit.
@@ -2161,10 +1918,6 @@ func signedCommandBody(t *testing.T, server *Server, principalID, target string,
 	}, signedOperatorEnvelopeFields(t, server, principalID, []byte("hostname"), "pwsh", targets))
 }
 
-func runScriptBody(target string) map[string]interface{} {
-	return map[string]interface{}{"target": target, "script_id": "scripts/check.sh", "script_version": "1.0.0"}
-}
-
 // boundRootScopedPrincipal is rootScopedPrincipal resolved from an account (as a session or a
 // bound certificate would be), so it can sign an operator payload. Its GlobalScope is true, so
 // it stays subject to the ADR-025 boundary exactly as the unbound form is.
@@ -2226,90 +1979,6 @@ func TestRunCommand_RootScopedWithCrossing_Allowed(t *testing.T) {
 	assert.Equal(t, "steward-msp", jobs[0].DeviceID)
 }
 
-// TestRunScript_RootScopedExplicitID_Challenged: an explicit id: target for
-// /runs/script in an uncrossed client tenant is challenged; nothing is created.
-func TestRunScript_RootScopedExplicitID_Challenged(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot, runStewardMSP})
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("id:steward-msp"))
-
-	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_RootScopedSelectorSpanningTenants_RefusedWhole: a fleet selector
-// reaching the root tenant and an uncrossed client tenant is refused as a whole,
-// never silently narrowed to the tenants the caller may reach.
-func TestRunScript_RootScopedSelectorSpanningTenants_RefusedWhole(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot, runStewardMSP})
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_RootScopedRootTenantOnly_PassesCrossingThenNeedsTenant: a root-scoped
-// principal acting on stewards in the root tenant itself needs no crossing; it has no
-// caller tenant, so a library run is refused with TENANT_REQUIRED and creates nothing.
-func TestRunScript_RootScopedRootTenantOnly_PassesCrossingThenNeedsTenant(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{runStewardRoot})
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	assert.Equal(t, "TENANT_REQUIRED", codeOf(t, rec))
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_RootScopedZeroMatches_PassesCrossingThenNeedsTenant: a selector matching
-// no stewards reaches no tenant, so the crossing refuses nothing; the caller has no
-// tenant, so the library run is refused with TENANT_REQUIRED and creates nothing.
-func TestRunScript_RootScopedZeroMatches_PassesCrossingThenNeedsTenant(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, nil)
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	assert.Equal(t, "TENANT_REQUIRED", codeOf(t, rec))
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_RootScopedEmptyTenantSteward_Denied: a matched steward with no
-// tenant is denied rather than treated as the root tenant.
-func TestRunScript_RootScopedEmptyTenantSteward_Denied(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{{ID: "steward-orphan"}})
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_RootScopedAmbiguousRoot_Denied: with two top-level tenants the
-// root is ambiguous, so root-scoped dispatch to either is denied.
-func TestRunScript_RootScopedAmbiguousRoot_Denied(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, []fleet.StewardData{{ID: "steward-legacy", TenantID: "legacy-top"}})
-	seedLegacyTopLevelTenant(t, server, "legacy-top")
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-}
-
-// TestRunScript_FleetSearchError_ServiceUnavailable: a failed target resolution
-// refuses the run with 503 and creates nothing.
-func TestRunScript_FleetSearchError_ServiceUnavailable(t *testing.T) {
-	server, manager, _ := setupCrossingRunServer(t, nil)
-	server.fleetQuery = &failingFleetQuery{}
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script",
-		rootScopedPrincipal("root-operator-run"), runScriptBody("all"))
-
-	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-}
-
 // TestPostRunCommand_Timeout covers the per-run execution timeout (Issue #5393): a
 // value outside 1s-60m is a 400 stating the range, an in-range value reaches
 // QueuedExecution.Timeout, and an absent value gets the 5m default.
@@ -2361,55 +2030,9 @@ func pinStewards() []fleet.StewardResult {
 	return []fleet.StewardResult{{ID: "steward-pin", TenantID: pinTenant}}
 }
 
-func pinCaller() *Principal {
-	return runPrincipal("pin-caller", []string{"steward:execute-scripts"}, pinTenant)
-}
-
-func runIDOf(t *testing.T, rec *httptest.ResponseRecorder) string {
-	t.Helper()
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var resp APIResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	runID, _ := resp.Data.(map[string]interface{})["run_id"].(string)
-	require.NotEmpty(t, runID)
-	return runID
-}
-
-// deliverRunScript dequeues the device's one execution and prepares it the way the
-// dispatcher does, with an empty tenant.
-func deliverRunScript(t *testing.T, queue *scriptmodule.ExecutionQueue, deviceID string) *scriptmodule.PreparedExecution {
-	t.Helper()
-	execs, err := queue.DequeueForDevice(deviceID)
-	require.NoError(t, err)
-	require.Len(t, execs, 1)
-	prepared, err := queue.PrepareExecutionForDevice(context.Background(), deviceID, "", execs[0])
-	require.NoError(t, err)
-	return prepared
-}
-
 func assertQueueEmpty(t *testing.T, queue *scriptmodule.ExecutionQueue, deviceID string) {
 	t.Helper()
 	assert.Empty(t, queue.PeekForDevice(deviceID), "a refused run must queue nothing")
-}
-
-func TestPostRunScript_NamedVersionDeliveredAfterHigherPublish(t *testing.T) {
-	server, _, queue := setupRunServer(t, pinStewards())
-	v1 := storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-	storeRunScript(t, server, pinTenant, "deploy", "1.1.0", "echo two\n")
-
-	runID := runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{
-		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0",
-	}))
-	storeRunScript(t, server, pinTenant, "deploy", "1.2.0", "echo three\n")
-
-	prepared := deliverRunScript(t, queue, "steward-pin")
-	assert.Equal(t, "1.0.0", prepared.ScriptVersion)
-	assert.Equal(t, "echo one\n", prepared.ScriptContent)
-
-	run := dataOf[map[string]interface{}](t, getRun(t, server, NewTestKey(t, server, []string{"steward:read-scripts"}), runID))
-	assert.Equal(t, "1.0.0", run["script_version"])
-	assert.Equal(t, v1.Hash, run["script_hash"])
-	assert.Equal(t, "1.0.0", run["script_version_requested"])
 }
 
 func TestPostRunScript_UnresolvableScriptCreatesNothing(t *testing.T) {
@@ -2421,7 +2044,7 @@ func TestPostRunScript_UnresolvableScriptCreatesNothing(t *testing.T) {
 		"unknown version": {"target": "id:steward-pin", "script_id": "deploy", "script_version": "9.9.9"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
 			assertNoRunCreated(t, manager)
@@ -2434,7 +2057,7 @@ func TestPostRunScript_NoLibraryWired_ServiceUnavailable(t *testing.T) {
 	server, manager, queue := setupRunServer(t, pinStewards())
 	server.SetScriptRepository(nil)
 
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"})
+	rec := readRunScriptAs(t, server, map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"})
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	assert.Equal(t, "SERVICE_UNAVAILABLE", codeOf(t, rec))
 	assertNoRunCreated(t, manager)
@@ -2462,7 +2085,7 @@ func TestPostRunScript_LibraryReadFails_ServiceUnavailable(t *testing.T) {
 		"named version": {"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 			var resp ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
@@ -2503,101 +2126,13 @@ func TestPostRunScript_IDStoreCannotNameIsNotFoundWithoutRead(t *testing.T) {
 		"id with star":     {"target": "id:steward-pin", "script_id": "a*", "script_version": "1.0.0"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
 			assertNoRunCreated(t, manager)
 			assertQueueEmpty(t, queue, "steward-pin")
 		})
 	}
-}
-
-// TestPostRunScript_VersionStoreCannotNameIsInvalidWithoutRead: a script_version that
-// holds a character a Windows file name cannot hold is not one exact version, so the
-// request decoder refuses it with 400 INVALID_SCRIPT_VERSION before the key-segment
-// check is reached. Over a library whose every read fails, the 400 shows the store was
-// never asked, and nothing is created.
-func TestPostRunScript_VersionStoreCannotNameIsInvalidWithoutRead(t *testing.T) {
-	server, manager, queue := setupRunServer(t, pinStewards())
-	library, err := scriptmodule.NewTenantScriptRepository(namespaceFailStore{
-		ConfigStore: pkgtesting.SetupTestStorage(t).GetConfigStore(),
-		namespace:   "scripts",
-	})
-	require.NoError(t, err)
-	server.SetScriptRepository(library)
-
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
-		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0:0",
-	})
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	assert.Equal(t, "INVALID_SCRIPT_VERSION", codeOf(t, rec))
-	assertNoRunCreated(t, manager)
-	assertQueueEmpty(t, queue, "steward-pin")
-}
-
-func TestPostRunScript_ParametersResolveByPinnedVersionSchema(t *testing.T) {
-	server, _, queue := setupRunServer(t, pinStewards())
-	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n", scriptmodule.ScriptParameter{Name: "p", Type: "string", Default: "from-1.0.0"})
-	storeRunScript(t, server, pinTenant, "deploy", "1.1.0", "echo two\n", scriptmodule.ScriptParameter{Name: "p", Type: "string", Default: "from-1.1.0"})
-
-	runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{
-		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0",
-	}))
-
-	queued := queue.PeekForDevice("steward-pin")
-	require.Len(t, queued, 1)
-	assert.Equal(t, map[string]string{"p": "from-1.0.0"}, queued[0].Parameters)
-}
-
-// The relay scope of a direct run is the effective permission list of the exact
-// version it pins: a list set on 1.0.0 reaches a run of 1.0.0 and does not leak to a
-// run of 2.0.0, a received version (no list) gets no relay scope, and the operator
-// run of a version with a list still prepares under the automation queue guards.
-func TestPostRunScript_RelayScopeIsThePinnedVersionList(t *testing.T) {
-	server, _, queue := setupRunServer(t, pinStewards())
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
-	server.SetPrivilegeStore(cs)
-	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: pinTenant, ParentID: testRootTenantID})
-	require.NoError(t, err)
-	v1 := storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-	storeRunScript(t, server, pinTenant, "deploy", "2.0.0", "echo two\n")
-	setScriptPerms(t, cs, pinTenant, v1, "steward:read-scripts")
-	server.registerAutomationQueueGuards()
-
-	runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"}))
-	queued := queue.PeekForDevice("steward-pin")
-	require.Len(t, queued, 1)
-	first := queued[0].ExecutionID
-	assert.Equal(t, []string{"steward:read-scripts"}, queued[0].Metadata["required_api_scope"])
-	assert.Equal(t, "pin-caller", queued[0].Metadata[scriptmodule.MetaOperatorPrincipal])
-	prepared := deliverRunScript(t, queue, "steward-pin")
-	assert.Equal(t, "echo one\n", prepared.ScriptContent)
-
-	runIDOf(t, postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "2.0.0"}))
-	var second *scriptmodule.QueuedExecution
-	for _, qe := range queue.PeekForDevice("steward-pin") {
-		if qe.ExecutionID != first {
-			second = qe
-		}
-	}
-	require.NotNil(t, second)
-	_, hasScope := second.Metadata["required_api_scope"]
-	assert.False(t, hasScope, "a received version's run carries no relay scope; 1.0.0's list does not leak")
-}
-
-// A permission list that cannot be read refuses the run; nothing is queued.
-func TestPostRunScript_PermissionListReadFailureRefused(t *testing.T) {
-	server, manager, queue := setupRunServer(t, pinStewards())
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
-	server.SetPrivilegeStore(namespaceFailStore{ConfigStore: cs, namespace: "content-permissions-script"})
-	_, err := server.tenantManager.CreateTenant(context.Background(), &tenant.TenantRequest{ID: pinTenant, ParentID: testRootTenantID})
-	require.NoError(t, err)
-	storeRunScript(t, server, pinTenant, "deploy", "1.0.0", "echo one\n")
-
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0"})
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-	assertNoRunCreated(t, manager)
-	assert.Zero(t, queue.GetTotalQueueDepth())
 }
 
 // damageStoredRunScript rewrites one stored library object through the real config
@@ -2632,7 +2167,7 @@ func TestPostRunScript_StoredRecordOfAnotherVersionIsNotRun(t *testing.T) {
 	require.NoError(t, err)
 	damageStoredRunScript(t, store, pinTenant, "deploy", "1.0.0", func([]byte) []byte { return newer.Data })
 
-	rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
+	rec := readRunScriptAs(t, server, map[string]interface{}{
 		"target": "id:steward-pin", "script_id": "deploy", "script_version": "1.0.0",
 	})
 	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
@@ -2686,7 +2221,7 @@ func TestPostRunScript_DamagedRecordIs503_MissingIs404(t *testing.T) {
 	for name, body := range merged(missing, unnameable) {
 		t.Run("404 "+name, func(t *testing.T) {
 			body["target"] = "id:steward-pin"
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 			assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec))
 			assertNoRunCreated(t, manager)
@@ -2700,7 +2235,7 @@ func TestPostRunScript_DamagedRecordIs503_MissingIs404(t *testing.T) {
 	} {
 		t.Run("503 "+name, func(t *testing.T) {
 			body["target"] = "id:steward-pin"
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 			assert.Equal(t, "SERVICE_UNAVAILABLE", codeOf(t, rec))
 			var resp ErrorResponse
@@ -2713,9 +2248,6 @@ func TestPostRunScript_DamagedRecordIs503_MissingIs404(t *testing.T) {
 			assertNoRunCreated(t, manager)
 			assertQueueEmpty(t, queue, "steward-pin")
 		})
-	}
-	for _, id := range []string{"parse-broken", "hash-broken"} {
-		assertRunScriptWithoutVersionRefused(t, server, manager, queue, id)
 	}
 }
 
@@ -2748,23 +2280,6 @@ func stripStoredRunScriptField(t *testing.T, field string) func([]byte) []byte {
 	}
 }
 
-// assertRunScriptWithoutVersionRefused posts a run of script id that names no
-// script_version. Since epic 6857 the route requires the exact version, so the
-// request is refused with 400 MISSING_SCRIPT_VERSION before the library is read,
-// whatever the stored "latest" object holds, and nothing is created.
-func assertRunScriptWithoutVersionRefused(t *testing.T, server *Server, manager *controllerrun.Manager, queue *scriptmodule.ExecutionQueue, id string) {
-	t.Helper()
-	t.Run("400 "+id+" without script_version", func(t *testing.T) {
-		rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
-			"target": "id:steward-pin", "script_id": id,
-		})
-		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		assert.Equal(t, "MISSING_SCRIPT_VERSION", codeOf(t, rec))
-		assertNoRunCreated(t, manager)
-		assertQueueEmpty(t, queue, "steward-pin")
-	})
-}
-
 // TestPostRunScript_IncompleteRecordIs404: a stored record that parses and passes
 // its integrity check but reads back with no metadata, or with metadata that has no
 // version, names no version the run could be pinned to: the route answers 404
@@ -2787,7 +2302,7 @@ func TestPostRunScript_IncompleteRecordIs404(t *testing.T) {
 
 	for id := range strips {
 		t.Run("404 "+id+" named version", func(t *testing.T) {
-			rec := postRunScript(t, server, pinCaller(), map[string]interface{}{
+			rec := readRunScriptAs(t, server, map[string]interface{}{
 				"target": "id:steward-pin", "script_id": id, "script_version": "1.0.0",
 			})
 			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
@@ -2799,7 +2314,6 @@ func TestPostRunScript_IncompleteRecordIs404(t *testing.T) {
 			assertNoRunCreated(t, manager)
 			assertQueueEmpty(t, queue, "steward-pin")
 		})
-		assertRunScriptWithoutVersionRefused(t, server, manager, queue, id)
 	}
 }
 
@@ -2866,7 +2380,7 @@ func TestPostRunScript_ValidReferencesFoundWhenStored(t *testing.T) {
 		storeRunScript(t, server, pinTenant, id, "1.0.0", "echo "+id+"\n")
 		for _, version := range []string{"1.0.0"} {
 			body := map[string]interface{}{"target": "id:steward-pin", "script_id": id, "script_version": version}
-			rec := postRunScript(t, server, pinCaller(), body)
+			rec := readRunScriptAs(t, server, body)
 			require.Equal(t, http.StatusOK, rec.Code, id+" "+version+" "+rec.Body.String())
 		}
 	}
@@ -2879,7 +2393,7 @@ func TestPostRunScript_ValidReferencesFoundWhenStored(t *testing.T) {
 		body["target"] = "id:steward-pin"
 		before, err := manager.ListRuns(context.Background(), "", 100, 0)
 		require.NoError(t, err)
-		rec := postRunScript(t, server, pinCaller(), body)
+		rec := readRunScriptAs(t, server, body)
 		assert.Equal(t, http.StatusNotFound, rec.Code, name+" "+rec.Body.String())
 		assert.Equal(t, "SCRIPT_NOT_FOUND", codeOf(t, rec), name)
 		after, err := manager.ListRuns(context.Background(), "", 100, 0)
@@ -2940,82 +2454,9 @@ func TestPostRunCommand_ParentTenantTargetsChildTenantSteward(t *testing.T) {
 	assert.Empty(t, queue.PeekForDevice("s-msp-b"), "a sibling tenant's steward is never queued")
 }
 
-// storeAPIScopedRunScript stores script namedRunScript 1.0.0 in tenantID's library and,
-// when scope is not empty, sets that permission list on the version.
-func storeAPIScopedRunScript(t *testing.T, server *Server, tenantID string, scope []string) {
-	t.Helper()
-	vs := storeRunScript(t, server, tenantID, namedRunScript, "1.0.0", "echo check\n")
-	if len(scope) == 0 {
-		return
-	}
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
-	server.SetPrivilegeStore(cs)
-	setScriptPerms(t, cs, tenantID, vs, scope...)
-}
-
-// TestPostRunScript_TenantCallerTargetsChildTenantSteward: a library script run by a
-// tenant-scoped caller reaches its tenant and its child tenant, never a sibling.
-func TestPostRunScript_TenantCallerTargetsChildTenantSteward(t *testing.T) {
-	server, manager, queue := setupSubtreeRunServer(t)
-	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
-	storeAPIScopedRunScript(t, server, "msp-a", nil)
-
-	runID := runIDOf(t, postRunScript(t, server, caller, runScriptBodyFor("all")))
-	jobs, err := manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	devices := make([]string, 0, len(jobs))
-	for _, job := range jobs {
-		devices = append(devices, job.DeviceID)
-	}
-	assert.ElementsMatch(t, []string{"s-msp-a", "s-client-1"}, devices)
-	assert.Empty(t, queue.PeekForDevice("s-msp-b"), "a sibling tenant's steward is never queued")
-}
-
-// TestPostRunScript_APIScopedScriptOnChildTenantSteward_Refused: a script that needs
-// API access gets its steward a relay grant on the run's tenant, so it may not reach
-// a steward in a child tenant: the request is refused whole and nothing is created.
-// Targeting only the run tenant's own steward still runs.
-func TestPostRunScript_APIScopedScriptOnChildTenantSteward_Refused(t *testing.T) {
-	server, manager, queue := setupSubtreeRunServer(t)
-	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
-	storeAPIScopedRunScript(t, server, "msp-a", []string{"steward:read-scripts"})
-
-	for _, target := range []string{"all", "id:s-client-1"} {
-		rec := postRunScript(t, server, caller, runScriptBodyFor(target))
-		require.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", target, rec.Body.String())
-		assert.Equal(t, "API_SCOPE_TENANT_MISMATCH", codeOf(t, rec), target)
-		assertNoRunCreated(t, manager)
-		assert.Zero(t, queue.GetTotalQueueDepth(), "%s: nothing is queued", target)
-	}
-
-	runID := runIDOf(t, postRunScript(t, server, caller, runScriptBodyFor("id:s-msp-a")))
-	jobs, err := manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	require.Len(t, jobs, 1)
-	assert.Equal(t, "s-msp-a", jobs[0].DeviceID)
-}
-
-// TestPostRunScript_RootNamedTenantSearchStaysExact: a root-scoped caller that names a
-// tenant with ?tenant= runs on that tenant's stewards only, not on the tenants beneath
-// it, even with a crossing on the named tenant.
-func TestPostRunScript_RootNamedTenantSearchStaysExact(t *testing.T) {
-	server, manager, _ := setupSubtreeRunServer(t)
-	wireCrossingStore(t, server)
-	caller := rootScopedPrincipal("root-operator-run")
-	grantRunCrossing(t, server, caller.ID, "msp-a")
-	storeAPIScopedRunScript(t, server, "msp-a", nil)
-
-	rec := postRunWithPrincipal(t, server.handlePostRunScript, "/api/v1/runs/script?tenant=msp-a", caller, runScriptBodyFor("all"))
-	runID := runIDOf(t, rec)
-	jobs, err := manager.ListRunJobs(context.Background(), runID)
-	require.NoError(t, err)
-	require.Len(t, jobs, 1)
-	assert.Equal(t, "s-msp-a", jobs[0].DeviceID)
-}
-
-// TestPostRun_NoMatchingSteward_RefusedAndNothingCreated: a run whose selector
-// matches no steward is refused with NO_TARGETS_MATCHED on both run routes, and no
-// run, job or queue entry is created.
+// TestPostRun_NoMatchingSteward_RefusedAndNothingCreated: a command run whose
+// selector matches no steward is refused with NO_TARGETS_MATCHED, and no run, job or
+// queue entry is created.
 func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 	server, manager, queue := setupSubtreeRunServer(t)
 	caller := runPrincipal("msp-a-admin", []string{"steward:execute-scripts"}, "msp-a")
@@ -3023,9 +2464,6 @@ func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 	for name, post := range map[string]func() *httptest.ResponseRecorder{
 		"command": func() *httptest.ResponseRecorder {
 			return postRunCommand(t, server, caller, signedCommandBody(t, server, caller.ID, "id:does-not-exist", []string{"does-not-exist"}))
-		},
-		"script": func() *httptest.ResponseRecorder {
-			return postRunScript(t, server, caller, runScriptBody("id:does-not-exist"))
 		},
 	} {
 		rec := post()

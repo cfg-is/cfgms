@@ -161,10 +161,8 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// parameter schemas, mirroring enrolment-token:list.
 	// Strong-credential floor for script execution (Issue #3687) - a compromised or
 	// stolen API key can no longer dispatch/cancel scripts or command runs.
-	{"POST", "/api/v1/runs/script", "steward:execute-scripts"},
 	{"POST", "/api/v1/runs/command", "steward:execute-scripts"},
 	{"DELETE", "/api/v1/runs/test-run-id", "steward:execute-scripts"},
-	{"POST", "/api/v1/stewards/test-steward-id/scripts/executions/test-execution-id/retry", "steward:execute-scripts"},
 	// Strong-credential floor for script library administration (Issue #3687) -
 	// every route under script:admin must appear here for the
 	// parity check to verify the full set (mirrors registration:approve above).

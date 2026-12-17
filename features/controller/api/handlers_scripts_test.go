@@ -49,17 +49,6 @@ func putScriptPrivilege(t *testing.T, server *Server, principal *Principal, id, 
 	return serveOnRoute(server, http.MethodPut, "/api/v1/scripts/{id}/privilege", "script", "admin", http.HandlerFunc(server.handlePutScriptPrivilege), req)
 }
 
-// postScriptRetry sends POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry
-// through the same requirePermission("steward","execute-scripts") gate
-// routes_stewards.go registers. steward:execute-scripts requires AssuranceStrong
-// (Issue #3687), so a Machine-assurance API-key credential can no longer reach it.
-func postScriptRetry(t *testing.T, server *Server, principal *Principal, stewardID, executionID string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/stewards/"+stewardID+"/scripts/executions/"+executionID+"/retry", nil)
-	req = withPrincipal(req, principal)
-	req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, server, principal.ID, req, "steward:execute-scripts"))
-	return serveOnRoute(server, http.MethodPost, "/api/v1/stewards/{id}/scripts/executions/{execution_id}/retry", "steward", "execute-scripts", http.HandlerFunc(server.handlePostScriptRetry), req)
-}
-
 // newTestScriptTracker opens an in-memory SQLite database and returns a ready
 // ExecutionTrackingStore. The database is closed automatically via t.Cleanup.
 func newTestScriptTracker(t *testing.T) *script.ExecutionTrackingStore {
@@ -378,36 +367,6 @@ func TestHandleGetScriptStatus_ServiceUnavailable(t *testing.T) {
 	server.router.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-}
-
-// TestHandlePostScriptRetry_NotImplemented verifies that the retry handler returns 501.
-func TestHandlePostScriptRetry_NotImplemented(t *testing.T) {
-	server, _ := setupScriptServer(t)
-	principal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
-
-	rec := postScriptRetry(t, server, principal, "steward-1", "exec-1")
-
-	assert.Equal(t, http.StatusNotImplemented, rec.Code)
-
-	var errResp ErrorResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
-	require.NotNil(t, errResp.Error)
-	assert.Equal(t, "NOT_IMPLEMENTED", errResp.Error.Code)
-}
-
-// TestHandlePostScriptRetry_CrossTenant_NotFound is the [REQUIRED TEST] for Issue
-// #4335: a tenant-a caller cannot retry a script execution against a steward
-// registered to tenant-b.
-func TestHandlePostScriptRetry_CrossTenant_NotFound(t *testing.T) {
-	server, _ := setupScriptServer(t)
-	stewardID := registerStewardInTenant(t, server.controllerService, "tenant-b",
-		map[string]string{"hostname": "retry-cross-tenant-host", "os": "linux"})
-
-	principal := runPrincipal("exec-caller-a", []string{"steward:execute-scripts"}, "tenant-a")
-	rec := postScriptRetry(t, server, principal, stewardID, "exec-1")
-
-	assert.Equal(t, http.StatusNotFound, rec.Code,
-		"tenant-a caller must not be able to retry a script on tenant-b's steward: %s", rec.Body.String())
 }
 
 // ---------------------------------------------------------------------------

@@ -423,6 +423,12 @@ type WorkflowExecution struct {
 	// from the verified version, never from Variables or a step's Config.
 	PublishedScripts []ScriptBinding `json:"-"`
 
+	// PublishedContentHash and PublishedVersion are the canonical content hash
+	// (CanonicalWorkflowHash) and the version of the stored version the engine admitted
+	// and whose Publication it verified at start; empty unless PublicationVerified.
+	// Set by the engine from that version, never from Variables or a step's Config.
+	PublishedContentHash, PublishedVersion string `json:"-"`
+
 	// RunInputs are the admitted values of the run inputs the execution's script steps
 	// read (RunInputSnapshot), taken at start and restored on approval resume. A run
 	// step reads its targets and parameter values only from here, never from the
