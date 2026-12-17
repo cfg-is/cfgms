@@ -335,6 +335,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward that has no configuration assigned yet no longer logs `Failed to retrieve
+  configuration` at ERROR on every start and reconnect (Issue #7034). The controller answers
+  its config sync with the gRPC code `NotFound`, and the steward logs at Info that no
+  configuration is assigned yet. Other config sync failures now carry a real gRPC code instead
+  of `Unknown`: an unknown steward is `FailedPrecondition`, a cross-tenant refusal
+  `PermissionDenied`, a bad request `InvalidArgument`, and a service or storage fault
+  `Internal` with a fixed message. A cascade read fault on a tenant with a full tenant record is
+  now returned as an error instead of being answered as "no configuration"; on the REST API,
+  `GET` of a steward's configuration answers such a fault with `500` instead of `400`.
 - The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
   schedule created there was stored disabled and never fired, and a webhook trigger answered
   every event as disabled. An edit in the form, a full replace, now sends the stored
