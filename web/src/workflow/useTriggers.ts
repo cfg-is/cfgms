@@ -78,6 +78,8 @@ export function triggerReasonSentence(code: string): string {
       return 'This trigger authority is not supported. A trigger runs on its owner’s authority.'
     case 'audit_failed':
       return 'The change could not be written to the audit log, so nothing was changed. Try again shortly.'
+    case 'inputs_invalid':
+      return 'The pinned version does not take these inputs. Check the targets and parameter values.'
     // Set-up: where a trigger runs and on whose authority
     case 'scope_mode_invalid':
       return 'This choice of where the trigger runs is not known to the controller.'
@@ -189,6 +191,45 @@ function triggerPath(id: string): string {
 export async function saveTrigger(id: string | null, body: Record<string, unknown>): Promise<void> {
   if (id === null) await send('/api/v1/triggers', 'POST', body, 'Create failed')
   else await send(triggerPath(id), 'PUT', body, 'Update failed')
+}
+
+/*
+ * What starts a trigger: a schedule (cron, read in timezone) or an event on a webhook path.
+ * A webhook trigger fires only through the controller's internal webhook handler, which
+ * has no external route yet.
+ */
+export type TriggerStart =
+  | { kind: 'schedule'; cron: string; timezone: string }
+  | { kind: 'event'; webhookPath: string }
+
+/*
+ * The create body of a trigger that runs one published version of workflowName with
+ * stored inputs (its variables): a schedule or an event trigger, enabled. Scope and
+ * authority are the defaults (own tenant, owner).
+ */
+export function versionTriggerBody(
+  name: string,
+  workflowName: string,
+  workflowVersion: string,
+  inputs: Record<string, string>,
+  start: TriggerStart,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    name,
+    workflow_name: workflowName,
+    workflow_version: workflowVersion,
+    variables: inputs,
+  }
+  if (start.kind === 'schedule') {
+    body.type = 'schedule'
+    const schedule: Record<string, unknown> = { cron_expression: start.cron, enabled: true }
+    if (start.timezone !== '') schedule.timezone = start.timezone
+    body.schedule = schedule
+  } else {
+    body.type = 'webhook'
+    body.webhook = { path: start.webhookPath, enabled: true }
+  }
+  return body
 }
 
 /*

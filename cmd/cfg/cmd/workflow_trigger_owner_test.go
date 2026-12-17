@@ -21,7 +21,7 @@ var (
 	triggerSetupCodes = []string{"not_a_person", "not_owner", "permission_missing", "not_pinned", "version_not_found",
 		"version_not_published", "version_not_approved", "scope_mode_invalid", "scope_tenants_empty", "scope_tenants_too_many",
 		"scope_tenant_duplicate", "scope_tenants_unexpected", "scope_root_unsupported", "scope_tenant_unavailable",
-		"grant_unavailable", "audit_failed"}
+		"grant_unavailable", "audit_failed", "inputs_invalid"}
 	triggerFireCodes = []string{"trigger_not_active", "owner_unknown", "no_pinned_version", "owner_deleted", "owner_disabled",
 		"owner_lost_access", "version_not_found", "version_not_verified", "authorization_unavailable", "tenant_unavailable",
 		"over_limit", "no_target", "record_unavailable", "grant_revoked", "grant_expired", "grant_unavailable",
@@ -193,6 +193,11 @@ func TestWorkflowTriggerClaim_EachRefusalPrintsItsSentence(t *testing.T) {
 				return
 			}
 			assert.Contains(t, err.Error(), triggerCodeSentences[code])
+			if code == "inputs_invalid" {
+				// The controller's text names the refused inputs; the operator needs it to fix them.
+				assert.Contains(t, err.Error(), "raw controller text")
+				return
+			}
 			assert.NotContains(t, err.Error(), "raw controller text")
 		})
 	}

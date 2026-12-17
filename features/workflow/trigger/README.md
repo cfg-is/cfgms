@@ -383,6 +383,20 @@ call whose context carries no tenant is refused with an error. A SIEM trigger on
 evaluates entries from its own tenant (a trigger with an empty tenant matches
 nothing), so aggregation windows and thresholds never count another tenant's entries.
 
+**Run inputs:** when the pinned version's script steps read run inputs (a library
+script's one-step workflow: `targets` and `param_<name>`), only the trigger's stored
+`Variables` set them. `Firer` drops every event datum named like such an input, or
+`param_<name>`, before the run starts: a webhook payload or header (even through
+`PayloadMapping`), a schedule's or SIEM event's fields and a run-now body never choose the
+devices, a parameter value or the tenant. The controller's set-up check refuses stored
+variables the version does not take, including a `targets` selector that names a tenant
+(`inputs_invalid`). The engine refuses a workflow call, error workflow or component that
+maps a variable onto a run input of the called workflow (`CheckMappedRunInputs`).
+
+**Webhook delivery:** webhook triggers fire only through `HTTPWebhookHandler`, which the
+controller binds to localhost on an ephemeral port: there is no external route yet (a
+product decision on event ingress is pending).
+
 ## Development
 
 ### Adding New Trigger Types

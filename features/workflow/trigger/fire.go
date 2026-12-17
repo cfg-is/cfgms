@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/features/workflow"
@@ -502,8 +503,9 @@ func RunOrigin(trig *Trigger, by *business.RunOrigin, checkedAt time.Time) *busi
 func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[string]interface{}, fanoutID string) (*workflow.WorkflowExecution, error) {
 	// A deep copy per run: no nested map or slice of the trigger's variables is shared
 	// between the runs of two tenants (data is a per-run deep copy already).
+	wf := RunWorkflow(trig, plan.Version)
 	vars := workflow.DeepCopyValues(trig.Variables)
-	for k, v := range data {
+	for k, v := range withoutRunInputs(wf, data) {
 		vars[k] = v
 	}
 	if plan.Starter != nil {
@@ -529,7 +531,6 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		FanoutID:    fanoutID,
 		Origin:      RunOrigin(trig, plan.RunNowBy, plan.CheckedAt),
 	})
-	wf := RunWorkflow(trig, plan.Version)
 	exec, err := f.Engine.ExecuteWorkflow(execCtx, wf, vars)
 	if err != nil {
 		firerLogger.Warn("Trigger run did not start",
@@ -537,6 +538,26 @@ func (f *Firer) startRun(trig *Trigger, plan *FirePlan, target string, data map[
 		return exec, fmt.Errorf("failed to start workflow %q: %w", trig.WorkflowName, err)
 	}
 	return exec, nil
+}
+
+// withoutRunInputs returns data without the values that would set a run input of wf's
+// script steps: every input a script step reads (its targets and parameter inputs, see
+// workflow.RunInputSnapshot) and every param_<name>. A script step's targets and
+// parameter values come only from the trigger's stored variables, which the set-up check
+// admitted; the event data (a webhook payload or headers, a schedule's or SIEM event's
+// fields, the body of a run now) never sets them. A workflow whose script steps read no
+// run inputs keeps data as it is. data is the fire's per-run copy and is changed in place.
+func withoutRunInputs(wf workflow.Workflow, data map[string]interface{}) map[string]interface{} {
+	read := workflow.RunInputSnapshot(wf, data)
+	if read == nil {
+		return data
+	}
+	for k := range data {
+		if _, isInput := read[k]; isInput || strings.HasPrefix(k, workflow.ScriptRunParamInputPrefix) {
+			delete(data, k)
+		}
+	}
+	return data
 }
 
 // refuseCaller audits the refusal of a run-now caller who may not trigger the run and

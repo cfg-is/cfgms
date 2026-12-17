@@ -1025,6 +1025,18 @@ export async function publishScriptRunWorkflow(scriptId: string, version: string
 }
 
 /**
+ * The run inputs of the one-step workflow: `targets` (a selector inside the run
+ * tenant) and one `param_<name>` per parameter value. A run now sends them with the
+ * run; a schedule or event trigger stores them as its variables.
+ */
+export function scriptRunInputs(targets: string, params: Record<string, string>): Record<string, string> {
+  return Object.fromEntries([
+    ...Object.entries(params).map(([name, value]) => [`param_${name}`, value] as const),
+    ['targets', targets] as const,
+  ])
+}
+
+/**
  * Runs the published one-step workflow at its exact version with the targets (a
  * selector inside the caller's tenant) and each parameter value as run inputs
  * (workflow:execute, a tap). Returns the execution ID.
@@ -1034,10 +1046,7 @@ export async function startScriptRun(
   targets: string,
   params: Record<string, string>,
 ): Promise<string> {
-  const inputs = Object.fromEntries([
-    ...Object.entries(params).map(([name, value]) => [`param_${name}`, value] as const),
-    ['targets', targets] as const,
-  ])
+  const inputs = scriptRunInputs(targets, params)
   const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, undefined, undefined, wf.workflow_version)
   if (execId === null) throw new Error('The controller accepted the run but named no execution')
   return execId

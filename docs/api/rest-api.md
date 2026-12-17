@@ -981,6 +981,8 @@ Running a library script now is a trigger of a published one-step workflow. The 
 
 `cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
 
+**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run.<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
 The name prefix `script-run.` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
@@ -3908,7 +3910,18 @@ refused with `record_unavailable` (not a stop) and starts nothing; later updates
 record are best effort. A start that fails or panics in one target is that target's
 `start_failed`; the other targets, the fan-out record, the fire record and the audit
 still complete. Each run gets its own deep copy of the trigger's variables and the event
-data.
+data. When the pinned version's script steps read run inputs (a script's one-step
+workflow), only the trigger's stored `variables` set them: an event datum (a webhook
+payload or header, even through `payload_mapping`, a schedule's or SIEM event's field, the
+body of a run now) named like a run input the steps read, or `param_<name>`, is dropped
+before the run starts. Other event data still reaches the run as variables. A calling
+workflow (a workflow step, an error workflow or a component) never maps a variable onto a
+run input of the called workflow's script steps: the step fails with the input named before
+the called workflow starts.
+
+Webhook triggers fire only through the controller's internal webhook handler, which has no
+external route yet (a product decision on event ingress is pending): an event sender outside
+the controller cannot reach one.
 
 **Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
 trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
@@ -3948,8 +3961,13 @@ next reloads that trigger.
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
 `authority_grant_missing`, `authority_grant_unexpected` and `authority_grant_invalid`
-(`400`), `scope_tenants_empty` and `scope_tenants_unexpected` (`400`) and `audit_failed`
-(`503`). A scope is checked at set-up: the caller
+(`400`), `scope_tenants_empty` and `scope_tenants_unexpected` (`400`), `inputs_invalid`
+(`400`: the pinned version's script steps read run inputs, such as a script's one-step
+workflow, and the trigger's `variables` are not inputs the engine admits at start: a
+required input such as `targets` missing, a `param_<name>` the script version does not
+declare, a value that is not a literal string, or a `targets` selector that names a tenant
+or does not parse; the message names each input) and
+`audit_failed` (`503`). A scope is checked at set-up: the caller
 must hold `workflow:execute` (`403` `permission_missing`) and, for every tenant the scope
 names (for `clients`: every current active direct child; none is allowed), the tenant must
 exist under exactly the given id (no case, space or path variant), lie inside the
@@ -4036,7 +4054,10 @@ request. An API key is refused with `403`.
 `permission="trigger:create"` in the challenge.
 
 `workflow_version` is required: an exact semantic version of `workflow_name`, stored in
-the trigger's tenant and published. The caller becomes the trigger's `owner`.
+the trigger's tenant and published. The caller becomes the trigger's `owner`. `variables`
+are stored and passed to every run; for a version whose script steps read run inputs they
+must be inputs the version takes (`inputs_invalid` otherwise). A `schedule` or `webhook`
+fires only with `"enabled": true`.
 
 **Request Body:**
 

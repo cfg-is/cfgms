@@ -34,6 +34,7 @@ var workflowTriggerLimit int
 // triggerSchedule is the schedule object of a trigger as the controller returns it.
 type triggerSchedule struct {
 	CronExpression string     `json:"cron_expression"`
+	Timezone       string     `json:"timezone"`
 	Enabled        bool       `json:"enabled"`
 	LastExecution  *time.Time `json:"last_execution"`
 	NextExecution  *time.Time `json:"next_execution"`
@@ -51,6 +52,8 @@ type triggerRecord struct {
 
 	Owner           string                `json:"owner"`
 	WorkflowVersion string                `json:"workflow_version"`
+	WorkflowHash    string                `json:"workflow_hash"`
+	Webhook         *triggerWebhookView   `json:"webhook"`
 	Scope           *triggerScopeView     `json:"scope"`
 	Authority       *triggerAuthorityView `json:"authority"`
 	AuthorizedBy    string                `json:"authorized_by"`
@@ -58,6 +61,11 @@ type triggerRecord struct {
 	Attention       []string              `json:"attention"`
 	Stopped         *triggerStoppedView   `json:"stopped"`
 	LastFire        *triggerLastFireView  `json:"last_fire"`
+}
+
+// triggerWebhookView is the part of a trigger's webhook object the CLI prints.
+type triggerWebhookView struct {
+	Path string `json:"path"`
 }
 
 // triggerListResponse is the JSON shape of GET /api/v1/triggers.

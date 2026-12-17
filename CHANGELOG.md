@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A schedule or an event trigger of a library script, from `cfg` and the web UI (Epic #6900).
+  `cfg workflow trigger create <name>` sets up a schedule (`--cron`, `--timezone`) or an event
+  (`--webhook-path`) trigger through `POST /api/v1/triggers` (a tap) and prints the trigger id
+  and its pinned version and content hash; `--workflow` with `--input name=value` names any
+  workflow, and `--script <id> --target <selector> [--param name=value]` names the script
+  version's published one-step workflow and stores the targets and parameter values as the run
+  inputs. The web script run panel offers Schedule and On event for a published one-step
+  workflow, with the selector and parameter values the panel holds, and lists that workflow's
+  triggers. Only a trigger's stored variables set the run inputs of a script step: event data
+  (a webhook payload or headers, even through `payload_mapping`, a schedule's or SIEM event's
+  fields, a run-now body) is dropped where it names `targets`, a `param_<name>` or another run
+  input, and the tenant comes only from the scope. Set-up refuses stored inputs the pinned
+  version does not take, and a `targets` selector that names a tenant or does not parse, with
+  `400` `inputs_invalid`. A workflow step, error workflow or component that maps a variable onto
+  a run input of the called workflow fails before the called workflow starts.
+  Webhook triggers fire only through the controller's internal webhook handler, which has no
+  external route yet.
+
 - `cfg` and the web UI run a library script now through its published one-step workflow
   (Epic #6900). `cfg steward run-script` keeps its flags (`--script`, `--version`, `--target`,
   `--param`, `--tenant`, `--wait`, `--json`) but reads the workflow's state first: when it is not
@@ -314,6 +332,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creator is not taken as the owner. `POST /api/v1/triggers` and the claim need `workflow_version`, an
   exact published version of the workflow, and a trigger runs that version instead of the latest. Run now
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
+
+### Fixed
+
+- The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
+  schedule created there was stored disabled and never fired, and a webhook trigger answered
+  every event as disabled. An edit in the form, a full replace, now sends the stored
+  `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
+  methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
+  expression or path; before, it sent only the expression or path and lost the rest.
 
 ## [0.10.6] - Unreleased
 

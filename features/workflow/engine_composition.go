@@ -73,14 +73,14 @@ func (e *Engine) executeWorkflowStep(ctx context.Context, step Step, execution *
 	}
 
 	// Apply parameter mappings (map current variables to nested workflow parameters)
-	for nestedParam, currentVar := range workflowConfig.ParameterMappings {
-		if value, exists := execution.GetVariable(currentVar); exists {
-			nestedParameters[nestedParam] = value
-		} else {
+	if err := applyParameterMappings(nestedWorkflow, workflowConfig.ParameterMappings, execution, nestedParameters,
+		func(nestedParam, currentVar string) {
 			logger.Warn("Parameter mapping source variable not found",
 				"nested_param", nestedParam,
 				"current_var", currentVar)
-		}
+		}); err != nil {
+		return NewWorkflowError(ErrorCodeValidation, err.Error(), step.Name, step.Type, err).
+			WithVariableState(execution.GetVariables())
 	}
 
 	logger.InfoCtx(ctx, "Executing nested workflow",
@@ -312,6 +312,27 @@ func (e *Engine) loadWorkflowByName(ctx context.Context, execution *WorkflowExec
 	return w, nestedCtx, nil
 }
 
+// applyParameterMappings copies each variable of execution that mappings names into params,
+// under the called workflow's parameter name, after refusing a mapping onto a run input of
+// the called workflow's script steps (CheckMappedRunInputs): a run input is never mapped
+// from a variable. missing, when set, is told each mapping whose variable is not set.
+func applyParameterMappings(called Workflow, mappings map[string]string, execution *WorkflowExecution,
+	params map[string]interface{}, missing func(param, variable string)) error {
+	if err := CheckMappedRunInputs(called, mappings); err != nil {
+		return err
+	}
+	for param, variable := range mappings {
+		value, exists := execution.GetVariable(variable)
+		switch {
+		case exists:
+			params[param] = value
+		case missing != nil:
+			missing(param, variable)
+		}
+	}
+	return nil
+}
+
 // addErrorContext adds the failed execution's identity and error to the parameters of an
 // error workflow, where they become run variables. The error details are the scrubbed
 // copy: a run variable is served by execution reads, so it carries no stack frames or
@@ -387,10 +408,8 @@ func (e *Engine) executeErrorWorkflowStep(ctx context.Context, step Step, execut
 	}
 
 	// Add parameter mappings from current execution variables
-	for errorParam, sourceVar := range config.ParameterMappings {
-		if value, exists := execution.GetVariable(sourceVar); exists {
-			parameters[errorParam] = value
-		}
+	if err := applyParameterMappings(errorWorkflow, config.ParameterMappings, execution, parameters, nil); err != nil {
+		return fmt.Errorf("step %s: error workflow: %w", step.Name, err)
 	}
 
 	addErrorContext(parameters, execution)
@@ -704,10 +723,8 @@ func (e *Engine) executeComponent(ctx context.Context, component WorkflowCompone
 	}
 
 	// Add parameter mappings
-	for compParam, sourceVar := range component.ParameterMappings {
-		if value, exists := execution.GetVariable(sourceVar); exists {
-			parameters[compParam] = value
-		}
+	if err := applyParameterMappings(workflow, component.ParameterMappings, execution, parameters, nil); err != nil {
+		return fmt.Errorf("component %s: %w", component.Name, err)
 	}
 
 	// Create context with timeout if specified
