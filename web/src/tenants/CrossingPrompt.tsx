@@ -18,7 +18,8 @@
  * lives in component state and is never stored or logged.
  *
  * Design: docs/design/mockups/crossing-prompt.html. Modal conventions follow
- * auth/StepUpModal.tsx (title bar, focus trap), plus Escape to cancel.
+ * auth/StepUpModal.tsx (title bar, focus trap), plus Escape to cancel; the keyboard
+ * behaviour is shell/useModalFocus.ts.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
@@ -32,6 +33,7 @@ import {
   type Crossing,
 } from './useTenantCrossings.ts'
 import { notifyActiveCrossingsChanged } from '../shell/useActiveCrossings.ts'
+import { useModalFocus } from '../shell/useModalFocus.ts'
 import { parseTenantList, type TenantInfo } from './useTenants.ts'
 import './CrossingPrompt.css'
 
@@ -121,10 +123,6 @@ export default function CrossingPrompt({
     closedRef.current = true
     onCancel()
   }
-  const cancelRef = useRef(cancel)
-  useEffect(() => {
-    cancelRef.current = cancel
-  })
 
   function grant(crossing: Crossing) {
     if (closedRef.current) return
@@ -135,43 +133,7 @@ export default function CrossingPrompt({
   }
 
   // Focus trap, initial focus and Escape. Previous focus is restored on unmount.
-  useEffect(() => {
-    const prevFocus = document.activeElement as HTMLElement | null
-    const focusable = 'button:not([disabled]), select:not([disabled]), textarea:not([disabled])'
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        cancelRef.current()
-        return
-      }
-      if (e.key !== 'Tab' || modalRef.current === null) return
-      const items = [...modalRef.current.querySelectorAll<HTMLElement>(focusable)]
-      if (items.length === 0) {
-        e.preventDefault()
-        return
-      }
-      const first = items[0]!
-      const last = items[items.length - 1]!
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    const timer = setTimeout(() => {
-      modalRef.current?.querySelector<HTMLElement>(focusable)?.focus()
-    }, 0)
-    return () => {
-      clearTimeout(timer)
-      document.removeEventListener('keydown', onKeyDown)
-      prevFocus?.focus()
-    }
-  }, [])
+  useModalFocus(modalRef, cancel)
 
   // Waiting state: clock plus poll of the active feed until the tenant appears.
   useEffect(() => {

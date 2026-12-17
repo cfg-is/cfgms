@@ -1981,6 +1981,7 @@ describe('AccountsView — agent enrollment request', () => {
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'someone-else' } })
     paste(VECTOR_TEXT)
     await waitFor(() => expect(screen.getByTestId('account-enrollment-request-mismatch')).toBeInTheDocument())
+    expect(screen.getByTestId('account-enrollment-request-mismatch')).toHaveAttribute('role', 'alert')
     expect(screen.getByLabelText(/username/i)).toHaveValue('someone-else')
     expect(screen.getByTestId('account-save-btn')).toBeEnabled()
     await act(async () => {
@@ -2180,5 +2181,688 @@ describe('AccountsView — agent enrollment request', () => {
     const keys = screen.getAllByTestId('account-enrollment-key')
     expect(keys).toHaveLength(1)
     expect(keys[0]).toHaveTextContent(`Key approved, fingerprint ${VECTOR_FINGERPRINT}`)
+  })
+})
+
+// ── Agent key lifecycle on the Accounts view: revoke key, re-key, flag, no cfg ─
+
+describe('AccountsView — agent key lifecycle', () => {
+  const KEY = {
+    fingerprint: VECTOR_FINGERPRINT,
+    credential_id: 'Y3JlZA',
+    approved_at: '2026-01-01T00:00:00Z',
+    expires_at: '2026-01-02T00:00:00Z',
+  }
+  const agent = (overrides: Partial<Record<string, unknown>> = {}) =>
+    makeAccount({ id: 'acc-agent', username: 'agent-01', enrollment_key: KEY, ...overrides })
+
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify({ data }), { status, headers: { 'Content-Type': 'application/json' } })
+  const refusal = (status: number, code: string, message?: string) =>
+    new Response(JSON.stringify({ error: { code, ...(message ? { message } : {}) } }), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+
+  let accounts: object[]
+  let flag: boolean
+
+  /**
+   * One stub for the whole view. routes answers the writes a test cares about; the rest
+   * is the accounts list, the single-account read (with the flag) and empty role reads.
+   */
+  function stubAgentView(routes: (url: string, method: string, init?: RequestInit) => Response | undefined) {
+    fetchMock.mockImplementation((url, init) => {
+      const u = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const presence = presenceEndpoint(u)
+      if (presence) return Promise.resolve(presence)
+      const routed = routes(u, method, init)
+      if (routed) return Promise.resolve(routed)
+      if (method === 'GET' && u === '/api/v1/accounts') return Promise.resolve(makeAccountsResponse(accounts))
+      if (method === 'GET' && /^\/api\/v1\/accounts\/[^/]+$/.test(u)) {
+        return Promise.resolve(json({ ...(accounts[0] as object), allow_software_authenticator: flag }))
+      }
+      return Promise.resolve(makeRolesResponse([]))
+    })
+  }
+
+  beforeEach(() => {
+    accounts = [agent()]
+    flag = false
+  })
+
+  async function open() {
+    renderAccountsView()
+    await waitFor(() => expect(screen.getByTestId('accounts-table')).toBeInTheDocument())
+  }
+
+  const listGets = () => callsTo('GET', (u) => u === '/api/v1/accounts').length
+  const rekeyPuts = () => callsTo('PUT', (u) => u === '/api/v1/accounts/agent-01')
+  const pasteInto = (text: string) =>
+    fireEvent.change(screen.getByTestId('account-enrollment-request-input'), { target: { value: text } })
+
+  /** The admin must never be sent to a cfg command for an action the web can take. */
+  function expectNoCfgCommand() {
+    const text = document.body.textContent ?? ''
+    expect(text).not.toMatch(/cfg account/)
+    expect(text).not.toMatch(/(^|\s)cfg\s/)
+  }
+
+  const rekeyAnswer = (extra: Record<string, unknown> = {}) =>
+    json({ ...agent(), enrollment_key: KEY, ...extra })
+  /** A write that answers the presence challenge until it carries the token the tap minted. */
+  const taps = (permission: string) => (init: RequestInit | undefined, answer: () => Response) =>
+    presenceToken(init) === TAP_TOKEN ? answer() : presenceChallenge(permission)
+
+  describe('Revoke key', () => {
+    it('is shown only on an account with an approved key', async () => {
+      accounts = [agent(), makeAccount({ id: 'acc-2', username: 'plain' })]
+      stubAgentView(() => undefined)
+      await open()
+      expect(screen.getAllByTestId('account-row')).toHaveLength(2)
+      expect(screen.getAllByTestId('enrollment-key-revoke-btn')).toHaveLength(1)
+    })
+
+    it('calls the enrollment-key revoke route without a tap, refreshes the list and says so', async () => {
+      stubAgentView((u, method) => {
+        if (method === 'POST' && u === '/api/v1/accounts/agent-01/enrollment-key/revoke') {
+          accounts = [makeAccount({ id: 'acc-agent', username: 'agent-01' })]
+          return json({ username: 'agent-01', revoked: true, fingerprint: VECTOR_FINGERPRINT })
+        }
+        return undefined
+      })
+      await open()
+      const before = listGets()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      })
+      const revokes = () => callsTo('POST', (u) => u.endsWith('/enrollment-key/revoke'))
+      await waitFor(() => expect(revokes()).toHaveLength(1))
+      expectTapFree(revokes())
+      await waitFor(() => expect(listGets()).toBe(before + 1))
+      expect(screen.getByTestId('key-revoked-notice')).toHaveTextContent('agent-01')
+      await waitFor(() => expect(screen.queryByTestId('enrollment-key-revoke-btn')).not.toBeInTheDocument())
+    })
+
+    it('shows a clear message for 409 NO_PENDING_ENROLLMENT_KEY', async () => {
+      stubAgentView((u, method) =>
+        method === 'POST' && u.endsWith('/enrollment-key/revoke')
+          ? refusal(409, 'NO_PENDING_ENROLLMENT_KEY')
+          : undefined,
+      )
+      await open()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      })
+      await waitFor(() => expect(screen.getByTestId('revoke-error')).toHaveTextContent(/no approved enrollment key to revoke/i))
+      expect(screen.queryByTestId('key-revoked-notice')).not.toBeInTheDocument()
+    })
+
+    function stubRevokeKey(answer: () => Response | Promise<Response>) {
+      fetchMock.mockImplementation((url, init) => {
+        const u = String(url)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'POST' && u === '/api/v1/accounts/agent-01/enrollment-key/revoke') {
+          return Promise.resolve(answer())
+        }
+        if (method === 'GET' && u === '/api/v1/accounts') return Promise.resolve(makeAccountsResponse(accounts))
+        if (method === 'POST' && u === '/api/v1/accounts') {
+          return Promise.resolve(json({ ...makeAccount({ id: 'acc-new', username: 'new-admin' }), enrollment_magic_link: 'aabb' }, 201))
+        }
+        const presence = presenceEndpoint(u)
+        if (presence) return Promise.resolve(presence)
+        return Promise.resolve(makeRolesResponse([]))
+      })
+    }
+
+    async function revokeOk() {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      })
+      await screen.findByTestId('key-revoked-notice')
+    }
+
+    it('disables the row button while the revoke is in flight', async () => {
+      let release!: (r: Response) => void
+      stubRevokeKey(() => new Promise<Response>((resolve) => (release = resolve)))
+      await open()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      })
+      expect(screen.getByTestId('enrollment-key-revoke-btn')).toBeDisabled()
+      fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      expect(callsTo('POST', (u) => u.endsWith('/enrollment-key/revoke'))).toHaveLength(1)
+      await act(async () => {
+        release(json({ username: 'agent-01', revoked: true }))
+      })
+      await screen.findByTestId('key-revoked-notice')
+    })
+
+    it('clears an earlier revoke error when a later revoke succeeds', async () => {
+      let fail = true
+      stubRevokeKey(() =>
+        fail ? refusal(500, 'INTERNAL', 'Revoke went wrong') : json({ username: 'agent-01', revoked: true }),
+      )
+      await open()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('enrollment-key-revoke-btn'))
+      })
+      await waitFor(() => expect(screen.getByTestId('revoke-error')).toHaveTextContent('Revoke went wrong'))
+      fail = false
+      await revokeOk()
+      expect(screen.queryByTestId('revoke-error')).not.toBeInTheDocument()
+    })
+
+    it('the revoked notice has a Dismiss button', async () => {
+      stubRevokeKey(() => json({ username: 'agent-01', revoked: true }))
+      await open()
+      await revokeOk()
+      fireEvent.click(screen.getByTestId('key-revoked-dismiss-btn'))
+      expect(screen.queryByTestId('key-revoked-notice')).not.toBeInTheDocument()
+    })
+
+    it.each([
+      ['Edit', 'account-edit-btn'],
+      ['Reset passkey', 'account-reset-passkey-btn'],
+      ['Disable', 'account-toggle-disable-btn'],
+      ['Delete', 'account-delete-btn'],
+      ['Re-key', 'account-rekey-btn'],
+      ['New account', 'toggle-create-btn'],
+    ])('the revoked notice goes away on the next account action (%s)', async (_name, testId) => {
+      stubRevokeKey(() => json({ username: 'agent-01', revoked: true }))
+      await open()
+      await revokeOk()
+      fireEvent.click(screen.getByTestId(testId))
+      expect(screen.queryByTestId('key-revoked-notice')).not.toBeInTheDocument()
+    })
+
+    it('the revoked notice goes away when an account is created', async () => {
+      stubRevokeKey(() => json({ username: 'agent-01', revoked: true }))
+      await open()
+      await revokeOk()
+      fireEvent.click(screen.getByTestId('toggle-create-btn'))
+      fireEvent.change(screen.getByLabelText(/username/i), { target: { value: 'new-admin' } })
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('account-save-btn'))
+      })
+      await screen.findByTestId('enrollment-link-panel')
+      expect(screen.queryByTestId('key-revoked-notice')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('Re-key with enrollment request', () => {
+    function stubRekey(answer: () => Response = () => rekeyAnswer()) {
+      stubAgentView((u, method, init) =>
+        method === 'PUT' && u === '/api/v1/accounts/agent-01' ? taps('account:update')(init, answer) : undefined,
+      )
+    }
+
+    async function openRekey() {
+      await open()
+      fireEvent.click(screen.getByTestId('account-rekey-btn'))
+      expect(screen.getByRole('dialog')).toHaveTextContent('Re-key with enrollment request')
+    }
+
+    it('shows the fingerprint and asks the admin to compare it with the agent host', async () => {
+      stubRekey()
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() =>
+        expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+      )
+      expect(screen.getByTestId('account-enrollment-request-summary')).toHaveTextContent(/compare.*agent host/i)
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled()
+    })
+
+    it('loads the request from a file', async () => {
+      stubRekey()
+      await openRekey()
+      const file = new File([VECTOR_TEXT], 'request.txt', { type: 'text/plain' })
+      fireEvent.change(screen.getByTestId('account-enrollment-request-file'), { target: { files: [file] } })
+      await waitFor(() =>
+        expect(screen.getByTestId('account-enrollment-request-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT),
+      )
+    })
+
+    it('keeps confirm disabled until a request parses, and blocks a request for another account', async () => {
+      stubRekey()
+      await openRekey()
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+      pasteInto('not a request')
+      await waitFor(() => expect(screen.getByTestId('account-enrollment-request-error')).toBeInTheDocument())
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+      const signer = await newTestSigner()
+      pasteInto(await signedRequest(signer, JSON.stringify(payloadFields(signer, { account: 'agent-02' }))))
+      await waitFor(() => expect(screen.getByTestId('rekey-account-mismatch')).toHaveTextContent('agent-02'))
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+      expect(rekeyPuts()).toHaveLength(0)
+    })
+
+    it('runs the account:update tap, sends reset_credentials with the request, and shows the approved key and the cleared flag', async () => {
+      stubWebAuthn()
+      stubRekey()
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+      const before = listGets()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+      })
+      await runTap()
+      await waitFor(() => expect(rekeyPuts()).toHaveLength(2))
+      expectTapped(rekeyPuts())
+      expect(JSON.parse(rekeyPuts()[1]![1]!.body as string)).toEqual({
+        reset_credentials: true,
+        enrollment_request: VECTOR_TEXT,
+      })
+      await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+      expect(screen.queryByTestId('rekey-dialog')).not.toBeInTheDocument()
+      expect(screen.getByTestId('approved-key-panel')).toHaveTextContent(/re-keyed/)
+      expect(screen.getByTestId('approved-key-fingerprint')).toHaveTextContent(VECTOR_FINGERPRINT)
+      const flagNote = screen.getByTestId('approved-key-flag-cleared')
+      // The controller clears the flag only when it was on, and the answer does not say
+      // which: the note must not claim it was cleared.
+      expect(flagNote).not.toHaveTextContent(/was cleared/i)
+      expect(flagNote).toHaveTextContent(/turns the account's software-authenticator flag off if it was on/i)
+      expect(flagNote).toHaveTextContent(/only for the agent to register/i)
+      expect(screen.queryByTestId('approved-key-mismatch')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+      await waitFor(() => expect(listGets()).toBeGreaterThan(before))
+    })
+
+    it('warns, with a working Revoke approved key button, when another key was approved', async () => {
+      stubWebAuthn()
+      stubAgentView((u, method, init) => {
+        if (method === 'PUT' && u === '/api/v1/accounts/agent-01') {
+          return taps('account:update')(init, () =>
+            rekeyAnswer({ enrollment_key: { ...KEY, fingerprint: 'AAAA-BBBB-CCCC-DDDD' } }),
+          )
+        }
+        if (method === 'POST' && u.endsWith('/enrollment-key/revoke')) return json({ username: 'agent-01', revoked: true })
+        return undefined
+      })
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+      })
+      await runTap()
+      const warning = await screen.findByTestId('approved-key-mismatch')
+      expect(warning).toHaveTextContent(/differs from the key in the request shown/)
+      expectNoCfgCommand()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approved-key-revoke-btn'))
+      })
+      const revokes = () => callsTo('POST', (u) => u === '/api/v1/accounts/agent-01/enrollment-key/revoke')
+      await waitFor(() => expect(revokes()).toHaveLength(1))
+      await waitFor(() => expect(screen.queryByTestId('approved-key-panel')).not.toBeInTheDocument())
+      expect(screen.getByTestId('key-revoked-notice')).toBeInTheDocument()
+    })
+
+    it('shows the controller refusal in the dialog and keeps it open', async () => {
+      stubAgentView((u, method) =>
+        method === 'PUT' && u === '/api/v1/accounts/agent-01' ? refusal(400, 'INVALID_ENROLLMENT_REQUEST', 'Invalid enrollment request') : undefined,
+      )
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+      })
+      await waitFor(() => expect(screen.getByTestId('rekey-error')).toHaveTextContent('Invalid enrollment request'))
+      expect(screen.getByTestId('rekey-dialog')).toBeInTheDocument()
+    })
+
+    async function confirmRekey() {
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+      })
+    }
+
+    it('when the answer carries a link: closes the dialog, refreshes the list, says a link was issued and offers Revoke link', async () => {
+      stubWebAuthn()
+      stubAgentView((u, method, init) => {
+        if (method === 'PUT' && u === '/api/v1/accounts/agent-01') {
+          return taps('account:update')(init, () => {
+            accounts = [agent({ enrollment_key: undefined, has_outstanding_enrollment_link: true })]
+            return rekeyAnswer({ enrollment_magic_link: 'deadbeefdeadbeef' })
+          })
+        }
+        if (method === 'POST' && u === '/api/v1/accounts/agent-01/enrollment-link/revoke') {
+          accounts = [agent({ enrollment_key: undefined, has_outstanding_enrollment_link: false })]
+          return json({ username: 'agent-01', revoked: true })
+        }
+        return undefined
+      })
+      await open()
+      const before = listGets()
+      fireEvent.click(screen.getByTestId('account-rekey-btn'))
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+      })
+      await runTap()
+      const notice = await screen.findByTestId('rekey-uncertain-notice')
+      // No blind retry: the dialog is gone and the list was read again before the admin can re-key.
+      expect(screen.queryByTestId('rekey-dialog')).not.toBeInTheDocument()
+      await waitFor(() => expect(listGets()).toBe(before + 1))
+      expect(notice).toHaveAttribute('role', 'alert')
+      expect(notice).toHaveTextContent(/an enrollment link was issued/i)
+      expect(notice).toHaveTextContent(/revoke/i)
+      expect(notice).toHaveTextContent('agent-01')
+      expect(document.body.textContent).not.toContain('deadbeefdeadbeef')
+      expect(screen.queryByTestId('enrollment-link-panel')).not.toBeInTheDocument()
+      expectNoCfgCommand()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('rekey-uncertain-revoke-link-btn'))
+      })
+      await waitFor(() =>
+        expect(callsTo('POST', (u) => u === '/api/v1/accounts/agent-01/enrollment-link/revoke')).toHaveLength(1),
+      )
+      await waitFor(() => expect(screen.getByTestId('rekey-uncertain-notice')).toHaveTextContent(/link was revoked/i))
+      expect(screen.queryByTestId('rekey-uncertain-revoke-link-btn')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('rekey-uncertain-dismiss-btn'))
+      expect(screen.queryByTestId('rekey-uncertain-notice')).not.toBeInTheDocument()
+    })
+
+    it('when the answer reports no key: its own message, no Revoke link offer, dialog closed', async () => {
+      stubWebAuthn()
+      stubRekey(() => rekeyAnswer({ enrollment_key: undefined }))
+      await confirmRekey()
+      await runTap()
+      const notice = await screen.findByTestId('rekey-uncertain-notice')
+      expect(notice).toHaveTextContent(/did not report the approved key/i)
+      expect(notice).not.toHaveTextContent(/enrollment link was issued/i)
+      expect(screen.queryByTestId('rekey-uncertain-revoke-link-btn')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('rekey-dialog')).not.toBeInTheDocument()
+    })
+
+    it('when the answer has an unexpected shape: its own message, dialog closed', async () => {
+      stubWebAuthn()
+      stubRekey(() => json(['not', 'an', 'account']))
+      await confirmRekey()
+      await runTap()
+      const notice = await screen.findByTestId('rekey-uncertain-notice')
+      expect(notice).toHaveTextContent(/unexpected shape/i)
+      expect(notice).not.toHaveTextContent(/enrollment link was issued/i)
+      expect(screen.queryByTestId('rekey-dialog')).not.toBeInTheDocument()
+    })
+
+    it.each([
+      [403, 'PERMISSION_ESCALATION', 'You cannot change an account that holds a permission you lack'],
+      [409, 'ENROLLMENT_REQUEST_CURRENT_CREDENTIAL', 'The enrollment request names the credential being reset'],
+    ])("shows the server's %i %s message in the dialog and keeps it open", async (status, code, message) => {
+      stubAgentView((u, method) =>
+        method === 'PUT' && u === '/api/v1/accounts/agent-01' ? refusal(status, code, message) : undefined,
+      )
+      await confirmRekey()
+      await waitFor(() => expect(screen.getByTestId('rekey-error')).toHaveTextContent(message))
+      expect(screen.getByTestId('rekey-error')).toHaveAttribute('role', 'alert')
+      expect(screen.getByTestId('rekey-dialog')).toBeInTheDocument()
+      expect(screen.queryByTestId('rekey-uncertain-notice')).not.toBeInTheDocument()
+    })
+
+    it('says plainly that it removes all passkeys and ends sessions, and is for agent accounts', async () => {
+      stubRekey()
+      await openRekey()
+      const dialog = screen.getByTestId('rekey-dialog')
+      expect(dialog).toHaveTextContent(/removes all passkeys/i)
+      expect(dialog).toHaveTextContent(/ends (all )?its sessions/i)
+      expect(dialog).toHaveTextContent(/agent accounts/i)
+      expect(dialog).toHaveTextContent(/Reset passkey/)
+      expect(dialog).not.toHaveTextContent(/flag is cleared/i)
+    })
+
+    it('takes focus, keeps Tab inside, closes on Escape and gives focus back', async () => {
+      stubRekey()
+      await open()
+      const opener = screen.getByTestId('account-rekey-btn')
+      opener.focus()
+      fireEvent.click(opener)
+      const dialog = screen.getByTestId('rekey-dialog')
+      await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+      const cancel = screen.getByTestId('rekey-cancel-btn')
+      // Confirm is disabled until a request parses, so Cancel is the last focusable control.
+      cancel.focus()
+      fireEvent.keyDown(document, { key: 'Tab' })
+      expect(dialog.contains(document.activeElement)).toBe(true)
+      expect(document.activeElement).not.toBe(cancel)
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByTestId('rekey-dialog')).not.toBeInTheDocument()
+      expect(document.activeElement).toBe(screen.getByTestId('account-rekey-btn'))
+      expect(rekeyPuts()).toHaveLength(0)
+    })
+
+    it('labels the request box and file input with their visible labels and announces errors', async () => {
+      stubRekey()
+      await openRekey()
+      const box = screen.getByTestId('account-enrollment-request-input')
+      expect(box).not.toHaveAttribute('aria-label')
+      expect(screen.getByLabelText('Agent enrollment request')).toBe(box)
+      const fileInput = screen.getByTestId('account-enrollment-request-file')
+      expect(fileInput).not.toHaveAttribute('aria-label')
+      expect(screen.getByLabelText(/load the request from a file/i)).toBe(fileInput)
+      pasteInto('not a request')
+      await waitFor(() =>
+        expect(screen.getByTestId('account-enrollment-request-error')).toHaveAttribute('role', 'alert'),
+      )
+      const big = new File(['x'.repeat(8193)], 'big.txt', { type: 'text/plain' })
+      fireEvent.change(fileInput, { target: { files: [big] } })
+      await waitFor(() =>
+        expect(screen.getByTestId('account-enrollment-request-upload-error')).toHaveAttribute('role', 'alert'),
+      )
+      const signer = await newTestSigner()
+      pasteInto(await signedRequest(signer, JSON.stringify(payloadFields(signer, { account: 'agent-02' }))))
+      await waitFor(() => expect(screen.getByTestId('rekey-account-mismatch')).toHaveAttribute('role', 'alert'))
+    })
+  })
+
+  describe('Reset passkey on an agent account', () => {
+    function stubRequired() {
+      stubAgentView((u, method) =>
+        method === 'PUT' && u === '/api/v1/accounts/agent-01'
+          ? refusal(409, 'ENROLLMENT_REQUEST_REQUIRED', 'This account enrolls by an enrollment request')
+          : undefined,
+      )
+    }
+
+    it('on 409 ENROLLMENT_REQUEST_REQUIRED explains it and offers the re-key flow, never a cfg command', async () => {
+      stubRequired()
+      await open()
+      fireEvent.click(screen.getByTestId('account-reset-passkey-btn'))
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('password-reset-confirm-btn'))
+      })
+      const note = await screen.findByTestId('password-reset-needs-request')
+      expect(note).toHaveTextContent(/enrolls by an enrollment request/i)
+      expect(screen.queryByTestId('password-reset-confirm-btn')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('password-reset-error')).not.toBeInTheDocument()
+      expectNoCfgCommand()
+      fireEvent.click(screen.getByTestId('password-reset-rekey-btn'))
+      expect(screen.getByTestId('rekey-dialog')).toBeInTheDocument()
+      expect(screen.queryByTestId('password-reset-needs-request')).not.toBeInTheDocument()
+      expect(rekeyPuts()).toHaveLength(1)
+    })
+
+    it('a person account still gets the plain reset dialog on the next open', async () => {
+      stubRequired()
+      await open()
+      fireEvent.click(screen.getByTestId('account-reset-passkey-btn'))
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('password-reset-confirm-btn'))
+      })
+      await screen.findByTestId('password-reset-needs-request')
+      fireEvent.click(screen.getByRole('button', { name: /cancel/i }))
+      fireEvent.click(screen.getByTestId('account-reset-passkey-btn'))
+      expect(screen.getByTestId('password-reset-confirm-btn')).toBeInTheDocument()
+      expect(screen.queryByTestId('password-reset-needs-request')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('Create-path mismatch warning', () => {
+    it('has a working Revoke approved key button and no cfg command', async () => {
+      stubAgentView((u, method) => {
+        if (method === 'POST' && u === '/api/v1/accounts') {
+          return json({ ...agent(), enrollment_key: { ...KEY, fingerprint: 'AAAA-BBBB-CCCC-DDDD' } }, 201)
+        }
+        if (method === 'POST' && u.endsWith('/enrollment-key/revoke')) return json({ username: 'agent-01', revoked: true })
+        return undefined
+      })
+      await open()
+      fireEvent.click(screen.getByTestId('toggle-create-btn'))
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByLabelText(/username/i)).toHaveValue('agent-01'))
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('account-save-btn'))
+      })
+      const warning = await screen.findByTestId('approved-key-mismatch')
+      expect(warning).toHaveTextContent(/revoke the approved key for agent-01/)
+      expect(warning.textContent).not.toMatch(/cfg /)
+      expectNoCfgCommand()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approved-key-revoke-btn'))
+      })
+      await waitFor(() =>
+        expect(callsTo('POST', (u) => u === '/api/v1/accounts/agent-01/enrollment-key/revoke')).toHaveLength(1),
+      )
+    })
+  })
+
+  describe('Software-authenticator flag', () => {
+    const flagPuts = () => callsTo('PUT', (u) => u === '/api/v1/accounts/agent-01/software-authenticator')
+
+    function stubFlag(answer: () => Response) {
+      stubAgentView((u, method, init) =>
+        method === 'PUT' && u === '/api/v1/accounts/agent-01/software-authenticator'
+          ? taps('account:set-software-authenticator')(init, answer)
+          : undefined,
+      )
+    }
+
+    async function expand() {
+      await open()
+      fireEvent.click(screen.getByTestId('account-row'))
+      await waitFor(() => expect(screen.getByTestId('software-authenticator-state')).toBeInTheDocument())
+    }
+
+    it('shows the current state from the single-account read', async () => {
+      flag = true
+      stubFlag(() => json({}))
+      await expand()
+      expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Allowed')
+      expect(screen.getByTestId('software-authenticator-disable-btn')).toBeInTheDocument()
+      expect(screen.queryByTestId('software-authenticator-enable-btn')).not.toBeInTheDocument()
+    })
+
+    it('turns the flag on with the presence tap and refreshes the list', async () => {
+      stubWebAuthn()
+      stubFlag(() => {
+        accounts = [agent({ has_outstanding_enrollment_link: false })]
+        flag = true
+        return json({ username: 'agent-01', tenant_id: 'tenant-a', allow_software_authenticator: true })
+      })
+      accounts = [agent({ has_outstanding_enrollment_link: true })]
+      await expand()
+      expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Not allowed')
+      expect(screen.getByTestId('enrollment-revoke-btn')).toBeInTheDocument()
+      const before = listGets()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('software-authenticator-enable-btn'))
+      })
+      await runTap()
+      await waitFor(() => expect(flagPuts()).toHaveLength(2))
+      expectTapped(flagPuts())
+      expect(JSON.parse(flagPuts()[1]![1]!.body as string)).toEqual({ enabled: true })
+      await waitFor(() => expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Allowed'))
+      await waitFor(() => expect(listGets()).toBe(before + 1))
+      await waitFor(() => expect(screen.queryByTestId('enrollment-revoke-btn')).not.toBeInTheDocument())
+    })
+
+    it('turns the flag off with the same tap', async () => {
+      flag = true
+      stubWebAuthn()
+      stubFlag(() => {
+        flag = false
+        return json({ username: 'agent-01', tenant_id: 'tenant-a', allow_software_authenticator: false })
+      })
+      await expand()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('software-authenticator-disable-btn'))
+      })
+      await runTap()
+      await waitFor(() => expect(flagPuts()).toHaveLength(2))
+      expect(JSON.parse(flagPuts()[1]![1]!.body as string)).toEqual({ enabled: false })
+      await waitFor(() => expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Not allowed'))
+    })
+
+    it.each([
+      [403, 'ROOT_SCOPE_REQUIRED', 'Only a root-scope administrator may enable a software authenticator'],
+      [400, 'SOFTWARE_AUTHENTICATOR_NOT_ALLOWED', 'A software authenticator cannot be allowed for an account in the root tenant'],
+      [503, 'SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE', 'Software authenticator policy cannot be evaluated'],
+    ])("shows the server's %i %s refusal and leaves the state alone", async (status, code, message) => {
+      stubAgentView((u, method) =>
+        method === 'PUT' && u.endsWith('/software-authenticator') ? refusal(status, code, message) : undefined,
+      )
+      await expand()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('software-authenticator-enable-btn'))
+      })
+      await waitFor(() => expect(screen.getByTestId('software-authenticator-error')).toHaveTextContent(message))
+      expect(screen.getByTestId('software-authenticator-error')).toHaveAttribute('role', 'alert')
+      expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Not allowed')
+    })
+
+    it('announces a load failure and retries the read', async () => {
+      let failRead = true
+      stubAgentView((u, method) =>
+        method === 'GET' && u === '/api/v1/accounts/agent-01' && failRead
+          ? refusal(503, 'UNAVAILABLE', 'Account store unavailable')
+          : undefined,
+      )
+      await open()
+      fireEvent.click(screen.getByTestId('account-row'))
+      const loadError = await screen.findByTestId('software-authenticator-load-error')
+      expect(loadError).toHaveAttribute('role', 'alert')
+      expect(loadError).toHaveTextContent('Account store unavailable')
+      failRead = false
+      fireEvent.click(screen.getByTestId('software-authenticator-retry-btn'))
+      await waitFor(() => expect(screen.getByTestId('software-authenticator-state')).toHaveTextContent('Not allowed'))
+      expect(screen.queryByTestId('software-authenticator-load-error')).not.toBeInTheDocument()
+    })
+
+    it('offers Turn on only to a root-scope caller, and Turn off to a tenant caller', async () => {
+      vi.stubGlobal(
+        'fetch',
+        withSessionProbe(fetchMock, { username: 'tenant-admin', tenant_id: 'tenant-a', root_scope: false }),
+      )
+      stubAgentView(() => undefined)
+      await expand()
+      expect(screen.queryByTestId('software-authenticator-enable-btn')).not.toBeInTheDocument()
+      cleanup()
+      flag = true
+      await expand()
+      expect(screen.getByTestId('software-authenticator-disable-btn')).toBeInTheDocument()
+    })
+  })
+
+  it('no rendered text in the view sends an admin to a cfg command', async () => {
+    accounts = [agent({ has_outstanding_enrollment_link: true })]
+    stubAgentView(() => undefined)
+    await open()
+    fireEvent.click(screen.getByTestId('account-row'))
+    await waitFor(() => expect(screen.getByTestId('software-authenticator-state')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('account-rekey-btn'))
+    expectNoCfgCommand()
+    cleanup()
+    stubAgentView(() => undefined)
+    await open()
+    fireEvent.click(screen.getByTestId('account-reset-passkey-btn'))
+    expectNoCfgCommand()
   })
 })

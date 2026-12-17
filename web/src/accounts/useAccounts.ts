@@ -6,9 +6,13 @@
  *
  * Endpoints covered:
  *   GET    /api/v1/accounts                                → useWebAccountList
+ *   GET    /api/v1/accounts/{u}                           → getWebAccount (adds allow_software_authenticator, which the list omits)
  *   POST   /api/v1/accounts                               → createWebAccount (step-up gated; mints enrollment link, or approves an agent enrollment_request key)
- *   PUT    /api/v1/accounts/{u}                           → updateWebAccount (Issue #3132; permissions/disabled/reset_credentials)
+ *   PUT    /api/v1/accounts/{u}                           → updateWebAccount (Issue #3132; permissions/disabled/reset_credentials;
+ *                                                            reset_credentials + enrollment_request re-keys an agent account, no link)
  *   POST   /api/v1/accounts/{u}/enrollment-link/revoke    → revokeEnrollmentLink
+ *   POST   /api/v1/accounts/{u}/enrollment-key/revoke     → revokeEnrollmentKey (withdraws an approved, unregistered agent key)
+ *   PUT    /api/v1/accounts/{u}/software-authenticator    → setSoftwareAuthenticatorFlag (presence tap; enabling needs root scope)
  *   GET    /api/v1/rbac/roles                                  → useRoleList
  *   GET    /api/v1/rbac/permissions                           → usePermissionList
  *   POST   /api/v1/rbac/roles                                 → createRole
@@ -64,6 +68,11 @@ export interface WebAccountInfo {
   roles?: string[]
   /** Approved agent public key not yet registered (ADR-021 Amendment 14). Absent when none is pending. */
   enrollment_key?: EnrollmentKeyInfo
+  /**
+   * The software-authenticator flag. Only the single-account read carries it; undefined
+   * when the response does not say (the list does not).
+   */
+  allow_software_authenticator?: boolean
 }
 
 /** An administrator-approved authenticator public key; public data only. */
@@ -135,6 +144,9 @@ export function parseWebAccountInfo(value: unknown): WebAccountInfo | null {
     has_outstanding_enrollment_link: r.has_outstanding_enrollment_link === true,
     ...(Array.isArray(r.roles) ? { roles: strArr(r.roles) } : {}),
     ...(enrollmentKey ? { enrollment_key: enrollmentKey } : {}),
+    ...(typeof r.allow_software_authenticator === 'boolean'
+      ? { allow_software_authenticator: r.allow_software_authenticator }
+      : {}),
   }
 }
 
@@ -380,6 +392,40 @@ export function usePermissionList(): UsePermissionListResult {
 // ── Web account mutations (Issue #2974) ──────────────────────────────────────
 
 /**
+ * AccountRequestError is a refusal by an account route. It keeps the controller's
+ * HTTP status and error code next to the message so a caller can act on a specific
+ * refusal (for example ENROLLMENT_REQUEST_REQUIRED) instead of matching text.
+ */
+export class AccountRequestError extends Error {
+  readonly status: number
+  readonly code: string
+  constructor(message: string, status: number, code: string) {
+    super(message)
+    this.name = 'AccountRequestError'
+    this.status = status
+    this.code = code
+  }
+}
+
+/** Reads the controller's { error: { message, code } } envelope off a failed response. */
+async function accountRequestError(
+  response: Response,
+  fallback: string,
+  byCode: Record<string, string> = {},
+): Promise<AccountRequestError> {
+  const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  const err = errBody?.error
+  const envelope = typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : {}
+  const code = typeof envelope.code === 'string' ? envelope.code : ''
+  const message = typeof envelope.message === 'string' ? envelope.message : ''
+  return new AccountRequestError(
+    message || Object.entries(byCode).find(([k]) => k === code)?.[1] || `${fallback} — ${response.status}`,
+    response.status,
+    code,
+  )
+}
+
+/**
  * AccountCreateUncertainError is thrown when the controller accepted an account
  * create (2xx) but the response cannot be used as asked: the account may exist
  * now, so the caller must refresh the account list and tell the operator to check
@@ -389,6 +435,51 @@ export class AccountCreateUncertainError extends Error {
   constructor(detail: string) {
     super(`The account may have been created, but the result cannot be confirmed: ${detail} Check the account list before trying again.`)
     this.name = 'AccountCreateUncertainError'
+  }
+}
+
+/** Why a re-key that the controller accepted (2xx) could not be confirmed. */
+export type AccountUpdateUncertainReason = 'link-issued' | 'no-key' | 'unexpected-shape' | 'unreadable'
+
+function uncertainRekeyMessage(reason: AccountUpdateUncertainReason): string {
+  switch (reason) {
+    case 'link-issued':
+      return (
+        'The controller reset the account but did not approve the key in the enrollment request: an enrollment link ' +
+        'was issued instead. The link was not shown, and it stays valid until it is revoked. Revoke the enrollment ' +
+        'link for this account now, then check the account before re-keying it again.'
+      )
+    case 'no-key':
+      return (
+        'The account may have been re-keyed, but the controller did not report the approved key for the enrollment ' +
+        'request. Check the account in the list before re-keying it again.'
+      )
+    case 'unexpected-shape':
+      return (
+        'The account may have been re-keyed, but the controller response had an unexpected shape. Check the account ' +
+        'in the list before re-keying it again.'
+      )
+    case 'unreadable':
+      return (
+        'The account may have been re-keyed, but the controller response could not be read. Check the account in ' +
+        'the list before re-keying it again.'
+      )
+  }
+}
+
+/**
+ * AccountUpdateUncertainError is thrown when the controller accepted an account
+ * re-key (2xx) but the response cannot be used as asked: the account may have been
+ * changed, so the caller must refresh the account list and tell the operator to check
+ * it. reason says what went wrong; 'link-issued' means an enrollment link now exists
+ * for the account and must be revoked.
+ */
+export class AccountUpdateUncertainError extends Error {
+  readonly reason: AccountUpdateUncertainReason
+  constructor(reason: AccountUpdateUncertainReason) {
+    super(uncertainRekeyMessage(reason))
+    this.name = 'AccountUpdateUncertainError'
+    this.reason = reason
   }
 }
 
@@ -469,17 +560,83 @@ export async function revokeEnrollmentLink(username: string): Promise<void> {
   }
 }
 
+/**
+ * Withdraw an approved, not yet registered agent key
+ * (POST /api/v1/accounts/{username}/enrollment-key/revoke). Same permission and
+ * assurance as revokeEnrollmentLink: Strong, no presence tap. The controller answers
+ * 409 NO_PENDING_ENROLLMENT_KEY when no key is pending (already registered or revoked).
+ */
+export async function revokeEnrollmentKey(username: string): Promise<void> {
+  const response = await apiFetch(
+    `/api/v1/accounts/${encodeURIComponent(username)}/enrollment-key/revoke`,
+    { method: 'POST' },
+  )
+  if (!response.ok) {
+    throw await accountRequestError(response, 'Revoke failed', {
+      NO_PENDING_ENROLLMENT_KEY:
+        'There is no approved enrollment key to revoke: it was already registered or revoked.',
+      ACCOUNT_NOT_FOUND: 'The account was not found.',
+    })
+  }
+}
+
+/** Read one account (GET /api/v1/accounts/{username}); the only read that carries the software-authenticator flag. */
+export async function getWebAccount(username: string): Promise<WebAccountInfo> {
+  const response = await apiFetch(`/api/v1/accounts/${encodeURIComponent(username)}`)
+  if (!response.ok) throw await accountRequestError(response, 'Read failed')
+  const body = (await response.json()) as Record<string, unknown>
+  const account = parseWebAccountInfo(body?.data ?? body)
+  if (account === null) throw new Error('Unexpected response shape from account read')
+  return account
+}
+
+/**
+ * Set or clear the software-authenticator flag
+ * (PUT /api/v1/accounts/{username}/software-authenticator). The route needs a presence
+ * tap (the apiFetch interceptor runs it) and enabling needs a root-scope caller; the
+ * controller decides and its refusal (ROOT_SCOPE_REQUIRED, SOFTWARE_AUTHENTICATOR_NOT_ALLOWED,
+ * SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE, ...) is thrown as an AccountRequestError.
+ * Resolves the flag the controller now holds.
+ */
+export async function setSoftwareAuthenticatorFlag(username: string, enabled: boolean): Promise<boolean> {
+  const response = await apiFetch(
+    `/api/v1/accounts/${encodeURIComponent(username)}/software-authenticator`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    },
+  )
+  if (!response.ok) {
+    throw await accountRequestError(response, 'Software authenticator change failed', {
+      ROOT_SCOPE_REQUIRED: 'Only a root-scope administrator may enable a software authenticator.',
+      SOFTWARE_AUTHENTICATOR_NOT_ALLOWED: 'A software authenticator cannot be allowed for this account.',
+      SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE: 'Software authenticator policy cannot be evaluated right now.',
+    })
+  }
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  const data = (body?.data ?? body) as Record<string, unknown>
+  return data?.allow_software_authenticator === true
+}
+
 // ── Web account update (Issue #3132) ─────────────────────────────────────────
 
 export interface WebAccountUpdateOptions {
   permissions?: string[]
   disabled?: boolean
   resetCredentials?: boolean
+  /**
+   * An agent enrollment request, sent only together with resetCredentials: the account
+   * is re-keyed (passkeys removed, sessions ended, the request's key approved, no link
+   * minted, the software-authenticator flag turned off if it was on). A blank request
+   * is refused before any request is sent.
+   */
+  enrollmentRequest?: string
 }
 
 export interface WebAccountUpdateResult {
   account: WebAccountInfo
-  /** Present only when reset_credentials was true and a new link was minted. */
+  /** Present only when reset_credentials was true without a request and a new link was minted. */
   enrollmentMagicLink?: string
 }
 
@@ -490,15 +647,29 @@ export interface WebAccountUpdateResult {
  * values. Set resetCredentials to true to revoke all passkeys and mint a fresh
  * enrollment magic link (returned as enrollmentMagicLink in the result when
  * the server issues one — show it exactly once, same as the create flow).
+ *
+ * With resetCredentials and enrollmentRequest the account is re-keyed instead: no link
+ * is minted and the result's account.enrollment_key carries the approved fingerprint.
+ * A link in that answer, no key, or an unusable answer throws AccountUpdateUncertainError.
+ * A blank enrollmentRequest throws before anything is sent: without it the same PUT is a
+ * passkey reset that mints a link.
  */
 export async function updateWebAccount(
   username: string,
   options: WebAccountUpdateOptions,
 ): Promise<WebAccountUpdateResult> {
+  // Blank by the controller's own white-space rule. A caller that passes a request means
+  // a re-key; dropping a blank one would turn the PUT into a link-minting reset.
+  if (options.enrollmentRequest !== undefined && isBlankEnrollmentRequest(options.enrollmentRequest)) {
+    throw new Error('The enrollment request is empty: paste or load the agent enrollment request.')
+  }
   const body: Record<string, unknown> = {}
   if (options.permissions !== undefined) body.permissions = options.permissions
   if (options.disabled !== undefined) body.disabled = options.disabled
   if (options.resetCredentials) body.reset_credentials = true
+  // Sent exactly as given, so the controller verifies the same text the browser parsed.
+  const hasRequest = options.resetCredentials === true && options.enrollmentRequest !== undefined
+  if (hasRequest) body.enrollment_request = options.enrollmentRequest
 
   const response = await apiFetch(
     `/api/v1/accounts/${encodeURIComponent(username)}`,
@@ -509,20 +680,36 @@ export async function updateWebAccount(
     },
   )
   if (!response.ok) {
-    const errBody = (await response.json().catch(() => ({}))) as Record<string, unknown>
-    const errMsg =
-      (errBody?.error as Record<string, unknown>)?.message as string ||
-      `Update failed — ${response.status}`
-    throw new Error(errMsg)
+    throw await accountRequestError(response, 'Update failed', {
+      PERMISSION_ESCALATION: 'This change involves a permission you do not have, so it was refused.',
+      ENROLLMENT_REQUEST_CURRENT_CREDENTIAL:
+        'The enrollment request names the credential being reset. Create a new authenticator on the agent host and ' +
+        'use the enrollment request it emits.',
+    })
   }
-  const respBody = (await response.json()) as Record<string, unknown>
-  const data = (respBody.data ?? respBody) as Record<string, unknown>
+  // From here on the controller has answered 2xx: the change happened whatever goes
+  // wrong next, so a re-key with an unusable answer is AccountUpdateUncertainError.
+  let respBody: Record<string, unknown>
+  try {
+    respBody = (await response.json()) as Record<string, unknown>
+  } catch (cause: unknown) {
+    if (hasRequest) throw new AccountUpdateUncertainError('unreadable')
+    throw cause
+  }
+  const data = (respBody?.data ?? respBody) as Record<string, unknown>
   const account = parseWebAccountInfo(data)
-  if (account === null) throw new Error('Unexpected response shape from account update')
+  if (account === null) {
+    if (hasRequest) throw new AccountUpdateUncertainError('unexpected-shape')
+    throw new Error('Unexpected response shape from account update')
+  }
   const enrollmentMagicLink =
     typeof data.enrollment_magic_link === 'string' && data.enrollment_magic_link
       ? data.enrollment_magic_link
       : undefined
+  // An approved key mints no enrollment link. A link in this response means the
+  // controller did something other than what was asked: never show it.
+  if (hasRequest && enrollmentMagicLink) throw new AccountUpdateUncertainError('link-issued')
+  if (hasRequest && !account.enrollment_key) throw new AccountUpdateUncertainError('no-key')
   return { account, enrollmentMagicLink }
 }
 
