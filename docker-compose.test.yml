@@ -4,7 +4,7 @@
 services:
   # PostgreSQL database for database provider testing
   postgres-test:
-    image: ghcr.io/cfg-is/ci-mirror/postgres:15-alpine@sha256:e18480a22d6e48f4d816a6696769b1ec09ac73a824c5649e49c7d8b684913f3d
+    image: ghcr.io/cfg-is/ci-mirror/postgres:15-alpine@sha256:2e7e6344f4d7374d441fadcf75f78025c797f3cc96938d7af60b733f10b43fe4
     container_name: cfgms-postgres-test
     environment:
       POSTGRES_DB: cfgms_test
