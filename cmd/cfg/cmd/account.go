@@ -98,8 +98,12 @@ names the account, so --username may be omitted; if given it must match. The
 key fingerprint is printed before anything is sent: compare it with the one the
 agent operator sees, over a channel other than the one that carried the request.
 --reset-credentials, allowed only with a request, re-approves a key for an
-existing agent account (it removes the account's passkeys, as 'cfg account update
---reset-credentials' does).
+existing agent account: the request must come from a new authenticator (a request
+for a credential the account holds is refused with
+ENROLLMENT_REQUEST_CURRENT_CREDENTIAL). It removes the account's passkeys and clears its
+software-authenticator flag, so a root-scope operator sets the flag again with
+'cfg account software-authenticator <username> --enabled=true' before the agent
+runs 'cfg authenticator enroll'.
 
 When the administrator and the agent are on the same host, --enroll-authenticator
 <name> does the whole enrollment in this one process: it builds the request from
@@ -162,14 +166,27 @@ Examples:
 var accountUpdateCmd = &cobra.Command{
 	Use:   "update <username>",
 	Short: "Update a web-admin account",
-	Long: `Update account permissions and/or disabled state.
+	Long: `Update account permissions and/or disabled state, or reset a person account's
+credentials.
 
 All fields are optional — omitted flags retain existing values.
+
+--reset-credentials removes the account's passkeys, ends its web sessions and
+issues a new enrollment link. It is for a person account, and is refused with
+PERMISSION_ESCALATION when the account holds a permission you do not hold (a
+root-scope account needs a root-scope administrator). An agent account (one
+that enrolls its software authenticator by an enrollment request) is refused with
+ENROLLMENT_REQUEST_REQUIRED; it is re-keyed with a new enrollment request instead:
+'cfg authenticator request' on the agent host, then
+'cfg account create --username <username> --enrollment-request-file <file> --reset-credentials',
+then 'cfg account software-authenticator <username> --enabled=true' (the reset
+clears the flag), then 'cfg authenticator enroll' on the agent host.
 
 Examples:
   cfg account update alice --permission account:list --permission account:get
   cfg account update alice --disabled=true
-  cfg account update alice --disabled=false`,
+  cfg account update alice --disabled=false
+  cfg account update alice --reset-credentials`,
 	Args: cobra.ExactArgs(1),
 	RunE: runAccountUpdate,
 }
@@ -277,7 +294,8 @@ func init() {
 	// update flags
 	accountUpdateCmd.Flags().StringArrayVar(&accountPermissions, "permission", nil, "Permission to set (repeatable; replaces existing set)")
 	accountUpdateCmd.Flags().StringVar(&accountDisabled, "disabled", "", "Set disabled state: true or false")
-	accountUpdateCmd.Flags().BoolVar(&accountResetCredentials, "reset-credentials", false, "Revoke existing passkeys and issue a new enrollment link")
+	accountUpdateCmd.Flags().BoolVar(&accountResetCredentials, "reset-credentials", false, "For a person account: revoke existing passkeys and issue a new enrollment link. It is "+
+		"refused for an agent account (ENROLLMENT_REQUEST_REQUIRED); re-key that with 'cfg account create --enrollment-request-file <file> --reset-credentials'")
 	accountUpdateCmd.Flags().BoolVar(&accountJSONOutput, "json", false, "Emit JSON output")
 
 	// delete flags
@@ -556,6 +574,9 @@ func (c *APIClient) AccountUpdate(ctx context.Context, username string, req *api
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("account not found: %s", username)
 	}
+	if resp.StatusCode == http.StatusConflict && peekAPIErrorCode(resp) == codeEnrollmentRequestRequired {
+		return nil, enrollmentRequestRequiredError(username)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, c.parseError(resp)
 	}
@@ -666,6 +687,32 @@ func (c *APIClient) AccountRevokeCert(ctx context.Context, username, serial stri
 	return nil
 }
 
+// codeEnrollmentRequestRequired is the controller's refusal of a credential reset that
+// carries no enrollment request on an account that enrolls by one: an account whose
+// software-authenticator flag is set, that has an approved key pending, or that holds
+// a CFGMS software-authenticator credential. Such an account never gets an enrollment
+// link.
+const codeEnrollmentRequestRequired = "ENROLLMENT_REQUEST_REQUIRED"
+
+// enrollmentRequestRequiredError explains the refusal and names the re-key steps in
+// the order they must run. The flag step comes after the reset because the reset
+// clears the flag, and before the enroll because the enroll is refused without it.
+func enrollmentRequestRequiredError(username string) error {
+	u := logging.SanitizeLogValue(username)
+	return fmt.Errorf("account %q enrolls its software authenticator by an enrollment request, so its credentials "+
+		"are not reset with an enrollment link (%s). Re-key it instead:\n"+
+		"  1. On the agent host, make a new authenticator and its request:\n"+
+		"       cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>\n"+
+		"       cfg authenticator request <new-name> --account %s --output <file>\n"+
+		"  2. Approve the request, which removes the account's passkeys (presence tap):\n"+
+		"       cfg account create --username %s --enrollment-request-file <file> --reset-credentials\n"+
+		"  3. A root-scope operator sets the software-authenticator flag again; the reset clears it (presence tap):\n"+
+		"       cfg account software-authenticator %s --enabled=true\n"+
+		"  4. On the agent host, register the new authenticator:\n"+
+		"       cfg authenticator enroll <new-name>",
+		u, codeEnrollmentRequestRequired, u, u, u)
+}
+
 // AccountRevokeEnrollmentLink calls POST /api/v1/accounts/{username}/enrollment-link/revoke.
 // The refusals are told apart by the error envelope's code, not by status alone: a 404
 // from the router for an unknown path carries no ACCOUNT_NOT_FOUND code.
@@ -759,7 +806,7 @@ func runAccountCreate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create account: %w", err)
 	}
 	if enroll != nil {
-		return printApprovedAccount(cmd, enroll.parsed, result)
+		return printApprovedAccount(cmd, enroll.parsed, result, req.ResetCredentials)
 	}
 	if accountJSONOutput {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
@@ -771,7 +818,9 @@ func runAccountCreate(cmd *cobra.Command, args []string) error {
 		printEnrollmentLink(cmd, client.BaseURL(), result.EnrollmentMagicLink)
 	} else {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(),
-			"\n  No enrollment link issued (account already exists). To issue a new one run:\n    cfg account update %s --reset-credentials\n",
+			"\n  No enrollment link issued (account already exists). To issue a new one run:\n    cfg account update %s --reset-credentials\n"+
+				"  (a person account; an agent account is re-keyed with an enrollment request and\n"+
+				"  'cfg account create --enrollment-request-file <file> --reset-credentials')\n",
 			result.Username)
 	}
 	return nil
@@ -903,20 +952,44 @@ const maxEnrollmentRequestInput = 2 * softauthn.MaxEnrollmentRequestLen
 // printApprovedAccount reports an account created from an enrollment request. It never
 // prints an enrollment link: the controller mints none for a request, and one that does
 // anyway is an error, not output.
-func printApprovedAccount(cmd *cobra.Command, sent *softauthn.EnrollmentRequest, result *apiAccountCreateResponse) error {
+//
+// After a re-key (reset) it reminds the operator that a credential reset clears the
+// account's software-authenticator flag. The create response does not say whether the
+// flag was set before, so the reminder states the rule rather than claiming it was
+// cleared. In --json mode it goes to stderr, so stdout stays the controller's response.
+func printApprovedAccount(cmd *cobra.Command, sent *softauthn.EnrollmentRequest, result *apiAccountCreateResponse, reset bool) error {
 	if err := checkApprovedAccount(sent, result); err != nil {
 		return err
 	}
 	key := result.EnrollmentKey
 	if accountJSONOutput {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+		if err := json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
+			return err
+		}
+		if reset {
+			printFlagClearedReminder(cmd.ErrOrStderr(), result.Username)
+		}
+		return nil
 	}
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "Account provisioned: %s\n", result.Username)
 	printAccountInfo(cmd, &result.apiAccountInfo)
 	_, _ = fmt.Fprintf(out, "\n  Approved key fingerprint: %s\n", logging.SanitizeLogValue(key.Fingerprint))
 	_, _ = fmt.Fprintf(out, "  No enrollment link was issued: the agent registers with 'cfg authenticator enroll'.\n")
+	if reset {
+		_, _ = fmt.Fprintln(out)
+		printFlagClearedReminder(out, result.Username)
+	}
 	return nil
+}
+
+// printFlagClearedReminder says that a credential reset clears the
+// software-authenticator flag and names the command that sets it again. It is true
+// whether or not the flag was set before the reset.
+func printFlagClearedReminder(out io.Writer, username string) {
+	_, _ = fmt.Fprintf(out, "  A credential reset clears the account's software-authenticator flag; if it was set,\n"+
+		"  a root-scope operator sets it again before the agent runs 'cfg authenticator enroll' (presence tap):\n"+
+		"    cfg account software-authenticator %s --enabled=true\n", logging.SanitizeLogValue(username))
 }
 
 // checkApprovedAccount checks the controller's answer to a create that sent the
@@ -1187,10 +1260,13 @@ var accountRevokeEnrollmentLinkCmd = &cobra.Command{
 longer be used to enroll.
 
 Revoking touches nothing else: the account's passkeys, bound certificates and
-sessions keep working. A new link is issued with:
+sessions keep working. For a person account a new link is issued with:
   cfg account update <username> --reset-credentials
 That is a full credential reset: it also removes the account's passkeys and
-ends its web sessions.
+ends its web sessions. An agent account gets no link: it is re-keyed with a new
+enrollment request ('cfg account create --enrollment-request-file <file>
+--reset-credentials'), and setting its software-authenticator flag revokes any
+link still outstanding.
 
 Examples:
   cfg account revoke-enrollment-link alice`,
@@ -1223,7 +1299,8 @@ agent can no longer enroll with it. The revocation is audited.
 
 It applies only while the key is not registered. Revoking touches nothing else: the
 account's passkeys, bound certificates and sessions keep working. A new key is
-approved by 'cfg account create --enrollment-request-file <file>'.
+approved by 'cfg account create --enrollment-request-file <file>'; no reset is
+needed, because the account holds no passkey while its key is pending.
 
 Examples:
   cfg account revoke-enrollment-key agent-1-acme`,

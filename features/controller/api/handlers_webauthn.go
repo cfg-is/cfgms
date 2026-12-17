@@ -487,11 +487,32 @@ func (s *Server) checkReloadedAccountForRegistration(w http.ResponseWriter, r *h
 	return false
 }
 
-// checkEnrollmentPreconditions vets the reloaded account for the enrollment-token
-// route before the token is consumed: it must have no credential yet, must not have
-// revoked this authenticator, and must pass the software-authenticator policy
-// (Issue #6140). It writes the refusal and returns false when enrollment must not
-// proceed.
+// checkEnrollmentLinkPreconditions vets a registration on the enrollment-link route,
+// before the link is consumed. A link never enrolls an agent: it refuses a CFGMS
+// software authenticator for any account, and any credential for an account whose
+// software-authenticator flag is set, which enrolls only by an approved key
+// (enroll_key.go). The refusal is audited with reasonEnrollmentLink and leaves the
+// link outstanding. Otherwise it applies checkEnrollmentPreconditions. It writes the
+// refusal and returns false when enrollment must not proceed.
+func (s *Server) checkEnrollmentLinkPreconditions(w http.ResponseWriter, r *http.Request, freshAcct *account, stored *WebAuthnCredential) bool {
+	if !stored.isSoftwareAuthenticator() && !freshAcct.AllowSoftwareAuthenticator {
+		return s.checkEnrollmentPreconditions(w, r, freshAcct, stored)
+	}
+	s.auditSoftwareAuthenticatorRefused(r.Context(), freshAcct, stored, reasonEnrollmentLink)
+	s.logger.Warn("Enrollment link registration refused: agent enrollment needs an approved key",
+		"account_id", logging.SanitizeLogValue(freshAcct.ID))
+	s.writeErrorResponse(w, http.StatusForbidden,
+		"An enrollment link cannot register a software authenticator or enroll this account",
+		errCodeSoftwareAuthenticatorNotAllowed)
+	return false
+}
+
+// checkEnrollmentPreconditions vets the reloaded account for a first-passkey
+// enrollment before the link or the approval is consumed: it must have no credential
+// yet, must not have revoked this authenticator, and must pass the
+// software-authenticator policy (Issue #6140). The enrollment-link route reaches it
+// through checkEnrollmentLinkPreconditions; the approved-key route calls it directly.
+// It writes the refusal and returns false when enrollment must not proceed.
 func (s *Server) checkEnrollmentPreconditions(w http.ResponseWriter, r *http.Request, freshAcct *account, stored *WebAuthnCredential) bool {
 	switch {
 	case len(freshAcct.Credentials) != 0:
@@ -1362,7 +1383,9 @@ func (s *Server) handlePasskeyEnrollBegin(w http.ResponseWriter, r *http.Request
 //  1. Loads and atomically deletes the pending ceremony (single-use enforcement).
 //  2. Verifies the WebAuthn response cryptographically.
 //  3. Reloads the account from the durable store (for CAS freshness).
-//  4. Under the CAS precondition: token still valid + zero registered credentials.
+//  4. Under the CAS precondition: token still valid + zero registered credentials,
+//     and the credential is neither a CFGMS software authenticator nor for an account
+//     with the software-authenticator flag set (checkEnrollmentLinkPreconditions).
 //  5. Appends the credential, marks the token consumed, persists, audits.
 //
 // The LoadAndDelete on passkeyEnrollSessions is the primary concurrency gate: only one
@@ -1452,7 +1475,7 @@ func (s *Server) handlePasskeyEnrollFinish(w http.ResponseWriter, r *http.Reques
 			"Enrollment token is no longer valid", "TOKEN_INVALID")
 		return
 	}
-	if !s.checkEnrollmentPreconditions(w, r, freshAcct, &stored) {
+	if !s.checkEnrollmentLinkPreconditions(w, r, freshAcct, &stored) {
 		return
 	}
 

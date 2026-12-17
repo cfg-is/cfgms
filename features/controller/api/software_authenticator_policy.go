@@ -3,8 +3,12 @@
 //
 // Issue #6140: software-authenticator policy at registration (ADR-021 Amendment 10).
 //
-// A CFGMS software authenticator (pkg/softauthn) is accepted for an account only
-// on one of two paths, and both need the account's AllowSoftwareAuthenticator flag:
+// A CFGMS software authenticator (pkg/softauthn) registers through the admin register
+// route or the approved-key route (enroll_key.go), never through an enrollment link:
+// the link route refuses it for every account, and refuses any credential for an
+// account whose AllowSoftwareAuthenticator flag is set (reasonEnrollmentLink). On the
+// routes that accept it, it is accepted for an account only on one of two paths, and
+// both need the account's AllowSoftwareAuthenticator flag:
 //
 //   - Tenant path: the account's tenant is listed in
 //     webauthn.allow_software_authenticators.tenants in controller.cfg. It is never
@@ -60,6 +64,9 @@ const (
 	reasonRootAgentSystemAdmin     = "root_agent_system_admin"
 	reasonRootAgentCertBound       = "root_agent_cert_bound"
 	reasonRootAgentHumanCredential = "root_agent_non_software_credential"
+	// reasonEnrollmentLink is a registration the enrollment-link route refuses: a
+	// software authenticator, or any credential for an account with the flag set.
+	reasonEnrollmentLink = "enrollment_link"
 )
 
 // errRootTenantUnresolved reports that the deployment's root tenant could not be

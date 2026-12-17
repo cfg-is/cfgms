@@ -216,8 +216,8 @@ if ($goBinDir) {
     $verifiedTools = @(
         @{
             Name   = 'trivy'
-            Url    = 'https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_windows-64bit.zip'
-            Sha256 = '691f737a7e5566a673c3a74dab9160552ec32101e953b659e5c77443d16dddb6'
+            Url    = 'https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_windows-64bit.zip'
+            Sha256 = 'a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb'
             Member = 'trivy.exe'
         },
         @{

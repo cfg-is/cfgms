@@ -49,7 +49,7 @@ env:
   GO_VERSION: '1.27.5'
   REGISTRY: ghcr.io
   IMAGE_PREFIX: cfg-is/cfgms
-  TRIVY_VERSION: 'v0.76.2'
+  TRIVY_VERSION: 'v0.77.0'
 
 permissions: {}
 
@@ -132,7 +132,7 @@ jobs:
       # aquasecurity/setup-trivy, which runs contrib/install.sh from Trivy's
       # default branch, so an upstream change reaches CI unreviewed (Issue #5757).
       env:
-        TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+        TRIVY_SHA256: 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'
       run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
 
     - name: Cache Trivy vulnerability database
@@ -241,7 +241,7 @@ jobs:
       # aquasecurity/setup-trivy, which runs contrib/install.sh from Trivy's
       # default branch, so an upstream change reaches CI unreviewed (Issue #5757).
       env:
-        TRIVY_SHA256: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+        TRIVY_SHA256: 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6'
       run: sudo .github/scripts/install-trivy.sh "$TRIVY_VERSION" "$TRIVY_SHA256"
 
     - name: Cache Trivy vulnerability database

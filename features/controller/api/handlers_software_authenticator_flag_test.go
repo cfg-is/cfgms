@@ -394,7 +394,9 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsCannotSet(t *testing.T) {
 }
 
 // Both ordinary paths leave an enabled flag as it was, except that reset_credentials
-// clears it; a move to another tenant clears it too.
+// clears it; a move to another tenant clears it too. A flagged account enrolls only by
+// an enrollment request, so its reset carries one (a reset without is refused, see
+// TestAccounts_ResetWithoutRequestRefusedForAgentAccounts).
 func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testing.T) {
 	admin := testAdminPrincipal()
 
@@ -417,7 +419,10 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testi
 		f.createAccount(flagUser, "msp-a")
 		f.setFlag(flagUser, "msp-a", true)
 
-		rec := postAccountRaw(t, f.srv, admin, `{"username":"`+flagUser+`","reset_credentials":true}`)
+		ekSetWebAuthn(t, f.srv)
+		text, _ := ekRequest(t, ekRPID, flagUser)
+
+		rec := postAccountRaw(t, f.srv, admin, `{"username":"`+flagUser+`","reset_credentials":true,"enrollment_request":"`+text+`"}`)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.False(t, f.flag(flagUser, "msp-a"))
 		reset := auditEntriesByAction(t, f.srv, "account.reset")
@@ -430,7 +435,10 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testi
 		f.createAccount(flagUser, "msp-a")
 		f.setFlag(flagUser, "msp-a", true)
 
-		rec := putAccountFlagBody(t, f.srv, admin, flagUser, `{"reset_credentials":true}`)
+		ekSetWebAuthn(t, f.srv)
+		text, _ := ekRequest(t, ekRPID, flagUser)
+
+		rec := putAccountFlagBody(t, f.srv, admin, flagUser, `{"reset_credentials":true,"enrollment_request":"`+text+`"}`)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.False(t, f.flag(flagUser, "msp-a"))
 		entries := auditEntriesByAction(t, f.srv, "account.credentials_reset")
@@ -545,5 +553,94 @@ func TestSoftwareAuthenticatorFlag_RootAgentSettingDoesNotChangeOtherShapes(t *t
 		rec := f.put(username, `{"enabled":true}`, rootCaller(), true)
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", username, rec.Body.String())
 		assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
+	}
+}
+
+// --- Epic #6825: enabling the flag revokes an outstanding enrollment link ---
+
+// storedAccount reads username's record from the durable store, bypassing the cache.
+func (f *flagFixture) storedAccount(username, tenantID string) *account {
+	f.tb.Helper()
+	dropAccountCache(f.srv)
+	acct, err := f.srv.loadAccountFromStore(context.Background(), username, accountStorageTenant(tenantID))
+	require.NoError(f.tb, err)
+	require.NotNil(f.tb, acct)
+	return acct
+}
+
+// An account with the flag set enrolls only by an approved key, so enabling the flag
+// revokes the link the account still holds in the same write, and the flag audit event
+// says so. Clearing the flag, or enabling it with no link outstanding, revokes nothing.
+func TestSoftwareAuthenticatorFlag_EnableRevokesEnrollmentLink(t *testing.T) {
+	f := newFlagFixture(t)
+	f.createAccount(flagUser, "msp-a")
+	before := f.storedAccount(flagUser, "msp-a")
+	require.True(t, enrollmentLinkOutstanding(before))
+	root := rootCaller()
+
+	rec := f.put(flagUser, `{"enabled":true}`, root, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	after := f.storedAccount(flagUser, "msp-a")
+	assert.True(t, after.AllowSoftwareAuthenticator)
+	assert.True(t, after.EnrollmentLinkRevoked, "the link is revoked")
+	assert.Equal(t, before.EnrollmentLinkHash, after.EnrollmentLinkHash, "the link record is kept, revoked")
+	assert.False(t, enrollmentLinkOutstanding(after))
+	entries := f.auditEntries()
+	require.Len(t, entries, 1)
+	assert.Equal(t, true, entries[0].Details["enrollment_link_revoked"])
+
+	rec = f.put(flagUser, `{"enabled":false}`, root, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = f.put(flagUser, `{"enabled":true}`, root, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	entries = f.auditEntries()
+	require.Len(t, entries, 3)
+	revoked := 0
+	for _, e := range entries {
+		require.Contains(t, e.Details, "enrollment_link_revoked")
+		if e.Details["enrollment_link_revoked"] == true {
+			revoked++
+		}
+	}
+	assert.Equal(t, 1, revoked, "only the enable that found a link outstanding revokes one")
+}
+
+// A link ceremony begun before the flag was set cannot finish afterwards: finish
+// re-verifies the link on the fresh record, and the link was revoked with the flag. The
+// "stale cache" case serves finish's first lookup from a cached pre-flag record, as a
+// node that has not seen the flag write would, so only the fresh-record check stops it.
+func TestSoftwareAuthenticatorFlag_BegunLinkCeremonyCannotFinishAfterEnable(t *testing.T) {
+	for _, staleCache := range []bool{false, true} {
+		name := "fresh cache"
+		if staleCache {
+			name = "stale cache"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a"})
+			r := mux.NewRouter()
+			registerSoftwareAuthenticatorFlagRoutes(server, r.PathPrefix("/api/v1").Subrouter())
+			f := &flagFixture{tb: t, srv: server, mux: r}
+			stale, _ := storedState(t, server, "msp-a")
+
+			// A person's passkey, not a software authenticator: only the flag change stops it.
+			other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+			resp, err := newSoftAuthenticator(t, &other).Register(beginData(t, doEnrollBegin(t, server, rawToken)))
+			require.NoError(t, err)
+
+			rec := f.put(policyUser, `{"enabled":true}`, rootCaller(), true)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			wantStatus := http.StatusUnauthorized
+			if staleCache {
+				server.cacheAccount(stale)
+				wantStatus = http.StatusGone
+			}
+
+			finish := doEnrollFinish(t, server, rawToken, bytes.NewReader(resp))
+			assert.Equal(t, wantStatus, finish.Code, finish.Body.String())
+			assert.Equal(t, "TOKEN_INVALID", errCode(t, finish.Body.Bytes()))
+			acct, creds := storedState(t, server, "msp-a")
+			assert.Zero(t, creds, "nothing is stored")
+			assert.True(t, acct.AllowSoftwareAuthenticator)
+		})
 	}
 }

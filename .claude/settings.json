@@ -112,7 +112,9 @@
     ],
     "ask": [
       "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start)",
-      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)"
+      "Bash(./.claude/tooling/scripts/po-act.sh dispatch *--person-start *)",
+      "Bash(./.claude/tooling/scripts/pipeline-helper.sh approve-protected *)",
+      "Bash(.claude/tooling/scripts/pipeline-helper.sh approve-protected *)"
     ]
   },
   "hooks": {
@@ -123,6 +125,15 @@
           {
             "type": "command",
             "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/block-autonomous-issue-create.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/require-helper-model-reason.sh"
           }
         ]
       }

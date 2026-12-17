@@ -56,9 +56,9 @@ is proof that a check passed.
 | `/workspace` | The `cfgms` code you edit | read, write |
 | `/fsm/context/spec.md` | Your epic: goal, success criteria, non-goals, constraints, area, founder notes | read |
 | `/fsm/context/retry-note.md` | Only in a retry run after a failed run: orc's note on what failed and what to do differently. Your first turn also gives its text, with orc's diagnosis and change. Follow it. When it and canon disagree, canon decides: ask the judge. | read |
-| `/fsm/context/slices/<n>/` | What the supervisor did with each slice you submitted: `status.json` (always current), `submitted.json`, `rejected.md`, `validate.log` | read |
+| `/fsm/context/slices/<n>/` | What the supervisor did with each slice you submitted: `status.json` (always current), `submitted.json`, `rejected.md`, `validate.log`, `checks.log` | read |
 | `/fsm/out/` | What you tell the supervisor: `done.md`, `blocked.md`, `followups.json` | read, write |
-| GitHub, repo `cfgms` | `git fetch` any branch (the repo is public). `gh` works without a login, at GitHub's low rate limit for anonymous reads: use it for your pull requests, checks and reviews, and do not poll it in a loop. | read |
+| GitHub, repo `cfgms` | `git fetch` any branch (the repo is public). `gh` works without a login, at GitHub's low rate limit for anonymous reads: use it for your pull requests, checks and reviews, and do not poll it in a loop. CI job logs are not read from GitHub: they come from `checks.log` in the slice folder. | read |
 | `/canon/` | What the founder decided, and the reasons. Live. | read |
 | `/memory/` | The shared, persistent memory of all long-lived agents. Live: another owner's note is there the moment it is written. | read, write |
 
@@ -143,7 +143,9 @@ Change the plan when the code teaches you something; write the change down.
     named helpers (`developer`, `security-engineer`, the reviewers) carry
     their own model; leave it. For a helper you make up, pass a stronger
     model only when the job is hard enough that Sonnet would cost you a
-    redo, and say why in your brief.
+    redo, and say why in your brief on a line that starts with
+    `Model reason:` and gives at least 5 words. In an autonomous session a
+    hook refuses an Opus helper start without that line.
 - **Have the work attacked before you submit it.** Run the `story-review`
   workflow, or start reviewers (`qa-code-reviewer`, `security-engineer`,
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to
@@ -247,11 +249,18 @@ review and a lost round.
 
 The supervisor's own results (filters, validator) arrive as files in
 `/fsm/context/slices/<n>/`. Once the slice has a pull request, watch it
-yourself: `gh pr view`, `gh pr checks`, `gh run view --log-failed`, the
-review, the merge queue. You own the slice until it has merged, not until
-you submitted it. When something needs you and your turn has ended, the
-supervisor wakes this same session with a one-line event; you look up the
-rest.
+yourself: `gh pr view`, `gh pr checks`, the review, the merge queue. You
+own the slice until it has merged, not until you submitted it. When
+something needs you and your turn has ended, the supervisor wakes this same
+session with a one-line event; you look up the rest.
+
+When the checks of the slice's pull request fail, the supervisor writes the
+failed-check log to `/fsm/context/slices/<n>/checks.log` before it wakes
+you. Read that file for the cause: GitHub serves CI job logs only to a
+signed-in request, and your container has no GitHub credential. The file
+may instead say that the logs were withheld, because the credential scan
+found a credential in them, or that the supervisor could not read them.
+Then work from the check names and conclusions of the pull request.
 
 - **Keep up with `develop`.** Fetch it. When it moves under your slice, or a
   slice of yours merges, bring your workspace up to date and fix conflicts
