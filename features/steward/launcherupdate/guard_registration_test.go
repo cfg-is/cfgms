@@ -150,10 +150,14 @@ func TestGuard_ChangeAppearsWhileRegistrationIsRemoved_PlacementSpawnsRegistered
 	var guardExited atomic.Bool
 	firstSpawn := make(chan struct{})
 	sp := &recordingSpawner{onSpawn: func(n int) error {
+		// Read the old guard's state before firstSpawn is closed: closing it
+		// lets the guard return and the test mark it exited, which must not
+		// turn this first spawn into a success.
+		oldGuardRuns := !guardExited.Load()
 		if n == 1 {
 			close(firstSpawn)
 		}
-		if !guardExited.Load() {
+		if oldGuardRuns {
 			return ErrGuardRunning // the old guard (its unit) still runs
 		}
 		return nil
