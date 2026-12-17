@@ -11,20 +11,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	ole "github.com/go-ole/go-ole"
+	"github.com/go-ole/go-ole/oleutil"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// Windows mechanism (ADR-013 Amendment 1, point 6): the guard runs as a
-// one-time scheduled task as SYSTEM. Task Scheduler starts the task's process
-// itself, so the guard is not in the steward service's job object (the
-// launcher's kill-on-close job) and lives through the service stop it causes.
-// The service's binary path in the SCM never changes: installAtFixedPath
-// renames files under it.
+// Windows mechanism (ADR-013 Amendment 1, point 6): the guard runs as the
+// scheduled task \CFGMS\LauncherGuard as SYSTEM, with a boot trigger. Task
+// Scheduler starts the task's process itself, so the guard is not in the
+// steward service's job object (the launcher's kill-on-close job) and lives
+// through the service stop it causes. The task stays registered while the
+// change is pending, so Task Scheduler starts the guard again at boot; the
+// guard deletes it once no change is pending (windowsTaskRegistration). The
+// service's binary path in the SCM never changes: installAtFixedPath renames
+// files under it.
 
 const (
 	// stewardServiceName is the steward's Windows service
@@ -45,6 +51,9 @@ const (
 	// guard.lock or record RestartedAt.
 	guardStartTimeout = 30 * time.Second
 	guardStartPoll    = 250 * time.Millisecond
+	// guardBusyTimeout bounds Spawn's wait for a guard that Task Scheduler
+	// runs from a registration Spawn must replace to take guard.lock.
+	guardBusyTimeout = 15 * time.Second
 )
 
 // windowsServiceController restarts a Windows service through the SCM. name
@@ -199,34 +208,49 @@ func (c windowsServiceController) waitWhile(ctx context.Context, s *mgr.Service,
 	}
 }
 
-// windowsGuardSpawner registers and runs the guard as a one-time SYSTEM
-// scheduled task through schtasks.exe with fixed arguments (no shell, no
+// windowsGuardSpawner registers and runs the guard as a SYSTEM scheduled task
+// with a boot trigger through schtasks.exe with fixed arguments (no shell, no
 // PowerShell). taskName and root are fields so tests use a throwaway task and
 // a temporary root through the same code.
 //
-// A finished task stays registered: the next Spawn replaces it.
+// The guard deletes the task once no change is pending. A task an earlier
+// guard left (one that could not finish) is run again by the next Spawn when
+// it verifies for that Spawn's steward executable, and replaced otherwise.
+// Spawn never ends a running guard (no /End): Task Scheduler may have started
+// one at boot that has not taken guard.lock yet.
 type windowsGuardSpawner struct {
 	taskName string
 	root     string
 	// startWait bounds the wait for the started guard; zero means
 	// guardStartTimeout.
 	startWait time.Duration
+	// busyWait bounds the wait for a running guard of a registration Spawn
+	// must replace to take guard.lock; zero means guardBusyTimeout.
+	busyWait time.Duration
 }
 
 // NewGuardSpawner returns the spawner of the \CFGMS\LauncherGuard task.
-func NewGuardSpawner() GuardSpawner {
+func NewGuardSpawner() GuardSpawner { return productionTaskSpawner() }
+
+func productionTaskSpawner() windowsGuardSpawner {
 	return windowsGuardSpawner{taskName: guardTaskName, root: DefaultPaths().Root}
 }
 
 // Spawn starts `"<stewardExe>" launcher-guard` as SYSTEM. stewardExe must be
-// a steward binary under <root>\versions\. It returns ErrGuardRunning when the
-// guard task is running already.
+// a steward binary under <root>\versions\ that no other account could replace
+// (checkGuardRegistrationTrusted: the launcher directories, every directory
+// from <root>\versions\ down to it and the executable itself); otherwise it
+// returns ErrUntrustedDir before it writes or registers anything. It returns
+// ErrGuardRunning when a guard holds guard.lock, and when Task Scheduler runs
+// a registration Spawn would have to replace (ensureRegistered).
 func (g windowsGuardSpawner) Spawn(ctx context.Context, stewardExe string) error {
 	if err := validateWindowsGuardExe(g.root, stewardExe); err != nil {
 		return err
 	}
-	p := Paths{Root: g.root}
-	if err := checkTrustedDirs(p); err != nil {
+	// guardPaths names launchers\previous\<name>, so checkTrustedDirs
+	// checks launchers\previous, which the guard copies to the fixed path.
+	p := guardPaths(g.root)
+	if err := checkGuardRegistrationTrusted(p, stewardExe); err != nil {
 		return err
 	}
 	// A running guard holds guard.lock for its whole run. The lock, not the
@@ -245,15 +269,33 @@ func (g windowsGuardSpawner) Spawn(ctx context.Context, stewardExe string) error
 		return err
 	}
 	exe := schtasksPath()
-	if err := registerGuardTask(ctx, exe, g.taskName, p, stewardExe); err != nil {
+	if err := g.ensureRegistered(ctx, exe, p, stewardExe); err != nil {
 		return err
 	}
-	if err := runSchtasks(ctx, exe, schtasksRunArgs(g.taskName)); err != nil {
-		return fmt.Errorf("launcherupdate: run guard task: %w", err)
+	if err := g.runTask(ctx, exe); err != nil {
+		return err
 	}
 	// /Run only queues the start. Confirm the guard runs, so that Place
 	// restores the previous launcher when it never does.
 	return waitGuardStarted(ctx, p, restarted, g.startTimeout(), guardStartPoll)
+}
+
+// runTask runs the task (/Run) unless Task Scheduler runs it already (one it
+// started at boot, say); that guard then takes guard.lock, which Spawn waits
+// for. The task's IgnoreNew policy also makes a /Run that races such a start
+// a no-op, and a /Run that fails while the task runs is not an error either.
+func (g windowsGuardSpawner) runTask(ctx context.Context, exe string) error {
+	if running, stateErr := guardTaskRunning(ctx, g.taskName); stateErr == nil && running {
+		return nil
+	}
+	err := runSchtasks(ctx, exe, schtasksRunArgs(g.taskName))
+	if err == nil {
+		return nil
+	}
+	if running, stateErr := guardTaskRunning(ctx, g.taskName); stateErr == nil && running {
+		return nil
+	}
+	return fmt.Errorf("launcherupdate: run guard task: %w", err)
 }
 
 func (g windowsGuardSpawner) startTimeout() time.Duration {
@@ -263,19 +305,77 @@ func (g windowsGuardSpawner) startTimeout() time.Duration {
 	return guardStartTimeout
 }
 
-// registerGuardTask replaces any earlier registration of the guard task with
-// the definition from guardTaskXML, written to <Root>\launchers\guard-task.xml,
-// and reads the registration back: it must run as SYSTEM and execute exactly
-// `<stewardExe> launcher-guard`.
-func registerGuardTask(ctx context.Context, exe, taskName string, p Paths, stewardExe string) error {
-	if err := deleteGuardTask(ctx, exe, taskName); err != nil {
-		return err
+// guardTaskDefinitionPath is <Root>\launchers\guard-task.xml, the task
+// definition Spawn hands to schtasks /Create.
+func guardTaskDefinitionPath(p Paths) string { return filepath.Join(p.Dir(), "guard-task.xml") }
+
+func (g windowsGuardSpawner) busyTimeout() time.Duration {
+	if g.busyWait > 0 {
+		return g.busyWait
 	}
+	return guardBusyTimeout
+}
+
+// ensureRegistered leaves the guard task registered for stewardExe. A
+// registration that verifies for stewardExe (verifyGuardTask) is kept as it
+// is, also while Task Scheduler runs it. Any other registration is replaced,
+// but never while Task Scheduler runs it (waitTaskIdle): Spawn ends no guard.
+func (g windowsGuardSpawner) ensureRegistered(ctx context.Context, exe string, p Paths, stewardExe string) error {
+	if guardTaskRegistered(g.taskName) {
+		if readBackGuardTask(ctx, exe, g.taskName, stewardExe) == nil {
+			return nil
+		}
+		if err := g.waitTaskIdle(ctx, p); err != nil {
+			return err
+		}
+		if err := unregisterGuardTask(ctx, exe, g.taskName); err != nil {
+			return err
+		}
+	}
+	return createGuardTask(ctx, exe, g.taskName, p, stewardExe)
+}
+
+// waitTaskIdle returns nil once Task Scheduler does not run the task. While it
+// does, it waits at most busyTimeout for that guard to take guard.lock and
+// then returns ErrGuardRunning; a guard that has not taken the lock by then
+// is left running too, and ErrGuardRunning is returned all the same. A task
+// state that cannot be read is an error.
+func (g windowsGuardSpawner) waitTaskIdle(ctx context.Context, p Paths) error {
+	deadline := time.Now().Add(g.busyTimeout())
+	for {
+		running, err := guardTaskRunning(ctx, g.taskName)
+		if err != nil || !running {
+			return err
+		}
+		held, err := guardLockHeld(ctx, p)
+		if err != nil {
+			return err
+		}
+		if held {
+			return ErrGuardRunning
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: task %s runs a guard that has not taken guard.lock within %s", ErrGuardRunning, g.taskName, g.busyTimeout())
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(guardStartPoll):
+		}
+	}
+}
+
+// createGuardTask registers the guard task, which must not be registered,
+// from the definition from guardTaskXML, written to guardTaskDefinitionPath,
+// and reads the registration back: it must run as SYSTEM and execute exactly
+// `<stewardExe> launcher-guard` (verifyGuardTask). A registration that does
+// not verify is deleted again.
+func createGuardTask(ctx context.Context, exe, taskName string, p Paths, stewardExe string) error {
 	def, err := guardTaskXML(stewardExe)
 	if err != nil {
 		return err
 	}
-	xmlPath := filepath.Join(p.Dir(), "guard-task.xml")
+	xmlPath := guardTaskDefinitionPath(p)
 	// #nosec G306 -- the definition holds no secret; 0600 keeps it to SYSTEM and Administrators.
 	if err := os.WriteFile(xmlPath, def, 0o600); err != nil {
 		return fmt.Errorf("launcherupdate: write guard task definition: %w", err)
@@ -284,8 +384,9 @@ func registerGuardTask(ctx context.Context, exe, taskName string, p Paths, stewa
 		return fmt.Errorf("launcherupdate: register guard task: %w", err)
 	}
 	if err := readBackGuardTask(ctx, exe, taskName, stewardExe); err != nil {
-		// Never leave a registration behind that did not verify.
-		if delErr := deleteGuardTask(ctx, exe, taskName); delErr != nil {
+		// Never leave a registration behind that did not verify. Nothing ran
+		// it yet, so there is no instance to end.
+		if delErr := unregisterGuardTask(ctx, exe, taskName); delErr != nil {
 			return errors.Join(err, delErr)
 		}
 		return err
@@ -313,15 +414,139 @@ func guardTaskRegistered(taskName string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// deleteGuardTask ends and deletes the task. A task that is not registered is
-// already gone. /End fails for a task that is not running, so its error is
-// not used; the /Delete error is.
-func deleteGuardTask(ctx context.Context, exe, taskName string) error {
+// Task states (TASK_STATE) of IRegisteredTask.State in which Task Scheduler
+// runs the task or is about to.
+const (
+	taskStateQueued  = 2
+	taskStateRunning = 4
+)
+
+// guardTaskRunning reports whether Task Scheduler runs the task (or has queued
+// a run of it), from the task's State through the Task Scheduler COM API, which
+// reads no localized schtasks text and, unlike the last run result, is never
+// left over from before a reboot. A task that is not registered does not run.
+func guardTaskRunning(ctx context.Context, taskName string) (bool, error) {
+	if !guardTaskRegistered(taskName) {
+		return false, nil
+	}
+	type result struct {
+		state int32
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		state, err := queryTaskState(taskName)
+		done <- result{state, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			if !guardTaskRegistered(taskName) {
+				return false, nil
+			}
+			return false, fmt.Errorf("launcherupdate: read the state of task %s: %w", taskName, r.err)
+		}
+		return r.state == taskStateQueued || r.state == taskStateRunning, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// queryTaskState reads IRegisteredTask.State of the task through the
+// Schedule.Service COM object, on a locked OS thread with its own COM
+// initialization.
+func queryTaskState(taskName string) (int32, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
+		// S_FALSE: COM was initialized on this thread already; it still
+		// needs its CoUninitialize.
+		var oleErr *ole.OleError
+		if !errors.As(err, &oleErr) || oleErr.Code() != 1 {
+			return 0, fmt.Errorf("initialize COM: %w", err)
+		}
+	}
+	defer ole.CoUninitialize()
+
+	unknown, err := oleutil.CreateObject("Schedule.Service")
+	if err != nil {
+		return 0, fmt.Errorf("create Schedule.Service: %w", err)
+	}
+	defer unknown.Release()
+	service, err := unknown.QueryInterface(ole.IID_IDispatch)
+	if err != nil {
+		return 0, fmt.Errorf("query Schedule.Service: %w", err)
+	}
+	defer service.Release()
+	return registeredTaskState(service, taskName)
+}
+
+// registeredTaskState connects the Schedule.Service object and reads the
+// State of the task.
+func registeredTaskState(service *ole.IDispatch, taskName string) (int32, error) {
+	if _, err := oleutil.CallMethod(service, "Connect"); err != nil {
+		return 0, fmt.Errorf("connect to Task Scheduler: %w", err)
+	}
+	folderPath, leaf := splitTaskName(taskName)
+	folder, err := callDispatch(service, "GetFolder", folderPath)
+	if err != nil {
+		return 0, err
+	}
+	defer folder.Release()
+	task, err := callDispatch(folder, "GetTask", leaf)
+	if err != nil {
+		return 0, err
+	}
+	defer task.Release()
+	state, err := oleutil.GetProperty(task, "State")
+	if err != nil {
+		return 0, fmt.Errorf("read State: %w", err)
+	}
+	defer func() { _ = state.Clear() }()
+	v, ok := state.Value().(int32)
+	if !ok {
+		return 0, fmt.Errorf("State is %T, not a 32-bit integer", state.Value())
+	}
+	return v, nil
+}
+
+// callDispatch calls method on obj with arg and returns the IDispatch it
+// returns, which the caller releases.
+func callDispatch(obj *ole.IDispatch, method, arg string) (*ole.IDispatch, error) {
+	v, err := oleutil.CallMethod(obj, method, arg)
+	if err != nil {
+		return nil, fmt.Errorf("%s(%q): %w", method, arg, err)
+	}
+	d := v.ToIDispatch()
+	if d == nil {
+		_ = v.Clear()
+		return nil, fmt.Errorf("%s(%q) returned no object", method, arg)
+	}
+	return d, nil
+}
+
+// splitTaskName splits a task path such as \CFGMS\LauncherGuard into its
+// folder (\CFGMS; \ for a task at the root) and its name.
+func splitTaskName(taskName string) (folder, name string) {
+	i := strings.LastIndex(taskName, `\`)
+	if i < 0 {
+		return `\`, taskName
+	}
+	folder = taskName[:i]
+	if folder == "" {
+		folder = `\`
+	}
+	return folder, taskName[i+1:]
+}
+
+// unregisterGuardTask deletes the task (/Delete /F) without ending a running
+// instance. A task that is not registered, also one that went away while
+// /Delete ran, is not an error.
+func unregisterGuardTask(ctx context.Context, exe, taskName string) error {
 	if !guardTaskRegistered(taskName) {
 		return nil
 	}
-	_ = runSchtasks(ctx, exe, schtasksEndArgs(taskName))
-	if err := runSchtasks(ctx, exe, schtasksDeleteArgs(taskName)); err != nil {
+	if err := runSchtasks(ctx, exe, schtasksDeleteArgs(taskName)); err != nil && guardTaskRegistered(taskName) {
 		return fmt.Errorf("launcherupdate: delete guard task: %w", err)
 	}
 	return nil
@@ -357,17 +582,40 @@ func systemDirectory() string {
 // schtasksPath is <system directory>\schtasks.exe.
 func schtasksPath() string { return filepath.Join(systemDirectory(), "schtasks.exe") }
 
-// defaultGuardRegistration is nil on Windows: the guard leaves its
-// \CFGMS\LauncherGuard task registered when it ends, as before, and the next
-// Spawn replaces it (deleting it from inside the task would end the guard
-// itself through /End). StopGuard still ends and deletes it for install and
-// uninstall.
-func defaultGuardRegistration() GuardRegistration { return nil }
+// defaultGuardRegistration is the \CFGMS\LauncherGuard task under the
+// production launcher root.
+func defaultGuardRegistration() GuardRegistration { return productionTaskSpawner().registration() }
 
-// stopGuardTimeout bounds StopGuard's schtasks calls.
+// windowsTaskRegistration is the guard task's registration: the task in Task
+// Scheduler and the definition file Spawn wrote for it.
+type windowsTaskRegistration struct {
+	taskName       string
+	definitionPath string
+}
+
+func (g windowsGuardSpawner) registration() windowsTaskRegistration {
+	return windowsTaskRegistration{taskName: g.taskName, definitionPath: guardTaskDefinitionPath(Paths{Root: g.root})}
+}
+
+// Remove deletes the task definition file and then the task (schtasks
+// /Delete /F). It never ends a running instance (/End): the guard calls Remove
+// from inside the task. Whether Task Scheduler ends the running instance of a
+// task that is deleted is not relied on, so the guard calls Remove as its last
+// step, after the change's result and pending.json are final. A task or file
+// that is already gone is not an error.
+func (r windowsTaskRegistration) Remove(ctx context.Context) error {
+	var errs []error
+	if err := os.Remove(r.definitionPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("launcherupdate: remove guard task definition: %w", err))
+	}
+	return errors.Join(append(errs, unregisterGuardTask(ctx, schtasksPath(), r.taskName))...)
+}
+
+// stopGuardTimeout bounds StopGuard's and Withdraw's schtasks calls and their
+// wait for the guard.
 const stopGuardTimeout = 30 * time.Second
 
-// StopGuard ends a running \CFGMS\LauncherGuard task, deletes its
+// StopGuard ends a running \CFGMS\LauncherGuard task, removes its
 // registration and waits until no guard holds guard.lock. Install and
 // uninstall call it before they cancel a launcher change. A task that is not
 // registered is not an error; any other schtasks failure, and a guard still
@@ -375,22 +623,44 @@ const stopGuardTimeout = 30 * time.Second
 func StopGuard() error {
 	ctx, cancel := context.WithTimeout(context.Background(), stopGuardTimeout)
 	defer cancel()
-	return stopGuardTask(ctx, schtasksPath(), guardTaskName, DefaultPaths())
+	return productionTaskSpawner().stop(ctx)
 }
 
-// stopGuardTask is StopGuard for any task name and launcher root.
-func stopGuardTask(ctx context.Context, exe, taskName string, p Paths) error {
-	if err := deleteGuardTask(ctx, exe, taskName); err != nil {
+// Withdraw ends a guard a failed Spawn may still have started and removes the
+// task registration (GuardWithdrawer), bounded by stopGuardTimeout, so no boot
+// trigger stays for a change Place ends.
+func (g windowsGuardSpawner) Withdraw(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, stopGuardTimeout)
+	defer cancel()
+	return g.stop(ctx)
+}
+
+// stop ends a running instance of the task (/End), removes the registration
+// and waits until no guard holds guard.lock.
+func (g windowsGuardSpawner) stop(ctx context.Context) error {
+	if guardTaskRegistered(g.taskName) {
+		// /End fails for a task that is not running; Remove decides.
+		_ = runSchtasks(ctx, schtasksPath(), schtasksEndArgs(g.taskName))
+	}
+	if err := g.registration().Remove(ctx); err != nil {
 		return err
 	}
-	return WaitGuardStopped(ctx, p)
+	return WaitGuardStopped(ctx, Paths{Root: g.root})
 }
 
 // Preflight reports whether a guard can be started for stewardExe without
-// changing anything: the path must pass the guard path rules and schtasks.exe
-// must be a regular file at its fixed path.
+// changing anything: the path must pass the guard path rules, the executable
+// and every directory from <root>\versions\ down to it must pass the trust
+// check Spawn makes (checkGuardExeTrusted, ErrUntrustedDir), and schtasks.exe
+// must be a regular file at its fixed path. Place calls it before it writes
+// pending.json or moves the new launcher to the fixed path, so a guard
+// executable another account could replace is refused before anything
+// changes.
 func (g windowsGuardSpawner) Preflight(stewardExe string) error {
 	if err := validateWindowsGuardExe(g.root, stewardExe); err != nil {
+		return err
+	}
+	if err := checkGuardExeTrusted(g.root, stewardExe); err != nil {
 		return err
 	}
 	if err := requireRegularFile(schtasksPath()); err != nil {

@@ -18,3 +18,12 @@ func trustTestDir(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 }
+
+// trustTestFile makes path pass checkTrustedFile: mode 0755 whatever the
+// umask (it is owned by the test's effective uid already).
+func trustTestFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Chmod(path, 0o755); err != nil { //nolint:gosec // test: a guard executable is 0755
+		t.Fatal(err)
+	}
+}

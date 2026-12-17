@@ -219,14 +219,6 @@ func realMechanismReport(unit string) string {
 // realGuardRegistration is the production registration of the guard unit.
 func realGuardRegistration(string) GuardRegistration { return defaultGuardRegistration() }
 
-// guardExit returns what the test guard in guard mode wrote to exit.txt, or
-// "". Only the systemd tests read it: on macOS the guard's last step boots its
-// own job out, which ends the guard before it writes exit.txt.
-func guardExit(exe string) string {
-	data, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), "exit.txt")) // #nosec G304 -- test temp path
-	return string(data)
-}
-
 // spawnRealGuard installs the test guard program in mode, registers cleanup
 // that ends the guard and removes the unit, and spawns it through the
 // production spawner code (only the launcher root differs).

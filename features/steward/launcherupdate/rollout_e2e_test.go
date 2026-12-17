@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-// The end-to-end launcher rollout flow of the TestRealSystemdE2E_* (Linux)
-// and TestRealLaunchdE2E_* (macOS) tests. A real launcher (built from
-// cmd/cfgms-steward-launcher, stamped 1.0.0) runs from its fixed path under a
-// throwaway service of the real OS service manager, defined like the
-// production steward service, and supervises a steward stand-in
-// (testdata/standin) that reports to a test controller over HTTPS. The real
-// Place replaces the launcher and starts the guard through the real spawner
-// and registration of the OS; the guard is a copy of this test binary running
-// the real Guard against the throwaway service (guardModeE2E). Only the
-// service manager part differs per OS: rolloutService and
+// The end-to-end launcher rollout flow of the TestRealSystemdE2E_* (Linux),
+// TestRealLaunchdE2E_* (macOS) and TestRealWindowsE2E_* (Windows) tests. A
+// real launcher (built from cmd/cfgms-steward-launcher, stamped 1.0.0) runs
+// from its fixed path under a throwaway service of the real OS service
+// manager, defined like the production steward service, and supervises a
+// steward stand-in (testdata/standin) that reports to a test controller over
+// HTTPS. The real Place replaces the launcher and starts the guard through the
+// real spawner and registration of the OS; the guard is a copy of this test
+// binary running the real Guard against the throwaway service (guardModeE2E).
+// Only the service manager part differs per OS: rolloutService and
 // e2eServiceController are implemented in rollout_e2e_linux_test.go
-// (systemd) and rollout_e2e_darwin_test.go (launchd).
-
-//go:build !windows
+// (systemd), rollout_e2e_darwin_test.go (launchd) and
+// rollout_e2e_windows_test.go (the Service Control Manager).
 
 package launcherupdate
 
@@ -62,8 +61,9 @@ type rolloutService interface {
 	// mainPID is the service's main process ID, or 0 while none runs.
 	mainPID(t *testing.T) int
 	// requireExecutes fails unless process pid executes the launcher whose
-	// SHA-256 is want, the bytes now at fixedPath.
-	requireExecutes(t *testing.T, pid int, fixedPath, want string)
+	// SHA-256 is want, the bytes now at fixedPath, which have been there
+	// since notBefore.
+	requireExecutes(t *testing.T, pid int, fixedPath, want string, notBefore time.Time)
 	// guardSpawner is the production guard spawner for the launcher root and
 	// the guard executable guardExe; t.Cleanup stops the guard and removes
 	// its registration.
@@ -168,6 +168,8 @@ type rolloutFixture struct {
 	// newLauncher (1.1.0) and brokenLauncher (fakeproc) are the built
 	// candidates a test rolls out.
 	newLauncher, brokenLauncher string
+	// reported is set once the diagnostics of a failed test were printed.
+	reported bool
 }
 
 func newRolloutFixture(t *testing.T, svc rolloutService) *rolloutFixture {
@@ -178,7 +180,7 @@ func newRolloutFixture(t *testing.T, svc rolloutService) *rolloutFixture {
 	f := &rolloutFixture{svc: svc, p: realGuardPaths(root), guardExe: guardExe, ctrl: startTestController(t),
 		newLauncher: bins[2], brokenLauncher: bins[3]}
 	stewardDir := filepath.Join(root, "versions", "v1")
-	writeFile(t, filepath.Join(stewardDir, "cfgms-steward"), readFile(t, bins[0]))
+	writeFile(t, filepath.Join(stewardDir, testStewardFile), readFile(t, bins[0]))
 	writeFile(t, filepath.Join(stewardDir, "controller-url"), []byte(f.ctrl.url))
 	writeFile(t, filepath.Join(stewardDir, "controller-ca.pem"), f.ctrl.caPEM)
 	if err := os.WriteFile(filepath.Join(root, "state.json"), []byte(`{"current":"v1"}`), 0o600); err != nil {
@@ -194,17 +196,14 @@ func newRolloutFixture(t *testing.T, svc rolloutService) *rolloutFixture {
 // old launcher reaches the controller; it returns that report.
 func (f *rolloutFixture) startOldLauncher(t *testing.T) standinReport {
 	t.Helper()
+	since := time.Now()
 	f.svc.start(t, []string{f.p.LauncherPath, "run",
 		"--root", f.p.Root,
 		"--startup-window", rolloutStartupWindow,
 		"--cert-store-dir", filepath.Join(f.p.Root, "certs")})
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Log(f.diagnostics(t))
-		}
-	})
+	f.reportOnFailure(t)
 	r := f.awaitReport(t, "v1.0.0", time.Time{})
-	f.svc.requireExecutes(t, r.PPID, f.p.LauncherPath, sha256Hex(f.oldBytes))
+	f.svc.requireExecutes(t, r.PPID, f.p.LauncherPath, sha256Hex(f.oldBytes), since)
 	return r
 }
 
@@ -214,14 +213,16 @@ func (f *rolloutFixture) place(t *testing.T, launcher string) string {
 	t.Helper()
 	sum, err := FileSHA256(launcher)
 	if err != nil {
-		t.Fatal(err)
+		f.fatalf(t, "hash %s: %v", launcher, err)
 	}
 	spawner := f.svc.guardSpawner(t, f.p.Root, f.guardExe)
+	// Before the spawner's cleanup removes the guard's registration.
+	f.reportOnFailure(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	req := PlaceRequest{Version: "1.1.0", SHA256: sum, SourcePath: launcher, RunningVersion: "1.0.0", StewardExe: f.guardExe}
 	if err := Place(ctx, f.p, req, spawner, time.Now); err != nil {
-		t.Fatalf("Place: %v", err)
+		f.fatalf(t, "Place: %v", err)
 	}
 	return sum
 }
@@ -265,7 +266,7 @@ func (f *rolloutFixture) waitFor(t *testing.T, limit time.Duration, what string,
 	deadline := time.Now().Add(limit)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %s waiting for %s", limit, what)
+			f.fatalf(t, "timed out after %s waiting for %s", limit, what)
 		}
 		time.Sleep(rolloutPoll)
 	}
@@ -275,18 +276,68 @@ func (f *rolloutFixture) waitFor(t *testing.T, limit time.Duration, what string,
 func (f *rolloutFixture) requireFixedPath(t *testing.T, want []byte, what string) {
 	t.Helper()
 	if !bytes.Equal(readFile(t, f.p.LauncherPath), want) {
-		t.Fatalf("the fixed path %s does not hold %s byte for byte", f.p.LauncherPath, what)
+		f.fatalf(t, "the fixed path %s does not hold %s byte for byte", f.p.LauncherPath, what)
 	}
 }
 
+// reportOnFailure registers a cleanup that prints the diagnostics (also as a
+// CI annotation) when the test failed. Cleanups run last-registered first, so
+// the one registered last reports while everything registered before it (the
+// service, the guard registration) still exists; the others then do nothing.
+func (f *rolloutFixture) reportOnFailure(t *testing.T) {
+	t.Cleanup(func() {
+		if !t.Failed() || f.reported {
+			return
+		}
+		f.reported = true
+		diag := f.diagnostics(t)
+		ciAnnotate(t, diag)
+		t.Log(diag)
+	})
+}
+
+// fatalf fails the test with the message, which it also prints as a CI
+// annotation where the job log is not readable (Windows).
+func (f *rolloutFixture) fatalf(t *testing.T, format string, args ...any) {
+	t.Helper()
+	msg := fmt.Sprintf(format, args...)
+	ciAnnotate(t, msg)
+	t.Fatal(msg)
+}
+
 // diagnostics is what only the rollout flow knows for a failure message:
-// the service's main PID and the reports the controller received. The guard's
-// files and markers (installTestGuard) and the service manager's view of the
-// guard and the service (their cleanups) are logged by the helpers that own
-// them.
+// the service's main PID and the reports the controller received, and, from
+// a service that keeps one (rolloutServiceLog, Windows), the service manager's
+// view. The guard's files and markers (installTestGuard) and the Linux and
+// macOS service managers' view of the guard and the service (their cleanups)
+// are logged by the helpers that own them. Each part keeps its last diagLimit
+// bytes.
 func (f *rolloutFixture) diagnostics(t *testing.T) string {
-	return fmt.Sprintf("--- service %s: main PID %d; controller reports ---\n%s\n",
+	out := fmt.Sprintf("--- service %s: main PID %d; controller reports ---\n%s\n",
 		f.svc.name(), f.svc.mainPID(t), f.ctrl.summary())
+	if l, ok := f.svc.(rolloutServiceLog); ok {
+		out += fmt.Sprintf("--- service %s ---\n%s\n", f.svc.name(), diagTail([]byte(l.log(t))))
+	}
+	return out
+}
+
+// rolloutServiceLog is a rolloutService that reports the service manager's
+// view of the service and the guard for a failure message; the Windows one
+// does, because there only annotations can be read.
+type rolloutServiceLog interface {
+	log(t *testing.T) string
+}
+
+// diagLimit bounds each part of the diagnostics, so that the whole fits one
+// CI annotation.
+const diagLimit = 3000
+
+// diagTail returns the last diagLimit bytes of data.
+func diagTail(data []byte) string {
+	if len(data) > diagLimit {
+		data = data[len(data)-diagLimit:]
+	}
+	return string(data)
 }
 
 // runRolloutCommits is criterion 3: on a steward installed with an older
@@ -296,19 +347,20 @@ func (f *rolloutFixture) diagnostics(t *testing.T) string {
 func runRolloutCommits(t *testing.T, svc rolloutService) {
 	f := newRolloutFixture(t, svc)
 	old := f.startOldLauncher(t)
+	placed := time.Now()
 	newSHA := f.place(t, f.newLauncher)
 
 	result := f.awaitEnd(t, StateCommitted, rolloutCommitTimeout+time.Minute)
 	f.requireFixedPath(t, readFile(t, f.newLauncher), "the new launcher")
 	c, err := ReadCommit(f.p)
 	if err != nil || c == nil || c.SHA256 != newSHA || c.Version != "v1.1.0" {
-		t.Fatalf("commit marker = %+v, %v; want the new launcher's hash %s and version v1.1.0", c, err, newSHA)
+		f.fatalf(t, "commit marker = %+v, %v; want the new launcher's hash %s and version v1.1.0", c, err, newSHA)
 	}
 	rep := f.awaitReport(t, "v1.1.0", result.At)
 	if rep.PPID == old.PPID {
-		t.Fatalf("the service's main process is still PID %d, the old launcher's", old.PPID)
+		f.fatalf(t, "the service's main process is still PID %d, the old launcher's", old.PPID)
 	}
-	f.svc.requireExecutes(t, rep.PPID, f.p.LauncherPath, newSHA)
+	f.svc.requireExecutes(t, rep.PPID, f.p.LauncherPath, newSHA, placed)
 }
 
 // runRolloutRollsBack is criterion 4: a rollout whose new launcher cannot
@@ -322,12 +374,14 @@ func runRolloutRollsBack(t *testing.T, svc rolloutService) {
 
 	result := f.awaitEnd(t, StateRolledBack, rolloutCommitTimeout+time.Minute)
 	if !strings.Contains(result.Reason, "no commit marker") {
-		t.Fatalf("rollback reason = %q", result.Reason)
+		f.fatalf(t, "rollback reason = %q", result.Reason)
 	}
 	f.requireFixedPath(t, f.oldBytes, "the previous launcher")
 	rep := f.awaitReport(t, "v1.0.0", result.At)
 	if rep.PPID == old.PPID {
-		t.Fatalf("the service's main process is still PID %d from before the rollout", old.PPID)
+		f.fatalf(t, "the service's main process is still PID %d from before the rollout", old.PPID)
 	}
-	f.svc.requireExecutes(t, rep.PPID, f.p.LauncherPath, sha256Hex(f.oldBytes))
+	// The guard put the previous launcher back before it recorded the result
+	// and restarted the service.
+	f.svc.requireExecutes(t, rep.PPID, f.p.LauncherPath, sha256Hex(f.oldBytes), result.At)
 }

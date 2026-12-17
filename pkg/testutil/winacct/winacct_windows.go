@@ -8,6 +8,8 @@ package winacct
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"testing"
 	"unsafe"
 
@@ -142,6 +144,79 @@ func SetOwner(t testing.TB, path string, sid *windows.SID) {
 	}()
 	require.NoError(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION, sid, nil, nil, nil))
+}
+
+// programFilesSDDL is the security descriptor of %ProgramFiles% on a default
+// Windows install, with BUILTIN\Administrators as owner instead of
+// TrustedInstaller: TrustedInstaller, SYSTEM and Administrators may change
+// it, Users and the app package groups may read and execute, and CREATOR
+// OWNER (whoever creates an entry below) gets full control of new entries.
+const programFilesSDDL = "O:BAD:PAI" +
+	"(A;;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)" +
+	"(A;CIIO;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)" +
+	"(A;;0x1301bf;;;SY)(A;OICIIO;GA;;;SY)(A;;0x1301bf;;;BA)(A;OICIIO;GA;;;BA)" +
+	"(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)(A;OICIIO;GA;;;CO)" +
+	"(A;;0x1200a9;;;AC)(A;OICIIO;GXGR;;;AC)(A;;0x1200a9;;;S-1-15-2-2)(A;OICIIO;GXGR;;;S-1-15-2-2)"
+
+// ProgramFilesDir returns a new directory under t.TempDir() with the owner and
+// DACL of %ProgramFiles% (programFilesSDDL), so entries created in it inherit
+// what entries created in %ProgramFiles% inherit. It needs an elevated token.
+func ProgramFilesDir(t testing.TB) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "Program Files")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	sd, err := windows.SecurityDescriptorFromString(programFilesSDDL)
+	require.NoError(t, err)
+	owner, _, err := sd.Owner()
+	require.NoError(t, err)
+	dacl, _, err := sd.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner, nil, dacl, nil))
+	return dir
+}
+
+// tokenOwner is TOKEN_OWNER.
+type tokenOwner struct {
+	owner *windows.SID
+}
+
+// SetDefaultOwner makes sid the owner the test process gives the files and
+// directories it creates (its token's default owner, TokenOwner) until the
+// test ends. sid must be the process's user or a group its token may assign as
+// owner, such as BUILTIN\Administrators in an elevated token. A CREATOR OWNER
+// entry a new object inherits grants sid as well.
+func SetDefaultOwner(t testing.TB, sid *windows.SID) {
+	t.Helper()
+	var token windows.Token
+	require.NoError(t, windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT, &token))
+	buf := make([]byte, 256)
+	var n uint32
+	require.NoError(t, windows.GetTokenInformation(token, windows.TokenOwner, &buf[0], uint32(len(buf)), &n))
+	prev, err := (*tokenOwner)(unsafe.Pointer(&buf[0])).owner.Copy()
+	require.NoError(t, err)
+	setTokenOwner(t, token, sid)
+	t.Cleanup(func() {
+		defer func() { _ = token.Close() }()
+		setTokenOwner(t, token, prev)
+	})
+}
+
+func setTokenOwner(t testing.TB, token windows.Token, sid *windows.SID) {
+	t.Helper()
+	o := tokenOwner{owner: sid}
+	require.NoError(t, windows.SetTokenInformation(token, windows.TokenOwner, (*byte)(unsafe.Pointer(&o)), uint32(unsafe.Sizeof(o))))
+}
+
+// CurrentUser returns the SID of the account the test process runs as.
+func CurrentUser(t testing.TB) *windows.SID {
+	t.Helper()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	sid, err := user.User.Sid.Copy()
+	require.NoError(t, err)
+	return sid
 }
 
 // Owner returns the SID string of path's owner.

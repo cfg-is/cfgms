@@ -521,6 +521,9 @@ jobs:
       env:
         CFGMS_TEST_INTEGRATION: "0"
         CFGMS_TEST_RACE: "0"
+        # The runner is elevated: the launcherupdate real-mechanism tests
+        # fail instead of skipping if it is not.
+        CFGMS_REQUIRE_REAL_MECHANISM: "1"
       run: make test-go-group-windows-steward
 
   windows-cmd:
@@ -569,6 +572,9 @@ jobs:
       env:
         CFGMS_TEST_INTEGRATION: "0"
         CFGMS_TEST_RACE: "0"
+        # The runner is elevated: the cmd/steward/service elevated tests fail
+        # instead of skipping if it is not.
+        CFGMS_REQUIRE_REAL_MECHANISM: "1"
       run: make test-go-group-windows-cmd
 
   # Issue #6010, Issue #6296: cmd/steward runs in four name shards, one job each,

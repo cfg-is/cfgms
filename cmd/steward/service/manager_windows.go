@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -51,9 +50,13 @@ const (
 	// install bundle (MSI payload), expected alongside the cfgms-steward
 	// binary being installed.
 	windowsLauncherBinaryName = "cfgms-steward-launcher.exe"
-	windowsServiceName        = "CFGMSSteward"
-	windowsDisplayName        = "CFGMS Steward"
-	windowsDescription        = "CFGMS endpoint configuration management agent"
+	// stewardBinaryName is the steward's file name in
+	// <root>\versions\<version>\ (cmd/cfgms-steward-launcher,
+	// defaultStewardBinaryName).
+	stewardBinaryName  = "cfgms-steward.exe"
+	windowsServiceName = "CFGMSSteward"
+	windowsDisplayName = "CFGMS Steward"
+	windowsDescription = "CFGMS endpoint configuration management agent"
 )
 
 // platformCACertPath returns the path where the CA cert is written, respecting
@@ -218,32 +221,80 @@ func (m *windowsManager) Install(token, controllerURL, caCertPEM, expectedFinger
 			_ = existing.Close()
 		}
 	}()
+	// A failed install starts the existing service again once: the launcher
+	// change side starts it when its own step fails (before it re-arms a
+	// guard, launcherInstall.abort), and runInstallSequence's restart is then
+	// a no-op (startOnce).
+	startAgain := startOnce(func() error { return restartExistingService(existing) })
+	change := windowsLauncherInstall(startAgain)
 
 	return runInstallSequence(installSteps{
 		stopExisting: func() bool {
-			s, err := scm.OpenService(windowsServiceName)
-			if err != nil {
-				return false
-			}
-			existing = s
-			fmt.Println("Stopping existing service...")
-			_, _ = existing.Control(svc.Stop)
-			if err := waitForStop(existing, 30*time.Second); err != nil {
-				fmt.Printf("Warning: %v — proceeding anyway\n", err)
-			}
-			return true
+			var ran bool
+			existing, ran = stopExistingService(scm)
+			change.WasRunning = ran
+			return ran
 		},
-		restartExisting: func() error {
-			fmt.Println("Install failed — restarting existing service...")
-			return existing.Start()
-		},
+		restartExisting: startAgain,
 		stage: func() error {
-			return m.stageInstall(launcherSrc, caCertPEM, token)
+			return m.stageInstall(change, launcherSrc, caCertPEM, token)
 		},
+		changeCancelled: func() bool { return change.hadChange },
 		replaceDefinition: func() error {
 			return replaceServiceDefinition(newReplaceDefinitionSteps(scm, &existing, controllerURL))
 		},
 	})
+}
+
+// startOnce returns start wrapped so that only its first call runs it; every
+// later call returns nil. The Windows install starts the existing service
+// again from two places, the launcher change side (launcherInstall, which
+// must start it before it re-arms a guard) and runInstallSequence (for the
+// steps after it), and a second start would fail on a running service or
+// race the re-armed guard's restart.
+func startOnce(start func() error) func() error {
+	started := false
+	return func() error {
+		if started {
+			return nil
+		}
+		started = true
+		return start()
+	}
+}
+
+// restartExistingService starts the service a failed install stopped; no
+// registered service is nothing to start.
+func restartExistingService(existing *mgr.Service) error {
+	if existing == nil {
+		return nil
+	}
+	fmt.Println("Install failed — restarting existing service...")
+	return existing.Start()
+}
+
+// stopExistingService opens the steward service, when it is registered, and
+// stops it (waiting up to 30 seconds; a stop that does not finish in time is
+// printed and install goes on). It returns the open handle, nil when the
+// service is not registered, and whether the service was running before.
+func stopExistingService(scm *mgr.Mgr) (*mgr.Service, bool) {
+	s, err := scm.OpenService(windowsServiceName)
+	if err != nil {
+		return nil, false
+	}
+	ran := serviceRunning(s)
+	fmt.Println("Stopping existing service...")
+	stopAndWait(s)
+	return s, ran
+}
+
+// stopAndWait sends Stop and waits up to 30 seconds for the service to stop;
+// a stop that does not finish in time is printed and the caller goes on.
+func stopAndWait(s *mgr.Service) {
+	_, _ = s.Control(svc.Stop)
+	if err := waitForStop(s, 30*time.Second); err != nil {
+		fmt.Printf("Warning: %v — proceeding anyway\n", err)
+	}
 }
 
 // newReplaceDefinitionSteps wires replaceServiceDefinition to the live SCM.
@@ -344,27 +395,39 @@ func replaceServiceDefinition(s replaceDefinitionSteps) error {
 // They are parameters so the failure-path ordering in runInstallSequence is
 // testable without the SCM or elevation.
 type installSteps struct {
-	// stopExisting stops the existing service and reports whether one was found.
+	// stopExisting stops the existing service and reports whether it was
+	// running (in any state but Stopped) before.
 	stopExisting func() bool
-	// restartExisting starts the service stopped by stopExisting again.
+	// restartExisting starts the service stopped by stopExisting again; it
+	// starts nothing when stage already started it (startOnce).
 	restartExisting func() error
 	// stage installs the launcher, stages the steward binary, and writes the
 	// CA cert (if any) and the registration token into the locked-down data
-	// directory.
+	// directory. It first cancels a pending launcher change.
 	stage func() error
+	// changeCancelled reports, after stage, whether stage found a launcher
+	// change pending and cancelled it (or tried to).
+	changeCancelled func() bool
 	// replaceDefinition deletes the existing service definition (if any) and
 	// registers and starts the new one.
 	replaceDefinition func() error
 }
 
 // runInstallSequence runs stop, stage, replace-definition in that order. If
-// stage fails after an existing service was stopped, the existing service is
-// restarted so a failed install does not leave the host unmanaged, and the
-// stage error is returned (joined with the restart error if that fails too).
+// stage fails after a running existing service was stopped, the existing
+// service is restarted so a failed install does not leave the host unmanaged,
+// and the stage error is returned (joined with the restart error if that fails
+// too). It is restarted too when stage cancelled a launcher change: a service
+// seen stopped may have been stopped by that change's guard in the middle of
+// its restart, and the cancel ended the guard that would have started it. A
+// change stage left pending and handed to its guard again is no exception:
+// the guard cannot be relied on to start the service (launcherInstall.abort,
+// which started it already, before the guard). Any other service that was
+// not running is left stopped.
 func runInstallSequence(s installSteps) error {
 	stopped := s.stopExisting()
 	if err := s.stage(); err != nil {
-		if stopped {
+		if stopped || s.changeCancelled() {
 			if rerr := s.restartExisting(); rerr != nil {
 				return errors.Join(err, fmt.Errorf("failed to restart existing service: %w", rerr))
 			}
@@ -377,53 +440,123 @@ func runInstallSequence(s installSteps) error {
 // stageInstall installs the launcher, stages the steward binary under the
 // launcher's versioned layout, then writes the CA cert and registration token
 // via stageDataFiles. It runs while the existing service is stopped but still
-// defined.
-func (m *windowsManager) stageInstall(launcherSrc, caCertPEM, token string) error {
-	if err := prepareInstallDir(); err != nil {
+// defined. change records whether a launcher change was pending when it
+// cancelled it (prepareInstallDir), also when it then fails, and starts the
+// service again itself when one of its own steps fails (launcherInstall).
+//
+// The MSI payload already places the launcher at windowsLauncherPath;
+// copyBinary (installLauncherBinary) is a same-path-safe atomic copy (temp
+// file + rename), so this also covers manual installs from an extracted
+// bundle elsewhere on disk. windowsInstallDir, where the launcher's "swap"
+// stages the steward, equals the launcher's defaultRoot() on Windows.
+func (m *windowsManager) stageInstall(change *launcherInstall, launcherSrc, caCertPEM, token string) error {
+	if err := prepareInstallDir(change); err != nil {
 		return err
 	}
-
-	ver := version.Short()
-
-	// The MSI payload already places the launcher at windowsLauncherPath;
-	// copyBinary is a same-path-safe atomic copy (temp file + rename), so this
-	// also covers manual installs from an extracted bundle elsewhere on disk.
-	fmt.Printf("Installing launcher to %s...\n", windowsLauncherPath)
-	if err := copyBinary(launcherSrc, windowsLauncherPath); err != nil {
-		return fmt.Errorf("failed to install launcher: %w", err)
+	if err := installLauncherAndStage(change, launcherSrc, version.Short(), m.binaryPath); err != nil {
+		return err
 	}
-
-	// Bootstrap the launcher layout: stage the steward binary as the current
-	// version under versions\<ver>\ and record it in state.json. This reuses
-	// the launcher's own "swap" surface (fixed binary path + discrete argv,
-	// never a composed shell string), so the on-disk layout is identical to
-	// what a subsequent push-upgrade produces. windowsInstallDir equals the
-	// launcher's defaultRoot() on Windows.
-	fmt.Printf("Staging steward %s under %s...\n", ver, windowsInstallDir)
-	if out, err := exec.Command(windowsLauncherPath, "swap", "--root", windowsInstallDir, ver, m.binaryPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to stage steward binary via launcher: %w\n%s", err, out)
+	if err := secureStagedSteward(windowsInstallDir); err != nil {
+		return err
 	}
-
 	return stageDataFiles(caCertPEM, token)
 }
 
+// secureStagedSteward hands what the install created under root as the
+// installing account to BUILTIN\Administrators: root\versions\ with the
+// version directory and steward binary the launcher's swap just staged
+// (security.AdoptProgramDir), then root itself (security.AdoptProgramDirEntry).
+// An account whose token makes itself the owner of what it creates (the
+// built-in Administrator, an administrator with UAC off, a CI runner) leaves
+// them owned by itself and, through the inherited Program Files CREATOR OWNER
+// entry, writable by itself; the launcher guard, which runs the staged steward
+// as SYSTEM, refuses every later launcher change on such a root
+// (launcherupdate ErrUntrustedDir). The taken-over entries get a protected
+// DACL with full control for SYSTEM and Administrators and read and execute
+// for Users. Entries SYSTEM or Administrators own already (an MSI install,
+// which runs as SYSTEM) keep their owner; one owned by any other principal
+// fails the install.
+func secureStagedSteward(root string) error {
+	versions := filepath.Join(root, "versions")
+	if _, err := security.AdoptProgramDir(versions); err != nil {
+		return fmt.Errorf("cannot secure staged steward directory %s: %w", versions, err)
+	}
+	if _, err := security.AdoptProgramDirEntry(root); err != nil {
+		return fmt.Errorf("cannot secure install directory %s: %w", root, err)
+	}
+	return nil
+}
+
 // prepareInstallDir creates the install directory and cancels an in-flight
-// launcher change before the installer writes the launcher: StopGuard ends
-// and deletes the guard task, and removing pending.json makes any guard still
-// running leave the fixed path alone.
-func prepareInstallDir() error {
+// launcher change before the installer writes the launcher
+// (launcherInstall.prepare, in the order of
+// stopServiceThenCancelLauncherChange): the steward service (already stopped
+// by Install's stopExisting) is stopped, StopGuard ends the guard task and
+// removes its registration, the service is stopped again, as a guard may have
+// restarted it in between, and the previous launcher is put back and
+// pending.json removed. A failed cancel fails the stage and starts the
+// service again if it ran before or a change was pending (launcherInstall,
+// whose start runInstallSequence then does not repeat). A previous launcher that cannot be put back (missing, or not
+// the recorded SHA-256) does not fail it: the install writes its own launcher
+// and ends the change only then (launcherInstall).
+func prepareInstallDir(change *launcherInstall) error {
 	// #nosec G301 -- the mode is ignored on Windows; the install root takes the
 	// Program Files ACL, which the launcher trust check requires.
 	if err := os.MkdirAll(windowsInstallDir, 0755); err != nil {
 		return fmt.Errorf("failed to create install directory %s: %w", windowsInstallDir, err)
 	}
-	return cancelLauncherChange(windowsLauncherChangePaths(), launcherupdate.StopGuard)
+	return change.prepare()
+}
+
+// windowsLauncherInstall is the launcher change side of a Windows install
+// (launcherInstall). startService starts the existing service again after a
+// failed step, as on Linux and macOS: an aborted install starts it before it
+// hands a still-pending change to its guard again (EnsureGuard, run from the
+// installed steward under windowsInstallDir\versions\). Install passes the
+// start it shares with runInstallSequence (startOnce); WasRunning is set once
+// Install has stopped the service.
+func windowsLauncherInstall(startService func() error) *launcherInstall {
+	p := windowsLauncherChangePaths()
+	return &launcherInstall{
+		Paths:        p,
+		StopService:  stopWindowsService,
+		StartService: startService,
+		StopGuard:    launcherupdate.StopGuard,
+		EnsureGuard:  func() error { return ensureLauncherGuard(p) },
+	}
+}
+
+// stopWindowsService stops the steward service and waits (bounded) until it
+// is stopped (stopAndWait). A service that is not registered or not running
+// is left alone.
+func stopWindowsService() {
+	scm, err := mgr.Connect()
+	if err != nil {
+		return
+	}
+	defer func() { _ = scm.Disconnect() }()
+	s, err := scm.OpenService(windowsServiceName)
+	if err != nil {
+		return
+	}
+	defer func() { _ = s.Close() }()
+	if serviceRunning(s) {
+		stopAndWait(s)
+	}
+}
+
+// serviceRunning reports whether the service is in any state but Stopped; a
+// state that cannot be read counts as running, so it is stopped (and started
+// again) rather than left alone.
+func serviceRunning(s *mgr.Service) bool {
+	q, err := s.Query()
+	return err != nil || q.State != svc.Stopped
 }
 
 // windowsLauncherChangePaths are the launcher change files of this install
 // (features/steward/launcherupdate, rooted at windowsInstallDir).
 func windowsLauncherChangePaths() launcherupdate.Paths {
-	return launcherupdate.Paths{Root: windowsInstallDir, LauncherPath: windowsLauncherPath}
+	return launcherupdate.Paths{Root: windowsInstallDir, LauncherPath: windowsLauncherPath, LauncherName: windowsLauncherBinaryName}
 }
 
 // stageDataFiles writes the pinned CA cert (when caCertPEM is non-empty) and
@@ -572,11 +705,13 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	defer func() { _ = scm.Disconnect() }()
 
 	// The steward goes first, so it cannot start a new guard; then the guard
-	// is stopped and the change cancelled.
+	// is stopped and the change cancelled (uninstallLauncherChange: a previous
+	// launcher that cannot be put back drops the change, an untrusted
+	// launcher root fails the uninstall).
 	if err := stopAndDeleteService(scm); err != nil {
 		return err
 	}
-	if err := cancelLauncherChange(windowsLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
+	if err := uninstallLauncherChange(stopWindowsService, windowsLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
 		return err
 	}
 
@@ -604,10 +739,7 @@ func stopAndDeleteService(scm *mgr.Mgr) error {
 	}
 	defer func() { _ = existing.Close() }()
 	fmt.Println("Stopping service...")
-	_, _ = existing.Control(svc.Stop)
-	if err := waitForStop(existing, 30*time.Second); err != nil {
-		fmt.Printf("Warning: %v — proceeding anyway\n", err)
-	}
+	stopAndWait(existing)
 
 	fmt.Println("Removing service definition...")
 	if err := existing.Delete(); err != nil {

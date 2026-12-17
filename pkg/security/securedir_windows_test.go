@@ -359,6 +359,78 @@ func TestAdoptAdminOnlyDir_RefusesRootOwnedByAnotherPrincipal(t *testing.T) {
 	assert.Equal(t, sidUsers, ownerSID(t, dir))
 }
 
+// TestAdoptProgramDir_HandsInstallerOwnedTreeToAdministrators: entries created
+// under %ProgramFiles% by an account whose token makes itself the owner are
+// owned by it and grant it full control through CREATOR OWNER. AdoptProgramDir
+// hands each to Administrators with a protected DACL that grants full control
+// to SYSTEM and Administrators and read and execute to Users only.
+func TestAdoptProgramDir_HandsInstallerOwnedTreeToAdministrators(t *testing.T) {
+	ciReportOnFailure(t)
+	pf := winacct.ProgramFilesDir(t)
+	winacct.SetDefaultOwner(t, winacct.CurrentUser(t))
+	dir := filepath.Join(pf, "versions")
+	child := filepath.Join(dir, "1.0.0")
+	require.NoError(t, os.MkdirAll(child, 0755))
+	file := filepath.Join(child, "cfgms-steward.exe")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
+
+	adopted, err := AdoptProgramDir(dir)
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, []string{dir, child, file}, adopted)
+	for _, p := range []string{dir, child, file} {
+		assert.Equal(t, sidAdministrators, ownerSID(t, p), "%s must be handed to Administrators", p)
+		sids, protected := daclSIDs(t, p)
+		assert.True(t, protected, "%s must get a protected DACL", p)
+		assert.ElementsMatch(t, []string{sidSystem, sidAdministrators, sidUsers}, sids, p)
+	}
+}
+
+func TestAdoptProgramDir_RefusesEntryOwnedByStandardUser(t *testing.T) {
+	ciReportOnFailure(t)
+	user := winacct.StandardUser(t)
+	dir := filepath.Join(t.TempDir(), "versions")
+	require.NoError(t, os.Mkdir(dir, 0755))
+	setOwnerAdministrators(t, dir)
+	planted := filepath.Join(dir, "cfgms-steward.exe")
+	require.NoError(t, os.WriteFile(planted, []byte("x"), 0600))
+	winacct.SetOwner(t, planted, user)
+
+	_, err := AdoptProgramDir(dir)
+	assert.ErrorIs(t, err, ErrUntrustedDirOwner)
+	assert.Equal(t, user.String(), ownerSID(t, planted), "an entry a standard user owns must never be adopted")
+}
+
+// TestAdoptProgramDirEntry_AdoptsOnlyTheEntry: the installer-owned entry gets
+// Administrators as owner and the protected program DACL, which the entries
+// below it inherit in place of the CREATOR OWNER grant; their owners stay. An
+// entry Administrators owns already is left alone.
+func TestAdoptProgramDirEntry_AdoptsOnlyTheEntry(t *testing.T) {
+	ciReportOnFailure(t)
+	pf := winacct.ProgramFilesDir(t)
+	caller := winacct.CurrentUser(t)
+	winacct.SetDefaultOwner(t, caller)
+	root := filepath.Join(pf, "CFGMS")
+	require.NoError(t, os.Mkdir(root, 0755))
+	file := filepath.Join(root, "cfgms-steward-launcher.exe")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
+
+	adopted, err := AdoptProgramDirEntry(root)
+	require.NoError(t, err)
+	assert.True(t, adopted)
+	assert.Equal(t, sidAdministrators, ownerSID(t, root))
+	sids, protected := daclSIDs(t, root)
+	assert.True(t, protected)
+	assert.ElementsMatch(t, []string{sidSystem, sidAdministrators, sidUsers}, sids)
+	assert.Equal(t, caller.String(), ownerSID(t, file), "an entry below keeps its owner")
+	sids, _ = daclSIDs(t, file)
+	assert.ElementsMatch(t, []string{sidSystem, sidAdministrators, sidUsers}, sids, "an entry below inherits the new DACL")
+
+	adopted, err = AdoptProgramDirEntry(root)
+	require.NoError(t, err)
+	assert.False(t, adopted, "an entry Administrators owns is left alone")
+}
+
 func TestIsAdministratorsMember(t *testing.T) {
 	ciReportOnFailure(t)
 	admin := winacct.LocalAccountSID(t, windows.WinAccountAdministratorSid)

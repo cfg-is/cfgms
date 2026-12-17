@@ -27,8 +27,6 @@ import (
 	"time"
 )
 
-const launcherPkg = "../../../cmd/cfgms-steward-launcher"
-
 // launcherService stands in for systemd: it runs the binary at the fixed path
 // as `run --root <root> ...` in its own process group, and Restart kills that
 // group (launcher and steward, as KillMode=control-group does) and starts the
