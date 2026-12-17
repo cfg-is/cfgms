@@ -1131,12 +1131,41 @@ Read `results[0].verdict` and `results[0].closed` in the workflow's result.
 (The top-level `closed` is a count, not a yes or no.) When `results` is
 empty, the workflow audited nothing: `Needs a person`.
 
-- **COMPLETE:** the workflow posts the closeout comment and closes the epic.
-  When `results[0].closed` is not true, run the check-first read again. If
-  `state` is `OPEN`, close the epic with
-  `gh api -X PATCH repos/cfg-is/cfgms/issues/<N> -f state=closed -f state_reason=completed`.
-  Do not post the closeout comment a second time. Only when the epic is
-  closed:
+- **COMPLETE:** the workflow posts the closeout comment and then closes the
+  epic. It closes only after the comment was posted. When
+  `results[0].closed` is true, go on with step 1 below. When it is not
+  true, the close step may have stopped before the comment or after it.
+  Read the epic's state and its last comment by the OWNER, MEMBER or
+  COLLABORATOR associations:
+
+  ```bash
+  gh issue view <N> --repo cfg-is/cfgms --json state,comments --jq '{state, last: ([(.comments // [])[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR")] | last | (.body // ""))}'
+  ```
+
+  The closeout text is `results[0].closeoutComment`; when that is the empty
+  string, it is the workflow's default sentence
+  `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/develop.`.
+  Compare `last` with the closeout text after trimming leading and trailing
+  whitespace from both. The close step comments right before it closes,
+  and you post nothing on the epic before the close, so a posted closeout
+  comment is the last comment by those associations.
+  - `state` is `CLOSED`: the workflow closed the epic. Go on with step 1.
+  - `state` is `OPEN` and `last` equals the closeout text: the comment is
+    posted and only the close failed. Close the epic with
+    `gh api -X PATCH repos/cfg-is/cfgms/issues/<N> -f state=closed -f state_reason=completed`.
+    Do not post the closeout comment a second time. When the PATCH exits
+    0, go on with step 1; when it fails, list the epic under
+    `Needs a person` with the error and stop here.
+  - `state` is `OPEN` and `last` does not equal the closeout text: the
+    comment is not posted. Do not close the epic, post no marker and do
+    not set `Done`. Put the epic under `Needs a person`: "epic <N>: audit
+    COMPLETE, closeout comment not posted; the next audit retries". No
+    marker names the run, so the epic stays in `Epic audit due` and the
+    next cycle runs the audit again; its close step posts the comment. (A
+    `manual-…` audit is not in that list: it runs again when the founder
+    asks again.) You never post the closeout comment yourself (rule 11).
+
+  Only when the epic is closed (by the workflow, or by the PATCH above):
   1. post the marker:
      `./.claude/tooling/scripts/pipeline-helper.sh comment-inline <N> "<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE -->"`;
   2. set the item to `Done`:
