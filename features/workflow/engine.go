@@ -453,6 +453,19 @@ func publishedScripts(verified bool, version *VersionedWorkflow) []ScriptBinding
 	return slices.Clone(version.Publication.ScriptBindings)
 }
 
+// publishedContent returns the canonical content hash and the version of the stored
+// version whose Publication verified at start, or empty strings.
+func publishedContent(verified bool, version *VersionedWorkflow) (hash, semver string) {
+	if !verified || version == nil {
+		return "", ""
+	}
+	h, err := CanonicalWorkflowHash(version)
+	if err != nil {
+		return "", ""
+	}
+	return h, version.SemanticVersion.String()
+}
+
 // admitWorkflow runs the checks a workflow must pass before an execution starts and
 // returns whether its Publication verified and its resolved inputs. version and owner
 // are the stored version the caller named and the tenant that owns it.
@@ -535,6 +548,7 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	AssignStepIDs(workflow.Steps)
 
 	executionID := generateExecutionID()
+	publishedHash, publishedVersion := publishedContent(publicationVerified, version)
 
 	// Create execution context with timeout if specified
 	var execCtx context.Context
@@ -562,22 +576,24 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 	}
 
 	execution := &WorkflowExecution{
-		ID:                  executionID,
-		WorkflowName:        workflow.Name,
-		TenantID:            tenantID,
-		Restricted:          restricted,
-		PublicationVerified: publicationVerified,
-		PublishedScripts:    publishedScripts(publicationVerified, version),
-		RunInputs:           RunInputSnapshot(workflow, variables),
-		stepPerms:           grant,
-		Record:              record,
-		Status:              StatusPending,
-		StartTime:           time.Now(),
-		StepResults:         make(map[string]StepResult),
-		Variables:           mergedVars,
-		Context:             execCtx,
-		Cancel:              cancel,
-		Done:                make(chan struct{}),
+		ID:                   executionID,
+		WorkflowName:         workflow.Name,
+		TenantID:             tenantID,
+		Restricted:           restricted,
+		PublicationVerified:  publicationVerified,
+		PublishedScripts:     publishedScripts(publicationVerified, version),
+		PublishedContentHash: publishedHash,
+		PublishedVersion:     publishedVersion,
+		RunInputs:            RunInputSnapshot(workflow, variables),
+		stepPerms:            grant,
+		Record:               record,
+		Status:               StatusPending,
+		StartTime:            time.Now(),
+		StepResults:          make(map[string]StepResult),
+		Variables:            mergedVars,
+		Context:              execCtx,
+		Cancel:               cancel,
+		Done:                 make(chan struct{}),
 	}
 
 	// Store execution

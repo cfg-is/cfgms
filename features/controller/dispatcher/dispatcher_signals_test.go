@@ -118,7 +118,7 @@ func TestDispatcherSignals_ExecuteScriptSentAndCompleted(t *testing.T) {
 	env := newSignalsEnv(t, device)
 	d, q := env.startDispatcher(t)
 
-	require.NoError(t, q.QueueExecution(device, queuedExec("exec-signals-1", "script-abc")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, queuedExec("exec-signals-1", "script-abc")))
 	d.dispatchForDevice(context.Background(), device)
 
 	cmd := env.nextCommand(t)
@@ -141,7 +141,7 @@ func TestDispatcherSignals_ExecuteScriptToUnconnectedStewardSendFailed(t *testin
 	d, q := env.startDispatcher(t)
 
 	const device = "steward-signals-absent"
-	require.NoError(t, q.QueueExecution(device, queuedExec("exec-signals-absent", "script-abc")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, queuedExec("exec-signals-absent", "script-abc")))
 	d.dispatchForDevice(context.Background(), device)
 
 	out := env.scrape(t)

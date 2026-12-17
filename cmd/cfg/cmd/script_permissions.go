@@ -53,9 +53,8 @@ import, or never edited) has the script basic set only, which today holds no
 API permission.
 
 A run reaches the API only through the steward relay, which serves exactly
-the run's scope, read from the lists when its command is dispatched. A run of
-the version outside a workflow (a direct run, an automation grant's script run)
-gets its list. As a workflow script step it gets only the items the workflow
+the run's scope, read from the lists when its command is dispatched. A script
+runs only as a workflow script step, which gets only the items the workflow
 version's list also holds (plus the basic set). Any permission you hold may be
 on the list; a permission not on it is refused.`,
 }

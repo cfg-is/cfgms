@@ -16,7 +16,7 @@ import (
 
 // Reserved QueuedExecution.Metadata keys. They carry the evaluated pin and the
 // persisted run guard through the durable queue store. Only QueueExecution writes
-// them, from values set by WithPin, WithPinNoAPIAccess, WithPinScriptScope,
+// them, from values set by WithPin, WithPinNoAPIAccess,
 // WithPinStepScope and WithGuard; raw Metadata that already holds any pin_* or
 // guard_* key is rejected.
 const (
@@ -31,7 +31,7 @@ const (
 	// existed.
 	MetaPinAPIAccess = "pin_api_access"
 	// MetaPinAPIScope is stored for a pin whose API scope is decided at dispatch
-	// from the pinned content's permission lists: "script" (WithPinScriptScope) or
+	// from the pinned content's permission lists: "script" (stored entries only; no constructor remains) or
 	// "step" (WithPinStepScope). A controller that predates the key (N-1) reads such
 	// an entry as a pin without API access and never gives it a relay. During a
 	// mixed-version window an N-1 node that dispatches a grant run or a workflow
@@ -174,7 +174,7 @@ type APIScopeRequest struct {
 
 // APIScopeLookup returns the API permissions a pinned execution's relay grant
 // holds, read from the stored permission lists now. Prepare calls it at every
-// dispatch of an execution pinned by WithPinScriptScope or WithPinStepScope, and
+// dispatch of an execution pinned by WithPinStepScope or stored with the script scope, and
 // of one pinned by WithPin whose Metadata names a required_api_scope. An error
 // that wraps ErrAPIScopeRecordDamaged fails the execution for good; any other
 // error leaves it queued.
@@ -190,7 +190,7 @@ const (
 	// pinScopeQueued: WithPin. The required_api_scope its Metadata names when it
 	// is queued, narrowed at dispatch to what the script version's list allows.
 	pinScopeQueued
-	// pinScopeScript: WithPinScriptScope. Decided at dispatch from the script
+	// pinScopeScript: read from stored entries only; no constructor queues it. Decided at dispatch from the script
 	// version's list.
 	pinScopeScript
 	// pinScopeStep: WithPinStepScope. Decided at dispatch from the script version's
@@ -221,17 +221,7 @@ func (e *QueuedExecution) WithPin(ownerTenant, version, approvalHash string) *Qu
 	return e
 }
 
-// WithPinScriptScope is WithPin for a script run outside a workflow whose relay
-// grant holds what the pinned script version's permission list allows: prepare
-// asks the APIScopeLookup at every dispatch, so a list narrowed after queueing
-// reaches the run. A guard does not take the scope away.
-func (e *QueuedExecution) WithPinScriptScope(ownerTenant, version, approvalHash string) *QueuedExecution {
-	e.WithPin(ownerTenant, version, approvalHash)
-	e.pin.scope = pinScopeScript
-	return e
-}
-
-// WithPinStepScope is WithPinScriptScope for a workflow script step: the scope is
+// WithPinStepScope is WithPin for a workflow script step: the scope is
 // decided from the pinned script version's list and the list of workflow, the
 // pinned workflow version the step runs in (nil when that version names no list).
 func (e *QueuedExecution) WithPinStepScope(ownerTenant, version, approvalHash string, workflow *ContentScopeWorkflow) *QueuedExecution {
@@ -359,8 +349,11 @@ func hasReservedKey(m map[string]interface{}) bool {
 // copy keeps the pin and the guard, so a retry delivers the same library version
 // under the same guard checks. It drops the reserved Metadata keys, which
 // QueueExecution writes again, and the queue times, so the retry gets a new expiry.
+// The copy of an entry read back from the queue is the retry of a queued step:
+// QueueExecution queues it again even when it names a library script.
 func (e *QueuedExecution) RetryCopy(executionID string) *QueuedExecution {
 	c := *e
+	c.stored, c.retryOfStored = false, e.stored
 	c.ExecutionID = executionID
 	c.QueuedAt, c.ExpiresAt, c.State = time.Time{}, time.Time{}, ""
 	c.Parameters = maps.Clone(e.Parameters)
@@ -656,7 +649,7 @@ func (q *ExecutionQueue) resolvePinned(scriptRef string, e *QueuedExecution) (*V
 // decideAPIScope returns the API scope the relay grant of the pinned execution e,
 // whose script resolved to vs, holds when it is dispatched now. It is never nil.
 //
-//   - WithPinScriptScope and WithPinStepScope: what the APIScopeLookup reads from
+//   - the script scope (stored entries only) and WithPinStepScope: what the APIScopeLookup reads from
 //     the pinned content's permission lists now.
 //   - WithPin: the required_api_scope named when it was queued, narrowed to what
 //     the APIScopeLookup reads from the script version's list now; none when it

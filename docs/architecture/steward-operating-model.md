@@ -1217,7 +1217,7 @@ Code-delivery permissions (every `requirePermission` route in `features/controll
 | `steward:write-config` | `routes_stewards.go` | steward config update |
 | `steward:delete-config` | `routes_stewards.go` | steward config removal |
 | `jobs:write` | `routes_jobs.go` | rolling config rollout (`CommandSyncConfig` batches) |
-| `steward:execute-scripts` | `routes_runs.go`, `routes_stewards.go` | scripts and commands |
+| `steward:execute-scripts` | `routes_runs.go` | inline commands and run cancel; a library script runs only as a workflow step |
 | `script:admin` | `routes_scripts.go` | script library privilege |
 | `script:publish` | `routes_scripts.go` | script library versions |
 | `module:approve` | `routes_module_approvals.go` | module bundles |

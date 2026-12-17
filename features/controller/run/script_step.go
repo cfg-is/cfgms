@@ -12,12 +12,16 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// ScriptStep is one run of a pinned library script version on resolved devices:
-// a direct operator run (POST /api/v1/runs/script), a run under an automation grant
-// and the script step of a workflow execution all start through StartScriptStep.
+// ScriptStep is one run of a pinned library script version on resolved devices,
+// started by the script step of a workflow execution: the only way a library
+// script is queued (Epic #6900: one way in).
 type ScriptStep struct {
+	// Step is the capability of the workflow script step that starts the run
+	// (scriptmodule.NewStepCapability); without it nothing is created or queued.
+	Step scriptmodule.StepCapability
 	// Devices are the already-authorized devices: exactly these are dispatched.
 	Devices []fleet.StewardResult
 	// TenantID is the run tenant; CreatedBy is who started the run.
@@ -32,14 +36,35 @@ type ScriptStep struct {
 	Params        map[string]string
 	ScriptMeta    *scriptmodule.ScriptMetadata
 	ParamBindings map[string]string
-	// RequiredAPIScope is the scope an operator run is queued with (WithPin); a
-	// grant run and a workflow step decide theirs from their content at dispatch
-	// and carry none.
-	RequiredAPIScope []string
 	// Pin binds every queued command to the library version (see ScriptRunPin).
 	Pin ScriptRunPin
-	// Workflow is set for the script step of a workflow execution.
+	// Workflow is the workflow execution whose script step starts the run.
 	Workflow *WorkflowOrigin
+	// OperatorPrincipal is the person whose run now of a script's one-step workflow
+	// this is; the queue entries record it and the dispatcher sends them with the
+	// operator-origin marker. Only the workflow script step sets it, from the run's
+	// recorded origin; empty for every other run.
+	OperatorPrincipal string
+}
+
+// ScriptRunPin binds a script step's run to the library object it delivers.
+// OwnerTenant, Version and ApprovalHash pin every queued command to exactly that
+// owner-library version; ContentHash is the library's content hash of that version
+// (not the approval hash) and is recorded on the run and its jobs; RequestedVersion
+// is the version the step names, recorded on the run.
+type ScriptRunPin struct {
+	OwnerTenant      string
+	Version          string
+	ApprovalHash     string
+	ContentHash      string
+	RequestedVersion string
+	// Origin is what started the run (Epic #6900): every queue entry records it, so
+	// the dispatcher and the relay check it is still live. Zero records none.
+	Origin business.RunOrigin
+}
+
+func (p ScriptRunPin) complete() bool {
+	return p.OwnerTenant != "" && p.Version != "" && p.ApprovalHash != "" && p.ContentHash != ""
 }
 
 // WorkflowOrigin names the workflow execution whose script step starts a run.
@@ -51,25 +76,16 @@ type WorkflowOrigin struct {
 	ListVersion *scriptmodule.ContentScopeWorkflow
 }
 
-// validate refuses a step whose kind is not exactly one of: an operator run (pin
-// without guard), a grant run (pin with both guard fields) or a workflow step (pin
-// without guard, an execution id and no queued scope). Every pin must be complete.
+// validate refuses a step that is not a complete workflow script step: without
+// the step capability it returns scriptmodule.ErrLibraryScriptNeedsStep.
 func (s *ScriptStep) validate() error {
-	if !s.Pin.complete() {
-		return errors.New("start script step: the pin needs owner tenant, version, approval hash and content hash")
-	}
-	halfGuard := (s.Pin.GuardRunID == "") != (s.Pin.GuardGrantID == "")
 	switch {
-	case halfGuard:
-		return errors.New("start script step: a guard needs both a run id and a grant id")
-	case s.Workflow == nil:
-		return nil
-	case s.Pin.guarded():
-		return errors.New("start script step: a workflow step is not a grant run")
-	case s.Workflow.ExecutionID == "":
-		return errors.New("start script step: a workflow step needs its execution id")
-	case len(s.RequiredAPIScope) > 0:
-		return errors.New("start script step: a workflow step's scope is decided from its content at dispatch")
+	case s.Step == scriptmodule.StepCapability{}:
+		return fmt.Errorf("start script step: %w", scriptmodule.ErrLibraryScriptNeedsStep)
+	case s.Workflow == nil || s.Workflow.ExecutionID == "":
+		return fmt.Errorf("start script step: %w: no workflow execution", scriptmodule.ErrLibraryScriptNeedsStep)
+	case !s.Pin.complete():
+		return errors.New("start script step: the pin needs owner tenant, version, approval hash and content hash")
 	}
 	return nil
 }
@@ -127,10 +143,8 @@ func (s *ScriptStep) runRecord(runID string, now time.Time) *RunRecord {
 		Shell:                  s.Shell,
 		JobCount:               len(s.Devices),
 	}
-	if s.Workflow != nil {
-		run.WorkflowExecutionID = s.Workflow.ExecutionID
-		run.WorkflowName = s.Workflow.Name
-	}
+	run.WorkflowExecutionID = s.Workflow.ExecutionID
+	run.WorkflowName = s.Workflow.Name
 	return run
 }
 
@@ -154,15 +168,18 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 		return fmt.Errorf("synthesize script run: create job for device %s: %w", device.ID, err)
 	}
 	spec := scriptExecutionSpec{
-		executionID: executionID, runID: runID, jobID: jobID, tenantID: s.TenantID, createdBy: s.CreatedBy,
-		scriptRef: s.ScriptRef, shell: s.Shell, params: params,
-		requiredAPIScope: s.RequiredAPIScope, pin: s.Pin, workflow: s.Workflow,
+		executionID: executionID, runID: runID, jobID: jobID, tenantID: s.TenantID,
+		scriptRef: s.ScriptRef, shell: s.Shell, params: params, pin: s.Pin, workflow: s.Workflow, operatorPrincipal: s.OperatorPrincipal,
 	}
 	if s.ScriptMeta != nil {
 		spec.idempotent = s.ScriptMeta.Idempotent
 		spec.timeout = s.ScriptMeta.Timeout
 	}
-	if err := progress.enqueue(executionQueue, device.ID, newScriptExecution(spec)); err != nil {
+	qe := newScriptExecution(spec)
+	err := progress.enqueue(device.ID, qe.ExecutionID, func() error {
+		return executionQueue.QueueStepExecution(s.Step, device.ID, qe)
+	})
+	if err != nil {
 		return fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
 	}
 	return nil
@@ -182,46 +199,37 @@ func resolveDeviceParams(devices []fleet.StewardResult, scriptMeta *scriptmodule
 	return resolvedByDevice, nil
 }
 
-// scriptExecutionSpec is what one queued script execution of a synthesized run is
-// built from.
+// scriptExecutionSpec is what one queued script execution of a script step's run
+// is built from.
 type scriptExecutionSpec struct {
-	executionID, runID, jobID, tenantID, createdBy string
-	scriptRef                                      string
-	shell                                          scriptmodule.ShellType
-	params                                         map[string]string
-	idempotent                                     bool
-	requiredAPIScope                               []string
-	pin                                            ScriptRunPin
-	workflow                                       *WorkflowOrigin
-	timeout                                        time.Duration // the script's declared timeout; zero means the default
+	executionID, runID, jobID, tenantID string
+	scriptRef                           string
+	shell                               scriptmodule.ShellType
+	params                              map[string]string
+	idempotent                          bool
+	pin                                 ScriptRunPin
+	workflow                            *WorkflowOrigin
+	operatorPrincipal                   string
+	timeout                             time.Duration // the script's declared timeout; zero means the default
 }
 
 // newScriptExecution builds the queue entry of one device. Every entry carries the
-// pin. An operator run (a pin without guard and no workflow) also records the
-// operator on it and keeps the requiredAPIScope it was queued with, narrowed at
-// dispatch to the version's list (WithPin). A grant run carries the guard reference
-// instead, is never stamped with an operator principal, and holds what the
-// version's list allows at each dispatch (WithPinScriptScope). A workflow step is
-// not stamped either: its scope is decided at each dispatch from the script
-// version's list and the workflow version's list (WithPinStepScope).
+// pin and the run's origin, and is stamped with an operator principal only for a
+// person's run now of a script-run workflow (ScriptStep.OperatorPrincipal): its
+// scope is decided at each dispatch from the script version's list and the
+// workflow version's list (WithPinStepScope).
 func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution {
 	meta := map[string]interface{}{
-		"workflow_run_id": spec.runID,
-		"job_id":          spec.jobID,
-		"tenant_id":       spec.tenantID,
+		"workflow_run_id":       spec.runID,
+		"job_id":                spec.jobID,
+		"tenant_id":             spec.tenantID,
+		"workflow_execution_id": spec.workflow.ExecutionID,
+		"workflow_name":         spec.workflow.Name,
 	}
 	if spec.idempotent {
 		meta["idempotent"] = true
 	}
-	if spec.workflow != nil {
-		meta["workflow_execution_id"] = spec.workflow.ExecutionID
-		meta["workflow_name"] = spec.workflow.Name
-	} else if !spec.pin.guarded() {
-		stampOperatorPrincipal(meta, spec.createdBy)
-	}
-	if len(spec.requiredAPIScope) > 0 {
-		meta["required_api_scope"] = spec.requiredAPIScope
-	}
+	stampOperatorPrincipal(meta, spec.operatorPrincipal)
 	// Every entry records the run's origin (Epic #6900): the dispatcher sends it only
 	// while that origin is live, and its relay grant carries it.
 	qe := (&scriptmodule.QueuedExecution{
@@ -233,14 +241,5 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		Metadata:      meta,
 		Timeout:       spec.timeout,
 	}).WithOrigin(spec.pin.Origin)
-	switch {
-	case spec.workflow != nil:
-		return qe.WithPinStepScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash, spec.workflow.ListVersion)
-	case spec.pin.guarded():
-		// A grant run acts with its script version's list like any other run: its
-		// relay scope is decided from that list at every dispatch (Epic #6900).
-		return qe.WithPinScriptScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash).
-			WithGuard(spec.pin.GuardRunID, spec.pin.GuardGrantID)
-	}
-	return qe.WithPin(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash)
+	return qe.WithPinStepScope(spec.pin.OwnerTenant, spec.pin.Version, spec.pin.ApprovalHash, spec.workflow.ListVersion)
 }

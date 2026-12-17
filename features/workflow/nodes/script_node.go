@@ -70,7 +70,7 @@ type ScriptStepConfig struct {
 
 	// ParameterInputs maps a parameter the script version declares to the run input
 	// holding its literal value. A parameter with no value is resolved per device
-	// (DNA binding, dna_path, default) as on a direct run.
+	// (DNA binding, dna_path, default).
 	ParameterInputs map[string]string `yaml:"parameter_inputs,omitempty" json:"parameter_inputs,omitempty"`
 
 	// OnSuccess defines actions to take on successful execution
@@ -163,7 +163,15 @@ type ScriptNode struct {
 
 // runStepOrigin is the execution a run step belongs to: its id, its workflow name
 // and who started it, set by the step executor from the execution.
-type runStepOrigin struct{ executionID, workflowName, startedBy string }
+type runStepOrigin struct {
+	executionID, workflowName, startedBy string
+	// recordVersion is the version the run record names: set for a run a caller
+	// started, empty for a nested run (a workflow step, error workflow or component).
+	recordVersion string
+	// publishedHash and publishedVersion are the content hash and version of the
+	// stored version the engine admitted and verified (empty when none).
+	publishedHash, publishedVersion string
+}
 
 // ParamBindingLookup returns the admin-configured DNA key paths bound to a library
 // script's parameters (parameter name to DNA path) in tenantID. A nil map means no
@@ -370,7 +378,7 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 			owner, version, approvalHash := n.stepPin(vs)
 			qe.WithPinStepScope(owner, version, approvalHash, n.listVersion)
 		}
-		if err := n.executionQueue.QueueExecution(deviceID, qe.WithOrigin(n.runOrigin)); err != nil {
+		if err := n.queueStep(deviceID, qe.WithOrigin(n.runOrigin)); err != nil {
 			if err == script.ErrDuplicateExecution {
 				// Dedup: identical script+device+params already queued.
 				// Cancel the orphaned monitor entry to prevent leaks.
@@ -393,8 +401,15 @@ func (n *ScriptNode) executeQueued(ctx context.Context, input workflow.NodeInput
 	}, nil
 }
 
+// queueStep queues one execution of this step for deviceID. A workflow script step
+// is the only code that queues a library script (Epic #6900: one way in), so it
+// alone holds the step capability.
+func (n *ScriptNode) queueStep(deviceID string, qe *script.QueuedExecution) error {
+	return n.executionQueue.QueueStepExecution(script.NewStepCapability(), deviceID, qe)
+}
+
 // resolveDeviceParams resolves the declared parameters of the library script vs
-// for each device, the way a direct run does: the step's literals win, then the
+// for each device: the step's literals win, then the
 // admin binding, then the parameter's own dna_path (both read from the device's
 // DNA attributes), then its default. A step naming no library script carries its
 // literals unchanged. A parameter that is required and has no value from any
@@ -421,7 +436,7 @@ func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.Version
 }
 
 // scriptParamBindings reads the admin DNA bindings of the step's library script in
-// the execution's tenant, the record a direct run reads. A step with no script
+// the execution's tenant. A step with no script
 // metadata or no lookup has none; a failed lookup is an error, so nothing is queued.
 func (n *ScriptNode) scriptParamBindings(ctx context.Context, meta *script.ScriptMetadata) (map[string]string, error) {
 	if meta == nil || n.paramBindings == nil {
@@ -897,7 +912,7 @@ func (n *ScriptNode) queueCommands(ctx context.Context, input workflow.NodeInput
 			n.cancelRestricted(runs)
 			return nil, nil, fmt.Errorf("failed to start execution monitoring: %w", startErr)
 		}
-		queueErr := n.executionQueue.QueueExecution(deviceID, build(deviceID, execution.ID, meta).WithOrigin(n.runOrigin))
+		queueErr := n.queueStep(deviceID, build(deviceID, execution.ID, meta).WithOrigin(n.runOrigin))
 		if queueErr == script.ErrDuplicateExecution {
 			// Identical script+device+params already queued: drop the orphaned
 			// monitor entry and do not wait on a run this step does not own.

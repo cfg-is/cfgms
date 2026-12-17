@@ -87,12 +87,18 @@ type QueuedExecution struct {
 	// origin is set only by WithOrigin (or read back from the reserved key); nil
 	// when the entry records no run origin.
 	origin *business.RunOrigin
+	// stored is set only by entryToQueued: the entry was read back from the queue.
+	// retryOfStored is set only by RetryCopy of such an entry, so QueueExecution
+	// queues the dispatcher's retry of a queued step again (see QueueStepExecution).
+	stored, retryOfStored bool
 }
 
 // MetaOperatorPrincipal is the QueuedExecution.Metadata key that records the
-// authenticated operator whose API call created the execution. Only the run
-// synthesis functions the operator API handlers call write it; a workflow or
-// scheduled run never carries it. The dispatcher turns it into the
+// person whose run now of a script-run workflow created the execution, and the
+// operator API calls that queue an inline command or a steward action. A library
+// script's queue entry carries it only from the workflow script step of a person's
+// run now (run.ScriptStep.OperatorPrincipal); a schedule, event, grant, API key or
+// other workflow run never does. The dispatcher turns it into the
 // operator-origin marker on the command it sends (Issue #5665).
 const MetaOperatorPrincipal = "operator_principal"
 
@@ -139,7 +145,21 @@ func NewExecutionQueue(
 // monitor entries). A pinned execution's key also covers the pin's owner tenant,
 // version and approval hash, so runs pinned to different versions or content are
 // separate executions.
+//
+// A library script (one naming a ScriptRef or ScriptID) is refused with
+// ErrLibraryScriptNeedsStep unless it is the retry copy of an entry the queue
+// held: a workflow script step queues one through QueueStepExecution. An inline
+// command and a steward action are queued here.
 func (q *ExecutionQueue) QueueExecution(deviceID string, execution *QueuedExecution) error {
+	if execution.isLibraryScript() && !execution.retryOfStored {
+		return ErrLibraryScriptNeedsStep
+	}
+	return q.enqueue(deviceID, execution)
+}
+
+// enqueue stores the execution for deviceID; QueueExecution and
+// QueueStepExecution decide first whether it may be queued.
+func (q *ExecutionQueue) enqueue(deviceID string, execution *QueuedExecution) error {
 	now := time.Now()
 	if execution.QueuedAt.IsZero() {
 		execution.QueuedAt = now
@@ -594,6 +614,7 @@ func entryToQueued(entry *QueueEntry) *QueuedExecution {
 		State:            entry.State,
 		ExecutionContext: entry.ExecutionContext,
 		Kind:             entry.Kind,
+		stored:           true,
 	}
 
 	exec.Action = entry.Action.clone()

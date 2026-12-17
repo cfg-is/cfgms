@@ -53,7 +53,7 @@ func TestNewCommandRejectionRecorder_HandsUnrecordedRefusalToDispatcher(t *testi
 		return nil
 	}))
 
-	require.NoError(t, queue.QueueExecution(stewardID, &script.QueuedExecution{
+	require.NoError(t, queue.QueueStepExecution(script.NewStepCapability(), stewardID, &script.QueuedExecution{
 		ExecutionID: "exec-wiring", ScriptID: "script-wiring", ScriptRef: "script-wiring",
 		Shell: script.ShellBash, Timeout: 5 * time.Minute,
 	}))

@@ -66,7 +66,7 @@ func (e *pinPrepareEnv) trackedStep(t *testing.T, device, id string, pin run.Scr
 	qe := runTrackedExec("exec-"+id, "pinned-idem", runID, "job-"+id)
 	qe.Metadata["tenant_id"] = "tenant-a"
 	qe.WithPinStepScope("msp", pin.Version, pin.ApprovalHash, scopeTestWorkflow)
-	require.NoError(t, e.q.QueueExecution(device, qe))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), device, qe))
 	return runID
 }
 
@@ -119,7 +119,7 @@ func TestDispatcherScope_QueuedScopeIsNeverWidened(t *testing.T) {
 	qe := runTrackedExec("exec-q", "pinned-idem", "", "")
 	qe.Metadata = map[string]interface{}{"tenant_id": "tenant-a", "required_api_scope": []string{"runs:read"}}
 	qe.WithPin("msp", pin.Version, pin.ApprovalHash)
-	require.NoError(t, e.q.QueueExecution("dev-1", qe))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), "dev-1", qe))
 
 	e.d.dispatchForDevice(context.Background(), "dev-1")
 

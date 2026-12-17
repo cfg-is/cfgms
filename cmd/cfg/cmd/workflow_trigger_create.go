@@ -49,8 +49,8 @@ publish'). --target is the device selector inside each run tenant (required) and
 name=value is a literal parameter value. They are stored on the trigger and are the run inputs of
 every fire; an event's payload never sets them, nor the tenant.
 
-An event (webhook) trigger fires only through the controller's internal webhook handler, which has
-no external route yet.
+An event (webhook) trigger can be set up and is tested in-process. Delivering events from outside
+the controller (an inbound route, or internal events) is a separate epic.
 
 Without --scope, --tenants or --grant the trigger runs in your own tenant with your authority. A
 trigger decides who may start which workflow version where. What a run may do comes from the

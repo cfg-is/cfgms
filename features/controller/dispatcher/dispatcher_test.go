@@ -445,7 +445,7 @@ func TestDispatcher_HeartbeatTriggersDispatch(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Queue an execution before triggering the heartbeat.
-	err = q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 	require.NoError(t, err)
 
 	// Simulate a heartbeat — should trigger dispatch within one cycle.
@@ -478,7 +478,7 @@ func TestDispatcher_SerializesPerDevice(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Queue exec1 and dispatch it via a heartbeat — lock is now held.
-	err = q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 	require.NoError(t, err)
 
 	d.OnHeartbeat("device-1")
@@ -490,7 +490,7 @@ func TestDispatcher_SerializesPerDevice(t *testing.T) {
 	assert.Equal(t, 1, cp.sentCount())
 
 	// Queue exec2 WHILE the device lock is held (exec-001 still in-flight).
-	err = q.QueueExecution("device-1", queuedExec("exec-002", "script-def"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-002", "script-def"))
 	require.NoError(t, err)
 
 	// Trigger another heartbeat — lock is held, exec-002 must remain queued.
@@ -565,7 +565,7 @@ func TestDispatcher_StartupPollFiringImmediate(t *testing.T) {
 	q := newTestQueue(t, nil)
 
 	// Queue an execution BEFORE starting the dispatcher.
-	err := q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+	err := q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 	require.NoError(t, err)
 
 	// Use a very long poll interval so background ticks cannot fire.
@@ -604,7 +604,7 @@ func TestDispatcher_ScriptContentSizeCap(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(d.Stop)
 
-	err = q.QueueExecution("device-1", queuedExec("exec-big", "big-script"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-big", "big-script"))
 	require.NoError(t, err)
 
 	d.OnHeartbeat("device-1")
@@ -637,7 +637,7 @@ func TestDispatcher_AcknowledgesCompletionWithCorrectState(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(d.Stop)
 
-			err = q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+			err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 			require.NoError(t, err)
 
 			d.OnHeartbeat("device-1")
@@ -671,7 +671,7 @@ func TestDispatcher_MismatchedStewardIDIgnored(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(d.Stop)
 
-	err = q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 	require.NoError(t, err)
 
 	d.OnHeartbeat("device-1")
@@ -710,7 +710,7 @@ func TestDispatcher_SendCommandErrorReleasesLock(t *testing.T) {
 	// Arm the send error before queueing — exec-001 will fail to send.
 	cp.setSendErr(errors.New("simulated network failure"))
 
-	err = q.QueueExecution("device-1", queuedExec("exec-001", "script-abc"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-001", "script-abc"))
 	require.NoError(t, err)
 
 	d.OnHeartbeat("device-1")
@@ -731,7 +731,7 @@ func TestDispatcher_SendCommandErrorReleasesLock(t *testing.T) {
 	// Disarm the error and queue exec-002. The device lock must now be free.
 	cp.setSendErr(nil)
 
-	err = q.QueueExecution("device-1", queuedExec("exec-002", "script-def"))
+	err = q.QueueStepExecution(script.NewStepCapability(), "device-1", queuedExec("exec-002", "script-def"))
 	require.NoError(t, err)
 
 	// Re-fire the heartbeat on every tick rather than once. A single
@@ -793,8 +793,8 @@ func TestDispatcher_CompletionAdvancesRunStatus(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-001", "script-abc", runID, "job-1")))
-	require.NoError(t, q.QueueExecution("device-2", runTrackedExec("exec-002", "script-abc", runID, "job-2")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-001", "script-abc", runID, "job-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-2", runTrackedExec("exec-002", "script-abc", runID, "job-2")))
 
 	d.OnHeartbeat("device-1")
 	d.OnHeartbeat("device-2")
@@ -858,7 +858,7 @@ func TestDispatcher_CompletionMarksRunFailed(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-fail", "script-abc", runID, "job-fail")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-fail", "script-abc", runID, "job-fail")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool {
 		return cp.sentCount() >= 1
@@ -887,7 +887,7 @@ func TestDispatcher_CompletionWithoutSinkIsSafe(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-001", "script-abc", "run-x", "job-x")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-001", "script-abc", "run-x", "job-x")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool {
 		return cp.sentCount() >= 1
@@ -936,7 +936,7 @@ func TestDispatcher_IdempotentScript_RequeuesOnFirstFailure(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Queue an idempotent execution.
-	require.NoError(t, q.QueueExecution("device-1", idempotentTrackedExec("exec-idem-1", "script-idem", runID, "job-idem-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", idempotentTrackedExec("exec-idem-1", "script-idem", runID, "job-idem-1")))
 
 	// Trigger dispatch and let it send.
 	d.OnHeartbeat("device-1")
@@ -1002,7 +1002,7 @@ func TestDispatcher_IdempotentPinnedScript_RetryKeepsPin(t *testing.T) {
 	qe := idempotentTrackedExec("exec-pin-1", "pinned-idem", "run-pin-1", "job-pin-1")
 	qe.Metadata["tenant_id"] = "msp"
 	qe.WithPin("msp", "1.0.0", script.ScriptApprovalHash("msp", stored))
-	require.NoError(t, q.QueueExecution("device-1", qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", qe))
 	original := q.PeekForDevice("device-1")
 	require.Len(t, original, 1)
 
@@ -1059,7 +1059,7 @@ func TestDispatcher_IdempotentScript_SecondFailureSetsJobFailed(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Queue an idempotent execution.
-	require.NoError(t, q.QueueExecution("device-2", idempotentTrackedExec("exec-idem-2", "script-idem2", runID, "job-idem-2")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-2", idempotentTrackedExec("exec-idem-2", "script-idem2", runID, "job-idem-2")))
 
 	// First dispatch and failure → re-queue retry.
 	d.OnHeartbeat("device-2")
@@ -1121,7 +1121,7 @@ func TestDispatcher_NonIdempotentScript_FailureImmediatelyMarksJobFailed(t *test
 	t.Cleanup(d.Stop)
 
 	// Queue a non-idempotent execution (no idempotent flag).
-	require.NoError(t, q.QueueExecution("device-3", runTrackedExec("exec-non-idem-1", "script-non-idem", runID, "job-non-idem-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-3", runTrackedExec("exec-non-idem-1", "script-non-idem", runID, "job-non-idem-1")))
 
 	d.OnHeartbeat("device-3")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
@@ -1184,8 +1184,8 @@ func TestDispatcher_CommandFailedMarksRunFailedAndReleasesLock(t *testing.T) {
 
 	// Queue two distinct executions to the SAME device. Only the first can dispatch
 	// while the per-device lock is held; the second proves the lock was released.
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-cmdfail", "script-cf-a", runID, "job-cmdfail")))
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-second", "script-cf-b", runID2, "job-second")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-cmdfail", "script-cf-a", runID, "job-cmdfail")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-second", "script-cf-b", runID2, "job-second")))
 
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond,
@@ -1281,7 +1281,7 @@ func TestDispatcher_AcknowledgeFailureStillRecordsJob(t *testing.T) {
 
 	// Queue the execution but do NOT dispatch it (no OnHeartbeat) — it stays in the
 	// queued state, so AcknowledgeCompletion will reject the completion.
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-ackfail", "script-a", runID, "job-ackfail")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-ackfail", "script-a", runID, "job-ackfail")))
 	require.Equal(t, 0, cp.sentCount(), "execution must not be dispatched yet")
 
 	// Inject completion → store.AcknowledgeCompletion fails (state != dispatched),
@@ -1300,7 +1300,7 @@ func TestDispatcher_AcknowledgeFailureStillRecordsJob(t *testing.T) {
 	assert.Equal(t, run.JobStatusCompleted, jobs[0].Status)
 
 	// Lock was released: a freshly queued + heartbeat-triggered execution dispatches.
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-ackfail-next", "script-b", runID2, "job-ackfail-next")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-ackfail-next", "script-b", runID2, "job-ackfail-next")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond,
 		"device lock must not be stuck after an AcknowledgeCompletion failure")
@@ -1344,8 +1344,8 @@ func TestDispatcher_ScriptCompletedSuccessPathStillWorks(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-ok", "script-ok-a", runID, "job-ok")))
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-next", "script-ok-b", runID2, "job-next")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-ok", "script-ok-a", runID, "job-ok")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-next", "script-ok-b", runID2, "job-next")))
 
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond,
@@ -1400,7 +1400,7 @@ func TestDispatcher_OutputThreadedToJobRecord(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-out", "script-abc", runID, "job-out")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-out", "script-abc", runID, "job-out")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
 
@@ -1447,7 +1447,7 @@ func TestDispatcher_OutputExceedsControllerCeiling(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-ceiling", "script-ceiling", runID, "job-ceiling")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-ceiling", "script-ceiling", runID, "job-ceiling")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
 
@@ -1510,7 +1510,7 @@ func TestDispatcher_TTLReleasesWedgedDeviceLock(t *testing.T) {
 
 	// Queue exec-wedged and dispatch it. No completion event will ever arrive,
 	// simulating a steward that silently disconnects mid-execution.
-	require.NoError(t, q.QueueExecution("device-wedge", &script.QueuedExecution{
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-wedge", &script.QueuedExecution{
 		ExecutionID: "exec-wedged",
 		ScriptID:    "script-wedge",
 		ScriptRef:   "script-wedge",
@@ -1523,7 +1523,7 @@ func TestDispatcher_TTLReleasesWedgedDeviceLock(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "exec-wedged must be dispatched")
 
 	// Queue exec-after WHILE the device lock is held by exec-wedged.
-	require.NoError(t, q.QueueExecution("device-wedge", &script.QueuedExecution{
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-wedge", &script.QueuedExecution{
 		ExecutionID: "exec-after-ttl",
 		ScriptID:    "script-after",
 		ScriptRef:   "script-after",
@@ -1551,7 +1551,7 @@ func TestDispatcher_ReleaseForCancelledExecution(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Dispatch exec-A, acquiring the device lock for "device-x".
-	require.NoError(t, q.QueueExecution("device-x", queuedExec("exec-A", "script-abc")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-x", queuedExec("exec-A", "script-abc")))
 	d.OnHeartbeat("device-x")
 	require.Eventually(t, func() bool {
 		return cp.sentCount() >= 1
@@ -1731,7 +1731,7 @@ func TestDispatcher_Harden_ValidTenantID_CreatesGrant(t *testing.T) {
 	}
 
 	// sendCommand sends only the device's dispatched entry.
-	require.NoError(t, d.queue.QueueExecution("device-1", exec))
+	require.NoError(t, d.queue.QueueStepExecution(script.NewStepCapability(), "device-1", exec))
 	_, err := d.queue.DequeueForDevice("device-1")
 	require.NoError(t, err)
 
@@ -1784,8 +1784,8 @@ func TestDispatcherSkipsStewardsNotConnectedLocally(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, q.QueueExecution("remote-steward", queuedExec("exec-remote", "script-r")))
-	require.NoError(t, q.QueueExecution("local-steward", queuedExec("exec-local", "script-l")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "remote-steward", queuedExec("exec-remote", "script-r")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "local-steward", queuedExec("exec-local", "script-l")))
 
 	d.dispatchForDevice(context.Background(), "remote-steward")
 	d.dispatchForDevice(context.Background(), "local-steward")
@@ -2080,7 +2080,7 @@ func TestDispatcher_StewardAction_PrepareExecutionIsNeverCalled(t *testing.T) {
 			"signature_algorithm": "a", "signature_value": "v", "signature_public_key": "k",
 		},
 	}).WithPin("tenant-a", "1.0.0", "unresolvable-approval-hash")
-	require.NoError(t, h.q.QueueExecution(device, entry))
+	require.NoError(t, h.q.QueueStepExecution(script.NewStepCapability(), device, entry))
 	stored := h.q.PeekForDevice(device)
 	require.Len(t, stored, 1)
 	_, prepErr := h.q.PrepareExecutionForDevice(context.Background(), device, "tenant-a", stored[0])
@@ -2104,7 +2104,7 @@ func TestDispatcher_StewardAction_WithoutProofIsNeverSentAndJobFails(t *testing.
 		Status: run.JobStatusPending, CreatedAt: now,
 	}))
 	// A partial credential (no public key) is not a proof either.
-	require.NoError(t, h.q.QueueExecution(device, &script.QueuedExecution{
+	require.NoError(t, h.q.QueueStepExecution(script.NewStepCapability(), device, &script.QueuedExecution{
 		ExecutionID: "exec-noproof", Kind: script.QueueKindStewardAction,
 		Action: &script.StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "x"},
 		Metadata: map[string]interface{}{
@@ -2524,7 +2524,7 @@ func TestDispatcher_LateResultForCancelledJobIsIgnored(t *testing.T) {
 	require.NoError(t, d.Start(context.Background()))
 	t.Cleanup(d.Stop)
 
-	require.NoError(t, q.QueueExecution("device-1", runTrackedExec("exec-late", "script-abc", runID, "job-late")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), "device-1", runTrackedExec("exec-late", "script-abc", runID, "job-late")))
 	d.OnHeartbeat("device-1")
 	require.Eventually(t, func() bool { return cp.sentCount() >= 1 }, 2*time.Second, 10*time.Millisecond)
 
@@ -2911,7 +2911,7 @@ func (e *rejectionEnv) addRunJob(t *testing.T, runID, stewardID string, executio
 
 func (e *rejectionEnv) queue(t *testing.T, runID, stewardID, executionID string) {
 	t.Helper()
-	require.NoError(t, e.q.QueueExecution(stewardID, runTrackedExec(executionID, "script-abc", runID, "job-"+executionID)))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), stewardID, runTrackedExec(executionID, "script-abc", runID, "job-"+executionID)))
 }
 
 // findJob returns executionID's job. It never fails the test, so it is safe in
@@ -3179,7 +3179,7 @@ func TestDispatcher_RefusalBeforeAckOfIdempotentFailureIsNotRetried(t *testing.T
 	env := newRejectionEnvOnQueue(t, q)
 	_, received := env.connectRecordingSteward(t, stewardID)
 	env.addRunJob(t, runID, stewardID, execID)
-	require.NoError(t, q.QueueExecution(stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
 
 	env.d.OnHeartbeat(stewardID)
 	var cmd receivedCommand
@@ -3235,7 +3235,7 @@ func TestDispatcher_AckFailureOfStillActiveIdempotentEntryIsRetried(t *testing.T
 	env := newRejectionEnvOnQueue(t, q)
 	_, received := env.connectRecordingSteward(t, stewardID)
 	env.addRunJob(t, runID, stewardID, execID)
-	require.NoError(t, q.QueueExecution(stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), stewardID, idempotentTrackedExec(execID, "script-abc", runID, "job-"+execID)))
 
 	env.d.OnHeartbeat(stewardID)
 	select {

@@ -249,13 +249,14 @@ func (st contentPerms) beyondBasic() []string {
 // ContentAPIScope is the one function that decides what a script run may do
 // through the steward relay (Epic #6900), read from the stored permission lists of
 // the exact versions the run pins. The execution queue asks it at every dispatch
-// (script.APIScopeLookup) and the direct run asks it when the run is queued.
+// (script.APIScopeLookup).
 //
 //   - A workflow script step (req.Step): (script version list ∩ workflow version
 //     list) ∪ the script basic set. A received script version, or a step whose
 //     workflow version names no list or whose list nobody set, has the basic set.
-//   - A script run outside a workflow (the direct run, an automation grant's script
-//     run): the script version list ∪ the basic set.
+//   - An entry queued outside a workflow step (only by a removed route: a library
+//     script now runs only as a workflow step, Epic #6900): the script version list
+//     ∪ the basic set.
 //
 // A store read failure is an error the dispatch retries; a damaged list record
 // wraps script.ErrAPIScopeRecordDamaged, which fails the run for good.

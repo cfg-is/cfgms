@@ -156,7 +156,7 @@ describe('RunPanel — Schedule and On event', () => {
     fireEvent.click(screen.getByTestId('script-on-event-btn'))
     fireEvent.change(screen.getByTestId('script-trigger-name'), { target: { value: 'on-ticket' } })
     fireEvent.change(screen.getByTestId('script-trigger-webhook-path'), { target: { value: '/hooks/on-ticket' } })
-    expect(screen.getByTestId('script-trigger-webhook-note')).toHaveTextContent('no external route yet')
+    expect(screen.getByTestId('script-trigger-webhook-note')).toHaveTextContent('separate epic')
     fireEvent.click(screen.getByTestId('script-trigger-create-btn'))
     await waitFor(() => expect(posts()).toHaveLength(1))
     expect(JSON.parse(String(posts()[0]?.[1]?.body))).toEqual({

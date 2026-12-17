@@ -27,8 +27,6 @@ func registerAutomationReadRoutes(s *Server, api *mux.Router) {
 		{"/stewards", s.handleAutomationListStewards},
 		{"/stewards/{id}", s.handleAutomationGetSteward},
 		{"/stewards/{id}/dna", s.handleAutomationGetStewardDNA},
-		{"/results/{result_run_id}", s.handleAutomationGetResultRun},
-		{"/results/{result_run_id}/jobs", s.handleAutomationGetResultRunJobs},
 	} {
 		s.registerAutomationRoute(api, http.MethodGet, automationRunReadBase+rt.template, rt.handler)
 	}

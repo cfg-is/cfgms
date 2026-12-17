@@ -29,6 +29,5 @@ const (
 // Tenant-crossing classification: these routes are reachable only by an automation
 // grant principal, whose tenant is fixed by its run binding, so no crossing applies.
 func registerAutomationScriptRunRoutes(s *Server, api *mux.Router) {
-	s.registerAutomationRoute(api, http.MethodPost, automationScriptsPath, s.handleAutomationPostScriptRun)
 	s.registerAutomationRoute(api, http.MethodGet, automationScriptsPath, s.handleAutomationListScripts)
 }

@@ -137,14 +137,14 @@ type RunRecord struct {
 
 	ScriptVersion string `json:"script_version,omitempty"`
 	ScriptHash    string `json:"script_hash,omitempty"`
-	// ScriptVersionRequested is the version the caller of POST /api/v1/runs/script named (the route
-	// requires one); it is empty on a run under an automation grant and on a run created before the
-	// route required a version.
+	// ScriptVersionRequested is the script version the workflow step names; it is empty on a run
+	// created before the field existed, or by a route since removed whose caller named none.
 	ScriptVersionRequested string `json:"script_version_requested,omitempty"`
 
 	// WorkflowExecutionID and WorkflowName name the workflow execution whose script
 	// step started the run (a run now or a trigger of a published one-step
-	// workflow); both are empty on a direct run and a grant run.
+	// workflow, the only way a library script runs, Epic #6900); both are empty on an
+	// inline command run, a steward action run and a run started by a removed route.
 	WorkflowExecutionID string `json:"workflow_execution_id,omitempty"`
 	WorkflowName        string `json:"workflow_name,omitempty"`
 }

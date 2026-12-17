@@ -8,7 +8,6 @@ import (
 	"github.com/gorilla/mux"
 )
 
-//duplication:justified features/controller/api/routes_registration_tokens.go -- sanctioned RegisterRoutes seam, one file per resource
 func init() { RegisterRoutes(registerRunRoutes) }
 
 func registerRunRoutes(s *Server, api *mux.Router) {
@@ -16,7 +15,6 @@ func registerRunRoutes(s *Server, api *mux.Router) {
 	// run manager is not wired (transport-disabled deployments).
 	runs := api.PathPrefix("/runs").Subrouter()
 	runs.Handle("", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleListRuns))).Methods("GET")
-	runs.Handle("/script", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handlePostRunScript))).Methods("POST")
 	runs.Handle("/command", s.requirePermission("steward", "execute-scripts")(http.HandlerFunc(s.handlePostRunCommand))).Methods("POST")
 	// One run's status, jobs and cancel also admit workflow:read / workflow:execute,
 	// for a run a workflow execution started (requireRunPermission).

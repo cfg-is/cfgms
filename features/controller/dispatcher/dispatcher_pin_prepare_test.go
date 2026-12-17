@@ -100,9 +100,20 @@ func (e *pinPrepareEnv) publish(t *testing.T, content string) run.ScriptRunPin {
 
 func (e *pinPrepareEnv) synthesize(t *testing.T, device string, pin run.ScriptRunPin) string {
 	t.Helper()
-	runID, err := run.SynthesizeScriptRunForDevices(context.Background(), e.manager, e.q,
-		[]fleet.StewardResult{{ID: device, TenantID: "tenant-a"}}, "tenant-a", "alice", fleet.Filter{},
-		"pinned-idem", pin, script.ShellBash, nil, nil, nil, nil)
+	return e.stepRun(t, device, pin, nil)
+}
+
+// stepRun starts a run of pinned-idem on device as the script step of a workflow
+// execution does, the one way a library script is queued (Epic #6900). The step's
+// relay scope is decided at dispatch: the queue's lookup answers none.
+func (e *pinPrepareEnv) stepRun(t *testing.T, device string, pin run.ScriptRunPin, meta *script.ScriptMetadata) string {
+	t.Helper()
+	e.q.SetAPIScopeLookup(func(context.Context, script.APIScopeRequest) ([]string, error) { return []string{}, nil })
+	runID, err := run.StartScriptStep(context.Background(), e.manager, e.q, run.ScriptStep{
+		Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: device, TenantID: "tenant-a"}},
+		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "pinned-idem", Shell: script.ShellBash,
+		ScriptMeta: meta, Pin: pin, Workflow: &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "nightly"},
+	})
 	require.NoError(t, err)
 	return runID
 }
@@ -138,7 +149,7 @@ func (e *pinPrepareEnv) trackedPinned(t *testing.T, device, id string, pin run.S
 		qe.Metadata["required_api_scope"] = scope
 	}
 	qe.WithPinNoAPIAccess("msp", pin.Version, pin.ApprovalHash)
-	require.NoError(t, e.q.QueueExecution(device, qe))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), device, qe))
 	return runID
 }
 
@@ -175,7 +186,7 @@ func (e *pinPrepareEnv) requireNothingQueued(t *testing.T, device string) {
 func (e *pinPrepareEnv) requireNotStalled(t *testing.T, device string) {
 	t.Helper()
 	before := e.cp.sentCount()
-	require.NoError(t, e.q.QueueExecution(device, queuedExec("exec-later-"+device, "")))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), device, queuedExec("exec-later-"+device, "")))
 	e.d.OnHeartbeat(device)
 	require.Eventually(t, func() bool { return e.cp.sentCount() == before+1 }, 2*time.Second, 10*time.Millisecond,
 		"the device dispatches its next execution")
@@ -274,10 +285,7 @@ func TestDispatcher_PinnedPrepareFailure_OnCancelledRunLeavesJobCancelled(t *tes
 func TestDispatcher_PinnedRetryNotPreparable_JobFailsWithoutNotDeliveredCode(t *testing.T) {
 	e := newPinPrepareEnv(t)
 	pin := e.publish(t, "echo v1\n")
-	runID, err := run.SynthesizeScriptRunForDevices(context.Background(), e.manager, e.q,
-		[]fleet.StewardResult{{ID: "device-1", TenantID: "tenant-a"}}, "tenant-a", "alice", fleet.Filter{},
-		"pinned-idem", pin, script.ShellBash, nil, &script.ScriptMetadata{ID: "pinned-idem", Idempotent: true}, nil, nil)
-	require.NoError(t, err)
+	runID := e.stepRun(t, "device-1", pin, &script.ScriptMetadata{ID: "pinned-idem", Idempotent: true})
 	first := e.onlyJob(t, runID)
 
 	e.d.OnHeartbeat("device-1")
@@ -303,7 +311,7 @@ func TestDispatcher_UnpinnedPrepareFailure_LeavesEntryAndJob(t *testing.T) {
 	require.NoError(t, e.runs.CreateJob(&run.JobRecord{JobID: "job-u", RunID: "run-u", DeviceID: "device-1", ExecutionID: "exec-u", Status: run.JobStatusPending, CreatedAt: now}))
 	qe := runTrackedExec("exec-u", "not-in-library", "run-u", "job-u")
 	qe.Metadata["tenant_id"] = "tenant-a"
-	require.NoError(t, e.q.QueueExecution("device-1", qe))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), "device-1", qe))
 
 	e.d.dispatchForDevice(context.Background(), "device-1")
 
@@ -323,7 +331,7 @@ func TestDispatcher_PinnedPrepareFailure_WorkflowStepIsRemovedAndSlotFreed(t *te
 	qe := queuedExec("exec-step", "pinned-idem")
 	qe.Metadata = map[string]interface{}{"tenant_id": "tenant-a"}
 	qe.WithPin("msp", "1.0.0", pin.ApprovalHash)
-	require.NoError(t, e.q.QueueExecution("device-1", qe))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), "device-1", qe))
 	require.NoError(t, e.publisher.Delete("pinned-idem", "1.0.0"))
 
 	e.d.dispatchForDevice(context.Background(), "device-1")

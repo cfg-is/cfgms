@@ -24,6 +24,7 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/features/workflow"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/controlplane/signerchain"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -52,10 +53,6 @@ type lockMetaEntry struct {
 	executionID string
 	// lockTTL is exec.Timeout * lockGraceMultiplier. Zero means use d.defaultLockTTL.
 	lockTTL time.Duration
-	// operatorPrincipal is the operator who started the in-flight execution; empty
-	// for a workflow or scheduled run. It lets a relay_response for this open
-	// execution carry the operator-origin marker (Issue #5665).
-	operatorPrincipal string
 	// commandID is the ID of the execute_script command sent for executionID. A
 	// steward's receive-path refusal names it; HandleUnrecordedRejection matches
 	// the refusal to the held execution by it.
@@ -679,18 +676,6 @@ func (d *Dispatcher) recordRejected(ctx context.Context, executionID, reason str
 	}
 }
 
-// setLockOperator records the operator who started the in-flight execution.
-func (d *Dispatcher) setLockOperator(deviceID, principal string) {
-	d.lockMetaMu.Lock()
-	defer d.lockMetaMu.Unlock()
-	entry, ok := d.lockMetaMap[deviceID]
-	if !ok {
-		return
-	}
-	entry.operatorPrincipal = principal
-	d.lockMetaMap[deviceID] = entry
-}
-
 func operatorPrincipalOf(exec *script.QueuedExecution) string {
 	if exec == nil {
 		return ""
@@ -699,31 +684,29 @@ func operatorPrincipalOf(exec *script.QueuedExecution) string {
 	return principal
 }
 
-// withExecutionOrigin stamps ctx with the operator-origin marker when an
-// authenticated operator API call created exec, and returns ctx unchanged
-// otherwise. This and OperatorOriginForRelay are the dispatcher's only
-// operator-origin paths.
-func (d *Dispatcher) withExecutionOrigin(ctx context.Context, exec *script.QueuedExecution) context.Context {
-	if principal := operatorPrincipalOf(exec); principal != "" {
-		return commands.NewOperatorOrigin(ctx, principal)
-	}
-	return ctx
+// libraryRunPrincipalOK reports whether a library-script entry's operator principal
+// may be honoured: only a workflow script step's entry of the script's own
+// script-run workflow (workflow_name script-run-<ScriptRef>) with a step-scoped pin.
+// An entry queued by the removed direct-run route before an upgrade, or by an older
+// node during a rolling upgrade, fails this and never arrives operator-origin.
+func libraryRunPrincipalOK(exec *script.QueuedExecution) bool {
+	name, _ := exec.Metadata["workflow_name"].(string)
+	scope, _ := exec.Metadata[script.MetaPinAPIScope].(string)
+	return exec.ScriptRef != "" && name == workflow.ScriptRunWorkflowName(exec.ScriptRef) && scope == "step"
 }
 
-// OperatorOriginForRelay stamps ctx with the operator-origin marker for a
-// relay_response, but only when executionID is the execution an operator started
-// on deviceID and it is still open (the device slot is still held for it). A
-// steward-initiated relay request, a workflow run or a closed execution gets ctx
-// back unchanged, so the control-plane gate refuses the response for a locked
-// steward.
-func (d *Dispatcher) OperatorOriginForRelay(ctx context.Context, deviceID, executionID string) context.Context {
-	d.lockMetaMu.Lock()
-	entry, ok := d.lockMetaMap[deviceID]
-	d.lockMetaMu.Unlock()
-	if !ok || executionID == "" || entry.executionID != executionID || entry.operatorPrincipal == "" {
+// withExecutionOrigin stamps ctx with the operator-origin marker when exec records
+// an operator principal: an inline command or steward action an operator started,
+// or a library script entry that is a person's run now of the script's own
+// script-run workflow (libraryRunPrincipalOK). It returns ctx unchanged otherwise.
+// It is the dispatcher's only operator-origin path: a relay_response never carries
+// the marker, so a locked-down steward gets no controller API answer.
+func (d *Dispatcher) withExecutionOrigin(ctx context.Context, exec *script.QueuedExecution) context.Context {
+	principal := operatorPrincipalOf(exec)
+	if principal == "" || exec.ScriptRef != "" && !libraryRunPrincipalOK(exec) {
 		return ctx
 	}
-	return commands.NewOperatorOrigin(ctx, entry.operatorPrincipal)
+	return commands.NewOperatorOrigin(ctx, principal)
 }
 
 // statusUnavailableReason is the failure reason of a steward action whose
@@ -1157,7 +1140,6 @@ func (d *Dispatcher) dispatchForDevice(ctx context.Context, deviceID string) {
 
 	// Record executionID and lock TTL now that we know the execution.
 	d.setLockExecution(deviceID, exec.ExecutionID, exec.Timeout)
-	d.setLockOperator(deviceID, operatorPrincipalOf(exec))
 
 	// A run whose origin was revoked while it waited is never sent (Epic #6900). A
 	// locked-down steward gets nothing automatic, and nothing the controller
@@ -1920,7 +1902,6 @@ func (d *Dispatcher) dispatchStewardAction(ctx context.Context, deviceID string,
 		timeout = script.StewardActionTimeout
 	}
 	d.setLockExecutionTTL(deviceID, exec.ExecutionID, timeout)
-	d.setLockOperator(deviceID, operatorPrincipalOf(exec))
 
 	runID, _ := exec.Metadata["workflow_run_id"].(string)
 	jobID, _ := exec.Metadata["job_id"].(string)

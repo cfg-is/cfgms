@@ -16,7 +16,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// Characterization tests for handlePostRunCommand and handlePostRunScript (Issue #5872).
+// Characterization tests for handlePostRunCommand (Issue #5872).
 // They pin the observable behavior of the admission stages so the refactor cannot
 // change a status code, error code or the order of checks.
 
@@ -85,7 +85,7 @@ func TestHandlersrunsChar_BannedPatternRejected(t *testing.T) {
 	assert.Equal(t, "BANNED_PATTERN", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 }
 
-// id: targets outside the caller's tenant subtree are denied on both handlers.
+// id: targets outside the caller's tenant subtree are denied.
 func TestHandlersrunsChar_IDTargetOutsideTenantDenied(t *testing.T) {
 	stewards := []fleet.StewardResult{{ID: "char-other", TenantID: "msp-a"}}
 	server, _, queue := setupRunServer(t, stewards)
@@ -96,11 +96,6 @@ func TestHandlersrunsChar_IDTargetOutsideTenantDenied(t *testing.T) {
 		rec := postRunCommand(t, server, p, withEnvelopeFields(map[string]interface{}{
 			"target": "id:char-other", "content": base64.StdEncoding.EncodeToString(raw), "shell": "bash",
 		}, signedOperatorEnvelopeFields(t, server, p.ID, raw, "bash", []string{"char-other"})))
-		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-		assert.Equal(t, "FORBIDDEN", handlersrunsCharErrCode(t, rec.Body.Bytes()))
-	})
-	t.Run("script", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-other", "script_id": "scripts/x.sh", "script_version": "1.0.0"})
 		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Equal(t, "FORBIDDEN", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
@@ -118,11 +113,6 @@ func TestHandlersrunsChar_UnverifiableScopeDeniedDistinctly(t *testing.T) {
 		rec := postRunCommand(t, server, p, withEnvelopeFields(map[string]interface{}{
 			"target": "id:char-1", "content": base64.StdEncoding.EncodeToString(raw), "shell": "bash",
 		}, signedOperatorEnvelopeFields(t, server, p.ID, raw, "bash", []string{"char-1"})))
-		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
-	})
-	t.Run("script", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"target": "id:char-1", "script_id": "scripts/x.sh", "script_version": "1.0.0"})
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
 	})
@@ -145,7 +135,7 @@ func TestHandlersrunsChar_DeviceWithoutRosterProofNotDispatched(t *testing.T) {
 	}
 }
 
-// Early validation order and codes for both handlers.
+// Early validation order and codes.
 func TestHandlersrunsChar_RequestValidation(t *testing.T) {
 	server, _, _ := setupRunServer(t, nil)
 	p := runPrincipal("char-caller", []string{"steward:execute-scripts"}, "test-tenant")
@@ -170,16 +160,4 @@ func TestHandlersrunsChar_RequestValidation(t *testing.T) {
 		})
 	}
 
-	t.Run("script/bad target", func(t *testing.T) {
-		rec := postRunScript(t, server, p, map[string]interface{}{"script_id": "s", "script_version": "1.0.0", "target": "bogus:::"})
-		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		assert.Equal(t, "INVALID_TARGET", handlersrunsCharErrCode(t, rec.Body.Bytes()))
-	})
-	t.Run("script/fleet unavailable", func(t *testing.T) {
-		s2, _, _ := setupRunServer(t, nil)
-		s2.fleetQuery = nil
-		rec := postRunScript(t, s2, p, map[string]interface{}{"script_id": "s", "script_version": "1.0.0", "target": "all"})
-		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-		assert.Equal(t, "SERVICE_UNAVAILABLE", handlersrunsCharErrCode(t, rec.Body.Bytes()))
-	})
 }

@@ -329,12 +329,20 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 ### Running a library script now
 
-Running a library script now is a trigger of a published one-step workflow: one workflow
+A library script runs only as a step of a workflow run: the controller has no other route
+that starts one and refuses to queue one from any other path. Running a library script now
+is a trigger of a published one-step workflow: one workflow
 per library script (`script-run-<script id>`), one version per script version, whose one
 script step runs exactly that script version. The devices (`targets`, a selector inside
 the run tenant) and the parameter values (`param_<name>`, literal values of the
 parameters the script version declares) are given with each run; they are never part of
 the workflow. On the controller the flow is:
+
+Only a person's run now of a `script-run-<id>` workflow reaches a locked-down (tampered)
+steward: its script runs there, with no controller API answers. A trigger's run now, a
+schedule, an event, a grant and an API key never reach one, and neither does any other
+workflow. A fan-out marks each tenant's commands the same way. A "person" is an
+account-bound principal.
 
 1. `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state:
    `missing`, `saved`, `published`, `stale` (the script version changed; save and publish
@@ -353,7 +361,7 @@ the workflow. On the controller the flow is:
    `GET /api/v1/runs/{run_id}/jobs`, and cancel it with `DELETE /api/v1/runs/{run_id}`.
    `workflow:read` and `workflow:execute` in the run tenant are enough for these three.
 
-A parameter you give no value is filled per device as on a direct run (admin DNA binding,
+A parameter you give no value is filled per device (admin DNA binding,
 then the parameter's `dna_path`, then its default); a value you give, even an empty one,
 wins over all three. The names `script-run-*` (for any other content) and the input
 `run_id` are reserved. A `param_<name>` the script version
@@ -421,9 +429,9 @@ input of the called workflow's script steps: that step fails before the called w
 starts. Setting the trigger up decides who may start which version where; what a run may do
 comes from the version's permission list.
 
-Webhook triggers fire only through the controller's internal webhook handler, which has no
-external route yet (a product decision on event ingress is pending): an event sender outside
-the controller cannot reach one.
+A webhook or event trigger can be set up and is tested in-process. Delivering events from
+outside the controller (an inbound route, or internal events) is a separate epic, so no
+event sender outside the controller reaches one yet.
 
 - **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
   <selector> [--param name=value ...] (--cron <expr> [--timezone <zone>] | --webhook-path

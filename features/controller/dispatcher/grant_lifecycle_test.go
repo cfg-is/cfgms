@@ -82,7 +82,7 @@ func (e *grantEnv) connectSteward(t *testing.T, id string) {
 // does before it sends, so the entry is the device's dispatched entry.
 func (e *grantEnv) dispatched(t *testing.T, deviceID string, exec *script.QueuedExecution) *script.QueuedExecution {
 	t.Helper()
-	require.NoError(t, e.q.QueueExecution(deviceID, exec))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), deviceID, exec))
 	got, err := e.q.DequeueForDevice(deviceID)
 	require.NoError(t, err)
 	for _, x := range got {
@@ -194,7 +194,7 @@ func TestGrantLifecycle_CompletionOfAnotherExecutionKeepsTheLock(t *testing.T) {
 	e := newGrantEnv(t)
 	e.connectSteward(t, "device-1")
 	ctx := context.Background()
-	require.NoError(t, e.q.QueueExecution("device-1", inlineGrantExec("exec-held")))
+	require.NoError(t, e.q.QueueStepExecution(script.NewStepCapability(), "device-1", inlineGrantExec("exec-held")))
 
 	e.d.dispatchForDevice(ctx, "device-1")
 	select {

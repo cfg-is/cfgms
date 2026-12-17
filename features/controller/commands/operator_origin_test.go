@@ -99,7 +99,7 @@ func callersOf(t *testing.T, names ...string) []string {
 // SendCommand/FanOutCommand gates) and be named below with how it is origin-marked.
 func TestInventory_SendCommandFanOutCommandCallers(t *testing.T) {
 	assert.Equal(t, []string{
-		"features/controller/api/relay_handler.go",            // relay_response; origin from the dispatcher's open operator execution
+		"features/controller/api/relay_handler.go",            // relay_response; never marked: a locked steward gets no API answer
 		"features/controller/commands/publisher.go",           // Publisher: never creates the marker
 		"features/controller/commands/tracker.go",             // signal decorators; pass the caller's context through, never create the marker
 		"features/controller/dispatcher/dispatcher.go",        // execute_script / steward_action; operator marker only for operator-created runs
@@ -110,8 +110,11 @@ func TestInventory_SendCommandFanOutCommandCallers(t *testing.T) {
 
 func TestInventory_NewOperatorOriginCallers(t *testing.T) {
 	assert.Equal(t, []string{
+		// Marks an entry that records an operator principal: only a person's run now of a
+		// script-run workflow (the workflow script step, from the run's recorded origin).
+		// It never marks a relay_response (the relay handler has no marker path).
 		"features/controller/dispatcher/dispatcher.go",
-		"features/controller/transport/terminal_handler.go",
+		"features/controller/transport/terminal_handler.go", // an operator-opened terminal session
 	}, callersOf(t, "NewOperatorOrigin"))
 }
 

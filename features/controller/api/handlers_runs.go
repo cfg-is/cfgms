@@ -85,13 +85,11 @@ type execCommandSignature struct {
 	PublicKey string `json:"public_key"`
 }
 
-// postRunScriptRequest is the body of POST /api/v1/runs/script.
-type postRunScriptRequest struct {
-	Target        string            `json:"target"`         // fleet selector string
-	ScriptID      string            `json:"script_id"`      // script identifier in the library
-	ScriptVersion string            `json:"script_version"` // required: the exact library version to run; never resolved to latest
-	Shell         string            `json:"shell"`          // optional shell override
-	Params        map[string]string `json:"params"`         // script parameters
+// runScriptRef names the exact library version a script's one-step workflow runs
+// (GET and POST /api/v1/scripts/{id}/versions/{version}/run-workflow).
+type runScriptRef struct {
+	ScriptID      string
+	ScriptVersion string // the exact library version; never resolved to latest
 }
 
 // postRunCommandRequest is the body of POST /api/v1/runs/command.
@@ -423,27 +421,6 @@ func (s *Server) requireMatchedRunTargets(w http.ResponseWriter, devices []fleet
 	return true
 }
 
-// requireAPIScopedRunInRunTenant refuses a run of a script version whose effective
-// permission list is not empty when a matched steward is not in the run's tenant. The
-// dispatcher gives such a script's steward a relay API grant on the run's tenant
-// (createRunGrant reads the tenant_id synthesis stamps from the run), so a
-// steward in a descendant tenant would hold an API grant on its parent tenant.
-// It answers 403 API_SCOPE_TENANT_MISMATCH, so nothing is created, and returns
-// false; a version with an empty list is not limited here.
-func (s *Server) requireAPIScopedRunInRunTenant(w http.ResponseWriter, tenantID string, requiredAPIScope []string, devices []fleet.StewardResult) bool {
-	if len(requiredAPIScope) == 0 {
-		return true
-	}
-	for _, device := range devices {
-		if device.TenantID != tenantID {
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"A script that needs API access runs only on stewards of the run's tenant", "API_SCOPE_TENANT_MISMATCH")
-			return false
-		}
-	}
-	return true
-}
-
 // authorizeRunTargetTenants applies ADR-025's tenant-crossing boundary to a
 // run's matched stewards. For a caller subject to the boundary (a root-scoped
 // principal) every matched steward's tenant must pass authorizeTenantAccess:
@@ -589,55 +566,6 @@ func (s *Server) enforceRunIDTargetScope(w http.ResponseWriter, filter fleet.Fil
 	return true
 }
 
-// lookupRunScriptBindings looks up the admin-configured DNA path overrides for
-// parameter resolution. Privilege metadata is tenant-scoped. A global admin (empty
-// tenant) is not bound by per-tenant script metadata, so skip the lookup rather than
-// querying the store with an empty tenant key (which is undefined/store-dependent) —
-// Issue #1990.
-func (s *Server) lookupRunScriptBindings(ctx context.Context, tenantID, scriptID string) map[string]string {
-	if s.privilegeStore == nil || tenantID == "" { //architecture:allow-root-scope -- skips per-tenant privilege metadata for root; not a grant
-		return nil
-	}
-	meta, loadErr := s.loadPrivilegeMetadata(ctx, tenantID, scriptID)
-	if loadErr != nil || meta == nil {
-		return nil
-	}
-	return meta.ParamPlatformBindings
-}
-
-// runScriptPermissions returns the relay scope of a run of the exact version vs the
-// run pins, held in tenantID's library: ContentAPIScope for a run outside a
-// workflow, the version's list ∪ the script basic set (Epic #6900). It is read
-// from the store, never from the request body; each dispatch narrows it again to
-// what the list says then. A list that cannot be read refuses the run with 503
-// rather than running it with a list it does not have; it writes the refusal and
-// returns ok=false.
-func (s *Server) runScriptPermissions(w http.ResponseWriter, r *http.Request, tenantID string, vs *scriptmodule.VersionedScript) ([]string, bool) {
-	scope, err := s.ContentAPIScope(r.Context(), scriptmodule.APIScopeRequest{ScriptOwner: tenantID, Script: vs})
-	if err != nil {
-		s.logger.Error("Run script refused: the permission list could not be read",
-			"script_id", logging.SanitizeLogValue(vs.Metadata.ID), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
-		return nil, false
-	}
-	return scope, true
-}
-
-// runScriptScope returns the DNA path overrides and the relay scope of a run of
-// the pinned version vs in tenantID's library: the bindings from the privilege
-// metadata and the version's effective permission list, which every matched
-// steward must be in the run's tenant to receive. It writes the refusal and
-// returns ok=false when the list cannot be read or a steward is outside the
-// tenant.
-func (s *Server) runScriptScope(w http.ResponseWriter, r *http.Request, tenantID, scriptID string, vs *scriptmodule.VersionedScript, devices []fleet.StewardResult) (map[string]string, []string, bool) {
-	paramPlatformBindings := s.lookupRunScriptBindings(r.Context(), tenantID, scriptID)
-	requiredAPIScope, ok := s.runScriptPermissions(w, r, tenantID, vs)
-	if !ok || !s.requireAPIScopedRunInRunTenant(w, tenantID, requiredAPIScope, devices) {
-		return nil, nil, false
-	}
-	return paramPlatformBindings, requiredAPIScope, true
-}
-
 // ScriptParamBindings returns the admin-configured DNA key paths bound to the
 // script's parameters in tenantID, read by loadPrivilegeMetadata like a direct
 // run. A script with no stored privilege metadata, an empty tenant or an unwired
@@ -660,42 +588,6 @@ func (s *Server) ScriptParamBindings(ctx context.Context, tenantID, scriptID str
 	return meta.ParamPlatformBindings, nil
 }
 
-// decodeRunScriptRequest decodes and validates the body of POST /api/v1/runs/script
-// and parses its target. It writes the response and returns ok=false on refusal.
-func (s *Server) decodeRunScriptRequest(w http.ResponseWriter, r *http.Request) (req postRunScriptRequest, filter fleet.Filter, ok bool) {
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
-		return req, filter, false
-	}
-	if req.ScriptID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "script_id is required", "MISSING_SCRIPT_ID")
-		return req, filter, false
-	}
-	if strings.TrimSpace(req.ScriptVersion) == "" {
-		s.writeMissingRunScriptVersion(w, req.ScriptID)
-		return req, filter, false
-	}
-	if !isExactScriptVersion(req.ScriptVersion) {
-		s.writeInvalidRunScriptVersion(w, req.ScriptID, req.ScriptVersion)
-		return req, filter, false
-	}
-	if req.Shell != "" && !allowedShells[req.Shell] {
-		s.writeUnsupportedRunShell(w, req.Shell)
-		return req, filter, false
-	}
-	filter, ok = s.parseRunTargetAndRequireFleet(w, req.Target)
-	return req, filter, ok
-}
-
-// writeMissingRunScriptVersion refuses a library run that names no script
-// version: a run executes only the exact version the operator named, never the
-// latest, so nothing is created.
-func (s *Server) writeMissingRunScriptVersion(w http.ResponseWriter, scriptID string) {
-	s.logger.Warn("Refusing library script run without a script_version",
-		"script_id", logging.SanitizeLogValue(scriptID))
-	s.writeErrorResponse(w, http.StatusBadRequest, "script_version is required", "MISSING_SCRIPT_VERSION")
-}
-
 // isExactScriptVersion reports whether v is one exact canonical library version:
 // it parses, carries no build metadata and prints back unchanged, so a tag such as
 // "latest", a range, a "v" prefix or a padded number never names a version.
@@ -712,94 +604,6 @@ func (s *Server) writeInvalidRunScriptVersion(w http.ResponseWriter, scriptID, v
 	s.writeErrorResponse(w, http.StatusBadRequest, "script_version must be an exact version", "INVALID_SCRIPT_VERSION")
 }
 
-// resolveRunScriptTenant decides the tenant a library run acts in. A tenant-scoped
-// caller acts in its own tenant and never reads ?tenant=. A root-scoped caller that
-// names a tenant with ?tenant=<id> acts in it. The named tenant is judged for every
-// such caller, boundary-subject or not, by authorizeTenantAccess exactly once: the
-// root tenant itself and a tenant covered by an active crossing pass, a tenant below
-// the root without a crossing gets the crossing challenge, and any other outcome
-// (an unknown tenant, a caller the decision denies) is 404 TENANT_NOT_FOUND. The
-// tenant's stored ID is used from then on. A root-scoped caller that names none, and
-// a caller with no usable scope, keep callerTenant unchanged. It writes the response
-// and returns ok=false on refusal.
-func (s *Server) resolveRunScriptTenant(w http.ResponseWriter, r *http.Request, principal *Principal, callerTenant string) (string, bool) {
-	if callerTenant != "" { //architecture:allow-root-scope -- only a root-scoped caller (empty tenant filter) may name a tenant; the selection is decided by authorizeTenantAccess below
-		return callerTenant, true
-	}
-	named := strings.TrimSpace(r.URL.Query().Get("tenant"))
-	if named == "" {
-		return callerTenant, true
-	}
-	if s.tenantManager == nil {
-		return s.storedTenantID(w, r, named) // writes the 503
-	}
-	if principal == nil {
-		s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
-		return "", false
-	}
-	switch s.authorizeTenantAccess(r.Context(), principal, named) {
-	case tenantAuthAllowed:
-	case tenantAuthNeedsCrossing:
-		s.writeTenantCrossingChallenge(w, named)
-		return "", false
-	default:
-		s.writeErrorResponse(w, http.StatusNotFound, "Tenant not found", "TENANT_NOT_FOUND")
-		return "", false
-	}
-	return s.storedTenantID(w, r, named)
-}
-
-// authorizeRunScriptTargets applies the tenant scope check for explicit id: targets
-// (Issue #4335), mirroring handlePostRunCommand's enforceExecTenantScope gate: a
-// tenant-scoped caller may only target stewards within its own subtree, and a
-// root-scoped caller that named a tenant (tenantID != "") only within that tenant's
-// subtree (the search below then matches exactly that tenant, so an id: target
-// beneath it matches nothing). A root-scoped caller naming no tenant is
-// unrestricted here. It then
-// resolves the run's targets once, and authorizes them against ADR-025's
-// tenant-crossing boundary; exactly this list is dispatched
-// (Issue #4554). A tenant-scoped caller's search covers its tenant and the
-// tenants beneath it (scopeRunTargetFilter); a root-scoped caller's named tenant
-// is searched exactly, and a root-scoped caller naming none searches the whole
-// fleet. A library run needs a tenant: a caller without one is refused with
-// TENANT_REQUIRED after the crossing check, so a root-scoped caller whose selector
-// reaches an uncrossed tenant still gets the crossing answer. A selector that matched
-// no steward is then refused with NO_TARGETS_MATCHED. It writes the response and
-// returns ok=false on refusal.
-func (s *Server) authorizeRunScriptTargets(w http.ResponseWriter, r *http.Request, principal *Principal, tenantID string, filter fleet.Filter) ([]fleet.StewardResult, bool) {
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	switch {
-	case !scope.IsRoot(): //architecture:allow-root-scope -- a root caller's targets pass the crossing in searchAuthorizedRunTargets below
-		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
-			return s.enforceExecTenantScopeForCallerScope(r.Context(), deviceID, scope)
-		}) {
-			return nil, false
-		}
-		s.scopeRunTargetFilter(r.Context(), &filter, tenantID)
-	case tenantID != "": //architecture:allow-root-scope -- a root caller that named a tenant: id: targets within its subtree, search of exactly that tenant; not a grant
-		if !s.enforceRunIDTargetScope(w, filter, func(deviceID string) execTenantScopeDecision {
-			return s.enforceExecTenantScope(r.Context(), deviceID, tenantID)
-		}) {
-			return nil, false
-		}
-		// A root caller's named tenant is searched exactly: the run does not reach
-		// the tenants beneath it.
-		filter.TenantID = tenantID
-	}
-	devices, ok := s.searchAuthorizedRunTargets(w, r, principal, filter)
-	if !ok {
-		return nil, false
-	}
-	if tenantID == "" { //architecture:allow-root-scope -- refuses an empty tenant (TENANT_REQUIRED); not a grant
-		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant is required", "TENANT_REQUIRED")
-		return nil, false
-	}
-	if !s.requireMatchedRunTargets(w, devices) {
-		return nil, false
-	}
-	return devices, true
-}
-
 // scriptFileNameMax is the longest file name one path component can hold on the file
 // systems the flat-file config store runs on (255 bytes on ext4, NTFS, APFS).
 const scriptFileNameMax = 255
@@ -811,8 +615,8 @@ const scriptFileNameMax = 255
 const scriptFileNameSuffixMax = 1 + len(".yaml")
 
 // scriptRefFitsFileName reports whether the flat-file store's one file name for the
-// id and version (an empty version would read "latest"; the run route refuses one
-// before this check) fits scriptFileNameMax; a longer one
+// id and version (an empty version would read "latest") fits scriptFileNameMax; a
+// longer one
 // makes the file system fail with a name-too-long error rather than "not found".
 func scriptRefFitsFileName(id, version string) bool {
 	if version == "" {
@@ -830,8 +634,7 @@ func scriptRefFitsFileName(id, version string) bool {
 // separator rule covers it), any of the characters : * ? < > | " anywhere (which also
 // covers a Windows drive-letter prefix), and a reserved Windows device name (CON, PRN,
 // AUX, NUL, COM1-COM9, LPT1-LPT9) as the base name before the first ".", in any letter
-// case, with or without an extension. An empty value passes here; the run route
-// refuses an empty script_version before this check.
+// case, with or without an extension. An empty value passes here.
 //
 // This restates keysafe.ValidateLeafField (pkg/storage/providers/internal/keysafe/keysafe.go):
 // business code may not import a storage provider's internal package, and the handler
@@ -879,7 +682,7 @@ func scriptRefCanExist(id, version string) bool {
 
 // writeRunScriptNotFound answers a script or version that does not exist (or cannot
 // name a stored object) with the 404 and logs why.
-func (s *Server) writeRunScriptNotFound(w http.ResponseWriter, req *postRunScriptRequest, reason string) {
+func (s *Server) writeRunScriptNotFound(w http.ResponseWriter, req *runScriptRef, reason string) {
 	s.logger.Warn("Run script refused: the script was not found in the library",
 		"script_id", logging.SanitizeLogValue(req.ScriptID),
 		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
@@ -890,7 +693,7 @@ func (s *Server) writeRunScriptNotFound(w http.ResponseWriter, req *postRunScrip
 // writeRunScriptLibraryUnavailable answers a library that could not be read (its
 // store failed the read, or a stored record does not parse or fails its integrity
 // check): the same 503 as a controller with no library. The cause is logged once.
-func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *postRunScriptRequest, cause string) {
+func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *runScriptRef, cause string) {
 	s.logger.Error("Run script refused: the script library could not be read",
 		"script_id", logging.SanitizeLogValue(req.ScriptID),
 		"script_version", logging.SanitizeLogValue(req.ScriptVersion),
@@ -899,8 +702,7 @@ func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *po
 }
 
 // readRunScript reads the version the run delivers from the tenant's library once.
-// tenantID is never empty here: authorizeRunScriptTargets refuses an empty one with
-// TENANT_REQUIRED (400). It writes the refusal and returns ok=false with 503
+// It writes the refusal and returns ok=false with 503
 // SERVICE_UNAVAILABLE when no library is wired, its store failed the read, or the
 // stored record is damaged (does not parse or fails its integrity check), and with
 // 404 SCRIPT_NOT_FOUND when the script or version does not exist, the id or version
@@ -908,7 +710,7 @@ func (s *Server) writeRunScriptLibraryUnavailable(w http.ResponseWriter, req *po
 // version, or its own version is not the one named (as a case-insensitive file
 // system or a misfiled record can return). Every message is generic. The run is
 // pinned only to the exact version the request named.
-func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *postRunScriptRequest) (*scriptmodule.VersionedScript, bool) {
+func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *runScriptRef) (*scriptmodule.VersionedScript, bool) {
 	resolver, isTenantLib := s.scriptRepo.(scriptmodule.TenantScriptResolver)
 	if !isTenantLib {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Script library not available", "SERVICE_UNAVAILABLE")
@@ -937,7 +739,7 @@ func (s *Server) readRunScript(w http.ResponseWriter, tenantID string, req *post
 // acceptRunScriptRecord checks the record the library returned for the named key: a
 // record with no metadata or no version, and a record whose own version is not the
 // one the request named, are not found (404). It writes the refusal and returns false.
-func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *postRunScriptRequest, vs *scriptmodule.VersionedScript) bool {
+func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *runScriptRef, vs *scriptmodule.VersionedScript) bool {
 	if vs == nil || vs.Metadata == nil || vs.Metadata.Version == nil {
 		s.writeRunScriptNotFound(w, req, "the library returned an incomplete script")
 		return false
@@ -947,99 +749,6 @@ func (s *Server) acceptRunScriptRecord(w http.ResponseWriter, req *postRunScript
 		return false
 	}
 	return true
-}
-
-// directRunPermission is what a direct script run's person or key needs in the run
-// tenant, then and while the run is live: the route's permission.
-const directRunPermission = "steward:execute-scripts"
-
-// directRunOrigin is the origin of a direct script run principal starts (Epic #6900),
-// as for a manual run (manualRunOrigin): the person's account or the API key, which
-// must keep steward:execute-scripts in the run tenant for the run's queued commands to
-// be sent and its relay to serve. A credential with neither names no origin.
-func directRunOrigin(principal *Principal, tenantID string, checkedAt time.Time) business.RunOrigin {
-	o := manualRunOrigin(principal, tenantID, checkedAt)
-	if o == nil {
-		return business.RunOrigin{}
-	}
-	o.Permission = directRunPermission
-	return *o
-}
-
-// handlePostRunScript handles POST /api/v1/runs/script.
-// The request must name the exact script version (script_version is required and
-// never resolved to latest). Reads that version from the caller tenant's library once, pins
-// the run to it and fans out one QueuedExecution per matched steward.
-func (s *Server) handlePostRunScript(w http.ResponseWriter, r *http.Request) {
-	// The run starts when its checks begin (Epic #6900).
-	checkedAt := time.Now().UTC()
-	if s.runManager == nil || s.runExecutionQueue == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Run service not available", "SERVICE_UNAVAILABLE")
-		return
-	}
-
-	principal, tenantID, ok := s.authRunAccess(w, r)
-	if !ok {
-		return
-	}
-
-	req, filter, ok := s.decodeRunScriptRequest(w, r)
-	if !ok {
-		return
-	}
-
-	tenantID, ok = s.resolveRunScriptTenant(w, r, principal, tenantID)
-	if !ok {
-		return
-	}
-
-	devices, ok := s.authorizeRunScriptTargets(w, r, principal, tenantID, filter)
-	if !ok {
-		return
-	}
-
-	vs, ok := s.readRunScript(w, tenantID, &req)
-	if !ok {
-		return
-	}
-	paramPlatformBindings, requiredAPIScope, ok := s.runScriptScope(w, r, tenantID, req.ScriptID, vs, devices)
-	if !ok {
-		return
-	}
-
-	runID, err := controllerrun.SynthesizeScriptRunForDevices(
-		r.Context(),
-		s.runManager,
-		s.runExecutionQueue,
-		devices,
-		tenantID,
-		principal.ID,
-		filter,
-		req.ScriptID,
-		controllerrun.ScriptRunPin{
-			OwnerTenant:      tenantID,
-			Version:          vs.Metadata.Version.String(),
-			ApprovalHash:     scriptmodule.ScriptApprovalHash(tenantID, vs),
-			ContentHash:      vs.Hash,
-			RequestedVersion: req.ScriptVersion,
-			Origin:           directRunOrigin(principal, tenantID, checkedAt),
-		},
-		scriptmodule.ShellType(req.Shell),
-		req.Params,
-		vs.Metadata,
-		paramPlatformBindings,
-		requiredAPIScope,
-	)
-	if err != nil {
-		s.logger.Error("Failed to synthesize script run",
-			"script_id", logging.SanitizeLogValue(req.ScriptID),
-			"error", logging.SanitizeLogValue(err.Error()),
-		)
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create run", "INTERNAL_ERROR")
-		return
-	}
-
-	s.writeSuccessResponse(w, map[string]string{"run_id": runID})
 }
 
 // decodeRunCommandBody decodes and validates the request body of
@@ -1659,23 +1368,6 @@ const (
 	// deny rather than permit.
 	execScopeIndeterminate
 )
-
-// enforceExecTenantScopeForCallerScope is the ctxkeys.TenantScope-based counterpart to
-// enforceExecTenantScope (Issue #4335): root scope always allows; an unset scope (or a
-// tenant scope with an empty path) always denies — fail closed, unlike a raw
-// principalTenantID=="" comparison, which cannot distinguish a genuine root caller from
-// a plumbing bug that lost the caller's tenant; a tenant scope defers to the same
-// fleet-lookup/prefix logic as enforceExecTenantScope.
-func (s *Server) enforceExecTenantScopeForCallerScope(ctx context.Context, deviceID string, scope ctxkeys.TenantScope) execTenantScopeDecision {
-	switch {
-	case scope.IsRoot(): //architecture:allow-root-scope -- root callers are decided by their caller, which applies resolveAuthorizedRunTargets
-		return execScopeAllowed
-	case scope.IsTenant() && scope.Path() != "":
-		return s.enforceExecTenantScope(ctx, deviceID, scope.Path())
-	default:
-		return execScopeForbidden
-	}
-}
 
 // enforceExecTenantScope checks whether the principal's tenantID is the target
 // steward's tenant or one of its ParentID ancestors. See execTenantScopeDecision

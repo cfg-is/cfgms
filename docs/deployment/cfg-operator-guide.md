@@ -755,8 +755,8 @@ submitting and reports the remaining stewards as not submitted.
 | Revoke a listed unbound certificate (administrator) | `cfg credential revoke-orphaned <serial>`, or Revoke on the row in Registration → Orphaned in the web console |
 | Start/stop/restart a service, or end/suspend/resume a process | `cfg steward service` / `cfg steward process` |
 | Publish the one-step workflow a library script version runs through | `cfg script run-workflow publish <id> --version <version> --authenticator <name>` |
-| Run a library script version now | `cfg steward run-script --script <id> --version <version> --target <selector>` (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)) |
-| Run a library script version on a schedule or on an event | `cfg workflow trigger create <name> --script <id> --version <version> --target <selector> [--param name=value] --cron <expr> [--timezone <zone>]` or `--webhook-path <path>` (a webhook trigger fires only through the controller's internal handler; there is no external route yet; see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)) |
+| Run a library script version now | `cfg steward run-script --script <id> --version <version> --target <selector>` (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)); a library script runs only as a step of a workflow run, so this triggers the script version's one-step workflow |
+| Run a library script version on a schedule or on an event | `cfg workflow trigger create <name> --script <id> --version <version> --target <selector> [--param name=value] --cron <expr> [--timezone <zone>]` or `--webhook-path <path>` (a webhook trigger can be set up and is tested in-process; delivering events from outside the controller is a separate epic; see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)) |
 | Check active session | `cfg connections current` |
 | List all connections | `cfg connections list` |
 | Disconnect | `cfg disconnect` |

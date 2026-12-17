@@ -54,10 +54,6 @@ type RelayHandler struct {
 	// steward that checks the chain accepts the response. Nil attaches none.
 	signerChains *signerchain.SignerChainBuilder
 	logger       logging.Logger
-	// origins stamps the operator-origin marker onto a relay_response whose
-	// execution an operator started and which is still open (Issue #5665). Nil
-	// never stamps, so every relay_response is then treated as automated.
-	origins RelayOriginSource
 	// versions chooses the signing payload version from the target steward's
 	// connection. Nil signs every relay_response over v2.
 	versions cpTypes.SigningVersionSource
@@ -90,14 +86,6 @@ type relayExecutionKey struct{ deviceID, executionID string }
 // waiting for its answer after 30 seconds.
 const relayRequestTimeout = 30 * time.Second
 
-// RelayOriginSource decides whether a relay_response belongs to an open
-// execution an operator started on that steward. The dispatcher implements it.
-// It returns ctx unchanged when the execution is steward-initiated, a workflow
-// run, or closed.
-type RelayOriginSource interface {
-	OperatorOriginForRelay(ctx context.Context, deviceID, executionID string) context.Context
-}
-
 // RelayTermSource provides the current fencing term for outbound relay_response
 // commands (ha.CommandTermSource satisfies it). A steward that has seen a stamped
 // command refuses an unstamped one in cluster mode.
@@ -129,9 +117,6 @@ func (h *RelayHandler) SetSignerChains(b *signerchain.SignerChainBuilder) { h.si
 // relay_response whose params would exceed it is answered as a 502 with a short
 // body instead.
 const maxRelayResponseParamsBytes = 64 * 1024
-
-// SetRelayOriginSource binds the source of the operator-origin marker.
-func (h *RelayHandler) SetRelayOriginSource(src RelayOriginSource) { h.origins = src }
 
 // SetRunPermissionFilter binds the rule that turns each grant's scope into the
 // relay principal's permissions (the controller's *Server). Unset, every relay
@@ -572,12 +557,8 @@ func (h *RelayHandler) signAndSend(ctx context.Context, cmd *cpTypes.Command, ta
 		return fmt.Errorf("relay: attach signer chain: %w", err)
 	}
 
-	// The marker is never taken from the relay request itself: it comes from the
-	// controller's record of who started the execution.
-	if h.origins != nil {
-		ctx = h.origins.OperatorOriginForRelay(ctx, targetSteward, executionID)
-	}
-
+	// A relay_response never carries the operator-origin marker: a locked-down
+	// steward receives no answer from the controller's API.
 	if err := h.controlPlane.SendCommand(ctx, signed); err != nil {
 		h.logger.Error("relay: failed to send relay response",
 			"target_steward", logging.SanitizeLogValue(targetSteward),
