@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	common "github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/config/signature"
@@ -91,8 +92,8 @@ func (h *ConfigHandler) authorizeSync(ctx context.Context, stewardID string) err
 func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
 	stewardID := req.GetStewardId()
 	h.logger.Info("Handling gRPC config sync request",
-		"steward_id", stewardID,
-		"current_version", req.GetCurrentVersion())
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"current_version", logging.SanitizeLogValue(req.GetCurrentVersion()))
 
 	if err := h.authorizeSync(ctx, stewardID); err != nil {
 		return err
@@ -122,18 +123,16 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 	configResp, err := h.configService.GetConfiguration(ctx, configReq)
 	if err != nil {
 		h.logger.Error("Failed to get configuration",
-			"steward_id", stewardID,
-			"error", err)
-		return fmt.Errorf("failed to get configuration: %w", err)
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		// A storage or cascade fault: report it as Internal with a fixed message.
+		// Wrapping err would forward its text to the steward and could re-expose
+		// a wrapped gRPC NotFound, which the steward reads as "no configuration".
+		return status.Error(codes.Internal, "failed to get configuration")
 	}
 
-	// Check status
-	if configResp.Status.Code != 0 { // 0 = OK
-		h.logger.Warn("Configuration request failed",
-			"steward_id", stewardID,
-			"status", configResp.Status.Code,
-			"message", configResp.Status.Message)
-		return fmt.Errorf("configuration request failed: %s", configResp.Status.Message)
+	if configResp.Status.Code != common.Status_OK {
+		return h.configStatusError(stewardID, configResp.Status)
 	}
 
 	if h.signer == nil {
@@ -141,7 +140,9 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 	}
 	finalConfig, err := signature.SignProtoConfig(h.signer, configResp.Config.Config)
 	if err != nil {
-		h.logger.Error("Failed to sign configuration", "steward_id", stewardID, "error", err)
+		h.logger.Error("Failed to sign configuration",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sign configuration: %w", err)
 	}
 	h.logger.Info("Configuration signed successfully",
@@ -167,7 +168,9 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 	// Sign the proto payload and store the JSON-serialised signature in the transfer.
 	sig, err := h.signer.Sign(configBytes)
 	if err != nil {
-		h.logger.Error("Failed to sign config transfer", "steward_id", stewardID, "error", err)
+		h.logger.Error("Failed to sign config transfer",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sign config transfer: %w", err)
 	}
 	sigJSON, err := json.Marshal(sig)
@@ -182,13 +185,69 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 		return fmt.Errorf("failed to marshal config transfer: %w", err)
 	}
 
-	// Chunk and stream
+	totalChunks, err := streamConfigChunks(stream, transferBytes, configResp.Version, transfer.ID)
+	if err != nil {
+		return err
+	}
+
+	h.logger.Info("gRPC config sync successful",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"version", configResp.Version,
+		"chunks", totalChunks,
+		"bytes", len(transferBytes),
+		"signed", h.signer != nil)
+
+	return nil
+}
+
+// configStatusError turns a non-OK config service status into the gRPC status
+// error the steward receives. The no-configuration answer is a normal state for a
+// steward that has nothing assigned yet, so it is logged at Debug; every other
+// status is a fault and is logged at Warn. The status messages are fixed literals
+// in the config service and carry no request data.
+func (h *ConfigHandler) configStatusError(stewardID string, st *common.Status) error {
+	code := configStatusCode(st)
+	if code == codes.NotFound {
+		h.logger.Debug("No configuration assigned to steward",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+	} else {
+		h.logger.Warn("Configuration request failed",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"status", st.Code.String(),
+			"message", st.Message)
+	}
+	return status.Error(code, st.Message)
+}
+
+// configStatusCode maps a config service status to a gRPC code. Only the
+// no-configuration NOT_FOUND maps to codes.NotFound: the steward treats NotFound
+// as "no configuration assigned yet", so an unknown steward ("Steward not found")
+// must reach it as a fault, codes.FailedPrecondition.
+func configStatusCode(st *common.Status) codes.Code {
+	switch st.Code {
+	case common.Status_NOT_FOUND:
+		if st.Message == service.NoConfigurationMessage {
+			return codes.NotFound
+		}
+		return codes.FailedPrecondition
+	case common.Status_UNAUTHORIZED:
+		return codes.PermissionDenied
+	case common.Status_INVALID_REQUEST:
+		return codes.InvalidArgument
+	default:
+		return codes.Internal
+	}
+}
+
+// streamConfigChunks splits transferBytes into ConfigChunks and sends them on
+// stream. It returns the number of chunks sent.
+func streamConfigChunks(stream grpc.ServerStreamingServer[transportpb.ConfigChunk], transferBytes []byte, version, configID string) (int, error) {
 	totalChunks := (len(transferBytes) + dataplaneTypes.DefaultChunkSize - 1) / dataplaneTypes.DefaultChunkSize
 	if totalChunks == 0 {
 		totalChunks = 1
 	}
 	if totalChunks > math.MaxInt32 {
-		return status.Error(codes.ResourceExhausted, "configuration too large to stream")
+		return 0, status.Error(codes.ResourceExhausted, "configuration too large to stream")
 	}
 
 	for i := 0; i < totalChunks; i++ {
@@ -204,21 +263,13 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 			Data:        transferBytes[start:end],
 			ChunkIndex:  int32(i),
 			TotalChunks: int32(totalChunks),
-			Version:     configResp.Version,
-			ConfigId:    transfer.ID,
+			Version:     version,
+			ConfigId:    configID,
 		}
 
 		if err := stream.Send(chunk); err != nil {
-			return fmt.Errorf("failed to send config chunk %d/%d: %w", i+1, totalChunks, err)
+			return 0, fmt.Errorf("failed to send config chunk %d/%d: %w", i+1, totalChunks, err)
 		}
 	}
-
-	h.logger.Info("gRPC config sync successful",
-		"steward_id", stewardID,
-		"version", configResp.Version,
-		"chunks", totalChunks,
-		"bytes", len(transferBytes),
-		"signed", h.signer != nil)
-
-	return nil
+	return totalChunks, nil
 }

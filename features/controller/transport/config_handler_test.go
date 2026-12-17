@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"sort"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	common "github.com/cfgis/cfgms/api/proto/common"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/config/signature"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
@@ -27,7 +29,9 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -407,4 +411,120 @@ func TestHandleGRPC_TenantIsolation_NoInjection_FailsClosed(t *testing.T) {
 	require.Error(t, err,
 		"without tenant injection, context has no tenant and none is substituted, so the call must fail")
 	assert.Empty(t, stream.chunks, "no chunks should be sent when config is not found")
+}
+
+// TestHandleGRPC_NoConfigurationReturnsNotFound is the required test for Issue
+// #7034: a steward known to the fleet registry with no configuration at any level
+// is answered with codes.NotFound, which the steward treats as "no configuration
+// assigned yet". The controller logs this normal state at Debug only.
+func TestHandleGRPC_NoConfigurationReturnsNotFound(t *testing.T) {
+	const stewardID = "steward-unconfigured"
+
+	ca := newTestCA(t)
+	controllerSvc := service.NewControllerService(logging.NewNoopLogger())
+	require.NoError(t, controllerSvc.RegisterSteward(stewardID, "tenant-a", "localhost:4433", "connected"))
+
+	svc := createTestServiceWithControllerSvc(t, controllerSvc)
+	logger := logging.NewCapturingLogger()
+	h := NewConfigHandler(svc, logger, newTestSignerFromCA(t, ca)).WithControllerService(controllerSvc)
+
+	stream := &testConfigStream{}
+	err := h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream)
+
+	require.Error(t, err)
+	assert.Equal(t, codes.NotFound, status.Code(err), "no configuration must reach the steward as codes.NotFound")
+	assert.Empty(t, stream.chunks, "no chunk may be sent when there is no configuration")
+	assert.Equal(t, 0, logger.WarnCount(), "no configuration is a normal state: no Warn")
+	assert.Equal(t, 0, logger.ErrorCount(), "no configuration is a normal state: no Error")
+}
+
+// TestHandleGRPC_UnknownStewardIsNotNotFound is the required test for Issue #7034:
+// the config service's "Steward not found" answer is a fault, so it must not reach
+// the steward as codes.NotFound (the steward would log it as "no configuration
+// assigned yet") nor as codes.Unknown. A real signer is configured so that the
+// signer-unavailable FailedPrecondition cannot stand in for the mapped code.
+func TestHandleGRPC_UnknownStewardIsNotNotFound(t *testing.T) {
+	const stewardID = "steward-unknown"
+
+	ca := newTestCA(t)
+	svc := createTestServiceWithControllerSvc(t, nil)
+	// No WithControllerService: no registry and no tenant, so the service answers
+	// "Steward not found".
+	h := NewConfigHandler(svc, logging.NewNoopLogger(), newTestSignerFromCA(t, ca))
+
+	stream := &testConfigStream{}
+	err := h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream)
+
+	require.Error(t, err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.NotEqual(t, codes.NotFound, status.Code(err))
+	assert.NotEqual(t, codes.Unknown, status.Code(err))
+	assert.Empty(t, stream.chunks)
+}
+
+// TestConfigStatusCode_MapsEveryServiceStatus pins the config service status to
+// gRPC code table: only the no-configuration NOT_FOUND maps to codes.NotFound.
+func TestConfigStatusCode_MapsEveryServiceStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		st   *common.Status
+		want codes.Code
+	}{
+		{"no configuration", &common.Status{Code: common.Status_NOT_FOUND, Message: service.NoConfigurationMessage}, codes.NotFound},
+		{"steward not found", &common.Status{Code: common.Status_NOT_FOUND, Message: "Steward not found"}, codes.FailedPrecondition},
+		{"unauthorized", &common.Status{Code: common.Status_UNAUTHORIZED, Message: "Cross-tenant access denied"}, codes.PermissionDenied},
+		{"invalid request", &common.Status{Code: common.Status_INVALID_REQUEST, Message: "bad"}, codes.InvalidArgument},
+		{"error", &common.Status{Code: common.Status_ERROR, Message: "Failed to serialize configuration"}, codes.Internal},
+		{"internal error", &common.Status{Code: common.Status_INTERNAL_ERROR, Message: "boom"}, codes.Internal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, configStatusCode(tt.st))
+		})
+	}
+}
+
+// readFaultConfigStore delegates to a real ConfigStore but fails every GetConfig
+// with a storage fault.
+type readFaultConfigStore struct {
+	cfgconfig.ConfigStore
+}
+
+func (readFaultConfigStore) GetConfig(context.Context, *cfgconfig.ConfigKey) (*cfgconfig.ConfigEntry, error) {
+	return nil, errors.New("storage backend unavailable")
+}
+
+// TestHandleGRPC_CascadeFaultIsInternal is a test for Issue #7034: a storage
+// fault while resolving the configuration cascade for a registered steward whose
+// tenant has a full record reaches the steward as codes.Internal, never as
+// codes.NotFound ("no configuration assigned yet") or codes.Unknown, and the
+// controller logs it at Error.
+func TestHandleGRPC_CascadeFaultIsInternal(t *testing.T) {
+	const stewardID = "steward-cascade-fault"
+
+	ca := newTestCA(t)
+	controllerSvc := service.NewControllerService(logging.NewNoopLogger())
+	require.NoError(t, controllerSvc.RegisterSteward(stewardID, "tenant-a", "localhost:4433", "connected"))
+
+	real := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, real.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: "tenant-a", Name: "tenant-a", Status: business.TenantStatusActive}))
+	sm := interfaces.NewStorageManagerFromStores(
+		readFaultConfigStore{ConfigStore: real.GetConfigStore()}, real.GetAuditStore(), real.GetRBACStore(),
+		real.GetTenantStore(), real.GetRegistrationTokenStore(), real.GetSessionStore(), real.GetStewardStore(),
+		real.GetCommandStore(), real.GetTriggerStore(), real.GetPushStore())
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
+
+	logger := logging.NewCapturingLogger()
+	h := NewConfigHandler(svc, logger, newTestSignerFromCA(t, ca)).WithControllerService(controllerSvc)
+
+	stream := &testConfigStream{}
+	err := h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream)
+
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err), "a cascade storage fault must reach the steward as codes.Internal")
+	assert.NotContains(t, err.Error(), "storage backend unavailable", "the fault text must not be sent to the steward")
+	assert.Empty(t, stream.chunks)
+	_, logged := logger.FindError("Failed to get configuration")
+	assert.True(t, logged, "the controller must log the fault at Error")
 }

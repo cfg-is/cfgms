@@ -757,3 +757,30 @@ func TestGetClusterDeclaredResources_ReadFaultVsNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, res)
 }
+
+// TestGetConfiguration_CascadeFaultOnTenantRecord_FailsClosed is the required test
+// for Issue #7034: when the steward's tenant exists as a full record and the
+// cascade read fails, GetConfiguration must return an error, never the
+// "no configuration" NOT_FOUND answer that a steward treats as a normal state.
+func TestGetConfiguration_CascadeFaultOnTenantRecord_FailsClosed(t *testing.T) {
+	real := pkgtesting.SetupTestStorage(t)
+	ctx := context.WithValue(ctxkeys.WithSystem(context.Background()), ctxkeys.TenantID, "tenant-cascade")
+	require.NoError(t, real.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "tenant-cascade", Name: "Tenant Cascade", Status: business.TenantStatusActive}))
+
+	faulty := &faultConfigStore{ConfigStore: real.GetConfigStore(), err: fmt.Errorf("storage backend unavailable")}
+	svc := newFaultInjectedService(t, real, nil, faulty)
+
+	resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "steward-cascade"})
+	require.Error(t, err, "a cascade read fault on a tenant with a full record must fail closed")
+	assert.Nil(t, resp, "no response may be served on a cascade read fault")
+
+	// The same tenant over a healthy store, with no configuration at any level,
+	// is the genuine "no configuration" answer.
+	resp, err = newFaultInjectedService(t, real, nil, nil).GetConfiguration(ctx,
+		&controllerpb.ConfigRequest{StewardId: "steward-cascade"})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, commonpb.Status_NOT_FOUND, resp.Status.Code)
+	assert.Equal(t, NoConfigurationMessage, resp.Status.Message)
+}

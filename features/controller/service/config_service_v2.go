@@ -436,6 +436,13 @@ func (s *ConfigurationServiceV2) RegisterFanoutCallback(fn FanoutCallback) {
 	s.fanoutCallback = fn
 }
 
+// NoConfigurationMessage is the Status message GetConfiguration answers, with
+// common.Status_NOT_FOUND, for a known steward that has no configuration at any
+// level. It is a normal state, not a fault. GetConfiguration also answers
+// NOT_FOUND with "Steward not found" for an unknown steward; callers compare
+// against this message to tell the two apart.
+const NoConfigurationMessage = "No configuration found for steward"
+
 // GetConfiguration retrieves configuration for a specific steward using ConfigStore
 func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *controller.ConfigRequest) (*controller.ConfigResponse, error) {
 	sanitizedModules := make([]string, len(req.Modules))
@@ -502,11 +509,11 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 		return nil, fmt.Errorf("resolve configuration fallback: %w", err)
 	}
 	if effective == nil {
-		s.logger.Debug("No configuration found for steward", "steward_id", logging.SanitizeLogValue(req.StewardId))
+		s.logger.Debug(NoConfigurationMessage, "steward_id", logging.SanitizeLogValue(req.StewardId))
 		return &controller.ConfigResponse{
 			Status: &common.Status{
 				Code:    common.Status_NOT_FOUND,
-				Message: "No configuration found for steward",
+				Message: NoConfigurationMessage,
 			},
 		}, nil
 	}
@@ -566,7 +573,7 @@ func (s *ConfigurationServiceV2) resolveEffective(ctx context.Context, tenantID,
 		// Fall back to delivering the device-level config directly so SyncConfig
 		// still serves the steward; the full cascade still applies whenever the
 		// tenant hierarchy is known. (Issue #1722)
-		effective, err = s.resolveDeviceLevelFallback(ctx, tenantID, stewardID)
+		effective, err = s.resolveDeviceLevelFallback(ctx, tenantID, stewardID, err)
 		if err != nil {
 			return nil, err
 		}
@@ -594,18 +601,22 @@ func (s *ConfigurationServiceV2) StewardEffectiveDeclaredDomains(ctx context.Con
 
 // resolveDeviceLevelFallback returns the steward's device-level configuration as an
 // EffectiveConfiguration when the full tenant cascade cannot be resolved because the
-// steward's tenant has no tenant-hierarchy record. It returns nil — leaving the caller
-// to report NOT_FOUND — (nil, nil) — when the tenant does exist (the cascade error is
-// then a genuine failure that must not be masked) or when no device-level config is
-// stored for the steward. Only business.ErrTenantDoesNotExist means "no hierarchy
-// record"; any other GetTenant error, or a device-level read error other than
-// cfgconfig.ErrConfigNotFound, is returned so the caller fails closed. (Issues #1722, #5225)
-func (s *ConfigurationServiceV2) resolveDeviceLevelFallback(ctx context.Context, tenantID, stewardID string) (*config.EffectiveConfiguration, error) {
+// steward's tenant has no tenant-hierarchy record. cascadeErr is the error the full
+// cascade returned. When the tenant does exist as a full record, the cascade error is
+// a genuine fault that must not be masked: it is returned, wrapped, so the caller
+// fails closed instead of reporting "no configuration". It returns (nil, nil) —
+// leaving the caller to report NOT_FOUND — only when no device-level config is stored
+// for a steward whose tenant has no hierarchy record. Only
+// business.ErrTenantDoesNotExist means "no hierarchy record"; any other GetTenant
+// error, or a device-level read error other than cfgconfig.ErrConfigNotFound, is
+// returned so the caller fails closed. (Issues #1722, #5225, #7034)
+func (s *ConfigurationServiceV2) resolveDeviceLevelFallback(ctx context.Context, tenantID, stewardID string, cascadeErr error) (*config.EffectiveConfiguration, error) {
 	_, err := s.storageManager.GetTenantStore().GetTenant(ctx, tenantID)
 	if err == nil {
 		// The tenant exists as a full record, so the cascade failure is a real
-		// error — do not paper over it with a device-only fallback.
-		return nil, nil
+		// error — do not paper over it with a device-only fallback, and do not
+		// report it as "no configuration".
+		return nil, fmt.Errorf("resolve configuration cascade: %w", cascadeErr)
 	}
 	if !errors.Is(err, business.ErrTenantDoesNotExist) {
 		return nil, fmt.Errorf("read tenant record: %w", err)
