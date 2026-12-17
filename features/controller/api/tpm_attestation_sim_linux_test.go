@@ -46,10 +46,14 @@ import (
 const tpmtAgent = "agent-tpm"
 
 // tpmtRoute is one registration route: begin and finish carry a body, and a success
-// emits addedAction.
+// emits addedAction. linkRefuses marks the enrollment-link route: its begin and its TPM
+// checks run as on any route, but a finish that passes them is refused because a link
+// never enrolls an account with the software-authenticator flag (reasonEnrollmentLink).
+// The approved-key route's TPM ceremonies are TestRootAgentRegistration_ApprovedKey*.
 type tpmtRoute struct {
 	name        string
 	addedAction string
+	linkRefuses bool
 	begin       func(t *testing.T, server *Server, token string, body []byte) *httptest.ResponseRecorder
 	finish      func(t *testing.T, server *Server, token string, body []byte) *httptest.ResponseRecorder
 }
@@ -71,7 +75,7 @@ var tpmtRoutes = []tpmtRoute{
 		},
 	},
 	{
-		name: "enrollment-token route", addedAction: "account.passkey_enrolled",
+		name: "enrollment-token route", addedAction: "account.passkey_enrolled", linkRefuses: true,
 		begin: func(t *testing.T, server *Server, token string, body []byte) *httptest.ResponseRecorder {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/enroll/begin", bytes.NewReader(body))
@@ -287,6 +291,17 @@ func TestRootAgentRegistration_TPMAttested(t *testing.T) {
 
 			body, auth := f.respondAs(begun, tpmtRespond{})
 			rec := f.finish(body)
+			if route.linkRefuses {
+				// A correct TPM-attested registration of a root agent account is still
+				// refused on the link route, and the link stays outstanding.
+				f.requireRefused(rec, http.StatusForbidden, errCodeSoftwareAuthenticatorNotAllowed,
+					registrationDeniedAction, reasonEnrollmentLink)
+				stored, err := f.server.loadAccountFromStore(context.Background(), tpmtAgent, "")
+				require.NoError(t, err)
+				assert.True(t, enrollmentLinkOutstanding(stored), "the refusal does not consume the link")
+				assert.Empty(t, tpmtAuditEvents(t, f.server, route.addedAction))
+				return
+			}
 			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
 			stored, err := f.server.loadAccountFromStore(context.Background(), tpmtAgent, "")
@@ -297,20 +312,11 @@ func TestRootAgentRegistration_TPMAttested(t *testing.T) {
 			assert.Equal(t, "tpm", cred.AttestationFormat)
 			assert.True(t, cred.isSoftwareAuthenticator())
 
-			ekCert, err := x509.ParseCertificate(f.tpm.EKCertificate)
-			require.NoError(t, err)
-			der, err := x509.MarshalPKIXPublicKey(ekCert.PublicKey)
-			require.NoError(t, err)
-			keyHash := sha256.Sum256(der)
+			f.requireEKRecorded(cred)
 			rcd := cred.TPMAttestation
-			require.NotNil(t, rcd)
 			assert.Equal(t, tpmkeytest.Manufacturer, rcd.EKManufacturer)
 			assert.Equal(t, "id:00000000", rcd.EKModel)
 			assert.Equal(t, "id:20260101", rcd.EKFirmware)
-			assert.Equal(t, f.tpm.CA.Subject.String(), rcd.EKIssuer)
-			assert.Equal(t, ekCert.SerialNumber.Text(16), rcd.EKSerial)
-			assert.Equal(t, hex.EncodeToString(keyHash[:]), rcd.EKPublicSHA256)
-			assert.False(t, rcd.VerifiedAt.IsZero())
 
 			events := tpmtAuditEvents(t, f.server, route.addedAction)
 			require.Len(t, events, 1)
@@ -446,12 +452,18 @@ func TestRootAgentRegistration_AttestationIsSingleUse(t *testing.T) {
 		t.Run(route.name+"/after a success", func(t *testing.T) {
 			f := newTPMTFixture(t, route)
 			body := f.respond(f.mustBegin(), tpmtRespond{})
-			require.Equal(t, http.StatusCreated, f.finish(body).Code)
+			want, stored := http.StatusCreated, 1
+			if route.linkRefuses {
+				// The link route refuses a verified attestation (reasonEnrollmentLink);
+				// the attestation is spent all the same.
+				want, stored = http.StatusForbidden, 0
+			}
+			require.Equal(t, want, f.finish(body).Code)
 
 			second := f.finish(body)
 			assert.Equal(t, http.StatusBadRequest, second.Code, second.Body.String())
 			assert.Contains(t, []string{"NO_ACTIVE_REGISTRATION", "NO_ACTIVE_ENROLLMENT"}, errCode(t, second.Body.Bytes()))
-			assert.Equal(t, 1, f.credentialCount(), "the credential was stored once")
+			assert.Equal(t, stored, f.credentialCount(), "the credential was stored at most once")
 		})
 		t.Run(route.name+"/after a refusal", func(t *testing.T) {
 			f := newTPMTFixture(t, route)
@@ -540,7 +552,19 @@ func (a *tpmtApproved) post(handler http.HandlerFunc, body []byte) *httptest.Res
 // response.
 func (a *tpmtApproved) register(blobs tpmkey.Blobs) *httptest.ResponseRecorder {
 	a.t.Helper()
-	options := beginData(a.t, a.post(a.server.handleEnrollKeyBegin, a.beginBody()))
+	return a.post(a.server.handleEnrollKeyFinish, a.answer(a.beginApproved(), blobs))
+}
+
+// beginApproved runs begin with the TPM material and returns the creation options.
+func (a *tpmtApproved) beginApproved() []byte {
+	a.t.Helper()
+	return beginData(a.t, a.post(a.server.handleEnrollKeyBegin, a.beginBody()))
+}
+
+// answer activates the TPM challenge in options and returns the finish body of the
+// TPM-attested authenticator whose credential key is blobs.
+func (a *tpmtApproved) answer(options []byte, blobs tpmkey.Blobs) []byte {
+	a.t.Helper()
 	var extra struct {
 		CfgmsTpm tpmChallenge `json:"cfgmsTpm"`
 	}
@@ -557,7 +581,24 @@ func (a *tpmtApproved) register(blobs tpmkey.Blobs) *httptest.ResponseRecorder {
 	require.NoError(a.t, err)
 	body, err := auth.Register(options)
 	require.NoError(a.t, err)
-	return a.post(a.server.handleEnrollKeyFinish, body)
+	return body
+}
+
+// requireEKRecorded asserts cred records the endorsement-key identity of the fixture's
+// TPM: the issuer, serial and key hash of its EK certificate.
+func (f *tpmtFixture) requireEKRecorded(cred WebAuthnCredential) {
+	f.t.Helper()
+	ekCert, err := x509.ParseCertificate(f.tpm.EKCertificate)
+	require.NoError(f.t, err)
+	der, err := x509.MarshalPKIXPublicKey(ekCert.PublicKey)
+	require.NoError(f.t, err)
+	keyHash := sha256.Sum256(der)
+	rcd := cred.TPMAttestation
+	require.NotNil(f.t, rcd, "the verified attestation is recorded on the credential")
+	assert.Equal(f.t, f.tpm.CA.Subject.String(), rcd.EKIssuer)
+	assert.Equal(f.t, ekCert.SerialNumber.Text(16), rcd.EKSerial)
+	assert.Equal(f.t, hex.EncodeToString(keyHash[:]), rcd.EKPublicSHA256)
+	assert.False(f.t, rcd.VerifiedAt.IsZero())
 }
 
 // requireApprovalKept asserts nothing was stored and the approval stands.
@@ -590,11 +631,43 @@ func TestRootAgentRegistration_ApprovedKey(t *testing.T) {
 	assert.Equal(t, a.credID, stored.Credentials[0].ID)
 	assert.Equal(t, "tpm", stored.Credentials[0].AttestationFormat)
 	assert.True(t, stored.Credentials[0].tpmAttested())
+	assert.True(t, stored.Credentials[0].isSoftwareAuthenticator())
+	a.requireEKRecorded(stored.Credentials[0])
 	assert.Nil(t, stored.ApprovedKey, "the approval is consumed")
 	events := tpmtAuditEvents(t, a.server, "account.passkey_enrolled")
 	require.Len(t, events, 1)
 	assert.Equal(t, "approved_key", events[0].Details["delivery_channel"])
 	assert.Equal(t, true, events[0].Details["tpm_attested"])
+}
+
+// A verified attestation on the approved-key route is single use: the finish consumes the
+// pending ceremony, and with it the activation secret, so the same attestation presented
+// again finds no ceremony. This holds after a success and after a refusal.
+func TestRootAgentRegistration_ApprovedKey_AttestationIsSingleUse(t *testing.T) {
+	t.Run("after a success", func(t *testing.T) {
+		a := newTPMTApproved(t)
+		body := a.answer(a.beginApproved(), a.blobs)
+		require.Equal(t, http.StatusCreated, a.post(a.server.handleEnrollKeyFinish, body).Code)
+
+		second := a.post(a.server.handleEnrollKeyFinish, body)
+		assert.Equal(t, http.StatusBadRequest, second.Code, second.Body.String())
+		assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, second.Body.Bytes()))
+		assert.Equal(t, 1, a.credentialCount(), "the credential was stored once")
+		assert.Len(t, tpmtAuditEvents(t, a.server, "account.passkey_enrolled"), 1)
+	})
+	t.Run("after a refusal", func(t *testing.T) {
+		a := newTPMTApproved(t)
+		otherBlobs, _, err := tpmkey.Create(a.tpm)
+		require.NoError(t, err)
+		options := a.beginApproved()
+		refused := a.post(a.server.handleEnrollKeyFinish, a.answer(options, otherBlobs))
+		require.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+
+		second := a.post(a.server.handleEnrollKeyFinish, a.answer(options, a.blobs))
+		assert.Equal(t, http.StatusBadRequest, second.Code, second.Body.String())
+		assert.Equal(t, "NO_ACTIVE_ENROLLMENT", errCode(t, second.Body.Bytes()))
+		a.requireApprovalKept()
+	})
 }
 
 // With the root_agent_accounts setting off, an attested registration of the approved TPM

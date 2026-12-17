@@ -5556,6 +5556,17 @@ names, registered through the enrollment-key ceremony. The request names the acc
 it is for and is refused for any other username. See
 [Approving an agent key](#approving-an-agent-key-enrollment_request) below.
 
+An agent account is never given an enrollment link. An existing account is an agent
+account when its software-authenticator flag is set, it has an approved key pending, or
+it holds a CFGMS software credential. A reset of such an account must carry
+`enrollment_request`; without one it is refused with `409 ENROLLMENT_REQUEST_REQUIRED`
+and nothing is written. An upsert of one without a reset mints no link and revokes any
+link the record still held. The enrollment-link registration route refuses a CFGMS
+software authenticator for every account, and any passkey for an account whose flag is
+set (`403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`, audited as
+`account.passkey_registration_denied` with reason `enrollment_link`); the link stays
+unused.
+
 **Authentication:** Required  
 **Required permission:** `account:create`  
 **Assurance:** Strong session (passkey or elevated mTLS) and a presence tap: a fresh
@@ -5587,11 +5598,26 @@ controller answers `401` with the tenant-crossing challenge (see
 [Tenant Scope](#tenant-scope)). An account created with neither `root_scope` nor
 `tenant_id` belongs to the caller's own tenant.
 
-**Permission ceiling:** the caller must itself hold every permission in the account's
-*resulting* permission set, or the request is refused with `403 PERMISSION_ESCALATION`.
-Because this endpoint is an upsert, that set is the retained one when `permissions` is
-omitted on a reset — so a caller cannot reset an account more privileged than itself
-and collect the enrollment link for it. Checked independently of the tenant check.
+**Permission ceiling:** a create or reset provisions a credential (an enrollment link
+or an approved key), so the caller must itself hold everything the *resulting* account
+would sign in with, or the request is refused with `403 PERMISSION_ESCALATION` and
+nothing is written:
+
+- a tenant-scoped account: every permission in its resulting permission set. Because
+  this endpoint is an upsert, that set is the retained one when `permissions` is
+  omitted on a reset, so a caller cannot reset an account more privileged than itself
+  and collect the enrollment link for it. The message names the first permission the
+  caller lacks;
+- a root-scope account: it signs in as implicit admin whatever its stored permissions,
+  so only a root-scope administrator (an implicit-admin caller) passes. The message
+  names no permission;
+- a root agent account (root scope with the software-authenticator flag set): every
+  permission of the [root agent set](../security/SECURITY_CONFIGURATION.md#root-agent-accounts).
+
+The same check guards a credential-provisioning
+[`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername). It runs after the
+tenant check, so a caller outside the account's subtree gets `403 FORBIDDEN` and never
+a message naming one of the account's permissions.
 
 **Request body:**
 
@@ -5609,7 +5635,7 @@ and collect the enrollment link for it. Checked independently of the tenant chec
 | `root_scope` | bool | Grant cross-tenant root scope. Mutually exclusive with `tenant_id`. |
 | `tenant_id` | string | Scope account to this tenant subtree. Mutually exclusive with `root_scope`. |
 | `permissions` | array | Permission IDs (e.g. `"steward:list"`). Unknown IDs are rejected. |
-| `reset_credentials` | bool | Re-provision an existing account to zero passkeys and mint a fresh enrollment link (or approve the key in `enrollment_request`). |
+| `reset_credentials` | bool | Re-provision an existing account to zero passkeys and mint a fresh enrollment link (or approve the key in `enrollment_request`). An agent account's reset needs `enrollment_request` (`409 ENROLLMENT_REQUEST_REQUIRED` otherwise). |
 | `enrollment_request` | string | Optional. The text form of an agent's signed enrollment request (`CFGMS-ENROLL-1.…`) made for this `username`. Approves that public key for the account; no enrollment link is minted. |
 
 A root-scope account belongs to the deployment's root tenant (the single tenant with no
@@ -5648,7 +5674,9 @@ After the authorization checks, the account state is checked:
 | Status | Code | Condition |
 |--------|------|-----------|
 | 409 | `ALREADY_ENROLLED` | The account would still hold a passkey. Send `reset_credentials: true` to wipe them and approve the key. |
+| 409 | `ENROLLMENT_REQUEST_CURRENT_CREDENTIAL` | `reset_credentials: true` with a request whose credential ID is a passkey the account holds before the reset. A re-key never approves the credential it removes: create a new authenticator and its request. |
 | 409 | `CREDENTIAL_REVOKED` | The credential ID is one of the account's revoked passkeys. |
+| 409 | `ENROLLMENT_REQUEST_REQUIRED` | `reset_credentials: true` without `enrollment_request` for an agent account (flag set, key pending or a CFGMS software credential held). |
 
 Approvals are per account: two accounts may approve the same credential ID, each from
 a request made for its own username. The registration routes select the account by
@@ -5659,8 +5687,9 @@ new expiry) and revokes any link the record held. An upsert without
 `enrollment_request` keeps a pending key, with its expiry, and mints no link. If it
 moves the account to another tenant or changes its root scope, the approval does not
 follow the account: the move drops the key and still mints no link, so the
-administrator approves a request again in the new place. With `reset_credentials: true` the upsert drops the key and mints a
-link. Adding a passkey to the account by any route (this ceremony, the enrollment
+administrator approves a request again in the new place. With `reset_credentials: true` the upsert needs a new
+`enrollment_request`, which replaces the key; without one it is refused with
+`409 ENROLLMENT_REQUEST_REQUIRED`. Adding a passkey to the account by any route (this ceremony, the enrollment
 link, or `POST /api/v1/accounts/{username}/webauthn/register/finish`) removes the
 approval, so revoking that passkey later does not restore it.
 
@@ -5671,7 +5700,7 @@ The audit event of the write (`account.created` or `account.reset`) carries:
 | `enrollment_key_approved` | Always: whether this request approved a key. |
 | `key_fingerprint` | This request approved a key: its fingerprint. |
 | `carried_key_fingerprint` | An upsert kept the pending key the account already had. |
-| `replaced_key_fingerprint` | The write replaced a pending key: by a newly approved key, by a link, or by nothing. |
+| `replaced_key_fingerprint` | The write replaced a pending key: by a newly approved key or by nothing. |
 
 **Response (201 Created or 200 OK on reset):**
 
@@ -5990,8 +6019,20 @@ returns `404 ACCOUNT_NOT_FOUND`
 (not `403`) — the same response as an unknown username, so this endpoint cannot be
 used to probe for account existence across tenants. Root/unscoped callers may update
 any account, subject to the tenant-crossing boundary (see
-[Tenant Scope](#tenant-scope)). A caller may also only grant a `permissions` entry it itself holds —
-independent of the tenant check.
+[Tenant Scope](#tenant-scope)). A caller may also only grant a `permissions` entry it itself holds.
+
+**Permission ceiling:** an update with `reset_credentials: true` or with
+`enrollment_request` provisions a credential (an enrollment link or an approved key),
+so it is checked as on [`POST /api/v1/accounts`](#post-apiv1accounts): the caller must
+hold everything the account, as this update leaves it, would sign in with, which is a
+tenant-scoped account's permissions (after any `permissions` in the same body), every
+permission for a root-scope account (implicit admin; a reset clears the
+software-authenticator flag, so a reset root agent account counts as one), or the root
+agent set for a root agent account. Otherwise the update is refused with
+`403 PERMISSION_ESCALATION`, nothing is written, no session is revoked and no link is
+returned. The check runs after the tenant scope check, so a caller outside the
+account's tenant still gets `404 ACCOUNT_NOT_FOUND`. An update that provisions no
+credential (permissions or `disabled` only) is not subject to it.
 
 **Request body:**
 
@@ -5999,14 +6040,42 @@ independent of the tenant check.
 {
   "permissions": ["steward:list", "steward:read-scripts"],
   "disabled": false,
-  "reset_credentials": false
+  "reset_credentials": false,
+  "enrollment_request": "CFGMS-ENROLL-1...."
 }
 ```
 
+Every field is optional. `reset_credentials: true` removes the account's passkeys,
+clears its software-authenticator flag, revokes its live sessions and mints a fresh
+enrollment link, except for an agent account (flag set, key pending or a CFGMS
+software credential held), which is never given a link: its reset must carry
+`enrollment_request`.
+
+`enrollment_request` re-keys an agent account. It is checked as on
+[`POST /api/v1/accounts`](#approving-an-agent-key-enrollment_request) (`400
+INVALID_ENROLLMENT_REQUEST`, `ENROLLMENT_REQUEST_WRONG_CONTROLLER` or
+`ENROLLMENT_REQUEST_WRONG_ACCOUNT`, before the account is read; then the permission
+ceiling above) and approves the key it names; any link the account held is revoked and
+none is minted. The request must come from a new authenticator: one naming a passkey
+the account holds before the reset is refused. It is accepted with
+`reset_credentials: true`, or without it for an account that holds no passkey. The
+`account.credentials_reset` event (or `account.updated`, without a reset) carries the
+approved-key details listed for `POST /api/v1/accounts`.
+
+After the tenant scope and permission checks:
+
+| Status | Code | Condition |
+|--------|------|-----------|
+| 403 | `PERMISSION_ESCALATION` | `reset_credentials: true` or `enrollment_request` for an account that would sign in with a permission the caller does not hold (see Permission ceiling). Nothing is written and no session is revoked. |
+| 409 | `ENROLLMENT_REQUEST_REQUIRED` | `reset_credentials: true` without `enrollment_request` for an agent account. Nothing is written and no session is revoked. |
+| 409 | `ENROLLMENT_REQUEST_CURRENT_CREDENTIAL` | `reset_credentials: true` with a request whose credential ID is a passkey the account holds before the reset. Create a new authenticator and its request. Nothing is written. |
+| 409 | `ALREADY_ENROLLED` | `enrollment_request` without `reset_credentials` for an account that holds a passkey. |
+| 409 | `CREDENTIAL_REVOKED` | The request's credential ID is one of the account's revoked passkeys. |
+
 **Response (200 OK):** the updated `AccountInfo` (with `enrollment_key` while a key is
 pending), plus `enrollment_magic_link` when `reset_credentials: true` minted a fresh
-one. `reset_credentials: true` also clears a pending approved key; any other update
-keeps it.
+one. A reset without `enrollment_request` leaves no pending key; any other update
+without `enrollment_request` keeps it.
 
 #### GET /api/v1/accounts/{username}/webauthn/credentials
 

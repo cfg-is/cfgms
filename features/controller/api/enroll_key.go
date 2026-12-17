@@ -244,27 +244,53 @@ func (s *Server) parseAccountEnrollmentRequest(w http.ResponseWriter, text, user
 	return parsed, true
 }
 
+// enrollmentRequestOnly reports whether the account enrolls only by an approved
+// enrollment request, never by an enrollment link: its software-authenticator flag is
+// set, it has an approved key pending, or it holds a CFGMS software credential. Such an
+// account is an agent account, and the link route refuses it
+// (checkEnrollmentLinkPreconditions).
+func (a *account) enrollmentRequestOnly() bool {
+	return a.AllowSoftwareAuthenticator || a.ApprovedKey != nil || a.hasSoftwareCredential()
+}
+
+// errCodeEnrollmentRequestRequired refuses a credential reset of an account that
+// enrolls only by an enrollment request when the reset carries none.
+const errCodeEnrollmentRequestRequired = "ENROLLMENT_REQUEST_REQUIRED"
+
+// errCodeEnrollmentRequestCurrentCredential refuses a re-key whose enrollment request
+// names a credential the account holds before the reset: the reset wipes that
+// credential, and the re-key must not approve it again.
+const errCodeEnrollmentRequestCurrentCredential = "ENROLLMENT_REQUEST_CURRENT_CREDENTIAL"
+
 // decideAccountEnrollment sets the enrollment state of acct, the record a create or
 // reset is about to write over existing (nil for a new account), and returns the raw
 // link token when one was minted. It runs after every authorization check, so no
 // refusal here is an oracle for a caller who may not touch the account. It writes the
 // refusal and returns false when the account cannot be put in the requested state.
 //
-// Invariant: an account never has both an outstanding link and an approved key.
+// Invariants: an account never has both an outstanding link and an approved key, and
+// an account that enrolls only by an enrollment request (enrollmentRequestOnly) is never
+// given a link: a reset of one without a request is refused with 409.
 func (s *Server) decideAccountEnrollment(w http.ResponseWriter, acct, existing *account, parsed *softauthn.EnrollmentRequest, reset bool, approvedBy string) (rawToken string, ok bool) {
 	switch {
 	case parsed != nil:
-		if !s.approveEnrollmentKey(w, acct, parsed, approvedBy) {
+		if !s.approveEnrollmentKey(w, acct, existing, parsed, approvedBy) {
 			return "", false
 		}
 		neutraliseEnrollmentLink(acct, existing)
 		return "", true
-	case existing != nil && existing.ApprovedKey != nil && len(acct.Credentials) == 0 && !reset:
-		// An upsert must not hand a pending agent account a link. An approval is made for
-		// the account where it is: one that moves the account to another tenant or scope
+	case existing != nil && existing.enrollmentRequestOnly():
+		if reset {
+			s.writeErrorResponse(w, http.StatusConflict,
+				"The account enrolls by an enrollment request; reset its credentials with one",
+				errCodeEnrollmentRequestRequired)
+			return "", false
+		}
+		// An upsert must not hand an agent account a link. An approval is made for the
+		// account where it is: one that moves the account to another tenant or scope
 		// drops it, as it drops the software-authenticator flag, and the administrator
 		// approves a request again in the new place. No link is minted either way.
-		if !accountScopeMoved(existing, acct) {
+		if existing.ApprovedKey != nil && len(acct.Credentials) == 0 && !accountScopeMoved(existing, acct) {
 			acct.ApprovedKey = existing.ApprovedKey
 		}
 		neutraliseEnrollmentLink(acct, existing)
@@ -279,13 +305,23 @@ func accountScopeMoved(existing, acct *account) bool {
 	return existing.TenantID != acct.TenantID || existing.RootScope != acct.RootScope
 }
 
-// approveEnrollmentKey records parsed as the approved key of acct, or writes the 409
-// that refuses it. The request names this account (parseAccountEnrollmentRequest), so
-// an approval binds the key to one username and needs no cross-account check.
-func (s *Server) approveEnrollmentKey(w http.ResponseWriter, acct *account, parsed *softauthn.EnrollmentRequest, approvedBy string) bool {
+// approveEnrollmentKey records parsed as the approved key of acct, the record about to
+// be written over existing (nil for a new account), or writes the 409 that refuses it.
+// The request names this account (parseAccountEnrollmentRequest), so an approval binds
+// the key to one username and needs no cross-account check. A re-key (a reset with a
+// request, on POST or PUT) must not approve a credential the account holds before the
+// reset: the reset exists to retire that credential, so the agent creates a new
+// authenticator and its request.
+func (s *Server) approveEnrollmentKey(w http.ResponseWriter, acct, existing *account, parsed *softauthn.EnrollmentRequest, approvedBy string) bool {
 	if len(acct.Credentials) > 0 {
 		s.writeErrorResponse(w, http.StatusConflict,
 			"The account already holds a passkey; reset its credentials to enroll another", "ALREADY_ENROLLED")
+		return false
+	}
+	if findCredential(existing, parsed.CredentialID) != nil {
+		s.writeErrorResponse(w, http.StatusConflict,
+			"The enrollment request names the credential this reset removes; create a new authenticator and its enrollment request",
+			errCodeEnrollmentRequestCurrentCredential)
 		return false
 	}
 	if acct.credentialIDRevoked(parsed.CredentialID) {
@@ -336,7 +372,9 @@ func (s *Server) applyEnrollmentLinkRule(w http.ResponseWriter, acct, existing *
 // existing (nil for a new account) to the audit details: whether this request approved a
 // key (req, the parsed enrollment request, is non-nil) and its fingerprint; the
 // fingerprint of a pending key the write carried forward; and the fingerprint of a
-// pending key it replaced, by a new approval, a link or nothing. The key names avoid the
+// pending key it replaced, by a new approval or by nothing (a move to another scope). A
+// link never replaces one: decideAccountEnrollment gives an account with a pending key
+// no link. The key names avoid the
 // audit redactor's deny-list terms; fingerprints are public.
 func addEnrollmentKeyAudit(details map[string]interface{}, acct, existing *account, req *softauthn.EnrollmentRequest) map[string]interface{} {
 	approved := approvedKeyOf(acct, req)

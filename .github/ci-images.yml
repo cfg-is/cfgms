@@ -11,7 +11,7 @@
 # reference in docker-compose.test.yml, a Dockerfile FROM line or a workflow
 # pull_with_retry step is missing from this file or carries a different digest.
 # See docs/development/ci-infrastructure-setup.md.
-- upstream: postgres:15-alpine@sha256:e18480a22d6e48f4d816a6696769b1ec09ac73a824c5649e49c7d8b684913f3d
+- upstream: postgres:15-alpine@sha256:2e7e6344f4d7374d441fadcf75f78025c797f3cc96938d7af60b733f10b43fe4
   mirror: postgres
 - upstream: timescale/timescaledb:latest-pg15@sha256:6343bdc87ca132c6b53acb26113a6bad1821d188fa39975a745f32ddd9757634
   mirror: timescaledb
@@ -27,7 +27,7 @@
   mirror: golang
 - upstream: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
   mirror: alpine
-- upstream: debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+- upstream: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
   mirror: debian
 - upstream: ghcr.io/versity/versitygw:v1.8.0@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
   mirror: versitygw

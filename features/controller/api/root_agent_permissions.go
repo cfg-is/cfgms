@@ -20,6 +20,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"sort"
 
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -66,6 +67,17 @@ var rootAgentPermissions = map[string]bool{
 // Anything not named in rootAgentPermissions is refused.
 func rootAgentPermitted(permissionID string) bool {
 	return rootAgentPermissions[permissionID]
+}
+
+// sortedRootAgentPermissions returns the members of rootAgentPermissions in sorted
+// order, so a check that walks the set reports the same first miss on every run.
+func sortedRootAgentPermissions() []string {
+	ids := make([]string, 0, len(rootAgentPermissions))
+	for id := range rootAgentPermissions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // rootAgentSession reports whether a session for acct is limited to

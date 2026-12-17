@@ -11,6 +11,7 @@ package controller
 // trusts only that CA (SetRootAgentTPMRoots).
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
@@ -44,6 +45,7 @@ type swaTPMKeyImpl struct {
 	tpm      *swaTPM
 	blobs    tpmkey.Blobs
 	credID   []byte
+	signer   crypto.Signer
 	auth     *softauthn.Authenticator
 	attester *swaLateAttester
 }
@@ -90,10 +92,15 @@ func (e *swaEnv) newTPMKey() swaTPMKey {
 		Signer: signer, RPID: swaRPID, Origin: e.origin, CredentialID: credID, Attester: late,
 	})
 	require.NoError(t, err)
-	return &swaTPMKeyImpl{e: e, tpm: tpm, blobs: blobs, credID: credID, auth: auth, attester: late}
+	return &swaTPMKeyImpl{e: e, tpm: tpm, blobs: blobs, credID: credID, signer: signer, auth: auth, attester: late}
 }
 
 func (k *swaTPMKeyImpl) authenticator() *softauthn.Authenticator { return k.auth }
+
+func (k *swaTPMKeyImpl) enrollmentRequest(account string) (string, error) {
+	text, _, err := softauthn.NewEnrollmentRequest(k.signer, swaRPID, account, k.credID)
+	return text, err
+}
 
 func (k *swaTPMKeyImpl) beginBody() []byte {
 	body, err := json.Marshal(map[string]any{"tpm": map[string]any{
