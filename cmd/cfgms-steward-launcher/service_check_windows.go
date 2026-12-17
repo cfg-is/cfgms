@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
@@ -141,17 +140,19 @@ func repairServiceRegistration(name, exePath string, args []string) error {
 // only the registration token file path (--regtoken-file), never the token.
 //
 // It acts ONLY when this process is actually running AS the CFGMSSteward SCM
-// service. An interactive `launcher run` or a unit-test binary is not the
-// service and must never CreateService against the real service name — so the
-// IsWindowsService gate no-ops there. This is both semantically correct
-// (self-repairing your own SCM registration only makes sense when you ARE that
-// service) and the test-isolation guard that keeps every Supervise()-driven
-// unit test on an elevated CI host from touching the real registration.
-// IsWindowsService stays true for the running process even after the
-// registration is deleted (the process was SCM-started; deleting the entry does
-// not re-parent it), so the repair scenario itself is unaffected.
+// service: the SCM started it as a service under that name
+// (runningAsService, from the name ServiceMain received). An interactive
+// `launcher run`, a unit-test binary, or a launcher the SCM runs under any other
+// service name (a throwaway service of a real-service test) is not the steward
+// service and must never CreateService against the real service name. This is
+// both semantically correct (self-repairing your own SCM registration only makes
+// sense when you ARE that service) and the test-isolation guard that keeps every
+// Supervise()-driven test on an elevated CI host from creating the real
+// registration. The recorded name stays for the running process after the
+// registration is deleted (deleting the entry does not restart the process), so
+// the repair scenario itself is unaffected.
 func maybeRepairServiceRegistration(w io.Writer) {
-	if isSvc, err := svc.IsWindowsService(); err != nil || !isSvc {
+	if !runningAsService(launcherServiceName) {
 		return
 	}
 	repairServiceIfMissing(w, launcherServiceName, launcherServiceExePath, os.Args[1:])
@@ -167,9 +168,10 @@ func repairServiceIfMissing(w io.Writer, name, exePath string, args []string) {
 	ok, err := serviceRegistrationOK(name)
 	if err != nil {
 		// The production caller (maybeRepairServiceRegistration) only reaches
-		// here when running AS the elevated SCM service, so a check error is a
-		// genuine SCM fault — not the benign non-elevated case, which the
-		// IsWindowsService gate already filtered out. Surface it (the self-repair
+		// here when the SCM started this launcher as the steward service itself
+		// (runningAsService(launcherServiceName)), so a check error is a genuine
+		// SCM fault — not the benign non-elevated or foreground case, which that
+		// gate already filtered out. Surface it (the self-repair
 		// path's own health is otherwise invisible), then skip and retry next
 		// tick. If it recurs every tick that is itself the signal of a persistent
 		// SCM problem worth seeing in C:\ProgramData\cfgms\logs.

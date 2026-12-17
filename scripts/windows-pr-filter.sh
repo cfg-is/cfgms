@@ -110,7 +110,9 @@ ALWAYS_TRIGGER=(
 #             features/steward/modules/install reads the stdlib module tree,
 #             whose packages are not in its import closure; features/steward/
 #             factory reads the activedirectory module.yaml and builds
-#             features/steward/modules/runtime/testdata/echo_module
+#             features/steward/modules/runtime/testdata/echo_module;
+#             features/steward/launcherupdate builds cmd/cfgms-steward-launcher
+#             (its only in-module package outside the leg's closure)
 #   win_cmd:  cmd/cfg/cmd reads docs/administration/agent-onboarding.md,
 #             features/workflow/examples/*.yaml, pkg/credential/ and
 #             features/controller/api/handlers_webauthn.go
@@ -138,7 +140,8 @@ leg_extra() {
         win_steward)
             printf '%s\n' docs/deployment/ features/modules/stdlib/ \
                 features/modules/extended/activedirectory/module.yaml \
-                features/steward/modules/runtime/testdata/ ;;
+                features/steward/modules/runtime/testdata/ \
+                cmd/cfgms-steward-launcher/ ;;
         win_cmd)
             printf '%s\n' docs/administration/agent-onboarding.md \
                 features/workflow/examples/ pkg/credential/ \
@@ -214,6 +217,7 @@ SMOKE_REVIEWED=(
     pkg/controlplane/providers/grpc       # parses pkg/controlplane/types/messages.go, in its closure (rule 2)
     pkg/modules/trust                     # the Makefile (rule 1): make -n -C ../../.. build-steward
     pkg/testing/dnasnapshot               # features/steward/dna/testdata/ (rule 3)
+    features/steward/launcherupdate       # builds cmd/cfgms-steward-launcher (rule 3); its other imports are in the closure (rule 2)
 )
 
 files_arg=""

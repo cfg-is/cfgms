@@ -26,7 +26,9 @@ const (
 const fileDeleteChild = 0x40
 
 // dirWriteRights are the rights that let a principal change a directory, its
-// entries, its security or its owner.
+// entries, its security or its owner. On a file the same mask covers changing
+// or deleting its content, its security and its owner (FILE_DELETE_CHILD means
+// nothing on a file).
 const dirWriteRights = windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.FILE_WRITE_EA |
 	fileDeleteChild | windows.FILE_WRITE_ATTRIBUTES | windows.DELETE |
 	windows.WRITE_DAC | windows.WRITE_OWNER | windows.GENERIC_WRITE | windows.GENERIC_ALL
@@ -87,28 +89,45 @@ func checkTrustedDir(dir string) error { return checkDir(dir, false) }
 // SYSTEM, Administrators and TrustedInstaller.
 func checkPrivateDir(dir string) error { return checkDir(dir, true) }
 
-func checkDir(dir string, private bool) error {
-	info, err := os.Lstat(dir)
+func checkDir(dir string, private bool) error { return checkPath(dir, true, private) }
+
+// checkTrustedFile is checkTrustedDir for a regular file: it must be a plain
+// file (no directory, no reparse point), owned by SYSTEM or Administrators,
+// and grant write rights (dirWriteRights, which hold the file write, delete,
+// DACL and owner rights) to no principal but SYSTEM, Administrators,
+// TrustedInstaller and CREATOR OWNER; read and execute grants are allowed.
+func checkTrustedFile(path string) error { return checkPath(path, false, false) }
+
+// checkPath refuses path (a reparse point is not followed) unless it is a
+// plain directory (wantDir) or a plain file (!wantDir) whose owner and DACL
+// pass checkDirDescriptor.
+func checkPath(path string, wantDir, private bool) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, dir, err)
+		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, path, err)
 	}
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
-	if !ok || !info.IsDir() || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return fmt.Errorf("%w: %s is not a plain directory", ErrUntrustedDir, dir)
+	if !ok || info.IsDir() != wantDir || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		kind := "file"
+		if wantDir {
+			kind = "directory"
+		}
+		return fmt.Errorf("%w: %s is not a plain %s", ErrUntrustedDir, path, kind)
 	}
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("%w: %s: read security descriptor: %w", ErrUntrustedDir, dir, err)
+		return fmt.Errorf("%w: %s: read security descriptor: %w", ErrUntrustedDir, path, err)
 	}
-	return checkDirDescriptor(sd, dir, private)
+	return checkDirDescriptor(sd, path, private)
 }
 
 // checkDirDescriptor walks the owner and DACL like checkTokenFileDescriptor in
 // cmd/steward/service/token_windows.go, but allows read-only grants to anyone
 // (Program Files grants Users read and execute) and refuses only write rights.
-// It is not shared with that checker: launcherupdate imports only the standard
-// library, x/sys and small pkg helpers, and the rule differs.
+// checkTrustedFile uses it for a file as well. It is not shared with that
+// checker: the launcher binary links launcherupdate and must not pull in
+// cmd/steward/service, and the rule differs.
 func checkDirDescriptor(sd *windows.SECURITY_DESCRIPTOR, dir string, private bool) error {
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil || (owner.String() != sidSystem && owner.String() != sidAdministrators) {

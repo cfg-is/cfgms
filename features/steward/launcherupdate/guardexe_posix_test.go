@@ -29,33 +29,6 @@ func TestValidateGuardExe_PathShapes(t *testing.T) {
 	}
 }
 
-// trustedGuardExe writes a guard executable at root/versions/<rel> as the OS
-// would start it: every directory from versions/ down to it and the file
-// itself mode 0755 and owned by the test's uid.
-func trustedGuardExe(t *testing.T, root, rel string) string {
-	t.Helper()
-	exe := filepath.Join(root, "versions", rel)
-	writeFile(t, exe, []byte("guard"))
-	trustGuardExe(t, root, exe)
-	return exe
-}
-
-// trustGuardExe makes every directory from root/versions/ down to exe and exe
-// itself mode 0755, whatever the umask of the test run.
-func trustGuardExe(t *testing.T, root, exe string) {
-	t.Helper()
-	versions := filepath.Join(root, "versions")
-	for dir := filepath.Dir(exe); ; dir = filepath.Dir(dir) {
-		trustTestDir(t, dir)
-		if dir == versions || len(dir) <= len(versions) {
-			break
-		}
-	}
-	if err := os.Chmod(exe, 0o755); err != nil { //nolint:gosec // test: a guard executable is 0755
-		t.Fatal(err)
-	}
-}
-
 // TestCheckGuardExeTrusted: the OS starts the guard as root from its path,
 // also at boot, so every directory from <root>/versions/ down to it and the
 // executable must be owned by the effective uid, not writable by group or

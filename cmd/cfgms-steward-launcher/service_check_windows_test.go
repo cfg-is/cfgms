@@ -232,3 +232,25 @@ func TestRepairServiceRegistration_ErrorsOnConflict(t *testing.T) {
 	require.Error(t, err, "recreating an already-existing service must return an error, not silently succeed")
 	assert.Contains(t, err.Error(), "create service", "the error must identify the failed CreateService step")
 }
+
+// TestRunningAsService_GatesRepairOnTheStewardServiceName: the registration
+// self-repair acts only in a launcher the SCM started as CFGMSSteward (the
+// name ServiceMain receives first, any case). A launcher run under another
+// service name, as the real-service rollout tests do, or not as a service at
+// all, never touches the CFGMSSteward registration. The test never records
+// CFGMSSteward itself, so no repair ticker of another test can act on it.
+func TestRunningAsService_GatesRepairOnTheStewardServiceName(t *testing.T) {
+	steward, upper, other := "CFGMSSteward", "cfgmssteward", "CFGMSLauncherE2E_42_1"
+	assert.True(t, sameServiceName(&steward, launcherServiceName))
+	assert.True(t, sameServiceName(&upper, launcherServiceName), "service names ignore case")
+	assert.False(t, sameServiceName(&other, launcherServiceName), "a throwaway test service")
+	assert.False(t, sameServiceName(nil, launcherServiceName), "not started by the SCM")
+
+	saved := scmServiceName.Load()
+	t.Cleanup(func() { scmServiceName.Store(saved) })
+	recordSCMServiceName(nil)
+	assert.Equal(t, saved, scmServiceName.Load(), "no service name received: nothing recorded")
+	recordSCMServiceName([]string{other, "extra"})
+	assert.True(t, runningAsService(other))
+	assert.False(t, runningAsService(launcherServiceName))
+}

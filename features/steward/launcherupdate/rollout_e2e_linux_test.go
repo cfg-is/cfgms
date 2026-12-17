@@ -15,7 +15,7 @@ import (
 )
 
 // The systemd part of the end-to-end launcher rollout tests, whose shared
-// flow is in rollout_e2e_posix_test.go. The service is a throwaway unit in
+// flow is in rollout_e2e_test.go. The service is a throwaway unit in
 // /run/systemd/system defined like the production cfgms-steward.service
 // (cmd/steward/service/manager_linux.go): Type=simple, Restart=always,
 // RestartSec=10 and the default KillMode=control-group, so a restart stops
@@ -81,7 +81,7 @@ func (s systemdTestService) mainPID(t *testing.T) int {
 
 // requireExecutes hashes /proc/<pid>/exe, the file the process executes even
 // after another file was renamed over its path.
-func (s systemdTestService) requireExecutes(t *testing.T, pid int, fixedPath, want string) {
+func (s systemdTestService) requireExecutes(t *testing.T, pid int, fixedPath, want string, _ time.Time) {
 	t.Helper()
 	if got, err := FileSHA256(fixedPath); err != nil || got != want {
 		t.Fatalf("fixed path SHA-256 = %s, %v; want %s", got, err, want)

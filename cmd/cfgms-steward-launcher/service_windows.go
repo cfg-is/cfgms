@@ -24,9 +24,33 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
+	"sync/atomic"
 
 	"golang.org/x/sys/windows/svc"
 )
+
+// scmServiceName is the name the SCM started this process as: the first
+// argument of ServiceMain, which windowsServiceHandler.Execute records. It is
+// unset in a process the SCM did not start as a service.
+var scmServiceName atomic.Pointer[string]
+
+// recordSCMServiceName stores args[0], the service name, when there is one.
+func recordSCMServiceName(args []string) {
+	if len(args) > 0 {
+		name := args[0]
+		scmServiceName.Store(&name)
+	}
+}
+
+// runningAsService reports whether the SCM started this process as the
+// service name (service names ignore case).
+func runningAsService(name string) bool { return sameServiceName(scmServiceName.Load(), name) }
+
+// sameServiceName reports whether got names the service name.
+func sameServiceName(got *string, name string) bool {
+	return got != nil && strings.EqualFold(*got, name)
+}
 
 // tryRunAsService returns true after handing control to svc.Run; the
 // caller should treat that as "process is done." Returns false if
@@ -72,8 +96,11 @@ type windowsServiceHandler struct {
 	args []string
 }
 
-func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+func (h *windowsServiceHandler) Execute(args []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	// args[0] is the name the SCM started this service as; the service
+	// registration self-repair acts only for CFGMSSteward.
+	recordSCMServiceName(args)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

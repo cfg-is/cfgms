@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -35,8 +37,10 @@ import (
 //	<exe> cfgms-launcherupdate-test-helper service
 //	    a minimal Windows service started by the SCM
 //	<dir>\cfgms-steward.exe launcher-guard
-//	    a stand-in guard started by Task Scheduler: writes the SID it runs as
-//	    to <dir>\guard-ran.txt and waits for <dir>\guard-release
+//	    with a file guard-mode in <dir>: the test guard program in that mode
+//	    (runTestGuardProgram, realguard_test.go); without it a stand-in guard
+//	    started by Task Scheduler: writes the SID it runs as to
+//	    <dir>\guard-ran.txt and waits for <dir>\guard-release
 //
 // A normal `go test` run passes only -test.* flags, so none of these match.
 const (
@@ -46,18 +50,31 @@ const (
 	guardReleaseFile   = "guard-release"
 )
 
+// The file names of the steward and launcher in a real-mechanism test root
+// (realGuardPaths, installTestGuard), as in C:\Program Files\CFGMS.
+const (
+	testStewardFile  = guardHelperExeName
+	testLauncherFile = "cfgms-steward-launcher.exe"
+	testLauncherName = "cfgms-steward-launcher.exe"
+)
+
 // TestMain dispatches the helpers. It is a TestMain, not an init: the service
 // helper calls svc.Run, and the Service Control Manager calls back into Go on
 // a thread of its own. The Go runtime holds such a callback until package
 // initialization has finished, so svc.Run started from an init never reports
 // Running and the service stays START_PENDING. (The package's other TestMain,
-// in build_helpers_test.go, is built only off Windows.)
+// in build_helpers_test.go, is built only off Windows.) Both run the tests
+// through runWithBinDir; on Windows under the CI watchdog
+// (ci_watchdog_windows_test.go).
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == GuardSubcommand && isGuardHelperExe() {
+		if hasGuardMode() {
+			os.Exit(runTestGuardProgram())
+		}
 		os.Exit(runGuardHelper())
 	}
 	if len(os.Args) < 3 || os.Args[1] != helperSentinel {
-		os.Exit(m.Run())
+		os.Exit(runTestsWithWatchdog(m))
 	}
 	switch os.Args[2] {
 	case "sleep":
@@ -68,9 +85,104 @@ func TestMain(m *testing.M) {
 	os.Exit(2)
 }
 
+// runTestsWithWatchdog runs the tests (runWithBinDir) under the CI watchdog
+// (startCIWatchdog), which needs the flags parsed first.
+func runTestsWithWatchdog(m *testing.M) int {
+	flag.Parse()
+	stop := startCIWatchdog()
+	defer stop()
+	return runWithBinDir(m)
+}
+
 func isGuardHelperExe() bool {
 	exe, err := os.Executable()
 	return err == nil && strings.EqualFold(filepath.Base(exe), guardHelperExeName)
+}
+
+// hasGuardMode reports whether a guard-mode file sits next to this executable.
+func hasGuardMode() bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(filepath.Dir(exe), "guard-mode"))
+	return err == nil
+}
+
+// guardRunLine is the run record of the test guard program: the SID it runs
+// as and its parent PID.
+func guardRunLine() string {
+	sid := "unknown"
+	if u, err := user.Current(); err == nil {
+		sid = u.Uid
+	}
+	return fmt.Sprintf("sid=%s ppid=%d", sid, os.Getppid())
+}
+
+// realMechanismRoot returns a launcher root for the tests that hand a guard
+// executable to Task Scheduler: <long temp dir>\CFGMS, whose path passes the
+// guard path rules. Its cleanup removes it, retrying while a process the test
+// started (the guard, a service) still runs a file in it, before t.TempDir
+// removes the rest.
+func realMechanismRoot(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(longTempDir(t), "CFGMS")
+	mustNoError(t, os.Mkdir(root, 0o755))
+	t.Cleanup(func() { removeAllRetrying(t, root, time.Minute) })
+	mustNoError(t, validateWindowsGuardExe(root, filepath.Join(root, "versions", "test", testStewardFile)),
+		"the real-mechanism root must pass the guard path rules")
+	return root
+}
+
+// removeAllRetrying removes dir, retrying while Windows refuses to delete a
+// file a process still runs or holds open, for at most limit.
+func removeAllRetrying(t *testing.T, dir string, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		err := os.RemoveAll(dir)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			ciAnnotate(t, fmt.Sprintf("cleanup: remove %s: %v", dir, err))
+			t.Errorf("cleanup: remove %s: %v", dir, err)
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// guardTaskFile is the file next to the test guard program that names the
+// throwaway task it runs as (written by the test before Spawn).
+const guardTaskFile = "task"
+
+// realGuardRegistration is the guard's real task registration: the
+// throwaway task named in <root>\versions\test\task and the task definition
+// file under root.
+func realGuardRegistration(root string) GuardRegistration {
+	name, err := os.ReadFile(filepath.Join(root, "versions", "test", guardTaskFile)) // #nosec G304 -- test root
+	if err != nil {
+		return missingRegistration{err: err}
+	}
+	return windowsTaskRegistration{
+		taskName:       strings.TrimSpace(string(name)),
+		definitionPath: guardTaskDefinitionPath(Paths{Root: root}),
+	}
+}
+
+// missingRegistration is the registration of a test guard whose task file is
+// missing: removing it fails, so the test sees the setup error.
+type missingRegistration struct{ err error }
+
+func (r missingRegistration) Remove(context.Context) error {
+	return fmt.Errorf("test guard: no task name: %w", r.err)
+}
+
+// e2eServiceController is the e2e guard's service controller: the production
+// SCM controller (NewServiceController) for the throwaway service.
+func e2eServiceController(name string) ServiceController {
+	return windowsServiceController{name: name, stopTimeout: serviceStopTimeout, poll: servicePollEvery}
 }
 
 func runSleepHelper(args []string) int {
@@ -163,13 +275,14 @@ func runServiceHelper(args []string) int {
 }
 
 // requireElevated skips when the test process is not elevated: creating
-// services and SYSTEM scheduled tasks needs Administrator. The Windows CI leg
-// runs elevated, so there the tests always run.
+// services and SYSTEM scheduled tasks needs Administrator. With
+// CFGMS_REQUIRE_REAL_MECHANISM=1 it fails instead (skipRealMechanism), so a
+// CI leg that sets it cannot pass on skipped tests.
 func requireElevated(t *testing.T) {
 	t.Helper()
 	ciReportOnFailure(t)
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("skipping: needs Administrator to create a service or a SYSTEM scheduled task")
+		skipRealMechanism(t, "skipping: needs Administrator to create a service or a SYSTEM scheduled task")
 	}
 }
 

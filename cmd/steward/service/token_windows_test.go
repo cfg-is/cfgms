@@ -26,15 +26,40 @@ const (
 	sidEveryone           = "S-1-1-0"
 )
 
+// requireRealMechanismEnv, set to 1, makes requireElevatedToken fail where it
+// would skip, as it makes the launcherupdate real-mechanism tests fail: the
+// native Windows CI leg that runs this package sets it, so a runner without an
+// elevated token fails instead of passing on skipped tests.
+const requireRealMechanismEnv = "CFGMS_REQUIRE_REAL_MECHANISM"
+
+// realMechanismRequired reports whether requireRealMechanismEnv is "1".
+func realMechanismRequired() bool { return os.Getenv(requireRealMechanismEnv) == "1" }
+
 // requireElevatedToken skips t unless the test runs with an elevated
-// administrator token, as the installer and the native Windows CI runners do.
-// reason names what the test needs the elevation for and is appended to the
-// skip message. A UAC-filtered token holds Administrators as deny-only and
-// lacks privileges such as SeRestorePrivilege.
+// administrator token, as the installer and the native Windows CI runners do;
+// with realMechanismRequired it fails t instead. reason names what the test
+// needs the elevation for and is appended to the message. A UAC-filtered
+// token holds Administrators as deny-only and lacks privileges such as
+// SeRestorePrivilege.
 func requireElevatedToken(t *testing.T, reason string) {
 	t.Helper()
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated administrator: " + reason)
+	if windows.GetCurrentProcessToken().IsElevated() {
+		return
+	}
+	msg := "needs an elevated administrator: " + reason
+	if realMechanismRequired() {
+		t.Fatalf("%s (%s=1 requires the elevated tests to run)", msg, requireRealMechanismEnv)
+	}
+	t.Skip(msg)
+}
+
+// TestRealMechanismRequired: CFGMS_REQUIRE_REAL_MECHANISM=1, and only that
+// value, makes a missing elevation fail the elevated tests instead of skipping
+// them.
+func TestRealMechanismRequired(t *testing.T) {
+	for value, want := range map[string]bool{"1": true, "": false, "0": false, "true": false} {
+		t.Setenv(requireRealMechanismEnv, value)
+		assert.Equal(t, want, realMechanismRequired(), "%s=%q", requireRealMechanismEnv, value)
 	}
 }
 

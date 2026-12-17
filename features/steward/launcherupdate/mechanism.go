@@ -44,18 +44,18 @@ type ServiceController interface {
 // GuardSpawner starts `<stewardExe> launcher-guard` outside the steward
 // service, through a declared OS facility with fixed arguments (ADR-013
 // Amendment 1, point 6), so that the guard lives through the service restart
-// it performs. On Linux (a systemd unit enabled for boot) and macOS (a
-// LaunchDaemon in /Library/LaunchDaemons) the registration also starts the
-// guard at boot while the change is pending, and the guard removes it once no
-// change is pending (GuardRegistration). On Windows it is a scheduled task
-// without a trigger.
+// it performs. The registration (a systemd unit enabled for boot on Linux, a
+// LaunchDaemon in /Library/LaunchDaemons on macOS, a scheduled task with a
+// boot trigger on Windows) also starts the guard at boot while the change is
+// pending, and the guard removes it once no change is pending
+// (GuardRegistration).
 //
 // Preflight reports, without starting or changing anything, whether Spawn can
 // start a guard from stewardExe on this host: ErrUnsupported when the OS
 // mechanism is not built or its facility is missing, another error when
-// stewardExe is not a valid guard executable (on Linux and macOS also one
-// another account could replace, ErrUntrustedDir). Place and EnsureGuard call
-// it before they write anything.
+// stewardExe is not a valid guard executable (also one another account could
+// replace, ErrUntrustedDir, on every OS: checkGuardExeTrusted). Place and
+// EnsureGuard call it before they write anything.
 type GuardSpawner interface {
 	Preflight(stewardExe string) error
 	Spawn(ctx context.Context, stewardExe string) error
