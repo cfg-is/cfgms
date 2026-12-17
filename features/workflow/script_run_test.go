@@ -3,12 +3,15 @@
 package workflow
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 func runScript(version string, params ...script.ScriptParameter) *script.VersionedScript {
@@ -156,4 +159,45 @@ func TestCheckRunInputSteps_RefusesAnUndeclaredRunInput(t *testing.T) {
 
 func TestRunID_IsAReservedInputName(t *testing.T) {
 	assert.Error(t, ValidateInputSpecs([]InputSpec{{Name: "run_id", Type: InputTypeString}}))
+}
+
+// TestCheckMappedRunInputs: a calling workflow never maps a variable onto a run input of
+// the called workflow's script steps (event data and earlier steps set variables);
+// other mappings, and mappings onto a workflow without run inputs, are allowed.
+func TestCheckMappedRunInputs(t *testing.T) {
+	vw, err := BuildScriptRunWorkflow(runScript("1.0.0", script.ScriptParameter{Name: "zone", Type: "string"}))
+	require.NoError(t, err)
+	err = CheckMappedRunInputs(vw.Workflow, map[string]string{"targets": "webhook_devices", "param_zone": "webhook_zone",
+		"param_other": "x", "note": "webhook_note"})
+	ie, ok := AsInputsError(err)
+	require.True(t, ok, "%v", err)
+	var fields []string
+	for _, f := range ie.Fields {
+		fields = append(fields, f.Field)
+	}
+	assert.Equal(t, []string{"param_other", "param_zone", "targets"}, fields)
+	assert.NoError(t, CheckMappedRunInputs(vw.Workflow, map[string]string{"note": "webhook_note"}))
+	assert.NoError(t, CheckMappedRunInputs(Workflow{Name: "plain"}, map[string]string{"targets": "x"}))
+}
+
+// TestComposition_MappedRunInputRefused: a workflow step whose parameter mappings would
+// set the called one-step workflow's targets from a variable fails before the called
+// workflow starts.
+func TestComposition_MappedRunInputRefused(t *testing.T) {
+	vw, err := BuildScriptRunWorkflow(runScript("1.0.0"))
+	require.NoError(t, err)
+	engine := NewEngine(createTestFactory(), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
+	engine.SetWorkflowResolver(func(_ context.Context, _, name string) (*VersionedWorkflow, error) {
+		if name != vw.Name {
+			return nil, fmt.Errorf("workflow %q not found", name)
+		}
+		return vw, nil
+	})
+	outer := Workflow{Name: "outer", Steps: []Step{{Name: "call", Type: StepTypeWorkflow,
+		WorkflowCall: &WorkflowCallConfig{WorkflowName: vw.Name, ParameterMappings: map[string]string{"targets": "webhook_devices"}}}}}
+	execution, err := runEdited(engine, tenantContext("acme-corp"), outer, map[string]interface{}{"webhook_devices": "all"})
+	require.NoError(t, err)
+	done := waitForTerminal(t, engine, execution.ID)
+	assert.Equal(t, StatusFailed, done.Status)
+	assert.Contains(t, done.Error, "targets: is a run input of the called workflow")
 }

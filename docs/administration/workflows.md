@@ -398,6 +398,42 @@ status, per-device results and a Cancel run control. Runs a workflow started nam
 workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows.
 
+#### On a schedule or on an event
+
+A schedule or an event trigger of a library script is a [trigger](#workflow-triggers) of the
+same published one-step workflow, set up through the same trigger create
+(`POST /api/v1/triggers`, a tap, the set-up check that pins the published content). The
+trigger pins `script-run.<id>` at the script version and stores the devices and the
+parameter values as its `variables`: `targets` (a selector inside each run tenant) and
+`param_<name>` (literal values). Every fire runs that version with exactly those run
+inputs, in the trigger's tenants (its scope), on its owner's authority (or a bound
+grant's). Set-up refuses (`400 inputs_invalid`) stored inputs the version does not take: no
+`targets`, a `param_<name>` the script version does not declare, or a value that is not a
+literal, and a `targets` selector that names a tenant or does not parse. Only the stored
+variables set the run inputs: when the fire starts the pinned version, a webhook payload or
+header (even through the trigger's `payload_mapping`), a schedule's or SIEM event's field and
+the body of a run now named `targets` or `param_<name>` (or like any other run input its
+script steps read) are dropped, and the tenant comes only from the trigger's scope; other
+event data still reaches the run as variables. A workflow that calls another workflow (a
+workflow step, an error workflow or a component) cannot map one of its variables onto a run
+input of the called workflow's script steps: that step fails before the called workflow
+starts. Setting the trigger up decides who may start which version where; what a run may do
+comes from the version's permission list.
+
+Webhook triggers fire only through the controller's internal webhook handler, which has no
+external route yet (a product decision on event ingress is pending): an event sender outside
+the controller cannot reach one.
+
+- **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
+  <selector> [--param name=value ...] (--cron <expr> [--timezone <zone>] | --webhook-path
+  <path>)`. See [cfg workflow trigger](#cfg-workflow-trigger).
+- **Web UI:** in the script run panel, once the one-step workflow is published, Schedule
+  (a name, a cron expression and an optional time zone) or On event (a name, a webhook
+  path) creates the trigger with the target selector and parameter values the panel holds
+  (a tap). The panel lists the triggers of that workflow, with when they fire, the pinned
+  version and their status; manage them in the workflow's Schedule tab or with
+  `cfg workflow trigger`.
+
 ### cfg workflow promote-hv-role
 
 Promote a Hyper-V VM from standalone to Failover Cluster role by submitting the
@@ -457,7 +493,7 @@ cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controlle
 
 ### cfg workflow trigger
 
-List workflow triggers, show one, print its executions, disable or enable it, claim it, change its pinned version, scope or authority, and run it now, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
+List workflow triggers, show one, print its executions, disable or enable it, create one, claim it, change its pinned version, scope or authority, and run it now, through the `/api/v1/triggers` routes. The permission, assurance and presence-tap rules of those routes are in [Workflow Triggers](#workflow-triggers).
 
 ```bash
 cfg workflow trigger list [--attention owner_unknown|not_pinned|stopped|any] [--tenant <id>]
@@ -465,6 +501,7 @@ cfg workflow trigger show <id> [--tenant <id>]
 cfg workflow trigger executions <id> [--limit N] [--tenant <id>]
 cfg workflow trigger disable <id> [--tenant <id>]
 cfg workflow trigger enable <id> [--tenant <id>]
+cfg workflow trigger create <name> (--workflow <name> [--input name=value]... | --script <id> --target <selector> [--param name=value]...) --version <MAJOR.MINOR.PATCH> (--cron <expr> [--timezone <zone>] | --webhook-path <path>) [--scope own|clients | --tenants a,b] [--grant <grant-id>] [--description <text>] [--tenant <id>]
 cfg workflow trigger claim <id> --version <MAJOR.MINOR.PATCH> [--scope own|clients | --tenants a,b] [--grant <grant-id>] [--tenant <id>]
 cfg workflow trigger set <id> [--version <MAJOR.MINOR.PATCH>] [--scope own|clients | --tenants a,b] [--grant <grant-id> | --owner-authority] [--tenant <id>]
 cfg workflow trigger run <id> [--tenant <id>]
@@ -473,6 +510,8 @@ cfg workflow trigger run <id> [--tenant <id>]
 `<id>` is the trigger id, as printed in the ID column of `list`. An empty id, the id `.`, and an id that contains `/`, `\` or `..` are refused before a request is sent; `claim`, `set` and `run` also refuse an id that contains control or invisible formatting characters.
 
 **`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
+
+**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; see the note on webhook triggers in [On a schedule or on an event](#on-a-schedule-or-on-an-event)) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run.<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run.<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
 `--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped` or `any` is refused before a request is sent.
 
@@ -834,7 +873,7 @@ cfg workflow fanout-list
 
 ## Workflow Triggers
 
-A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
+A trigger starts a workflow later, on a schedule, on a webhook or on a SIEM event, with no one present. [`cfg workflow trigger`](#cfg-workflow-trigger) lists triggers (with their owner, pinned version, where they run and why one does not run), shows one, prints its executions, enables and disables it, creates a schedule or event trigger, claims it, changes its pinned version, scope or authority, and runs it now; the web console creates, edits, claims, enables, disables, deletes and runs triggers. Creating a trigger is done with `cfg workflow trigger create`, in the web console or through the API. Both use the `/api/v1/triggers` routes, which are gated by `trigger:create` (create), `trigger:update` (update and claim) and `trigger:manage` (every other route). `cfg workflow trigger enable` asks for a presence tap, as the Enable row of the table below requires; `cfg workflow trigger disable` does not.
 
 A trigger is a persistent way to run a workflow, so the controller holds trigger changes to the same bar as running the workflow once:
 

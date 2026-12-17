@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
@@ -280,17 +281,66 @@ func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigg
 }
 
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
-// trigger's tenant, whose publication verifies now; for a grant authority it must also
-// be approved for automation.
+// trigger's tenant, whose publication verifies now, and whose run inputs the trigger's
+// variables hold (checkTriggerRunInputs); for a grant authority it must also be approved
+// for automation.
 func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Trigger) error {
 	vw, err := a.loadPinnedVersion(ctx, t)
 	if err != nil {
+		return err
+	}
+	if err := checkTriggerRunInputs(t, vw); err != nil {
 		return err
 	}
 	if t.EffectiveAuthorityKind() != trigger.AuthorityGrant {
 		return nil
 	}
 	return a.checkApprovedForAutomation(ctx, t, vw)
+}
+
+// checkTriggerRunInputs refuses a trigger of a version whose script steps read run inputs
+// (a script's one-step workflow) when its stored variables are not run inputs the engine
+// admits at start: the required targets missing, a param_<name> the script version does
+// not declare, or a value that is not a literal. Only the stored variables set these
+// inputs at a fire (the event data never does), so a trigger the engine would refuse at
+// every fire is refused at set-up. A version whose script steps read no run inputs is not
+// checked here.
+func checkTriggerRunInputs(t *trigger.Trigger, vw *workflow.VersionedWorkflow) error {
+	if workflow.RunInputSnapshot(vw.Workflow, nil) == nil {
+		return nil
+	}
+	resolved, err := vw.ResolveInputs(t.Variables)
+	if err == nil {
+		err = workflow.CheckRunInputs(vw.Workflow, resolved)
+	}
+	if err == nil {
+		err = checkTriggerTargets(vw.Workflow, resolved)
+	}
+	if err != nil {
+		return trigger.NewSetupError(trigger.ErrSetupInvalid, "inputs_invalid", err.Error())
+	}
+	return nil
+}
+
+// checkTriggerTargets parses each stored device selector a script step reads with the
+// parser the step uses (selector.Parse) and refuses one that does not parse or names a
+// tenant: a step selects devices inside its run tenant only, and refuses both at run.
+func checkTriggerTargets(w workflow.Workflow, values map[string]interface{}) error {
+	var bad []workflow.InputFieldError
+	for _, name := range workflow.RunTargetInputs(w) {
+		expr, _ := values[name].(string)
+		_, tenantPath, err := selector.Parse(expr)
+		switch {
+		case err != nil:
+			bad = append(bad, workflow.InputFieldError{Field: name, Message: "is not a device selector"})
+		case tenantPath != "":
+			bad = append(bad, workflow.InputFieldError{Field: name, Message: "names a tenant; it selects devices inside each run tenant only"})
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	return &workflow.InputsError{Fields: bad}
 }
 
 // loadPinnedVersion loads the exact pinned version from the trigger's tenant store,

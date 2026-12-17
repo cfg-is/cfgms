@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
@@ -121,4 +122,27 @@ func TestFirer_GrantTriggerWithoutStarterIsRefused(t *testing.T) {
 	owner := &Trigger{ID: "o", TenantID: "msp-a", WorkflowName: "w"}
 	_, err = f.Fire(context.Background(), owner, nil)
 	require.NoError(t, err, "the same plan starts an owner-authority trigger")
+}
+
+// TestWithoutRunInputs: the event data of a fire never sets a run input of a script's
+// one-step workflow (its targets or a param_<name>, declared or not); every other key of
+// the data is kept, and a workflow whose script steps read no run inputs keeps all of it.
+func TestWithoutRunInputs(t *testing.T) {
+	v, err := script.ParseVersion("1.0.0")
+	require.NoError(t, err)
+	vw, err := workflow.BuildScriptRunWorkflow(&script.VersionedScript{Metadata: &script.ScriptMetadata{
+		ID: "probe", Version: v, Parameters: []script.ScriptParameter{{Name: "zone", Type: "string"}},
+	}})
+	require.NoError(t, err)
+	event := func() map[string]interface{} {
+		return map[string]interface{}{
+			"targets": "all", "param_zone": "us", "param_other": "x",
+			"webhook_ticket": "T-1", "trigger_type": "webhook", "header_x_event": "opened",
+		}
+	}
+	assert.Equal(t, map[string]interface{}{"webhook_ticket": "T-1", "trigger_type": "webhook", "header_x_event": "opened"},
+		withoutRunInputs(vw.Workflow, event()))
+	assert.Equal(t, event(), withoutRunInputs(delayVersion(t, "plain", time.Millisecond).Workflow, event()),
+		"a workflow without run inputs keeps the event data")
+	assert.Empty(t, withoutRunInputs(vw.Workflow, map[string]interface{}{}))
 }

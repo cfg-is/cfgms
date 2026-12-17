@@ -179,6 +179,17 @@ function scopeAuthorityOf(trigger: Record<string, unknown>): ScopeAuthority {
   }
 }
 
+/* What an edit sends back as it was read: the stored inputs, schedule and webhook. */
+interface StoredParts {
+  variables?: Record<string, unknown>
+  schedule?: Record<string, unknown>
+  webhook?: Record<string, unknown>
+}
+
+function objectOrUndefined(v: unknown): Record<string, unknown> | undefined {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+}
+
 interface TriggerForm {
   name: string
   type: string
@@ -231,6 +242,8 @@ export default function TriggerPanel({
       : allTriggers.filter((t) => t.workflow_name === workflowName)
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
+  // What an edit sends back as it was read: the stored inputs and the schedule's time zone.
+  const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
   const [submitting, setSubmitting] = useState(false)
@@ -366,12 +379,20 @@ export default function TriggerPanel({
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
+      // An update replaces the trigger: the stored schedule and webhook go back whole (time
+      // zone, authentication, allowed IPs, methods, validation, rate limit and enabled as
+      // stored), with only the expression or path the form edits; the stored inputs go back
+      // unchanged. Only a new schedule or webhook is enabled by default.
+      const stored = isEdit ? editingStored.current : {}
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
-        body.schedule = { cron_expression: form.scheduleExpression.trim() }
+        const cron = form.scheduleExpression.trim()
+        body.schedule = stored.schedule ? { ...stored.schedule, cron_expression: cron } : { cron_expression: cron, enabled: true }
       }
       if (form.type === 'webhook' && form.webhookPath.trim()) {
-        body.webhook = { path: form.webhookPath.trim() }
+        const path = form.webhookPath.trim()
+        body.webhook = stored.webhook ? { ...stored.webhook, path } : { path, enabled: true }
       }
+      if (stored.variables !== undefined) body.variables = stored.variables
 
       await saveTrigger(isEdit ? editingTriggerId : null, body)
       closeForm()
@@ -469,6 +490,11 @@ export default function TriggerPanel({
       const trigger = (await response.json()) as Record<string, unknown>
       const sched = trigger.schedule as Record<string, unknown> | null | undefined
       const wh = trigger.webhook as Record<string, unknown> | null | undefined
+      editingStored.current = {
+        variables: objectOrUndefined(trigger.variables),
+        schedule: objectOrUndefined(sched),
+        webhook: objectOrUndefined(wh),
+      }
       setForm({
         name: String(trigger.name ?? ''),
         type: String(trigger.type ?? 'manual'),
@@ -682,6 +708,12 @@ export default function TriggerPanel({
                   data-testid="trigger-webhook-path-input"
                 />
               </div>
+            )}
+            {form.type === 'webhook' && (
+              <span className="mut" data-testid="trigger-webhook-note">
+                A webhook trigger fires only through the controller&apos;s internal webhook handler, which has
+                no external route yet.
+              </span>
             )}
           </div>
           <div className="wf-form-actions">

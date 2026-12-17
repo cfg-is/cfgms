@@ -15,7 +15,8 @@
  * run inputs (one tap), waits for the execution to name its run, and RunDetail
  * then renders the run's status and per-device jobs from GET /api/v1/runs/{run_id}
  * and GET /api/v1/runs/{run_id}/jobs, with cancel. Publishing and running are
- * separate acts.
+ * separate acts. Schedule and On event (ScriptTriggerPanel) set up a trigger of the
+ * same published workflow version with the same targets and parameter values.
  *
  * Security A9.1: script names, params, run/job output, and status strings are
  * untrusted-origin data — rendered as JSX text nodes only, never
@@ -46,6 +47,7 @@ import {
 } from '../fleet/signAction.ts'
 import { RunError } from '../workflow/runInputs.ts'
 import RunDetail from './RunDetail.tsx'
+import ScriptTriggerPanel from './ScriptTriggerPanel.tsx'
 import {
   awaitScriptRunId,
   formatScriptVersion,
@@ -125,6 +127,10 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [params, setParams] = useState<Record<string, string>>(() =>
     Object.fromEntries(script.parameters.map((p) => [p.name, '']))
   )
+  // The parameter values given, trimmed: a run's inputs and a trigger's stored inputs.
+  const activeParams = Object.fromEntries(
+    Object.entries(params).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()])
+  )
 
   const [resolving, setResolving] = useState(false)
   const [resolveError, setResolveError] = useState<string | null>(null)
@@ -192,9 +198,6 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       return
     }
     setRunError(null)
-    const activeParams = Object.fromEntries(
-      Object.entries(params).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()])
-    )
     setConfirm({
       targetCount: resolvedCount,
       selector: selector.trim(),
@@ -456,6 +459,10 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               </div>
             ))}
           </div>
+        )}
+
+        {mode === 'script' && runWorkflow !== null && runWorkflowPublished && (
+          <ScriptTriggerPanel runWorkflow={runWorkflow} selector={selector.trim()} params={activeParams} />
         )}
 
         <div className="cfg-push-actions">
