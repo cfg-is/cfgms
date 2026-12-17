@@ -16,9 +16,12 @@
 //	POST /api/v1/web/passkey/enroll-key/finish
 //
 // Approving a key mints no bearer credential: the key is public and its private half
-// stays on the agent host. The signed enrollment request names the account it is for,
-// and the create call refuses it for any other username, so an administrator who sees
-// a request meant for another account (in another tenant) cannot approve it.
+// stays on the agent host. The signed enrollment request names the account it is for
+// and the tenant (or root scope) that account is to be in. The create call refuses it
+// for any other username, and the approval refuses it for an account, as the write
+// leaves it, in any other tenant or scope, so an administrator who sees a request meant
+// for another tenant cannot approve it there, even by creating the same username in
+// their own tenant. A version 1 request, which names no tenant, is refused.
 //
 // The registration routes are public (base router, no session; the router-level
 // auth-defense middleware rate limits them). The approved key on the account record
@@ -65,6 +68,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -99,6 +103,12 @@ type approvedEnrollmentKey struct {
 	ApprovedAt   time.Time `json:"approved_at"`
 	ApprovedBy   string    `json:"approved_by"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	// TenantID and RootScope are the scope the approved request named. An approval
+	// authorizes only while they name the account's current tenant (or root scope), so
+	// an approval recorded without them (from a version 1 request) or one left on an
+	// account that moved since authorizes nothing.
+	TenantID  string `json:"tenant_id,omitempty"`
+	RootScope bool   `json:"root_scope,omitempty"`
 }
 
 // newApprovedEnrollmentKey records req, approved by approvedBy at now and valid for ttl.
@@ -110,6 +120,8 @@ func newApprovedEnrollmentKey(req *softauthn.EnrollmentRequest, approvedBy strin
 		ApprovedAt:   now.UTC(),
 		ApprovedBy:   approvedBy,
 		ExpiresAt:    now.UTC().Add(ttl),
+		TenantID:     req.TenantID,
+		RootScope:    req.RootScope,
 	}
 }
 
@@ -119,9 +131,11 @@ func (k *approvedEnrollmentKey) expired(now time.Time) bool {
 	return k.ExpiresAt.IsZero() || !now.Before(k.ExpiresAt)
 }
 
-// authorizes reports whether k is an unexpired approval of credID at now.
-func (k *approvedEnrollmentKey) authorizes(credID []byte, now time.Time) bool {
-	return k != nil && !k.expired(now) && bytes.Equal(k.CredentialID, credID)
+// authorizes reports whether k is an unexpired approval of credID at now that names
+// acct's current tenant, or root scope.
+func (k *approvedEnrollmentKey) authorizes(acct *account, credID []byte, now time.Time) bool {
+	return k != nil && !k.expired(now) && bytes.Equal(k.CredentialID, credID) &&
+		scopeNamesAccount(k.TenantID, k.RootScope, acct)
 }
 
 // credentialIDString is the base64url form of the approved credential ID.
@@ -211,17 +225,39 @@ func (k *approvedEnrollmentKey) info() *EnrollmentKeyInfo {
 	}
 }
 
+// Error codes of the enrollment-request checks that the tenant binding added.
+const (
+	// errCodeEnrollmentRequestVersion refuses a version 1 request (made by an older
+	// cfg), which names no tenant.
+	errCodeEnrollmentRequestVersion = "ENROLLMENT_REQUEST_VERSION"
+	// errCodeEnrollmentRequestWrongTenant refuses a request whose tenant (or root
+	// scope) is not the account's, as the write leaves it.
+	errCodeEnrollmentRequestWrongTenant = "ENROLLMENT_REQUEST_WRONG_TENANT"
+	// errCodeEnrollmentRequestScopeChange refuses a write that would approve a request
+	// and move the account to another tenant or scope at once: the request would then be
+	// checked against the tenant the same write chose, which may be the request's own.
+	errCodeEnrollmentRequestScopeChange = "ENROLLMENT_REQUEST_SCOPE_CHANGE"
+)
+
 // parseAccountEnrollmentRequest checks the enrollment request of a create-account body
 // for the account named username. It returns nil, true when the body carries none. It
-// writes the refusal and returns false for a request that does not verify, for a
-// controller with no WebAuthn relying party, for a request bound to another relying
-// party and for a request made for another account. The messages never echo the input.
-// It runs with the body validation, before any store read.
+// writes the refusal and returns false for a version 1 request, for a request that does
+// not verify, for a controller with no WebAuthn relying party, for a request bound to
+// another relying party and for a request made for another account. The messages never
+// echo the input. It runs with the body validation, before any store read. The tenant
+// the request names is checked later, against the account as the write leaves it
+// (approveEnrollmentKey).
 func (s *Server) parseAccountEnrollmentRequest(w http.ResponseWriter, text, username string) (*softauthn.EnrollmentRequest, bool) {
 	if text == "" {
 		return nil, true
 	}
 	parsed, err := softauthn.ParseEnrollmentRequest(text)
+	if errors.Is(err, softauthn.ErrEnrollmentRequestVersion) {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"The enrollment request was made by an older cfg and names no tenant; make a new request with a current cfg "+
+				"('cfg authenticator request')", errCodeEnrollmentRequestVersion)
+		return nil, false
+	}
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid enrollment request", "INVALID_ENROLLMENT_REQUEST")
 		return nil, false
@@ -306,13 +342,31 @@ func accountScopeMoved(existing, acct *account) bool {
 }
 
 // approveEnrollmentKey records parsed as the approved key of acct, the record about to
-// be written over existing (nil for a new account), or writes the 409 that refuses it.
-// The request names this account (parseAccountEnrollmentRequest), so an approval binds
-// the key to one username and needs no cross-account check. A re-key (a reset with a
-// request, on POST or PUT) must not approve a credential the account holds before the
-// reset: the reset exists to retire that credential, so the agent creates a new
-// authenticator and its request.
+// be written over existing (nil for a new account), or writes the refusal. The request
+// names this account (parseAccountEnrollmentRequest), and it must name acct's tenant,
+// or root scope for a root-scope account, as this write leaves them: on create the
+// body's scope (or the caller's own tenant), on an upsert or PUT the existing record. An
+// upsert that would also move the account to another tenant or scope is 409
+// ENROLLMENT_REQUEST_SCOPE_CHANGE, because the tenant it is checked against would be
+// the one the same write chose. A mismatch is 400 ENROLLMENT_REQUEST_WRONG_TENANT,
+// naming neither tenant. It runs after every
+// authorization check (decideAccountEnrollment), so a caller outside the account's
+// scope gets that check's refusal, not this one. A re-key (a reset with a request, on
+// POST or PUT) must not approve a credential the account holds before the reset: the
+// reset exists to retire that credential, so the agent creates a new authenticator and
+// its request.
 func (s *Server) approveEnrollmentKey(w http.ResponseWriter, acct, existing *account, parsed *softauthn.EnrollmentRequest, approvedBy string) bool {
+	if existing != nil && accountScopeMoved(existing, acct) {
+		s.writeErrorResponse(w, http.StatusConflict,
+			"An enrollment request cannot be approved in the write that moves the account to another tenant or scope; move the account first",
+			errCodeEnrollmentRequestScopeChange)
+		return false
+	}
+	if !enrollmentRequestScopeMatches(parsed, acct) {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"The enrollment request was made for an account in a different tenant", errCodeEnrollmentRequestWrongTenant)
+		return false
+	}
 	if len(acct.Credentials) > 0 {
 		s.writeErrorResponse(w, http.StatusConflict,
 			"The account already holds a passkey; reset its credentials to enroll another", "ALREADY_ENROLLED")
@@ -331,6 +385,21 @@ func (s *Server) approveEnrollmentKey(w http.ResponseWriter, acct, existing *acc
 	}
 	acct.ApprovedKey = newApprovedEnrollmentKey(parsed, approvedBy, time.Now(), s.cfg.Registration.GetEnrollmentLinkTTL())
 	return true
+}
+
+// enrollmentRequestScopeMatches reports whether the tenant binding of req is acct's:
+// root scope for a root-scope account, otherwise exactly its tenant ID.
+func enrollmentRequestScopeMatches(req *softauthn.EnrollmentRequest, acct *account) bool {
+	return scopeNamesAccount(req.TenantID, req.RootScope, acct)
+}
+
+// scopeNamesAccount reports whether a request scope (tenantID, or rootScope) is acct's:
+// root scope only for a root-scope account, otherwise its own non-empty tenant.
+func scopeNamesAccount(tenantID string, rootScope bool, acct *account) bool {
+	if rootScope || acct.RootScope {
+		return rootScope && acct.RootScope
+	}
+	return tenantID != "" && tenantID == acct.TenantID
 }
 
 // neutraliseEnrollmentLink keeps a link the existing record had but marks it revoked,
@@ -374,13 +443,19 @@ func (s *Server) applyEnrollmentLinkRule(w http.ResponseWriter, acct, existing *
 // fingerprint of a pending key the write carried forward; and the fingerprint of a
 // pending key it replaced, by a new approval or by nothing (a move to another scope). A
 // link never replaces one: decideAccountEnrollment gives an account with a pending key
-// no link. The key names avoid the
-// audit redactor's deny-list terms; fingerprints are public.
+// no link. An approval also records the tenant binding the request named
+// (request_tenant_id, or request_root_scope true), which the approval matched to the
+// account's. The key names avoid the audit redactor's deny-list terms; fingerprints and
+// tenant IDs are not secret.
 func addEnrollmentKeyAudit(details map[string]interface{}, acct, existing *account, req *softauthn.EnrollmentRequest) map[string]interface{} {
 	approved := approvedKeyOf(acct, req)
 	details["enrollment_key_approved"] = approved != nil
 	if approved != nil {
 		details["key_fingerprint"] = approved.Fingerprint
+		details["request_root_scope"] = req.RootScope
+		if !req.RootScope {
+			details["request_tenant_id"] = req.TenantID
+		}
 	}
 	// Without a new approval, the only key acct can hold is the one carried forward.
 	carried := approved == nil && acct.ApprovedKey != nil
@@ -532,10 +607,10 @@ func (s *Server) parseEnrollKeyRequest(w http.ResponseWriter, r *http.Request) (
 
 // approvesEnrollmentKey reports whether acct may still enroll under the approved key
 // credID at now: it is enabled, holds no credential yet and its unexpired approval names
-// credID.
+// credID and the account's current tenant (or root scope).
 func (acct *account) approvesEnrollmentKey(credID []byte, now time.Time) bool {
 	return acct != nil && !acct.Disabled && len(acct.Credentials) == 0 &&
-		acct.ApprovedKey.authorizes(credID, now)
+		acct.ApprovedKey.authorizes(acct, credID, now)
 }
 
 // writeEnrollmentKeyNotApproved is the one answer for a request that no usable approval
@@ -598,6 +673,16 @@ func (s *Server) handleEnrollKeyBegin(w http.ResponseWriter, r *http.Request) {
 		s.releaseEnrollKeyReservation(r.Context(), slot)
 		return
 	}
+	body, err := withEnrollKeyScope(creation, acct)
+	if err != nil {
+		s.releaseEnrollKeyReservation(r.Context(), slot)
+		s.logger.Error("Enroll-key registration options could not be encoded",
+			"account_id", logging.SanitizeLogValue(acct.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError,
+			"Failed to begin WebAuthn registration", "WEBAUTHN_BEGIN_ERROR")
+		return
+	}
 	if out := s.storeEnrollKeySession(r.Context(), req.ceremonyID, &webAuthnPendingSession{
 		data:          *sessionData,
 		expires:       time.Now().Add(webAuthnSessionTTL),
@@ -609,7 +694,44 @@ func (s *Server) handleEnrollKeyBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logger.Info("Approved-key enrollment ceremony started",
 		"account_id", logging.SanitizeLogValue(acct.ID))
-	s.writeResponse(w, http.StatusOK, creation)
+	s.writeResponse(w, http.StatusOK, body)
+}
+
+// enrollKeyScope is the "cfgmsEnrollment" member of the enroll-key begin options: the
+// tenant of the account the approval is for, or root scope. The agent shows it before it
+// registers and refuses a scope other than the one its request named; that agent-side
+// check is a second one, the controller's approval check is the gate
+// (approveEnrollmentKey).
+//
+// The route is public, and this tells a caller the tenant of the account. It answers
+// only a begin that an unexpired approval of the exact credential ID authorizes, and
+// that approval was refused unless the account is in the tenant the signed enrollment
+// request names, so it says nothing that the public request did not already say.
+type enrollKeyScope struct {
+	TenantID  string `json:"tenant_id,omitempty"`
+	RootScope bool   `json:"root_scope,omitempty"`
+}
+
+// withEnrollKeyScope returns the creation options object with one extra top-level
+// member, "cfgmsEnrollment", the scope of acct. A browser-style consumer ignores unknown
+// members.
+func withEnrollKeyScope(creation any, acct *account) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(creation)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	scope := enrollKeyScope{RootScope: acct.RootScope}
+	if !acct.RootScope {
+		scope.TenantID = acct.TenantID
+	}
+	if body["cfgmsEnrollment"], err = json.Marshal(scope); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // writeEnrollKeyBeginRefused answers a begin the ceremony caps or stores refused. The
@@ -647,7 +769,8 @@ func (s *Server) takeEnrollKeyCeremony(w http.ResponseWriter, r *http.Request, r
 }
 
 // loadApprovedAccount reads the account with id from the durable store and requires its
-// unexpired approval to still name credID and the account to be enabled. It answers with
+// unexpired approval to still name credID and the account's current scope, and the
+// account to be enabled. It answers with
 // status (401 at the start of finish, 410 when the approval went away or expired since)
 // and returns ok == false otherwise.
 func (s *Server) loadApprovedAccount(w http.ResponseWriter, r *http.Request, id string, credID []byte, status int) (*account, bool) {
@@ -659,7 +782,7 @@ func (s *Server) loadApprovedAccount(w http.ResponseWriter, r *http.Request, id 
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to verify account state", "STORE_ERROR")
 		return nil, false
 	}
-	if acct == nil || acct.Disabled || !acct.ApprovedKey.authorizes(credID, time.Now()) {
+	if acct == nil || acct.Disabled || !acct.ApprovedKey.authorizes(acct, credID, time.Now()) {
 		s.writeEnrollmentKeyNotApproved(w, status)
 		return nil, false
 	}

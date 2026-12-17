@@ -985,19 +985,38 @@ cfg account create --username alice --tenant-id acme-corp
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--username` | — | Account username (required, unless `--enrollment-request` or `--enrollment-request-file` is given: it is then taken from the request, and a different value is refused) |
-| `--tenant-id` | — | Scope account to this tenant |
-| `--root-scope` | false | Grant cross-tenant root scope (mutually exclusive with `--tenant-id`) |
+| `--tenant-id` | — | Scope account to this tenant. With an enrollment request it may be left out: it is then taken from the request, and a different value is refused before anything is sent |
+| `--root-scope` | false | Grant cross-tenant root scope (mutually exclusive with `--tenant-id`). With an enrollment request it may be left out: it is then taken from the request, and it is refused for a request made for a tenant |
 | `--permission` | — | Permission to grant (repeatable) |
-| `--enrollment-request` | — | An agent's enrollment request (`CFGMS-ENROLL-1....`, from `cfg authenticator request`). Approves its public key on the account instead of issuing an enrollment link |
+| `--enrollment-request` | — | An agent's enrollment request (`CFGMS-ENROLL-2....`, from `cfg authenticator request`). Approves its public key on the account instead of issuing an enrollment link. The request names the account and its tenant (or root scope); the controller approves it only for that account in that tenant |
 | `--enrollment-request-file` | — | Read the enrollment request from this file (`-` for standard input); not combined with `--enrollment-request` |
 | `--enroll-authenticator` | — | Same host as the agent: the name of a local software authenticator (`cfg authenticator create`). In one process `cfg` builds its enrollment request in memory, creates the account with the key approved, sets the account's software-authenticator flag and registers the authenticator. Needs `--username` and `--tenant-id` (or `--root-scope`, for a TPM-held authenticator only); not combined with an enrollment request or `--reset-credentials`. See [Admin and agent on the same host](agent-onboarding.md#admin-and-agent-on-the-same-host) |
 | `--reset-credentials` | false | Valid only with an enrollment request (`--enrollment-request` or `--enrollment-request-file`): re-keys an existing agent account. It approves the request's key, removes the account's passkeys, ends its web sessions and clears its software-authenticator flag, so the full re-key is `cfg authenticator request` on the agent host, this command, `cfg account software-authenticator <username> --enabled=true` by a root-scope operator (presence tap), then `cfg authenticator enroll` on the agent host. Without a request it is refused; reset a person account with `cfg account update <username> --reset-credentials` |
 | `--json` | false | Output as JSON (includes the enrollment link for a person account; for an agent account, the approved key's fingerprint as `enrollment_key`) |
 | `--url` | env/bundle | Override controller URL |
 
-With an enrollment request, `cfg` shows the request's fingerprint before it sends
-anything; compare it with the fingerprint `cfg authenticator request` showed on the
-agent host, which guards against a key swapped in transit. The output shows the
+With an enrollment request, `cfg` shows the request's fingerprint and tenant before it
+sends anything; compare the fingerprint with the one `cfg authenticator request` showed
+on the agent host, which guards against a key swapped in transit. Refusals of the
+request:
+
+- a request made by an older `cfg` (`CFGMS-ENROLL-1....`) names no tenant: `cfg`
+  refuses it before sending, and the controller answers it with
+  `400 ENROLLMENT_REQUEST_VERSION`. Make a new request on the agent host with a current
+  `cfg`;
+- a request made for another tenant (or for root scope when the account is
+  tenant-scoped, or the reverse): the controller refuses it with
+  `400 ENROLLMENT_REQUEST_WRONG_TENANT` and writes nothing. The message names neither
+  tenant;
+- a request given together with a `--tenant-id` or `--root-scope` that would move an
+  existing account to another tenant or scope: the controller refuses it with
+  `409 ENROLLMENT_REQUEST_SCOPE_CHANGE` and writes nothing. A key is never approved in
+  the write that moves the account; leave the flags out to keep the account where it is;
+- `400 ENROLLMENT_REQUEST_WRONG_ACCOUNT`, `400 ENROLLMENT_REQUEST_WRONG_CONTROLLER` and
+  `400 INVALID_ENROLLMENT_REQUEST`: a request made for another username or controller,
+  or one that does not verify.
+
+The output shows the
 approved key's fingerprint (`enrollment_key`). `cfg account get <username>` shows a
 pending approved key with its fingerprint and expiry. With `--reset-credentials` the
 request must come from a new authenticator: a request for a passkey the account holds
@@ -1122,7 +1141,8 @@ steps, in this order:
 
 1. on the agent host, a new authenticator and its request:
    `cfg authenticator create <new-name> --url <controller-url> --ca-cert <controller-ca.pem>` and
-   `cfg authenticator request <new-name> --account <username> --output <file>`;
+   `cfg authenticator request <new-name> --account <username> --tenant-id <its tenant> --output <file>`
+   (`--root-scope` instead of `--tenant-id` for a root agent account);
 2. `cfg account create --username <username> --enrollment-request-file <file> --reset-credentials`
    (presence tap), which removes the account's passkeys and clears its
    software-authenticator flag;
@@ -1325,7 +1345,7 @@ here as they ship.
 cfg authenticator create <name> --url <controller URL> [--rp-id <id>] [--origin <origin>] [--ca-cert <file>] [--label <text>] [--key-provider platform|store|tpm]
 cfg authenticator list [--json]
 cfg authenticator delete <name> [--force]
-cfg authenticator request <name> --account <username> [--output <path>] [--json]
+cfg authenticator request <name> --account <username> (--tenant-id <tenant> | --root-scope) [--output <path>] [--json]
 cfg authenticator enroll <name>
 cfg webauthn register --username <user> --authenticator <name> [--label <text>]
 ```
@@ -1403,22 +1423,31 @@ refuses the registration with `TPM_ATTESTATION_REQUIRED`, the account requires a
 TPM-held key: create a new authenticator with `--key-provider tpm` on a host with a
 TPM and register that one instead.
 
-- **`cfg authenticator request <name> --account <username>`** makes the
-  authenticator's enrollment request: its public key and credential ID for the named
-  account, signed by that key (`CFGMS-ENROLL-1....`). It holds nothing secret and may
-  travel by any channel. `--account` must be a controller account username (3-64
-  characters: alphanumerics, `.`, `_`, `-`, starting with an alphanumeric); any other
-  name is refused before anything is built. It prints the request and its fingerprint
-  (`XXXX-XXXX-XXXX-XXXX`); `--output <path>` writes the request to a file and prints
-  only the fingerprint and the path. `--json` prints one object with the request text
-  and its fingerprint, also when `--output` is given (the object then names the file as
-  `output_file`). The administrator passes the
-  request to `cfg account create --enrollment-request` (or
-  `--enrollment-request-file`) and compares the fingerprint `cfg` shows with this one.
-  The controller stores the approved key on the account and issues no enrollment link.
+- **`cfg authenticator request <name> --account <username> --tenant-id <tenant>`**
+  makes the authenticator's enrollment request: its public key and credential ID for the
+  named account in the named tenant, signed by that key (`CFGMS-ENROLL-2....`). It holds
+  nothing secret and may travel by any channel. `--account` must be a controller account
+  username (3-64 characters: alphanumerics, `.`, `_`, `-`, starting with an
+  alphanumeric); any other name is refused before anything is built. Exactly one of
+  `--tenant-id <tenant>` (1-128 characters of printable ASCII without whitespace) and
+  `--root-scope` (a root agent account) is required. The account and tenant are kept in
+  the authenticator's record for `enroll`. It prints the request, its fingerprint
+  (`XXXX-XXXX-XXXX-XXXX`) and the tenant (`Tenant: <tenant>` or `Tenant: root scope`);
+  `--output <path>` writes only the request text to a file and prints the fingerprint,
+  the tenant and the path. `--json` prints one object with `account`, `tenant_id` (or
+  `root_scope: true`), `authenticator`, `credential_id`, `fingerprint` and the request
+  text as `enrollment_request`, also when `--output` is given (the object then names the
+  file as `output_file`). The administrator passes the request to
+  `cfg account create --enrollment-request` (or `--enrollment-request-file`) and
+  compares the fingerprint `cfg` shows with this one. The controller approves the key
+  only for that account in that tenant, stores the approved key on the account and
+  issues no enrollment link.
 - **`cfg authenticator enroll <name>`** registers the authenticator on the account
   that approved its key, in a live WebAuthn ceremony with a fresh controller
-  challenge. It needs no link or token. The controller accepts only the approved key;
+  challenge. It needs no link or token. Before the authenticator answers the
+  controller's options, `enroll` prints the account and the tenant (or root scope) the
+  controller reports for the approval, and refuses to register when that is not the
+  tenant the record's request was made for, or when the controller reports none. The controller accepts only the approved key;
   a different key is refused, and a refused attempt does not use up the approval. The
   approval is single use and expires after the controller's enrollment link TTL
   (`registration.enrollment_link_ttl`). `enroll` verifies the controller with the

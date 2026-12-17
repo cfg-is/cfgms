@@ -13,12 +13,16 @@ import { AuthProvider } from '../auth/AuthContext.tsx'
 import AccountsView from './AccountsView.tsx'
 import { withSessionProbe } from '../test/sessionProbe.ts'
 import {
-  VECTOR_FINGERPRINT,
-  VECTOR_TEXT,
+  PREFIX_V1,
+  buildRequest,
+  newAgentRequest,
   newTestSigner,
   payloadFields,
   signedRequest,
 } from './enrollmentRequest.testdata.ts'
+
+// A version 2 request for account agent-01 in tenant-a, signed at test time.
+const { text: VECTOR_TEXT, fingerprint: VECTOR_FINGERPRINT } = await newAgentRequest()
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -2035,6 +2039,132 @@ describe('AccountsView — agent enrollment request', () => {
     expect(screen.queryByTestId('account-enrollment-request-mismatch')).not.toBeInTheDocument()
   })
 
+  it('shows the tenant the request names next to the fingerprint', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByTestId('account-enrollment-request-tenant')).toHaveTextContent('tenant-a'))
+    expect(screen.getByTestId('account-enrollment-request-summary')).toHaveTextContent(/compare.*tenant.*agent host/i)
+    const signer = await newTestSigner()
+    paste(await buildRequest(signer, { rootScope: true }))
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-tenant')).toHaveTextContent('root scope'),
+    )
+  })
+
+  it('fills an empty tenant from the request and submits it', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText('Tenant ID')).toHaveValue('tenant-a'))
+    expect(screen.queryByTestId('account-enrollment-request-tenant-mismatch')).not.toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+    expect(postBody()).toMatchObject({ username: 'agent-01', tenant_id: 'tenant-a', enrollment_request: VECTOR_TEXT })
+    expect(postBody()).not.toHaveProperty('root_scope')
+  })
+
+  it('fills the root-scope choice from a root-scope request and submits root_scope', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    const signer = await newTestSigner()
+    paste(await buildRequest(signer, { rootScope: true }))
+    await waitFor(() => expect(screen.getByTestId('account-root-scope-input')).toBeChecked())
+    expect(screen.getByLabelText('Tenant ID')).toHaveValue('')
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('account-save-btn'))
+    })
+    await waitFor(() => expect(screen.getByTestId('approved-key-panel')).toBeInTheDocument())
+    expect(postBody()).toMatchObject({ username: 'agent-01', root_scope: true })
+    expect(postBody()).not.toHaveProperty('tenant_id')
+  })
+
+  it('clears an autofilled tenant when the request is cleared, but keeps one the admin typed', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    paste(VECTOR_TEXT)
+    await waitFor(() => expect(screen.getByLabelText('Tenant ID')).toHaveValue('tenant-a'))
+    paste('')
+    expect(screen.getByLabelText('Tenant ID')).toHaveValue('')
+    fireEvent.change(screen.getByLabelText('Tenant ID'), { target: { value: 'tenant-a' } })
+    paste(VECTOR_TEXT)
+    await waitFor(() =>
+      expect(screen.getByTestId('account-enrollment-request-tenant')).toHaveTextContent('tenant-a'),
+    )
+    paste('')
+    expect(screen.getByLabelText('Tenant ID')).toHaveValue('tenant-a')
+  })
+
+  it('alerts and disables create when the chosen tenant differs from the request', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText('Tenant ID'), { target: { value: 'tenant-b' } })
+    paste(VECTOR_TEXT)
+    const alert = await screen.findByTestId('account-enrollment-request-tenant-mismatch')
+    expect(alert).toHaveAttribute('role', 'alert')
+    expect(alert).toHaveTextContent('tenant-a')
+    expect(screen.getByLabelText('Tenant ID')).toHaveValue('tenant-b')
+    expect(screen.getByTestId('account-save-btn')).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Tenant ID'), { target: { value: 'tenant-a' } })
+    await waitFor(() => expect(screen.getByTestId('account-save-btn')).toBeEnabled())
+    expect(screen.queryByTestId('account-enrollment-request-tenant-mismatch')).not.toBeInTheDocument()
+    // Root scope chosen against a tenant request is a mismatch too.
+    fireEvent.click(screen.getByTestId('account-root-scope-input'))
+    await waitFor(() => expect(screen.getByTestId('account-save-btn')).toBeDisabled())
+    expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'POST')).toBe(false)
+  })
+
+  it('alerts when tenant is chosen but the request names root scope', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    fireEvent.change(screen.getByLabelText('Tenant ID'), { target: { value: 'tenant-a' } })
+    const signer = await newTestSigner()
+    paste(await buildRequest(signer, { rootScope: true }))
+    const alert = await screen.findByTestId('account-enrollment-request-tenant-mismatch')
+    expect(alert).toHaveTextContent('root scope')
+    expect(screen.getByTestId('account-save-btn')).toBeDisabled()
+  })
+
+  it('refuses a version 1 request with the older-cfg message', async () => {
+    stubCreate(() => keyCreateResponse())
+    await openCreate()
+    const signer = await newTestSigner()
+    paste(await buildRequest(signer, { tenantId: null }, { prefix: PREFIX_V1 }))
+    const err = await screen.findByTestId('account-enrollment-request-error')
+    expect(err).toHaveTextContent(/older cfg/)
+    expect(err).toHaveTextContent(/current cfg on the agent host/)
+    expect(screen.queryByTestId('account-enrollment-request-summary')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['ENROLLMENT_REQUEST_WRONG_TENANT', 'The request was made for tenant other-tenant', /different tenant/i],
+    ['ENROLLMENT_REQUEST_VERSION', 'Request version 1 is no longer accepted', /older cfg/i],
+    ['ENROLLMENT_REQUEST_SCOPE_CHANGE', 'The write would move the account', /moves the account/i],
+  ])('shows the server message for %s, and a fallback when it sends none', async (code, message, fallback) => {
+    for (const body of [{ code, message }, { code }]) {
+      stubCreate(
+        () =>
+          new Response(JSON.stringify({ error: body }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      )
+      await openCreate()
+      paste(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByLabelText('Tenant ID')).toHaveValue('tenant-a'))
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('account-save-btn'))
+      })
+      const shown = await screen.findByTestId('account-save-error')
+      if ('message' in body) expect(shown).toHaveTextContent(message)
+      else expect(shown).toHaveTextContent(fallback)
+      expect(shown).not.toHaveTextContent(/Create failed/)
+      cleanup()
+    }
+  })
+
   it('submits enrollment_request and shows the approved key with no link section', async () => {
     stubCreate(() => keyCreateResponse())
     await openCreate()
@@ -2437,6 +2567,78 @@ describe('AccountsView — agent key lifecycle', () => {
       await waitFor(() => expect(screen.getByTestId('rekey-account-mismatch')).toHaveTextContent('agent-02'))
       expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
       expect(rekeyPuts()).toHaveLength(0)
+    })
+
+    it('shows the tenant the request names', async () => {
+      stubRekey()
+      await openRekey()
+      pasteInto(VECTOR_TEXT)
+      await waitFor(() => expect(screen.getByTestId('account-enrollment-request-tenant')).toHaveTextContent('tenant-a'))
+      expect(screen.getByTestId('account-enrollment-request-summary')).toHaveTextContent(/compare.*tenant.*agent host/i)
+      expect(screen.queryByTestId('rekey-tenant-mismatch')).not.toBeInTheDocument()
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled()
+    })
+
+    it('alerts and keeps confirm disabled when the request names another tenant or root scope', async () => {
+      stubRekey()
+      await openRekey()
+      const signer = await newTestSigner()
+      pasteInto(await buildRequest(signer, { tenantId: 'tenant-b' }))
+      const alert = await screen.findByTestId('rekey-tenant-mismatch')
+      expect(alert).toHaveAttribute('role', 'alert')
+      expect(alert).toHaveTextContent('tenant-b')
+      expect(alert).toHaveTextContent('tenant-a')
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+      pasteInto(await buildRequest(signer, { rootScope: true }))
+      await waitFor(() => expect(screen.getByTestId('rekey-tenant-mismatch')).toHaveTextContent('root scope'))
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+      expect(rekeyPuts()).toHaveLength(0)
+    })
+
+    it('accepts a root-scope request for a root-scope account and refuses a tenant request for it', async () => {
+      stubAgentView(() => undefined)
+      accounts = [agent({ tenant_id: '', root_scope: true })]
+      await openRekey()
+      const signer = await newTestSigner()
+      pasteInto(await buildRequest(signer, { rootScope: true }))
+      await waitFor(() => expect(screen.getByTestId('account-enrollment-request-tenant')).toHaveTextContent('root scope'))
+      expect(screen.queryByTestId('rekey-tenant-mismatch')).not.toBeInTheDocument()
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled()
+      pasteInto(await buildRequest(signer, { tenantId: 'tenant-a' }))
+      await screen.findByTestId('rekey-tenant-mismatch')
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+    })
+
+    it('refuses a version 1 request with the older-cfg message', async () => {
+      stubRekey()
+      await openRekey()
+      const signer = await newTestSigner()
+      pasteInto(await buildRequest(signer, { tenantId: null }, { prefix: PREFIX_V1 }))
+      expect(await screen.findByTestId('account-enrollment-request-error')).toHaveTextContent(/older cfg/)
+      expect(screen.getByTestId('rekey-confirm-btn')).toBeDisabled()
+    })
+
+    it.each([
+      ['ENROLLMENT_REQUEST_WRONG_TENANT', 'The request was made for tenant other-tenant', /different tenant/i],
+      ['ENROLLMENT_REQUEST_VERSION', 'Request version 1 is no longer accepted', /older cfg/i],
+    ])('shows the server message for %s, and a fallback when it sends none', async (code, message, fallback) => {
+      for (const withMessage of [true, false]) {
+        stubAgentView((u, method) =>
+          method === 'PUT' && u === '/api/v1/accounts/agent-01'
+            ? refusal(400, code, withMessage ? message : undefined)
+            : undefined,
+        )
+        await openRekey()
+        pasteInto(VECTOR_TEXT)
+        await waitFor(() => expect(screen.getByTestId('rekey-confirm-btn')).toBeEnabled())
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('rekey-confirm-btn'))
+        })
+        await waitFor(() =>
+          expect(screen.getByTestId('rekey-error')).toHaveTextContent(withMessage ? message : fallback),
+        )
+        cleanup()
+      }
     })
 
     it('runs the account:update tap, sends reset_credentials with the request, and shows the approved key and the cleared flag', async () => {

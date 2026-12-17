@@ -420,7 +420,7 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testi
 		f.setFlag(flagUser, "msp-a", true)
 
 		ekSetWebAuthn(t, f.srv)
-		text, _ := ekRequest(t, ekRPID, flagUser)
+		text, _ := ekRequestIn(t, ekRPID, flagUser, ekTenant("msp-a"))
 
 		rec := postAccountRaw(t, f.srv, admin, `{"username":"`+flagUser+`","reset_credentials":true,"enrollment_request":"`+text+`"}`)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -436,7 +436,7 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testi
 		f.setFlag(flagUser, "msp-a", true)
 
 		ekSetWebAuthn(t, f.srv)
-		text, _ := ekRequest(t, ekRPID, flagUser)
+		text, _ := ekRequestIn(t, ekRPID, flagUser, ekTenant("msp-a"))
 
 		rec := putAccountFlagBody(t, f.srv, admin, flagUser, `{"reset_credentials":true,"enrollment_request":"`+text+`"}`)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())

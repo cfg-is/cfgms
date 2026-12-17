@@ -5,9 +5,12 @@
  * Agent enrollment request parsing (ADR-021 Amendment 14).
  *
  * `cfg authenticator request` on an agent host prints a text request,
- * `CFGMS-ENROLL-1.<payload>.<signature>`. The payload is the base64url (no
- * padding) JSON {rp_id, account, credential_id, public_key} and the signature is
- * an ECDSA P-256 signature (ASN.1 DER) by that key over `CFGMS-ENROLL-1.<payload>`.
+ * `CFGMS-ENROLL-2.<payload>.<signature>`. The payload is the base64url (no
+ * padding) JSON {rp_id, account, tenant_id | root_scope, credential_id, public_key}
+ * and the signature is an ECDSA P-256 signature (ASN.1 DER) by that key over
+ * `CFGMS-ENROLL-2.<payload>`. The request names the intended tenant: exactly one of
+ * a non-empty tenant_id or root_scope true. A version 1 request (`CFGMS-ENROLL-1.`)
+ * names no tenant and is refused with its own message.
  * This mirrors ParseEnrollmentRequest in pkg/softauthn/enrollment_request.go. The
  * browser parses the request only to show the administrator the key fingerprint
  * and the account name; the controller verifies the request again and stays the
@@ -20,7 +23,9 @@
  * the controller will refuse. The subset points are:
  *
  *   - JSON field names must be exactly rp_id, account, credential_id and
- *     public_key. Go's encoding/json also matches them case-insensitively (with
+ *     public_key, plus tenant_id or root_scope (never both, never neither). The
+ *     optional ones must be omitted, not empty: tenant_id is a non-empty string and
+ *     root_scope is true. Go's encoding/json also matches them case-insensitively (with
  *     its own case folding), even with DisallowUnknownFields.
  *   - Nothing but JSON whitespace may follow the JSON object. Go's Decoder.More
  *     reports false when the next byte is '}' or ']', so Go accepts trailing data
@@ -38,7 +43,10 @@
  * The text is untrusted input. No error message echoes it.
  */
 
-export const ENROLLMENT_REQUEST_PREFIX = 'CFGMS-ENROLL-1.'
+export const ENROLLMENT_REQUEST_PREFIX = 'CFGMS-ENROLL-2.'
+
+/** The prefix of the older format, which names no tenant. */
+export const ENROLLMENT_REQUEST_PREFIX_V1 = 'CFGMS-ENROLL-1.'
 
 /** MaxEnrollmentRequestLen in pkg/softauthn/enrollment_request.go, in UTF-8 bytes. */
 export const MAX_ENROLLMENT_REQUEST_LEN = 4096
@@ -51,6 +59,9 @@ export const MAX_ENROLLMENT_REQUEST_TEXT_LEN = 2 * MAX_ENROLLMENT_REQUEST_LEN
 
 /** MaxEnrollmentAccountLen in pkg/softauthn/enrollment_request.go. */
 const MAX_ACCOUNT_LEN = 64
+
+/** MaxEnrollmentTenantLen in pkg/softauthn/enrollment_request.go. */
+const MAX_TENANT_LEN = 128
 
 /** maxCredentialIDLen in pkg/softauthn/authenticator.go. */
 const MAX_CREDENTIAL_ID_LEN = 1023
@@ -69,18 +80,33 @@ const P256_SPKI_HEADER = Uint8Array.from([
 ])
 const P256_SPKI_LEN = P256_SPKI_HEADER.length + 2 * P256_SCALAR_LEN
 
-const PAYLOAD_FIELDS = ['account', 'credential_id', 'public_key', 'rp_id'] as const
+const REQUIRED_FIELDS = ['account', 'credential_id', 'public_key', 'rp_id'] as const
+const SCOPE_FIELDS = ['root_scope', 'tenant_id'] as const
 
 export interface EnrollmentRequestInfo {
   account: string
+  /** The tenant the request names; undefined for a root-scope request. */
+  tenantId: string | undefined
+  /** True when the request names root scope instead of a tenant. */
+  rootScope: boolean
   /** Four groups of four base32 characters, e.g. ABCD-EFGH-IJKL-MNOP. */
   fingerprint: string
 }
 
 export class EnrollmentRequestError extends Error {
-  constructor() {
-    super('This is not a valid agent enrollment request.')
+  constructor(message = 'This is not a valid agent enrollment request.') {
+    super(message)
     this.name = 'EnrollmentRequestError'
+  }
+}
+
+/** A request in the older format: valid in its day, but it names no tenant. */
+export class EnrollmentRequestVersionError extends EnrollmentRequestError {
+  constructor() {
+    super(
+      'This request was made by an older cfg and names no tenant. Make a new request with a current cfg on the agent host.',
+    )
+    this.name = 'EnrollmentRequestVersionError'
   }
 }
 
@@ -241,9 +267,9 @@ function isP256Spki(der: Uint8Array): boolean {
   return P256_SPKI_HEADER.every((b, i) => der.at(i) === b)
 }
 
-/** enrollmentAccountOK: 1..64 bytes, each printable ASCII other than space. */
-function accountOk(account: string): boolean {
-  if (account.length < 1 || account.length > MAX_ACCOUNT_LEN) return false
+/** enrollmentAccountOK and the tenant rule: 1..max bytes, each printable ASCII other than space. */
+function printableTokenOk(account: string, max: number): boolean {
+  if (account.length < 1 || account.length > max) return false
   for (let i = 0; i < account.length; i++) {
     const c = account.charCodeAt(i)
     if (c <= 0x20 || c > 0x7e) return false
@@ -251,8 +277,18 @@ function accountOk(account: string): boolean {
   return true
 }
 
-/** Decodes the payload JSON: exactly the four fields, all strings, nothing after. */
-function decodePayload(bytes: Uint8Array): { rpId: string; account: string; credentialId: string; publicKey: string } {
+/**
+ * Decodes the payload JSON: the four required string fields and exactly one of
+ * tenant_id (a string) or root_scope (true), nothing after.
+ */
+function decodePayload(bytes: Uint8Array): {
+  rpId: string
+  account: string
+  tenantId: string | undefined
+  rootScope: boolean
+  credentialId: string
+  publicKey: string
+} {
   let payload: unknown
   try {
     // ignoreBOM keeps a leading U+FEFF in the text so JSON.parse refuses it, as Go
@@ -263,11 +299,24 @@ function decodePayload(bytes: Uint8Array): { rpId: string; account: string; cred
   }
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) fail()
   const p = payload as Record<string, unknown>
-  if (Object.keys(p).sort().join(',') !== PAYLOAD_FIELDS.join(',')) fail()
+  const keys = Object.keys(p)
+  if (!REQUIRED_FIELDS.every((k) => keys.includes(k))) fail()
+  if (keys.some((k) => !(REQUIRED_FIELDS as readonly string[]).includes(k) && !(SCOPE_FIELDS as readonly string[]).includes(k))) fail()
   const { rp_id: rpId, account, credential_id: credentialId, public_key: publicKey } = p
   if (typeof rpId !== 'string' || typeof account !== 'string') fail()
   if (typeof credentialId !== 'string' || typeof publicKey !== 'string') fail()
-  return { rpId, account, credentialId, publicKey }
+  // Exactly one of a tenant or root scope; each is present only when it says something.
+  const hasTenant = 'tenant_id' in p
+  const hasRoot = 'root_scope' in p
+  if (hasTenant === hasRoot) fail()
+  let tenantId: string | undefined
+  if (hasTenant) {
+    if (typeof p.tenant_id !== 'string' || !printableTokenOk(p.tenant_id, MAX_TENANT_LEN)) fail()
+    tenantId = p.tenant_id
+  } else if (p.root_scope !== true) {
+    fail()
+  }
+  return { rpId, account, tenantId, rootScope: hasRoot, credentialId, publicKey }
 }
 
 /**
@@ -277,7 +326,9 @@ function decodePayload(bytes: Uint8Array): { rpId: string; account: string; cred
 export async function parseEnrollmentRequest(text: string): Promise<EnrollmentRequestInfo> {
   if (utf8Length(text) > MAX_ENROLLMENT_REQUEST_TEXT_LEN) fail()
   const compact = stripEnrollmentWhitespace(text)
-  if (utf8Length(compact) > MAX_ENROLLMENT_REQUEST_LEN || !compact.startsWith(ENROLLMENT_REQUEST_PREFIX)) fail()
+  if (utf8Length(compact) > MAX_ENROLLMENT_REQUEST_LEN) fail()
+  if (compact.startsWith(ENROLLMENT_REQUEST_PREFIX_V1)) throw new EnrollmentRequestVersionError()
+  if (!compact.startsWith(ENROLLMENT_REQUEST_PREFIX)) fail()
   const cut = compact.lastIndexOf('.')
   if (cut < ENROLLMENT_REQUEST_PREFIX.length) fail()
   const signed = compact.slice(0, cut)
@@ -285,7 +336,7 @@ export async function parseEnrollmentRequest(text: string): Promise<EnrollmentRe
   if (sig.length === 0) fail()
 
   const p = decodePayload(b64urlDecode(signed.slice(ENROLLMENT_REQUEST_PREFIX.length)))
-  if (p.rpId === '' || !accountOk(p.account)) fail()
+  if (p.rpId === '' || !printableTokenOk(p.account, MAX_ACCOUNT_LEN)) fail()
   const credId = b64urlDecode(p.credentialId)
   if (credId.length < 1 || credId.length > MAX_CREDENTIAL_ID_LEN) fail()
   const der = b64urlDecode(p.publicKey)
@@ -306,5 +357,5 @@ export async function parseEnrollmentRequest(text: string): Promise<EnrollmentRe
   }
   if (!verified) fail()
 
-  return { account: p.account, fingerprint: await keyFingerprint(der) }
+  return { account: p.account, tenantId: p.tenantId, rootScope: p.rootScope, fingerprint: await keyFingerprint(der) }
 }
