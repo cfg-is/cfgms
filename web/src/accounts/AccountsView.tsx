@@ -37,7 +37,7 @@
  *
  * Delete requires a confirm step (modal) per implementation notes.
  */
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import {
   useWebAccountList,
@@ -45,24 +45,26 @@ import {
   useRoleList,
   createWebAccount,
   revokeEnrollmentLink,
+  revokeEnrollmentKey,
   updateWebAccount,
   assignSubjectRole,
   revokeSubjectRole,
   validateJustification,
   EscalationError,
   AccountCreateUncertainError,
+  AccountRequestError,
+  AccountUpdateUncertainError,
   type WebAccountCreateResult,
   type WebAccountInfo,
   type RoleInfo,
 } from './useAccounts.ts'
 import RolesView, { JustificationField } from './RolesView.tsx'
 import CertBindingsSection from './CertBindingsSection.tsx'
-import {
-  MAX_ENROLLMENT_REQUEST_TEXT_LEN,
-  isBlankEnrollmentRequest,
-  parseEnrollmentRequest,
-  type EnrollmentRequestInfo,
-} from './enrollmentRequest.ts'
+import ApprovedKeyPanel, { type ApprovedKeyOutcome } from './ApprovedKeyPanel.tsx'
+import RekeyAccountDialog, { RekeyUncertainNotice } from './RekeyAccountDialog.tsx'
+import SoftwareAuthenticatorControl from './SoftwareAuthenticatorControl.tsx'
+import { EnrollmentRequestField, useParsedEnrollmentRequest } from './EnrollmentRequestField.tsx'
+import { isBlankEnrollmentRequest, type EnrollmentRequestInfo } from './enrollmentRequest.ts'
 
 function LoadingRows() {
   return (
@@ -99,70 +101,6 @@ function AccountEmpty() {
       <div className="ic">◍</div>
       <h3>No accounts found</h3>
       <p>No web admin accounts have been created yet. Use New account to get started.</p>
-    </div>
-  )
-}
-
-/**
- * ApprovedKeyPanel is shown after a create that left the account holding an
- * approved, not yet registered agent key. No enrollment link exists for such an
- * account, so none is rendered.
- *
- * requestedFingerprint is the fingerprint the administrator was shown for the
- * request they submitted, or null when they submitted none (the account already
- * held an approved key). When the controller reports a different key than the one
- * shown, the panel says so: the key the admin compared with the agent host is not
- * the key that was approved.
- */
-function ApprovedKeyPanel({
-  username,
-  fingerprint,
-  requestedFingerprint,
-  onDismiss,
-}: {
-  username: string
-  fingerprint: string
-  requestedFingerprint: string | null
-  onDismiss: () => void
-}) {
-  const mismatch = requestedFingerprint !== null && requestedFingerprint !== fingerprint
-  return (
-    <div className="wf-form-panel" data-testid="approved-key-panel">
-      <div className="wf-form">
-        {requestedFingerprint === null ? (
-          <p data-testid="approved-key-pending">
-            Account <b>{username}</b> already holds an approved key that its agent has not registered yet,
-            fingerprint <b className="mono2" data-testid="approved-key-fingerprint">{fingerprint}</b>. No new
-            key was approved.
-          </p>
-        ) : (
-          <p>
-            Account <b>{username}</b> created. Key approved, fingerprint{' '}
-            <b className="mono2" data-testid="approved-key-fingerprint">{fingerprint}</b>.
-          </p>
-        )}
-        {mismatch && (
-          <p className="wf-form-error" role="alert" data-testid="approved-key-mismatch">
-            The approved key differs from the key in the request shown before you created the account
-            (fingerprint <b className="mono2">{requestedFingerprint}</b>). Do not let the agent register with it:
-            revoke the approved key for {username} now (cfg account revoke-enrollment-key {username}) and check
-            the request with the agent host again.
-          </p>
-        )}
-        <p data-testid="approved-key-no-link">
-          No enrollment link was issued: the agent registers with the approved key.
-        </p>
-        <div className="wf-form-actions">
-          <button
-            type="button"
-            className="wf-btn-secondary"
-            onClick={onDismiss}
-            data-testid="approved-key-dismiss-btn"
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
     </div>
   )
 }
@@ -327,7 +265,7 @@ function RoleChips({ roles }: { roles: string[] | undefined }) {
  * confirm, plus a role picker + Assign button for new assignments. A 403
  * from the assign endpoint is surfaced as a distinct non-generic message.
  */
-function AccountExpandPanel({ account }: { account: WebAccountInfo }) {
+function AccountExpandPanel({ account, onFlagChanged }: { account: WebAccountInfo; onFlagChanged: () => void }) {
   const { roles: subjectRoles, loading: subjectRolesLoading, error: subjectRolesError, retry: retrySubjectRoles } = useSubjectRoles(account.id)
   const { roles: allRoles, loading: allRolesLoading } = useRoleList()
   const [selectedRoleId, setSelectedRoleId] = useState('')
@@ -504,6 +442,8 @@ function AccountExpandPanel({ account }: { account: WebAccountInfo }) {
         )}
       </div>
 
+      <SoftwareAuthenticatorControl username={account.username} onChanged={onFlagChanged} />
+
       <CertBindingsSection username={account.username} />
 
       {revokingRole !== null && (
@@ -571,6 +511,10 @@ function AccountRow({
   selected,
   onDelete,
   onRevoke,
+  onRevokeKey,
+  revokingKey,
+  onRekey,
+  onFlagChanged,
   onExpand,
   onEdit,
   onResetPasskey,
@@ -580,6 +524,11 @@ function AccountRow({
   selected: boolean
   onDelete: () => void
   onRevoke: () => void
+  onRevokeKey: () => void
+  /** A key revoke is in flight. */
+  revokingKey: boolean
+  onRekey: () => void
+  onFlagChanged: () => void
   onExpand: () => void
   onEdit: () => void
   onResetPasskey: () => void
@@ -661,6 +610,27 @@ function AccountRow({
           )}{' '}
           <button
             type="button"
+            className="wf-btn-sm-secondary"
+            onClick={onRekey}
+            data-testid="account-rekey-btn"
+            title="Agent accounts: remove all passkeys, end all sessions and approve the key in an agent enrollment request"
+          >
+            Re-key
+          </button>{' '}
+          {account.enrollment_key && (
+            <button
+              type="button"
+              className="wf-btn-sm-secondary"
+              disabled={revokingKey}
+              onClick={onRevokeKey}
+              data-testid="enrollment-key-revoke-btn"
+              title="Revoke the approved enrollment key for this account"
+            >
+              Revoke key
+            </button>
+          )}{' '}
+          <button
+            type="button"
             className="wf-btn-sm-danger"
             onClick={onDelete}
             data-testid="account-delete-btn"
@@ -672,7 +642,7 @@ function AccountRow({
       {selected && (
         <tr data-testid="account-roles-row">
           <td colSpan={6} style={{ paddingTop: 0 }} onClick={(e) => e.stopPropagation()}>
-            <AccountExpandPanel account={account} />
+            <AccountExpandPanel account={account} onFlagChanged={onFlagChanged} />
           </td>
         </tr>
       )}
@@ -708,13 +678,6 @@ function CreateAccountPanel({
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  const [parsed, setParsed] = useState<{
-    text: string
-    info: EnrollmentRequestInfo | null
-    error: string | null
-  } | null>(null)
-  const [uploadError, setUploadError] = useState<string | null>(null)
-
   function set<K extends keyof CreateFormState>(key: K, value: CreateFormState[K]) {
     setForm((prev) => ({ ...prev, [key]: value }))
   }
@@ -736,58 +699,20 @@ function CreateAccountPanel({
   }
 
   const requestText = form.enrollmentRequest
-  // The parse result counts only while it describes the text now in the box.
-  const current = parsed !== null && parsed.text === requestText ? parsed : null
-  const request = current?.info ?? null
-  const requestError = current?.error ?? null
-
-  // Parse the pasted request in the browser to show its fingerprint. The controller
-  // verifies it again; this only lets the admin compare it with the agent host.
-  useEffect(() => {
-    if (isBlankEnrollmentRequest(requestText)) return
-    let cancelled = false
-    parseEnrollmentRequest(requestText).then(
-      (info) => {
-        if (cancelled) return
-        setParsed({ text: requestText, info, error: null })
-        // Fill the username from the request when it is empty or was filled from an
-        // earlier request; never overwrite a username the admin typed.
-        setForm((prev) =>
-          prev.username.trim() === '' || prev.username === prev.autofilledUsername
-            ? { ...prev, username: info.account, autofilledUsername: info.account }
-            : prev,
-        )
-      },
-      (cause: unknown) => {
-        if (cancelled) return
-        setParsed({
-          text: requestText,
-          info: null,
-          error: cause instanceof Error ? cause.message : 'This is not a valid agent enrollment request.',
-        })
-      },
+  // Parsed in the browser to show its fingerprint. The controller verifies it again;
+  // this only lets the admin compare it with the agent host.
+  const { request, error: requestError } = useParsedEnrollmentRequest(requestText, (info) => {
+    // Fill the username from the request when it is empty or was filled from an earlier
+    // request; never overwrite a username the admin typed.
+    setForm((prev) =>
+      prev.username.trim() === '' || prev.username === prev.autofilledUsername
+        ? { ...prev, username: info.account, autofilledUsername: info.account }
+        : prev,
     )
-    return () => {
-      cancelled = true
-    }
-  }, [requestText])
+  })
 
   const accountMismatch =
     request !== null && form.username.trim() !== '' && form.username.trim() !== request.account
-
-  async function handleFile(file: File | undefined) {
-    setUploadError(null)
-    if (!file) return
-    if (file.size > MAX_ENROLLMENT_REQUEST_TEXT_LEN) {
-      setUploadError(`The file is larger than ${MAX_ENROLLMENT_REQUEST_TEXT_LEN} bytes, so it is not an enrollment request.`)
-      return
-    }
-    try {
-      setRequestText(await file.text())
-    } catch {
-      setUploadError('The file could not be read.')
-    }
-  }
 
   async function handleSubmit() {
     if (!form.username.trim()) {
@@ -877,57 +802,19 @@ function CreateAccountPanel({
           </div>
         </div>
         <div className="wf-form-row">
-          <div className="wf-form-field">
-            <span className="wf-form-label">Agent enrollment request</span>
-            <textarea
-              aria-label="Agent enrollment request"
-              placeholder="CFGMS-ENROLL-1.…"
-              rows={3}
-              value={form.enrollmentRequest}
-              onChange={(e) => setRequestText(e.target.value)}
-              className="wide"
-              spellCheck={false}
-              data-testid="account-enrollment-request-input"
-            />
-            <div data-testid="account-enrollment-request-file-hint">
-              Or load the request from a file: plain UTF-8 text, at most {MAX_ENROLLMENT_REQUEST_TEXT_LEN} bytes.
-            </div>
-            <input
-              type="file"
-              aria-label="Load enrollment request from file"
-              onChange={(e) => {
-                void handleFile(e.target.files?.[0])
-                e.target.value = ''
-              }}
-              data-testid="account-enrollment-request-file"
-            />
-            {uploadError && (
-              <span className="wf-form-error" data-testid="account-enrollment-request-upload-error">
-                {uploadError}
-              </span>
-            )}
-            {requestError && (
-              <span className="wf-form-error" data-testid="account-enrollment-request-error">
-                {requestError}
-              </span>
-            )}
-            {request && (
-              <div data-testid="account-enrollment-request-summary">
-                <div>
-                  Key fingerprint:{' '}
-                  <b className="mono2" data-testid="account-enrollment-request-fingerprint">
-                    {request.fingerprint}
-                  </b>
-                </div>
-                <div>Compare this fingerprint with the one shown on the agent host before creating the account.</div>
-              </div>
-            )}
+          <EnrollmentRequestField
+            value={form.enrollmentRequest}
+            onChange={setRequestText}
+            request={request}
+            error={requestError}
+            action="creating the account"
+          >
             {accountMismatch && request && (
-              <span className="wf-form-error" data-testid="account-enrollment-request-mismatch">
+              <span className="wf-form-error" role="alert" data-testid="account-enrollment-request-mismatch">
                 The username must match the account named in the request ({request.account}).
               </span>
             )}
-          </div>
+          </EnrollmentRequestField>
         </div>
         <div className="wf-form-actions">
           <button
@@ -1053,7 +940,18 @@ export default function AccountsView() {
     username: string
     fingerprint: string
     requestedFingerprint: string | null
+    outcome: ApprovedKeyOutcome
   } | null>(null)
+  const [revokingKey, setRevokingKey] = useState(false)
+  const [keyRevoked, setKeyRevoked] = useState<string | null>(null)
+  const [rekeyAccount, setRekeyAccount] = useState<WebAccountInfo | null>(null)
+  // A re-key the controller accepted whose answer could not be confirmed.
+  const [rekeyUncertain, setRekeyUncertain] = useState<{
+    username: string
+    error: AccountUpdateUncertainError
+  } | null>(null)
+  // The controller refused a passkey reset because the account enrols by enrollment request.
+  const [resetNeedsRequest, setResetNeedsRequest] = useState<WebAccountInfo | null>(null)
   const [revokeError, setRevokeError] = useState<string | null>(null)
   // Issue #3132: edit, password reset, enable/disable.
   const [editingAccount, setEditingAccount] = useState<WebAccountInfo | null>(null)
@@ -1070,6 +968,7 @@ export default function AccountsView() {
 
   function handleCreateSaved(result: WebAccountCreateResult, submitted: EnrollmentRequestInfo | null) {
     setShowCreate(false)
+    setKeyRevoked(null)
     const username = result.account.username
     const token = result.enrollment_magic_link
     const key = result.account.enrollment_key
@@ -1078,7 +977,12 @@ export default function AccountsView() {
       // submitted request, or (no request submitted) one approved earlier. A key
       // request always lands here; createWebAccount refuses any other answer to one.
       setEnrollmentLink(null)
-      setApprovedKey({ username, fingerprint: key.fingerprint, requestedFingerprint: submitted?.fingerprint ?? null })
+      setApprovedKey({
+        username,
+        fingerprint: key.fingerprint,
+        requestedFingerprint: submitted?.fingerprint ?? null,
+        outcome: 'created',
+      })
       retry()
       return
     }
@@ -1122,20 +1026,65 @@ export default function AccountsView() {
     }
   }
 
-  async function handleRevokeLink(username: string) {
+  /** Resolves true when the link was revoked. */
+  async function handleRevokeLink(username: string): Promise<boolean> {
     setRevokeError(null)
+    setKeyRevoked(null)
     try {
       await revokeEnrollmentLink(username)
       retry()
+      return true
     } catch (cause: unknown) {
       setRevokeError(
         cause instanceof Error && cause.message ? cause.message : 'Revoke failed',
       )
+      return false
     }
+  }
+
+  async function handleRevokeKey(username: string) {
+    setRevokeError(null)
+    setKeyRevoked(null)
+    setRevokingKey(true)
+    try {
+      await revokeEnrollmentKey(username)
+      setRevokeError(null)
+      setApprovedKey((prev) => (prev?.username === username ? null : prev))
+      setKeyRevoked(username)
+      retry()
+    } catch (cause: unknown) {
+      setRevokeError(cause instanceof Error && cause.message ? cause.message : 'Revoke failed')
+    } finally {
+      setRevokingKey(false)
+    }
+  }
+
+  function handleRekeyed(account: WebAccountInfo, fingerprint: string, submitted: EnrollmentRequestInfo) {
+    setRekeyAccount(null)
+    setEnrollmentLink(null)
+    setKeyRevoked(null)
+    setRekeyUncertain((prev) => (prev?.username === account.username ? null : prev))
+    setApprovedKey({
+      username: account.username,
+      fingerprint,
+      requestedFingerprint: submitted.fingerprint,
+      outcome: 're-keyed',
+    })
+    retry()
+  }
+
+  function handleMaybeRekeyed(account: WebAccountInfo, cause: AccountUpdateUncertainError) {
+    // The account may have changed: close the dialog so the admin sees the refreshed
+    // account before any new attempt, and keep the explanation until dismissed.
+    setRekeyAccount(null)
+    setApprovedKey((prev) => (prev?.username === account.username ? null : prev))
+    setRekeyUncertain({ username: account.username, error: cause })
+    retry()
   }
 
   function handleEditAccount(account: WebAccountInfo) {
     setShowCreate(false)
+    setKeyRevoked(null)
     setEditingAccount(account)
   }
 
@@ -1146,7 +1095,8 @@ export default function AccountsView() {
 
   async function handleConfirmPasswordReset() {
     if (!passwordResetAccount) return
-    const { username } = passwordResetAccount
+    const account = passwordResetAccount
+    const { username } = account
     setPasswordResetting(true)
     setPasswordResetAccount(null)
     setPasswordResetError(null)
@@ -1157,12 +1107,24 @@ export default function AccountsView() {
       }
       retry()
     } catch (cause: unknown) {
+      if (cause instanceof AccountRequestError && cause.code === 'ENROLLMENT_REQUEST_REQUIRED') {
+        // An agent account enrols by an enrollment request, not by a link: keep the
+        // dialog open with the explanation and the re-key entry.
+        setResetNeedsRequest(account)
+        setPasswordResetAccount(account)
+        return
+      }
       setPasswordResetError(
         cause instanceof Error && cause.message ? cause.message : 'Reset failed',
       )
     } finally {
       setPasswordResetting(false)
     }
+  }
+
+  function closeResetDialog() {
+    setPasswordResetAccount(null)
+    setResetNeedsRequest(null)
   }
 
   async function handleConfirmToggleDisable() {
@@ -1221,6 +1183,7 @@ export default function AccountsView() {
               className={showCreate ? 'wf-btn' : 'wf-btn-secondary'}
               onClick={() => {
                 setEditingAccount(null)
+                setKeyRevoked(null)
                 setShowCreate((v) => !v)
               }}
               data-testid="toggle-create-btn"
@@ -1242,6 +1205,16 @@ export default function AccountsView() {
             />
           )}
 
+          {rekeyAccount !== null && (
+            <RekeyAccountDialog
+              key={rekeyAccount.id}
+              account={rekeyAccount}
+              onRekeyed={(fingerprint, submitted) => handleRekeyed(rekeyAccount, fingerprint, submitted)}
+              onMaybeRekeyed={(cause) => handleMaybeRekeyed(rekeyAccount, cause)}
+              onClose={() => setRekeyAccount(null)}
+            />
+          )}
+
           {editingAccount !== null && (
             <EditAccountPanel
               key={editingAccount.id}
@@ -1256,8 +1229,41 @@ export default function AccountsView() {
               username={approvedKey.username}
               fingerprint={approvedKey.fingerprint}
               requestedFingerprint={approvedKey.requestedFingerprint}
+              outcome={approvedKey.outcome}
+              revoking={revokingKey}
+              onRevoke={() => void handleRevokeKey(approvedKey.username)}
               onDismiss={() => setApprovedKey(null)}
             />
+          )}
+
+          {rekeyUncertain !== null && (
+            <RekeyUncertainNotice
+              key={rekeyUncertain.username}
+              username={rekeyUncertain.username}
+              error={rekeyUncertain.error}
+              onRevokeLink={() => handleRevokeLink(rekeyUncertain.username)}
+              onDismiss={() => setRekeyUncertain(null)}
+            />
+          )}
+
+          {keyRevoked !== null && (
+            <div className="wf-form-panel" role="status" data-testid="key-revoked-notice">
+              <div className="wf-form">
+                <p>
+                  The approved key for <b>{keyRevoked}</b> was revoked. The agent can no longer register with it.
+                </p>
+                <div className="wf-form-actions">
+                  <button
+                    type="button"
+                    className="wf-btn-secondary"
+                    onClick={() => setKeyRevoked(null)}
+                    data-testid="key-revoked-dismiss-btn"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           {enrollmentLink !== null && (
@@ -1317,17 +1323,32 @@ export default function AccountsView() {
                     account={account}
                     selected={expandedAccountId === account.id}
                     onDelete={() => {
+                      setKeyRevoked(null)
                       setDeleteError(null)
                       setDeletingAccount(account)
                     }}
                     onRevoke={() => void handleRevokeLink(account.username)}
+                    onRevokeKey={() => void handleRevokeKey(account.username)}
+                    revokingKey={revokingKey}
+                    onRekey={() => {
+                      setShowCreate(false)
+                      setKeyRevoked(null)
+                      setRekeyAccount(account)
+                    }}
+                    onFlagChanged={() => {
+                      setKeyRevoked(null)
+                      retry()
+                    }}
                     onExpand={() => handleAccountExpand(account.id)}
                     onEdit={() => handleEditAccount(account)}
                     onResetPasskey={() => {
+                      setKeyRevoked(null)
+                      setResetNeedsRequest(null)
                       setPasswordResetError(null)
                       setPasswordResetAccount(account)
                     }}
                     onToggleDisable={() => {
+                      setKeyRevoked(null)
                       setDisableError(null)
                       setToggleDisableAccount(account)
                     }}
@@ -1387,29 +1408,53 @@ export default function AccountsView() {
         >
           <div className="wf-modal">
             <h3 id="reset-passkey-title">Reset passkey?</h3>
-            <p>
-              This will revoke all passkeys for <b>{passwordResetAccount.username}</b> and
-              generate a new enrollment link. They will need to re-enroll before they can log in.
-            </p>
-            <p>This action cannot be undone.</p>
+            {resetNeedsRequest !== null ? (
+              <p role="alert" data-testid="password-reset-needs-request">
+                <b>{passwordResetAccount.username}</b> enrolls by an enrollment request, not by an enrollment link,
+                so its passkey cannot be reset on its own. Re-key it with a new enrollment request from the agent
+                host instead.
+              </p>
+            ) : (
+              <>
+                <p>
+                  This will revoke all passkeys for <b>{passwordResetAccount.username}</b> and
+                  generate a new enrollment link. They will need to re-enroll before they can log in.
+                </p>
+                <p>This action cannot be undone.</p>
+              </>
+            )}
             <div className="wf-modal-actions">
               <button
                 type="button"
                 className="wf-btn-secondary"
                 disabled={passwordResetting}
-                onClick={() => setPasswordResetAccount(null)}
+                onClick={closeResetDialog}
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                className="wf-btn-danger"
-                disabled={passwordResetting}
-                onClick={() => void handleConfirmPasswordReset()}
-                data-testid="password-reset-confirm-btn"
-              >
-                {passwordResetting ? 'Resetting…' : 'Reset passkey'}
-              </button>
+              {resetNeedsRequest !== null ? (
+                <button
+                  type="button"
+                  className="wf-btn"
+                  onClick={() => {
+                    setRekeyAccount(resetNeedsRequest)
+                    closeResetDialog()
+                  }}
+                  data-testid="password-reset-rekey-btn"
+                >
+                  Re-key with enrollment request
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="wf-btn-danger"
+                  disabled={passwordResetting}
+                  onClick={() => void handleConfirmPasswordReset()}
+                  data-testid="password-reset-confirm-btn"
+                >
+                  {passwordResetting ? 'Resetting…' : 'Reset passkey'}
+                </button>
+              )}
             </div>
           </div>
         </div>

@@ -18,11 +18,16 @@ import {
   parsePermissionList,
   createWebAccount,
   revokeEnrollmentLink,
+  revokeEnrollmentKey,
+  getWebAccount,
+  setSoftwareAuthenticatorFlag,
   assignSubjectRole,
   revokeSubjectRole,
   updateWebAccount,
   EscalationError,
   AccountCreateUncertainError,
+  AccountUpdateUncertainError,
+  AccountRequestError,
 } from './useAccounts.ts'
 
 describe('parseWebAccountInfo', () => {
@@ -983,5 +988,254 @@ describe('updateWebAccount', () => {
       }),
     )
     await expect(updateWebAccount('fleet-admin', {})).rejects.toThrow(/Unexpected response shape/)
+  })
+})
+
+// ── revokeEnrollmentKey ───────────────────────────────────────────────────────
+
+function errorResponse(status: number, code: string, message = '') {
+  return new Response(JSON.stringify({ error: { code, ...(message ? { message } : {}) } }), { status })
+}
+
+describe('revokeEnrollmentKey', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { username: 'agent-01', revoked: true } }), { status: 200 }),
+    )
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('POSTs the enrollment-key revoke route with the username encoded and no body', async () => {
+    await revokeEnrollmentKey('agent 01')
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('/api/v1/accounts/agent%2001/enrollment-key/revoke')
+    expect((init as RequestInit).method).toBe('POST')
+    expect((init as RequestInit).body).toBeUndefined()
+  })
+
+  it('maps 409 NO_PENDING_ENROLLMENT_KEY without a message to a clear one', async () => {
+    fetchMock.mockResolvedValue(errorResponse(409, 'NO_PENDING_ENROLLMENT_KEY'))
+    const err = await revokeEnrollmentKey('agent-01').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AccountRequestError)
+    expect((err as AccountRequestError).code).toBe('NO_PENDING_ENROLLMENT_KEY')
+    expect((err as AccountRequestError).status).toBe(409)
+    expect((err as Error).message).toMatch(/no approved enrollment key to revoke/i)
+  })
+
+  it('prefers the controller message when it sends one', async () => {
+    fetchMock.mockResolvedValue(errorResponse(409, 'NO_PENDING_ENROLLMENT_KEY', 'No pending enrollment key to revoke'))
+    await expect(revokeEnrollmentKey('agent-01')).rejects.toThrow('No pending enrollment key to revoke')
+  })
+
+  it('maps 404 ACCOUNT_NOT_FOUND and falls back to the status for an unreadable body', async () => {
+    fetchMock.mockResolvedValue(errorResponse(404, 'ACCOUNT_NOT_FOUND'))
+    await expect(revokeEnrollmentKey('ghost')).rejects.toThrow(/account was not found/i)
+    fetchMock.mockResolvedValue(new Response('boom', { status: 500 }))
+    await expect(revokeEnrollmentKey('agent-01')).rejects.toThrow('Revoke failed — 500')
+  })
+})
+
+// ── updateWebAccount with an enrollment request (re-key) ──────────────────────
+
+describe('updateWebAccount with enrollmentRequest', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+  const keyData = {
+    id: 'acc-agent',
+    username: 'agent-01',
+    tenant_id: 'default',
+    permissions: [],
+    created_at: '2026-01-01T00:00:00Z',
+    has_outstanding_enrollment_link: false,
+    enrollment_key: {
+      fingerprint: 'DFKS-JCEN-EJMP-LM44',
+      credential_id: 'Y3JlZA',
+      approved_at: '2026-01-01T00:00:00Z',
+      expires_at: '2026-01-02T00:00:00Z',
+    },
+  }
+  const sentBody = () =>
+    JSON.parse((fetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as Record<string, unknown>
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: keyData }), { status: 200 }))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('sends reset_credentials and enrollment_request, and returns the approved key with no link', async () => {
+    const result = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' })
+    expect(sentBody()).toEqual({ reset_credentials: true, enrollment_request: 'CFGMS-ENROLL-1.a.b' })
+    expect(result.account.enrollment_key?.fingerprint).toBe('DFKS-JCEN-EJMP-LM44')
+    expect(result.enrollmentMagicLink).toBeUndefined()
+  })
+
+  it('sends the request only together with resetCredentials', async () => {
+    await updateWebAccount('agent-01', { enrollmentRequest: 'CFGMS-ENROLL-1.a.b', disabled: true })
+    expect(sentBody()).toEqual({ disabled: true })
+  })
+
+  it.each([[''], [' \u0085\n']])(
+    'throws, sending nothing, for a blank request (%j): a re-key never falls through to a link reset',
+    async (blank) => {
+      await expect(updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: blank })).rejects.toThrow(
+        /enrollment request is empty/i,
+      )
+      await expect(updateWebAccount('agent-01', { enrollmentRequest: blank })).rejects.toThrow(
+        /enrollment request is empty/i,
+      )
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
+
+  it('rejects a link in a re-key answer and never returns it', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { ...keyData, enrollment_magic_link: 'deadbeef' } }), { status: 200 }),
+    )
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(AccountUpdateUncertainError)
+    expect((err as AccountUpdateUncertainError).reason).toBe('link-issued')
+    expect((err as Error).message).toMatch(/an enrollment link was issued/i)
+    expect((err as Error).message).toMatch(/revoke/i)
+    expect((err as Error).message).not.toContain('deadbeef')
+  })
+
+  it('rejects a re-key answer without the approved key', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { ...keyData, enrollment_key: undefined } }), { status: 200 }),
+    )
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(AccountUpdateUncertainError)
+    expect((err as AccountUpdateUncertainError).reason).toBe('no-key')
+    expect((err as Error).message).toMatch(/did not report the approved key/i)
+    expect((err as Error).message).not.toMatch(/enrollment link was issued/i)
+  })
+
+  it('rejects a re-key answer of an unexpected shape with its own message', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: ['not', 'an', 'account'] }), { status: 200 }))
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(AccountUpdateUncertainError)
+    expect((err as AccountUpdateUncertainError).reason).toBe('unexpected-shape')
+    expect((err as Error).message).toMatch(/unexpected shape/i)
+    expect((err as Error).message).not.toMatch(/enrollment link was issued/i)
+  })
+
+  it('treats an unreadable 2xx re-key answer as uncertain, not as a failure to retry', async () => {
+    fetchMock.mockResolvedValue(new Response('not json', { status: 200 }))
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(AccountUpdateUncertainError)
+    expect((err as AccountUpdateUncertainError).reason).toBe('unreadable')
+    expect((err as Error).message).toMatch(/could not be read/i)
+  })
+
+  it.each([
+    [403, 'PERMISSION_ESCALATION', /permission you do not have/i],
+    [409, 'ENROLLMENT_REQUEST_CURRENT_CREDENTIAL', /create a new authenticator/i],
+  ])('maps %i %s without a message to a clear one', async (status, code, pattern) => {
+    fetchMock.mockResolvedValue(errorResponse(status, code))
+    const err = await updateWebAccount('agent-01', { resetCredentials: true, enrollmentRequest: 'CFGMS-ENROLL-1.a.b' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(AccountRequestError)
+    expect((err as AccountRequestError).code).toBe(code)
+    expect((err as Error).message).toMatch(pattern)
+  })
+
+  it('still returns a link for a plain reset without a request', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { ...keyData, enrollment_key: undefined, enrollment_magic_link: 'aabb' } }), {
+        status: 200,
+      }),
+    )
+    const result = await updateWebAccount('agent-01', { resetCredentials: true })
+    expect(result.enrollmentMagicLink).toBe('aabb')
+  })
+
+  it('carries the code of a refusal: 409 ENROLLMENT_REQUEST_REQUIRED', async () => {
+    fetchMock.mockResolvedValue(errorResponse(409, 'ENROLLMENT_REQUEST_REQUIRED', 'Enrollment request required'))
+    const err = await updateWebAccount('agent-01', { resetCredentials: true }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AccountRequestError)
+    expect((err as AccountRequestError).code).toBe('ENROLLMENT_REQUEST_REQUIRED')
+    expect((err as Error).message).toBe('Enrollment request required')
+  })
+})
+
+// ── software-authenticator flag ───────────────────────────────────────────────
+
+describe('software-authenticator flag', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('parses allow_software_authenticator only when it is a boolean', () => {
+    const base = { id: 'acc-1', username: 'a' }
+    expect(parseWebAccountInfo({ ...base, allow_software_authenticator: true })?.allow_software_authenticator).toBe(true)
+    expect(parseWebAccountInfo({ ...base, allow_software_authenticator: false })?.allow_software_authenticator).toBe(false)
+    expect(parseWebAccountInfo(base)).not.toHaveProperty('allow_software_authenticator')
+    expect(parseWebAccountInfo({ ...base, allow_software_authenticator: 'yes' })).not.toHaveProperty(
+      'allow_software_authenticator',
+    )
+  })
+
+  it('getWebAccount reads the single account', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: { id: 'acc-1', username: 'agent-01', allow_software_authenticator: true } }), {
+        status: 200,
+      }),
+    )
+    const account = await getWebAccount('agent-01')
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/accounts/agent-01')
+    expect(account.allow_software_authenticator).toBe(true)
+  })
+
+  it('PUTs {enabled} to the software-authenticator route and returns the flag the controller holds', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ data: { username: 'agent-01', tenant_id: 't', allow_software_authenticator: true } }),
+        { status: 200 },
+      ),
+    )
+    await expect(setSoftwareAuthenticatorFlag('agent-01', true)).resolves.toBe(true)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('/api/v1/accounts/agent-01/software-authenticator')
+    expect((init as RequestInit).method).toBe('PUT')
+    expect(JSON.parse((init as RequestInit).body as string)).toEqual({ enabled: true })
+  })
+
+  it.each([
+    [403, 'ROOT_SCOPE_REQUIRED', /root-scope administrator/i],
+    [400, 'SOFTWARE_AUTHENTICATOR_NOT_ALLOWED', /cannot be allowed/i],
+    [503, 'SOFTWARE_AUTHENTICATOR_POLICY_UNAVAILABLE', /cannot be evaluated/i],
+  ])('maps %i %s to a clear message', async (status, code, pattern) => {
+    fetchMock.mockResolvedValue(errorResponse(status, code))
+    const err = await setSoftwareAuthenticatorFlag('agent-01', true).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AccountRequestError)
+    expect((err as AccountRequestError).code).toBe(code)
+    expect((err as Error).message).toMatch(pattern)
   })
 })

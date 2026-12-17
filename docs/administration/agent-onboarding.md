@@ -119,6 +119,11 @@ Create it as a tenant-scoped account in the client tenant, holding only the perm
 the agent needs. A root-scope account is never the agent's identity here: see
 [Root-scope accounts are excluded](#root-scope-accounts-are-excluded).
 
+In the web app, the Accounts view's create form takes the same enrollment request,
+pasted or loaded from a file, shows its fingerprint before anything is sent, and issues
+no enrollment link. A pending approved key is shown on the account's row with its
+fingerprint, and **Revoke key** revokes it.
+
 ```bash
 cfg account create --username agent-1 --tenant-id acme-corp \
   --enrollment-request-file ./agent-1.enroll-request \
@@ -167,6 +172,9 @@ software-authenticator flag stays as it was.
 
 The flag is the account half of the policy. Setting it needs a root-scope caller, a
 presence tap, and the crossing from step 3.
+
+In the web app, the account's expanded row has a **Software authenticator** control
+(**Turn on** / **Turn off**) with the same rules.
 
 ```bash
 cfg account software-authenticator agent-1 --enabled=true
@@ -309,6 +317,11 @@ reset: for an account that enrolls by an enrollment request (its software-authen
 flag is set, it has an approved key pending, or it holds a CFGMS software-authenticator
 credential) the controller refuses it with `409 ENROLLMENT_REQUEST_REQUIRED`, and `cfg`
 prints the steps below.
+
+In the web app, the account's **Re-key** action does step 2: it takes the new request,
+shows its fingerprint and resets the account with it. **Reset passkey** on an agent
+account explains the refusal and opens **Re-key**. Step 3 is the **Software
+authenticator** control on the account's row.
 
 Run them in this order. Steps 2 and 3 are root-scope actions inside a crossing into the
 client tenant, such as a break-glass as in step 3 of the sequence.
