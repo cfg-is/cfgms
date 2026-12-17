@@ -136,7 +136,7 @@ func TestQueuePin_RunsPinnedOwnerVersionAndForwardsSignature(t *testing.T) {
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
 
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -154,7 +154,7 @@ func TestQueuePin_ContentChangedBeforePrepareRefusesAndSendsNothing(t *testing.T
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -170,7 +170,7 @@ func TestQueuePin_NearerShadowCopyIsNeverRun(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo owner\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 
@@ -193,7 +193,7 @@ func TestQueuePin_ChangedPrivilegeScopeRefuses(t *testing.T) {
 		return scope.Load().([]string), nil
 	})
 	q.SetGuardResolver(func(context.Context, string, string) error { return nil })
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -226,7 +226,7 @@ func TestQueueGuard_FailureAtDequeueAndBeforeDispatchCancel(t *testing.T) {
 	}
 
 	// Failure at dequeue.
-	require.NoError(t, q.QueueExecution(pinDevice, guarded("e1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, guarded("e1")))
 	live.Store(false)
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
@@ -235,7 +235,7 @@ func TestQueueGuard_FailureAtDequeueAndBeforeDispatchCancel(t *testing.T) {
 
 	// Failure just before dispatch.
 	live.Store(true)
-	require.NoError(t, q.QueueExecution(pinDevice, guarded("e2")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, guarded("e2")))
 	got, err = q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -250,7 +250,7 @@ func TestQueueGuard_RestartCancelsRevokedAndUnresolvedCommands(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q1 := f.queue(t)
-	require.NoError(t, q1.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
+	require.NoError(t, q1.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
 
 	// Rebuilt over the same durable store, with a resolver that reports revocation.
 	q2 := f.queue(t)
@@ -261,7 +261,7 @@ func TestQueueGuard_RestartCancelsRevokedAndUnresolvedCommands(t *testing.T) {
 	assert.Equal(t, 0, q2.GetQueueDepth(pinDevice))
 
 	// A guard reference with no resolver registered fails closed.
-	require.NoError(t, q2.QueueExecution(pinDevice, pinned("e2", "msp", vs).WithGuard("run-2", "grant-2")))
+	require.NoError(t, q2.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e2", "msp", vs).WithGuard("run-2", "grant-2")))
 	q3 := f.queue(t)
 	got, err = q3.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
@@ -273,7 +273,7 @@ func TestQueuePin_KeysSurviveRestartOnDurableStore(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q1 := f.queue(t)
-	require.NoError(t, q1.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
+	require.NoError(t, q1.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
 
 	q2 := f.queue(t)
 	peek := q2.PeekForDevice(pinDevice)
@@ -296,7 +296,7 @@ func TestQueueReservedKeys_RawMetadataRejected(t *testing.T) {
 			ExecutionID: "e-" + key, ScriptRef: "clean", Shell: script.ShellBash,
 			Metadata: map[string]interface{}{key: "x"},
 		}
-		require.ErrorIs(t, q.QueueExecution(pinDevice, qe), script.ErrReservedMetadataKey, key)
+		require.ErrorIs(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe), script.ErrReservedMetadataKey, key)
 	}
 
 	// Metadata built from workflow-controlled values cannot smuggle a key in.
@@ -305,7 +305,7 @@ func TestQueueReservedKeys_RawMetadataRejected(t *testing.T) {
 		ExecutionID: "e-wf", ScriptRef: "clean", Shell: script.ShellBash,
 		Metadata: map[string]interface{}{"workflow_name": workflowName, workflowName: "run-x"},
 	}
-	require.ErrorIs(t, q.QueueExecution(pinDevice, qe), script.ErrReservedMetadataKey)
+	require.ErrorIs(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe), script.ErrReservedMetadataKey)
 	assert.Equal(t, 0, q.GetQueueDepth(pinDevice))
 }
 
@@ -313,7 +313,7 @@ func TestQueuePin_IncompletePinRejectedAtQueue(t *testing.T) {
 	f := newPinFixture(t)
 	q := f.queue(t)
 	qe := (&script.QueuedExecution{ExecutionID: "e1", ScriptRef: "clean", Shell: script.ShellBash}).WithPin("msp", "", "h")
-	require.ErrorIs(t, q.QueueExecution(pinDevice, qe), script.ErrPinMismatch)
+	require.ErrorIs(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe), script.ErrPinMismatch)
 }
 
 func TestQueuePin_GuardedPinRefusesAPIScope(t *testing.T) {
@@ -323,7 +323,7 @@ func TestQueuePin_GuardedPinRefusesAPIScope(t *testing.T) {
 	q.SetGuardResolver(func(context.Context, string, string) error { return nil })
 	qe := pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 	got, err := q.DequeueForDevice(pinDevice)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
@@ -354,7 +354,7 @@ func TestQueuePin_UnguardedPinDeliversPinnedVersionWithoutAPIKey(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 	require.NoError(t, err)
@@ -370,7 +370,7 @@ func TestQueuePin_UnguardedPinWithAPIScopePrepares(t *testing.T) {
 	q.SetAPIScopeLookup((&scopeLookup{scope: []string{"steward:read-scripts"}}).lookup)
 	qe := pinned("e1", "msp", vs)
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 	require.NoError(t, err)
@@ -389,7 +389,7 @@ func retryFixture(vs *script.VersionedScript) *script.QueuedExecution {
 
 func (f *pinFixture) requeue(t *testing.T, q *script.ExecutionQueue, qe *script.QueuedExecution, newID string) *script.QueuedExecution {
 	t.Helper()
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 	first := f.dequeueOne(t, q)
 	require.NoError(t, q.AcknowledgeCompletion(first.ExecutionID, pinDevice, script.QueueStateFailed, nil))
 	require.NoError(t, q.QueueExecution(pinDevice, first.RetryCopy(newID)))
@@ -463,7 +463,7 @@ func TestRetryCopy_KeepsFieldsAndDoesNotAliasOriginal(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, retryFixture(vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, retryFixture(vs)))
 	orig := f.dequeueOne(t, q)
 	require.False(t, orig.QueuedAt.IsZero())
 
@@ -525,7 +525,7 @@ func TestQueuePin_NoAPIAccessPinRefusesAPIScope(t *testing.T) {
 			q.SetPrivilegeScopeLookup(tc.lookup)
 			qe := pinnedNoAPIAccess("e1", "msp", vs)
 			qe.Metadata = tc.metadata
-			require.NoError(t, q.QueueExecution(pinDevice, qe))
+			require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 
 			prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 			require.ErrorIs(t, err, script.ErrAPIScopeNotGrantable)
@@ -539,7 +539,7 @@ func TestQueuePin_NoAPIAccessPinWithoutScopeDeliversPinnedVersion(t *testing.T) 
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
 	q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) { return nil, nil })
-	require.NoError(t, q.QueueExecution(pinDevice, pinnedNoAPIAccess("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinnedNoAPIAccess("e1", "msp", vs)))
 
 	prep, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f.dequeueOne(t, q))
 	require.NoError(t, err)
@@ -553,7 +553,7 @@ func TestQueuePin_NoAPIAccessPinStillRefusesAfterRestartAndRetry(t *testing.T) {
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	qe := pinnedNoAPIAccess("e1", "msp", vs)
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
-	require.NoError(t, f.queue(t).QueueExecution(pinDevice, qe))
+	require.NoError(t, f.queue(t).QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 
 	q := f.queue(t)
 	first := f.dequeueOne(t, q)
@@ -574,7 +574,7 @@ func TestQueuePin_APIAccessSurvivesRestartAndRetry(t *testing.T) {
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	qe := pinned("e1", "msp", vs)
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:read-scripts"}}
-	require.NoError(t, f.queue(t).QueueExecution(pinDevice, qe))
+	require.NoError(t, f.queue(t).QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 
 	q := f.queue(t)
 	q.SetAPIScopeLookup((&scopeLookup{scope: []string{"steward:read-scripts"}}).lookup)
@@ -593,7 +593,7 @@ func TestQueuePin_GuardedEntryStoresNoAPIAccessKey(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
 
 	peek := q.PeekForDevice(pinDevice)
 	require.Len(t, peek, 1)
@@ -660,7 +660,7 @@ func TestQueuePin_DeletedPinnedVersionFailsPrepareWithPinMismatch(t *testing.T) 
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "gone", "echo ok\n")
 	q := f.queue(t)
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
 	got := f.dequeueOne(t, q)
 
 	f.del(t, "msp", "gone", "1.0.0")
@@ -684,7 +684,7 @@ func TestPrepareFailure_ClassifiesFinalAndRetryable(t *testing.T) {
 	q.SetPrivilegeScopeLookup(lookup)
 
 	prepare := func(e *script.QueuedExecution) error {
-		require.NoError(t, q.QueueExecution(pinDevice, e))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, e))
 		got := f.dequeueOne(t, q)
 		_, err := q.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", got)
 		require.NoError(t, q.CancelExecution(pinDevice, got.ExecutionID))
@@ -710,7 +710,7 @@ func TestPrepareFailure_ClassifiesFinalAndRetryable(t *testing.T) {
 	q2 := f2.queue(t)
 	withScope := pinnedNoAPIAccess("s1", "msp", vs2)
 	withScope.Metadata = map[string]interface{}{"required_api_scope": []string{"workflow:run"}}
-	require.NoError(t, q2.QueueExecution(pinDevice, withScope))
+	require.NoError(t, q2.QueueStepExecution(script.NewStepCapability(), pinDevice, withScope))
 	_, scopeErr := q2.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f2.dequeueOne(t, q2))
 	require.ErrorIs(t, scopeErr, script.ErrAPIScopeNotGrantable)
 	reason, final = script.PrepareFailure(scopeErr)
@@ -722,7 +722,7 @@ func TestPrepareFailure_ClassifiesFinalAndRetryable(t *testing.T) {
 	vs3 := f3.put(t, "msp", "looked", "echo ok\n")
 	q3 := f3.queue(t)
 	q3.SetPrivilegeScopeLookup(lookup)
-	require.NoError(t, q3.QueueExecution(pinDevice, pinnedNoAPIAccess("l1", "msp", vs3)))
+	require.NoError(t, q3.QueueStepExecution(script.NewStepCapability(), pinDevice, pinnedNoAPIAccess("l1", "msp", vs3)))
 	prep, lookupErr := q3.PrepareExecutionForDevice(context.Background(), pinDevice, "client-1", f3.dequeueOne(t, q3))
 	require.ErrorIs(t, lookupErr, script.ErrAPIScopeNotGrantable)
 	assert.Nil(t, prep)
@@ -764,8 +764,8 @@ func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
 		require.NoError(t, err)
 
 		q := f.queue(t)
-		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", v1)))
-		require.NoError(t, q.QueueExecution(pinDevice, pinned("e2", "msp", v11)))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", v1)))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e2", "msp", v11)))
 
 		got, err := q.DequeueForDevice(pinDevice)
 		require.NoError(t, err)
@@ -784,8 +784,8 @@ func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
 		a := f.put(t, "msp-a", "dup", "echo a\n")
 		b := f.put(t, "msp-b", "dup", "echo b\n")
 		q := f.queue(t)
-		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp-a", a)))
-		require.NoError(t, q.QueueExecution(pinDevice, pinned("e2", "msp-b", b)))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp-a", a)))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e2", "msp-b", b)))
 		got, err := q.DequeueForDevice(pinDevice)
 		require.NoError(t, err)
 		require.Len(t, got, 2)
@@ -802,8 +802,8 @@ func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
 		f := newPinFixture(t)
 		vs := f.put(t, "msp", "dup", "echo one\n")
 		q := f.queue(t)
-		require.NoError(t, q.QueueExecution(pinDevice, pinned("e1", "msp", vs)))
-		require.ErrorIs(t, q.QueueExecution(pinDevice, pinned("e2", "msp", vs)), script.ErrDuplicateExecution)
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs)))
+		require.ErrorIs(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e2", "msp", vs)), script.ErrDuplicateExecution)
 		assert.Equal(t, 1, q.GetQueueDepth(pinDevice))
 	})
 
@@ -812,7 +812,7 @@ func TestQueuePin_DifferentPinnedVersionOrHashIsNotDeduplicated(t *testing.T) {
 		q := f.queue(t)
 		params := map[string]string{"k": "v"}
 		qe := &script.QueuedExecution{ExecutionID: "u1", ScriptRef: "dup", ScriptID: "dup", Shell: script.ShellBash, Timeout: time.Minute, Parameters: params}
-		require.NoError(t, q.QueueExecution(pinDevice, qe))
+		require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 		entries, err := f.store.List(pinDevice)
 		require.NoError(t, err)
 		require.Len(t, entries, 1)
@@ -828,8 +828,8 @@ func TestQueueOrigin_SurvivesRestartAndCannotBeForged(t *testing.T) {
 	vs := f.put(t, "msp", "clean", "echo ok\n")
 	origin := business.RunOrigin{Kind: business.RunOriginTrigger, ID: "trig-1", Tenant: "msp", Owner: "alice"}
 	q1 := f.queue(t)
-	require.NoError(t, q1.QueueExecution(pinDevice, pinned("e1", "msp", vs).WithOrigin(origin)))
-	require.NoError(t, q1.QueueExecution(pinDevice, &script.QueuedExecution{
+	require.NoError(t, q1.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e1", "msp", vs).WithOrigin(origin)))
+	require.NoError(t, q1.QueueStepExecution(script.NewStepCapability(), pinDevice, &script.QueuedExecution{
 		ExecutionID: "e2", ScriptRef: "inline", Shell: script.ShellBash}))
 
 	q2 := f.queue(t)
@@ -851,11 +851,11 @@ func TestQueueOrigin_SurvivesRestartAndCannotBeForged(t *testing.T) {
 
 	forged := &script.QueuedExecution{ExecutionID: "e3", ScriptRef: "clean", Shell: script.ShellBash,
 		Metadata: map[string]interface{}{script.MetaRunOrigin: business.EncodeRunOrigin(origin)}}
-	require.ErrorIs(t, q2.QueueExecution(pinDevice, forged), script.ErrReservedMetadataKey)
+	require.ErrorIs(t, q2.QueueStepExecution(script.NewStepCapability(), pinDevice, forged), script.ErrReservedMetadataKey)
 
 	// WithOrigin records only a known origin.
 	damaged := &script.QueuedExecution{ExecutionID: "e4", ScriptRef: "clean", Shell: script.ShellBash}
-	require.NoError(t, q2.QueueExecution(pinDevice, damaged.WithOrigin(business.RunOrigin{Kind: business.RunOriginGrant, ID: "g"})))
+	require.NoError(t, q2.QueueStepExecution(script.NewStepCapability(), pinDevice, damaged.WithOrigin(business.RunOrigin{Kind: business.RunOriginGrant, ID: "g"})))
 	for _, qe := range q2.PeekForDevice(pinDevice) {
 		if qe.ExecutionID == "e4" {
 			_, recorded := qe.RunOrigin()

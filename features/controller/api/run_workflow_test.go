@@ -263,7 +263,7 @@ func TestRunWorkflow_BuildSavePublishListExecuteReadCancel(t *testing.T) {
 		assert.Equal(t, "step", md[script.MetaPinAPIScope])
 		assert.Equal(t, f.name, md[script.MetaPinWorkflowID])
 		assert.Equal(t, wfHash, md[script.MetaPinWorkflowContentHash], "the step pins the version whose list bounds it")
-		assert.NotContains(t, md, script.MetaOperatorPrincipal, "a workflow run is not operator-origin")
+		assert.Equal(t, f.person.ID, md[script.MetaOperatorPrincipal], "a person's run now of a script-run workflow is operator-origin: the person is the principal")
 	}
 	assert.Empty(t, f.queue.PeekForDevice(rwOtherDev))
 
@@ -294,17 +294,13 @@ func TestRunWorkflow_BuildSavePublishListExecuteReadCancel(t *testing.T) {
 	}
 }
 
-// The workflow permissions reach only a run a workflow execution started.
-func TestRunWorkflow_WorkflowPermissionsDoNotReachADirectRun(t *testing.T) {
+// The workflow permissions reach only a run a workflow execution started, not an
+// inline command run.
+func TestRunWorkflow_WorkflowPermissionsDoNotReachACommandRun(t *testing.T) {
 	f := newRunWorkflowFixture(t)
-	vs, err := f.f.library.GetForTenant(publishTenant, rwScriptID, "1.0.0")
-	require.NoError(t, err)
-	runID, err := controllerrun.StartScriptStep(context.Background(), f.runs, f.queue, controllerrun.ScriptStep{
-		Devices: []fleet.StewardResult{{ID: "rw-dev-a", TenantID: publishTenant}}, TenantID: publishTenant, CreatedBy: "op",
-		ScriptRef: rwScriptID, Shell: script.ShellBash, Params: map[string]string{"site": "x", "zone": "y"},
-		Pin: controllerrun.ScriptRunPin{OwnerTenant: publishTenant, Version: "1.0.0",
-			ApprovalHash: script.ScriptApprovalHash(publishTenant, vs), ContentHash: vs.Hash},
-	})
+	runID, err := controllerrun.SynthesizeCommandRunForDevices(context.Background(), f.runs, f.queue,
+		[]fleet.StewardResult{{ID: "rw-dev-a", TenantID: publishTenant}}, publishTenant, "op", fleet.Filter{},
+		"echo hi", script.ShellBash, nil, nil, nil, nil, "", time.Time{}, 0)
 	require.NoError(t, err)
 	reader := wfEditor("rw-reader", publishTenant)
 	assert.Equal(t, http.StatusNotFound,
@@ -407,7 +403,7 @@ func (f *runWorkflowFixture) create(t *testing.T, req CreateWorkflowRequest) *ht
 		f.srv.requirePermission("workflow", "write"), f.srv.workflowHandler.handleCreateWorkflow)
 }
 
-// The script-run. name prefix holds only the one-step workflow its script version
+// The script-run- name prefix holds only the one-step workflow its script version
 // builds; a generic save of other content under it is refused.
 func TestRunWorkflow_ReservedNamePrefixOnGenericSave(t *testing.T) {
 	f := newRunWorkflowFixture(t)

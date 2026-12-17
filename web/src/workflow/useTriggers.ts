@@ -195,8 +195,8 @@ export async function saveTrigger(id: string | null, body: Record<string, unknow
 
 /*
  * What starts a trigger: a schedule (cron, read in timezone) or an event on a webhook path.
- * A webhook trigger fires only through the controller's internal webhook handler, which
- * has no external route yet.
+ * A webhook trigger can be set up and is tested in-process; delivering events from outside
+ * the controller is a separate epic.
  */
 export type TriggerStart =
   | { kind: 'schedule'; cron: string; timezone: string }

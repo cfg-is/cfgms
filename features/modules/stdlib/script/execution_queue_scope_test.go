@@ -61,7 +61,7 @@ func scriptPinned(execID, owner string, vs *script.VersionedScript) *script.Queu
 	return (&script.QueuedExecution{
 		ExecutionID: execID, ScriptID: vs.Metadata.ID, ScriptRef: vs.Metadata.ID,
 		Shell: script.ShellBash, Timeout: time.Minute,
-	}).WithPinScriptScope(owner, vs.Metadata.Version.String(), script.ScriptApprovalHash(owner, vs))
+	}).WithPinScriptScopeForTest(owner, vs.Metadata.Version.String(), script.ScriptApprovalHash(owner, vs))
 }
 
 func (f *pinFixture) prepareOne(t *testing.T, q *script.ExecutionQueue) (*script.PreparedExecution, error) {
@@ -75,7 +75,7 @@ func TestQueueScope_StepPinAsksTheLookupAtEveryDispatch(t *testing.T) {
 	l := &scopeLookup{scope: []string{"steward:list", "runs:read"}}
 	q := f.queue(t)
 	q.SetAPIScopeLookup(l.lookup)
-	require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
 
 	// A restart over the same store: the pin and its workflow survive.
 	q = f.queue(t)
@@ -111,14 +111,14 @@ func TestQueueScope_StepPinWithoutWorkflowAndScriptPin(t *testing.T) {
 	q := f.queue(t)
 	q.SetAPIScopeLookup(l.lookup)
 
-	require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e1", "msp", vs, nil)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e1", "msp", vs, nil)))
 	prep, err := f.prepareOne(t, q)
 	require.NoError(t, err)
 	assert.NotNil(t, prep.APIScope, "a decided scope is never nil")
 	assert.Empty(t, prep.APIScope)
 	require.NoError(t, q.CancelExecution(pinDevice, "e1"))
 
-	require.NoError(t, q.QueueExecution(pinDevice, scriptPinned("e2", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, scriptPinned("e2", "msp", vs)))
 	_, err = f.prepareOne(t, q)
 	require.NoError(t, err)
 
@@ -141,7 +141,7 @@ func TestQueueScope_GuardDoesNotTakeAContentScopeAway(t *testing.T) {
 	q.SetPrivilegeScopeLookup(func(context.Context, string, *script.VersionedScript) ([]string, error) {
 		return []string{"steward:list"}, nil
 	})
-	require.NoError(t, q.QueueExecution(pinDevice, scriptPinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, scriptPinned("e1", "msp", vs).WithGuard("run-1", "grant-1")))
 
 	peek := q.PeekForDevice(pinDevice)
 	require.Len(t, peek, 1)
@@ -174,7 +174,7 @@ func TestQueueScope_UndecidableScopeStaysQueuedDamagedFailsForGood(t *testing.T)
 			if tc.register {
 				q.SetAPIScopeLookup((&scopeLookup{err: tc.err}).lookup)
 			}
-			require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
+			require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
 			prep, err := f.prepareOne(t, q)
 			require.ErrorIs(t, err, tc.wantIs)
 			assert.Nil(t, prep)
@@ -245,7 +245,7 @@ func TestQueueScope_IncompleteWorkflowRejectedAtQueue(t *testing.T) {
 	f := newPinFixture(t)
 	vs := f.put(t, "msp", "scoped", "echo ok\n")
 	q := f.queue(t)
-	err := q.QueueExecution(pinDevice, stepPinned("e1", "msp", vs, &script.ContentScopeWorkflow{OwnerTenant: "msp", ID: "wf-1"}))
+	err := q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e1", "msp", vs, &script.ContentScopeWorkflow{OwnerTenant: "msp", ID: "wf-1"}))
 	require.ErrorIs(t, err, script.ErrPinMismatch)
 	assert.Zero(t, q.GetQueueDepth(pinDevice))
 }
@@ -261,7 +261,7 @@ func TestQueueScope_QueuedScopeIsNarrowedAtDispatch(t *testing.T) {
 
 	qe := pinned("e1", "msp", vs)
 	qe.Metadata = map[string]interface{}{"required_api_scope": []string{"steward:list", "runs:read"}}
-	require.NoError(t, q.QueueExecution(pinDevice, qe))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe))
 	l.set([]string{"runs:read", "workflow:read"}, nil)
 	prep, err := f.prepareOne(t, q)
 	require.NoError(t, err)
@@ -271,7 +271,7 @@ func TestQueueScope_QueuedScopeIsNarrowedAtDispatch(t *testing.T) {
 	require.NoError(t, q.CancelExecution(pinDevice, "e1"))
 
 	// A WithPin execution that names no scope never asks and holds none.
-	require.NoError(t, q.QueueExecution(pinDevice, pinned("e2", "msp", vs)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, pinned("e2", "msp", vs)))
 	prep, err = f.prepareOne(t, q)
 	require.NoError(t, err)
 	assert.True(t, prep.APIScopeDecided)
@@ -285,11 +285,11 @@ func TestQueueScope_DifferentWorkflowVersionsAreNotDeduplicated(t *testing.T) {
 	q := f.queue(t)
 	other := *scopeWorkflow
 	other.Version = "1.1.0"
-	require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
-	require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e2", "msp", vs, &other)))
-	require.NoError(t, q.QueueExecution(pinDevice, stepPinned("e3", "msp", vs, nil)))
-	require.NoError(t, q.QueueExecution(pinDevice, scriptPinned("e4", "msp", vs)))
-	require.ErrorIs(t, q.QueueExecution(pinDevice, stepPinned("e5", "msp", vs, scopeWorkflow)), script.ErrDuplicateExecution)
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e1", "msp", vs, scopeWorkflow)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e2", "msp", vs, &other)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e3", "msp", vs, nil)))
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, scriptPinned("e4", "msp", vs)))
+	require.ErrorIs(t, q.QueueStepExecution(script.NewStepCapability(), pinDevice, stepPinned("e5", "msp", vs, scopeWorkflow)), script.ErrDuplicateExecution)
 	assert.Equal(t, 4, q.GetQueueDepth(pinDevice))
 }
 

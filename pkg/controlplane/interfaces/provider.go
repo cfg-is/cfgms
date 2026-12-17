@@ -368,10 +368,10 @@ var CommandLockdownPolicy = map[types.CommandType]LockdownPolicy{
 	// sync_dna is a request with no data to the endpoint; reconnect carries no information.
 	types.CommandSyncDNA:   LockdownOperatorOnly,
 	types.CommandReconnect: LockdownOperatorOnly,
-	// relay_response is stamped only for a relay request that belongs to an open
-	// execution an operator started on that steward.
-	types.CommandRelayResponse: LockdownOperatorOnly,
 
+	// relay_response is denied outright, marker or not: a locked-down steward gets
+	// no controller API answer, so re-wiring a marker stamper cannot re-open it.
+	types.CommandRelayResponse:     LockdownDenied,
 	types.CommandSyncConfig:        LockdownDenied,
 	types.CommandPushSigningCert:   LockdownDenied,
 	types.CommandPushStewardBinary: LockdownDenied,

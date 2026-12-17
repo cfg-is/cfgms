@@ -154,7 +154,7 @@ func (s *Server) validateURLParameters(validator *security.EnhancedValidator, re
 				break
 			}
 			// Validate ID parameters (should be UUIDs or alphanumeric)
-			validator.ValidateString(result, "path."+param, value, "required", "charset:alphanumeric_dash", "max_length:64")
+			validateIDPathParam(validator, result, r, param, value)
 		case "tenant_path":
 			// Hierarchical tenant IDs use '/' as a path separator: "fleet-root/fleet-child-a".
 			validator.ValidateString(result, "path."+param, value, "required", "charset:tenant_path_id", "max_length:256")
@@ -177,6 +177,18 @@ func (s *Server) validateURLParameters(validator *security.EnhancedValidator, re
 			validateMaxBytes(result, "path."+param, value, 128)
 		}
 	}
+}
+
+// validateIDPathParam checks an {id} path value. A script's one-step workflow is named
+// script-run-<script id> (script ids run to 64 characters), so a workflow id under
+// /api/v1/workflows/ declares 128; the charset is unchanged. The max_length rule is
+// declared only: ValidateString does not enforce max_length:N, as for every other route.
+func validateIDPathParam(validator *security.EnhancedValidator, result *security.ValidationResult, r *http.Request, param, value string) {
+	maxID := 64
+	if strings.HasPrefix(r.URL.Path, "/api/v1/workflows/") {
+		maxID = 128
+	}
+	validator.ValidateString(result, "path."+param, value, "required", "charset:alphanumeric_dash", fmt.Sprintf("max_length:%d", maxID))
 }
 
 // validateQueryParameters validates URL query parameters

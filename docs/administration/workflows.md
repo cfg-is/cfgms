@@ -329,12 +329,20 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 ### Running a library script now
 
-Running a library script now is a trigger of a published one-step workflow: one workflow
-per library script (`script-run.<script id>`), one version per script version, whose one
+A library script runs only as a step of a workflow run: the controller has no other route
+that starts one and refuses to queue one from any other path. Running a library script now
+is a trigger of a published one-step workflow: one workflow
+per library script (`script-run-<script id>`), one version per script version, whose one
 script step runs exactly that script version. The devices (`targets`, a selector inside
 the run tenant) and the parameter values (`param_<name>`, literal values of the
 parameters the script version declares) are given with each run; they are never part of
 the workflow. On the controller the flow is:
+
+Only a person's run now of a `script-run-<id>` workflow reaches a locked-down (tampered)
+steward: its script runs there, with no controller API answers. A trigger's run now, a
+schedule, an event, a grant and an API key never reach one, and neither does any other
+workflow. A fan-out marks each tenant's commands the same way. A "person" is an
+account-bound principal.
 
 1. `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state:
    `missing`, `saved`, `published`, `stale` (the script version changed; save and publish
@@ -343,19 +351,19 @@ the workflow. On the controller the flow is:
 2. `POST` on the same path saves the workflow version in your tenant (`workflow:write`,
    a tap).
 3. A person who holds `workflow:publish` publishes it with the publish ceremony
-   (`cfg workflow publish script-run.<id> <version> --authenticator <name>`).
+   (`cfg workflow publish script-run-<id> <version> --authenticator <name>`).
 4. Set its permission list (`cfg workflow permissions`, a tap). The script's relay
    gets the items on both this list and the script version's list.
-5. Run it: `POST /api/v1/workflows/script-run.<id>/execute` with
+5. Run it: `POST /api/v1/workflows/script-run-<id>/execute` with
    `{"version": "<version>", "inputs": {"targets": "tag:web", "param_zone": "eu"}}`
    (`workflow:execute`, a tap). The execution's `run_id` variable names the run; read
    its status and per-device results with `GET /api/v1/runs/{run_id}` and
    `GET /api/v1/runs/{run_id}/jobs`, and cancel it with `DELETE /api/v1/runs/{run_id}`.
    `workflow:read` and `workflow:execute` in the run tenant are enough for these three.
 
-A parameter you give no value is filled per device as on a direct run (admin DNA binding,
+A parameter you give no value is filled per device (admin DNA binding,
 then the parameter's `dna_path`, then its default); a value you give, even an empty one,
-wins over all three. The names `script-run.*` (for any other content) and the input
+wins over all three. The names `script-run-*` (for any other content) and the input
 `run_id` are reserved. A `param_<name>` the script version
 does not declare, or a value holding `{{` or `${`, is refused before the run starts. A
 `targets` selector that names a tenant, matches no device of the run tenant, or names a
@@ -404,7 +412,7 @@ outside workflows.
 A schedule or an event trigger of a library script is a [trigger](#workflow-triggers) of the
 same published one-step workflow, set up through the same trigger create
 (`POST /api/v1/triggers`, a tap, the set-up check that pins the published content). The
-trigger pins `script-run.<id>` at the script version and stores the devices and the
+trigger pins `script-run-<id>` at the script version and stores the devices and the
 parameter values as its `variables`: `targets` (a selector inside each run tenant) and
 `param_<name>` (literal values). Every fire runs that version with exactly those run
 inputs, in the trigger's tenants (its scope), on its owner's authority (or a bound
@@ -421,9 +429,9 @@ input of the called workflow's script steps: that step fails before the called w
 starts. Setting the trigger up decides who may start which version where; what a run may do
 comes from the version's permission list.
 
-Webhook triggers fire only through the controller's internal webhook handler, which has no
-external route yet (a product decision on event ingress is pending): an event sender outside
-the controller cannot reach one.
+A webhook or event trigger can be set up and is tested in-process. Delivering events from
+outside the controller (an inbound route, or internal events) is a separate epic, so no
+event sender outside the controller reaches one yet.
 
 - **cfg:** `cfg workflow trigger create <name> --script <id> --version <version> --target
   <selector> [--param name=value ...] (--cron <expr> [--timezone <zone>] | --webhook-path
@@ -512,7 +520,7 @@ cfg workflow trigger run <id> [--tenant <id>]
 
 **`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the controller reports none (it does so only after the schedule has fired once). VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned` and `stopped`. `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
-**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; see the note on webhook triggers in [On a schedule or on an event](#on-a-schedule-or-on-an-event)) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run.<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run.<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
+**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; see the note on webhook triggers in [On a schedule or on an event](#on-a-schedule-or-on-an-event)) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
 `--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped` or `any` is refused before a request is sent.
 

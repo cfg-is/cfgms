@@ -393,9 +393,10 @@ variables the version does not take, including a `targets` selector that names a
 (`inputs_invalid`). The engine refuses a workflow call, error workflow or component that
 maps a variable onto a run input of the called workflow (`CheckMappedRunInputs`).
 
-**Webhook delivery:** webhook triggers fire only through `HTTPWebhookHandler`, which the
-controller binds to localhost on an ephemeral port: there is no external route yet (a
-product decision on event ingress is pending).
+**Webhook delivery:** a webhook trigger can be set up, and it fires and is tested in-process
+through `HTTPWebhookHandler`, which the controller binds to localhost on an ephemeral port.
+Delivering events from outside the controller (an inbound route, or internal events) is a
+separate epic.
 
 ## Development
 

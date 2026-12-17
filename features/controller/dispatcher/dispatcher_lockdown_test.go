@@ -163,7 +163,12 @@ func (h *lockdownHarness) trackedJob(t *testing.T, device, execID string, meta m
 		qe.Metadata[k] = v
 	}
 	qe.ExecutionID = execID
-	require.NoError(t, h.q.QueueExecution(device, qe))
+	if qe.ScriptRef != "" {
+		// A library script is queued only by a workflow step (Epic #6900).
+		require.NoError(t, h.q.QueueStepExecution(script.NewStepCapability(), device, qe))
+	} else {
+		require.NoError(t, h.q.QueueExecution(device, qe))
+	}
 	return h.onlyJob(t, runID)
 }
 
@@ -337,29 +342,77 @@ func TestDispatcher_Lockdown_QueuedBeforeTamper_RefusedAtSend(t *testing.T) {
 	assert.Empty(t, h.q.PeekForDevice("s1"))
 }
 
-// A library-script run an operator API call created is stamped; a scheduled one is not.
-func TestSynthesis_LibraryScriptRun_OriginStampOnlyForOperatorCall(t *testing.T) {
+// A library-script run starts only from a step of a workflow run (Epic #6900). It
+// reaches a locked steward only when the step recorded a person as the operator
+// principal (a person's run now of a script-run workflow); any other step run is
+// refused.
+func TestSynthesis_LibraryScriptRun_OperatorMarkOnlyFromTheStep(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		principal string
+		sent      int
+	}{
+		{"a person's run now of a script-run workflow", "alice", 1},
+		{"a schedule, grant, API key or other workflow run", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLockdownHarness(t, true)
+			h.pred.lock("locked-lib")
+			h.q.SetAPIScopeLookup(func(context.Context, script.APIScopeRequest) ([]string, error) {
+				return []string{"runs:read"}, nil
+			})
+			pin := h.libraryPin(t, "tenant-a", "lib-script")
+
+			runID, err := run.StartScriptStep(context.Background(), h.manager, h.q, run.ScriptStep{
+				Step: script.NewStepCapability(), Devices: []fleet.StewardResult{{ID: "locked-lib", TenantID: "tenant-a"}},
+				TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash, Pin: pin,
+				Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
+				OperatorPrincipal: tc.principal,
+			})
+			require.NoError(t, err)
+
+			h.d.dispatchForDevice(context.Background(), "locked-lib")
+
+			assert.Equal(t, tc.sent, h.cp.sentCount())
+			if tc.sent == 0 {
+				assert.Empty(t, h.audit.allowed)
+				assert.Equal(t, run.ResultCodeRefused, h.onlyJob(t, runID).ResultCode, "refused by the lockdown, not stuck before it")
+				return
+			}
+			assert.Equal(t, controlplaneTypes.CommandExecuteScript, h.cp.lastSent().Command.Type)
+			assert.Equal(t, []string{"alice|locked-lib|execute_script"}, h.audit.allowed)
+		})
+	}
+}
+
+// A library-script entry honours its operator principal only when it is the script's
+// own script-run workflow's step entry; an entry queued by the removed direct-run
+// route before an upgrade (or by an older node) carries the principal without that
+// shape and arrives unmarked. Inline commands keep their rule.
+func TestWithExecutionOrigin_LibraryEntryNeedsTheScriptRunShape(t *testing.T) {
 	h := newLockdownHarness(t, true)
-	h.pred.lock("locked-lib")
-	h.pred.lock("locked-sched")
-	devices := func(id string) []fleet.StewardResult { return []fleet.StewardResult{{ID: id, TenantID: "tenant-a"}} }
-	pin := h.libraryPin(t, "tenant-a", "lib-script")
-
-	// Operator API call: createdBy is the authenticated principal.
-	_, err := run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-lib"),
-		"tenant-a", "alice", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
-	require.NoError(t, err)
-	// Scheduled run: no operator principal.
-	_, err = run.SynthesizeScriptRunForDevices(context.Background(), h.manager, h.q, devices("locked-sched"),
-		"tenant-a", "", fleet.Filter{}, "lib-script", pin, script.ShellBash, nil, nil, nil, nil)
-	require.NoError(t, err)
-
-	h.d.dispatchForDevice(context.Background(), "locked-lib")
-	h.d.dispatchForDevice(context.Background(), "locked-sched")
-
-	require.Equal(t, 1, h.cp.sentCount(), "only the operator-created library run reaches a locked steward")
-	assert.Equal(t, "locked-lib", h.cp.lastSent().Command.StewardID)
-	assert.Equal(t, []string{"alice|locked-lib|execute_script"}, h.audit.allowed)
+	meta := func(name, scope string) map[string]interface{} {
+		m := map[string]interface{}{script.MetaOperatorPrincipal: "alice", "workflow_name": name}
+		if scope != "" {
+			m[script.MetaPinAPIScope] = scope
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name   string
+		exec   *script.QueuedExecution
+		marked bool
+	}{
+		{"step entry of the script's own workflow", &script.QueuedExecution{ScriptRef: "s1", Metadata: meta("script-run-s1", "step")}, true},
+		{"another workflow", &script.QueuedExecution{ScriptRef: "s1", Metadata: meta("nightly", "step")}, false},
+		{"another script's workflow", &script.QueuedExecution{ScriptRef: "s1", Metadata: meta("script-run-s2", "step")}, false},
+		{"not step-scoped", &script.QueuedExecution{ScriptRef: "s1", Metadata: meta("script-run-s1", "script")}, false},
+		{"legacy direct run, no workflow", &script.QueuedExecution{ScriptRef: "s1", Metadata: map[string]interface{}{script.MetaOperatorPrincipal: "alice"}}, false},
+		{"inline command", &script.QueuedExecution{Metadata: map[string]interface{}{script.MetaOperatorPrincipal: "alice"}}, true},
+	} {
+		_, marked := cpinterfaces.OperatorOriginFrom(h.d.withExecutionOrigin(context.Background(), tc.exec))
+		assert.Equal(t, tc.marked, marked, tc.name)
+	}
 }
 
 // The operator-origin marker comes only from an operator-created run: a workflow
@@ -368,7 +421,7 @@ func TestSynthesis_WorkflowExecutionNeverStamped(t *testing.T) {
 	h := newLockdownHarness(t, true)
 	h.pred.lock("locked-wf")
 	// What features/workflow/nodes/script_node.go queues.
-	require.NoError(t, h.q.QueueExecution("locked-wf", &script.QueuedExecution{
+	require.NoError(t, h.q.QueueStepExecution(script.NewStepCapability(), "locked-wf", &script.QueuedExecution{
 		ExecutionID: "exec-wf", ScriptRef: "lib-script", Shell: script.ShellBash,
 		Metadata: map[string]interface{}{"tenant_id": "tenant-a", "workflow_run_id": "wf-1", "workflow_name": "nightly"},
 	}))
@@ -416,32 +469,4 @@ func (h *lockdownHarness) dropPrincipal(t *testing.T, device string) {
 		e.State = ""
 		require.NoError(t, h.q.QueueExecution(device, e))
 	}
-}
-
-// relay_response carries the marker only for an open execution an operator started.
-func TestDispatcher_OperatorOriginForRelay(t *testing.T) {
-	h := newLockdownHarness(t, true)
-	h.trackedJob(t, "dev", "exec-open", map[string]interface{}{script.MetaOperatorPrincipal: "alice"}, inlineExec())
-	h.trackedJob(t, "dev-wf", "exec-wf", nil, inlineExec())
-
-	h.d.dispatchForDevice(context.Background(), "dev")
-	h.d.dispatchForDevice(context.Background(), "dev-wf")
-	ctx := context.Background()
-
-	got := func(c context.Context) (string, bool) { return cpinterfaces.OperatorOriginFrom(c) }
-
-	p, ok := got(h.d.OperatorOriginForRelay(ctx, "dev", "exec-open"))
-	assert.True(t, ok)
-	assert.Equal(t, "alice", p)
-
-	_, ok = got(h.d.OperatorOriginForRelay(ctx, "dev-wf", "exec-wf"))
-	assert.False(t, ok, "a workflow execution is never operator-started")
-	_, ok = got(h.d.OperatorOriginForRelay(ctx, "dev", "exec-other"))
-	assert.False(t, ok, "a relay request for an execution the operator did not start on this steward")
-	_, ok = got(h.d.OperatorOriginForRelay(ctx, "other-dev", "exec-open"))
-	assert.False(t, ok, "the execution is bound to the steward it was started on")
-
-	require.NoError(t, h.cp.injectCompletion(ctx, "dev", "exec-open", 0))
-	_, ok = got(h.d.OperatorOriginForRelay(ctx, "dev", "exec-open"))
-	assert.False(t, ok, "a closed execution gets no marker")
 }

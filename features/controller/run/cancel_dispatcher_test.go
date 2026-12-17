@@ -164,7 +164,7 @@ func TestCancelRun_ReleasesDispatcherDeviceLock(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Queue the execution and dispatch it so the device lock is held.
-	require.NoError(t, q.QueueExecution(device, &script.QueuedExecution{
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, &script.QueuedExecution{
 		ExecutionID: execID,
 		ScriptID:    "script-cancel-a",
 		ScriptRef:   "script-cancel-a",
@@ -181,7 +181,7 @@ func TestCancelRun_ReleasesDispatcherDeviceLock(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "execution must be dispatched before cancel")
 
 	// The device lock is now held. A second execution cannot dispatch.
-	require.NoError(t, q.QueueExecution(device, &script.QueuedExecution{
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, &script.QueuedExecution{
 		ExecutionID: "exec-after-cancel",
 		ScriptID:    "script-cancel-b",
 		ScriptRef:   "script-cancel-b",
@@ -261,7 +261,7 @@ func TestCancelRun_StaleExecutionIDDoesNotReleaseLock(t *testing.T) {
 	t.Cleanup(d.Stop)
 
 	// Acquire the lock with execIDNew (simulates a newer dispatch for the device).
-	require.NoError(t, q.QueueExecution(device, &script.QueuedExecution{
+	require.NoError(t, q.QueueStepExecution(script.NewStepCapability(), device, &script.QueuedExecution{
 		ExecutionID: execIDNew,
 		ScriptID:    "script-new",
 		ScriptRef:   "script-new",

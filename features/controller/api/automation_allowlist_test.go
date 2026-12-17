@@ -95,7 +95,6 @@ func TestAutomationAllowlist_NamedRoutesAreRefused(t *testing.T) {
 		{"service control", http.MethodPost, "/api/v1/stewards/s1/services/svc/actions"},
 		{"process control", http.MethodPost, "/api/v1/stewards/s1/processes/42/actions"},
 		{"terminal websocket", http.MethodGet, "/api/v1/terminal/ws/s1"},
-		{"script run", http.MethodPost, "/api/v1/runs/script"},
 		{"command run", http.MethodPost, "/api/v1/runs/command"},
 		{"existing steward list", http.MethodGet, "/api/v1/stewards"},
 		{"existing run read", http.MethodGet, "/api/v1/runs/" + runID},

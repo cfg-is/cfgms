@@ -4,7 +4,7 @@
 /*
  * Schedule and On event for a library script (Epic #6900). A schedule or an event
  * trigger of a script runs the script version's published one-step workflow
- * (script-run.<id> at the script version). It is set up through the existing trigger
+ * (script-run-<id> at the script version). It is set up through the existing trigger
  * create (POST /api/v1/triggers, one tap, the set-up check pins the published
  * content) with the targets and parameter values the run panel collected, stored as
  * the trigger's variables: the run inputs of every fire. An event's payload never
@@ -143,8 +143,8 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
                   onChange={(e) => patch({ webhookPath: e.target.value })} data-testid="script-trigger-webhook-path" />
               </div>
               <span className="mut" data-testid="script-trigger-webhook-note">
-                A webhook trigger fires only through the controller&apos;s internal webhook handler, which has
-                no external route yet.
+                A webhook trigger can be set up and is tested in-process. Delivering events from outside the
+                controller is a separate epic.
               </span>
             </>
           )}

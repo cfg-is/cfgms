@@ -202,7 +202,8 @@ var permissionAssurance = map[string]Requirement{
 	// execution or script-library administration. Issue #5416 adds a per-action
 	// presence tap to every route under both, except the listed exemptions.
 	//
-	// steward:execute-scripts (POST /runs/script, /runs/command; DELETE /runs/{run_id}):
+	// steward:execute-scripts (POST /runs/command; DELETE /runs/{run_id}): a library
+	// script is started only by a workflow run (Epic #6900), under the workflow routes.
 	//   - DELETE /runs/{run_id} cancels a run: it stops work rather than starting it.
 	//   - POST /runs/command already carries a per-action X.509 operator signature
 	//     over the command envelope, so a passkey tap would be a second proof.

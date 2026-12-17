@@ -43,24 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web script run panel shows the workflow's state, offers Publish (the same three acts) to a
   person who may publish, and runs only a published workflow (one tap) before showing the run,
   its per-device results and cancel in RunDetail; the run list and run detail name the workflow
-  of such a run. Neither client calls `POST /api/v1/runs/script` any longer (the route stays);
-  Run command is unchanged.
+  of such a run. Neither client calls `POST /api/v1/runs/script` any longer (the route is
+  removed, see Changed); Run command is unchanged.
 - Running a library script now is a trigger of a published one-step workflow (controller,
   Epic #6900). `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state of the
-  script version's workflow `script-run.<id>` (`missing`, `saved`, `published`, `stale`,
+  script version's workflow `script-run-<id>` (`missing`, `saved`, `published`, `stale`,
   `foreign`) and whether the caller may publish; `POST` on the same path saves it
   (`workflow:write`). It is published with the workflow publish ceremony and its list set with the
   workflow version permissions route. `POST /api/v1/workflows/{id}/execute` takes an optional exact
   `version` and refuses one that is not the latest, not present or not published. The run inputs
   are `targets` (a selector inside the run tenant) and `param_<name>` (literal values of declared
   parameters); an undeclared or non-literal parameter is refused at start (`400`). The step starts
-  its run through `run.StartScriptStep`, the code `POST /api/v1/runs/script` uses: one run record
+  its run through `run.StartScriptStep`: one run record
   (with `workflow_execution_id` and `workflow_name`) and one job per device, pinned to the script
   version and the workflow version, not operator-origin. The execution's `run_id` variable names
   the run, and `GET /api/v1/runs/{id}`, its jobs and `DELETE` also admit `workflow:read` /
   `workflow:execute` for a run a workflow execution started. The step reads its targets and
   parameter values only from the inputs admitted at start, and only declared inputs (a save or
-  start naming another is refused). The `script-run.` name prefix and the `run_id` input are
+  start naming another is refused). The `script-run-` name prefix and the `run_id` input are
   reserved. A selector naming a device the run tenant does not hold refuses the run. Reading the
   state also needs `script:admin`.
 - A running controller, single-node and cluster, now serves script API relay calls: `server.New`
@@ -163,6 +163,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** one way in: a library script is put on the execution queue only for a step of a
+  workflow run (Epic #6900). `POST /api/v1/runs/script`, `POST /api/v1/automation/runs/{run_id}/scripts`
+  and `POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry` are removed: run a library
+  script now or on a schedule or event as a trigger of its one-step workflow
+  `script-run-<script id>`, and a grant runs one as a step of a workflow it starts. The dispatcher's
+  own retry of an idempotent queued step stays. The execution queue refuses a library script from
+  any other path (`ErrLibraryScriptNeedsStep`); only the workflow script step holds the capability
+  to queue one, and an architecture test fails on any other caller. Inline commands
+  (`POST /api/v1/runs/command`) and steward actions keep their own routes. The automation audit
+  event `automation.script.run` is no longer written, and `GET /api/v1/automation/runs/{run_id}/results/{result_run_id}`
+  and its `/jobs` are removed with it, since only the removed script route recorded a result run.
 - **Breaking:** every workflow run start passes one start check (`authorizeRunStart`): a person's
   manual run and each fan-out target, every trigger fire (schedule, webhook, SIEM event, run now)
   and an automation grant's workflow start. It checks only that the origin is not revoked, that it
@@ -335,6 +346,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A steward that has no configuration assigned yet no longer logs `Failed to retrieve
+  configuration` at ERROR on every start and reconnect (Issue #7034). The controller answers
+  its config sync with the gRPC code `NotFound`, and the steward logs at Info that no
+  configuration is assigned yet. Other config sync failures now carry a real gRPC code instead
+  of `Unknown`: an unknown steward is `FailedPrecondition`, a cross-tenant refusal
+  `PermissionDenied`, a bad request `InvalidArgument`, and a service or storage fault
+  `Internal` with a fixed message. A cascade read fault on a tenant with a full tenant record is
+  now returned as an error instead of being answered as "no configuration"; on the REST API,
+  `GET` of a steward's configuration answers such a fault with `500` instead of `400`.
 - The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
   schedule created there was stored disabled and never fired, and a webhook trigger answered
   every event as disabled. An edit in the form, a full replace, now sends the stored

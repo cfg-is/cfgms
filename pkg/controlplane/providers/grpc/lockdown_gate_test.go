@@ -203,7 +203,6 @@ func TestLockdownGate_OperatorOrigin_Allowlist(t *testing.T) {
 	allowed := []types.CommandType{
 		types.CommandStewardAction, types.CommandExecuteScript, types.CommandSyncDNA,
 		types.CommandReconnect, types.CommandObserveModules, types.CommandOpenTerminal,
-		types.CommandRelayResponse,
 	}
 	for _, typ := range allowed {
 		id := "op-" + string(typ)
@@ -213,6 +212,7 @@ func TestLockdownGate_OperatorOrigin_Allowlist(t *testing.T) {
 
 	denied := []types.CommandType{
 		types.CommandSyncConfig, types.CommandPushSigningCert, types.CommandPushStewardBinary,
+		types.CommandRelayResponse, // even with the operator marker
 		types.CommandType("brand_new_command"),
 	}
 	for _, typ := range denied {

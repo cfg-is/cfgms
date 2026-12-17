@@ -650,23 +650,6 @@ Get details of a specific script execution.
 - `id` (path): Steward ID
 - `execution_id` (path): Execution ID
 
-#### POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry
-
-Retry a failed script execution.
-
-**Authentication:** Required  
-**Required permission:** `steward:execute-scripts`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="steward:execute-scripts"` in the challenge.
-
-**Parameters:**
-
-- `id` (path): Steward ID
-- `execution_id` (path): Execution ID
-
 #### GET /api/v1/stewards/{id}/scripts/metrics
 
 Get script execution metrics for a steward (aggregated counts, success/failure rates).
@@ -913,46 +896,7 @@ Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending
 
 ### Script Runs
 
-#### POST /api/v1/runs/script
-
-Runs a library script on the stewards the `target` selector matches. For a tenant-scoped caller the selector matches stewards in the caller's tenant and its descendant tenants; `POST /api/v1/runs/command` resolves its `target` the same way. A selector that matches no steward is refused with `400` `NO_TARGETS_MATCHED` on both routes, and no run is created.
-
-**Required permission:** `steward:execute-scripts`  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request
-
-**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="steward:execute-scripts"` in the challenge. `POST /api/v1/runs/command` and
-`DELETE /api/v1/runs/{run_id}` share the permission and need a Strong session, but take
-no tap.
-
-Body fields: `target` (fleet selector), `script_id` (required), `script_version` (required: the exact library version to run, `major.minor.patch` or `major.minor.patch-prerelease`), `shell` (optional shell override) and `params` (script parameters).
-
-A human run names the version it runs. There is no default and no `latest`: a request with an empty or missing `script_version` is refused with `400` `MISSING_SCRIPT_VERSION`, and one whose `script_version` is not a single exact version (for example `latest`, a leading `v`, a range, a missing part or build metadata) with `400` `INVALID_SCRIPT_VERSION`. Both refusals come after authentication, the permission check and the `script_id` check, and before the shell, target, tenant and library are checked; nothing is created. A stored record whose own version is not the one named is answered as `SCRIPT_NOT_FOUND`, so the run never executes another version. The web script run panel and `cfg steward run-script` no longer call this route: they run a library script version through its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)), naming the exact workflow version, so a version published between the moment an operator chose a script and the run never runs in its place. The route itself is unchanged.
-
-**Tenant.** A tenant-scoped caller runs in its own tenant: the script is read from its library, the run is recorded under its tenant and the selector matches the devices of that tenant and of its descendant tenants. The `tenant` query parameter is not read for a tenant-scoped caller. A root-scoped caller names the tenant to run in with `?tenant=<id>`. The selection passes the ADR-025 crossing as on the other routes that take `?tenant=` (for example role configs): the root tenant itself needs no crossing, a tenant below the root needs an active crossing (otherwise the route answers the crossing challenge, `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="tenant-crossing"` and the body error `tenant_crossing_required`), and an unknown tenant, or one the caller may not act in, is `404` `TENANT_NOT_FOUND`. The whole run then acts in the named tenant: the script and its privilege metadata are read from that tenant's library, the run is pinned to it and recorded under it, the selector matches only devices of that tenant (not of the tenants beneath it), and an explicit `id:` target outside that tenant's subtree is refused with `403` `FORBIDDEN` before anything is created. A matched device must also pass the per-device crossing check. A root-scoped caller that names no tenant is refused with `400` `TENANT_REQUIRED`. The run is authorized when it is queued: a crossing that ends before an offline device connects does not withdraw an execution already queued, as for inline commands and config push.
-
-A script version whose effective permission list is not empty (see [Script Version Permissions](#script-version-permissions)) runs only on stewards of the tenant the run acts in. The relay scope of the run is the effective list of the exact version the run pins; a list on another version never applies, and a version with an empty effective list gets no relay grant. The scope is read again when the run is dispatched: a list narrowed meanwhile narrows the run, and the run never holds more than it was queued with. The steward's API access during the run is granted on that tenant, so a request whose selector matches a steward in a descendant tenant is refused with `403` `API_SCOPE_TENANT_MISMATCH` and nothing is created.
-
-The controller reads the script once, from the library of the tenant the run acts in, before it creates the run. The run is pinned to the version read: every matched steward receives exactly that version or nothing, also a steward that connects later and after a newer version was published. A steward's delivery fails, and nothing is sent to it, when the pinned version can no longer be read or its content changed. The parameter schema used to resolve `params` comes from the same version.
-
-`shell`, when present, must be one of `bash`, `sh`, `powershell`, `pwsh` or `cmd`. Any other value is rejected with `400` and error code `UNSUPPORTED_SHELL` before a run is created. The message lists the allowed shells and never echoes control characters from the submitted value.
-
-| Status | Code | Meaning |
-|--------|------|---------|
-| 400 | `MISSING_SCRIPT_ID` | `script_id` is empty |
-| 400 | `MISSING_SCRIPT_VERSION` | `script_version` is empty or missing; no run is created |
-| 400 | `INVALID_SCRIPT_VERSION` | `script_version` is not one exact version (`latest`, a leading `v`, a range, a missing part, build metadata or any other form); no run is created |
-| 400 | `UNSUPPORTED_SHELL` | `shell` is outside the allowlist |
-| 400 | `TENANT_REQUIRED` | The caller is root-scoped and named no tenant with `?tenant=`, so there is no tenant library to read the script from |
-| 400 | `NO_TARGETS_MATCHED` | The target selector matched no steward; no run is created |
-| 401 | | A root-scoped caller named a tenant below the root, or the selector matches a device in one, without an active crossing: the crossing challenge described above; no run is created |
-| 403 | `FORBIDDEN` | An explicit `id:` target is outside the caller's tenant subtree (the named tenant's subtree for a root-scoped caller) |
-| 403 | `API_SCOPE_TENANT_MISMATCH` | The version's effective permission list is not empty and the selector matched a steward outside the tenant the run acts in; no run is created |
-| 404 | `TENANT_NOT_FOUND` | A root-scoped caller named a tenant that does not exist, or one the caller may not act in |
-| 404 | `SCRIPT_NOT_FOUND` | The script, or the named `script_version`, does not exist in the tenant library, or the `script_id` cannot name a stored script (a path separator, a leading or trailing dot, edge whitespace, a NUL character, any of the characters `: * ? < > \| "` (a drive-letter prefix included), a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any letter case, with or without an extension), or a length that does not fit one 255-byte file name together with the version). This holds on every operating system and every config store, and the library is not read for such an id. It is also the answer when the stored script version reads back with no metadata or no version; no run is created |
-| 500 | `INTERNAL_ERROR` | The run could not be created after the script was read. The message is the generic `Failed to create run`; the cause is logged on the controller only |
-| 503 | `SERVICE_UNAVAILABLE` | No script library is configured on this controller, or the library or the version's permission list could not be read: its store failed the read, or a stored version does not parse or fails its integrity check. The message is the generic `Script library not available`; the cause is logged on the controller only. No run is created |
+A library script runs only as a step of a workflow run: run it now or on a schedule or event as a trigger of its one-step workflow ([Run now of a library script](#run-now-of-a-library-script)). No other route puts a library script on the execution queue; the controller refuses to queue one from any other path. The run, its jobs and its cancel are read and acted on under `/api/v1/runs/{run_id}`. An inline command (`POST /api/v1/runs/command`) and a steward action are not library scripts and keep their own routes. A selector of `POST /api/v1/runs/command` that matches no steward is refused with `400` `NO_TARGETS_MATCHED`, and no run is created.
 
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
@@ -960,34 +904,34 @@ A run of a library script carries the version it was pinned to. The run record r
 
 - `script_version`: the library version the run is pinned to.
 - `script_hash`: the library's content hash of that version.
-- `script_version_requested`: the `script_version` the caller of `POST /api/v1/runs/script` named; it equals `script_version`. It is absent on a run started under an automation grant, and on a run created before the route required a version when its caller named none.
+- `script_version_requested`: the script version the workflow step names; it equals `script_version`. It is absent on a run created before the field existed, or by a route since removed whose caller named none.
 
 Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` and `script_hash`. A delivery for a job sends exactly that version or nothing, so for a job that ran they are what its steward received. The three fields are absent on an ad-hoc command run, on a steward action run and on a run created before the fields existed.
 
-A run started by the script step of a workflow execution ([Run now of a library script](#run-now-of-a-library-script)) also returns `workflow_execution_id` and `workflow_name`; both are absent on every other run. Its jobs and queued commands are created by the same code as a direct run's, so its status, per-device results and cancel are read and acted on here exactly as for a direct run. Its `script_version_requested` is the script version the workflow step pins.
+A run of a library script is started by the script step of a workflow execution ([Run now of a library script](#run-now-of-a-library-script)) and also returns `workflow_execution_id` and `workflow_name`; both are absent on an ad-hoc command run and a steward action run.
 
 **Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
 
 ### Run now of a library script
 
-Running a library script now is a trigger of a published one-step workflow. The workflow is content: one workflow per library script, named `script-run.<script id>`, with one version per script version, numbered as the script version. Its one `script` step pins that script version and reads the run inputs: `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
+Running a library script now is a trigger of a published one-step workflow. The workflow is content: one workflow per library script, named `script-run-<script id>`, with one version per script version, numbered as the script version. Its one `script` step pins that script version and reads the run inputs: `targets` (a device selector, required) and `param_<name>` for each parameter the script version declares. The targets and parameter values are run inputs, never content. The run tenant is the tenant the run acts in (the caller's, or the one it names with `?tenant=`), never an input.
 
 1. Read the state with `GET /api/v1/scripts/{id}/versions/{version}/run-workflow`.
 2. Save the workflow version with `POST` on the same path (a tap).
 3. A person who may publish publishes it with the [publish ceremony](#post-apiv1workflowsidversionsversionpublishbegin) (a passkey tap). The Publication binds the script version and its approval hash.
 4. Set its [permission list](#put-apiv1workflowsidversionsversionpermissions) (a tap, checked against the person setting it).
-5. Run it with [`POST /api/v1/workflows/script-run.<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
-6. Poll `GET /api/v1/workflows/script-run.<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
+5. Run it with [`POST /api/v1/workflows/script-run-<id>/execute`](#post-apiv1workflowsidexecute) and the body `{"version": "<version>", "inputs": {"targets": "...", "param_<name>": "..."}}` (a tap). Each step is a separate act with its own tap.
+6. Poll `GET /api/v1/workflows/script-run-<id>/executions/{exec_id}` until its `variables.run_id` is set (the step's output `run_id` carries it too), then read the run with [`GET /api/v1/runs/{run_id}`](#get-apiv1runsrun_id-and-get-apiv1runsrun_idjobs) and its jobs, and cancel it with `DELETE /api/v1/runs/{run_id}`.
 
 `cfg script run-workflow publish` does steps 1 to 4, and `cfg steward run-script` steps 1, 5 and 6; the web script run panel does both (see [Running a library script now](../administration/workflows.md#running-a-library-script-now)).
 
-**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run.<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
+**On a schedule or on an event.** A [trigger](#workflow-triggers) of `script-run-<id>` pinning the script version, with the run inputs as its `variables` (`{"targets": "...", "param_<name>": "..."}`), runs the script version at each fire with exactly those inputs; set-up refuses inputs the version does not take (`400` `inputs_invalid`), and no event datum sets a run input or the tenant. `cfg workflow trigger create --script` and Schedule / On event in the web script run panel set one up (see [On a schedule or on an event](../administration/workflows.md#on-a-schedule-or-on-an-event)).
 
 The step reads `targets` and the `param_<name>` values only from the run inputs admitted at start (a snapshot the execution keeps, also across an approval resume), never from the run's variables, which a step before it could set. A script step may read only inputs the workflow declares: a save (`POST`/`PUT /api/v1/workflows`) or start of a workflow whose script step names anything else in `target_input` or `parameter_inputs` is refused with `400` and `fields`.
 
-The name prefix `script-run.` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
+The name prefix `script-run-` is reserved: `POST` and `PUT /api/v1/workflows` save a version under it only when its content is exactly the one-step workflow the named script version builds in the tenant (same content hash); anything else, such as more steps or another script, is refused with `409` `SCRIPT_RUN_WORKFLOW_RESERVED`. `run_id` is reserved too: `POST /api/v1/workflows/{id}/execute` refuses, for every workflow, an input or variable named `run_id` with `400` and `fields`, and no input may be declared with that name, so the execution's `run_id` is always the one its run step set. Only a run step sets it.
 
-The step creates one run record and one job per targeted device through the same code as `POST /api/v1/runs/script`. Every queued command is pinned to the script version and to the workflow version whose list bounds its relay scope: (script version list ∩ workflow version list) ∪ the script basic set, decided at each dispatch. The run is not operator-origin. Parameters with no input value are filled per device as on a direct run: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included, as on a direct run: send no `param_<name>` to let a DNA binding fill it.
+The step creates one run record and one job per targeted device. Every queued command is pinned to the script version and to the workflow version whose list bounds its relay scope: (script version list ∩ workflow version list) ∪ the script basic set, decided at each dispatch. A person's run now of a script's `script-run-<id>` workflow is operator-origin (a locked-down steward accepts its command, without a controller-resolved environment and with no API answers); a schedule, event, grant, API key or any other workflow run is not. Parameters with no input value are filled per device: the admin DNA binding, then the parameter's `dna_path`, then its default. A supplied value wins over all three, an empty string included: send no `param_<name>` to let a DNA binding fill it.
 
 **Refusals.** A `param_<name>` input the script version does not declare, and a `targets` or parameter value that is not a literal string (it holds `{{` or `${`), refuse the start with `400` and `fields`; nothing starts. A `targets` selector that names a tenant (`<tenant>/...`), does not parse, matches no device of the run tenant, or names with `id:` a device the run tenant's matches do not hold (a device of another tenant, or an unknown one) fails the execution before anything is created or queued; a device of another tenant is never targeted.
 
@@ -1003,7 +947,7 @@ The step creates one run record and one job per targeted device through the same
 {
   "data": {
     "state": "published",
-    "workflow_id": "script-run.patch-probe",
+    "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
     "content_hash": "<canonical hash of the version built from the script version now>",
     "may_publish": true
@@ -3919,9 +3863,9 @@ workflow (a workflow step, an error workflow or a component) never maps a variab
 run input of the called workflow's script steps: the step fails with the input named before
 the called workflow starts.
 
-Webhook triggers fire only through the controller's internal webhook handler, which has no
-external route yet (a product decision on event ingress is pending): an event sender outside
-the controller cannot reach one.
+A webhook or event trigger can be set up and is tested in-process. Delivering events from
+outside the controller (an inbound route, or internal events) is a separate epic, so no
+event sender outside the controller reaches one yet.
 
 **Audit:** every fire is recorded in `last_fire` and audited as `trigger.fire` under the
 trigger's tenant: a started fire as a success naming `trigger_id`, `owner`, `runs_as` (`owner` or `grant`),
@@ -4492,42 +4436,16 @@ All reads are `GET` under `/api/v1/automation/runs/{run_id}`. They return what t
 | `/stewards` | Stewards of the run tenant only (a descendant tenant's stewards are dropped; pagination counts only the returned set) |
 | `/stewards/{id}` | One steward of the run tenant, else `404` |
 | `/stewards/{id}/dna` | The DNA of one steward of the run tenant, else `404` |
-| `/results/{result_run_id}` | A script run this run started, else `404` |
-| `/results/{result_run_id}/jobs` | The jobs of a script run this run started, with jobs on devices outside the run tenant dropped |
 | `/executions` | The workflow executions this run started, newest first (at most the newest 500 of the run tenant are checked) |
 | `/executions/{exec_id}` | One workflow execution this run started, else `404` |
 
 An unknown run, another run's run and an out-of-tenant run all answer the same `404`.
 
+A library script runs only as a step of a workflow run, so a grant reads a workflow execution's results through `/executions`.
+
 ##### GET /api/v1/automation/runs/{run_id}/scripts
 
-Lists the scripts the run tenant sees through its library chain (the run tenant, then each ancestor up to and including the grant tenant). Each entry: `script_id`, `name`, `version` (the latest), `owner_tenant`, `state` (`approved`, `pending` or `denied`, as the evaluator decides the latest version), `reason` and `approval_hash`. It never returns script text. Audit event `automation.script.list`.
-
-##### POST /api/v1/automation/runs/{run_id}/scripts
-
-Starts one pre-approved library script on devices of the run tenant. Body:
-
-| Field | Meaning |
-|---|---|
-| `target` | Fleet selector. Empty or `all` means every device of the run tenant. A selector that reaches a device outside the run tenant refuses the whole request. |
-| `script_id` | Required. |
-| `version` | Optional. When empty, the latest version is resolved once and that exact version is evaluated, pinned and audited. |
-| `params` | Literal string values for parameters the script declares, each matching the declared type and allowed values. A secret binding and an undeclared name are refused. |
-
-`201 Created`: `run_id` (the result run, readable under `/results/{run_id}`), `tenant_id`, `owner_tenant`, `script_id`, `version`, `approval_hash` and `device_count`.
-
-| Status | Code | Meaning |
-|---|---|---|
-| 400 | `MISSING_SCRIPT_ID`, `INVALID_REQUEST`, `INVALID_VERSION`, `INVALID_TARGET` | Request is invalid |
-| 400 | `PARAM_REFUSED` | A param is undeclared, not a literal, mistyped, not an allowed value or a required one is missing |
-| 403 | `CONTENT_NOT_APPROVED` | The evaluator denied this version: a signature that does not verify, a content hash mismatch or an invalid header. A version's permission list does not decide this; the run's relay holds that list |
-| 403 | `TARGET_OUT_OF_TENANT` | The target reaches a device outside the run tenant |
-| 404 | `SCRIPT_NOT_FOUND`, `NO_TARGETS` | No such script in the library chain, or no device matches |
-| 409 | `APPROVAL_PENDING` | The version awaits approval, or its header does not carry the `cfgms-preapproved: automation` declaration; an earlier approved version is never used instead |
-| 422 | `TOO_MANY_TARGETS` | The target matches more devices than the tenant's target limit |
-| 503 | `SERVICE_UNAVAILABLE` | A dependency is not wired or authorization data is unavailable |
-
-Every queued command carries the owner tenant, version and approval hash that were evaluated and a guard reference to the run and grant; the command is cancelled when the run ends or the grant is revoked or expires. The steward verifies the library script signature against its own trusted keys. Audit event `automation.script.run`, success or denied with a `reason`.
+Lists the scripts the run tenant sees through its library chain (the run tenant, then each ancestor up to and including the grant tenant). A grant does not start a script through its run: a script runs as a step of a workflow the grant starts (`POST .../workflows/{name}`). Each entry: `script_id`, `name`, `version` (the latest), `owner_tenant`, `state` (`approved`, `pending` or `denied`, as the evaluator decides the latest version), `reason` and `approval_hash`. It never returns script text. Audit event `automation.script.list`.
 
 ##### POST /api/v1/automation/runs/{run_id}/workflows/{name}
 

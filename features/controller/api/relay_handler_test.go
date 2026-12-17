@@ -44,6 +44,9 @@ import (
 type recordingControlPlane struct {
 	mu           sync.Mutex
 	sentCommands []*cpTypes.SignedCommand
+	// sentMarked records, per sent command, whether its context carried the
+	// operator-origin marker.
+	sentMarked   []bool
 	eventHandler cpInterfaces.EventHandler
 }
 
@@ -55,8 +58,10 @@ func (c *recordingControlPlane) Initialize(_ context.Context, _ map[string]inter
 func (c *recordingControlPlane) Start(_ context.Context) error     { return nil }
 func (c *recordingControlPlane) Stop(_ context.Context) error      { return nil }
 func (c *recordingControlPlane) Reconnect(_ context.Context) error { return nil }
-func (c *recordingControlPlane) SendCommand(_ context.Context, cmd *cpTypes.SignedCommand) error {
+func (c *recordingControlPlane) SendCommand(ctx context.Context, cmd *cpTypes.SignedCommand) error {
+	_, marked := cpInterfaces.OperatorOriginFrom(ctx)
 	c.mu.Lock()
+	c.sentMarked = append(c.sentMarked, marked)
 	c.sentCommands = append(c.sentCommands, cmd)
 	c.mu.Unlock()
 	return nil
@@ -310,7 +315,7 @@ func TestRelayHandler_ScopeEnforcement_Returns403(t *testing.T) {
 			"execution_id": "exec-scope",
 			"sequence":     float64(1),
 			"method":       "POST",
-			"path":         "/api/v1/runs/script",
+			"path":         "/api/v1/runs/command",
 			"headers":      map[string]interface{}{},
 			"body":         "",
 		},
@@ -359,6 +364,10 @@ func TestRelayHandler_ValidGrant_RoutesRequest(t *testing.T) {
 	cmd := cmds[0]
 	assert.Equal(t, cpTypes.CommandRelayResponse, cmd.Command.Type)
 	assert.Equal(t, float64(http.StatusOK), cmd.Command.Params["status"])
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	assert.Equal(t, []bool{false}, cp.sentMarked,
+		"a relay_response never carries the operator-origin marker: a locked-down steward gets no API answer")
 }
 
 // TestRelayHandler_AdminPrincipal_NeverConstructed verifies that the relay handler

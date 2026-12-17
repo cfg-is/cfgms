@@ -82,7 +82,7 @@ func TestRunStore_EndGrantIsBoundToTheDevice(t *testing.T) {
 func TestNewScriptExecution_CarriesDeclaredTimeout(t *testing.T) {
 	qe := newScriptExecution(scriptExecutionSpec{
 		executionID: "e1", runID: "run", jobID: "job", tenantID: "t", scriptRef: "s1",
-		shell: scriptmodule.ShellBash, timeout: 90 * time.Second,
+		shell: scriptmodule.ShellBash, timeout: 90 * time.Second, workflow: &WorkflowOrigin{ExecutionID: "x"},
 	})
 	assert.Equal(t, 90*time.Second, qe.Timeout)
 }

@@ -21,7 +21,7 @@ func TestJSONBodyRules_RaisesTheCapOnlyForThePublishPaths(t *testing.T) {
 	for _, path := range []string{
 		"/api/v1/scripts/", "/api/v1/scripts/s1", "/api/v1/scripts/s1/privilege", "/api/v1/scripts/a/b/versions",
 		"/api/v1/scripts/s1/versions/x", "/x/api/v1/scripts", "/api/v1/scripts/s1/versions/", "/api/v1/stewards",
-		"/api/v1/automation/approvals/scripts", "/api/v1/runs/script",
+		"/api/v1/automation/approvals/scripts", "/api/v1/runs/command",
 	} {
 		assert.Equal(t, []string{"required"}, jsonBodyRules(path), path)
 	}
@@ -55,9 +55,9 @@ func TestValidationMiddleware_JSONStringCapPerPath(t *testing.T) {
 		{"publish path refuses a string above the raised cap", http.MethodPost, "/api/v1/scripts", overRaised, false},
 		{"versions path refuses a string above the raised cap", http.MethodPost, "/api/v1/scripts/s1/versions", overRaised, false},
 		{"privilege route under the same prefix keeps the default cap", http.MethodPut, "/api/v1/scripts/s1/privilege", overDefault, false},
-		{"script run route keeps the default cap", http.MethodPost, "/api/v1/runs/script", overDefault, false},
+		{"command run route keeps the default cap", http.MethodPost, "/api/v1/runs/command", overDefault, false},
 		{"approval route keeps the default cap", http.MethodPost, "/api/v1/automation/approvals/scripts", overDefault, false},
-		{"default cap still accepts its limit elsewhere", http.MethodPost, "/api/v1/runs/script", 65536, true},
+		{"default cap still accepts its limit elsewhere", http.MethodPost, "/api/v1/runs/command", 65536, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

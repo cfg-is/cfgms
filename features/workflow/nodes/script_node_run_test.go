@@ -16,6 +16,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
@@ -284,4 +285,130 @@ func TestRunStep_EngineSnapshotsTheAdmittedInputs(t *testing.T) {
 	require.NoError(t, err)
 	waitExecution(t, exec)
 	assert.Equal(t, map[string]interface{}{"targets": "all", "param_zone": "eu"}, exec.RunInputs)
+}
+
+// startWithOrigin is start with the run record naming origin, as the engine's run
+// entry points record it.
+func (f *runStepFixture) startWithOrigin(vw *workflow.VersionedWorkflow, origin business.RunOrigin) (*workflow.WorkflowExecution, error) {
+	ctx := workflow.WithRunRecord(workflow.WithExecutingVersion(tenantCtx(), vw), workflow.RunRecord{
+		StartedBy: workflow.RunInitiator{Kind: workflow.RunInitiatorUser, ID: "alice"},
+		Authority: workflow.RunAuthorityCaller, Version: vw.SemanticVersion.String(), Origin: &origin,
+	})
+	return f.engine.ExecuteWorkflow(ctx, vw.Workflow, map[string]interface{}{"targets": "all", "param_zone": "eu"})
+}
+
+// Only a run now by a person of a script-run workflow puts the person on the queue
+// entries as the operator principal (the operator-origin marker a locked steward
+// accepts). A schedule, an event, a grant, an API key and a run of any other
+// workflow never carry it.
+func TestRunStep_OperatorPrincipalOnlyForAPersonsRunNow(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name   string
+		origin business.RunOrigin
+		want   string
+	}{
+		{"person", business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", StartedAt: now}, "acct-alice"},
+		{"api key", business.RunOrigin{Kind: business.RunOriginAPIKey, ID: "key-1", StartedAt: now}, ""},
+		{"trigger", business.RunOrigin{Kind: business.RunOriginTrigger, ID: "trg-1", Tenant: rsRunTenant, Owner: "acct-alice", StartedAt: now}, ""},
+		{"trigger run now by a person", business.RunOrigin{Kind: business.RunOriginTrigger, ID: "trg-1", Tenant: rsRunTenant, Owner: "acct-alice", StartedAt: now,
+			By: &business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice"}}, ""},
+		{"grant", business.RunOrigin{Kind: business.RunOriginGrant, ID: "grant-1", Tenant: rsRunTenant, StartedAt: now}, ""},
+		{"person without id", business.RunOrigin{Kind: business.RunOriginPerson, StartedAt: now}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunStepFixture(t, true)
+			vw := f.publishedRunWorkflow(t)
+			exec, err := f.startWithOrigin(vw, tc.origin)
+			require.NoError(t, err)
+			waitExecution(t, exec)
+			require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
+			for _, device := range []string{paramDeviceA, paramDeviceB} {
+				peek := f.queue.PeekForDevice(device)
+				require.Len(t, peek, 1)
+				got, has := peek[0].Metadata[script.MetaOperatorPrincipal]
+				if tc.want == "" {
+					assert.False(t, has, "no operator principal")
+					continue
+				}
+				assert.Equal(t, tc.want, got)
+			}
+		})
+	}
+}
+
+// The principal is decided from the run's origin, the workflow's name and its stored
+// content: a workflow that is not exactly the script's script-run workflow never
+// yields one.
+func TestRunStepOperatorPrincipal_OnlyForTheScriptsOwnRunWorkflow(t *testing.T) {
+	f := newRunStepFixture(t, true)
+	vw := f.publishedRunWorkflow(t)
+	lib, err := f.repo.ForTenant(rsRunTenant)
+	require.NoError(t, err)
+	vs, err := lib.Get("inventory", "1.0.0")
+	require.NoError(t, err)
+	hash, err := workflow.CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+	person := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice"}
+	node := func(name, recordVersion, publishedHash string) *ScriptNode {
+		return &ScriptNode{
+			config:    &ScriptStepConfig{ScriptID: "inventory"},
+			runOrigin: person,
+			origin: runStepOrigin{workflowName: name, recordVersion: recordVersion,
+				publishedHash: publishedHash, publishedVersion: "1.0.0"},
+		}
+	}
+	assert.Equal(t, "acct-alice", node("script-run-inventory", "1.0.0", hash).runStepOperatorPrincipal(vs))
+	assert.Empty(t, node("nightly-inventory", "1.0.0", hash).runStepOperatorPrincipal(vs))
+	assert.Empty(t, node("script-run-other", "1.0.0", hash).runStepOperatorPrincipal(vs))
+	assert.Empty(t, node("script-run-inventory", "1.0.0", "other-content-hash").runStepOperatorPrincipal(vs),
+		"a stored version whose content is not what the script builds")
+	assert.Empty(t, node("script-run-inventory", "", hash).runStepOperatorPrincipal(vs),
+		"a nested run (a parent workflow's call) names no version")
+	assert.Empty(t, node("", "", "").runStepOperatorPrincipal(vs))
+}
+
+// A person's run now of a published script-run workflow with no permission list set
+// is marked (the check rests on the admitted version's own content), and the same
+// run of a published version whose definition is not what the script builds is not.
+func TestRunStep_PrincipalNeedsTheBuiltContentNotAList(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tamper   func(*workflow.VersionedWorkflow)
+		wantMark bool
+	}{
+		{"built definition, no list set", func(*workflow.VersionedWorkflow) {}, true},
+		{"tampered step name", func(vw *workflow.VersionedWorkflow) { vw.Steps[0].Name = "run-extra" }, false},
+		{"tampered step config", func(vw *workflow.VersionedWorkflow) {
+			vw.Steps[0].Config["script_version"] = "1.0.0"
+			vw.Steps = append(vw.Steps, workflow.Step{Name: "tail", Type: workflow.StepTypeDelay, Config: map[string]interface{}{"duration": "1ms"}})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunStepFixture(t, true)
+			vs := f.put(t, rsRunTenant, "inventory", "echo ok\n", siteParam(true),
+				script.ScriptParameter{Name: "zone", Type: "string", Required: true})
+			vw, err := workflow.BuildScriptRunWorkflow(vs)
+			require.NoError(t, err)
+			tc.tamper(vw)
+			f.publisher.publish(t, rsRunTenant, vw)
+			origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "acct-alice", StartedAt: time.Now().UTC()}
+			exec, err := f.startWithOrigin(vw, origin)
+			require.NoError(t, err)
+			waitExecution(t, exec)
+			queued := 0
+			for _, device := range []string{paramDeviceA, paramDeviceB} {
+				for _, e := range f.queue.PeekForDevice(device) {
+					queued++
+					got, has := e.Metadata[script.MetaOperatorPrincipal]
+					assert.Equal(t, tc.wantMark, has, device)
+					if tc.wantMark {
+						assert.Equal(t, "acct-alice", got)
+					}
+				}
+			}
+			assert.Equal(t, 2, queued, "the run was admitted and queued either way")
+		})
+	}
 }

@@ -106,10 +106,6 @@ var stewardCrossingTable = map[string]stewardCrossingRoute{
 		permission: "steward:validate-config", path: stewardPath("/config/validate"), body: validStewardConfigBody,
 		pastGateStatus: http.StatusOK, pastGateBody: `"valid"`,
 	},
-	"POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry": {
-		permission: "steward:execute-scripts", path: stewardPath("/scripts/executions/exec-1/retry"), body: noBody,
-		pastGateStatus: http.StatusNotImplemented, pastGateBody: "NOT_IMPLEMENTED",
-	},
 	"POST /api/v1/stewards/{id}/tags": {
 		permission: "steward:tag:write", path: stewardPath("/tags"),
 		body:           func(string) interface{} { return map[string][]string{"tags": {"crossing"}} },

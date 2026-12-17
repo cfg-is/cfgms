@@ -663,7 +663,7 @@ func (s *Server) loadScriptRunWorkflow(w http.ResponseWriter, r *http.Request) (
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "workflow engine not available", "WORKFLOW_UNAVAILABLE")
 		return nil, false
 	}
-	req := postRunScriptRequest{ScriptID: mux.Vars(r)["id"], ScriptVersion: mux.Vars(r)["version"]}
+	req := runScriptRef{ScriptID: mux.Vars(r)["id"], ScriptVersion: mux.Vars(r)["version"]}
 	if !isExactScriptVersion(req.ScriptVersion) {
 		s.writeInvalidRunScriptVersion(w, req.ScriptID, req.ScriptVersion)
 		return nil, false

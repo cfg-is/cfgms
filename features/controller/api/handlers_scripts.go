@@ -567,29 +567,3 @@ func (s *Server) handleGetScriptStatus(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("Retrieved script status", "steward_id", sanitizedID)
 	s.writeSuccessResponse(w, status)
 }
-
-// handlePostScriptRetry handles POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry
-func (s *Server) handlePostScriptRetry(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	stewardID := vars["id"]
-	executionID := vars["execution_id"]
-
-	if stewardID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Steward ID is required", "MISSING_STEWARD_ID")
-		return
-	}
-	if executionID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Execution ID is required", "MISSING_EXECUTION_ID")
-		return
-	}
-
-	if !s.authorizeStewardScopeLenient(w, r, stewardID, "POST /api/v1/stewards/{id}/scripts/executions/{execution_id}/retry") {
-		return
-	}
-
-	s.logger.Info("Script retry is not supported via REST: retries are managed by the job scheduler",
-		"steward_id", logging.SanitizeLogValue(stewardID),
-		"execution_id", logging.SanitizeLogValue(executionID),
-	)
-	s.writeErrorResponse(w, http.StatusNotImplemented, "Script retry is managed by the job scheduler", "NOT_IMPLEMENTED")
-}

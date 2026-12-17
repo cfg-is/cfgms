@@ -13,7 +13,6 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
-	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // CommandSignature is the operator signature over inline ad-hoc content. It is
@@ -101,17 +100,19 @@ func rollbackSynthesis(manager *Manager, executionQueue *scriptmodule.ExecutionQ
 	return errors.Join(errs...)
 }
 
-// enqueue queues qe for deviceID and records it in progress. An execution the
-// queue already holds (ErrDuplicateExecution) is not an error and is not
-// recorded, so a rollback never cancels an entry this synthesis did not queue.
-func (p *synthesisProgress) enqueue(executionQueue *scriptmodule.ExecutionQueue, deviceID string, qe *scriptmodule.QueuedExecution) error {
-	if err := executionQueue.QueueExecution(deviceID, qe); err != nil {
+// enqueue queues one execution through queue (the queue entry its caller is
+// allowed: QueueExecution for an inline command or a steward action,
+// QueueStepExecution for a workflow script step) and records it in progress. An
+// execution the queue already holds (ErrDuplicateExecution) is not an error and is
+// not recorded, so a rollback never cancels an entry this synthesis did not queue.
+func (p *synthesisProgress) enqueue(deviceID, executionID string, queue func() error) error {
+	if err := queue(); err != nil {
 		if errors.Is(err, scriptmodule.ErrDuplicateExecution) {
 			return nil
 		}
 		return err
 	}
-	p.queued = append(p.queued, queuedRef{deviceID: deviceID, executionID: qe.ExecutionID})
+	p.queued = append(p.queued, queuedRef{deviceID: deviceID, executionID: executionID})
 	return nil
 }
 
@@ -122,147 +123,6 @@ func stampOperatorPrincipal(metadata map[string]interface{}, createdBy string) {
 	if createdBy != "" {
 		metadata[scriptmodule.MetaOperatorPrincipal] = createdBy
 	}
-}
-
-// SynthesizeScriptRun resolves matching devices from the fleet and creates a
-// RunRecord plus one JobRecord per device, each backed by a QueuedExecution.
-// It returns the new run ID so callers can redirect to GET /runs/{run_id}.
-//
-// The filter is tenant-scoped: filter.TenantID is always overwritten with tenantID
-// so that a principal cannot target devices outside its own tenant.
-//
-// pin is the operator pin: every queued command carries it and the run and job
-// records hold its version and content hash. A pin that is incomplete or carries a
-// guard field is refused before anything is created.
-//
-// runtimeParams are operator-supplied overrides. scriptMeta (optional) and
-// paramPlatformBindings (optional) drive per-device parameter resolution via
-// ResolveParams; when scriptMeta is nil the runtime params are used as-is.
-//
-// requiredAPIScope is the effective permission list of the exact version pin names,
-// read by the caller from that version's stored list (Issue #6900). When non-empty
-// it is threaded into QueuedExecution.Metadata["required_api_scope"] so the
-// dispatcher can create a JIT relay grant at dispatch time (Issue #1675).
-func SynthesizeScriptRun(
-	ctx context.Context,
-	manager *Manager,
-	executionQueue *scriptmodule.ExecutionQueue,
-	fleetQuery fleet.FleetQuery,
-	tenantID, createdBy string,
-	filter fleet.Filter,
-	scriptRef string,
-	pin ScriptRunPin,
-	shell scriptmodule.ShellType,
-	runtimeParams map[string]string,
-	scriptMeta *scriptmodule.ScriptMetadata,
-	paramPlatformBindings map[string]string,
-	requiredAPIScope []string,
-) (string, error) {
-	if err := validateOperatorPin(pin); err != nil {
-		return "", err
-	}
-	filter.TenantID = tenantID
-	devices, err := fleetQuery.Search(ctx, filter)
-	if err != nil {
-		return "", fmt.Errorf("synthesize script run: fleet search: %w", err)
-	}
-	return SynthesizeScriptRunForDevices(ctx, manager, executionQueue, devices, tenantID, createdBy, filter,
-		scriptRef, pin, shell, runtimeParams, scriptMeta, paramPlatformBindings, requiredAPIScope)
-}
-
-// SynthesizeScriptRunForDevices is SynthesizeScriptRun over an already-resolved
-// device list: the caller that authorized exactly these devices dispatches
-// exactly these devices, with no second fleet search in between (Issue #4554).
-// filter is recorded on the run for display only.
-func SynthesizeScriptRunForDevices(
-	ctx context.Context,
-	manager *Manager,
-	executionQueue *scriptmodule.ExecutionQueue,
-	devices []fleet.StewardResult,
-	tenantID, createdBy string,
-	filter fleet.Filter,
-	scriptRef string,
-	pin ScriptRunPin,
-	shell scriptmodule.ShellType,
-	runtimeParams map[string]string,
-	scriptMeta *scriptmodule.ScriptMetadata,
-	paramPlatformBindings map[string]string,
-	requiredAPIScope []string,
-) (string, error) {
-	if err := validateOperatorPin(pin); err != nil {
-		return "", err
-	}
-	return StartScriptStep(ctx, manager, executionQueue, ScriptStep{
-		Devices: devices, TenantID: tenantID, CreatedBy: createdBy, Filter: filter, ScriptRef: scriptRef,
-		Shell: shell, Params: runtimeParams, ScriptMeta: scriptMeta, ParamBindings: paramPlatformBindings,
-		RequiredAPIScope: requiredAPIScope, Pin: pin,
-	})
-}
-
-// ScriptRunPin binds a synthesized run to the library object it delivers. OwnerTenant,
-// Version and ApprovalHash pin every queued command to exactly that owner-library
-// version; ContentHash is the library's content hash of that version (not the
-// approval hash) and is recorded on the run and its jobs; RequestedVersion is the
-// version the operator named (the run route requires one), empty on a grant run. A pin
-// without guard fields is an operator run; with both GuardRunID and GuardGrantID
-// it is a grant run (ADR-036), and the guard reference is what the queue re-checks
-// at dequeue and before dispatch.
-type ScriptRunPin struct {
-	OwnerTenant      string
-	Version          string
-	ApprovalHash     string
-	ContentHash      string
-	RequestedVersion string
-	GuardRunID       string
-	GuardGrantID     string
-	// Origin is what started the run (Epic #6900): every queue entry records it, so
-	// the dispatcher and the relay check it is still live. Zero records none.
-	Origin business.RunOrigin
-}
-
-func (p ScriptRunPin) complete() bool {
-	return p.OwnerTenant != "" && p.Version != "" && p.ApprovalHash != "" && p.ContentHash != ""
-}
-
-// guarded reports whether the pin names any part of a guard reference. Half a
-// reference counts: such a pin is never treated as an operator run.
-func (p ScriptRunPin) guarded() bool {
-	return p.GuardRunID != "" || p.GuardGrantID != ""
-}
-
-func validateOperatorPin(pin ScriptRunPin) error {
-	if !pin.complete() || pin.guarded() {
-		return errors.New("synthesize script run: an operator run needs a pin with owner tenant, version, approval hash and content hash, and no guard")
-	}
-	return nil
-}
-
-// SynthesizeScriptRunForDevicesPinned is SynthesizeScriptRunForDevices for a run
-// started under an automation grant: every queued command carries pin (the
-// evaluated owner tenant, version and approval hash) and the guard reference. The
-// run is not stamped with an operator principal, since a grant is not an operator
-// and must not pass the locked-steward operator gate. A pin missing any field,
-// including ContentHash, is refused before anything is created.
-func SynthesizeScriptRunForDevicesPinned(
-	ctx context.Context,
-	manager *Manager,
-	executionQueue *scriptmodule.ExecutionQueue,
-	devices []fleet.StewardResult,
-	tenantID, createdBy string,
-	filter fleet.Filter,
-	scriptRef string,
-	shell scriptmodule.ShellType,
-	runtimeParams map[string]string,
-	scriptMeta *scriptmodule.ScriptMetadata,
-	pin ScriptRunPin,
-) (string, error) {
-	if !pin.complete() || pin.GuardRunID == "" || pin.GuardGrantID == "" {
-		return "", errors.New("synthesize script run: a pinned run needs owner tenant, version, approval hash, content hash, run id and grant id")
-	}
-	return StartScriptStep(ctx, manager, executionQueue, ScriptStep{
-		Devices: devices, TenantID: tenantID, CreatedBy: createdBy, Filter: filter, ScriptRef: scriptRef,
-		Shell: shell, Params: runtimeParams, ScriptMeta: scriptMeta, Pin: pin,
-	})
 }
 
 // SynthesizeCommandRun resolves matching devices and creates a RunRecord plus one
@@ -396,7 +256,7 @@ func SynthesizeCommandRunForDevices(
 			Metadata:    metadata,
 			Timeout:     timeout,
 		}
-		if err := progress.enqueue(executionQueue, device.ID, qe); err != nil {
+		if err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize command run: enqueue for device %s: %w", device.ID, err))
 		}
 	}
@@ -537,7 +397,7 @@ func SynthesizeActionRunForDevices(
 			ExpiresAt:   now.Add(scriptmodule.StewardActionTTL),
 			Metadata:    metadata,
 		}
-		if err := progress.enqueue(executionQueue, device.ID, qe); err != nil {
+		if err := progress.enqueue(device.ID, qe.ExecutionID, func() error { return executionQueue.QueueExecution(device.ID, qe) }); err != nil {
 			return "", rollbackSynthesis(manager, executionQueue, runID, progress, fmt.Errorf("synthesize action run: enqueue for device %s: %w", device.ID, err))
 		}
 	}
