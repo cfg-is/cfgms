@@ -25,8 +25,8 @@ func workflowStep() ScriptStep {
 		Pin:       ScriptRunPin{OwnerTenant: "t", Version: "1.0.0", ApprovalHash: "h", ContentHash: "c", RequestedVersion: "1.0.0"},
 		Workflow: &WorkflowOrigin{
 			ExecutionID: "exec-1",
-			Name:        "script-run.s1",
-			ListVersion: &scriptmodule.ContentScopeWorkflow{OwnerTenant: "t", ID: "script-run.s1", Version: "1.0.0", ContentHash: "wf-hash"},
+			Name:        "script-run-s1",
+			ListVersion: &scriptmodule.ContentScopeWorkflow{OwnerTenant: "t", ID: "script-run-s1", Version: "1.0.0", ContentHash: "wf-hash"},
 		},
 	}
 }
@@ -47,7 +47,7 @@ func TestStartScriptStep_WorkflowStepCreatesRunAndJobsPinnedToTheStep(t *testing
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusRunning, rec.Status)
 	assert.Equal(t, "exec-1", rec.WorkflowExecutionID)
-	assert.Equal(t, "script-run.s1", rec.WorkflowName)
+	assert.Equal(t, "script-run-s1", rec.WorkflowName)
 	assert.Equal(t, "alice", rec.CreatedBy)
 	assert.Equal(t, "1.0.0", rec.ScriptVersion)
 	assert.Equal(t, "c", rec.ScriptHash)
@@ -70,7 +70,7 @@ func TestStartScriptStep_WorkflowStepCreatesRunAndJobsPinnedToTheStep(t *testing
 		assert.Equal(t, "exec-1", md["workflow_execution_id"])
 		assert.Equal(t, "t", md["tenant_id"])
 		assert.Equal(t, "step", md[scriptmodule.MetaPinAPIScope], "the step's relay scope is decided from its content at dispatch")
-		assert.Equal(t, "script-run.s1", md[scriptmodule.MetaPinWorkflowID])
+		assert.Equal(t, "script-run-s1", md[scriptmodule.MetaPinWorkflowID])
 		assert.Equal(t, "1.0.0", md[scriptmodule.MetaPinWorkflowVersion])
 		assert.Equal(t, "wf-hash", md[scriptmodule.MetaPinWorkflowContentHash])
 		assert.NotContains(t, md, scriptmodule.MetaOperatorPrincipal, "a workflow run is not operator-origin")
@@ -108,16 +108,16 @@ func TestStartScriptStep_RefusesAMalformedStepWithNothingCreated(t *testing.T) {
 func TestRunStore_WorkflowOriginRoundTrips(t *testing.T) {
 	store := newTestRunStore(t)
 	rec := &RunRecord{RunID: "r1", TenantID: "t", Status: RunStatusPending, Filter: fleet.Filter{},
-		WorkflowExecutionID: "exec-9", WorkflowName: "script-run.s9"}
+		WorkflowExecutionID: "exec-9", WorkflowName: "script-run-s9"}
 	require.NoError(t, store.CreateRun(rec))
 	got, err := store.GetRun("r1")
 	require.NoError(t, err)
 	assert.Equal(t, "exec-9", got.WorkflowExecutionID)
-	assert.Equal(t, "script-run.s9", got.WorkflowName)
+	assert.Equal(t, "script-run-s9", got.WorkflowName)
 
 	b, err := toBusinessRun(rec)
 	require.NoError(t, err)
 	back := fromBusinessRun(b)
 	assert.Equal(t, "exec-9", back.WorkflowExecutionID)
-	assert.Equal(t, "script-run.s9", back.WorkflowName)
+	assert.Equal(t, "script-run-s9", back.WorkflowName)
 }

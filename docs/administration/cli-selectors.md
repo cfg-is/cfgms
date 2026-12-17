@@ -323,7 +323,7 @@ version published after you chose one never runs in its place. Without `--versio
 the command fails before it sends any request.
 
 `run-script` runs the script version's published one-step workflow
-(`script-run.<script id>`; see
+(`script-run-<script id>`; see
 [Running a library script now](workflows.md#running-a-library-script-now)). Its
 `--target` selects stewards inside the run tenant only: a selector that names a
 tenant (`acme-corp/web-01`) is refused before any request. Name a child tenant with

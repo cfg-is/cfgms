@@ -183,7 +183,7 @@ var stewardRunScriptCmd = &cobra.Command{
 matches, and print the run ID.
 
 The run goes through the script version's published one-step workflow
-(script-run.<script id>, numbered as the script version): cfg reads its state,
+(script-run-<script id>, numbered as the script version): cfg reads its state,
 executes it at that exact version with --target and each --param as run inputs
 (a presence check), and waits, at most a minute, for the execution to name the
 run it started. Read the run with 'cfg steward run-status', 'run-result' and

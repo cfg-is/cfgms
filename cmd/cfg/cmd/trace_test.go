@@ -388,31 +388,80 @@ func resetTraceFlags() {
 	})
 }
 
+// traceRecordBody is a trace response for request req-abc123, for the controller tests below.
+var traceRecordBody = map[string]any{
+	"request_id": "req-abc123",
+	"operation":  "GET /api/v1/workflows",
+	"component":  "controller",
+	"status":     "success",
+	"start_time": time.Now().UTC().Format(time.RFC3339),
+}
+
+// runTraceRoot runs cfg through the real root command (cobra's required-flag check
+// included) and returns what it printed. It puts cfg trace's flags and the root
+// credential flags (--authenticator, --bundle, --no-bundle, reset by
+// resetWorkflowStoredFlags) back to their defaults before and after the run.
+func runTraceRoot(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	reset := func() {
+		resetTraceFlags()
+		resetWorkflowStoredFlags()
+	}
+	reset()
+	t.Cleanup(func() {
+		reset()
+		rootCmd.SetArgs(nil)
+	})
+	var err error
+	output := captureStdout(t, func() {
+		rootCmd.SetArgs(args)
+		err = rootCmd.Execute()
+	})
+	return output, err
+}
+
 // TestTrace_NoURLFlag_UsesBundleController runs `cfg trace <request-id>` through the root
 // command (cobra's required-flag check included) with no --url and no CFGMS_API_URL:
 // the controller comes from the bundle.
 func TestTrace_NoURLFlag_UsesBundleController(t *testing.T) {
-	srv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{
-		"request_id": "req-abc123",
-		"operation":  "GET /api/v1/workflows",
-		"component":  "controller",
-		"status":     "success",
-		"start_time": time.Now().UTC().Format(time.RFC3339),
-	}))
+	srv := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, traceRecordBody))
 	useDefaultBundleController(t, srv.URL)
-	resetTraceFlags()
-	t.Cleanup(func() {
-		resetTraceFlags()
-		rootCmd.SetArgs(nil)
-	})
 
-	var err error
-	output := captureStdout(t, func() {
-		rootCmd.SetArgs([]string{"trace", "req-abc123"})
-		err = rootCmd.Execute()
-	})
+	output, err := runTraceRoot(t, "trace", "req-abc123")
 	require.NoError(t, err)
 
 	assert.Equal(t, []triggerRequest{{method: http.MethodGet, path: "/api/v1/health/trace/req-abc123"}}, srv.requests())
 	assert.Contains(t, output, "req-abc123")
+}
+
+// TestTrace_NoURLFlag_UsesStoredSession runs `cfg trace <request-id>` through the root
+// command with no --url, no CFGMS_API_URL and no bundle: the controller and the
+// credential come from the stored session.
+func TestTrace_NoURLFlag_UsesStoredSession(t *testing.T) {
+	const path = "/api/v1/health/trace/req-abc123"
+	srv, accepted := useStoredSessionController(t, respondTriggerJSON(t, http.StatusOK, traceRecordBody))
+
+	output, err := runTraceRoot(t, "trace", "req-abc123")
+	require.NoError(t, err)
+
+	want := []triggerRequest{{method: http.MethodGet, path: path}}
+	assert.Equal(t, want, srv.requests())
+	assert.Equal(t, want, accepted(), "the request must carry the stored session's token and proof")
+	assert.Contains(t, output, "req-abc123")
+	assert.Contains(t, output, "GET /api/v1/workflows")
+}
+
+// TestTrace_NoURLFlag_UsesAuthenticator runs `cfg --authenticator agent-1 trace
+// <request-id>` through the root command with no --url, no CFGMS_API_URL and no bundle:
+// the controller and the credential come from the authenticator's record.
+func TestTrace_NoURLFlag_UsesAuthenticator(t *testing.T) {
+	const path = "/api/v1/health/trace/req-abc123"
+	f := useAuthenticatorController(t, path, traceRecordBody)
+
+	output, err := runTraceRoot(t, "--authenticator", f.name, "trace", "req-abc123")
+	require.NoError(t, err)
+
+	assertServedByAuthenticator(t, f, path)
+	assert.Contains(t, output, "req-abc123")
+	assert.Contains(t, output, "GET /api/v1/workflows")
 }

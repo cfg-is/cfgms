@@ -64,7 +64,7 @@ var scriptRunWorkflowCmd = &cobra.Command{
 	Use:   "run-workflow",
 	Short: "Publish the one-step workflow a library script version runs through",
 	Long: `Running a library script now ('cfg steward run-script', the web script run
-panel) runs its published one-step workflow: script-run.<script id>, one version
+panel) runs its published one-step workflow: script-run-<script id>, one version
 per script version, numbered as the script version. Its one script step pins the
 script version; the targets and parameter values are given at each run.
 

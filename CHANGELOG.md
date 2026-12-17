@@ -47,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Run command is unchanged.
 - Running a library script now is a trigger of a published one-step workflow (controller,
   Epic #6900). `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` shows the state of the
-  script version's workflow `script-run.<id>` (`missing`, `saved`, `published`, `stale`,
+  script version's workflow `script-run-<id>` (`missing`, `saved`, `published`, `stale`,
   `foreign`) and whether the caller may publish; `POST` on the same path saves it
   (`workflow:write`). It is published with the workflow publish ceremony and its list set with the
   workflow version permissions route. `POST /api/v1/workflows/{id}/execute` takes an optional exact
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the run, and `GET /api/v1/runs/{id}`, its jobs and `DELETE` also admit `workflow:read` /
   `workflow:execute` for a run a workflow execution started. The step reads its targets and
   parameter values only from the inputs admitted at start, and only declared inputs (a save or
-  start naming another is refused). The `script-run.` name prefix and the `run_id` input are
+  start naming another is refused). The `script-run-` name prefix and the `run_id` input are
   reserved. A selector naming a device the run tenant does not hold refuses the run. Reading the
   state also needs `script:admin`.
 - A running controller, single-node and cluster, now serves script API relay calls: `server.New`

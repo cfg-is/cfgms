@@ -5,7 +5,7 @@ package cmd
 // cfg workflow trigger create sets up a schedule or an event (webhook) trigger through
 // POST /api/v1/triggers and its set-up check (Epic #6900). --script is the convenience
 // for a library script: it names the script version's published one-step workflow
-// (script-run.<id>, version = script version) and stores --target and each --param as
+// (script-run-<id>, version = script version) and stores --target and each --param as
 // the run inputs targets and param_<name>. Setting a trigger up decides who may start
 // which content where; what a run may do comes from the version's permission list.
 
@@ -44,7 +44,7 @@ automation grant's) in the tenants the trigger runs in.
 --workflow names the workflow; --input name=value (repeatable) stores a value the run gets.
 
 --script names a library script: the trigger runs the script version's published one-step workflow
-(script-run.<id>, version = the script version; publish it first with 'cfg script run-workflow
+(script-run-<id>, version = the script version; publish it first with 'cfg script run-workflow
 publish'). --target is the device selector inside each run tenant (required) and each --param
 name=value is a literal parameter value. They are stored on the trigger and are the run inputs of
 every fire; an event's payload never sets them, nor the tenant.

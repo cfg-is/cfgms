@@ -238,7 +238,7 @@ when the command ends. The agent does not use `cfg connect` and cannot combine
 
 ```bash
 cfg login --authenticator agent-1
-cfg --authenticator agent-1 workflow list --url <controller-url>
+cfg --authenticator agent-1 workflow list
 cfg --authenticator agent-1 steward list acme-corp/all
 cfg --authenticator agent-1 steward exec acme-corp/web-01 --command "hostname" --shell bash --passkey
 cfg --authenticator agent-1 workflow publish nightly-patch 1.2.0
@@ -480,7 +480,7 @@ After step 8, check that the agent can log in and that the policy is enforced:
 
 ```bash
 cfg authenticator list
-cfg --authenticator agent-1 workflow list --url <controller-url>
+cfg --authenticator agent-1 workflow list
 ```
 
 Then confirm denial: remove the tenant from `controller.cfg`, restart the controller, and

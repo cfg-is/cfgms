@@ -407,7 +407,7 @@ func (f *runWorkflowFixture) create(t *testing.T, req CreateWorkflowRequest) *ht
 		f.srv.requirePermission("workflow", "write"), f.srv.workflowHandler.handleCreateWorkflow)
 }
 
-// The script-run. name prefix holds only the one-step workflow its script version
+// The script-run- name prefix holds only the one-step workflow its script version
 // builds; a generic save of other content under it is refused.
 func TestRunWorkflow_ReservedNamePrefixOnGenericSave(t *testing.T) {
 	f := newRunWorkflowFixture(t)
