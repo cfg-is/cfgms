@@ -25,7 +25,7 @@ import (
 
 // A schedule or an event trigger of a script's one-step workflow (Epic #6900). The
 // trigger is set up through the real create route and set-up check; it pins the
-// published script-run.<id> version and stores the run inputs (targets and
+// published script-run-<id> version and stores the run inputs (targets and
 // param_<name>) as its variables. A fire starts the version through the real Firer,
 // fire-time check, engine, script step, run manager and queue: one entry per targeted
 // device, with the stored parameter values. The event data never sets a run input.

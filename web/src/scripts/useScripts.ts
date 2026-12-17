@@ -853,7 +853,7 @@ export async function controlBatchJob(jobId: string, action: BatchJobAction): Pr
 // ── Run now through the one-step workflow (Epic #6900) ────────────────────────
 //
 // Running a library script version now is a trigger of its published one-step
-// workflow script-run.<script id> (numbered as the script version). Reading its
+// workflow script-run-<script id> (numbered as the script version). Reading its
 // state, saving it (a tap), publishing it (the passkey ceremony), setting its
 // permission list (a tap) and running it (a tap) are separate acts.
 
@@ -890,7 +890,7 @@ export function parseScriptRunWorkflow(value: unknown): ScriptRunWorkflow | null
 
 /** The name of the one-step workflow of library script scriptId. */
 export function scriptRunWorkflowName(scriptId: string): string {
-  return `script-run.${scriptId}`
+  return `script-run-${scriptId}`
 }
 
 async function runWorkflowCall(

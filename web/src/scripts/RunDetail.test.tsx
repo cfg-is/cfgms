@@ -196,11 +196,11 @@ describe('RunDetail — results', () => {
       const path = String(input)
       if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
       return Promise.resolve(
-        json({ data: makeRun('run-wf', 'running', { workflow_execution_id: 'exec_1', workflow_name: 'script-run.s' }) }),
+        json({ data: makeRun('run-wf', 'running', { workflow_execution_id: 'exec_1', workflow_name: 'script-run-s' }) }),
       )
     })
     renderDetail('run-wf')
-    expect(await screen.findByTestId('run-workflow-execution')).toHaveTextContent('Workflow: script-run.s · execution exec_1')
+    expect(await screen.findByTestId('run-workflow-execution')).toHaveTextContent('Workflow: script-run-s · execution exec_1')
     cleanup()
 
     stubApi({ status: 'running', jobs: [] })

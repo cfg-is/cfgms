@@ -224,7 +224,7 @@ func TestStewardRunScript_ForeignIsRefused(t *testing.T) {
 
 	err := runRunScript(stewardRunScriptCmd, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "an ancestor tenant holds the workflow name script-run."+rwScript)
+	assert.Contains(t, err.Error(), "an ancestor tenant holds the workflow name script-run-"+rwScript)
 	assert.NotContains(t, err.Error(), "run-workflow publish", "the caller cannot publish a name an ancestor holds")
 	assert.False(t, c.executed())
 }
@@ -398,7 +398,7 @@ func TestStewardRunStatus_NamesTheWorkflowExecution(t *testing.T) {
 	out := captureStdout(t, func() { require.NoError(t, runRunStatus(stewardRunStatusCmd, []string{rwRunID})) })
 
 	assert.Contains(t, out, "Status:    completed")
-	assert.Contains(t, out, "Workflow:  script-run."+rwScript+" (execution "+rwExecID+")")
+	assert.Contains(t, out, "Workflow:  script-run-"+rwScript+" (execution "+rwExecID+")")
 }
 
 func TestStewardRunScript_HelpAndFlags(t *testing.T) {

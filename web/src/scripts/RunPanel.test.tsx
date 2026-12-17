@@ -221,7 +221,7 @@ describe('RunPanel — Run command mode', () => {
 
 // ── Run now through the one-step workflow (Epic #6900) ────────────────────────
 
-const WF_ID = 'script-run.script-1'
+const WF_ID = 'script-run-script-1'
 const EXEC_ID = 'exec_1'
 
 function runWorkflow(state: string, mayPublish = true, version = '1.0.0') {
