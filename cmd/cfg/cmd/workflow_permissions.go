@@ -71,7 +71,7 @@ items a person set, who set it (not shown for a list an ancestor tenant owns),
 its revision, and the version's content and approval hashes.
 
 Examples:
-  cfg workflow permissions show promote-hv-role --version 1.0.0 --url=https://controller.example.com`,
+  cfg workflow permissions show promote-hv-role --version 1.0.0`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowPermissionsShow,
 }
@@ -91,7 +91,7 @@ still marks the version as edited. Setting the list needs a presence check.
 
 Examples:
   cfg workflow permissions set promote-hv-role --version 1.0.0 --permission steward:write-config --permission cluster:write-policy
-  cfg workflow permissions set nightly --version 2.1.0 --content-hash 3f9a... --url=https://controller.example.com`,
+  cfg workflow permissions set nightly --version 2.1.0 --content-hash 3f9a...`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowPermissionsSet,
 }

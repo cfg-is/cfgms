@@ -479,10 +479,13 @@ func (c *journeyController) accountDetail(t *testing.T, username string) map[str
 // the bound URL.
 func (c *journeyController) agentWorkflowList(t *testing.T, name string) (captured, error) {
 	t.Helper()
+	// No --url: the controller comes from the authenticator the agent signs in with.
 	bundlePath, noBundle = "", false
 	origWorkflowURL := workflowURL
+	workflowURL = ""
 	t.Cleanup(func() { workflowURL = origWorkflowURL })
-	ran, err := runRoot(t, "--authenticator", name, "workflow", "list", "--url", c.base)
+	t.Setenv("CFGMS_API_URL", "")
+	ran, err := runRoot(t, "--authenticator", name, "workflow", "list")
 	authenticatorSelection = ""
 	return ran, err
 }

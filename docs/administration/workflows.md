@@ -41,10 +41,10 @@ Each workflow version carries a permission list: existing permission ids a perso
 A version whose list nobody set is **received**: it came from git sync, an MSP share-down or an import, or was never edited, or its content changed after its list was set. A received version runs script steps and control flow, and nothing else. A version an MSP shares down runs under the list the MSP set on it; only the owner tenant sets the list, and a client tenant can read it. Every permission you add must be one you hold; items already on the list may stay. Setting the list needs a presence tap.
 
 ```bash
-cfg workflow permissions show nightly-maintenance --version 1.2.0 --url=https://controller.example.com
-cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission workflow:execute --url=https://controller.example.com
+cfg workflow permissions show nightly-maintenance --version 1.2.0
+cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission workflow:execute
 # Bind the edit to the content you reviewed (the content hash "show" prints):
-cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission steward:list --content-hash <hash> --url=https://controller.example.com
+cfg workflow permissions set nightly-maintenance --version 1.2.0 --permission steward:list --content-hash <hash>
 ```
 
 `set` without `--permission` sets an empty list, which still marks the version edited. In the web console the workflow drawer has a **Permissions** tab with the same list. See [Workflow Version Permissions](../api/rest-api.md#workflow-version-permissions) for the routes.
@@ -55,6 +55,7 @@ List all workflow definitions registered on the controller.
 
 ```bash
 cfg workflow list
+# Optional override: name the controller; the command then signs in with the admin bundle
 cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml
 ```
 
@@ -479,7 +480,7 @@ cfg workflow promote-hv-role MyVM hv01
 cfg workflow promote-hv-role MyVM acme-corp/hv01
 
 # Host in multiple clusters — specify which cluster:
-cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controller.example.com
+cfg workflow promote-hv-role MyVM hv01 --cluster fc-east
 ```
 
 **Flags:**
@@ -576,7 +577,7 @@ exec_a94f3d06-5b1c-4e8d-8c7a-3f2e1d0b9c58  failed   2026-11-30T16:12:00Z  2026-1
 The WORKFLOW EXECUTION value is the execution id that [`cfg workflow status`](#cfg-workflow-status) takes, with the trigger's workflow as `--workflow`:
 
 ```bash
-cfg workflow status exec_1782879897336049056_1 --workflow patch-servers --url=https://controller.example.com
+cfg workflow status exec_1782879897336049056_1 --workflow patch-servers
 ```
 
 When the controller returns no executions, exits 0 and prints:

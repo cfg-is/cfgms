@@ -78,7 +78,7 @@ Examples:
   # Run a workflow on the controller of the saved session or the admin bundle
   cfg workflow run example-workflow.yaml
 
-  # Run against a named controller using an admin mTLS bundle
+  # Optional override: name the controller; the command then signs in with the admin bundle
   cfg workflow run example-workflow.yaml --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runWorkflow,
 }
@@ -104,6 +104,8 @@ Without --url the controller comes from --authenticator, the saved session or th
 Examples:
   cfg workflow list
   cfg workflow list --tenant client-1
+
+  # Optional override: name the controller; the command then signs in with the admin bundle
   cfg workflow list --url=https://controller.example.com --bundle=/path/to/admin.bundle.yaml`,
 	RunE: runWorkflowList,
 }
@@ -121,8 +123,8 @@ execution in a client tenant pass --tenant; --origin names the holder when the w
 several tenants.
 
 Examples:
-  cfg workflow status exec_1234_1 --workflow my-workflow --tenant client-1
-  cfg workflow status exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
+  cfg workflow status exec_1234_1 --workflow my-workflow
+  cfg workflow status exec_1234_1 --workflow my-workflow --tenant client-1`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowStatus,
 }
@@ -137,8 +139,8 @@ The execution ID is returned by 'cfg workflow run' and 'cfg workflow execute'. -
 select the tenant and the holder as for 'cfg workflow status'.
 
 Examples:
-  cfg workflow cancel exec_1234_1 --workflow my-workflow --tenant client-1
-  cfg workflow cancel exec_1234_1 --workflow my-workflow --url=https://controller.example.com`,
+  cfg workflow cancel exec_1234_1 --workflow my-workflow
+  cfg workflow cancel exec_1234_1 --workflow my-workflow --tenant client-1`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowCancel,
 }
@@ -177,7 +179,7 @@ Examples:
   cfg workflow promote-hv-role MyVM acme-corp/hv01
 
   # Host in multiple clusters — specify which cluster:
-  cfg workflow promote-hv-role MyVM hv01 --cluster fc-east --url=https://controller.example.com`,
+  cfg workflow promote-hv-role MyVM hv01 --cluster fc-east`,
 	Args: cobra.ExactArgs(2),
 	RunE: runWorkflowPromoteHVRole,
 }
