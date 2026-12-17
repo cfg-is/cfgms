@@ -144,11 +144,10 @@ verifies against that same substituted key. Stop if they differ.
 Account creation needs the same presence tap as any other account creation. The
 controller stores the approved public key on the account and issues **no enrollment
 link**. The output, plain and `--json`, shows the approved key's fingerprint
-(`enrollment_key`). To approve a new key for an agent account that already holds a
-passkey (a lost key, a new host), run the same command with `--reset-credentials`; the
-account's existing passkeys are removed. An account that holds no passkey (its approval
-was revoked or expired before it was used) takes a new approval without
-`--reset-credentials`.
+(`enrollment_key`). An account that holds no passkey (its approval was revoked or
+expired before it was used) takes a new approval without `--reset-credentials`. An
+agent account that is already enrolled (a lost key, a new host) is re-keyed with a
+reset and the flag set again: see [Re-key an enrolled agent](#re-key-an-enrolled-agent).
 
 The approval is single use and expires after the controller's enrollment link TTL
 (`registration.enrollment_link_ttl`, default 72 hours). `cfg account get agent-1` shows
@@ -161,7 +160,8 @@ cfg account revoke-enrollment-key agent-1
 
 The revocation is audited as `account.enrollment_key.revoked`. To approve another key,
 run the `cfg account create` command above with the new request; `--reset-credentials`
-is not needed, because the account holds no passkey while its key is pending.
+is not needed, because the account holds no passkey while its key is pending, and the
+software-authenticator flag stays as it was.
 
 ### 5. Set the account's software-authenticator flag
 
@@ -173,7 +173,9 @@ cfg account software-authenticator agent-1 --enabled=true
 ```
 
 This only sets the flag. It has no effect until the tenant is listed in
-`controller.cfg` (step 6).
+`controller.cfg` (step 6). Setting it also revokes any enrollment link outstanding on
+the account, so an account that may hold a CFGMS software authenticator has no
+bearer link to enroll by.
 
 ### 6. List the tenant in `controller.cfg` and restart the controller
 
@@ -219,8 +221,9 @@ attempt does not use up the approval. A successful registration consumes it. On 
 If the controller refuses (`403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`), the record stays
 unregistered and the approval stays in place. The cause is one of: the tenant is not in
 the list or the controller was not restarted, the flag is not set, or the account is one
-of the excluded shapes. Fix it and run `enroll` again. If the approval has expired,
-repeat steps 2 and 4.
+of the excluded shapes (a credential reset also clears the flag: see
+[Re-key an enrolled agent](#re-key-an-enrolled-agent)). Fix it and run `enroll` again.
+If the approval has expired, repeat steps 2 and 4.
 
 ### 9. Run as the agent
 
@@ -296,6 +299,64 @@ cfg --authenticator root-agent-1 account create --username ops-user-1 --tenant-i
 
 Review the `SIGNATURES` column of `cfg module list` before approving. See
 [Module publishing](../operations/module-publishing.md).
+
+## Re-key an enrolled agent
+
+When an enrolled agent's key is lost, or the agent moves to a new host, approve a new
+key for the same account. The controller issues no enrollment link for an agent
+account. `cfg account update <username> --reset-credentials` is the person-account
+reset: for an account that enrolls by an enrollment request (its software-authenticator
+flag is set, it has an approved key pending, or it holds a CFGMS software-authenticator
+credential) the controller refuses it with `409 ENROLLMENT_REQUEST_REQUIRED`, and `cfg`
+prints the steps below.
+
+Run them in this order. Steps 2 and 3 are root-scope actions inside a crossing into the
+client tenant, such as a break-glass as in step 3 of the sequence.
+
+1. On the agent host, create a new authenticator and its enrollment request. A
+   registered authenticator makes no request, so the new key needs a new record. The
+   controller also refuses a re-key whose request names a passkey the account already
+   holds (`409 ENROLLMENT_REQUEST_CURRENT_CREDENTIAL`): a reset never re-approves the
+   credential it removes.
+
+   ```bash
+   cfg authenticator create agent-1-new --url <controller-url> --ca-cert ./controller-ca.pem --label acme-corp-agent
+   cfg authenticator request agent-1-new --account agent-1 --output ./agent-1.enroll-request
+   ```
+
+2. Approve the new key with a credential reset (presence tap). Compare the fingerprint
+   `cfg` shows with the one the agent host showed.
+
+   ```bash
+   cfg account create --username agent-1 --enrollment-request-file ./agent-1.enroll-request --reset-credentials
+   ```
+
+   The reset removes the account's passkeys and ends its web sessions, so the old
+   authenticator stops working. The account keeps its tenant and permissions when
+   `--tenant-id` and `--permission` are left out. No enrollment link is issued. **The
+   reset also clears the account's software-authenticator flag**; `cfg` says so after
+   the result (on standard error with `--json`). The approving administrator must hold
+   every permission the account holds (a root-scope agent account needs a root-scope
+   administrator); otherwise the controller refuses with `403 PERMISSION_ESCALATION`.
+
+3. A root-scope operator sets the flag again (presence tap):
+
+   ```bash
+   cfg account software-authenticator agent-1 --enabled=true
+   ```
+
+4. On the agent host, register the new authenticator, then remove the old record:
+
+   ```bash
+   cfg authenticator enroll agent-1-new
+   cfg authenticator delete agent-1
+   ```
+
+   Run as the agent with `--authenticator agent-1-new` from now on.
+
+The order matters. An `enroll` before step 3 is refused with
+`403 SOFTWARE_AUTHENTICATOR_NOT_ALLOWED`; the record stays unregistered and the approval
+stays in place, so set the flag and run `enroll` again.
 
 ## Admin and agent on the same host
 
@@ -373,8 +434,10 @@ controller that cannot be reached or answers with an error):
 - the session does not hold `account:list` (the pre-check's permission), as the root
   agent account does not, or `account:get` (the check that the account is new);
 - the account already exists. `--enroll-authenticator` only creates a new account. For
-  an existing agent account use `cfg authenticator request` and
-  `cfg account create --enrollment-request-file <file> --reset-credentials`;
+  an existing agent account follow [Re-key an enrolled agent](#re-key-an-enrolled-agent):
+  `cfg authenticator request`,
+  `cfg account create --enrollment-request-file <file> --reset-credentials`, the flag set
+  again with `cfg account software-authenticator`, then `cfg authenticator enroll`;
 - the authenticator's key cannot be used: its TPM cannot be opened or has no endorsement
   key certificate, or the key in its store cannot be read.
 
@@ -444,7 +507,10 @@ fingerprint in step 4, and revoke an approval that was made in error with
 A person's account is different: it enrolls a browser passkey through the enrollment
 link that `cfg account create` prints when it is given no request. That link is a
 bearer secret, handled by the person it is for and never argv, chat or logs. It is the
-person path, not the agent path; do not use it for an agent account.
+person path, not the agent path: the controller refuses every CFGMS software
+authenticator on the link route, refuses a link reset for an agent account
+(`ENROLLMENT_REQUEST_REQUIRED`), and revokes an outstanding link when the account's
+software-authenticator flag is set.
 
 ### Root-scope accounts are excluded
 

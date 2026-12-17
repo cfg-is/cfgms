@@ -139,6 +139,8 @@ type account struct {
 // every registered passkey, so that a fresh enrollment magic link may be minted.
 // It is the only way to obtain a new link for an account that already holds a
 // passkey — Decision 3 states "no magic link is involved after the first passkey".
+// An account that enrolls only by an enrollment request (account.enrollmentRequestOnly)
+// never gets a link: its reset must carry EnrollmentRequest (409 otherwise).
 type AccountRequest struct {
 	Username         string   `json:"username"`
 	TenantID         string   `json:"tenant_id,omitempty"`
@@ -194,17 +196,28 @@ type AccountDetail struct {
 // (ADR-021 Amendment 1 Decision 4): accounts are passkey-only, so "reset the
 // password" re-provisions the account to the zero-authenticator state and mints
 // a fresh enrollment magic link, exactly mirroring handleCreateAccount's
-// reset path. It is independent of Permissions and Disabled.
+// reset path. It is independent of Permissions and Disabled. An account that enrolls
+// only by an enrollment request (account.enrollmentRequestOnly) is never given a link:
+// its reset must carry EnrollmentRequest, and one without is refused with 409.
+//
+// EnrollmentRequest re-keys an agent account (Epic #6825): it is checked as on create
+// (parseAccountEnrollmentRequest) and approves the key it names, with no link. It is
+// accepted with ResetCredentials or for an account that holds no credential. Either
+// field provisions a credential, so the update is refused with PERMISSION_ESCALATION
+// as on create when the account would sign in with a permission the caller does not
+// hold (refuseCredentialEscalation).
 type AccountUpdateRequest struct {
-	Permissions      *[]string `json:"permissions"`
-	Disabled         *bool     `json:"disabled"`
-	ResetCredentials bool      `json:"reset_credentials,omitempty"`
+	Permissions       *[]string `json:"permissions"`
+	Disabled          *bool     `json:"disabled"`
+	ResetCredentials  bool      `json:"reset_credentials,omitempty"`
+	EnrollmentRequest string    `json:"enrollment_request,omitempty"`
 }
 
 // AccountUpdateResponse is returned by PUT /api/v1/accounts/{username}.
-// EnrollmentMagicLink is present only when reset_credentials was set to true —
+// EnrollmentMagicLink is present only when reset_credentials minted a link —
 // the same single-use, TTL-bounded token minted by the create/reset path
-// (Issue #2974); absent for all other update shapes since no new link is minted.
+// (Issue #2974); absent for all other update shapes since no new link is minted,
+// including a reset that approved an enrollment request.
 type AccountUpdateResponse struct {
 	AccountInfo
 	EnrollmentMagicLink string `json:"enrollment_magic_link,omitempty"`
@@ -1044,34 +1057,31 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	// caller holds it. This closes the privilege-escalation path where a caller holding
 	// only account:create mints an account carrying any permission in the catalogue.
 	//
-	// The check runs against acct.Permissions — the EFFECTIVE resulting set — and not
-	// against req.Permissions, because this endpoint is an upsert: when permissions are
-	// omitted, the retention block above copies the target account's existing set onto
-	// acct, so a loop over req.Permissions iterates zero times and passes while the
-	// resulting principal keeps every privileged permission the target held. That
-	// matters here and not in handleUpdateAccount because a create/reset also mints a
-	// bearer EnrollmentMagicLink and returns it in the response body: with
-	// reset_credentials the target's passkeys are dropped, so a caller holding only
-	// account:create could POST {"username":"<privileged admin>","reset_credentials":true},
-	// receive an enrollment link for the wiped account, register its own passkey and
-	// authenticate with that account's full permission set. Checking the effective set
-	// refuses the reset unless the caller already holds everything the account carries.
+	// The check runs against acct — the EFFECTIVE resulting account — and not against
+	// req.Permissions, because this endpoint is an upsert: when permissions are omitted,
+	// the retention block above copies the target account's existing set onto acct, so a
+	// loop over req.Permissions iterates zero times and passes while the resulting
+	// principal keeps every privileged permission the target held. A create/reset also
+	// provisions a credential — a bearer EnrollmentMagicLink returned in the response
+	// body, or an approved enrollment key — so a caller holding only account:create could
+	// otherwise POST {"username":"<privileged admin>","reset_credentials":true}, receive
+	// a link for the wiped account, register its own passkey and authenticate with that
+	// account's full breadth. refuseCredentialEscalation compares the breadth the account
+	// would sign in with; PUT /accounts/{username} applies the same check whenever it
+	// provisions a credential (applyAccountUpdateEnrollment).
 	//
 	// Placed after both tenant checks so an out-of-subtree caller is refused by the
-	// generic FORBIDDEN above: the message below names a permission, and for a retained
-	// (omitted-permissions) reset that permission comes from the stored account, which
-	// would otherwise make this an out-of-subtree permission oracle.
-	for _, p := range acct.Permissions {
-		if !s.hasPermission(principal, p) {
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"Cannot grant a permission you do not hold: "+p, "PERMISSION_ESCALATION")
-			return
-		}
+	// generic FORBIDDEN above: the message below may name a permission, and for a
+	// retained (omitted-permissions) reset that permission comes from the stored
+	// account, which would otherwise make this an out-of-subtree permission oracle.
+	if s.refuseCredentialEscalation(w, principal, acct) {
+		return
 	}
 
 	// Enrollment state (Issue #2974, Epic #6825): an approved agent key, a carried-forward
-	// pending key, or a link for an account in the zero-authenticator state. Decided
-	// after every authorization check above.
+	// pending key, or a link for an account in the zero-authenticator state; never a
+	// link for an account that enrolls only by an enrollment request. Decided after
+	// every authorization check above.
 	rawToken, ok := s.decideAccountEnrollment(w, acct, existing, enrollReq, req.ResetCredentials, actingPrincipalID)
 	if !ok {
 		return
@@ -1655,13 +1665,17 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 
 	// Validate any provided permissions against the allow-list.
 	if req.Permissions != nil {
-		for _, p := range *req.Permissions {
-			if !isKnownPermission(p) {
-				s.writeErrorResponse(w, http.StatusBadRequest,
-					"Unknown or reserved permission ID: "+p, "INVALID_PERMISSION")
-				return
-			}
+		if p, unknown := firstUnknownPermission(*req.Permissions); unknown {
+			s.writeErrorResponse(w, http.StatusBadRequest,
+				"Unknown or reserved permission ID: "+p, "INVALID_PERMISSION")
+			return
 		}
+	}
+	// Epic #6825: the enrollment request is validated with the rest of the body, before
+	// any account is read, as on create.
+	enrollReq, ok := s.parseAccountEnrollmentRequest(w, req.EnrollmentRequest, username)
+	if !ok {
+		return
 	}
 
 	acct, ok := s.accountInCallerScope(w, r, username, "PUT /api/v1/accounts/{username}")
@@ -1701,33 +1715,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		updated.Disabled = *req.Disabled
 	}
 
-	// Issue #3126 (review follow-up): "reset the password" in the passkey-only
-	// model (ADR-021 Amendment 1) is a credential reset — re-provision to the
-	// zero-authenticator state and mint a fresh enrollment link, exactly
-	// mirroring handleCreateAccount's ResetCredentials path. Independent of
-	// permissions/disabled changes above.
-	var rawToken string
-	flagCleared := false
-	if req.ResetCredentials {
-		updated.Credentials = nil
-		// Epic #6825: the reset mints a link, so an approved key must not outlive it
-		// (an account never holds both).
-		updated.ApprovedKey = nil
-		// Issue #6141: a reset is a fresh start; re-enabling needs the tap route again.
-		flagCleared = updated.AllowSoftwareAuthenticator
-		updated.AllowSoftwareAuthenticator = false
-		tokenHash := ""
-		var mintErr error
-		rawToken, tokenHash, mintErr = mintEnrollmentToken()
-		if mintErr != nil {
-			s.logger.Error("Failed to mint enrollment token", "error", logging.SanitizeLogValue(mintErr.Error()),
-				"username", logging.SanitizeLogValue(username))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to mint enrollment link", "TOKEN_ERROR")
-			return
-		}
-		updated.EnrollmentLinkHash = tokenHash
-		updated.EnrollmentLinkExpiresAt = time.Now().UTC().Add(s.cfg.Registration.GetEnrollmentLinkTTL())
-		updated.EnrollmentLinkRevoked = false
+	rawToken, flagCleared, ok := s.applyAccountUpdateEnrollment(w, &updated, acct, enrollReq, req.ResetCredentials, principal)
+	if !ok {
+		return
 	}
 
 	newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), &updated, actingPrincipalID)
@@ -1775,7 +1765,10 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			"revoked_sessions", revoked)
 	}
 
-	actions := s.emitAccountUpdateAudits(r.Context(), &updated, actingPrincipalID, disabledChanged, req.ResetCredentials, rawToken, flagCleared)
+	actions := s.emitAccountUpdateAudits(r.Context(), actingPrincipalID, accountUpdateChange{
+		existing: acct, updated: &updated, enrollReq: enrollReq,
+		disabledChanged: disabledChanged, reset: req.ResetCredentials, rawToken: rawToken, flagCleared: flagCleared,
+	})
 	s.logger.Info("Web admin account updated",
 		"actions", logging.SanitizeLogValue(strings.Join(actions, ",")),
 		"username", logging.SanitizeLogValue(username),
@@ -1796,6 +1789,76 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		},
 		EnrollmentMagicLink: rawToken,
 	})
+}
+
+// applyAccountUpdateEnrollment applies the credential half of PUT /accounts/{username}
+// to updated, the record about to be written over existing, for principal, and returns
+// the raw link token when one was minted and whether an enabled software-authenticator
+// flag was cleared. It runs after the route's scope check.
+//
+// With neither reset nor an enrollment request it changes nothing. A reset
+// (Issue #3126, ADR-021 Amendment 1) re-provisions to the zero-authenticator state and
+// clears the flag (Issue #6141: re-enabling needs the tap route again). Either one
+// provisions a credential, so it is refused with 403 PERMISSION_ESCALATION when the
+// account, as this update leaves it, would sign in with a permission the caller does
+// not hold (refuseCredentialEscalation, the check POST create applies). The enrollment
+// state is then decided as on create (decideAccountEnrollment): the request's key is
+// approved and any link neutralised; an account that enrolls only by an enrollment
+// request is refused a reset without one (409); any other reset mints a link. A request
+// without a reset on an account that holds a credential is refused (409
+// ALREADY_ENROLLED). It writes the refusal and returns false when the update must not
+// be written.
+func (s *Server) applyAccountUpdateEnrollment(w http.ResponseWriter, updated, existing *account, enrollReq *softauthn.EnrollmentRequest, reset bool, principal *Principal) (rawToken string, flagCleared, ok bool) {
+	if !reset && enrollReq == nil {
+		return "", false, true
+	}
+	if reset {
+		updated.Credentials = nil
+		flagCleared = updated.AllowSoftwareAuthenticator
+		updated.AllowSoftwareAuthenticator = false
+	}
+	if s.refuseCredentialEscalation(w, principal, updated) {
+		return "", false, false
+	}
+	rawToken, ok = s.decideAccountEnrollment(w, updated, existing, enrollReq, reset, principal.ID)
+	return rawToken, flagCleared, ok
+}
+
+// errCodePermissionEscalation refuses a write that would give an account a breadth the
+// caller does not hold (Issue #4334).
+const errCodePermissionEscalation = "PERMISSION_ESCALATION"
+
+// refuseCredentialEscalation writes 403 PERMISSION_ESCALATION and returns true when
+// target, the account as a create, reset or enrollment approval leaves it, would sign in
+// with a permission principal does not hold. POST create and a provisioning PUT both use
+// it, so the two routes cannot disagree. The breadth is what the account's principal
+// would carry (accountPrincipalBreadth): a root agent account the root-agent set, any
+// other root-scope account implicit admin, whatever its stored permissions (only an
+// implicit-admin caller holds that, and the refusal names no permission), and a
+// tenant-scoped account its own permissions. Callers run it after their scope check, so
+// a named permission is never disclosed to a caller outside the account's scope.
+func (s *Server) refuseCredentialEscalation(w http.ResponseWriter, principal *Principal, target *account) bool {
+	rootAgent := rootAgentSession(target)
+	permissions, implicitAdmin := accountPrincipalBreadth(target, rootAgent)
+	if implicitAdmin {
+		if principal != nil && principal.ImplicitAdmin && !principal.RootAgent {
+			return false
+		}
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"Cannot provision a credential for an account broader than your own", errCodePermissionEscalation)
+		return true
+	}
+	if rootAgent {
+		permissions = sortedRootAgentPermissions()
+	}
+	for _, p := range permissions {
+		if !s.hasPermission(principal, p) {
+			s.writeErrorResponse(w, http.StatusForbidden,
+				"Cannot grant a permission you do not hold: "+p, errCodePermissionEscalation)
+			return true
+		}
+	}
+	return false
 }
 
 // boolLiteral maps b to a string literal, so no value flows from the request to a log
@@ -1842,16 +1905,34 @@ func accountMintAuditDetails(rawToken string, flagCleared bool) map[string]inter
 	return details
 }
 
+// accountUpdateChange is what one PUT /accounts/{username} changed, for its audit
+// events: the record before and after, the enrollment request it approved (nil for
+// none), whether the disabled state changed, whether the credentials were reset, the
+// raw link token minted (never audited, only whether there was one) and whether the
+// software-authenticator flag was cleared.
+type accountUpdateChange struct {
+	existing, updated *account
+	enrollReq         *softauthn.EnrollmentRequest
+	disabledChanged   bool
+	reset             bool
+	rawToken          string
+	flagCleared       bool
+}
+
 // emitAccountUpdateAudits emits the audit events of PUT /accounts/{username} and
 // returns the action names. A disable/enable transition and a credential reset
 // are independent operations that one request can perform together, so each emits
 // its own event: a first-match switch would let a combined request bury the
 // credential reset behind account.disabled, leaving the passkey wipe and the
 // bearer enrollment-link mint with no audit trace at all — an audit-evasion path
-// for a privileged actor. Other field changes fall back to the generic action.
-func (s *Server) emitAccountUpdateAudits(ctx context.Context, updated *account, actingPrincipalID string, disabledChanged, reset bool, rawToken string, flagCleared bool) []string {
+// for a privileged actor. The reset event carries the approved-key facts the create
+// path records (addEnrollmentKeyAudit); an enrollment request approved without a reset
+// is recorded on its own account.updated event with the same facts. Other field
+// changes fall back to the generic action.
+func (s *Server) emitAccountUpdateAudits(ctx context.Context, actingPrincipalID string, c accountUpdateChange) []string {
 	var actions []string
-	if disabledChanged {
+	updated := c.updated
+	if c.disabledChanged {
 		action := "account.enabled"
 		if updated.Disabled {
 			action = "account.disabled"
@@ -1859,11 +1940,17 @@ func (s *Server) emitAccountUpdateAudits(ctx context.Context, updated *account, 
 		actions = append(actions, action)
 		s.emitAccountAudit(ctx, action, updated.TenantID, actingPrincipalID, updated.Username, nil)
 	}
-	if reset {
-		// Mirrors handleCreateAccount: minting a bearer enrollment credential.
+	switch {
+	case c.reset:
+		// Mirrors handleCreateAccount: minting a bearer enrollment credential or
+		// approving an enrollment key.
 		actions = append(actions, "account.credentials_reset")
-		s.emitAccountAudit(ctx, "account.credentials_reset", updated.TenantID,
-			actingPrincipalID, updated.Username, accountMintAuditDetails(rawToken, flagCleared))
+		s.emitAccountAudit(ctx, "account.credentials_reset", updated.TenantID, actingPrincipalID, updated.Username,
+			addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, c.flagCleared), updated, c.existing, c.enrollReq))
+	case c.enrollReq != nil:
+		actions = append(actions, "account.updated")
+		s.emitAccountAudit(ctx, "account.updated", updated.TenantID, actingPrincipalID, updated.Username,
+			addEnrollmentKeyAudit(accountMintAuditDetails(c.rawToken, false), updated, c.existing, c.enrollReq))
 	}
 	if len(actions) == 0 {
 		actions = append(actions, "account.updated")

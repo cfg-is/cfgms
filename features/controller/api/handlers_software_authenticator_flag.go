@@ -121,7 +121,8 @@ func (s *Server) authorizeSoftwareAuthenticatorEnable(w http.ResponseWriter, r *
 
 // applySoftwareAuthenticatorFlag records the audit event, then writes the flag through
 // the compare-and-swap path so a concurrent credential change is not clobbered. With
-// no audit event nothing is written.
+// no audit event nothing is written. Enabling the flag also revokes an enrollment link
+// the account still holds, in the same write (flagRevokesEnrollmentLink).
 func (s *Server) applySoftwareAuthenticatorFlag(w http.ResponseWriter, r *http.Request, principal *Principal, acct *account, enabled bool) {
 	if s.auditManager == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Audit trail not available", "SERVICE_UNAVAILABLE")
@@ -136,6 +137,9 @@ func (s *Server) applySoftwareAuthenticatorFlag(w http.ResponseWriter, r *http.R
 
 	updated := *acct
 	updated.AllowSoftwareAuthenticator = enabled
+	if flagRevokesEnrollmentLink(acct, enabled) {
+		updated.EnrollmentLinkRevoked = true
+	}
 	newVersion, swapped, persistErr := s.persistAccountCAS(r.Context(), &updated, principal.ID)
 	if persistErr != nil || !swapped {
 		s.failSoftwareAuthenticatorFlagWrite(w, r, principal, acct, enabled, persistErr)
@@ -222,9 +226,19 @@ func (s *Server) rootAgentFlagRefusal(acct *account) (status int, code, msg stri
 	return 0, "", ""
 }
 
+// flagRevokesEnrollmentLink reports whether setting the flag on acct to enabled revokes
+// an enrollment link: an account with the flag set enrolls only by an approved key, and
+// the link route refuses it (checkEnrollmentLinkPreconditions), so a link it still holds
+// is revoked with the write that sets the flag rather than left to answer a bearer.
+func flagRevokesEnrollmentLink(acct *account, enabled bool) bool {
+	return enabled && acct.EnrollmentLinkHash != "" && !acct.EnrollmentLinkRevoked
+}
+
 // recordSoftwareAuthenticatorFlagAudit records one account.software_authenticator_flag_changed
-// event naming the account, its tenant, the old and new value and the acting
-// principal. It returns the error: the caller must not change the flag without it.
+// event naming the account, its tenant, the old and new value, the acting principal and
+// whether the change revokes an enrollment link (enrollment_link_revoked; the key avoids
+// the audit redactor's deny-list terms). It returns the error: the caller must not change
+// the flag without it.
 func (s *Server) recordSoftwareAuthenticatorFlagAudit(r *http.Request, principal *Principal, acct *account, next bool, result business.AuditResult) error {
 	tenantID := acct.TenantID
 	if tenantID == "" {
@@ -243,7 +257,8 @@ func (s *Server) recordSoftwareAuthenticatorFlagAudit(r *http.Request, principal
 		Detail("tenant", acct.TenantID).
 		Detail("principal", principal.ID).
 		Detail("previous", acct.AllowSoftwareAuthenticator).
-		Detail("new", next)
+		Detail("new", next).
+		Detail("enrollment_link_revoked", flagRevokesEnrollmentLink(acct, next))
 	auditCtx, cancel := detachedAuditContext(r.Context())
 	defer cancel()
 	return s.auditManager.RecordEvent(auditCtx, b)

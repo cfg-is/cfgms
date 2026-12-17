@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -367,19 +368,33 @@ func TestAccounts_Upsert_PendingKeyKeptAndNoLink(t *testing.T) {
 	assert.NotContains(t, details, "key_fingerprint")
 }
 
-func TestAccounts_Upsert_ResetWithoutRequestDropsKeyAndMintsLink(t *testing.T) {
+// A reset of an account with a pending key enrolls by a request: one without a request is
+// refused and keeps the key; one with a new request replaces the key and audits both
+// fingerprints. No link is minted either way.
+func TestAccounts_Upsert_ResetOfPendingKeyAccount(t *testing.T) {
 	server := ekServer(t)
 	text, parsed := ekRequest(t, ekRPID, "agent-x")
 	ekApprove(t, server, "agent-x", text)
 
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "agent-x", ResetCredentials: true})
-	require.Equal(t, http.StatusOK, rec.Code)
-	assert.NotEmpty(t, ekDataMap(t, rec)["enrollment_magic_link"])
+	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+	assert.Equal(t, errCodeEnrollmentRequestRequired, ekErrorCode(t, rec))
 	stored := ekStored(t, server, "agent-x")
-	assert.Nil(t, stored.ApprovedKey, "an account never holds both a link and a key")
-	assert.True(t, enrollmentLinkOutstanding(stored))
+	require.NotNil(t, stored.ApprovedKey, "the refused reset keeps the pending key")
+	assert.Equal(t, parsed.Fingerprint, stored.ApprovedKey.Fingerprint)
+	assert.False(t, enrollmentLinkOutstanding(stored))
+
+	next, nextParsed := ekRequest(t, ekRPID, "agent-x")
+	rec = postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "agent-x", ResetCredentials: true, EnrollmentRequest: next})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	assert.NotContains(t, ekDataMap(t, rec), "enrollment_magic_link")
+	stored = ekStored(t, server, "agent-x")
+	require.NotNil(t, stored.ApprovedKey)
+	assert.Equal(t, nextParsed.Fingerprint, stored.ApprovedKey.Fingerprint)
+	assert.False(t, enrollmentLinkOutstanding(stored), "an account never holds both a link and a key")
 
 	details := ekAuditDetails(t, server, "account.reset")
+	assert.Equal(t, nextParsed.Fingerprint, details["key_fingerprint"])
 	assert.Equal(t, parsed.Fingerprint, details["replaced_key_fingerprint"])
 	assert.NotContains(t, details, "carried_key_fingerprint")
 }
@@ -463,7 +478,7 @@ func TestAccounts_ReplacingPendingKeyNeutralisesLink(t *testing.T) {
 	assert.True(t, stored.EnrollmentLinkRevoked)
 }
 
-func TestAccounts_PutResetClearsKeyOtherPutKeepsIt(t *testing.T) {
+func TestAccounts_PutResetReplacesKeyOtherPutKeepsIt(t *testing.T) {
 	server := ekServer(t)
 	admin := testAdminPrincipal()
 	text, _ := ekRequest(t, ekRPID, "agent-m")
@@ -474,14 +489,22 @@ func TestAccounts_PutResetClearsKeyOtherPutKeepsIt(t *testing.T) {
 	assert.NotNil(t, ekDataMap(t, rec)["enrollment_key"], "PUT response shows the key")
 	assert.NotNil(t, ekStored(t, server, "agent-m").ApprovedKey)
 
+	// A reset without a request is refused: the account enrolls by a request.
 	rec = putAccount(t, server, admin, "agent-m", map[string]interface{}{"reset_credentials": true})
+	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+	assert.Equal(t, errCodeEnrollmentRequestRequired, ekErrorCode(t, rec))
+	assert.NotNil(t, ekStored(t, server, "agent-m").ApprovedKey, "the refused reset keeps the key")
+
+	// A reset with a request replaces the key and mints no link.
+	next, nextParsed := ekRequest(t, ekRPID, "agent-m")
+	rec = putAccount(t, server, admin, "agent-m", map[string]interface{}{"reset_credentials": true, "enrollment_request": next})
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 	data := ekDataMap(t, rec)
-	assert.NotEmpty(t, data["enrollment_magic_link"])
-	assert.NotContains(t, data, "enrollment_key")
+	assert.NotContains(t, data, "enrollment_magic_link")
 	stored := ekStored(t, server, "agent-m")
-	assert.Nil(t, stored.ApprovedKey)
-	assert.True(t, enrollmentLinkOutstanding(stored))
+	require.NotNil(t, stored.ApprovedKey)
+	assert.Equal(t, nextParsed.Fingerprint, stored.ApprovedKey.Fingerprint)
+	assert.False(t, enrollmentLinkOutstanding(stored))
 }
 
 func TestAccounts_GetAndListShowEnrollmentKey(t *testing.T) {
@@ -631,5 +654,303 @@ func TestAccounts_EnrollmentKey_ThroughRouter(t *testing.T) {
 		server.router.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 		assert.Nil(t, ekStored(t, server, "router-agent").ApprovedKey)
+	})
+}
+
+// --- An account that enrolls only by an enrollment request gets no link (Epic #6825) ---
+
+// ekAgentShape builds, on a server with WebAuthn for aaguidRPID and the tenant tree, one
+// account in msp-a of a shape that enrolls only by an enrollment request.
+type ekAgentShape struct {
+	name  string
+	build func(t *testing.T, server *Server, username string)
+}
+
+// ekPersonAccount creates username in msp-a without an enrollment request (it gets a link).
+func ekPersonAccount(t *testing.T, server *Server, username string) {
+	t.Helper()
+	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, TenantID: "msp-a"})
+	require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+}
+
+// ekSetStoredFlag sets the software-authenticator flag on the stored record directly, as
+// a prior tap would have, leaving any link the record holds as it was.
+func ekSetStoredFlag(t *testing.T, server *Server, username string) {
+	t.Helper()
+	acct := ekStored(t, server, username)
+	acct.AllowSoftwareAuthenticator = true
+	require.NoError(t, server.persistAccount(context.Background(), acct, "test"))
+	dropAccountCache(server)
+}
+
+var ekAgentShapes = []ekAgentShape{
+	{"software-authenticator flag set", func(t *testing.T, server *Server, username string) {
+		ekPersonAccount(t, server, username)
+		ekSetStoredFlag(t, server, username)
+	}},
+	{"approved key pending", func(t *testing.T, server *Server, username string) {
+		text, _ := ekRequest(t, aaguidRPID, username)
+		rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, TenantID: "msp-a", EnrollmentRequest: text})
+		require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+	}},
+	{"holds a software credential", func(t *testing.T, server *Server, username string) {
+		ekPersonAccount(t, server, username)
+		injectCredentialWith(t, server, username, WebAuthnCredential{ID: []byte("agent-software-cred"), AAGUID: softauthn.AAGUID[:]})
+		dropAccountCache(server)
+	}},
+}
+
+// ekShapeServer is a server with WebAuthn for aaguidRPID and the tenant tree.
+func ekShapeServer(t *testing.T) *Server {
+	t.Helper()
+	server := setupTestServer(t)
+	seedAccountTenants(t, server)
+	wa, err := NewWebAuthnFromConfig(aaguidRPID, aaguidRPID, []string{aaguidOrigin})
+	require.NoError(t, err)
+	server.SetWebAuthn(wa)
+	return server
+}
+
+// ekRequireUnchanged asserts the stored record is the one before the refused write.
+func ekRequireUnchanged(t *testing.T, server *Server, username string, before *account) {
+	t.Helper()
+	dropAccountCache(server)
+	after := ekStored(t, server, username)
+	assert.Equal(t, before.Version, after.Version, "a refusal writes nothing")
+	assert.Equal(t, before.Credentials, after.Credentials)
+	assert.Equal(t, before.AllowSoftwareAuthenticator, after.AllowSoftwareAuthenticator)
+	assert.Equal(t, before.EnrollmentLinkHash, after.EnrollmentLinkHash, "no link is minted")
+	assert.Equal(t, before.EnrollmentLinkRevoked, after.EnrollmentLinkRevoked)
+	assert.Equal(t, before.ApprovedKey.info(), after.ApprovedKey.info())
+}
+
+func TestAccounts_ResetWithoutRequestRefusedForAgentAccounts(t *testing.T) {
+	const username = "agent-shape"
+	for _, shape := range ekAgentShapes {
+		t.Run("PUT/"+shape.name, func(t *testing.T) {
+			server := ekShapeServer(t)
+			shape.build(t, server, username)
+			before := ekStored(t, server, username)
+			require.True(t, before.enrollmentRequestOnly())
+
+			rec := putAccount(t, server, testAdminPrincipal(), username, AccountUpdateRequest{ResetCredentials: true})
+			assert.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, errCodeEnrollmentRequestRequired, ekErrorCode(t, rec))
+			assert.NotContains(t, rec.Body.String(), "enrollment_magic_link")
+			ekRequireUnchanged(t, server, username, before)
+			assert.Empty(t, auditEntriesByAction(t, server, "account.credentials_reset"), "a refused reset is not audited as done")
+		})
+		t.Run("POST upsert/"+shape.name, func(t *testing.T) {
+			server := ekShapeServer(t)
+			shape.build(t, server, username)
+			before := ekStored(t, server, username)
+
+			rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: username, ResetCredentials: true})
+			assert.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, errCodeEnrollmentRequestRequired, ekErrorCode(t, rec))
+			assert.NotContains(t, rec.Body.String(), "enrollment_magic_link")
+			ekRequireUnchanged(t, server, username, before)
+			assert.Empty(t, auditEntriesByAction(t, server, "account.reset"))
+		})
+	}
+	t.Run("PUT/person account still gets a link", func(t *testing.T) {
+		server := ekShapeServer(t)
+		ekPersonAccount(t, server, "person-r")
+		injectCredential(t, server, "person-r", []byte("person-passkey"))
+		require.False(t, ekStored(t, server, "person-r").enrollmentRequestOnly())
+
+		rec := putAccount(t, server, testAdminPrincipal(), "person-r", AccountUpdateRequest{ResetCredentials: true})
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		ur := parseUpdateResponse(t, rec)
+		require.NotEmpty(t, ur.EnrollmentMagicLink)
+		stored := ekStored(t, server, "person-r")
+		assert.Empty(t, stored.Credentials)
+		assert.True(t, verifyEnrollmentToken(stored, ur.EnrollmentMagicLink))
+	})
+}
+
+// The refusal runs after the scope check: a caller who may not touch the account gets
+// the answer it gets for any account out of its reach, not the 409.
+func TestAccounts_ResetWithoutRequestRefusalIsNoExistenceOracle(t *testing.T) {
+	server := ekShapeServer(t)
+	ekAgentShapes[0].build(t, server, "agent-o")
+	before := ekStored(t, server, "agent-o")
+	outsider := &Principal{ID: "mspb-admin", TenantID: "msp-b", Assurance: session.AssuranceStrong,
+		Permissions: []string{"account:create", "account:update"}}
+
+	rec := putAccount(t, server, outsider, "agent-o", AccountUpdateRequest{ResetCredentials: true})
+	assert.Equal(t, http.StatusNotFound, rec.Code, "body: %s", rec.Body.String())
+	assert.Equal(t, "ACCOUNT_NOT_FOUND", ekErrorCode(t, rec))
+
+	rec = postAccount(t, server, outsider, AccountRequest{Username: "agent-o", ResetCredentials: true})
+	assert.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
+	assert.Equal(t, "FORBIDDEN", ekErrorCode(t, rec))
+	ekRequireUnchanged(t, server, "agent-o", before)
+}
+
+// A refused reset leaves the account's live sessions alone: nothing was reset.
+func TestAccounts_ResetWithoutRequestRefusalKeepsSessions(t *testing.T) {
+	srv, username := setupPasskeySessionServer(t)
+	loginRec := doPasskeyLogin(t, srv, username, "")
+	require.Equal(t, http.StatusOK, loginRec.Code, "login body: %s", loginRec.Body.String())
+	sessionToken := extractCookie(loginRec, cookieWebSession)
+	require.NotEmpty(t, sessionToken)
+	ekSetStoredFlag(t, srv, username)
+
+	rec := putAccount(t, srv, testAdminPrincipal(), username, AccountUpdateRequest{ResetCredentials: true})
+	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+	_, err := srv.webSessionManager.Validate(context.Background(), sessionToken)
+	assert.NoError(t, err, "a refused reset revokes no session")
+}
+
+// An upsert without reset of a flagged account with no credential and no approved key
+// mints no link and neutralises the residual one; the rest of the upsert lands.
+func TestAccounts_UpsertOfFlaggedAccountMintsNoLink(t *testing.T) {
+	server := ekShapeServer(t)
+	ekAgentShapes[0].build(t, server, "agent-f")
+	require.True(t, enrollmentLinkOutstanding(ekStored(t, server, "agent-f")), "the residual link")
+
+	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "agent-f", Permissions: []string{"steward:list"}})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	data := ekDataMap(t, rec)
+	assert.NotContains(t, data, "enrollment_magic_link")
+	assert.Equal(t, false, data["has_outstanding_enrollment_link"])
+
+	stored := ekStored(t, server, "agent-f")
+	assert.False(t, enrollmentLinkOutstanding(stored))
+	assert.True(t, stored.EnrollmentLinkRevoked, "the residual link is neutralised")
+	assert.True(t, stored.AllowSoftwareAuthenticator, "the upsert leaves the flag")
+	assert.Nil(t, stored.ApprovedKey)
+	assert.Equal(t, []string{"steward:list"}, stored.Permissions)
+	assert.Equal(t, false, ekAuditDetails(t, server, "account.reset")["enrollment_link_minted"])
+}
+
+// PUT with reset_credentials and an enrollment request re-keys an agent account: the
+// credentials and the flag are cleared, the key is approved, no link is minted, the
+// sessions are revoked and the audit records the approval. Once the flag is set again
+// the agent registers the new key through the approved-key route.
+func TestAccounts_PutResetWithEnrollmentRequestRekeysAgent(t *testing.T) {
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	require.Equal(t, http.StatusCreated, env.register().Code)
+	require.True(t, env.stored().hasSoftwareCredential())
+
+	// The agent's new key.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	credID := make([]byte, 32)
+	_, err = rand.Read(credID)
+	require.NoError(t, err)
+	text, parsed, err := softauthn.NewEnrollmentRequest(key, aaguidRPID, env.username, credID)
+	require.NoError(t, err)
+	env.key, env.credID = key, credID
+
+	rec := putAccount(t, env.server, testAdminPrincipal(), env.username,
+		AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: text})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	data := ekDataMap(t, rec)
+	assert.NotContains(t, data, "enrollment_magic_link")
+	assert.Equal(t, false, data["has_outstanding_enrollment_link"])
+	shown, ok := data["enrollment_key"].(map[string]interface{})
+	require.True(t, ok, "the response shows the approved key")
+	assert.Equal(t, parsed.Fingerprint, shown["fingerprint"])
+
+	stored := env.stored()
+	assert.Empty(t, stored.Credentials)
+	require.NotNil(t, stored.ApprovedKey)
+	assert.Equal(t, parsed.Fingerprint, stored.ApprovedKey.Fingerprint)
+	assert.Equal(t, credID, stored.ApprovedKey.CredentialID)
+	assert.False(t, stored.AllowSoftwareAuthenticator, "the reset clears the flag")
+	assert.False(t, enrollmentLinkOutstanding(stored), "no link is minted")
+
+	details := ekAuditDetails(t, env.server, "account.credentials_reset")
+	assert.Equal(t, false, details["enrollment_link_minted"])
+	assert.Equal(t, true, details["enrollment_key_approved"])
+	assert.Equal(t, parsed.Fingerprint, details["key_fingerprint"])
+	assert.Equal(t, "allow_software_authenticator", details["flag_cleared"])
+
+	// Without the flag the policy refuses the new key; the approval stays.
+	refused := env.register()
+	assert.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+	env.requireApprovalKept()
+
+	// The flag is set again through its route, and the agent registers.
+	r := mux.NewRouter()
+	registerSoftwareAuthenticatorFlagRoutes(env.server, r.PathPrefix("/api/v1").Subrouter())
+	f := &flagFixture{tb: t, srv: env.server, mux: r}
+	flagRec := f.put(env.username, `{"enabled":true}`, rootCaller(), true)
+	require.Equal(t, http.StatusOK, flagRec.Code, flagRec.Body.String())
+
+	registered := env.register()
+	require.Equal(t, http.StatusCreated, registered.Code, registered.Body.String())
+	final := env.stored()
+	require.Len(t, final.Credentials, 1)
+	assert.Equal(t, credID, final.Credentials[0].ID)
+	assert.True(t, final.Credentials[0].isSoftwareAuthenticator())
+	assert.Nil(t, final.ApprovedKey)
+}
+
+func TestAccounts_PutEnrollmentRequest(t *testing.T) {
+	admin := testAdminPrincipal()
+	t.Run("without reset on an enrolled account is 409", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		require.Equal(t, http.StatusCreated, env.register().Code)
+		before := env.stored()
+		text, _ := ekRequest(t, aaguidRPID, env.username)
+
+		rec := putAccount(t, env.server, admin, env.username, AccountUpdateRequest{EnrollmentRequest: text})
+		assert.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+		assert.Equal(t, "ALREADY_ENROLLED", ekErrorCode(t, rec))
+		ekRequireUnchanged(t, env.server, env.username, before)
+	})
+	t.Run("without reset on an account with no credential approves the key", func(t *testing.T) {
+		server := ekShapeServer(t)
+		ekPersonAccount(t, server, "person-k")
+		require.True(t, enrollmentLinkOutstanding(ekStored(t, server, "person-k")))
+		text, parsed := ekRequest(t, aaguidRPID, "person-k")
+
+		rec := putAccount(t, server, admin, "person-k", AccountUpdateRequest{EnrollmentRequest: text})
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		assert.NotContains(t, ekDataMap(t, rec), "enrollment_magic_link")
+		stored := ekStored(t, server, "person-k")
+		require.NotNil(t, stored.ApprovedKey)
+		assert.Equal(t, parsed.Fingerprint, stored.ApprovedKey.Fingerprint)
+		assert.False(t, enrollmentLinkOutstanding(stored), "the link is neutralised beside the key")
+		assert.True(t, stored.EnrollmentLinkRevoked)
+
+		details := ekAuditDetails(t, server, "account.updated")
+		assert.Equal(t, true, details["enrollment_key_approved"])
+		assert.Equal(t, parsed.Fingerprint, details["key_fingerprint"])
+		assert.Equal(t, false, details["enrollment_link_minted"])
+	})
+	t.Run("request made for another account is 400", func(t *testing.T) {
+		server := ekShapeServer(t)
+		ekPersonAccount(t, server, "person-w")
+		before := ekStored(t, server, "person-w")
+		text, _ := ekRequest(t, aaguidRPID, "someone-else")
+
+		rec := putAccount(t, server, admin, "person-w", AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: text})
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_REQUEST_WRONG_ACCOUNT", ekErrorCode(t, rec))
+		assert.NotContains(t, rec.Body.String(), "someone-else")
+		ekRequireUnchanged(t, server, "person-w", before)
+	})
+	t.Run("request made for another controller is 400", func(t *testing.T) {
+		server := ekShapeServer(t)
+		ekPersonAccount(t, server, "person-c")
+		before := ekStored(t, server, "person-c")
+		text, _ := ekRequest(t, "other.example.org", "person-c")
+
+		rec := putAccount(t, server, admin, "person-c", AccountUpdateRequest{ResetCredentials: true, EnrollmentRequest: text})
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_REQUEST_WRONG_CONTROLLER", ekErrorCode(t, rec))
+		ekRequireUnchanged(t, server, "person-c", before)
+	})
+	t.Run("tampered request is 400", func(t *testing.T) {
+		server := ekShapeServer(t)
+		ekPersonAccount(t, server, "person-t")
+		text, _ := ekRequest(t, aaguidRPID, "person-t")
+		rec := putAccount(t, server, admin, "person-t", AccountUpdateRequest{EnrollmentRequest: text[:len(text)-4] + "AAAA"})
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+		assert.Equal(t, "INVALID_ENROLLMENT_REQUEST", ekErrorCode(t, rec))
 	})
 }

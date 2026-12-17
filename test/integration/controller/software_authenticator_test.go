@@ -27,6 +27,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -387,29 +388,22 @@ func (e *swaEnv) mustSetFlag(username string, enabled bool) {
 	require.Equal(e.t, enabled, out.Enabled)
 }
 
-// createAccount creates an account as the operator and returns its enrollment token.
-func (e *swaEnv) createAccount(req map[string]interface{}) (token string, resp swaResp) {
+// createAccount creates an account as the operator.
+func (e *swaEnv) createAccount(req map[string]interface{}) swaResp {
 	body := swaJSON(e.t, req)
 	tap := e.presenceToken(e.tapper, http.MethodPost, "/api/v1/accounts", body, "account:create")
-	resp = swaDo(e.t, e.tapper.client, http.MethodPost, e.base+"/api/v1/accounts", body, map[string]string{"X-Presence-Token": tap})
-	if resp.Status == http.StatusCreated || resp.Status == http.StatusOK { // 200: an existing account re-issued
-		var out struct {
-			Token string `json:"enrollment_magic_link"`
-		}
-		resp.data(e.t, &out)
-		token = out.Token
-	}
-	return token, resp
+	return swaDo(e.t, e.tapper.client, http.MethodPost, e.base+"/api/v1/accounts", body, map[string]string{"X-Presence-Token": tap})
 }
 
 // swaAgent is a dedicated agent account with a software authenticator.
 type swaAgent struct {
 	e        *swaEnv
 	username string
-	token    string
+	request  string // the enrollment request an administrator approves for the account
 	auth     *softauthn.Authenticator
 	root     bool      // a root-scope agent account rather than a tenant account
 	tpm      swaTPMKey // the TPM-held key of a root agent account (nil: a software key)
+	created  swaResp   // the account create response, when the agent was made by newAgent or newRootAgent
 }
 
 // swaTPMKey is a credential key held in a TPM, with the begin request body and the
@@ -420,6 +414,9 @@ type swaAgent struct {
 type swaTPMKey interface {
 	// authenticator signs assertions with the TPM-held key.
 	authenticator() *softauthn.Authenticator
+	// enrollmentRequest is the signed enrollment request for the named account, made with
+	// the TPM-held key (softauthn.NewEnrollmentRequest).
+	enrollmentRequest(account string) (string, error)
 	// beginBody is the enrollment begin request body carrying the EK certificate chain and
 	// the attestation key.
 	beginBody() []byte
@@ -428,77 +425,115 @@ type swaTPMKey interface {
 	register(options []byte) ([]byte, error)
 }
 
-// agentFor is an agent for an existing account: a root-scope account carrying the flag
-// needs a TPM-held key, every other account a software key.
-func (e *swaEnv) agentFor(username, token string, root bool) *swaAgent {
+// agentFor is an agent for the named account with the key it will register: a root-scope
+// account carrying the flag needs a TPM-held key, every other account a software key.
+// The agent holds the enrollment request an administrator approves for the account.
+func (e *swaEnv) agentFor(username string, root bool) *swaAgent {
+	t := e.t
 	if root {
 		key := e.newTPMKey()
-		return &swaAgent{e: e, username: username, token: token, auth: key.authenticator(), root: true, tpm: key}
+		request, err := key.enrollmentRequest(username)
+		require.NoError(t, err)
+		return &swaAgent{e: e, username: username, request: request, auth: key.authenticator(), root: true, tpm: key}
 	}
-	return &swaAgent{e: e, username: username, token: token, auth: e.newSoftAuthenticator()}
+	auth, signer := e.newSoftKey()
+	request, _, err := softauthn.NewEnrollmentRequest(signer, swaRPID, username, auth.CredentialID())
+	require.NoError(t, err)
+	return &swaAgent{e: e, username: username, request: request, auth: auth}
 }
 
-// newAgent creates a tenant account that holds the agent permissions and a software
-// authenticator that is not yet enrolled.
+// createFor creates (or re-issues) the agent's account, carrying the agent's enrollment
+// request, as the operator. The enrollment key is approved with the create; the response
+// never holds an enrollment link.
+func (a *swaAgent) createFor(req map[string]interface{}) swaResp {
+	req["username"] = a.username
+	req["enrollment_request"] = a.request
+	resp := a.e.createAccount(req)
+	a.created = resp
+	return resp
+}
+
+// requireApprovedKey requires the create response to approve the agent's key and carry
+// no enrollment link.
+func (a *swaAgent) requireApprovedKey(resp swaResp) {
+	t := a.e.t
+	var out struct {
+		Link string `json:"enrollment_magic_link"`
+		Key  *struct {
+			Fingerprint string `json:"fingerprint"`
+		} `json:"enrollment_key"`
+	}
+	resp.data(t, &out)
+	require.Empty(t, out.Link, "an agent account create returns no enrollment link: %s", resp)
+	require.NotNil(t, out.Key, "an agent account create approves its key: %s", resp)
+	require.NotEmpty(t, out.Key.Fingerprint)
+}
+
+// newAgent creates a tenant account that holds the agent permissions, with its software
+// authenticator's key approved but not yet enrolled.
 func (e *swaEnv) newAgent(prefix, tenant string) *swaAgent {
-	t := e.t
 	e.seq++
-	username := fmt.Sprintf("%s-%d", prefix, e.seq)
-	token, resp := e.createAccount(map[string]interface{}{
-		"username": username, "tenant_id": tenant, "permissions": swaAgentPermissions,
-	})
-	require.Equal(t, http.StatusCreated, resp.Status, "create agent account: %s", resp)
-	require.NotEmpty(t, token)
-	return &swaAgent{e: e, username: username, token: token, auth: e.newSoftAuthenticator()}
+	agent := e.agentFor(fmt.Sprintf("%s-%d", prefix, e.seq), false)
+	resp := agent.createFor(map[string]interface{}{"tenant_id": tenant, "permissions": swaAgentPermissions})
+	require.Equal(e.t, http.StatusCreated, resp.Status, "create agent account: %s", resp)
+	agent.requireApprovedKey(resp)
+	return agent
 }
 
-// newRootAgent creates a root-scope account and a software authenticator that is not
-// yet enrolled. The caller turns the root-agent setting on and sets the flag.
+// newRootAgent creates a root-scope account, with its TPM-held key approved but not yet
+// enrolled. The caller turns the root-agent setting on and sets the flag.
 func (e *swaEnv) newRootAgent(prefix string) *swaAgent {
-	t := e.t
 	e.seq++
-	username := fmt.Sprintf("%s-%d", prefix, e.seq)
-	token, resp := e.createAccount(map[string]interface{}{"username": username, "root_scope": true})
-	require.Equal(t, http.StatusCreated, resp.Status, "create root agent account: %s", resp)
-	require.NotEmpty(t, token)
-	return e.agentFor(username, token, true)
+	agent := e.agentFor(fmt.Sprintf("%s-%d", prefix, e.seq), true)
+	resp := agent.createFor(map[string]interface{}{"root_scope": true})
+	require.Equal(e.t, http.StatusCreated, resp.Status, "create root agent account: %s", resp)
+	agent.requireApprovedKey(resp)
+	return agent
 }
 
-// newSoftAuthenticator is a CFGMS software authenticator with a fresh P-256 key.
-func (e *swaEnv) newSoftAuthenticator() *softauthn.Authenticator {
+// newSoftKey is a CFGMS software authenticator with a fresh P-256 key, and that key. It
+// self attests its registration, which is the proof of possession an approved-key enrollment requires.
+func (e *swaEnv) newSoftKey() (*softauthn.Authenticator, crypto.Signer) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(e.t, err)
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(e.t, err)
-	a, err := softauthn.New(softauthn.Config{Signer: key, RPID: swaRPID, Origin: e.origin, CredentialID: credID})
+	a, err := softauthn.New(softauthn.Config{Signer: key, RPID: swaRPID, Origin: e.origin, CredentialID: credID, SelfAttest: true})
 	require.NoError(e.t, err)
-	return a
+	return a, key
 }
 
-// enroll runs the first-passkey enrollment ceremony the enrollment link opens.
-// It returns the finish response; a begin that is refused is a test failure.
+// enroll runs the approved-key enrollment ceremony: the agent proves possession of the key
+// an administrator approved, over the public enroll-key routes. It returns the finish
+// response; a begin that is refused is a test failure.
 func (a *swaAgent) enroll() swaResp {
 	t := a.e.t
-	hdr := map[string]string{"X-Enrollment-Token": a.token}
+	nonce := make([]byte, 32)
+	_, err := rand.Read(nonce)
+	require.NoError(t, err)
+	hdr := map[string]string{
+		"X-Enrollment-Account":    a.username,
+		"X-Enrollment-Credential": base64.RawURLEncoding.EncodeToString(a.auth.CredentialID()),
+		"X-Enrollment-Ceremony":   base64.RawURLEncoding.EncodeToString(nonce),
+	}
 	plain := a.e.plainClient(nil)
 	var beginBody []byte
 	if a.tpm != nil {
 		beginBody = a.tpm.beginBody()
 	}
-	begin := swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/web/passkey/enroll/begin", beginBody, hdr)
+	begin := swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/web/passkey/enroll-key/begin", beginBody, hdr)
 	require.Equal(t, http.StatusOK, begin.Status, "enroll begin: %s", begin)
 	var options json.RawMessage
 	begin.data(t, &options)
 	var registration []byte
-	var err error
 	if a.tpm != nil {
 		registration, err = a.tpm.register(options)
 	} else {
 		registration, err = a.auth.Register(options)
 	}
 	require.NoError(t, err)
-	return swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/web/passkey/enroll/finish", registration, hdr)
+	return swaDo(t, plain, http.MethodPost, a.e.base+"/api/v1/web/passkey/enroll-key/finish", registration, hdr)
 }
 
 // credentialIDs lists the account's registered credentials through the operator.
@@ -838,6 +873,7 @@ func TestSoftwareAuthenticator_PolicyOnJourney(t *testing.T) {
 	e.api.SetSoftwareAuthenticatorTenants([]string{swaTenant})
 	agent := e.newAgent("swa-journey", swaTenant)
 	e.mustSetFlag(agent.username, true)
+	agent.requireApprovedKey(agent.created) // no enrollment link: the key was approved, not a bearer link issued
 
 	enrolled := agent.enroll()
 	require.Equal(t, http.StatusCreated, enrolled.Status, "software enrollment: %s", enrolled)
@@ -922,6 +958,7 @@ func TestSoftwareAuthenticator_RootAgentJourney(t *testing.T) {
 	agent := e.newRootAgent("swa-root-journey")
 	e.mustSetFlag(agent.username, true)
 
+	agent.requireApprovedKey(agent.created)
 	enrolled := agent.enroll()
 	require.Equal(t, http.StatusCreated, enrolled.Status, "software enrollment: %s", enrolled)
 	require.Len(t, agent.credentialIDs(), 1)
@@ -1142,10 +1179,11 @@ func TestSoftwareAuthenticator_RegistrationRefusedOutsideThePolicy(t *testing.T)
 	require.Equal(t, http.StatusCreated, rootControl.enroll().Status, "an eligible root agent account registers")
 
 	// root: the account is root-scope and carries the flag, so its begin requires TPM
-	// material and the registration reaches the policy only with a TPM-held key.
-	refused := func(t *testing.T, username, token string, root bool) {
+	// material and the registration reaches the policy only with a TPM-held key. The
+	// account is created with the agent's enrollment request, so the key is approved and
+	// only the policy stands between the agent and its registration.
+	refused := func(t *testing.T, agent *swaAgent) {
 		t.Helper()
-		agent := e.agentFor(username, token, root)
 		resp := agent.enroll()
 		assert.Equal(t, http.StatusForbidden, resp.Status, "software enrollment: %s", resp)
 		assert.Equal(t, swaSoftwareCode, resp.errCode())
@@ -1159,57 +1197,60 @@ func TestSoftwareAuthenticator_RegistrationRefusedOutsideThePolicy(t *testing.T)
 	}
 
 	t.Run("root-scope account while root_agent_accounts is off, even with the flag set", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{"username": "swa-root-off", "root_scope": true})
+		agent := e.agentFor("swa-root-off", true)
+		resp := agent.createFor(map[string]interface{}{"root_scope": true})
 		require.Equal(t, http.StatusCreated, resp.Status, "%s", resp)
 		e.mustSetFlag("swa-root-off", true) // the setting is on here, so the flag can be set
 		e.api.SetSoftwareAuthenticatorRootAgentAccounts(false)
 		defer e.api.SetSoftwareAuthenticatorRootAgentAccounts(true)
-		refused(t, "swa-root-off", token, true)
+		refused(t, agent)
 		flagRefused(t, "swa-root-off")
 	})
 
 	t.Run("cfgms-admin", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{
-			"username": "cfgms-admin", "root_scope": true, "reset_credentials": true,
-		})
-		require.Equal(t, http.StatusOK, resp.Status, "re-issue the system admin enrollment link: %s", resp)
+		agent := e.agentFor("cfgms-admin", false)
+		resp := agent.createFor(map[string]interface{}{"root_scope": true, "reset_credentials": true})
+		require.Equal(t, http.StatusOK, resp.Status, "re-issue the system admin enrollment with an approved key: %s", resp)
 		flagRefused(t, "cfgms-admin")
-		refused(t, "cfgms-admin", token, false)
+		refused(t, agent)
 	})
 
 	t.Run("account with a bound admin certificate, even with the flag set", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{"username": "swa-root-cert", "root_scope": true})
+		agent := e.agentFor("swa-root-cert", true)
+		resp := agent.createFor(map[string]interface{}{"root_scope": true})
 		require.Equal(t, http.StatusCreated, resp.Status, "%s", resp)
 		e.mustSetFlag("swa-root-cert", true) // no certificate is bound yet
 		_, cert := newAdminMTLSClient(t, e.ctrl, "swa-root-cert")
 		e.bindAdminCert("swa-root-cert", cert)
-		refused(t, "swa-root-cert", token, true)
+		refused(t, agent)
 		flagRefused(t, "swa-root-cert")
 	})
 
 	t.Run("account with an empty tenant", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{"username": "swa-no-tenant"})
+		agent := e.agentFor("swa-no-tenant", false)
+		resp := agent.createFor(map[string]interface{}{})
 		require.Equal(t, http.StatusCreated, resp.Status, "%s", resp)
 		flagRefused(t, "swa-no-tenant")
-		refused(t, "swa-no-tenant", token, false)
+		refused(t, agent)
 	})
 
 	t.Run("account in the root tenant", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{"username": "swa-root-tenant", "tenant_id": swaRootTenant})
+		agent := e.agentFor("swa-root-tenant", false)
+		resp := agent.createFor(map[string]interface{}{"tenant_id": swaRootTenant})
 		require.Equal(t, http.StatusCreated, resp.Status, "%s", resp)
 		flagRefused(t, "swa-root-tenant")
-		refused(t, "swa-root-tenant", token, false)
+		refused(t, agent)
 	})
 
 	t.Run("listed parent does not cover an unlisted child", func(t *testing.T) {
-		token, resp := e.createAccount(map[string]interface{}{"username": "swa-child", "tenant_id": swaChildTenant})
+		agent := e.agentFor("swa-child", false)
+		resp := agent.createFor(map[string]interface{}{"tenant_id": swaChildTenant})
 		require.Equal(t, http.StatusCreated, resp.Status, "%s", resp)
 		e.mustSetFlag("swa-child", true) // the flag may be set ahead of the list
-		refused(t, "swa-child", token, false)
+		refused(t, agent)
 
-		// Listing the child is what admits it.
+		// Listing the child is what admits it. The refusal left the approval in place.
 		e.api.SetSoftwareAuthenticatorTenants([]string{swaTenant, swaChildTenant})
-		agent := &swaAgent{e: e, username: "swa-child", token: token, auth: e.newSoftAuthenticator()}
 		assert.Equal(t, http.StatusCreated, agent.enroll().Status, "the listed child registers")
 	})
 

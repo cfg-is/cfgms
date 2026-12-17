@@ -69,8 +69,13 @@ func newPolicyServer(t *testing.T, listed []string, spec policyAccountSpec) (*Se
 }
 
 // registerRoute runs one full registration ceremony and returns the finish response.
+// link marks the enrollment-link route, which refuses every CFGMS software
+// authenticator and every credential for a flagged account (reasonEnrollmentLink)
+// before the policy is consulted; the policy itself is exercised on the admin route
+// here and on the approved-key route in handlers_webauthn_test.go (TestEnrollKey_*).
 type registerRoute struct {
 	name string
+	link bool
 	run  func(t *testing.T, server *Server, rawToken string, aaguid *[16]byte) *httptest.ResponseRecorder
 }
 
@@ -103,7 +108,7 @@ func creationOptions(t *testing.T, server *Server, username string, begin *httpt
 }
 
 var registerRoutes = []registerRoute{
-	{"admin register route", func(t *testing.T, server *Server, _ string, aaguid *[16]byte) *httptest.ResponseRecorder {
+	{"admin register route", false, func(t *testing.T, server *Server, _ string, aaguid *[16]byte) *httptest.ResponseRecorder {
 		opts := creationOptions(t, server, policyUser, doBegin(t, server, policyUser), func(sd webauthn.SessionData) {
 			injectSession(server, policyUser, sd, 10*time.Minute)
 		})
@@ -111,7 +116,7 @@ var registerRoutes = []registerRoute{
 		require.NoError(t, err)
 		return doFinish(t, server, policyUser, bytes.NewReader(resp))
 	}},
-	{"enrollment-token route", func(t *testing.T, server *Server, rawToken string, aaguid *[16]byte) *httptest.ResponseRecorder {
+	{"enrollment-token route", true, func(t *testing.T, server *Server, rawToken string, aaguid *[16]byte) *httptest.ResponseRecorder {
 		opts := creationOptions(t, server, policyUser, doEnrollBegin(t, server, rawToken), func(sd webauthn.SessionData) {
 			injectEnrollSession(server, rawToken, sd, 10*time.Minute)
 		})
@@ -186,44 +191,52 @@ func TestSoftwareAuthenticatorPermitted_Decision(t *testing.T) {
 	})
 }
 
+// The policy matrix on the admin register route. The enrollment-link route refuses
+// every CFGMS software authenticator before the policy is consulted
+// (TestEnrollmentLink_RefusesAgentEnrollment), so it has no rows here; the same matrix
+// runs on the approved-key route in TestEnrollKey_PolicyGates (handlers_webauthn_test.go).
 func TestSoftwareAuthenticatorPolicy_RefusedAtRegistration(t *testing.T) {
 	tests := []struct {
 		name   string
 		listed []string
 		spec   policyAccountSpec
+		reason string
 	}{
-		{"tenant list empty, flag on", nil, policyAccountSpec{tenantID: "msp-a", flag: true}},
-		{"tenant listed, flag off", []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a"}},
-		{"flag on, tenant not listed", []string{"msp-b"}, policyAccountSpec{tenantID: "msp-a", flag: true}},
-		{"parent listed, child tenant unlisted", []string{"msp-a"}, policyAccountSpec{tenantID: "client-1", flag: true}},
-		{"root-scope account", []string{"msp-a", testRootTenantID}, policyAccountSpec{rootScope: true, flag: true}},
-		{"account in the root tenant", []string{testRootTenantID}, policyAccountSpec{tenantID: testRootTenantID, flag: true}},
+		{"tenant list empty, flag on", nil, policyAccountSpec{tenantID: "msp-a", flag: true}, reasonPolicy},
+		{"tenant listed, flag off", []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a"}, reasonPolicy},
+		{"flag on, tenant not listed", []string{"msp-b"}, policyAccountSpec{tenantID: "msp-a", flag: true}, reasonPolicy},
+		{"parent listed, child tenant unlisted", []string{"msp-a"}, policyAccountSpec{tenantID: "client-1", flag: true}, reasonPolicy},
+		{"root-scope account", []string{"msp-a", testRootTenantID}, policyAccountSpec{rootScope: true, flag: true}, reasonRootAgentSettingOff},
+		{"account in the root tenant", []string{testRootTenantID}, policyAccountSpec{tenantID: testRootTenantID, flag: true}, reasonPolicy},
 	}
-	for _, route := range registerRoutes {
-		for _, tt := range tests {
-			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
-				server, rawToken := newPolicyServer(t, tt.listed, tt.spec)
+	route := registerRoutes[0]
+	require.False(t, route.link)
+	for _, tt := range tests {
+		t.Run(route.name+"/"+tt.name, func(t *testing.T) {
+			server, rawToken := newPolicyServer(t, tt.listed, tt.spec)
 
-				rec := route.run(t, server, rawToken, nil)
-				assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-				assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
+			rec := route.run(t, server, rawToken, nil)
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
 
-				acct, creds := storedState(t, server, tt.spec.tenantID)
-				assert.Zero(t, creds, "nothing is stored on refusal")
-				assert.False(t, acct.EnrollmentLinkRevoked, "a refused registration does not consume the enrollment token")
+			acct, creds := storedState(t, server, tt.spec.tenantID)
+			assert.Zero(t, creds, "nothing is stored on refusal")
+			assert.False(t, acct.EnrollmentLinkRevoked, "a refused registration does not consume the enrollment token")
 
-				details := auditDetailsFor(t, server, policyDeniedAction)
-				assert.Equal(t, acct.ID, details["account_id"])
-				assert.Equal(t, acct.TenantID, details["tenant_id"])
-				assert.Equal(t, hex.EncodeToString(softauthn.AAGUID[:]), details["aaguid"])
-			})
-		}
+			details := auditDetailsFor(t, server, policyDeniedAction)
+			assert.Equal(t, acct.ID, details["account_id"])
+			assert.Equal(t, acct.TenantID, details["tenant_id"])
+			assert.Equal(t, hex.EncodeToString(softauthn.AAGUID[:]), details["aaguid"])
+			assert.Equal(t, tt.reason, details["reason"])
+		})
 	}
 }
 
+// A policy refusal is audited with result denied. It runs on the admin register route:
+// the enrollment-link route refuses before the policy is consulted.
 func TestSoftwareAuthenticatorPolicy_RefusalAuditEventIsDenied(t *testing.T) {
 	server, rawToken := newPolicyServer(t, nil, policyAccountSpec{tenantID: "msp-a", flag: true})
-	rec := registerRoutes[1].run(t, server, rawToken, nil)
+	rec := registerRoutes[0].run(t, server, rawToken, nil)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	require.NoError(t, server.auditManager.Flush(context.Background()))
@@ -234,38 +247,101 @@ func TestSoftwareAuthenticatorPolicy_RefusalAuditEventIsDenied(t *testing.T) {
 	assert.Equal(t, "msp-a", entries[0].TenantID)
 }
 
+// An unresolvable root tenant fails the policy closed on the routes that consult it.
+// The enrollment-link route refuses a software authenticator before the policy is
+// reached (TestEnrollmentLink_RefusesAgentEnrollment), so the policy's 503 is shown on
+// the admin route and on the approved-key route.
 func TestSoftwareAuthenticatorPolicy_UnresolvedRootRefusesRegistration(t *testing.T) {
-	for _, route := range registerRoutes {
-		t.Run(route.name, func(t *testing.T) {
-			server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
-			seedLegacyTopLevelTenant(t, server, "legacy-top")
-			require.Empty(t, server.rootTenantID(context.Background()))
+	t.Run("admin register route", func(t *testing.T) {
+		server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
+		seedLegacyTopLevelTenant(t, server, "legacy-top")
+		require.Empty(t, server.rootTenantID(context.Background()))
 
-			rec := route.run(t, server, rawToken, nil)
-			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		rec := registerRoutes[0].run(t, server, rawToken, nil)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 
-			_, creds := storedState(t, server, "msp-a")
-			assert.Zero(t, creds)
-			details := auditDetailsFor(t, server, policyDeniedAction)
-			assert.Equal(t, "root_tenant_unresolved", details["reason"])
-		})
-	}
+		_, creds := storedState(t, server, "msp-a")
+		assert.Zero(t, creds)
+		details := auditDetailsFor(t, server, policyDeniedAction)
+		assert.Equal(t, "root_tenant_unresolved", details["reason"])
+	})
+	t.Run("approved-key route", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		seedLegacyTopLevelTenant(t, env.server, "legacy-top")
+		require.Empty(t, env.server.rootTenantID(context.Background()))
+
+		rec := env.register()
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		env.requireApprovalKept()
+		details := auditDetailsFor(t, env.server, policyDeniedAction)
+		assert.Equal(t, "root_tenant_unresolved", details["reason"])
+	})
 }
 
+// A permitted account registers a software authenticator on the admin route (and on
+// the approved-key route, TestEnrollKey_PolicyGates). The enrollment-link route refuses
+// it before the policy is consulted (TestEnrollmentLink_RefusesAgentEnrollment).
 func TestSoftwareAuthenticatorPolicy_PermittedRegisters(t *testing.T) {
-	for _, route := range registerRoutes {
-		t.Run(route.name, func(t *testing.T) {
-			server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
+	server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
 
-			rec := route.run(t, server, rawToken, nil)
-			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	rec := registerRoutes[0].run(t, server, rawToken, nil)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
-			acct, creds := storedState(t, server, "msp-a")
-			require.Equal(t, 1, creds)
-			assert.True(t, acct.Credentials[0].isSoftwareAuthenticator())
-			assert.True(t, acct.AllowSoftwareAuthenticator, "the flag survives the credential write")
+	acct, creds := storedState(t, server, "msp-a")
+	require.Equal(t, 1, creds)
+	assert.True(t, acct.Credentials[0].isSoftwareAuthenticator())
+	assert.True(t, acct.AllowSoftwareAuthenticator, "the flag survives the credential write")
+}
+
+// The enrollment-link route never enrolls an agent (Epic #6825): it refuses a CFGMS
+// software authenticator on any account, flagged or not, and any credential on an
+// account whose software-authenticator flag is set. Each refusal answers 403
+// SOFTWARE_AUTHENTICATOR_NOT_ALLOWED, records the registration-denied event with
+// reason enrollment_link, stores nothing and leaves the link outstanding. An ordinary
+// passkey on an unflagged account still registers and consumes the link.
+func TestEnrollmentLink_RefusesAgentEnrollment(t *testing.T) {
+	other := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	link := registerRoutes[1]
+	require.True(t, link.link)
+	refused := []struct {
+		name   string
+		listed []string
+		spec   policyAccountSpec
+		aaguid *[16]byte
+	}{
+		{"software authenticator on a permitted, flagged tenant account", []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true}, nil},
+		{"software authenticator on an unflagged account", []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a"}, nil},
+		{"non-software credential on a flagged account", []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true}, &other},
+	}
+	for _, tt := range refused {
+		t.Run("refused/"+tt.name, func(t *testing.T) {
+			server, rawToken := newPolicyServer(t, tt.listed, tt.spec)
+
+			rec := link.run(t, server, rawToken, tt.aaguid)
+			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
+
+			acct, creds := storedState(t, server, tt.spec.tenantID)
+			assert.Zero(t, creds, "nothing is stored on refusal")
+			assert.False(t, acct.EnrollmentLinkRevoked, "the refusal does not consume the link")
+			assert.True(t, enrollmentLinkOutstanding(acct))
+
+			details := auditDetailsFor(t, server, policyDeniedAction)
+			assert.Equal(t, reasonEnrollmentLink, details["reason"])
+			assert.Equal(t, acct.ID, details["account_id"])
+			assert.Equal(t, "msp-a", details["tenant_id"])
 		})
 	}
+	t.Run("ordinary passkey on an unflagged person account registers", func(t *testing.T) {
+		server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a"})
+
+		rec := link.run(t, server, rawToken, &other)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		acct, creds := storedState(t, server, "msp-a")
+		require.Equal(t, 1, creds)
+		assert.Equal(t, other[:], acct.Credentials[0].AAGUID)
+		assert.True(t, acct.EnrollmentLinkRevoked, "a registration consumes the link")
+	})
 }
 
 // A credential that does not carry the CFGMS AAGUID is outside this policy: it
@@ -301,17 +377,22 @@ func TestAccount_AllowSoftwareAuthenticatorPersists(t *testing.T) {
 }
 
 // A reset re-provisions the account to zero authenticators and must not keep the
-// flag that let it hold a software one.
+// flag that let it hold a software one. A flagged account enrolls only by an
+// enrollment request, so its reset carries one.
 func TestAccount_ResetClearsAllowSoftwareAuthenticator(t *testing.T) {
 	server, _ := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
+	text, parsed := ekRequest(t, aaguidRPID, policyUser)
 
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{
-		Username: policyUser, TenantID: "msp-a", ResetCredentials: true,
+		Username: policyUser, TenantID: "msp-a", ResetCredentials: true, EnrollmentRequest: text,
 	})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	acct, _ := storedState(t, server, "msp-a")
 	assert.False(t, acct.AllowSoftwareAuthenticator)
+	require.NotNil(t, acct.ApprovedKey)
+	assert.Equal(t, parsed.Fingerprint, acct.ApprovedKey.Fingerprint)
+	assert.False(t, enrollmentLinkOutstanding(acct), "the reset mints no link")
 }
 
 func TestSetSoftwareAuthenticatorTenants_ExactMatchAndReplace(t *testing.T) {

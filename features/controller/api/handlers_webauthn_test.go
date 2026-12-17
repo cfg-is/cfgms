@@ -2766,18 +2766,21 @@ func assertSoftwareAuthenticatorDetail(t *testing.T, persisted map[string]interf
 	assert.Equal(t, want, built["software_authenticator"])
 }
 
+// A first-passkey enrollment records the AAGUID. A software authenticator enrolls by an
+// approved key (the enrollment-link route refuses it, TestEnrollmentLink_RefusesAgentEnrollment),
+// on a permitted account (Issue #6140), with packed self attestation.
 func TestPasskeyEnroll_RecordsSoftwareAuthenticatorAAGUID(t *testing.T) {
-	// A software authenticator needs a permitted account (Issue #6140).
-	server, rawToken := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
-	registerViaEnrollment(t, server, rawToken, newSoftAuthenticator(t, nil))
+	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+	server := env.server
+	require.Equal(t, http.StatusCreated, env.register().Code)
 
-	acct, cred := storedCredentialFromStore(t, server, policyUser)
+	acct, cred := storedCredentialFromStore(t, server, env.username)
 	assert.Equal(t, softauthn.AAGUID[:], cred.AAGUID, "AAGUID survives the durable store round trip")
-	assert.Equal(t, "none", cred.AttestationFormat)
+	assert.Equal(t, "packed", cred.AttestationFormat)
 	assert.True(t, cred.isSoftwareAuthenticator())
 	assert.True(t, acct.hasSoftwareCredential())
 
-	rec := doListCredentials(t, server, policyUser)
+	rec := doListCredentials(t, server, env.username)
 	require.Equal(t, http.StatusOK, rec.Code)
 	infos := listCredentialInfos(t, rec)
 	require.Len(t, infos, 1)
@@ -2788,7 +2791,7 @@ func TestPasskeyEnroll_RecordsSoftwareAuthenticatorAAGUID(t *testing.T) {
 
 	details := auditDetailsFor(t, server, "account.passkey_enrolled")
 	assert.Equal(t, hex.EncodeToString(softauthn.AAGUID[:]), details["aaguid"])
-	assert.Equal(t, "none", details["attestation_format"])
+	assert.Equal(t, "packed", details["attestation_format"])
 	assertSoftwareAuthenticatorDetail(t, details, true)
 }
 
@@ -3568,17 +3571,29 @@ func TestEnrollKey_SecondBeginWithOtherNonceKeepsFirstCeremony(t *testing.T) {
 }
 
 // The policy gates are those of the link route, and a refusal leaves the approval.
+// The software-authenticator policy matrix on the approved-key route: every refused
+// shape of TestSoftwareAuthenticatorPolicy_RefusedAtRegistration (admin route) and the
+// reason each is audited with. The enrollment-link route refuses a software
+// authenticator before the policy (TestEnrollmentLink_RefusesAgentEnrollment). A
+// root-scope account carrying the flag is a root agent, whose registration needs a
+// TPM: its setting-off refusal on this route is TestRootAgentRegistration_ApprovedKey_SettingOff
+// (tpm_attestation_sim_linux_test.go). The root-scope row here has no flag, so the
+// ceremony reaches the policy without a TPM; the root-agent setting decides it before
+// the flag or the tenant list is read.
 func TestEnrollKey_PolicyGates(t *testing.T) {
 	refused := []struct {
-		name string
-		spec enrollKeySpec
+		name   string
+		spec   enrollKeySpec
+		reason string
 	}{
-		{"account flag off", enrollKeySpec{tenantID: "msp-a", listed: []string{"msp-a"}}},
-		{"tenant not listed", enrollKeySpec{tenantID: "msp-a", flag: true, listed: []string{"msp-b"}}},
-		{"tenant list empty", enrollKeySpec{tenantID: "msp-a", flag: true}},
-		{"account in the root tenant", enrollKeySpec{tenantID: testRootTenantID, flag: true, listed: []string{testRootTenantID}}},
-		{"empty tenant", enrollKeySpec{flag: true, listed: []string{"msp-a"}}},
-		{"root scope without the agent flag", enrollKeySpec{rootScope: true, rootAgent: true, listed: []string{"msp-a"}}},
+		{"account flag off", enrollKeySpec{tenantID: "msp-a", listed: []string{"msp-a"}}, reasonPolicy},
+		{"tenant not listed", enrollKeySpec{tenantID: "msp-a", flag: true, listed: []string{"msp-b"}}, reasonPolicy},
+		{"tenant list empty", enrollKeySpec{tenantID: "msp-a", flag: true}, reasonPolicy},
+		{"parent tenant listed, child tenant unlisted", enrollKeySpec{tenantID: "client-1", flag: true, listed: []string{"msp-a"}}, reasonPolicy},
+		{"account in the root tenant", enrollKeySpec{tenantID: testRootTenantID, flag: true, listed: []string{testRootTenantID}}, reasonPolicy},
+		{"empty tenant", enrollKeySpec{flag: true, listed: []string{"msp-a"}}, reasonPolicy},
+		{"root-scope account, tenant list naming the root tenant", enrollKeySpec{rootScope: true, listed: []string{"msp-a", testRootTenantID}}, reasonRootAgentSettingOff},
+		{"root scope without the agent flag", enrollKeySpec{rootScope: true, rootAgent: true, listed: []string{"msp-a"}}, reasonRootAgentFlagUnset},
 	}
 	for _, tt := range refused {
 		t.Run("refused/"+tt.name, func(t *testing.T) {
@@ -3589,6 +3604,7 @@ func TestEnrollKey_PolicyGates(t *testing.T) {
 			env.requireApprovalKept()
 			details := auditDetailsFor(t, env.server, policyDeniedAction)
 			assert.Equal(t, hex.EncodeToString(softauthn.AAGUID[:]), details["aaguid"])
+			assert.Equal(t, tt.reason, details["reason"])
 		})
 	}
 	t.Run("permitted", func(t *testing.T) {
@@ -3800,7 +3816,9 @@ func TestEnrollKey_CredentialAddedElsewhereWithdrawsApproval(t *testing.T) {
 	t.Run("enrollment link route", func(t *testing.T) {
 		// The create path never writes a link beside an approval; a record that holds
 		// both anyway (an older node, a direct store write) still loses the approval.
-		env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
+		// The account is unflagged: the link route never enrolls a flagged account
+		// (TestEnrollmentLink_RefusesAgentEnrollment), and a person's passkey registers.
+		env := newEnrollKeyEnv(t, enrollKeySpec{tenantID: "msp-a", listed: []string{"msp-a"}})
 		raw, hash, err := mintEnrollmentToken()
 		require.NoError(t, err)
 		acct := env.stored()

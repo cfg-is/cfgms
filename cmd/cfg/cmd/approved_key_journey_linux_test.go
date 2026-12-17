@@ -461,6 +461,51 @@ func noLinkOrToken(t *testing.T, what, out string) {
 	}
 }
 
+// accountDetail returns the controller's GET /api/v1/accounts/{username} data, which
+// carries the software-authenticator flag (allow_software_authenticator).
+func (c *journeyController) accountDetail(t *testing.T, username string) map[string]any {
+	t.Helper()
+	raw := c.adminCall(http.MethodGet, "/api/v1/accounts/"+username, nil, http.StatusOK)
+	var env struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &env))
+	return env.Data
+}
+
+// agentWorkflowList runs `cfg --authenticator <name> workflow list --url <controller>`
+// on the agent host: the agent signs in with its software authenticator and runs a
+// permitted command. workflow list requires --url; with --authenticator it must equal
+// the bound URL.
+func (c *journeyController) agentWorkflowList(t *testing.T, name string) (captured, error) {
+	t.Helper()
+	bundlePath, noBundle = "", false
+	origWorkflowURL := workflowURL
+	t.Cleanup(func() { workflowURL = origWorkflowURL })
+	ran, err := runRoot(t, "--authenticator", name, "workflow", "list", "--url", c.base)
+	authenticatorSelection = ""
+	return ran, err
+}
+
+// agentReadsWorkflows asserts that the agent, signed in with the authenticator name,
+// lists its tenant's workflow.
+func (c *journeyController) agentReadsWorkflows(t *testing.T, name string) {
+	t.Helper()
+	ran, err := c.agentWorkflowList(t, name)
+	require.NoError(t, err, "cfg --authenticator %s workflow list: %s", name, ran.all())
+	assert.Contains(t, ran.stdout, "NAME")
+	assert.Contains(t, ran.stdout, journeyWorkflow, "the agent reads its tenant's workflow")
+	assert.Contains(t, ran.stdout, "1.0.0")
+}
+
+// requestToFile runs `cfg authenticator request <name> --account <account> --output
+// <file>` on the agent host and returns the file and the fingerprint it printed.
+func requestToFile(t *testing.T, name, account string) (file, fingerprint string) {
+	t.Helper()
+	file = filepath.Join(t.TempDir(), name+".enroll-request")
+	return file, requestFingerprint(t, runAgent(t, "request", name, "--account", account, "--output", file))
+}
+
 // setupJourney prepares cfg and the controller for an agent enrollment journey: cfg's
 // environment and flags restored after the test, the administrator's browser answering
 // the presence relay, the agent host's credential store in a temporary directory, and
@@ -587,19 +632,8 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	rec, err = loadAuthenticatorRecord(context.Background(), store, journeyAgent)
 	require.NoError(t, err)
 	assert.True(t, rec.Registered, "the record is registered")
-	var creds struct {
-		Credentials []struct {
-			ID string `json:"id"`
-		} `json:"credentials"`
-	}
-	raw := c.adminCall(http.MethodGet, "/api/v1/accounts/"+journeyAgent+"/webauthn/credentials", nil, http.StatusOK)
-	var env struct {
-		Data json.RawMessage `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(raw, &env))
-	require.NoError(t, json.Unmarshal(env.Data, &creds))
-	require.Len(t, creds.Credentials, 1, "the account holds the enrolled credential")
-	assert.Equal(t, base64.RawURLEncoding.EncodeToString(rec.CredentialID), creds.Credentials[0].ID)
+	assert.Equal(t, []string{base64.RawURLEncoding.EncodeToString(rec.CredentialID)}, c.accountCredentialIDs(t, journeyAgent),
+		"the account holds the enrolled credential")
 
 	t.Run("the approval is consumed", func(t *testing.T) {
 		assert.NotContains(t, c.accountGet(t, journeyAgent), "enrollment_key", "no approved key is pending")
@@ -615,17 +649,119 @@ func TestSoftwareAuthenticator_ApprovedKeyJourney(t *testing.T) {
 	})
 
 	// 6. Agent host: sign in with the software authenticator and run a permitted command.
-	// workflow list requires --url; with --authenticator it must equal the bound URL.
-	bundlePath, noBundle = "", false
-	origWorkflowURL := workflowURL
-	t.Cleanup(func() { workflowURL = origWorkflowURL })
-	ran, err := runRoot(t, "--authenticator", journeyAgent, "workflow", "list", "--url", c.base)
-	authenticatorSelection = ""
-	require.NoError(t, err, "cfg --authenticator workflow list: %s", ran.all())
-	assert.Contains(t, ran.stdout, "NAME")
-	assert.Contains(t, ran.stdout, journeyWorkflow, "the agent reads its tenant's workflow")
-	assert.Contains(t, ran.stdout, "1.0.0")
+	c.agentReadsWorkflows(t, journeyAgent)
 	assert.Len(t, c.credentialAudit(t, "account.passkey_enrolled", rec.CredentialID), 1, "the enrollment is audited")
 	assert.Len(t, c.credentialAudit(t, "web.passkey.login.success", rec.CredentialID), 1,
 		"the command ran on a passkey login of the software authenticator")
+}
+
+// TestSoftwareAuthenticator_ApprovedKeyReKeyJourney re-keys an enrolled agent account
+// exactly as docs/administration/agent-onboarding.md says (a lost key, a new host): a
+// new authenticator and its request on the agent host, the administrator's
+// `cfg account create --enrollment-request-file <file> --reset-credentials`, the flag set
+// again by a root-scope operator (the reset cleared it), and `cfg authenticator enroll`.
+// No step issues or prints an enrollment link. It also proves the order the docs give:
+// enroll before the flag is set again is refused by the policy. And the person-account
+// reset, `cfg account update --reset-credentials`, is refused for the agent account.
+func TestSoftwareAuthenticator_ApprovedKeyReKeyJourney(t *testing.T) {
+	const newAuth = journeyAgent + "-rekey"
+	c := startJourneyController(t)
+	c.setupJourney(t)
+	store, err := newCredentialStore()
+	require.NoError(t, err)
+
+	// The agent is enrolled the documented way, and works.
+	c.createAgentAuthenticator(t, journeyAgent)
+	reqFile, _ := requestToFile(t, journeyAgent, journeyAgent)
+	_, stderr, err := c.runAdmin(t, "account", "create", "--username", journeyAgent, "--tenant-id", journeyTenant,
+		"--permission", journeyAgentPermissions[0], "--permission", journeyAgentPermissions[1], "--enrollment-request-file", reqFile)
+	require.NoError(t, err, "account create: %s", stderr)
+	_, stderr, err = c.runAdmin(t, "account", "software-authenticator", journeyAgent, "--enabled=true")
+	require.NoError(t, err, "account software-authenticator: %s", stderr)
+	runAgent(t, "enroll", journeyAgent)
+	oldRec, err := loadAuthenticatorRecord(context.Background(), store, journeyAgent)
+	require.NoError(t, err)
+	oldID := base64.RawURLEncoding.EncodeToString(oldRec.CredentialID)
+	require.Equal(t, []string{oldID}, c.accountCredentialIDs(t, journeyAgent))
+	c.agentReadsWorkflows(t, journeyAgent)
+
+	// 1. Agent host: a new authenticator and its enrollment request.
+	c.createAgentAuthenticator(t, newAuth)
+	reqFile, newFP := requestToFile(t, newAuth, journeyAgent)
+
+	// 2. Administrator: approve the new key, removing the account's passkeys (tap).
+	tapsBefore := len(c.tapped())
+	stdout, stderr, err := c.runAdmin(t, "account", "create", "--username", journeyAgent,
+		"--enrollment-request-file", reqFile, "--reset-credentials")
+	require.NoError(t, err, "account create --reset-credentials: %s", stderr)
+	assert.Contains(t, stdout, "key fingerprint: "+newFP, "cfg shows the administrator the new key's fingerprint")
+	assert.Contains(t, stdout, "Approved key fingerprint: "+newFP, "the controller approved the new key")
+	assert.Contains(t, stdout, "No enrollment link was issued")
+	assert.Contains(t, stdout, "A credential reset clears the account's software-authenticator flag; if it was set,")
+	assert.Contains(t, stdout, "cfg account software-authenticator "+journeyAgent+" --enabled=true")
+	noLinkOrToken(t, "re-key account create stdout", stdout)
+	noLinkOrToken(t, "re-key account create stderr", stderr)
+	detail := c.accountDetail(t, journeyAgent)
+	assert.Equal(t, false, detail["allow_software_authenticator"], "the reset cleared the flag")
+	assert.Equal(t, false, detail["has_outstanding_enrollment_link"], "no link was minted")
+	assert.Equal(t, journeyTenant, detail["tenant_id"], "the re-key keeps the account's tenant")
+	assert.ElementsMatch(t, journeyAgentPermissions, detail["permissions"], "the re-key keeps the account's permissions")
+	key, ok := detail["enrollment_key"].(map[string]any)
+	require.True(t, ok, "the account holds the new approved key: %v", detail)
+	assert.Equal(t, newFP, key["fingerprint"])
+	assert.Empty(t, c.accountCredentialIDs(t, journeyAgent), "the reset removed the old passkey")
+
+	// Enroll before the flag is set again: the policy refuses it, and the approval stays.
+	out, err := runAuthenticatorWithEnrollment(t, "enroll", newAuth)
+	require.Error(t, err, out)
+	assert.Contains(t, err.Error(), "SOFTWARE_AUTHENTICATOR_NOT_ALLOWED", "the flag is part of the policy")
+	newRec, err := loadAuthenticatorRecord(context.Background(), store, newAuth)
+	require.NoError(t, err)
+	assert.False(t, newRec.Registered, "a refused enroll registers nothing")
+	assert.Contains(t, c.accountGet(t, journeyAgent), "enrollment_key", "a refused enroll does not use up the approval")
+
+	// 3. Root-scope operator: the flag again (tap).
+	stdout, stderr, err = c.runAdmin(t, "account", "software-authenticator", journeyAgent, "--enabled=true")
+	require.NoError(t, err, "account software-authenticator: %s", stderr)
+	assert.Contains(t, stdout, "Software authenticator enabled for account: "+journeyAgent)
+
+	// 4. Agent host: enroll the new authenticator in a live ceremony, with no link.
+	out = runAgent(t, "enroll", newAuth)
+	assert.Contains(t, out, fmt.Sprintf("Authenticator %q enrolled", newAuth))
+	noLinkOrToken(t, "enroll output", out)
+	newRec, err = loadAuthenticatorRecord(context.Background(), store, newAuth)
+	require.NoError(t, err)
+	assert.True(t, newRec.Registered)
+	newID := base64.RawURLEncoding.EncodeToString(newRec.CredentialID)
+	assert.Equal(t, []string{newID}, c.accountCredentialIDs(t, journeyAgent), "only the new key is on the account")
+
+	// The agent signs in with the new authenticator and runs a permitted command; the old
+	// one no longer works.
+	c.agentReadsWorkflows(t, newAuth)
+	assert.Len(t, c.credentialAudit(t, "web.passkey.login.success", newRec.CredentialID), 1,
+		"the command ran on a passkey login of the new authenticator")
+	ran, err := c.agentWorkflowList(t, journeyAgent)
+	require.Error(t, err, "the old authenticator is refused: %s", ran.all())
+	assert.Contains(t, err.Error(), "authenticator login failed", "its session ended with the reset and its passkey is gone")
+	assert.NotContains(t, ran.stdout, journeyWorkflow, "the old authenticator reads nothing")
+
+	assert.Equal(t, []string{
+		"account:create POST /api/v1/accounts",
+		"account:set-software-authenticator PUT /api/v1/accounts/" + journeyAgent + "/software-authenticator",
+	}, c.sameHostTaps(t, tapsBefore), "the re-key and the flag were each approved with a tap")
+
+	// The person-account reset is refused for the agent account and changes nothing.
+	t.Run("account update --reset-credentials is refused", func(t *testing.T) {
+		stdout, stderr, err := c.runAdmin(t, "account", "update", journeyAgent, "--reset-credentials")
+		require.Error(t, err, "update --reset-credentials on an agent account: %s", stdout)
+		assert.Contains(t, err.Error(), "ENROLLMENT_REQUEST_REQUIRED")
+		assert.Contains(t, err.Error(), "cfg account create --username "+journeyAgent+" --enrollment-request-file <file> --reset-credentials")
+		noLinkOrToken(t, "refused update stdout", stdout)
+		noLinkOrToken(t, "refused update stderr", stderr)
+		assert.Equal(t, []string{newID}, c.accountCredentialIDs(t, journeyAgent), "the refusal removed nothing")
+		detail := c.accountDetail(t, journeyAgent)
+		assert.Equal(t, true, detail["allow_software_authenticator"], "the refusal left the flag set")
+		assert.Equal(t, false, detail["has_outstanding_enrollment_link"], "the refusal minted no link")
+		c.agentReadsWorkflows(t, newAuth)
+	})
 }
