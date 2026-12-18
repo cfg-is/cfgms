@@ -62,7 +62,7 @@ func duplicationReplayCmd(args []string, stdout, stderr io.Writer) int {
 }
 
 // duplicationReplay replays all three duplication rules over the last N
-// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default develop), each measured as parent -> commit through
+// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default main), each measured as parent -> commit through
 // the same measureDuplication and gate.Evaluate path the check verb uses.
 func duplicationReplay(o duplicationReplayOptions, stdout, stderr *printer) int {
 	fail := func(err error) int {

@@ -112,7 +112,8 @@ func TestMergeBaseFailsClosed(t *testing.T) {
 // TestMergeBaseFollowsBaseBranchSetting builds a repo whose base branch is
 // main (no develop ref anywhere) and checks MergeBase measures against main
 // when CFGMS_BASE_BRANCH=main, prefers origin/main over a local main, and
-// fails naming origin/develop when the setting is unset.
+// measures against main too when the setting is unset (main is the default).
+// With a develop default the unset case would fail: no develop ref exists.
 func TestMergeBaseFollowsBaseBranchSetting(t *testing.T) {
 	root := t.TempDir()
 	runGit(t, root, "init", "-q", "-b", "main")
@@ -149,15 +150,19 @@ func TestMergeBaseFollowsBaseBranchSetting(t *testing.T) {
 
 	t.Run("setting unset", func(t *testing.T) {
 		unsetBaseBranch(t)
-		_, err := MergeBase(root)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "origin/develop")
+		// origin/main is absent here (the subtest above deletes it in its
+		// cleanup), so the default resolves through the local main branch.
+		runGit(t, root, "update-ref", "-d", "refs/remotes/origin/main")
+		mb, err := MergeBase(root)
+		require.NoError(t, err)
+		assert.Equal(t, mainSHA, mb)
 	})
 }
 
 // TestGitBaseCommitFollowsBaseBranchSetting checks report's base_commit reads
 // origin/<CFGMS_BASE_BRANCH>: with main set it is origin/main's SHA, and with
-// the setting unset (origin/develop absent) it is unknown.
+// the setting unset it is origin/main's SHA too (main is the default; the
+// fixture has no origin/develop, so a develop default would give unknown).
 func TestGitBaseCommitFollowsBaseBranchSetting(t *testing.T) {
 	root := t.TempDir()
 	runGit(t, root, "init", "-q", "-b", "main")
@@ -175,7 +180,7 @@ func TestGitBaseCommitFollowsBaseBranchSetting(t *testing.T) {
 	unsetBaseBranch(t)
 	got, err = gitBaseCommit(root)
 	require.NoError(t, err)
-	assert.Equal(t, "unknown", got)
+	assert.Equal(t, sha, got)
 }
 
 // TestBaseBranchRefusesInvalidValue checks that a CFGMS_BASE_BRANCH that is
@@ -201,12 +206,18 @@ func TestBaseBranchRefusesInvalidValue(t *testing.T) {
 	}
 }
 
-// TestBaseBranchAcceptsPlainNames checks the default and accepted values.
+// TestBaseBranchAcceptsPlainNames checks the default (main) and that each
+// accepted value, develop included, is returned as set.
 func TestBaseBranchAcceptsPlainNames(t *testing.T) {
 	unsetBaseBranch(t)
 	b, err := BaseBranch()
 	require.NoError(t, err)
-	assert.Equal(t, "develop", b)
+	assert.Equal(t, "main", b)
+	// Set but empty takes the default too.
+	t.Setenv(baseBranchEnv, "")
+	b, err = BaseBranch()
+	require.NoError(t, err)
+	assert.Equal(t, "main", b)
 	for _, v := range []string{"main", "develop", "release/v1.2", "a_b-c.d", strings.Repeat("a", 100)} {
 		t.Setenv(baseBranchEnv, v)
 		b, err := BaseBranch()

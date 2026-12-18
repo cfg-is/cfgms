@@ -42,7 +42,7 @@ type replayResult struct {
 }
 
 // replayCmd replays gate rule 3 (and lists rules 1 and 2) against the last N
-// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default develop), each measured as parent -> commit through
+// first-parent commits of the base branch (CFGMS_BASE_BRANCH, default main), each measured as parent -> commit through
 // the same analyzer and gate.Evaluate path the check subcommand uses. The
 // partition check is deliberately not applied: old trees predate the manifest.
 func replayCmd(args []string, stdout, stderr io.Writer) int {
