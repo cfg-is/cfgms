@@ -103,20 +103,28 @@ type tpmtFixture struct {
 	// deviceKey is the device key of the cfg --authenticator process: its software
 	// credential's login must prove it (ADR-014 Amendment 1, A1.1).
 	deviceKey *ecdsa.PrivateKey
+	// username is the root agent account's name.
+	username string
 }
 
 func newTPMTFixture(t *testing.T, route tpmtRoute) *tpmtFixture {
 	t.Helper()
+	return newTPMTFixtureFor(t, route, rootAgentSpec{username: tpmtAgent, flag: true})
+}
+
+// newTPMTFixtureFor is newTPMTFixture for the root agent account shaped by spec.
+func newTPMTFixtureFor(t *testing.T, route tpmtRoute, spec rootAgentSpec) *tpmtFixture {
+	t.Helper()
 	// The root-agent setting is on: the requirement does not depend on it, but the
 	// registration policy that runs after the attestation check does.
-	server, token := newRootAgentPolicyServer(t, true, rootAgentSpec{username: tpmtAgent, flag: true})
+	server, token := newRootAgentPolicyServer(t, true, spec)
 	tpm := tpmkeytest.Start(t, tpmkeytest.Options{})
 	pool := x509.NewCertPool()
 	pool.AddCert(tpm.CA)
 	server.SetRootAgentTPMRoots(pool)
 	prepared, err := tpmkey.Prepare(tpm)
 	require.NoError(t, err)
-	return &tpmtFixture{t: t, route: route, server: server, token: token, tpm: tpm, prepared: prepared}
+	return &tpmtFixture{t: t, route: route, server: server, token: token, tpm: tpm, prepared: prepared, username: spec.username}
 }
 
 // beginBody is the begin request body a correct client sends.
@@ -245,7 +253,7 @@ func (f *tpmtFixture) login(auth *softauthn.Authenticator) *httptest.ResponseRec
 }
 
 func (f *tpmtFixture) credentialCount() int {
-	return rootAgentCredentialCount(f.t, f.server, tpmtAgent)
+	return rootAgentCredentialCount(f.t, f.server, f.username)
 }
 
 // auditEvents returns the recorded events for action.
@@ -510,7 +518,13 @@ type tpmtApproved struct {
 // enrollment link (an account never holds both).
 func newTPMTApproved(t *testing.T) *tpmtApproved {
 	t.Helper()
-	f := newTPMTFixture(t, tpmtRoutes[1])
+	return newTPMTApprovedFor(t, rootAgentSpec{username: tpmtAgent, flag: true})
+}
+
+// newTPMTApprovedFor is newTPMTApproved for the root agent account shaped by spec.
+func newTPMTApprovedFor(t *testing.T, spec rootAgentSpec) *tpmtApproved {
+	t.Helper()
+	f := newTPMTFixtureFor(t, tpmtRoutes[1], spec)
 	ctx := context.Background()
 
 	blobs, _, err := tpmkey.Create(f.tpm)
@@ -520,11 +534,11 @@ func newTPMTApproved(t *testing.T) *tpmtApproved {
 	credID := make([]byte, 32)
 	_, err = rand.Read(credID)
 	require.NoError(t, err)
-	_, enrollReq, err := softauthn.NewEnrollmentRequest(signer, aaguidRPID, tpmtAgent,
+	_, enrollReq, err := softauthn.NewEnrollmentRequest(signer, aaguidRPID, spec.username,
 		softauthn.EnrollmentScope{RootScope: true}, credID)
 	require.NoError(t, err)
 
-	acct, err := f.server.loadAccountFromStore(ctx, tpmtAgent, "")
+	acct, err := f.server.loadAccountFromStore(ctx, spec.username, "")
 	require.NoError(t, err)
 	acct.EnrollmentLinkHash, acct.EnrollmentLinkExpiresAt = "", time.Time{}
 	acct.ApprovedKey = newApprovedEnrollmentKey(enrollReq, "admin-id", time.Now(), time.Hour)
@@ -540,7 +554,7 @@ func newTPMTApproved(t *testing.T) *tpmtApproved {
 // post calls handler with the three approved-key enrollment headers.
 func (a *tpmtApproved) post(handler http.HandlerFunc, body []byte) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/passkey/enroll-key/x", bytes.NewReader(body))
-	req.Header.Set(enrollmentAccountHeader, tpmtAgent)
+	req.Header.Set(enrollmentAccountHeader, a.username)
 	req.Header.Set(enrollmentCredentialHeader, base64.RawURLEncoding.EncodeToString(a.credID))
 	req.Header.Set(enrollmentCeremonyHeader, base64.RawURLEncoding.EncodeToString(a.nonceRaw))
 	rec := httptest.NewRecorder()
@@ -605,7 +619,7 @@ func (f *tpmtFixture) requireEKRecorded(cred WebAuthnCredential) {
 // requireApprovalKept asserts nothing was stored and the approval stands.
 func (a *tpmtApproved) requireApprovalKept() {
 	a.t.Helper()
-	stored, err := a.server.loadAccountFromStore(context.Background(), tpmtAgent, "")
+	stored, err := a.server.loadAccountFromStore(context.Background(), a.username, "")
 	require.NoError(a.t, err)
 	assert.Empty(a.t, stored.Credentials, "nothing is stored on refusal")
 	require.NotNil(a.t, stored.ApprovedKey, "a refusal leaves the approval in place")
@@ -701,4 +715,70 @@ func TestRootAgentRegistration_ApprovedKey_OtherTPMKey(t *testing.T) {
 	require.NoError(t, err)
 	ok := a.register(a.blobs)
 	require.Equal(t, http.StatusCreated, ok.Code, ok.Body.String())
+}
+
+// Epic #6825: the excluded root-agent account shapes are refused on the approved-key
+// route with the full TPM ceremony. The cfgms-admin account and an account with a bound
+// admin certificate are refused by the registration policy after a verified TPM
+// attestation. An account holding a non-software credential is refused before the
+// policy step, because an approval only authorizes an account with no credential: begin
+// answers 401, and a credential that appears between begin and finish gets 409
+// ALREADY_ENROLLED from the enrollment preconditions.
+func TestRootAgentRegistration_ApprovedKey_ExcludedShapes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		spec   rootAgentSpec
+		reason string
+	}{
+		{"cfgms-admin system account", rootAgentSpec{username: systemAdminAccountName, flag: true}, reasonRootAgentSystemAdmin},
+		{"bound admin certificate", rootAgentSpec{username: tpmtAgent, flag: true, cert: true}, reasonRootAgentCertBound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newTPMTApprovedFor(t, tt.spec)
+			rec := a.register(a.blobs)
+			a.requireRefused(rec, http.StatusForbidden, errCodeSoftwareAuthenticatorNotAllowed,
+				registrationDeniedAction, tt.reason)
+			assert.Len(t, tpmtAuditEvents(t, a.server, registrationDeniedAction), 1, "one refusal, one record")
+			a.requireApprovalKept()
+		})
+	}
+
+	// requireHumanCredentialOnly asserts the account holds exactly the one non-software
+	// credential and the approval is still stored.
+	requireHumanCredentialOnly := func(a *tpmtApproved) {
+		t.Helper()
+		stored, err := a.server.loadAccountFromStore(context.Background(), a.username, "")
+		require.NoError(t, err)
+		require.Len(t, stored.Credentials, 1)
+		assert.Equal(t, enrollKeyHumanCredential().ID, stored.Credentials[0].ID)
+		require.NotNil(t, stored.ApprovedKey, "a refusal leaves the approval in place")
+		assert.Equal(t, a.credID, stored.ApprovedKey.CredentialID)
+		assert.Empty(t, tpmtAuditEvents(t, a.server, registrationDeniedAction), "the policy step never ran")
+	}
+
+	t.Run("account holding a non-software credential", func(t *testing.T) {
+		a := newTPMTApprovedFor(t, rootAgentSpec{username: tpmtAgent, flag: true, human: true})
+		rec := a.post(a.server.handleEnrollKeyBegin, a.beginBody())
+		require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, rec.Body.Bytes()))
+		requireHumanCredentialOnly(a)
+	})
+
+	t.Run("credential added between begin and finish", func(t *testing.T) {
+		a := newTPMTApproved(t)
+		options := a.beginApproved()
+		body := a.answer(options, a.blobs)
+
+		ctx := context.Background()
+		current, err := a.server.loadAccountFromStore(ctx, tpmtAgent, "")
+		require.NoError(t, err)
+		current.Credentials = append(current.Credentials, enrollKeyHumanCredential())
+		require.NoError(t, a.server.persistAccount(ctx, current, "test"))
+		dropAccountCache(a.server)
+
+		rec := a.post(a.server.handleEnrollKeyFinish, body)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Equal(t, "ALREADY_ENROLLED", errCode(t, rec.Body.Bytes()))
+		requireHumanCredentialOnly(a)
+	})
 }

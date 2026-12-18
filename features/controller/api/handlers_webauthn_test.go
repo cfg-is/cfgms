@@ -2910,6 +2910,12 @@ type enrollKeySpec struct {
 	disabled  bool
 	listed    []string
 	rootAgent bool // the root_agent_accounts setting
+	// username overrides the default account name "approved-agent".
+	username string
+	// certBound gives the account a bound admin certificate.
+	certBound bool
+	// humanCredential gives the account a non-software (hardware) credential.
+	humanCredential bool
 }
 
 // permittedEnrollKeySpec is the spec of an account the software-authenticator policy permits.
@@ -2935,6 +2941,9 @@ func newEnrollKeyEnv(t *testing.T, spec enrollKeySpec) *enrollKeyEnv {
 	require.NoError(t, err)
 	env := &enrollKeyEnv{t: t, server: server, key: key, credID: credID, username: "approved-agent", tenantID: spec.tenantID,
 		rootScope: spec.rootScope}
+	if spec.username != "" {
+		env.username = spec.username
+	}
 	env.addAccount(env.username, spec)
 	return env
 }
@@ -2958,6 +2967,12 @@ func (e *enrollKeyEnv) addAccount(username string, spec enrollKeySpec) {
 		RootScope: spec.rootScope, Disabled: spec.disabled, AllowSoftwareAuthenticator: spec.flag,
 		CreatedAt:   time.Now().UTC(),
 		ApprovedKey: newApprovedEnrollmentKey(req, "admin-id", time.Now(), time.Hour),
+	}
+	if spec.certBound {
+		acct.CertBindings = []CertBinding{{Serial: "4242", Fingerprint: "fp"}}
+	}
+	if spec.humanCredential {
+		acct.Credentials = []WebAuthnCredential{enrollKeyHumanCredential()}
 	}
 	require.NoError(e.t, e.server.persistAccount(context.Background(), acct, "test"))
 	dropAccountCache(e.server)
@@ -3692,6 +3707,135 @@ func TestEnrollKey_RootAgentAccount(t *testing.T) {
 			assert.Equal(t, true, details[auditKeyRootScope])
 		})
 	}
+}
+
+// enrollKeyHumanCredential is a non-software (hardware) credential: a zero AAGUID.
+func enrollKeyHumanCredential() WebAuthnCredential {
+	return WebAuthnCredential{
+		ID: []byte("human-credential"), PublicKey: []byte("pk"), Label: "hardware",
+		AAGUID: make([]byte, 16),
+	}
+}
+
+// verifiedCredential starts a registration for the stored account the way the begin
+// handler does (without the TPM material), answers it with the agent's packed self
+// attestation, and runs the route's finishRegistration over it. It returns the stored
+// account and the verified credential, ready for completeEnrollKey.
+func (e *enrollKeyEnv) verifiedCredential() (*account, *WebAuthnCredential) {
+	e.t.Helper()
+	acct := e.stored()
+	creation, session, err := e.server.getWebAuthn().BeginRegistration(buildWebauthnUser(acct),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			UserVerification:   protocol.VerificationRequired,
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+		}))
+	require.NoError(e.t, err)
+	raw, err := json.Marshal(creation)
+	require.NoError(e.t, err)
+	nonce := enrollKeyNonce(e.t)
+	pending := &webAuthnPendingSession{data: *session, expires: time.Now().Add(time.Minute), binding: acct.ID}
+	e.server.passkeyEnrollKeySessions.Store(e.pendingKey(nonce), pending)
+	resp, err := e.authenticatorWith(e.key, nil).Register(raw)
+	require.NoError(e.t, err)
+
+	rec := httptest.NewRecorder()
+	stored, ok := e.server.finishRegistration(rec, e.request(enrollKeyFinishPath, nonce, resp),
+		e.server.getWebAuthn(), acct, pending)
+	require.True(e.t, ok, "the registration verifies: %s", rec.Body.String())
+	return acct, stored
+}
+
+// Epic #6825: the excluded root-agent account shapes are refused on the approved-key
+// route; the non-software-credential shape is refused before the policy step, as on the
+// link route, because an approval only authorizes an account with no credential.
+func TestEnrollKey_ExcludedRootAgentShapes(t *testing.T) {
+	rootAgent := func(mutate func(*enrollKeySpec)) enrollKeySpec {
+		spec := enrollKeySpec{rootScope: true, flag: true, rootAgent: true}
+		mutate(&spec)
+		return spec
+	}
+
+	// The full TPM ceremony for these shapes is
+	// TestRootAgentRegistration_ApprovedKey_ExcludedShapes in
+	// tpm_attestation_sim_linux_test.go; it needs the software TPM (linux and cgo only).
+	// Here the handler path stops at the TPM requirement, so the policy step of the
+	// route is driven directly with a verified credential.
+	policyShapes := []struct {
+		name   string
+		spec   enrollKeySpec
+		reason string
+	}{
+		{"cfgms-admin system account", rootAgent(func(s *enrollKeySpec) { s.username = systemAdminAccountName }),
+			reasonRootAgentSystemAdmin},
+		{"bound admin certificate", rootAgent(func(s *enrollKeySpec) { s.certBound = true }),
+			reasonRootAgentCertBound},
+	}
+	for _, tt := range policyShapes {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newEnrollKeyEnv(t, tt.spec)
+
+			begin := env.begin(enrollKeyNonce(t))
+			require.Equal(t, http.StatusBadRequest, begin.Code, begin.Body.String())
+			assert.Equal(t, errCodeTPMAttestationRequired, errCode(t, begin.Body.Bytes()))
+			env.requireApprovalKept()
+
+			acct, cred := env.verifiedCredential()
+			rec := httptest.NewRecorder()
+			env.server.completeEnrollKey(rec, env.request(enrollKeyFinishPath, enrollKeyNonce(t), nil),
+				acct, env.credID, cred)
+			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			assert.Equal(t, errCodeSoftwareAuthenticatorNotAllowed, errCode(t, rec.Body.Bytes()))
+			env.requireApprovalKept()
+			details := auditDetailsFor(t, env.server, policyDeniedAction)
+			assert.Equal(t, tt.reason, details["reason"])
+			assert.Equal(t, true, details[auditKeyRootScope])
+		})
+	}
+
+	// requireHumanCredentialOnly asserts the account still holds exactly the one
+	// non-software credential and the approval is stored, and that the refusal came
+	// before the policy step: no policy-denied audit record exists.
+	requireHumanCredentialOnly := func(env *enrollKeyEnv) {
+		t.Helper()
+		acct := env.stored()
+		require.Len(t, acct.Credentials, 1)
+		assert.Equal(t, enrollKeyHumanCredential().ID, acct.Credentials[0].ID)
+		require.NotNil(t, acct.ApprovedKey, "a refusal leaves the approval in place")
+		assert.Equal(t, env.credID, acct.ApprovedKey.CredentialID)
+		ctx := context.Background()
+		require.NoError(t, env.server.auditManager.Flush(ctx))
+		denied, err := env.server.auditManager.QueryEntries(ctx, &business.AuditFilter{Actions: []string{policyDeniedAction}})
+		require.NoError(t, err)
+		assert.Empty(t, denied, "the policy step never ran")
+	}
+
+	t.Run("account holding a non-software credential", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, rootAgent(func(s *enrollKeySpec) { s.humanCredential = true }))
+		begin := env.begin(enrollKeyNonce(t))
+		require.Equal(t, http.StatusUnauthorized, begin.Code, begin.Body.String())
+		assert.Equal(t, "ENROLLMENT_KEY_NOT_APPROVED", errCode(t, begin.Body.Bytes()))
+		assert.Zero(t, syncMapLen(&env.server.passkeyEnrollKeySessions), "a refused begin stores no ceremony")
+		requireHumanCredentialOnly(env)
+	})
+
+	t.Run("credential added between begin and finish", func(t *testing.T) {
+		env := newEnrollKeyEnv(t, rootAgent(func(s *enrollKeySpec) {}))
+		acct, cred := env.verifiedCredential()
+
+		ctx := context.Background()
+		current := env.stored()
+		current.Credentials = append(current.Credentials, enrollKeyHumanCredential())
+		require.NoError(t, env.server.persistAccount(ctx, current, "test"))
+		dropAccountCache(env.server)
+
+		rec := httptest.NewRecorder()
+		env.server.completeEnrollKey(rec, env.request(enrollKeyFinishPath, enrollKeyNonce(t), nil),
+			acct, env.credID, cred)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Equal(t, "ALREADY_ENROLLED", errCode(t, rec.Body.Bytes()))
+		requireHumanCredentialOnly(env)
+	})
 }
 
 // Begin is unauthenticated and every nonce starts a ceremony, so pending ceremonies are
