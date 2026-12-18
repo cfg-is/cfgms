@@ -73,7 +73,7 @@ workflow jobs it replaced no longer run on a pull request:
 | `e2e` (`TestE2EScenarios`, no Docker) | `cross-platform-build-pr.yml` | `make test-e2e-nodocker` |
 
 The PR-side `Build Gate` now aggregates only the native Windows and macOS legs (and
-`macos-brew-live`, `linux-launcher-guard-live` and `macos-launcher-guard-live`); it still fails unless `changes` succeeded with a `code` output of
+`macos-brew-live`, `linux-launcher-guard-live`, `macos-launcher-guard-live` and `windows-launcher-guard-live`); it still fails unless `changes` succeeded with a `code` output of
 exactly `true` or `false`, and judges every skipped leg with
 `scripts/macos-gate-rule.sh`.
 
@@ -387,21 +387,27 @@ out of `golangci-lint` and `make test-macos-compile`. `build-gate-pr-stub` judge
 `scripts/test-scripts.sh` asserts the wiring.
 
 **Live launcher guard jobs (PR side, current state, Epic #6896).** The launcher guard's real-mechanism tests in
-`features/steward/launcherupdate` start, enable and restart real system units, which needs root, so the unit legs skip them.
-Two further jobs, neither a unit-test leg, run them: `linux-launcher-guard-live` on `ubuntu-latest` (trigger
-`changes.outputs.code == 'true'`, runs `^TestRealSystemd`, real systemd) and `macos-launcher-guard-live` on `macos-latest`
-(trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`, real launchd). Each job has `timeout-minutes: 15` and
+`features/steward/launcherupdate` start, enable and restart real system services, which needs root or an elevated token,
+so the Linux and macOS unit legs skip them. Three further jobs, none a unit-test leg, run them on every OS:
+`linux-launcher-guard-live` on `ubuntu-latest` (trigger `changes.outputs.code == 'true'`, runs `^TestRealSystemd`, real
+systemd), `macos-launcher-guard-live` on `macos-latest` (trigger `changes.outputs.macos == 'true'`, runs `^TestRealLaunchd`,
+real launchd) and `windows-launcher-guard-live` on `windows-latest` (trigger `changes.outputs.code == 'true'`, runs
+`^TestRealWindows`, the real Service Control Manager and Task Scheduler). Each job has `timeout-minutes: 25` and
 `permissions: contents: read`. Each builds the test binary as the runner user (`go test -c`, so the Go caches stay
-runner-owned) and runs only that binary under `sudo` with `-test.run` restricted to its pattern, from the package directory
-because the tests `go build` their helper programs from `./testdata`. Both set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a
-skip of a real-mechanism test (no root, no systemd as PID 1) into a failure, so the job cannot pass on skipped tests.
+runner-owned) and runs only that binary, restricted with `-test.run` to its pattern, from the package directory because the
+tests `go build` their helper programs from `./testdata`: under `sudo` on Linux and macOS, directly on Windows, where the
+hosted runner is already elevated. All three set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a skip of a real-mechanism
+test (no root or elevation, no systemd as PID 1) into a failure, so a job cannot pass on skipped tests. The
+`windows-steward` unit leg also runs the Windows tests (the runner is elevated) when its own closure changes; the dedicated
+job makes sure they run on every code change.
 The rollout tests also start from the support floor release's launcher (`floor:` in `test/compat/steward-support.yaml`):
-each job fetches the floor tag and builds that launcher as the runner user with `scripts/compat/build-tag-steward.sh`,
-passing it to the root run as `CFGMS_FLOOR_LAUNCHER`. The Windows `windows-steward` leg builds the floor launcher from the
-tag before its test step and passes it the same way. Without `CFGMS_FLOOR_LAUNCHER` the tests build it from a local floor tag.
+each job fetches the floor tag and builds that launcher as the runner user (Linux and macOS with
+`scripts/compat/build-tag-steward.sh`, Windows from a `git archive` of the tag), passing it to the test run as
+`CFGMS_FLOOR_LAUNCHER`. The `windows-steward` leg builds the floor launcher the same way before its test step. Without
+`CFGMS_FLOOR_LAUNCHER` the tests build it from a local floor tag.
 `build-gate-pr-stub` judges each job with its own
-`scripts/macos-gate-rule.sh` call (Linux with `$CODE_CHANGES` and the label `Linux`, macOS with `$MACOS_CHANGES`), never in the
-unit-leg loop.
+`scripts/macos-gate-rule.sh` call (Linux and Windows with `$CODE_CHANGES` and the labels `Linux` and `Windows`, macOS with
+`$MACOS_CHANGES`), never in the unit-leg loop.
 
 **Queue Linux native build (current state).** `cross-platform-build.yml` runs one `native-builds` job, `Native Build (Linux)`,
 on `merge_group` and `workflow_dispatch`: `make build` against the merge commit, and no unit group. All four groups
