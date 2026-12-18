@@ -529,6 +529,9 @@ func TestAuthenticatorEnroll_UnknownAuthenticatorRefused(t *testing.T) {
 	enrollTestRecord(t, es, "agent-1")
 	_, err := runEnroll(t, "missing")
 	require.Error(t, err)
+	assert.ErrorIs(t, err, errAuthenticatorNotFound)
+	assert.NotContains(t, err.Error(), "credential enrol")
+	assert.NotContains(t, err.Error(), "locked")
 	assert.Zero(t, es.requestCount())
 }
 
