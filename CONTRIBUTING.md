@@ -21,7 +21,7 @@ explains the separate PR/quarantine path.
 
 ## Prepare a contribution
 
-- Branch from `develop`; submit PRs to `develop`, following the current
+- Branch from `main`; submit PRs to `main`, following the current
   [git workflow](docs/development/git-workflow.md).
 - Check existing source/issues before adding another implementation or plan.
 - Follow [coding/testing/documentation standards](docs/development/standards/README.md)
