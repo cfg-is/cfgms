@@ -395,6 +395,10 @@ Two further jobs, neither a unit-test leg, run them: `linux-launcher-guard-live`
 runner-owned) and runs only that binary under `sudo` with `-test.run` restricted to its pattern, from the package directory
 because the tests `go build` their helper programs from `./testdata`. Both set `CFGMS_REQUIRE_REAL_MECHANISM=1`, which turns a
 skip of a real-mechanism test (no root, no systemd as PID 1) into a failure, so the job cannot pass on skipped tests.
+The rollout tests also start from the support floor release's launcher (`floor:` in `test/compat/steward-support.yaml`):
+each job fetches the floor tag and builds that launcher as the runner user with `scripts/compat/build-tag-steward.sh`,
+passing it to the root run as `CFGMS_FLOOR_LAUNCHER`. The Windows `windows-steward` leg builds the floor launcher from the
+tag before its test step and passes it the same way. Without `CFGMS_FLOOR_LAUNCHER` the tests build it from a local floor tag.
 `build-gate-pr-stub` judges each job with its own
 `scripts/macos-gate-rule.sh` call (Linux with `$CODE_CHANGES` and the label `Linux`, macOS with `$MACOS_CHANGES`), never in the
 unit-leg loop.
