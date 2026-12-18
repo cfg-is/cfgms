@@ -563,10 +563,16 @@ func decodeAuthenticatorRecord(name string, raw []byte) (*authenticatorRecord, e
 	return &rec, nil
 }
 
-// loadAuthenticatorRecord loads and decodes the record for name.
+// loadAuthenticatorRecord loads and decodes the record for name. A name with no
+// stored record is notFoundAuthenticator; a record that exists but cannot be read
+// keeps its own error.
 func loadAuthenticatorRecord(ctx context.Context, store *CredentialStore, name string) (*authenticatorRecord, error) {
-	if err := validateAuthenticatorName(name); err != nil {
+	exists, err := authenticatorExists(ctx, store, name)
+	if err != nil {
 		return nil, err
+	}
+	if !exists {
+		return nil, notFoundAuthenticator(name)
 	}
 	raw, err := store.Load(ctx, authenticatorCredentialName(name))
 	if err != nil {

@@ -214,6 +214,10 @@ func TestAuthenticatorRequest_InputRefusals(t *testing.T) {
 
 	_, err = runRequest(t, "missing", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, errAuthenticatorNotFound)
+	assert.Contains(t, err.Error(), "cfg authenticator list")
+	assert.NotContains(t, err.Error(), "credential enrol")
+	assert.NotContains(t, err.Error(), "locked")
 
 	_, err = runRequest(t, "../escape", "--account", testEnrollAccount, "--tenant-id", testEnrollTenant)
 	require.Error(t, err)

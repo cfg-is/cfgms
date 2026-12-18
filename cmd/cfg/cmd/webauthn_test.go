@@ -498,10 +498,13 @@ func TestWebAuthnRegisterAuthenticator_MissingAuthenticatorFailsBeforeBegin(t *t
 
 	bundlePath = writeBundleFile(t, generateWebAuthnBundle(t), rs.srv.URL)
 	webAuthnUsername = "alice"
-	for _, name := range []string{"nope", "../escape"} {
-		webAuthnAuthenticator = name
-		require.Error(t, runWebAuthnRegister(webAuthnRegisterCmd, nil), name)
-	}
+	webAuthnAuthenticator = "nope"
+	assert.ErrorIs(t, runWebAuthnRegister(webAuthnRegisterCmd, nil), errAuthenticatorNotFound)
+
+	webAuthnAuthenticator = "../escape"
+	err := runWebAuthnRegister(webAuthnRegisterCmd, nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errAuthenticatorNotFound, "an invalid name is refused as invalid, not as missing")
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	assert.Zero(t, rs.begins)
